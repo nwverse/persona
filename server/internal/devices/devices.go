@@ -207,6 +207,10 @@ type Options struct {
 	ModelRelayResolve func(ctx context.Context, machine, provider string) (ModelRelayTarget, error)
 	// ModelRelayTransport optionally overrides the upstream HTTP RoundTripper for model relay (tests).
 	ModelRelayTransport func(target ModelRelayTarget) (http.RoundTripper, error)
+	// ModelRelayShutdownDrain bounds how long Run waits for already-active model relay streams to finish cleanly
+	// after stopping refuses new model.relay.dial calls and before modelRelayCutAll forcibly cuts remaining streams.
+	// Zero uses defaultModelRelayShutdownDrain; negative disables waiting.
+	ModelRelayShutdownDrain time.Duration
 }
 
 // Devices is every computer the manager carries.
@@ -416,6 +420,11 @@ func (d *Devices) Run(ctx context.Context) error {
 	<-ctx.Done()
 	d.stopping.Store(true)
 	d.netCutAll(nodeproto.NetCutManagerRestart)
+	if drainBudget := d.modelRelayShutdownDrainBudget(); drainBudget > 0 {
+		drainCtx, drainCancel := context.WithTimeout(mctx, drainBudget)
+		d.modelRelayDrain(drainCtx)
+		drainCancel()
+	}
 	d.modelRelayCutAll("manager stopping")
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)

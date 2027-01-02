@@ -65,6 +65,11 @@ const (
 	defaultModelRelayMaxBufferGlobal  int64 = 256 << 20 // 256 MiB total concurrent buffered request bodies
 	defaultModelRelayMaxDecompressCap int64 = 128 << 20 // 128 MiB hard cap against gzip decompression bombs
 	modelRelayBufferReadChunk               = 32 << 10
+	// defaultModelRelayShutdownDrain bounds how long Devices.Run waits for in-flight model relay streams to finish
+	// cleanly on manager shutdown before modelRelayCutAll aborts remaining streams. Sized to stay comfortably inside
+	// the hub's shutdownWorkersTimeout (6s) and DefaultShutdownTimeout (8s) while leaving room for saveWarm,
+	// links.closeAll, and saveReplay.
+	defaultModelRelayShutdownDrain = 3 * time.Second
 )
 
 type modelRelayPeerKey struct{}
@@ -82,6 +87,7 @@ type modelRelayHost struct {
 	active       map[modelRelayKey]*modelRelaySession
 	perMachine   map[*Machine]int
 	transports   map[modelRelayProxyKey]*http.Transport
+	idle         chan struct{} // created when len(active) transitions 0->1; closed and cleared on 1->0
 	dialedTotal  atomic.Int64
 	refusedTotal atomic.Int64
 	activeCount  atomic.Int64
@@ -158,6 +164,41 @@ type modelRelaySession struct {
 	mux      *streams.Mux
 	cancel   context.CancelFunc
 	closed   atomic.Bool
+	// shutdown begins graceful http.Server.Shutdown during manager drain so idle keep-alive streams close
+	// immediately while an in-flight HTTP/SSE request completes naturally and then closes with Connection: close.
+	mu          sync.Mutex
+	shutdown    func(context.Context) error
+	shutdownCtx context.Context
+}
+
+func (s *modelRelaySession) setShutdown(fn func(context.Context) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.shutdown = fn
+	ctx := s.shutdownCtx
+	s.mu.Unlock()
+	if ctx != nil && fn != nil {
+		go func() { _ = fn(ctx) }()
+	}
+}
+
+func (s *modelRelaySession) beginShutdown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.shutdownCtx != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.shutdownCtx = ctx
+	fn := s.shutdown
+	s.mu.Unlock()
+	if fn != nil {
+		_ = fn(ctx)
+	}
 }
 
 func (h *modelRelayHost) initLocked() {
@@ -229,6 +270,9 @@ func (h *modelRelayHost) reserve(m *Machine, streamID, provider string, mux *str
 		mux:      mux,
 		cancel:   cancel,
 	}
+	if len(h.active) == 0 {
+		h.idle = make(chan struct{})
+	}
 	h.active[key] = sess
 	h.perMachine[m]++
 	h.activeCount.Store(int64(len(h.active)))
@@ -249,8 +293,77 @@ func (h *modelRelayHost) release(sess *modelRelaySession) {
 			h.perMachine[sess.machine] = n
 		}
 		h.activeCount.Store(int64(len(h.active)))
+		if len(h.active) == 0 && h.idle != nil {
+			close(h.idle)
+			h.idle = nil
+		}
 	}
 	h.mu.Unlock()
+}
+
+// drain waits until all currently active model relay streams finish (len(active) == 0) or ctx ends.
+// Returns immediately with zero delay when no streams are active.
+func (h *modelRelayHost) drain(ctx context.Context) error {
+	for {
+		h.mu.Lock()
+		if len(h.active) == 0 {
+			h.mu.Unlock()
+			return nil
+		}
+		idle := h.idle
+		h.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (d *Devices) modelRelayShutdownDrainBudget() time.Duration {
+	if d.opts.ModelRelayShutdownDrain < 0 {
+		return 0
+	}
+	if d.opts.ModelRelayShutdownDrain > 0 {
+		return d.opts.ModelRelayShutdownDrain
+	}
+	return defaultModelRelayShutdownDrain
+}
+
+// modelRelayDrain gracefully drains active model relay streams within ctx during manager shutdown (after d.stopping
+// is set so new dials are already rejected) before modelRelayCutAll forcibly cuts remaining streams.
+//
+// Each active stream's per-stream http.Server is asked to Shutdown(ctx) concurrently so idle HTTP/1.1 keep-alive
+// connections close immediately and in-flight HTTP/SSE responses finish cleanly with Connection: close rather than
+// lingering on an idle keep-alive socket until the drain budget expires. Once active streams drain to zero, any
+// machines that hosted them flush their queued bulk stream notes so trailing response/EOF frames reach the node
+// before links.closeAll tears down the transport.
+func (d *Devices) modelRelayDrain(ctx context.Context) {
+	sessions := d.modelRelay.snapshotFor(nil)
+	if len(sessions) == 0 {
+		return
+	}
+	machines := make(map[*Machine]struct{}, len(sessions))
+	for _, sess := range sessions {
+		if sess.machine != nil {
+			machines[sess.machine] = struct{}{}
+		}
+		go sess.beginShutdown(ctx)
+	}
+	if d.modelRelay.drain(ctx) == nil {
+		for m := range machines {
+			wait := time.Second
+			if dl, ok := ctx.Deadline(); ok {
+				wait = min(wait, time.Until(dl))
+			}
+			if wait > 0 {
+				m.waitBulkNotes(wait)
+			}
+		}
+	}
 }
 
 func (h *modelRelayHost) lookup(m *Machine, streamID string) *modelRelaySession {
@@ -523,6 +636,18 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		ReadHeaderTimeout: 30 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return streamCtx },
 	}
+	sess.setShutdown(func(sctx context.Context) error {
+		// Wait until singleConnListener has handed the single stream conn to srv.Serve before calling
+		// srv.Shutdown so an in-flight dial is not closed before Accept runs.
+		select {
+		case <-ln.accepted:
+		case <-streamCtx.Done():
+			return nil
+		case <-sctx.Done():
+			return sctx.Err()
+		}
+		return srv.Shutdown(sctx)
+	})
 
 	// Ensure external session cuts (disconnect, revoke, manager shutdown) that cancel streamCtx also unblock
 	// singleConnListener.Accept and close srv so the Serve goroutine always exits promptly.
@@ -553,7 +678,14 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 			_ = httpSide.Close()
 			d.modelRelay.serveCount.Add(-1)
 		}()
-		_ = srv.Serve(ln)
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			// Graceful Shutdown(sctx) closed the listener so Serve returned http.ErrServerClosed while the single
+			// in-flight HTTP/SSE connection is still finishing. Wait for the connection to close cleanly (or for
+			// streamCtx cancellation on drain timeout / disconnect) instead of running closeRelay() early and cutting
+			// the active response mid-stream.
+			<-streamCtx.Done()
+		}
 	}()
 
 	return nodeproto.ModelRelayDialReply{
@@ -1097,14 +1229,15 @@ func (c *halfClosePipeConn) SetWriteDeadline(time.Time) error { return nil }
 // singleConnListener hands one net.Conn to http.Server.Serve and returns net.ErrClosed on subsequent Accept calls so
 // the server finishes once that single stream connection completes.
 type singleConnListener struct {
-	mu     sync.Mutex
-	conn   net.Conn
-	closed bool
-	done   chan struct{}
+	mu       sync.Mutex
+	conn     net.Conn
+	closed   bool
+	done     chan struct{}
+	accepted chan struct{}
 }
 
 func newSingleConnListener(c net.Conn) *singleConnListener {
-	return &singleConnListener{conn: c, done: make(chan struct{})}
+	return &singleConnListener{conn: c, done: make(chan struct{}), accepted: make(chan struct{})}
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
@@ -1114,6 +1247,7 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 	closed := l.closed
 	l.mu.Unlock()
 	if c != nil {
+		close(l.accepted)
 		return c, nil
 	}
 	if closed {

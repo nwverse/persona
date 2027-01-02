@@ -193,7 +193,7 @@ func TestResidentReloadPrepareWaitsForActiveModelRelayStreamAndFreezes(t *testin
 		t.Fatal("Prepare did not finish after ModelRelay stream drained")
 	}
 
-	// After Prepare freezes admission, new ModelRelay probes must be rejected with 503.
+	// After Prepare freezes admission, new ModelRelay probes must be rejected with 503 + Retry-After: 2.
 	resp, err := http.Get(routeURL + "/v1/probe")
 	if err != nil {
 		t.Fatalf("post-Prepare probe request error: %v", err)
@@ -201,6 +201,9 @@ func TestResidentReloadPrepareWaitsForActiveModelRelayStreamAndFreezes(t *testin
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("post-Prepare ModelRelay probe status = %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("post-Prepare ModelRelay probe Retry-After = %q, want %q", got, "2")
 	}
 
 	// Resume restores ModelRelay admission (for rolled-back/canceled handovers).
@@ -296,6 +299,11 @@ func TestResidentReloadPrepareZeroGraceAndContextCancelWithModelRelay(t *testing
 	started := make(chan struct{})
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/probe" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "ok")
+			return
+		}
 		flusher := w.(http.Flusher)
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprint(w, "open\n")
@@ -363,7 +371,15 @@ func TestResidentReloadPrepareZeroGraceAndContextCancelWithModelRelay(t *testing
 		t.Fatal("Prepare did not exit on context cancel")
 	}
 
-	// After cancellation, Resume must leave ModelRelay admission open.
+	// After cancellation, Resume must restore ModelRelay admission to 200.
+	resp, err := http.Get(routeURL + "/v1/probe")
+	if err != nil {
+		t.Fatalf("post-cancel probe request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-cancel probe status = %d, want 200", resp.StatusCode)
+	}
 	if !reload.Freeze(false) {
 		t.Fatal("Freeze(false) unexpectedly failed")
 	}
@@ -374,6 +390,155 @@ func TestResidentReloadPrepareZeroGraceAndContextCancelWithModelRelay(t *testing
 	waitUntilReload(t, "ModelRelay active count to return to zero", func() bool {
 		return proxy.ActiveRequests() == 0
 	})
+}
+
+// Regression test (#53367): overlapping Model Relay requests arriving from concurrent agents while Prepare is
+// draining must be immediately rejected with 503 + Retry-After: 2 rather than starving drain until handoff grace
+// expires, while already-admitted SSE streams complete cleanly and unblock Prepare immediately.
+func TestResidentReloadPreparePreventsModelRelayDrainStarvation(t *testing.T) {
+	firstChunk := make(chan struct{})
+	releaseStream := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/overlap" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "overlap-ok")
+			return
+		}
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: part-1\n\n")
+		flusher.Flush()
+		select {
+		case <-firstChunk:
+		default:
+			close(firstChunk)
+		}
+		select {
+		case <-releaseStream:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: part-2\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	defer proxy.Close()
+	bindReloadModelRelayProxy(t, proxy, upstream)
+	routeURL := proxy.RouteURL("claude_busy_node")
+
+	// Start an existing in-flight SSE stream before Prepare enters drain.
+	streamDone := make(chan error, 1)
+	var streamBody string
+	go func() {
+		resp, err := http.Get(routeURL + "/v1/messages")
+		if err != nil {
+			streamDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(resp.Body)
+		streamBody = string(raw)
+		if rerr != nil {
+			streamDone <- rerr
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			streamDone <- fmt.Errorf("in-flight status = %d, want 200", resp.StatusCode)
+			return
+		}
+		streamDone <- nil
+	}()
+
+	select {
+	case <-firstChunk:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial SSE stream")
+	}
+
+	reload := &node.ResidentReload{}
+	reload.SetGrace(10 * time.Second)
+	reload.SetModelRelay(proxy)
+
+	prepared := make(chan error, 1)
+	go func() { prepared <- reload.Prepare(context.Background()) }()
+	waitUntilReload(t, "Prepare to enter preparing state", reload.Preparing)
+
+	// Wait until Prepare has paused new ModelRelay admission, then hammer overlapping requests from multiple
+	// concurrent agents: every one must get 503 with Retry-After: 2 and never increment active above 1.
+	waitUntilReload(t, "Prepare to pause new ModelRelay admission", func() bool {
+		resp, err := http.Get(routeURL + "/v1/overlap")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") == "2"
+	})
+
+	const overlapAgents = 4
+	var overlapWG sync.WaitGroup
+	overlapErrs := make(chan error, overlapAgents*5)
+	for range overlapAgents {
+		overlapWG.Add(1)
+		go func() {
+			defer overlapWG.Done()
+			for range 5 {
+				resp, err := http.Get(routeURL + "/v1/overlap")
+				if err != nil {
+					overlapErrs <- err
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusServiceUnavailable {
+					overlapErrs <- fmt.Errorf("overlapping status = %d, want 503", resp.StatusCode)
+					return
+				}
+				if got := resp.Header.Get("Retry-After"); got != "2" {
+					overlapErrs <- fmt.Errorf("overlapping Retry-After = %q, want %q", got, "2")
+					return
+				}
+			}
+		}()
+	}
+	overlapWG.Wait()
+	close(overlapErrs)
+	for err := range overlapErrs {
+		t.Fatal(err)
+	}
+
+	// Prepare must still be waiting for the already-admitted SSE stream.
+	select {
+	case err := <-prepared:
+		t.Fatalf("Prepare returned before in-flight SSE stream finished: %v", err)
+	default:
+	}
+	if got := proxy.ActiveRequests(); got != 1 {
+		t.Fatalf("ActiveRequests during overlapping arrivals = %d, want 1", got)
+	}
+
+	// Finish the original SSE stream; Prepare must complete immediately rather than waiting for the 10s grace.
+	releaseAt := time.Now()
+	close(releaseStream)
+	if err := <-streamDone; err != nil {
+		t.Fatalf("in-flight SSE stream failed: %v", err)
+	}
+	if !strings.Contains(streamBody, "part-1") || !strings.Contains(streamBody, "part-2") {
+		t.Fatalf("in-flight SSE body = %q, want part-1 and part-2", streamBody)
+	}
+
+	select {
+	case err := <-prepared:
+		if err != nil {
+			t.Fatalf("Prepare failed after in-flight stream completed: %v", err)
+		}
+		if elapsed := time.Since(releaseAt); elapsed > 2*time.Second {
+			t.Fatalf("Prepare took %s after in-flight stream finished (starved toward 10s grace)", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Prepare did not unblock after in-flight SSE stream finished")
+	}
 }
 
 func TestResidentReloadPrepareWithoutModelRelayUnchanged(t *testing.T) {

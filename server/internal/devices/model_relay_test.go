@@ -1364,3 +1364,317 @@ func TestModelRelayDecompressionBombRejected(t *testing.T) {
 		t.Fatalf("bufferedBytes leaked after decompression bomb rejection: %d", got)
 	}
 }
+
+// startModelRelayShutdownRig wires a live Devices.Run manager to a connected in-process model-relay node peer so
+// shutdown tests exercise the exact Devices.Run drain -> modelRelayCutAll -> saveWarm -> links.closeAll sequence.
+func startModelRelayShutdownRig(t *testing.T, drainBudget time.Duration, resolve func(context.Context, string, string) (ModelRelayTarget, error)) (*Devices, *Machine, *netdiag.ModelRelayProxy, context.CancelFunc, <-chan struct{}, func() error) {
+	t.Helper()
+	d := New(Options{
+		ModelRelayResolve:       resolve,
+		ModelRelayShutdownDrain: drainBudget,
+		Logf:                    func(string, ...any) {},
+	})
+	d.mu.Lock()
+	rawMachine, _ := json.Marshal(MachineConfig{ID: "remote-drain", Name: "Remote Drain", Kind: "link"})
+	d.cfg = devicewire.Config{Machines: []json.RawMessage{rawMachine}}
+	d.got = true
+	m := newMachine(d, MachineConfig{ID: "remote-drain", Name: "Remote Drain", Kind: "link"})
+	d.entries = []*Machine{m}
+	d.byID = map[string]*Machine{"remote-drain": m}
+	d.mu.Unlock()
+	close(d.gotCh)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	var runErr atomic.Pointer[error]
+	go func() {
+		defer close(runDone)
+		err := d.Run(runCtx)
+		runErr.Store(&err)
+	}()
+	getRunErr := func() error {
+		if p := runErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}
+
+	// Wait until Run has populated d.ctx and reached <-ctx.Done().
+	eventually(t, 3*time.Second, "Devices.Run started", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.ctx != nil
+	})
+
+	peerCtx, cancelPeer := context.WithCancel(context.Background())
+	n2mR, n2mW := io.Pipe()
+	m2nR, m2nW := io.Pipe()
+
+	mgrPeer := rpc.New("mgr", m2nW)
+	mgrPeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == nodeproto.MethodModelRelayDial {
+			ctx = context.WithValue(ctx, modelRelayPeerKey{}, mgrPeer)
+		}
+		return m.onRequest(ctx, method, params)
+	}
+	mgrPeer.OnEvent = func(event string, params json.RawMessage) {
+		m.dispatchPeerEvent(mgrPeer, event, params)
+	}
+
+	nodePeer := rpc.New("node", n2mW)
+	nodeMux := streams.New(nodePeer.Notify)
+	nodePeer.OnEvent = func(event string, params json.RawMessage) {
+		nodeMux.Event(event, params)
+	}
+
+	m.mu.Lock()
+	m.peer = mgrPeer
+	m.online = true
+	m.info = proto.NodeInfo{
+		Protocol:     nodeproto.Version,
+		Capabilities: []string{nodeproto.ModelRelay},
+	}
+	m.mu.Unlock()
+
+	go func() { _ = mgrPeer.Serve(peerCtx, n2mR) }()
+	go func() { _ = nodePeer.Serve(peerCtx, m2nR) }()
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	conn := netdiag.NewModelRelayConn(nodeMux, nodePeer, func() bool { return true })
+	proxy.Bind(conn)
+
+	t.Cleanup(func() {
+		cancelRun()
+		<-runDone
+		proxy.Unbind(conn)
+		_ = proxy.Close()
+		nodeMux.CloseAll()
+		cancelPeer()
+		_ = n2mW.Close()
+		_ = m2nW.Close()
+		_ = n2mR.Close()
+		_ = m2nR.Close()
+	})
+
+	return d, m, proxy, cancelRun, runDone, getRunErr
+}
+
+// Regression test (#53367): during Devices.Run shutdown, an in-flight SSE Model Relay stream finishes cleanly within
+// the bounded drain window without abort/EOF while new model.relay.dial calls are immediately refused with unavailable.
+func TestModelRelayShutdownDrainAllowsInFlightStreamAndRejectsNewDial(t *testing.T) {
+	firstChunk := make(chan struct{})
+	releaseTail := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: chunk-1\n\n")
+		flusher.Flush()
+		close(firstChunk)
+		select {
+		case <-releaseTail:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: chunk-2\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	d, m, proxy, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, 3*time.Second, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	})
+	base := proxy.RouteURL("drain_sse_gw")
+
+	type streamResult struct {
+		status int
+		body   string
+		err    error
+	}
+	resCh := make(chan streamResult, 1)
+	go func() {
+		resp, err := http.Post(base+"/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+		if err != nil {
+			resCh <- streamResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(resp.Body)
+		resCh <- streamResult{status: resp.StatusCode, body: string(raw), err: rerr}
+	}()
+
+	select {
+	case <-firstChunk:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE first chunk")
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 1 {
+		t.Fatalf("activeCount before shutdown = %d, want 1", got)
+	}
+
+	// Trigger manager shutdown; Run must set stopping=true and wait inside modelRelayDrain rather than cutting immediately.
+	cancelRun()
+	eventually(t, 2*time.Second, "manager stopping flag set", d.stopping.Load)
+
+	// New model.relay.dial during the drain window must be refused immediately with unavailable.
+	rawNewDial, _ := json.Marshal(nodeproto.ModelRelayDial{
+		ID:            nodeproto.ModelStreamInitiatorPrefix + "during-drain",
+		Provider:      "drain_sse_gw",
+		StreamVersion: nodeproto.ModelStreamVersion,
+	})
+	_, dialErr := m.onModelRelayDial(context.Background(), rawNewDial)
+	var re *rpc.Error
+	if !errors.As(dialErr, &re) || re.Code != string(nodeproto.ModelRelayCodeUnavailable) {
+		t.Fatalf("new dial during shutdown drain = %v, want rpc error code %q", dialErr, nodeproto.ModelRelayCodeUnavailable)
+	}
+
+	// Run must still be draining while the SSE response has not finished.
+	select {
+	case <-runDone:
+		t.Fatalf("Devices.Run exited before active SSE stream drained: %v", runErr())
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release the SSE tail; client must receive the complete body with zero EOF/abort and Run must exit promptly.
+	releaseAt := time.Now()
+	close(releaseTail)
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("in-flight SSE stream failed during shutdown drain: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Fatalf("in-flight SSE status = %d, want 200", res.status)
+	}
+	if !strings.Contains(res.body, "chunk-1") || !strings.Contains(res.body, "chunk-2") {
+		t.Fatalf("in-flight SSE body = %q, want both chunk-1 and chunk-2", res.body)
+	}
+
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run returned %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(releaseAt); elapsed > 2*time.Second {
+			t.Fatalf("Devices.Run took too long after stream drained: %s", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Devices.Run did not exit after active SSE stream finished")
+	}
+
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after shutdown = %d, want 0", got)
+	}
+	eventually(t, 2*time.Second, "serveCount zero after shutdown", func() bool {
+		return d.modelRelay.serveCount.Load() == 0
+	})
+}
+
+// Regression test (#53367): when a Model Relay stream remains stuck beyond the shutdown drain budget, Devices.Run
+// forcibly cuts it via modelRelayCutAll so manager shutdown stays bounded.
+func TestModelRelayShutdownDrainTimeoutCutsStuckStream(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: open\n\n")
+		flusher.Flush()
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	const drainBudget = 120 * time.Millisecond
+	d, _, proxy, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, drainBudget, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	})
+	base := proxy.RouteURL("stuck_gw")
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(base + "/v1/messages")
+		if err != nil {
+			reqDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		reqDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stuck stream start")
+	}
+
+	begin := time.Now()
+	cancelRun()
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Devices.Run hung past shutdown drain timeout")
+	}
+	elapsed := time.Since(begin)
+	if elapsed < 90*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("Devices.Run shutdown elapsed = %s, want around %s drain budget", elapsed, drainBudget)
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after timeout cut = %d, want 0", got)
+	}
+	select {
+	case <-reqDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client request did not terminate after modelRelayCutAll")
+	}
+	eventually(t, 2*time.Second, "serveCount zero after timeout cut", func() bool {
+		return d.modelRelay.serveCount.Load() == 0
+	})
+}
+
+// Regression test (#53367): when no Model Relay streams are active, manager shutdown drain returns immediately with
+// zero added latency.
+func TestModelRelayShutdownDrainZeroDelayWhenIdle(t *testing.T) {
+	d, _, _, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, 5*time.Second, nil)
+
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("initial activeCount = %d, want 0", got)
+	}
+
+	// Direct unit check on modelRelayHost.drain with an already-idle host.
+	directStart := time.Now()
+	if err := d.modelRelay.drain(context.Background()); err != nil {
+		t.Fatalf("idle drain returned error: %v", err)
+	}
+	if elapsed := time.Since(directStart); elapsed > 50*time.Millisecond {
+		t.Fatalf("idle modelRelay.drain took %s, want immediate return", elapsed)
+	}
+
+	// End-to-end Devices.Run shutdown with a 5s drain budget must not wait anywhere near 5s when idle.
+	begin := time.Now()
+	cancelRun()
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle Devices.Run shutdown waited unexpectedly")
+	}
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Fatalf("idle Devices.Run shutdown took %s with 5s drain budget, want near-zero wait", elapsed)
+	}
+}

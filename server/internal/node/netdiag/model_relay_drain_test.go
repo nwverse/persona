@@ -251,7 +251,7 @@ func TestModelRelayActiveTrackingConcurrentCancelErrorAndPause(t *testing.T) {
 		t.Fatalf("ActiveRequests after error response = %d, want 0", got)
 	}
 
-	// Verify PauseAdmission rejects new requests with 503 and ResumeAdmission restores 200.
+	// Verify PauseAdmission rejects new requests with 503 + Retry-After: 2 and ResumeAdmission restores 200.
 	p.PauseAdmission()
 	resp, err = http.Get(routeURL + "/ok")
 	if err != nil {
@@ -260,6 +260,9 @@ func TestModelRelayActiveTrackingConcurrentCancelErrorAndPause(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("paused status = %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("paused Retry-After = %q, want %q", got, "2")
 	}
 	if got := p.ActiveRequests(); got != 0 {
 		t.Fatalf("ActiveRequests after paused rejection = %d, want 0", got)
