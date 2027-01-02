@@ -41,8 +41,9 @@ refinement of a count the row draws (`refined_by`), where a row may come to diff
 match are the roster's Inbox part, the Inbox tab on iOS, Android and the web, the manager's To-dos counts
 (`GET /api/v1/todos`), and the iOS Agents section header and filter (D6, D11). When D11 was recorded, every row that
 draws `agents_needs_you` counted a session whose only cards are held, so each named D11 (the web's switcher, which
-matched before, by it alone). The iOS Agents section now leaves held cards out and matches; the iOS Agents tab and Home
-Agents widget no longer name D11, while the rows that still count a held session name it.
+matched before, by it alone). The iOS Agents section now leaves held cards out and matches; the iOS Agents tab, the
+Home Agents widget and Android's Agents tab, page header and filter no longer name D11, while the rows that still count
+a held session name it.
 
 - `replays`: for each fixture that clients replay with the report switch, the `lanes` that report on it and, per
   surface, the keys of a case's `expected` that hold its number (`value`; a list counts its rows) and its rows (`keys`).
@@ -123,11 +124,11 @@ At step 4 both lanes report all 14 cases on both surfaces: iOS agrees on every o
 D6 and D11 recorded (#12888) the fixture has 16 cases, and both lanes carry the same marks on three of them: D6 on the
 header of `muted_and_quiet_agents_are_rows_but_not_on_the_badge` and `a_quiet_tasks_card_is_a_row_but_not_on_the_badge`,
 a held-question mark on `a_held_card_is_listed_but_counts_nowhere`. Android later decodes `hidden_by_directory` (#18016),
-and iOS counts its section header and filter by the badge's rows and leaves held cards out of every count, so iOS agrees
-on every case. Routed terminal questions bring the fixture to 17 cases, and the bot Home Chat case to 18: iOS leaves a
-card its task's supervisor holds out of every row (`a_routed_terminal_question_is_held`,
-`a_supervisor_held_card_beside_an_open_one_leaves_the_row`), Android marks both as known differences, so the lanes differ
-on those two cases.
+and iOS counts its section header and filter by the badge's rows and leaves held cards out of every count. Routed
+terminal questions bring the fixture to 17 cases, and the bot Home Chat case to 18: iOS and Android both leave a card
+its task's supervisor holds out of every row (`a_routed_terminal_question_is_held`,
+`a_supervisor_held_card_beside_an_open_one_leaves_the_row`), and Android's two marks are gone (#53074), so both lanes
+agree on every one of the 18 cases and no known difference remains.
 `scripts/test/test_counts_agreement.py` holds the differ to these rules, and reads the real fixture's marks as known
 differences.
 

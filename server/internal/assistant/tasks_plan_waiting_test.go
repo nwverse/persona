@@ -207,7 +207,7 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 
 func answerCrossMachineDecision(t *testing.T, e *threadEnv, todoID, recommend, choice, writableChoice, researchChoice string) {
 	t.Helper()
-	if _, _, err := e.s.updateSupervision(t.Context(), todoID, func(supervision *Supervision) bool {
+	if _, _, err := e.s.updateSupervision(t.Context(), todoID, func(supervision *todobook.Supervision) bool {
 		supervision.Supervisor, supervision.State = "m1", todobook.ReviewPending
 		return true
 	}); err != nil {

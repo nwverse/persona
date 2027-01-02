@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	entriesapi "github.com/nwverse/persona/server/internal/assistant/entries"
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,7 +89,19 @@ const (
 
 // entrySources is the ledger's sources on the Service, made at each call: the component holds no state.
 func (s *Service) entrySources() *entrysources.Component {
-	return entrysources.New(&entrySourcesHost{s})
+	var loadTodos func(context.Context) error
+	if s.todoDB() != nil {
+		loadTodos = s.ensureTodosLoaded
+	}
+	return entrysources.New(&entrySourcesHost{s}, entrysources.WithCollaborators(
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		s.entries,
+		s.book,
+		loadTodos,
+		func(ctx context.Context) *supervisionstore.Directory { d := s.supervisors(ctx); return &d },
+		s.directions,
+		func() *convproject.Book { return &s.convProjects },
+	))
 }
 
 // ledgerCardDecisions writes the owner's answers to card ix into the ledger (todo_decisions.go and tools.go call it).
@@ -112,61 +126,28 @@ func (h *entrySourcesHost) Session(ctx context.Context, machine, id string) (pro
 func (h *entrySourcesHost) OwnerMachine(ctx context.Context) string {
 	return h.s.settings(ctx).MachineID
 }
-func (h *entrySourcesHost) Guest(ctx context.Context, machine, session string) (bool, error) {
-	_, guest, err := h.s.guestOf(ctx, machine, session)
-	return guest, err
-}
-func (h *entrySourcesHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }
-func (h *entrySourcesHost) IsLeader(ctx context.Context, conversation string) bool {
-	return h.s.supervisionRoleOf(ctx, conversation).IsLeader()
-}
-func (h *entrySourcesHost) LeaderBoundProject(ctx context.Context, session string) (string, string) {
-	return h.s.leaderBoundProject(ctx, session)
-}
-func (h *entrySourcesHost) ListEntries(ctx context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
-	return h.s.entries().List(ctx, p, personal)
-}
 func (h *entrySourcesHost) RecallMemory(ctx context.Context, session string, entries []proto.AssistantEntry) []proto.AssistantEntry {
 	return h.s.recallMemory(ctx, session, entries).Entries
 }
-func (h *entrySourcesHost) JournalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry) {
-	h.s.journalMemory(ctx, session, role, scene, entries)
-}
 
-// RecallExtensionMemory is recallExtensionMemoryFor (memory_extension_source.go) under the project resolveRecallProject
-// gives, each recalled entry as the proto entry of its id, text and extension.
-func (h *entrySourcesHost) RecallExtensionMemory(ctx context.Context, machine, session, project string, q entrysources.RecallQuery) []proto.AssistantEntry {
-	slug, name := entrysources.ResolveRecallProject(ctx, machine, session, project, q, h.s.resolveRecallProject)
-	var out []proto.AssistantEntry
-	for _, m := range h.s.recallExtensionMemoryFor(ctx, session, q, slug, name) {
-		out = append(out, proto.AssistantEntry{ID: proto.AssistantEntryID(m.ID), Text: m.Text, MemoryExtension: m.Extension})
+// RecallExtensionMemory handles both active keyword queries and legacy tag/channel recalls, journaling delivered entries.
+func (h *entrySourcesHost) RecallExtensionMemory(ctx context.Context, machine, session, project string, q entrysources.RecallQuery) ([]proto.AssistantEntry, string) {
+	var recalled []proto.AssistantEntry
+	var omitted string
+	if q.Query() != "" {
+		recalled, omitted = h.s.recallExtensionMemoryByQuery(ctx, machine, session, project, q)
+	} else {
+		slug, name := entrysources.ResolveRecallProject(ctx, machine, session, project, q, h.s.resolveRecallProject)
+		for _, m := range h.s.recallExtensionMemoryFor(ctx, session, q, slug, name) {
+			recalled = append(recalled, proto.AssistantEntry{ID: proto.AssistantEntryID(m.ID), Text: m.Text, MemoryExtension: m.Extension})
+		}
 	}
-	return out
-}
-
-func (h *entrySourcesHost) RecallExtensionMemoryQuery(ctx context.Context, machine, session, project string, q entrysources.RecallQuery) ([]proto.AssistantEntry, string) {
-	return h.s.recallExtensionMemoryByQuery(ctx, machine, session, project, q)
-}
-
-// CardTodoScope is the card's to-do from the to-do book: the one it names, else the one active in the conversation,
-// loaded from the database first when there is one, and its project, supervisor and direction when the book has it.
-func (h *entrySourcesHost) CardTodoScope(ctx context.Context, todo, machine, session string) (id, project, supervisor, direction string) {
-	s := h.s
-	if todo == "" && machine != "" && session != "" {
-		todo = strings.TrimSpace(s.todos.activeTodoID([2]string{machine, session}))
+	if len(recalled) > 0 {
+		delivered := make([]proto.AssistantEntry, 0, len(recalled))
+		for _, m := range recalled {
+			delivered = append(delivered, proto.AssistantEntry{ID: m.ID, MemoryExtension: m.MemoryExtension})
+		}
+		h.s.journalMemory(ctx, session, "", "recall", delivered)
 	}
-	if todo == "" {
-		return "", "", "", ""
-	}
-	if s.todoDB() != nil {
-		_ = s.ensureTodosLoaded(ctx)
-	}
-	t, ok := s.todoNow(todo)
-	if !ok {
-		return todo, "", "", ""
-	}
-	if t.Supervision != nil {
-		supervisor = t.Supervision.Supervisor
-	}
-	return todo, t.Project, supervisor, t.DirectionID
+	return recalled, omitted
 }

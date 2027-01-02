@@ -29,12 +29,12 @@ var hostileModels = []string{
 // every start, the assistant's included, runs first), the launcher check, and the `/model` line typed into a running
 // Claude Code. The pure Check/ModelCommand halves of this matrix moved to
 // node/agentexec/modelswitch/model_validation_rules_test.go (W10-1b3); this root
-// half keeps the *Node launcherModelCheck integration.
+// half keeps the *Node LauncherModelCheck integration.
 func TestHostileModelIsRefusedEverywhere(t *testing.T) {
 	for _, m := range hostileModels {
 		n, _ := testNode(t)
 		if _, err := n.launcherModelCheck(context.Background(), "claude", m); err == nil {
-			t.Errorf("launcherModelCheck(%q) passed", m)
+			t.Errorf("LauncherModelCheck(%q) passed", m)
 		}
 	}
 }

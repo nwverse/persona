@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -108,7 +110,7 @@ func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	}
 
 	// A's hot exit: the runner's reader stops at its applied cursor, then the adapter hands the protocol state over.
-	cursor, ok := p.RunnerProc().HandOff(runnerHandoverWithin)
+	cursor, ok := p.RunnerProc().HandOff(hosted.RunnerHandoverWithin)
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}
@@ -153,7 +155,7 @@ func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs, _ := stream.(*runnerHostStream)
+	rs, _ := stream.(*hosted.Stream)
 	q, err := codexRunner{agent: runnerRuntimeCodex}.restore(ctx, b, entry, rs)
 	if err != nil {
 		_ = stream.Close()
@@ -244,7 +246,7 @@ func TestCodexVisitorLimitsSurviveHandover(t *testing.T) {
 
 	// Real handover persistence: the adapter blob goes into a generation
 	// snapshot under the data directory and is read back from disk.
-	cursor, ok := p.RunnerProc().HandOff(runnerHandoverWithin)
+	cursor, ok := p.RunnerProc().HandOff(hosted.RunnerHandoverWithin)
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}

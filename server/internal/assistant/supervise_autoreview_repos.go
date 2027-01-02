@@ -2,10 +2,12 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -89,7 +91,7 @@ func (s *Service) verifyReviewRepoWorktree(ctx context.Context, machine, repoRoo
 // collectBoundReviewRepos returns Priority 1 bound repository / workspace paths on
 // run.MachineID, plus lowercased alias names from todo_repositories to prioritize
 // matching depth-1 subdirectories under run.Cwd during Priority 2 discovery.
-func (s *Service) collectBoundReviewRepos(ctx context.Context, t Todo, run AutoReview, parentReal string, key func(string) string) ([]reviewRepoCandidate, map[string]bool) {
+func (s *Service) collectBoundReviewRepos(ctx context.Context, t todobook.Todo, run todobook.AutoReview, parentReal string, key func(string) string) ([]reviewRepoCandidate, map[string]bool) {
 	targetMachine := s.effectiveBoardMachine(run.MachineID)
 	parentKey := key(run.Cwd)
 	seen := map[string]bool{parentKey: true}
@@ -225,7 +227,7 @@ func (s *Service) collectBoundReviewRepos(ctx context.Context, t Todo, run AutoR
 	return out, aliases
 }
 
-func (s *Service) isBoundReviewRepo(ctx context.Context, t Todo, run AutoReview, repoRoot, parentReal string, key func(string) string) bool {
+func (s *Service) isBoundReviewRepo(ctx context.Context, t todobook.Todo, run todobook.AutoReview, repoRoot, parentReal string, key func(string) string) bool {
 	rk := key(repoRoot)
 	if rk == "" {
 		return false
@@ -340,7 +342,7 @@ func (s *Service) probeReviewRepos(ctx context.Context, machine, parentDir, pare
 // repository: Priority 1 checks bound task repositories/workspaces on run.MachineID; Priority 2
 // safely inspects immediate depth-1 child directories under run.Cwd. Pure non-code tasks with
 // no Git repository anywhere return noRepo=true so runAutoReview skips gracefully.
-func (s *Service) resolveAutoReviewRepo(ctx context.Context, t Todo, run AutoReview, worker proto.Session, list []proto.Session) (resolvedReviewRepo, error) {
+func (s *Service) resolveAutoReviewRepo(ctx context.Context, t todobook.Todo, run todobook.AutoReview, worker proto.Session, list []proto.Session) (resolvedReviewRepo, error) {
 	dctx, cancel := context.WithTimeout(ctx, reviewDiscoverTimeout)
 	defer cancel()
 

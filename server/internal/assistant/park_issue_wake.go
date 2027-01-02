@@ -2,10 +2,11 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strconv"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Parks that wait on a GitHub issue (#14050).
@@ -15,35 +16,19 @@ import (
 // such an issue, at most once per deployRecheck, and a closed one ends the park and wakes its supervisor with a review
 // signal, as a terminal PR does. The observation stays on the park's review, so the same park is not woken twice.
 
-// parkIssueURL is the GitHub issue park r waits on, "" when it waits on none.
-func parkIssueURL(r *TaskReview) string {
-	if r == nil || r.Handoff != nil || r.Evidence == nil || r.Evidence.IsScheduledRecheck() ||
-		r.WaitingOn != todobook.ParkExternalEvent && r.WaitingOn != todobook.ParkSomeoneElse {
-		return ""
-	}
-	return todobook.GithubIssueURL(r.Evidence.URL)
-}
-
 // sweepParkIssues reads the issue each open parked task waits on and wakes the supervisor of one whose issue closed.
 func (s *Service) sweepParkIssues(ctx context.Context, now time.Time) {
 	f, ok := s.forge().(issueStateForge)
 	if !ok || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	s.todos.mu.RLock()
-	var tasks []Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && !isAskTodo(t.ID) && parkIssueURL(t.Supervision.Parking()) != "" {
-			tasks = append(tasks, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	tasks := s.book().ParkedIssues()
 	for _, t := range tasks {
 		if ctx.Err() != nil {
 			return
 		}
 		held := t.Supervision.Parking()
-		url := parkIssueURL(held)
+		url := todobook.ParkIssueURL(held)
 		if o := held.ExternalIssue; o != nil && o.URL == url && now.Sub(o.CheckedAt) < deployRecheck || !s.parkReadDue(t.ID+"|park-issue", now) {
 			continue
 		}
@@ -76,26 +61,18 @@ func (s *Service) parkReadDue(key string, now time.Time) bool {
 }
 
 // applyParkIssueState keeps issue url's state on park held of task id, and ends the park once it is closed.
-func (s *Service) applyParkIssueState(ctx context.Context, id string, held *TaskReview, url, state string, now time.Time) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		p := v.Parking()
-		cur, ok := s.todoNow(id)
-		if !ok || !taskOpen(cur) || p == nil || !p.At.Equal(held.At) || parkIssueURL(p) != url {
-			return false
-		}
-		p.ExternalIssue = &externalIssueObservation{URL: url, State: state, CheckedAt: now.UTC()}
-		if state == "closed" {
-			v.State = todobook.ReviewPending
-		}
-		return true
-	})
+func (s *Service) applyParkIssueState(ctx context.Context, id string, held *todobook.TaskReview, url, state string, now time.Time) {
+	out, changed, err := s.book().ObserveParkIssue(ctx, id, held.At, url, state, now, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.logf("task %s: parked issue %s: %v", id, url, err)
 		return
 	}
-	if changed && v.State == todobook.ReviewPending {
+	if changed && out.Ledger().State == todobook.ReviewPending {
+		v := out.Ledger()
 		s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true,
 			Detail: "The issue this park waits on is closed: " + url + ". Reassess the task against its criteria."})
 	}

@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/update"
 	"testing"
 	"time"
 
@@ -12,8 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // assertReadonlyUnsupported asserts err is the coded read-only fail-closed refusal
@@ -58,7 +58,7 @@ func (c *cardLocks) waiting(id string) int {
 
 // triageOne is triage reporting only whether it changed the item.
 func (s *Service) triageOne(ctx context.Context, it *record.InboxItem) bool {
-	return s.triage(ctx, s.inboxRef(it)) != nil
+	return s.inbox.triage.One(ctx, s.inboxRef(it)) != nil
 }
 
 // replyInbox is replyInboxFrom from the app with a derived send id.

@@ -62,7 +62,7 @@ func (drivers engineRegistry) optional(kind string) bool {
 	return !builtin
 }
 
-func (drivers engineRegistry) checkAvailable(kinds ...string) error {
+func (drivers engineRegistry) CheckAvailable(kinds ...string) error {
 	for _, kind := range kinds {
 		if !drivers.optional(kind) {
 			continue
@@ -141,7 +141,7 @@ func (n *Node) engineLocked() string {
 	return cmp.Or(n.eng.name, proto.EngineHerdr)
 }
 
-// engineChoice is the set in use: what engine.use said, herdr alone before it.
+// EngineChoice is the set in use: what engine.use said, herdr alone before it.
 func (n *Node) engineChoice() proto.EngineChoice {
 	n.eng.mu.Lock()
 	defer n.eng.mu.Unlock()
@@ -268,7 +268,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	// hub_features. Keep that choice even if the previous connection's switch is off, so the current handoff can
 	// restore its extra hosts while retaining its core hosts.
 	if !n.sessionListingPending.Load() {
-		if err := engineDrivers.checkAvailable(c.Hosts...); err != nil {
+		if err := engineDrivers.CheckAvailable(c.Hosts...); err != nil {
 			n.eng.use.Unlock()
 			return err
 		}
@@ -320,8 +320,8 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.engLists.Add(1)
 	go func() {
 		defer n.engLists.Done()
-		list, incomplete := n.sessionListWithCompleteness(rpc.ConnContext(ctx), true)
-		n.publishGen(list, gen, incomplete)
+		list, incomplete := n.listing().Snapshot(rpc.ConnContext(ctx), true)
+		n.publisher().PublishGen(list, gen, incomplete)
 	}()
 	return nil
 }
@@ -486,8 +486,8 @@ const (
 	engineUnavailable       = "unavailable"
 	engineStartFailed       = "start_failed"
 	engineResumeUnavailable = "resume_unavailable"
-	engineNotEnabled        = "not_enabled"
-	engineNone              = "none"
+
+	engineNone = "none"
 )
 
 // extraProbes reads the current switch again for each probe.

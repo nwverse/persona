@@ -132,7 +132,7 @@ func allow() proto.Resolution {
 // or a store without prepared approvals, keeps the card in memory only.
 func TestPersistSavesTheCardsOccurrence(t *testing.T) {
 	h, st := storedHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	ix, d := sendCard(t, "ix1", created, created.Add(time.Hour))
 	saved, ok := c.Persist(context.Background(), ix, approvalops.Operation{Durable: d})
@@ -158,7 +158,7 @@ func TestPersistSavesTheCardsOccurrence(t *testing.T) {
 		t.Fatal("a family without an executor was saved")
 	}
 	plain := newFakeHost(t)
-	if _, ok := New(plain).Persist(context.Background(), ix, approvalops.Operation{Durable: d}); ok {
+	if _, ok := newTestComponent(plain).Persist(context.Background(), ix, approvalops.Operation{Durable: d}); ok {
 		t.Fatal("saved on a store without prepared approvals")
 	}
 }
@@ -166,7 +166,7 @@ func TestPersistSavesTheCardsOccurrence(t *testing.T) {
 // A claim runs an answer once: the second claim is no longer claimable, and a row an execution began is uncertain.
 func TestClaimRunsAnAnswerOnce(t *testing.T) {
 	h, st := storedHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	created := time.Now().UTC()
 	ix, d := sendCard(t, "ix1", created, created.Add(time.Hour))
 	if err := c.Claim(context.Background(), ix, nil); err != nil {
@@ -218,7 +218,7 @@ func TestTerminalState(t *testing.T) {
 // told, and an execution this manager still runs is left alone.
 func TestReconcileInterruptedFailsClosed(t *testing.T) {
 	h, st := storedHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	for _, id := range []string{"gone", "live"} {
 		_, d := sendCard(t, id, created, created.Add(time.Hour))
@@ -228,7 +228,7 @@ func TestReconcileInterruptedFailsClosed(t *testing.T) {
 		}
 		st.rows[id] = preparedRow{state: db.PreparedApprovalExecuting, createdAt: created, envelope: env}
 	}
-	h.live["live"] = created
+	h.markLivePrepared("live", created)
 	c.ReconcileInterrupted(context.Background())
 	if got := st.rows["gone"].state; got != db.PreparedApprovalFailed {
 		t.Fatalf("interrupted row %q, want failed", got)
@@ -246,7 +246,7 @@ func TestReconcileInterruptedFailsClosed(t *testing.T) {
 // past the call's own wait gets the waiting window from its creation; a row that already ran or ended does not.
 func TestRestoreLocked(t *testing.T) {
 	h, st := storedHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	ix, d := sendCard(t, "ix1", created, created.Add(time.Hour))
@@ -320,7 +320,7 @@ func TestRestoreLocked(t *testing.T) {
 // A card that cannot come back ends in its row, its history and, once the call stopped waiting, its journal.
 func TestFinalizeUnrestoredEndsTheCard(t *testing.T) {
 	h, st := storedHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	ctx := context.Background()
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	ix, d := sendCard(t, "ix1", created, created.Add(-time.Minute))
@@ -348,7 +348,7 @@ func TestFinalizeUnrestoredEndsTheCard(t *testing.T) {
 // never durable.
 func TestAssistantSettingNeedsTheOwnersYes(t *testing.T) {
 	h := newFakeHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	call := assistantwire.ToolCall{MachineID: "m1", SessionID: "s1"}
 	card := proto.Interaction{ID: "ix1", CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 	if BuildAssistantSetting(call, "persona_settings", "set", "k", json.RawMessage(`1`), i18n.Lang("en"), "p", "dg", true, false, card, "", "", "") != nil {
@@ -376,7 +376,7 @@ func TestAssistantSettingNeedsTheOwnersYes(t *testing.T) {
 func TestHubSettingGoesToTheHub(t *testing.T) {
 	h := newFakeHost(t)
 	h.hubKeeps = true
-	c := New(h)
+	c := newTestComponent(h)
 	d := BuildHubSetting(proto.Interaction{ID: "ix1", MachineID: "m1", SessionID: "s1"}, "", "", "")
 	if d == nil || d.ToolName() != "persona_settings" {
 		t.Fatalf("descriptor %+v", d)
@@ -399,7 +399,7 @@ func TestHubSettingGoesToTheHub(t *testing.T) {
 
 func TestRestoreLockedUsesDBNowUnderManagerPostgresClockSkew(t *testing.T) {
 	h := newFakeHost(t)
-	c := New(h)
+	c := newTestComponent(h)
 	now := time.Now().UTC()
 	created := now.Add(-time.Minute)
 	goDeadline := now.Add(15 * time.Minute)
@@ -540,7 +540,7 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 		st := &clockedLifecycleStore{preparedStore: newPreparedStore(), dbNow: pgNow}
 		h.SetStore(st)
 		h.journal = true
-		c := New(h)
+		c := newTestComponent(h)
 
 		// readPreparedApprovalWithClock captures non-zero DBNow from GetPreparedApprovalLifecycle.
 		ixLive, envLive := makeRow(t, "ix_lc_live")
@@ -607,7 +607,7 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 	t.Run("plain-store-fallback-zero-dbnow", func(t *testing.T) {
 		h, st := storedHost(t)
 		h.journal = true
-		c := New(h)
+		c := newTestComponent(h)
 
 		ixLive, envLive := makeRow(t, "ix_plain_live")
 		st.rows[ixLive.ID] = preparedRow{state: db.PreparedApprovalPending, createdAt: created, expiresAt: goDeadline, envelope: envLive}
@@ -646,24 +646,14 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 	})
 }
 
-type drUncertainJournalHost struct {
-	*fakeHost
+type drJournalSteps struct {
+	JournalSteps
 	onFinish func(context.Context, proto.Interaction, string, string, bool)
 }
 
-func (h *drUncertainJournalHost) Journal() (JournalSteps, JournalPort) {
-	return &drJournalSteps{h: h}, nil
-}
-
-type drJournalSteps struct {
-	JournalSteps
-	h *drUncertainJournalHost
-}
-
 func (s *drJournalSteps) Finished(jp JournalPort, ctx context.Context, ix proto.Interaction, status, text string, finalized bool) JournalEntry {
-	s.h.fakeHost.Journal()
-	if s.h.onFinish != nil {
-		s.h.onFinish(ctx, ix, status, text, finalized)
+	if s.onFinish != nil {
+		s.onFinish(ctx, ix, status, text, finalized)
 	}
 	return JournalEntry{}
 }
@@ -734,13 +724,12 @@ func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 		FakeBase:  baseHost.FakeBase,
 		delivered: make(chan JournalEntry, 4),
 	}
-	host := &drUncertainJournalHost{
-		fakeHost: baseHost,
+	baseHost.journalSteps = &drJournalSteps{
 		onFinish: func(fCtx context.Context, fix proto.Interaction, status, text string, finalized bool) {
 			flow.Finished(port, fCtx, fix, status, text, finalized)
 		},
 	}
-	c := New(host)
+	c := newTestComponent(baseHost)
 	port.reconcile = func(rCtx context.Context) { c.ReconcileInterrupted(rCtx) }
 	port.retainDurable = func(rCtx context.Context, entry JournalEntry) (bool, error) {
 		return c.retainWaitingWithAbort(rCtx, entry, func() bool { return false }, nil)
@@ -766,16 +755,16 @@ func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 	if got := st.rows[ix.ID].state; got != db.PreparedApprovalUncertain {
 		t.Fatalf("prepared_approvals state mutated to %q, want uncertain", got)
 	}
-	if !slices.ContainsFunc(host.asked, func(asked string) bool {
+	if !slices.ContainsFunc(baseHost.asked, func(asked string) bool {
 		return strings.HasPrefix(asked, "end "+ix.ID+" failed by ")
 	}) {
-		t.Fatalf("expected interaction end as failed, asked=%q", host.asked)
+		t.Fatalf("expected interaction end as failed, asked=%q", baseHost.asked)
 	}
 
 	// Mismatched occurrence (different CreatedAt under same ID) must NOT be misclassified.
 	baseHost2, st2 := storedHost(t)
 	st2.rows[ix.ID] = preparedRow{state: db.PreparedApprovalUncertain, createdAt: created.Add(-time.Hour), expiresAt: expires, envelope: env}
-	c2 := New(baseHost2)
+	c2 := newTestComponent(baseHost2)
 	keep, err := c2.retainWaitingWithAbort(ctx, JournalEntry{
 		ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, CreatedAt: created.Add(time.Minute),
 	}, func() bool { return false }, nil)

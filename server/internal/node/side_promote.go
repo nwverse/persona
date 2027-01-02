@@ -44,15 +44,13 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 			return nil, sessionexec.Refusal("aside_unsupported", "That conversation is not a side question", nil)
 		}
 		n.forgetCacheWarm(id)
-		n.cancelAssistantRecovery(id)
-		n.mu.Lock()
-		p, busy := n.takeUnlessTurningLocked(id)
-		n.mu.Unlock()
+		n.seat().CancelRecovery(id)
+		p, busy := n.seat().TakeUnlessTurning(id, nil)
 		if busy { // a message went in since the look above
 			return nil, sessionexec.Refusal("conversation_busy", "Wait for the side question to finish before continuing as a regular conversation", nil)
 		}
 		if p != nil {
-			if stopAndWait([]*nodeassistant.Process{p}) != 0 {
+			if nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait) != 0 {
 				return nil, sessionexec.Refusal("conversation_busy", "The side question process is still stopping", nil)
 			}
 		}

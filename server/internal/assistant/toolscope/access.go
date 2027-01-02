@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -80,9 +81,9 @@ func (a Access) live(ctx context.Context, machine, session string, depth int) *a
 		return nil
 	}
 	if g.A2ATaskID != "" {
-		st, ok := a.store.(interface {
-			A2AGet(context.Context, string) (*db.A2ARow, error)
-		})
+		st, ok := a2astore.Resolve[interface {
+			A2AGet(context.Context, string) (*a2astore.A2ARow, error)
+		}](a.store)
 		if !ok || row.A2ATaskID != string(g.A2ATaskID) {
 			return nil
 		}

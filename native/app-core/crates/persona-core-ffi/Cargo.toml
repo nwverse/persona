@@ -12,11 +12,14 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["chat-search", "link-routing", "session-search", "tool-names"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay"]
+frame-replay = ["persona-core-domain/frame-replay"]
+chat-replay = ["persona-core-domain/chat-replay"]
 chat-search = ["persona-core-domain/chat-search"]
 link-routing = ["persona-core-domain/link-routing"]
 session-search = ["persona-core-domain/session-search"]
 tool-names = ["persona-core-domain/tool-names"]
+agent-bots = ["persona-core-domain/agent-bots"]
 test-support = ["persona-core-runtime/test-support"]
 # Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
 android-attribution = ["persona-core-runtime/android-attribution"]

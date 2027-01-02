@@ -60,7 +60,7 @@ func TestInboxGroupModelReopensDoneDMAtOrAboveCountCap(t *testing.T) {
 				t.Fatalf("reopened event %+v", done)
 			}
 			kinds := chainKinds(done)
-			if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+			if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 				t.Fatalf("chain %v", kinds)
 			}
 			if len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -100,7 +100,7 @@ func TestInboxGroupDMFallbackNewReopensDoneAtCountCap(t *testing.T) {
 		t.Fatalf("reopened event %+v", done)
 	}
 	kinds := chainKinds(done)
-	if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+	if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 		t.Fatalf("chain %v", kinds)
 	}
 	if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -147,7 +147,7 @@ func TestInboxGroupDMFallbackReopensDoneAtAndAboveCountCap(t *testing.T) {
 			if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
 				t.Fatalf("fallback touched another event: open = %+v, items = %v", open, h.Service.inbox.look().Items())
 			}
-			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 				t.Fatalf("done event chain = %v", kinds)
 			}
 		})

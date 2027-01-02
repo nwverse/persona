@@ -18,13 +18,13 @@ import (
 
 type Host struct {
 	runner codereview.RunnerHost
-	update func(context.Context, string, func(book.Todo) bool, func(*book.Supervision) bool, ...db.TodoSupervisionGuard) (book.Supervision, bool, error)
+	write  func(context.Context, string, book.ReviewSlotWrite) (bool, error)
 	link   func(context.Context, string, string, string, string, string, string) error
 	signal func(supervisequeue.Signal)
 }
 
-func NewHost(update func(context.Context, string, func(book.Todo) bool, func(*book.Supervision) bool, ...db.TodoSupervisionGuard) (book.Supervision, bool, error), link func(context.Context, string, string, string, string, string, string) error, signal func(supervisequeue.Signal), runner codereview.RunnerHost) Host {
-	return Host{runner: runner, update: update, link: link, signal: signal}
+func NewHost(write func(context.Context, string, book.ReviewSlotWrite) (bool, error), link func(context.Context, string, string, string, string, string, string) error, signal func(supervisequeue.Signal), runner codereview.RunnerHost) Host {
+	return Host{runner: runner, write: write, link: link, signal: signal}
 }
 
 type Ref struct{ parent, id, machine, session string }
@@ -47,24 +47,10 @@ func Find(rows map[string]book.Todo, machine, session string) (Ref, bool) {
 	return Ref{}, false
 }
 
-func Validate(t book.Todo) error {
-	if t.DoneAt != nil || t.Cancelled() {
-		return db.ErrTodoCompleted
-	}
-	return t.Supervision.CanReview()
-}
-
 func (h Host) Reserve(ctx context.Context, ref Ref, now time.Time) error {
-	var why error
-	_, ok, err := h.update(ctx, ref.parent, func(t book.Todo) bool {
-		why = Validate(t)
-		return why == nil
-	}, func(v *book.Supervision) bool {
-		v.ReviewSlots = append(v.ReviewSlots, book.ManualReviewSlot{ID: ref.id, State: "running", StartedAt: now})
-		return true
-	})
+	ok, err := h.write(ctx, ref.parent, book.ReserveReviewSlot(ref.id, now))
 	if !ok {
-		return cmp.Or(err, why, db.ErrTodoSupervisionChanged)
+		return cmp.Or(err, db.ErrTodoSupervisionChanged)
 	}
 	return err
 }
@@ -73,25 +59,9 @@ func (h Host) Bind(ctx context.Context, ref Ref, cwd, agent string) error {
 	if ref.session == "" || ref.machine == "" {
 		return errors.New("reviewer did not start")
 	}
-	var conflict error
-	_, ok, err := h.update(ctx, ref.parent, func(t book.Todo) bool {
-		for _, a := range t.Agents {
-			if a.SessionID == ref.session {
-				conflict = errExistingSession
-				return false
-			}
-		}
-		return t.DoneAt == nil
-	}, func(v *book.Supervision) bool {
-		slot := v.RunningReview(ref.id)
-		if slot == nil || slot.SessionID != "" {
-			return false
-		}
-		slot.MachineID, slot.SessionID = ref.machine, ref.session
-		return true
-	})
+	ok, err := h.write(ctx, ref.parent, book.BindReviewSlot(ref.id, ref.machine, ref.session))
 	if err != nil || !ok {
-		return cmp.Or(conflict, err, errors.New("review requires a new independent session on an open task"))
+		return cmp.Or(err, errors.New("review requires a new independent session on an open task"))
 	}
 	return h.link(ctx, ref.parent, ref.machine, ref.session, cwd, agent, book.ManualVia+ref.id)
 }
@@ -100,21 +70,11 @@ func (h Host) Record(ctx context.Context, ref Ref, kind, text string, evidence [
 	if runes := []rune(text); len(runes) > 4000 {
 		text = string(runes[:4000])
 	}
-	_, changed, err := h.update(ctx, ref.parent, func(t book.Todo) bool { return t.DoneAt == nil }, func(v *book.Supervision) bool {
-		slot := v.RunningReview(ref.id)
-		if slot == nil || !failed && (ref.session == "" || slot.MachineID != ref.machine || slot.SessionID != ref.session) {
-			return false
-		}
-		switch {
-		case failed:
-			slot.State, slot.EndedAt, slot.Report = "failed", now, text
-		case kind == supervisequeue.UpReportDone:
-			slot.Finish(text, now)
-		default:
-			slot.Report = text
-		}
-		return true
-	})
+	write := book.ReportReviewSlot(ref.id, ref.machine, ref.session, text, kind == supervisequeue.UpReportDone, now)
+	if failed {
+		write = book.FailReviewSlot(ref.id, text, now)
+	}
+	changed, err := h.write(ctx, ref.parent, write)
 	if err == nil && changed {
 		h.signal(supervisequeue.Signal{Todo: ref.parent, Kind: supervisequeue.SigReport, Key: book.ManualVia + ref.id + ":" + now.Format(time.RFC3339Nano), At: now, LatestReportAt: now, Machine: ref.machine, Session: ref.session, Report: kind, Detail: "Independent review: " + text, Evidence: evidence})
 		if failed && ref.session != "" {
@@ -222,17 +182,11 @@ func (h Host) Reconcile(ctx context.Context, t book.Todo, now time.Time, startWa
 		return fail("The reviewer stayed offline")
 	}
 	if offline == slot.OfflineSince.IsZero() {
-		_, _, err := h.update(ctx, t.ID, func(t book.Todo) bool { return t.DoneAt == nil }, func(v *book.Supervision) bool {
-			current := v.RunningReview(slot.ID)
-			if current == nil || current.OfflineSince != slot.OfflineSince {
-				return false
-			}
-			current.OfflineSince = time.Time{}
-			if offline {
-				current.OfflineSince = now
-			}
-			return true
-		})
+		since := time.Time{}
+		if offline {
+			since = now
+		}
+		_, err := h.write(ctx, t.ID, book.MarkReviewSlotOffline(slot.ID, slot.OfflineSince, since))
 		if err != nil {
 			return err
 		}

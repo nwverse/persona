@@ -1,9 +1,10 @@
 package assistant
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 )
 
 func TestFollowHandoffIsOffByDefault(t *testing.T) {

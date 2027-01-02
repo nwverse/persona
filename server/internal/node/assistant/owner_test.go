@@ -8,6 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"pgregory.net/rapid"
@@ -55,7 +58,7 @@ func TestForgetProcGoesByIdentity(t *testing.T) {
 // A spare that becomes a conversation's is known as an assistant's at every moment. Run with -race.
 func TestAdoptedSpareIsKnownAtEveryMoment(t *testing.T) {
 	var o Owner
-	start := agentexec.ProcessStart{ID: "spare", Agent: "dsh", Launcher: "dsh", Cmd: &exec.Cmd{Process: &os.Process{Pid: 7100}}}
+	start := agentexec.ProcessStart{ID: "spare", Agent: "dsh", Launcher: "dsh", Born: time.Now(), Cmd: &exec.Cmd{Process: &os.Process{Pid: 7100}}}
 	o.KeepSpare(newProcess(start))
 	done := make(chan struct{})
 	var readers sync.WaitGroup
@@ -75,7 +78,8 @@ func TestAdoptedSpareIsKnownAtEveryMoment(t *testing.T) {
 		})
 	}
 	for range 500 {
-		o.AdoptSpare()
+		seat := Seat{owner: &o}
+		seat.AdoptSpare(o.Spare(), false, agentexec.SpareNeed{Launcher: "dsh"}, modelswitch.Execution{})
 		if o.Session("spare") == nil {
 			t.Fatal("the spare was not adopted")
 		}

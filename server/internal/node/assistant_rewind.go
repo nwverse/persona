@@ -5,15 +5,17 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -60,7 +62,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 		}
 	}
 	supported := h.Facts().Hello().Caps.Rewind
-	if err := o.request().CheckRuntime(s, true, supported, strings.Contains(id, subagentSep), n.runtimes.Compacting(id)); err != nil {
+	if err := o.request().CheckRuntime(s, true, supported, strings.Contains(id, stream.SubagentSep), n.runtimes.Compacting(id)); err != nil {
 		return nil, err
 	}
 	var st record.View
@@ -129,7 +131,7 @@ func (n *Node) FreshClaudeVersion(ctx context.Context) string {
 }
 
 func (n *Node) RewindDirectory(f *transcript.File) string {
-	return n.assistantDirOfProject(filepath.Base(filepath.Dir(f.Where())))
+	return sessionexec.AssistantProjectOf(n.home, filepath.Base(filepath.Dir(f.Where())))
 }
 
 // ResetRewindContext makes the next input carry a full snapshot. Only
@@ -138,9 +140,7 @@ func (n *Node) ResetRewindContext(id string, clearWarm bool) {
 	if clearWarm {
 		n.forgetCacheWarm(id)
 	}
-	n.mu.Lock()
-	delete(n.ctxSent, id)
-	n.mu.Unlock()
+	n.processes.ForgetTurnContext(id)
 }
 
 func (c claudeCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
@@ -150,7 +150,7 @@ func (c claudeCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts)
 	if err != nil {
 		return nil, err
 	}
-	mu := n.pushLock(id)
+	mu := n.output().Lock(id)
 	mu.Lock()
 	f, span, ok := cut.Apply()
 	if ok {
@@ -172,7 +172,7 @@ func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *nod
 		n.transcriptMetaCache.Metas().Delete(original)
 		n.localTranscripts.Files().Delete(id)
 		n.mu.Unlock()
-		forgetOfflineScan()
+		sessionlist.ForgetOfflineScan()
 	}
 	return spawnRound{anchor: anchor, rewind: anchor != ""}, fresh, backup, original, err
 }
@@ -186,15 +186,11 @@ func (n *Node) restorePendingRewindReset(id, origPath, backupPath string) {
 	}
 }
 
-func (n *Node) applyPersistedRewind(id string, f *transcript.File) {
+func (n *Node) ApplyPersistedRewind(id string, f *transcript.File) {
 	if nodeassistant.ApplyPersistedRewind(n.state, id, f) {
 		path := f.Where()
 		n.mu.Lock()
-		m := n.transcriptMetaCache.Metas().Value(path)
-		m.rewound = f.RewoundLines()
-		m.mtime = time.Time{}
-		m.readAt = time.Time{}
-		n.transcriptMetaCache.Metas().Put(path, m)
+		n.metadata().RewindLocked(path, f)
 		n.mu.Unlock()
 	}
 }
@@ -231,7 +227,7 @@ func (c claudeCLI) rewindsRow(s *proto.Session, st record.View, pass *listRound)
 	if version == "" {
 		if path := n.transcriptPathIn(id, pass); path != "" {
 			n.mu.Lock()
-			version = n.transcriptMetaCache.Metas().Value(path).version
+			version = n.transcriptMetaCache.Metas().Value(path).Tail().Version
 			n.mu.Unlock()
 		}
 	}
@@ -293,7 +289,7 @@ func (n *Node) persistedRewindLines(path string) []string {
 	if !ok || !st.HasRewound() {
 		return nil
 	}
-	f, err := n.transcriptFile(id)
+	f, err := n.files().Load(id)
 	if err != nil {
 		return nil
 	}
@@ -340,11 +336,11 @@ func (n *Node) previewRewind(ctx context.Context, id, target string) (assistantw
 	if planner == nil {
 		return assistantwire.RewindPreview{}, rewindError(rewindUnsupported, "This conversation does not support rewinding to this point.")
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return assistantwire.RewindPreview{}, rewindError(rewindNothing, "There is no message to rewind to.")
 	}
-	n.refresh(id, f) // the lines it reads are pushed, not lost to the clients watching
+	n.output().Refresh(id, f) // the lines it reads are pushed, not lost to the clients watching
 	p := n.processes.Session(id)
 	return nodeassistant.RewindTo(target, "", 0, nil).Preview(f, p, p != nil && p.Alive() && n.RewindActivity(p))
 }

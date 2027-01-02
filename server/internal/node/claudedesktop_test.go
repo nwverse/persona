@@ -12,6 +12,8 @@ import (
 	"time"
 
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -225,7 +227,7 @@ func TestDesktopSessionsHaveACountOfTheirOwn(t *testing.T) {
 	os.WriteFile(run, []byte(`{"type":"user","uuid":"u1","timestamp":"2026-11-05T07:31:12Z","cwd":"/src/app","entrypoint":"claude-desktop-3p","message":{"role":"user","content":"[bot run] summarize"}}`+"\n"+strings.Repeat(" ", 4096)+"\n"), 0o600)
 	writeDesktopEntry(t, third, "platform", platform, false, nil, "")
 	n.listPolicy.SetFilters([]proto.AgentFilter{{Extension: "bot", ID: "bot", Agents: []string{"claude"}, FirstMessagePrefixes: []string{"[bot run]"}}})
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	desktop, others := 0, 0
 	listed := map[string]bool{}
 	for _, s := range n.scanOffline() {
@@ -306,7 +308,7 @@ func TestDesktopSidebarOfHundredsIsListedWhole(t *testing.T) {
 	const sidebar = 250
 	for i := 0; i < sidebar; i++ {
 		id := fmt.Sprintf("dddddddd-0000-4000-8000-%012d", i)
-		writeEntrypointTranscript(t, dir, id, "claude-desktop", offlineWindow+time.Duration(i+1)*time.Hour)
+		writeEntrypointTranscript(t, dir, id, "claude-desktop", sessionexec.OfflineWindow+time.Duration(i+1)*time.Hour)
 		writeDesktopEntry(t, first, fmt.Sprintf("d%d", i), id, false, nil, "")
 	}
 	listed := 0

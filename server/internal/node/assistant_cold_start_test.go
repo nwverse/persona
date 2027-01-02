@@ -87,7 +87,7 @@ fi
 `
 	// The new profile's sign-in check runs claude auth status as an assistant (#14458): answer it before counting starts.
 	replaceFakeClaude(t, fakeCLIAuthStatus+prefix+fakeCLI)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: text, mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: text, mode: "acceptEdits", effort: "high", input: nodeassistant.NewSendInput(nil, tries)}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 			}
 			// As in testAssistantColdStartControlTimeoutRetries: the sign-in check is no start.
 			replaceFakeClaude(t, fakeCLIAuthStatus+script)
-			_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
+			_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", input: nodeassistant.NewSendInput(nil, tries)}, cliExec())
 			var re *rpc.Error
 			if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
 				t.Fatalf("error = %v", err)
@@ -176,7 +176,7 @@ func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 		replaceFakeClaude(t, script)
 
 		cwd := t.TempDir()
-		_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
+		_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", input: nodeassistant.NewSendInput(nil, tries)}, cliExec())
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
 			t.Fatalf("error = %v", err)

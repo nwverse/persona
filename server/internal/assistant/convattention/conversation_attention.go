@@ -14,10 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// A silent supervision round can change unread state on main. A silent reaction
-// can do so on any assistant chat. Both keep the full audit transcript intact.
+// A silent supervision or safely folded background round can change unread state
+// on main and on tracked assistant chats. A silent reaction can also suppress
+// push mirrors on tracked assistant chats. Both keep the full audit transcript intact.
 const (
-	conversationAttentionKey = "assistant.conversation_attention.v2"
+	conversationAttentionKey     = "assistant.conversation_attention.v3"
+	conversationAttentionPrevKey = "assistant.conversation_attention.v2"
 	// ScanPages is how many pages of the conversation's tail a scan reads at most before it fails open; the root's
 	// owner result history reads its tail as far (supervise_owner_result.go).
 	ScanPages = 4
@@ -26,7 +28,8 @@ const (
 type conversationAttentionEntry struct {
 	Rev    int64 `json:"rev"`
 	Silent bool  `json:"silent"`
-	// Track is a candidate hint only. Reaction requires proof at exactly Rev.
+	// Track is a candidate hint only (persisted under track_reactions for rolling-upgrade compatibility).
+	// Silent and Reaction each still require transcript proof at exactly Rev.
 	Track      bool      `json:"track_reactions,omitempty"`
 	Reaction   bool      `json:"reaction,omitempty"`
 	HasVisible bool      `json:"has_visible,omitempty"`
@@ -94,14 +97,39 @@ func (c *Component) loadConversationAttentionLocked(ctx context.Context) bool {
 	}
 	var loaded map[string]conversationAttentionEntry
 	if st := c.host.Store(); st != nil {
-		if _, err := st.Setting(ctx, conversationAttentionKey, &loaded); err != nil {
+		ok, err := st.Setting(ctx, conversationAttentionKey, &loaded)
+		if err != nil {
 			c.host.Logf("load conversation attention: %v", err)
 			return false
+		}
+		if !ok {
+			var prev map[string]conversationAttentionEntry
+			prevOK, err := st.Setting(ctx, conversationAttentionPrevKey, &prev)
+			if err != nil {
+				c.host.Logf("load prior conversation attention: %v", err)
+				return false
+			}
+			if prevOK {
+				// Preserve only Track hints from v2; drop cached revision verdicts so
+				// every conversation is re-classified under the updated silent-round gate.
+				loaded = carryTrackedHints(prev)
+			}
 		}
 	}
 	b.entries = normalizeConversationAttentionEntries(loaded)
 	b.loaded = true
 	return true
+}
+
+func carryTrackedHints(prev map[string]conversationAttentionEntry) map[string]conversationAttentionEntry {
+	normalized := normalizeConversationAttentionEntries(prev)
+	out := make(map[string]conversationAttentionEntry)
+	for k, e := range normalized {
+		if e.Track {
+			out[k] = conversationAttentionEntry{Track: true}
+		}
+	}
+	return out
 }
 
 func (c *Component) conversationAttentionCached(machine, session string, rev int64) (conversationAttentionEntry, bool) {
@@ -311,7 +339,7 @@ func (c *Component) runConversationAttention(key string) {
 }
 
 // Candidate is whether a row's fields leave it to the cached verdict: the assistant's finished turn, unread or idle,
-// not starting and with no card waiting. The inventory applies the verdict (Apply) to such a main conversation's row.
+// not starting and with no card waiting. The inventory applies the verdict (Apply) to main and tracked assistant rows.
 func Candidate(assistant bool, status, state string, starting bool, pending int) bool {
 	return assistant && status == proto.StatusDone && !starting &&
 		(state == proto.StateUnread || state == proto.StateIdle) && pending == 0
@@ -320,15 +348,26 @@ func Candidate(assistant bool, status, state string, starting bool, pending int)
 // Apply reads only the classification already computed by the scans Refresh starts. It never invokes the transcript
 // scanner on the inventory's hot path; a cache miss stays unread rather than guessing.
 func (c *Component) Apply(row *proto.Session, mainSession, mainMachine string) {
-	entry, ok := c.conversationAttentionCached(row.MachineID, row.SessionID, row.Rev)
-	if (row.SessionID != mainSession || row.MachineID != mainMachine) && (!ok || !entry.Reaction || !row.Assistant || row.PendingInteractions != 0) {
+	isMain := row.SessionID == mainSession && row.MachineID == mainMachine
+	if !isMain && (!row.Assistant || !c.tracksReaction(row.MachineID, row.SessionID)) {
 		return
 	}
+	entry, ok := c.conversationAttentionCached(row.MachineID, row.SessionID, row.Rev)
 	unseen := entry.HasVisible && (entry.VisibleAt.IsZero() || !fleetstate.SeenFinishedTurn(entry.VisibleAt, row.SeenAt))
 	if row.UnseenResult {
-		// A nonblocking card can outlive a silent supervision round. Wait for
-		// the existing revision scan before adding a second mark to its row.
-		row.UnseenResult = ok && !entry.Failed && unseen
+		// A nonblocking card can outlive a silent supervision or folded background round.
+		// Main waits for the revision scan before adding a second mark; tracked non-main
+		// rows fail open on cache miss or failed scan so a real unseen result is never lost.
+		if isMain {
+			row.UnseenResult = ok && !entry.Failed && unseen
+			return
+		}
+		if ok && !entry.Failed && entry.Silent {
+			row.UnseenResult = unseen
+		}
+		return
+	}
+	if !isMain && row.PendingInteractions != 0 {
 		return
 	}
 	if !ok || !entry.Silent {
@@ -339,6 +378,47 @@ func (c *Component) Apply(row *proto.Session, mainSession, mainMachine string) {
 		return
 	}
 	row.State = proto.StateIdle
+	if row.Work != nil {
+		row.Work.JustFinished = false
+	}
+}
+
+// TrackBackgroundSource registers an assistant conversation for on-demand tail scans
+// when a manager-initiated background or supervision turn is sent to it. Ordinary
+// owner-only assistant chats and owner-protected sends are never tracked and incur
+// zero transcript reads.
+func (c *Component) TrackBackgroundSource(ctx context.Context, machine, session, roundKind string, source *proto.MessageSource) {
+	if machine == "" || session == "" {
+		return
+	}
+	if source != nil && (source.OwnerQuoted || source.OwnerSubscribed) {
+		return
+	}
+	if roundKind == "" && !trackableBackgroundSource(source) {
+		return
+	}
+	c.TrackReaction(ctx, machine, session)
+}
+
+func trackableBackgroundSource(source *proto.MessageSource) bool {
+	if source == nil || source.OwnerQuoted || source.OwnerSubscribed {
+		return false
+	}
+	switch source.Kind {
+	case proto.SourceSupervision, proto.SourceConversation, proto.SourcePatrol, proto.SourceFollowup,
+		proto.SourceScheduledTask, proto.SourceNotice, proto.SourceExtension, proto.SourceReaction:
+		return true
+	}
+	return false
+}
+
+// TrackBackground registers an assistant conversation for on-demand silent-round
+// tail scans without scanning unrelated assistant conversations at startup.
+func (c *Component) TrackBackground(ctx context.Context, machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	c.TrackReaction(ctx, machine, session)
 }
 
 // TrackReaction lets the inventory schedule its existing tail scan on an

@@ -55,7 +55,7 @@ func (s *Service) ViewWake(seq uint64) {
 	if !ok {
 		return
 	}
-	ids := s.todos.aroundIDs(due) // the due ones too, so one that is gone is dropped
+	ids := s.book().AroundIDs(due) // the due ones too, so one that is gone is dropped
 	if s.todoViewsCheck(gen, writes, ids, now) != nil {
 		s.viewBook.Arm(s)
 	}
@@ -86,9 +86,9 @@ func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[st
 		return revision.NewListedClass(c, fp, at)
 	})
 	if len(moves) > 0 {
-		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, ids, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
+		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, ids, p.err != nil, p.taskListErr != nil, s.book().WindowEnabled())
 	}
-	return s.viewBook.CommitPartial(s, &s.revision, gen, writes, listed, next, ids, taskview.SkippedHistorical(p.facts, p.historical), p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
+	return s.viewBook.CommitPartial(s, &s.revision, gen, writes, listed, next, ids, taskview.SkippedHistorical(p.facts, p.historical), p.err != nil, p.taskListErr != nil, s.book().WindowEnabled())
 }
 
 // ---- the runs ----
@@ -109,17 +109,11 @@ func (s *Service) todoRunsChanged(machine string, refreshTree bool) {
 	}
 }
 
-func (b *todoBook) withActiveRunsRead(fn func(map[[2]string]string, map[string]*Todo)) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	fn(b.activeBySession, b.todos)
-}
-
-func (s *Service) todoRunEvents() todolist.RunEvents[Todo] {
-	return todolist.NewRunEvents(&s.todoListResponses.runTracker, s.canonical, s.foldPlacement, s.todos.withActiveRunsRead,
-		func(t *Todo) (*time.Time, string) { return t.SeenAt, t.PartOf },
-		func(t *Todo) string {
-			if t.DoneAt == nil && hasParkInteractionLink(t.Supervision) {
+func (s *Service) todoRunEvents() todolist.RunEvents[todobook.Todo] {
+	return todolist.NewRunEvents(&s.todoListResponses.runTracker, s.canonical, s.foldPlacement, s.book().WithActiveRunsRead,
+		func(t *todobook.Todo) (*time.Time, string) { return t.SeenAt, t.PartOf },
+		func(t *todobook.Todo) string {
+			if t.DoneAt == nil && todobook.HasParkInteractionLink(t.Supervision) {
 				return t.Supervision.Parked.Evidence.InteractionID
 			}
 			return ""
@@ -133,32 +127,14 @@ func todoRunsChangedForSessions(s *Service, source, machine string, sessions []p
 
 // todoRunsOn: an open to-do has an active run on machine (activeBySession, as the direction tree reads it).
 func (s *Service) todoRunsOn(machine string) bool {
-	return s.todos.runsOn(machine)
-}
-
-func (b *todoBook) runsOn(machine string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.RunsOn(b.activeBySession, machine)
+	return s.book().RunsOn(machine)
 }
 
 // todosOnRuns are the to-dos whose views a change of the runs on machines can change: the open ones with an active
 // run there (activeBySession; a failed start's runs never ran, and it holds none), with what their views read
 // (todobook.AroundIDs). The to-dos are let go before any session is read.
 func (s *Service) todosOnRuns(machines map[string]bool) map[string]bool {
-	return s.todos.affectedByMachines(machines)
-}
-
-func (b *todoBook) affectedByMachines(machines map[string]bool) map[string]bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.AffectedByMachines(b.todos, b.childrenByTodo, b.activeBySession, machines)
-}
-
-func (b *todoBook) aroundIDs(heads map[string]bool) map[string]bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.AroundIDs(b.todos, b.childrenByTodo, heads)
+	return s.book().AffectedByMachines(machines)
 }
 
 // todoViewsCheck works out the views of ids (todoViewsOf) at now from to-dos read while gen pushes had gone out, and

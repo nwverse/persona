@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -146,7 +148,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	n.setCursorHistory(true)
 	seedLiveAgent(n, id, a)
 	var s proto.Session
-	for _, r := range n.sessionListIn(t.Context(), false, newListRound()) {
+	for _, r := range n.BuildRows(t.Context(), false, newListRound()) {
 		switch r.SessionID {
 		case id:
 			s = r
@@ -158,7 +160,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 		t.Fatalf("row %+v", s)
 	}
 	q, _ := historywire.Parse(time.Now().Add(-24*time.Hour).Format(time.RFC3339Nano), "", "", 0, time.Now())
-	for _, it := range n.cursorHistory(q, false, nil) {
+	for _, it := range (cursorCLI{plainCLI{n}}).CursorHistory(q, false, nil) {
 		if it.V.Session.SessionID == cursor.IDPrefix+cursorPaneConv {
 			t.Fatal("the pane's conversation is in the history twice")
 		}
@@ -221,7 +223,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	if n.panes.View().Agent(want).PaneID == "" || n.panes.View().Agent(fallback).PaneID != "" {
 		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), want, fallback)
 	}
-	if got := n.resolveAlias(fallback); got != want {
+	if got := n.ResolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
 	}
 	if st, ok := recordtest.Get(n.state, want); !ok || st.Pane != cursorPane {
@@ -232,7 +234,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	}
 
 	// sessionList contains only the single live row (no duplicate offline row, no fallback row).
-	cursorRows := slices.DeleteFunc(n.sessionList(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
+	cursorRows := slices.DeleteFunc(n.listing().List(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
 	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane ||
 		cursorRows[0].Capabilities == nil || !cursorRows[0].Capabilities.Send {
 		t.Fatalf("expected single live cursor row %q, got %+v", want, cursorRows)
@@ -437,7 +439,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					})
 				})
 				ctx := lookedUp{t.Context(), func(key any) { // the start asks for this one with the id read and its record not written
-					if key == (sessionClearKey{}) && when == "before the record" && listed(fallback) {
+					if key == (startflow.ClearKey{}) && when == "before the record" && listed(fallback) {
 						once.Do(func() { name(); mustNoErr(t, n.refreshHosts(context.Background())) })
 					}
 				}}
@@ -507,7 +509,7 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	n1.setAgents([]host.Agent{a})
 
 	want := cursor.IDPrefix + cursorPaneConv
-	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" || n1.startedByPersona(&proto.Session{SessionID: want}) {
+	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" || n1.publisher().StartedByPersona(&proto.Session{SessionID: want}) {
 		t.Fatalf("manual hook link did not persist pane-only state for %q, not started by Persona: %+v %v", want, st, ok)
 	}
 
@@ -520,11 +522,11 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	n2.setCursorHistory(true)
 	n2.setAgents([]host.Agent{a})
 
-	cursorRows := slices.DeleteFunc(n2.sessionList(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
+	cursorRows := slices.DeleteFunc(n2.listing().List(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
 	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane {
 		t.Fatalf("after restart, want single live row %q, got %+v", want, cursorRows)
 	}
-	if n2.startedByPersona(&cursorRows[0]) {
+	if n2.publisher().StartedByPersona(&cursorRows[0]) {
 		t.Fatalf("after restart, manual cursor session %q was wrongly marked StartedByPersona", want)
 	}
 }
@@ -586,7 +588,7 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	saved := map[string]recordtest.Row{}
 	recordtest.OnSave(n1.state, func(id string, v recordtest.Row) { saved[id] = v })
 	recordtest.Put(n1.state, fallback, recordtest.Row{Launcher: "cursor", Pane: cursorPane, Cwd: cursorPaneCwd})
-	if !n1.startedByPersona(&proto.Session{SessionID: fallback}) {
+	if !n1.publisher().StartedByPersona(&proto.Session{SessionID: fallback}) {
 		t.Fatalf("setup: %q should be Persona's", fallback)
 	}
 
@@ -605,7 +607,7 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	if _, ok := n2.agent(want); !ok {
 		t.Fatalf("pane not listed as %q after restart", want)
 	}
-	if st := saved[want]; st.Launcher != "cursor" || st.Pane != cursorPane || !n2.startedByPersona(&proto.Session{SessionID: want}) {
+	if st := saved[want]; st.Launcher != "cursor" || st.Pane != cursorPane || !n2.publisher().StartedByPersona(&proto.Session{SessionID: want}) {
 		t.Fatalf("start record did not move to %q, still started by Persona: %+v", want, st)
 	}
 }
@@ -922,7 +924,7 @@ func TestCursorScanFindsLateStart(t *testing.T) {
 	var once sync.Once
 	go func() {
 		n.state.StartClaude(fallback, func(id string) string {
-			resolved := n.resolveAlias(id)
+			resolved := n.ResolveAlias(id)
 			once.Do(func() { close(entered) })
 			<-release
 			return resolved

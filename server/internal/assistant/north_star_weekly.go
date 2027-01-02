@@ -211,9 +211,6 @@ func (s *Service) northStar() *northstar.Component {
 // one.
 type NorthStar = northstar.Readout
 
-// probeDir is northstar.ProbeDir: self_check.go and self_check_throughput.go.
-func probeDir(cwd string) bool { return northstar.ProbeDir(cwd) }
-
 // errCode is northstar.ErrCode: supervise_placeholder_resume.go and tasks_start.go.
 func errCode(err error) string { return northstar.ErrCode(err) }
 

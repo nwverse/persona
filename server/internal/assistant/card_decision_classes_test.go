@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
@@ -24,7 +26,7 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 	t.Run("side_handover_no_owner_push", func(t *testing.T) {
 		s, f := newQuietService(t)
 		ctx := context.Background()
-		s.sideHandoverNotice(ctx, Todo{ID: "todo_handover_1", Title: "Fix build"}, "side1", "conv1", "archived")
+		s.sideHandoverNotice(ctx, todobook.Todo{ID: "todo_handover_1", Title: "Fix build"}, "side1", "conv1", "archived")
 		if got := f.pushed(); len(got) != 0 {
 			t.Fatalf("sideHandoverNotice pushed to owner: %+v", got)
 		}

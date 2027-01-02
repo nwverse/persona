@@ -111,4 +111,64 @@ final class ReplyModelUITests: XCTestCase {
         XCTAssertTrue(labeled(app, contains: "Seed Ultrafast").exists, "composer must name the picked model (Seed Ultrafast)")
         try shot(app, "agent-light")
     }
+
+    @MainActor func testHideMismatchToggleAndQuietedReplyLabel() throws {
+        let hub = try hub()
+        continueAfterFailure = false
+        let deviceTag = env["PERSONA_SHOTS_PREFIX"] ?? "ios"
+        let localeArgs: [String] = if let lang = env["PERSONA_UI_LANG"], !lang.isEmpty {
+            ["-AppleLanguages", "(\(lang))"]
+        } else {
+            []
+        }
+
+        for appearance in ["light", "dark", "xxxl"] {
+            // 1. Settings › Appearance: verify switch exists, capture off + on states.
+            let settingsApp = launch(
+                hub,
+                args: ["-tab", "settings", "-ui.hideReplyModelMismatch", "NO"] + localeArgs + appearanceArgs(appearance)
+            )
+            let appearanceRow = settingsApp.settingsEntry("settings-appearance")
+            XCTAssertTrue(appearanceRow.waitForExistence(timeout: 20), "Appearance row missing (\(appearance))")
+            appearanceRow.tap()
+            _ = element(settingsApp, "settings-color").waitForExistence(timeout: 10)
+            let toggle = element(settingsApp, "settings-hide-reply-model-mismatch")
+            for _ in 0..<8 where !(toggle.exists && toggle.isHittable) { settingsApp.swipeUp() }
+            XCTAssertTrue(toggle.waitForExistence(timeout: 10), "Hide Model Mismatch Warnings switch missing (\(appearance))")
+            try shot(settingsApp, "\(deviceTag)-settings-off-\(appearance)")
+
+            // Tap switch on.
+            let sw = toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle
+            sw.tap()
+            usleep(300_000)
+            try shot(settingsApp, "\(deviceTag)-settings-on-\(appearance)")
+
+            // 2. Chat with hideMismatch = NO (before: yellow mismatch banner).
+            let beforeApp = launch(
+                hub,
+                args: ["-tab", "assistant", "-openAssistant", picked, "-ui.hideReplyModelMismatch", "NO"] + localeArgs + appearanceArgs(appearance)
+            )
+            let off = element(beforeApp, "chat.replyModel.off")
+            XCTAssertTrue(off.waitForExistence(timeout: 30), "mismatch banner missing when toggle is off (\(appearance))")
+            try shot(beforeApp, "\(deviceTag)-chat-before-\(appearance)")
+
+            // 3. Chat with hideMismatch = YES (after: quiet label + detail sheet preserves answered & picked IDs).
+            let afterApp = launch(
+                hub,
+                args: ["-tab", "assistant", "-openAssistant", picked, "-ui.hideReplyModelMismatch", "YES"] + localeArgs + appearanceArgs(appearance)
+            )
+            let quiet = element(afterApp, "chat.replyModel.quiet")
+            XCTAssertTrue(quiet.waitForExistence(timeout: 30), "quiet model label missing when toggle is on (\(appearance))")
+            XCTAssertFalse(element(afterApp, "chat.replyModel.off").exists, "mismatch banner must stay hidden when toggle is on")
+            try shot(afterApp, "\(deviceTag)-chat-after-\(appearance)")
+
+            quiet.tap()
+            let answeredID = element(afterApp, "chat.replyModel.detail.answeredID")
+            XCTAssertTrue(answeredID.waitForExistence(timeout: 10), "detail sheet did not open from quiet label (\(appearance))")
+            XCTAssertEqual(answeredID.label, "model_api/seed-serving-dev-test-20261128")
+            XCTAssertEqual(element(afterApp, "chat.replyModel.detail.pickedID").label, "seed-ultrafast[1m]")
+            XCTAssertFalse(element(afterApp, "chat.replyModel.detail.offNote").exists, "caution note stays hidden when toggle is on")
+            try shot(afterApp, "\(deviceTag)-detail-after-\(appearance)")
+        }
+    }
 }

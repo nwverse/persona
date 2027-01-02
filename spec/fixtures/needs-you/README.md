@@ -86,8 +86,7 @@ removes the mark. A decision that changes the count's own rule also goes into `a
 
 | Case | Client | Decision | Today |
 | --- | --- | --- | --- |
-| `a_routed_terminal_question_is_held` | Android | D11 | Android lists the supervisor's terminal question under its session; since the manager's view (#15397) it no longer counts it |
-| `a_supervisor_held_card_beside_an_open_one_leaves_the_row` | Android | D11 | Android reads no `delegating`: the supervisor's permission is listed in the session's row beside the question (the count is 1 either way) |
 
-iOS follows every case: its Needs you header and filter count the badge's rows (D6), and a session whose only
-pending cards are held is listed and answerable but counts nowhere (D11). Its three marks are gone.
+No client has a known difference today: iOS and Android follow all 18 cases. iOS counts its Needs you header and filter
+by the badge's rows (D6) and leaves held cards out of every count (D11); Android leaves a card its task's supervisor
+holds out of every row (D11). Every mark is gone.

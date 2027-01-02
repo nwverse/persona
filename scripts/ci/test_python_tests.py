@@ -1,6 +1,9 @@
 """Python script suites keep their isolated HOME while Rust shims find the installed toolchain."""
 import importlib.util
+import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -61,6 +64,54 @@ class ToolchainHomeTests(unittest.TestCase):
             self.assertEqual(module.toolchain_homes(environment), {
                 "RUSTUP_HOME": str(rust.resolve()), "CARGO_HOME": str(cargo.resolve()),
             })
+
+    def test_isolated_environment_points_tmpdir_at_the_disposable_home_root(self):
+        module = load_module()
+        with tempfile.TemporaryDirectory() as home:
+            caches = {"GOCACHE": "/go-cache", "GOMODCACHE": "/go-mod", "GOPATH": "/go-path"}
+            with mock.patch.dict(module.os.environ, {
+                    "HOME": "/old-home", "TMPDIR": "/old-tmp",
+                    "HTTP_PROXY": "http://proxy.example.invalid:8080"}):
+                source = dict(module.os.environ)
+                environment = module.isolated_environment(source, Path(home), caches)
+                self.assertEqual(environment["HOME"], home)
+                self.assertEqual(environment["TMPDIR"], str(Path(home) / "tmp"))
+                self.assertTrue(Path(environment["TMPDIR"]).is_dir())
+                self.assertEqual(environment["GOCACHE"], "/go-cache")
+                self.assertNotIn("HTTP_PROXY", environment)
+                # Building the cleaned copy must not mutate the launcher environment.
+                self.assertEqual(module.os.environ["TMPDIR"], "/old-tmp")
+
+    def test_main_builds_child_environment_before_clearing_parent(self):
+        module = load_module()
+        captured = {}
+
+        def fake_run_suite(suite, home_root, lock, homes, targets=None, part_label=None):
+            captured.update(PATH=os.environ.get("PATH"), TMPDIR=os.environ.get("TMPDIR"),
+                            HOME=os.environ.get("HOME"),
+                            home_exists=Path(os.environ.get("HOME", "")).is_dir(),
+                            tmp_exists=Path(os.environ.get("TMPDIR", "")).is_dir())
+            return "scripts/test/fake.py", 0
+
+        caches = json.dumps({"GOCACHE": "/go-cache", "GOMODCACHE": "/go-mod", "GOPATH": "/go-path"})
+        with tempfile.TemporaryDirectory() as temp_root:
+            with mock.patch.object(module, "preferred_temp_dir", return_value=temp_root), \
+                    mock.patch.object(module, "is_suite", return_value=True), \
+                    mock.patch.object(module, "select_suites",
+                                      return_value=[Path("scripts/test/fake.py")]), \
+                    mock.patch.object(module.subprocess, "check_output", return_value=caches), \
+                    mock.patch.object(module, "split_suite_targets", return_value=None), \
+                    mock.patch.object(module, "run_suite", side_effect=fake_run_suite), \
+                    mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "TMPDIR": "/old-tmp",
+                                                  "HOME": "/old-home"}, clear=False), \
+                    mock.patch.object(sys, "argv", ["python-tests.py", "--jobs", "1"]):
+                self.assertFalse(module.main())
+            # main() clears os.environ and rebuilds the child environment; PATH must survive that rebuild.
+            self.assertEqual(captured["PATH"], "/usr/bin:/bin")
+            self.assertNotEqual(captured["HOME"], "/old-home")
+            self.assertTrue(captured["home_exists"])
+            self.assertTrue(captured["tmp_exists"])
+            self.assertTrue(captured["TMPDIR"].startswith(temp_root))
 
     def test_split_suite_targets_is_disjoint_and_exhaustive_for_oversized_suites(self):
         module = load_module()

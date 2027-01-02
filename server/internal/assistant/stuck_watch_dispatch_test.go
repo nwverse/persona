@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ func TestStuckWatchUndispatchedDirectionTodos(t *testing.T) {
 			setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 				proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-			create := func(title, parent string, after []string) Todo {
+			create := func(title, parent string, after []string) todobook.Todo {
 				t.Helper()
 				args, err := json.Marshal(map[string]any{"title": title, "part_of": parent, "after": after})
 				if err != nil {
@@ -43,13 +44,13 @@ func TestStuckWatchUndispatchedDirectionTodos(t *testing.T) {
 				if out, err := s.toolTodoCreate(ctx, "server", "lead1", args); err != nil || !strings.Contains(out, "Created under your direction") {
 					t.Fatalf("todo_create: %q, %v", out, err)
 				}
-				for _, todo := range s.todosOf(ctx, "lead1") {
+				for _, todo := range s.book().ConversationHistory(ctx, "lead1") {
 					if todo.Title == title {
 						return todo
 					}
 				}
 				t.Fatalf("missing to-do %q", title)
-				return Todo{}
+				return todobook.Todo{}
 			}
 			target := create("Plan the sample work", "", nil)
 			if tc.name != "backlog" {

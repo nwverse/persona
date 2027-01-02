@@ -60,8 +60,6 @@ func (host unbindViewsHost) ViewSettings(context.Context) views.SettingsView {
 	return views.NewSettingsView(true, false, "UTC")
 }
 func (host unbindViewsHost) Event(context.Context, map[string]any) {}
-func (host unbindViewsHost) PageRoutines() views.PageRoutines      { return unbindPageRoutines{} }
-func (host unbindViewsHost) Schedule() views.ScheduleRefresh       { return host }
 func (host unbindViewsHost) RunTaskNow(ctx context.Context, id string, at time.Time) (proto.Session, error) {
 	host.started <- id
 	<-ctx.Done()
@@ -101,7 +99,10 @@ func checkPageRoutineUnbound(t *testing.T, replacement string) {
 			}
 			store := pendingUnbindStore{database, make(chan struct{}), make(chan struct{})}
 			host := unbindViewsHost{promptViewsHost{store: store}, make(chan string, 2), make(chan string, 2)}
-			component := views.New(host)
+			component := views.New(host,
+				views.WithPageRoutines(func() views.PageRoutines { return unbindPageRoutines{} }),
+				views.WithSchedule(func() views.ScheduleRefresh { return host }),
+			)
 			_, fake := newFake(t)
 			service := New(promptHost{fake, component})
 			id := db.NewAssistantPageID()

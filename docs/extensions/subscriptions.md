@@ -388,8 +388,11 @@ Shortcuts action **Handle Notification** ([intents.md](../apple/intents.md) "Han
   an item with neither is refused. Titles are cut to 500 characters, bodies to 8000; a link that is not http(s) is
   dropped; a time more than 5 minutes ahead is now. The app is the item's sender, and the app with the title its
   thread, so one conversation's messages share an Inbox row and a knowledge-base chat. The kind is `sub_notice`.
-- **Dedup.** `key` is the item's id (`push:<key>` in `subscription_seen`); the action sends a hash of the app, title,
-  body and the minute, so a shortcut that fires twice adds one item. Without a key the manager makes the same hash.
+- **Dedup.** `key` is the item's id: `push:<key>` in `subscription_seen` for trimmed keys up to 128 Unicode code
+  points; longer trimmed keys are stored as `push-hash:<sha256>` (a lowercase-hex, domain-separated SHA-256 of the full
+  trimmed key) so distinct long keys sharing a 128-code-point prefix do not collide. The action sends a hash of the app,
+  title, body and the minute, so a shortcut that fires twice adds one item. Without a key the manager makes the same
+  hash.
 - **Limits.** At most 20 items a push and 300 a device an hour (429 `rate_limited` with `retry_after`). Pushes are one at
   a time, so the same item pushed twice at once is kept once.
 - **History.** Each push with items is a run (trigger `push`, `new` and `count`, no duration), so the runs page and the

@@ -213,3 +213,16 @@ func TestHasWorkWithoutPhaseExcludesOwnerWaits(t *testing.T) {
 		})
 	}
 }
+
+// An expired refused resume attempt is pruned when a review terminal is taken, and no target is returned.
+func TestDecisionTerminalCleansExpiredRefusalsOnReview(t *testing.T) {
+	now := time.Now().UTC()
+	key := resumeAttempt{todo: "task", reviewer: "supervisor", agent: SessionRef{MachineID: "machine", SessionID: "worker"}}
+	b := New(Config{})
+	b.rows = map[string]*Todo{"task": {ID: "task", Agents: []TodoAgent{{MachineID: "machine", SessionID: "worker"}}}}
+	b.activeBySession = map[[2]string]string{{"machine", "worker"}: "task"}
+	b.refusedResumes = map[resumeAttempt]time.Time{key: now.Add(-2 * decisionRecheckAfter)}
+	if target := b.TakeResumeTerminal("task", "supervisor", now); target != nil || len(b.refusedResumes) != 0 {
+		t.Fatalf("expired refusal, target=%v, remaining=%d", target, len(b.refusedResumes))
+	}
+}

@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,13 +21,13 @@ type sentLedgerStore struct {
 	*keepStore
 	mu     sync.Mutex
 	seq    int64
-	rows   []db.SentAsUser // oldest first, as written
-	pruned []time.Time     // the cuts PruneSentAsUser was given
+	rows   []connectorwire.SentAsUser // oldest first, as written
+	pruned []time.Time                // the cuts PruneSentAsUser was given
 }
 
 func newSentLedgerStore() *sentLedgerStore { return &sentLedgerStore{keepStore: newKeepStore()} }
 
-func (s *sentLedgerStore) RecordSentAsUser(_ context.Context, r db.SentAsUser) (int64, error) {
+func (s *sentLedgerStore) RecordSentAsUser(_ context.Context, r connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq++
@@ -46,7 +45,7 @@ func (s *sentLedgerStore) RecordSentAsUser(_ context.Context, r db.SentAsUser) (
 	return r.ID, nil
 }
 
-func (s *sentLedgerStore) RecordSentAsUserIntent(ctx context.Context, r db.SentAsUser) (int64, bool, error) {
+func (s *sentLedgerStore) RecordSentAsUserIntent(ctx context.Context, r connectorwire.SentAsUser) (int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ev := r.OutboundEventID.Normalize(); ev != "" {
@@ -130,10 +129,10 @@ func (s *sentLedgerStore) SetSentAsUserOutcome(ctx context.Context, id int64, ou
 	return err
 }
 
-func (s *sentLedgerStore) SentAsUsers(_ context.Context, before int64, limit int, connector string) ([]db.SentAsUser, int64, error) {
+func (s *sentLedgerStore) SentAsUsers(_ context.Context, before int64, limit int, connector string) ([]connectorwire.SentAsUser, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for i := len(s.rows) - 1; i >= 0; i-- {
 		r := s.rows[i]
 		if (before == 0 || r.ID < before) && (connector == "" || r.Connector == connector) {
@@ -153,7 +152,7 @@ func (s *sentLedgerStore) PruneSentAsUser(_ context.Context, before time.Time) (
 	return 0, nil
 }
 
-func (s *sentLedgerStore) SentAsUserByID(_ context.Context, id int64) (db.SentAsUser, bool, error) {
+func (s *sentLedgerStore) SentAsUserByID(_ context.Context, id int64) (connectorwire.SentAsUser, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.rows {
@@ -161,7 +160,7 @@ func (s *sentLedgerStore) SentAsUserByID(_ context.Context, id int64) (db.SentAs
 			return r, true, nil
 		}
 	}
-	return db.SentAsUser{}, false, nil
+	return connectorwire.SentAsUser{}, false, nil
 }
 
 // MarkSentAsUserRecalled is the database's UPDATE … WHERE recalled_at IS NULL: once, and not with a ctx that is done.
@@ -183,10 +182,10 @@ func (s *sentLedgerStore) MarkSentAsUserRecalled(ctx context.Context, id int64, 
 	return false, nil
 }
 
-func (s *sentLedgerStore) all() []db.SentAsUser {
+func (s *sentLedgerStore) all() []connectorwire.SentAsUser {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]db.SentAsUser(nil), s.rows...)
+	return append([]connectorwire.SentAsUser(nil), s.rows...)
 }
 
 func objectOf(t *testing.T, raw json.RawMessage) map[string]any {
@@ -313,7 +312,7 @@ func TestSentLedgerKeepsTheMessageRef(t *testing.T) {
 	if err := h.addConnector(c); err != nil {
 		t.Fatal(err)
 	}
-	send := func(ref string) db.SentAsUser {
+	send := func(ref string) connectorwire.SentAsUser {
 		t.Helper()
 		c.ref = ref
 		before := len(st.all())
@@ -478,7 +477,7 @@ func TestSentLedgerRoute(t *testing.T) {
 		if i%2 == 1 {
 			c = "example"
 		}
-		row := db.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
+		row := connectorwire.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
 			Target: json.RawMessage(`{}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"rule"}`)}
 		if i == 4 { // who wrote it and its tone card, with the card's version (#28305)
 			row.Authored, row.ToneCard, row.ToneCardVersion = proto.SentAuthoredModel, "warm-brief", 6

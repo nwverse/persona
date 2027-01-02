@@ -38,6 +38,14 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 		return false, badRecording("id must be a UUID")
 	}
 	st := e.Store
+	deleted := false
+	defer func() {
+		if deleted {
+			st.notifyContextDelete(KindRecording, id)
+		}
+	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	t := st.tombstones()
@@ -65,6 +73,7 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 	e.unindex(KindRecording, []string{id})
 	st.bumpCountsVersion()
 	st.notify(KindRecording, id, "metadata")
+	deleted = true
 	return true, st.publishPrivateSummary(KindRecording, id)
 }
 
@@ -115,6 +124,7 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 			told[id] = append(told[id], parts...)
 		}
 	}
+	var gone []string
 	defer func() {
 		if len(order) > 0 {
 			st.SearchIndexPurge() // a trimmed recording's files, too
@@ -122,10 +132,14 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 		for _, id := range order {
 			e.meetingChanged(id, told[id])
 		}
+		for _, id := range gone {
+			st.notifyContextDelete(KindRecording, id)
+		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
-	var gone []string
 	for _, r := range st.Recordings() {
 		if r.Kind == recordingwire.RecordingDay && !r.Trimmed() {
 			if err := st.expireDayAudio(r.ID, now); err != nil {
@@ -196,6 +210,7 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 		st.notify(KindRecording, string(r.ID), "metadata")
 		st.notify(KindRecording, string(r.ID), "messages")
 		st.notify(KindRecording, string(r.ID), "summary")
+		st.notifyContextPut(KindRecording, string(r.ID), nil, "", true)
 		e.index(KindRecording, string(r.ID), r.Name, r.Tagging, r.OneLine, r.StartedAt)
 	}
 	if photos {

@@ -3,6 +3,8 @@ package node
 import (
 	"cmp"
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
@@ -10,31 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
-
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
-	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// assistantReleases returns the release policy of each managed conversation (the main conversation
-// and a direction lead attested with is_leader) that has one, from the policy the manager last sent
-// with its messages (kept on its record, so it outlives a node restart). An ordinary side
-// conversation's record never applies one even if a caller supplied a policy. Read without n.mu
-// held: the reaper takes n.mu and each process's lock afterwards.
-func (n *Node) assistantReleases(ids []string) map[string]nodeassistant.ReleaseWindow {
-	out := map[string]nodeassistant.ReleaseWindow{}
-	for _, id := range ids {
-		st, ok := n.state.Get(id)
-		if !ok || (!st.IsMain() && !st.IsLeader()) || st.IdleCompaction() == nil {
-			continue
-		}
-		if r := nodeassistant.ReleaseOf(st.IdleCompaction().Policy); r != (nodeassistant.ReleaseWindow{}) {
-			out[id] = r
-		}
-	}
-	return out
-}
 
 // assistantStopEffects is the root side of the assistant owner's stop/close port: record, input journal, starts,
 // recoveries and authority. Each method keeps its own lock boundary, exactly where the flow held them before.
@@ -49,18 +30,18 @@ func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
 	// recovery send that has not started gives up at once instead of holding Stop behind it (#3495).
 	e.n.processes.CancelExternalStarts(id)
-	e.n.cancelAssistantRecovery(id)
+	e.n.seat().CancelRecovery(id)
 	return nil
 }
 
-func (e assistantStopEffects) RecoveryCancelled(id string) { e.n.cancelAssistantRecovery(id) }
+func (e assistantStopEffects) RecoveryCancelled(id string) { e.n.seat().CancelRecovery(id) }
 
 func (e assistantStopEffects) InputsClosed(id string) error {
 	if err := tui.StopInputs(e.n.dir, id); err != nil {
 		return err
 	}
 	e.n.forgetCacheWarm(id)
-	e.n.cancelAssistantRecovery(id)
+	e.n.seat().CancelRecovery(id)
 	return nil
 }
 
@@ -86,13 +67,11 @@ func (e assistantStopEffects) Stopping(id string) *nodeassistant.Process {
 }
 
 func (e assistantStopEffects) LetGo(id string) *nodeassistant.Process {
-	n := e.at(id)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	p := n.seat().Holder(id)
-	n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
-	return p
+	for {
+		if p, here := e.at(id).seat().TakeForClose(id); here {
+			return p
+		}
+	}
 }
 
 func (e assistantStopEffects) TurnStopped(p *nodeassistant.Process, failed bool) {
@@ -107,11 +86,11 @@ func (e assistantStopEffects) TasksForgotten(id string) { e.n.clearTasks(id) }
 // interruptAssistantTarget runs the owner's interrupt for an internal caller (urgent delivery, stop-loss). With no refs
 // it interrupts the current process; stop-loss passes the generations its sweep grouped.
 func (n *Node) interruptAssistantTarget(id string, refs ...nodeassistant.Ref) error {
-	target, binding, err := n.resolveAssistant(context.Background(), id, n.assistantInput(time.Time{}))
+	target, err := n.processes.Bind(id, n.assistantInput(time.Time{}))
 	if err != nil {
 		return err
 	}
-	_, err = target.InterruptRefs(context.Background(), binding, agentexec.InterruptRequest{}, refs)
+	_, err = target.InterruptRefs(context.Background(), target.Binding(), agentexec.InterruptRequest{}, refs)
 	return err
 }
 
@@ -119,127 +98,26 @@ func (n *Node) interruptAssistantTarget(id string, refs ...nodeassistant.Ref) er
 // lock (session.interrupt and session.close); internal callers may already hold settings locks and must not take it.
 func (n *Node) stopAssistant(id string) {
 	n.forgetCacheWarm(id)
-	n.cancelAssistantRecovery(id)
+	n.seat().CancelRecovery(id)
 	n.stopAssistantProcess(id)
 }
 
 func (n *Node) stopAssistantProcess(id string) {
-	if p := n.takeAssistant(id); p != nil {
-		p.Stop()
-	}
-}
-
-// stopAssistantOf stops p, which a message was bound to, if p still has its conversation: never what another start put
-// there since, or what went on with the next connection.
-func (n *Node) stopAssistantOf(p *nodeassistant.Process) {
-	if p == nil {
-		return
-	}
-	n.mu.Lock()
-	mine := n.processes.Session(p.ID()) == p
-	if mine {
-		n.takeAssistantLocked(p.ID())
-		n.seat().Forget(p, false)
-		if p.Codex() != nil {
-			p.InvalidateUpdateTasks()
-		}
-	}
-	n.mu.Unlock()
-	if mine {
+	if p := n.seat().Take(id); p != nil {
 		p.Stop()
 	}
 }
 
 func (n *Node) stopAssistantProcessAndForgetTasks(id string) {
-	n.mu.Lock()
-	p := n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
-	n.mu.Unlock()
-	if p != nil {
+	if p := (assistantStopEffects{n}).LetGo(id); p != nil {
 		p.ForgetTaskInventory()
 		p.Stop()
 	}
 	n.clearTasks(id)
 }
 
-// takeAssistant removes id's process from this Node's and returns it (nil for none).
-func (n *Node) takeAssistant(id string) *nodeassistant.Process {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	p := n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
-	if p != nil && p.Codex() != nil {
-		p.InvalidateUpdateTasks()
-	}
-	return p
-}
-
-// takeUnlessTurningLocked is takeAssistant for a process that is to go only while no turn runs in it (busy).
-func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, busy bool) {
-	if p, busy = n.processes.TakeUnlessTurning(id); p != nil {
-		p.KeepLaunch(n.commands.Policy())
-		n.seat().Forget(p, false)
-		if p.Codex() != nil {
-			p.InvalidateUpdateTasks()
-		}
-	}
-	return p, busy
-}
-
-func (n *Node) takeAssistantLocked(id string) *nodeassistant.Process {
-	p := n.processes.Session(id)
-	p.KeepLaunch(n.commands.Policy()) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
-	return n.processes.Take(id)
-}
-
-// stopAtConnectionEnd ends the conversations ids, the warm spare, and any already-retired assistant process owned by
-// a node without a resident keeper, whose process exits once its connection has (`node --stdio`), and returns when they
-// have exited and their runners are done (stopAndWait). Each process leads its own group, so nothing else takes them down
-// with the node: a node the manager killed left them running beside the processes the next node started for the same
-// conversations, the old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported
-// lost while still running (#4259). What they were running is still remembered (commitAssistantTasks), so the next node tells each.
-func (n *Node) stopAtConnectionEnd(ids []string, spare *nodeassistant.Process) {
-	seen := map[*nodeassistant.Process]bool{}
-	var procs []*nodeassistant.Process
-	add := func(p *nodeassistant.Process) {
-		if p == nil || seen[p] {
-			return
-		}
-		seen[p] = true
-		procs = append(procs, p)
-	}
-	for _, id := range ids {
-		n.cancelAssistantRecovery(id)
-		if p := n.takeAssistant(id); p != nil {
-			p.StopForRestart(restartRecords{})
-			add(p)
-		}
-	}
-	add(spare)
-	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have left the process directory
-	// and n.processes.Spare(), but stay among the live ones (nodeassistant.EachLive) until their group is swept and their runner is done with its files.
-	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
-		if ownerOf(p, nil) == n {
-			add(p)
-		}
-		return true
-	})
-	if left := stopAndWait(procs); left > 0 {
-		n.logger.Printf("assistant: %d conversations still running after SIGKILL as the connection ended", left)
-	}
-}
-
-// stopAllAssistants stops every conversation, warm spare, and retired assistant process owned by n, waiting until all
-// have exited.
-func (n *Node) stopAllAssistants() {
-	n.mu.Lock()
-	ids, spare := n.assistantIDsLocked(), n.processes.TakeSpare()
-	n.mu.Unlock()
-	n.stopAtConnectionEnd(ids, spare)
-}
-
 // reaperStopWait bounds how long Serve waits for reapAssistants to stop the conversations as the connection ends:
-// stopAndWait's own bounds, and a margin.
+// StopAndWait's own bounds, and a margin.
 func reaperStopWait() time.Duration { return keeperStopGrace + keeperKillWait + time.Second }
 
 // restartRecords notes in a conversation's record that its node process ended while it was at work, for the next one.
@@ -334,20 +212,9 @@ func (n *Node) reapAssistants(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			n.mu.Lock()
-			ids := n.assistantIDsLocked()
-			spare := n.processes.TakeSpare()
-			n.mu.Unlock()
-			if n.processes.Resident() != nil { // a resident node: the next connection takes them over (assistant_keep.go)
-				if spare != nil {
-					spare.Stop()
-				}
-				n.handOverAssistants()
-				return
+			if left := n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait); left > 0 {
+				n.logger.Printf("assistant: %d conversations still running after SIGKILL as the connection ended", left)
 			}
-			n.cacheWarmPool().Close()
-			n.stopAtConnectionEnd(ids, spare)
-			n.execution().Held().Wait()
 			return
 		case now := <-prune.C:
 			compaction.Prune(ctx, n.dir, now)
@@ -360,46 +227,14 @@ func (n *Node) reapAssistants(ctx context.Context) {
 	}
 }
 
-// assistantIDsLocked lists the conversations with a process; n.mu is held.
-func (n *Node) assistantIDsLocked() []string {
-	ids := make([]string, 0, n.processes.Count())
-	for id := range n.processes.Active() {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 // sweepAssistants is one look of reapAssistants: it compacts the idle processes worth compacting before they go
 // (Process.LookIdle) and lets the other idle ones go.
 func (n *Node) sweepAssistants() {
-	n.mu.Lock()
-	ids := n.assistantIDsLocked()
-	n.mu.Unlock()
-	release := n.assistantReleases(ids)
-	subagents := n.runningSubagentSet(ids)
-	reloading := n.reload.Preparing()
-	n.mu.Lock()
+	ids := slices.Collect(maps.Keys(n.processes.Active()))
+	subagents := nodeassistant.RunningSubagentSet(ids, n.hasRunningSubagent)
 	now := time.Now()
-	var stale *nodeassistant.Process
-	if s := n.processes.TakeStaleSpare(now); s != nil {
-		stale = s
-	}
-	idle := map[string]*nodeassistant.Process{}
-	var compact []*nodeassistant.Process
-	var timedOut []string
-	for id, p := range n.processes.Active() {
-		look := p.LookIdle(now, release[id], subagents[id], n.recoversOrHooks(id), !reloading && !n.releasesUncompacted(id))
-		for range look.Expired() {
-			timedOut = append(timedOut, id)
-		}
-		switch {
-		case look.CompactFirst():
-			compact = append(compact, p)
-		case look.LetGo():
-			idle[id] = p
-		}
-	}
-	n.mu.Unlock()
+	stale := n.processes.TakeStaleSpare(now)
+	timedOut, compact, idle := n.processes.PlanIdle(now, n.state, subagents, n.reload.Preparing(), n.agyIdleCompactionPolicy().AssistantMainLeadsOnly, n.flow.InFlight)
 	for _, id := range timedOut {
 		n.compactions().EndCompaction(id, i18n.T("", "node-assistant-compact.timeout"))
 	}
@@ -414,13 +249,6 @@ func (n *Node) sweepAssistants() {
 		n.logger.Printf("assistant: worker exit reason=spare_expired idle_ms=%d", stale.IdleFor(now).Milliseconds())
 		stale.Stop()
 	}
-}
-
-// releasesUncompacted: the policy compacts only the main conversation's and the leads' processes before they go, and id
-// is neither.
-func (n *Node) releasesUncompacted(id string) bool {
-	st, ok := n.state.Get(id)
-	return ok && compactbeforeinput.ReleaseCompactionSuppressed(n.agyIdleCompactionPolicy().AssistantMainLeadsOnly, st.IsMain(), st.IsLeader(), st.TaskID() != "")
 }
 
 // reapIdle lets one idle process go if no operation holds assistantLife, p is still registered for id, and p has not
@@ -438,20 +266,9 @@ func (n *Node) reapIdle(id string, p *nodeassistant.Process) {
 func (n *Node) reapIdleHeld(id string, p *nodeassistant.Process, skipped bool) {
 	now := time.Now()
 	subagent := n.subagentUnder(p)
-	n.mu.Lock()
-	release := n.processes.ReleaseIdle(id, p, now, subagent, n.recoversOrHooks(id), skipped)
+	release := n.seat().ReleaseIdle(id, p, now, subagent, n.flow.InFlight(id), skipped)
 	if !release.LetGo() {
-		n.mu.Unlock()
 		return
-	}
-	n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
-	if p.Codex() != nil {
-		p.InvalidateUpdateTasks()
-	}
-	n.mu.Unlock()
-	if !release.Attributable() {
-		n.cancelAssistantRecovery(id)
 	}
 	detail := ""
 	if skipped {

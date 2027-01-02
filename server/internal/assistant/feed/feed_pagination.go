@@ -51,7 +51,7 @@ func (s *Component) Page(ctx context.Context, conversation string, since time.Ti
 			items = append(items, feedwindow.FeedItemOfRow(row))
 		}
 	} else {
-		items, _ = s.host.KeptFeed(conversation, Window{cursor: &c})
+		items, _ = s.keptFeed(conversation, Window{cursor: &c})
 		feedwindow.SortItems(items)
 	}
 	items, next := c.Page(items, feedPage)
@@ -63,8 +63,8 @@ func (s *Component) Page(ctx context.Context, conversation string, since time.Ti
 // stored rows. Full and raw reads keep their separate durable reconciliation in the root.
 func (s *Component) shown(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
 	items = PresentItems(ctx, items, s.host.PresentItem)
-	items = PresentMessageCards(ctx, items, s.host.CardDoneAt)
-	return s.host.ArchivedFeed(ctx, conversation, items)
+	items = PresentMessageCards(ctx, items, s.cardDoneAt)
+	return s.archivedFeed(ctx, conversation, items)
 }
 
 // PresentItems is items presented through present, without the Codex terminal notices earlier hubs stored as rows
@@ -103,7 +103,7 @@ func (s *Component) OpenFeed(ctx context.Context, conversation string, before ti
 		}
 	} else {
 		var openPlans map[string]bool
-		items, openPlans = s.host.KeptFeed(conversation, Window{after: after, before: before})
+		items, openPlans = s.keptFeed(conversation, Window{after: after, before: before})
 		items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
 			_, todoOpen := s.host.Todo(it.Ref)
 			return !feedwindow.Open(it.Kind, openPlans[it.Ref], todoOpen, it.Body)

@@ -317,6 +317,17 @@ describe("exact full-session query", () => {
       expect(vi.mocked(api).mock.calls[0][1]?.dedupe).toBe(false);
     } finally { reset(); }
   });
+  it("shares no read on the way to a fresh answer, and finds what an ordinary lookup does", async () => {
+    Object.assign(getState(), { features: [SESSIONS_LOOKUP_FEATURE, AGENT_ARCHIVES_FEATURE] });
+    try {
+      for (const mode of ["detail", "fresh"] as const) {
+        vi.mocked(api).mockReset();
+        vi.mocked(api).mockResolvedValueOnce(page([])).mockRejectedValueOnce(new ApiError(404, "Missing", {})).mockResolvedValueOnce({ sessions: [retiredRow("abcd1234-5678")] });
+        expect((await exactSession("demo", "abcd1234", undefined, undefined, mode))?.session_id).toBe("abcd1234-5678");
+        expect(vi.mocked(api).mock.calls.map(([, init]) => init?.dedupe)).toEqual(Array(3).fill(mode === "detail"));
+      }
+    } finally { vi.mocked(api).mockReset(); noteArchivedList([]); reset(); }
+  });
   it.each([404, 410])("never opens a colliding archive after an exact deletion (%i)", async (status) => {
     Object.assign(getState(), { features: [SESSIONS_LOOKUP_FEATURE, AGENT_ARCHIVES_FEATURE] });
     const sid = "abcd1234";

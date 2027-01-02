@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -30,7 +32,7 @@ func TestRuntimeGateCardKeepsTheCompleteToolInput(t *testing.T) {
 	r.n.mu.Unlock()
 	recordtest.Put(r.n.state, testThread, recordtest.Row{Cwd: cwd, Launcher: "claude"})
 	raw := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"first body\"}"]}`)
-	result := r.n.assistantGateTool(context.Background(), &g, testThread, raw)
+	result := nodeassistant.AssistantGateTool(context.Background(), gateExecDeps{gateCatalogDeps{r.n}}, &g, testThread, raw)
 	r.hub.mu.Lock()
 	created := len(r.hub.created)
 	r.hub.mu.Unlock()

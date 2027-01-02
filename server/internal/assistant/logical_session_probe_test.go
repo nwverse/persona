@@ -261,7 +261,7 @@ func TestOwnerResultArchivedFinalGuardAddsNoProbe(t *testing.T) {
 	archiveOwnerDeliveryWorker(d, true)
 	ownerDeliveryHistory(f, todo.Origin, ownerDeliveryInput(at.Add(time.Nanosecond), true))
 	delivery := s.ownerResultDelivery(t.Context(), todo.Origin, todo, conclusionInput{Note: investigationAnswer})
-	if delivery == nil || delivery.messageID() == "" {
+	if delivery == nil || ownerDeliveryMessageID(delivery) == "" {
 		t.Fatal("archived worker did not establish its delivery proof")
 	}
 	d.mu.Lock()
@@ -271,7 +271,7 @@ func TestOwnerResultArchivedFinalGuardAddsNoProbe(t *testing.T) {
 		return nil, nil
 	}
 	d.mu.Unlock()
-	if !delivery.current(s, todoNow(s, todo.ID)) {
+	if !ownerDeliveryCurrent(s, delivery, todoNow(s, todo.ID)) {
 		t.Fatal("unchanged final guard did not accept")
 	}
 	d.mu.Lock()

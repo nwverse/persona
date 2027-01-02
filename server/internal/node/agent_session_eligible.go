@@ -1,9 +1,9 @@
 package node
 
 // Whether an Agent session already found on disk belongs in what this node tells the hub of its Agent work: the
-// session list (sessions_offline.go's scanOffline, for Claude; codex_registry.go's codexSessionsIn, for Codex) and,
+// session list (sessions_offline.go's scanOffline, for Claude; codex_registry.go's CodexSessionsIn, for Codex) and,
 // built from the same facts, a search over everything the node has ever read (step 2 of #757). The checks below are
-// exactly the ones scanOffline and codexSessionsIn always ran inline, pulled out so both can share them with a
+// exactly the ones scanOffline and CodexSessionsIn always ran inline, pulled out so both can share them with a
 // search that has no 80/100/1000-row list to build:
 //
 //   - another platform's run on this computer (agentFiltered, agentfilters.go) or a program running the Claude Code
@@ -23,7 +23,7 @@ package node
 //
 // Deliberately left out, because they decide what a *list* shows rather than whether a session is any Agent's
 // conversation at all: the 7-day offline window and the 2 KiB fresh-file grace a just-started transcript gets before
-// it is even read (offlineWindow, scanOffline's first pass), and every list's own row cap (the newest 80 of the
+// it is even read (sessionexec.OfflineWindow, scanOffline's first pass), and every list's own row cap (the newest 80 of the
 // others, 100 of the assistant's own, 1000/300 of Claude Desktop's unarchived/folded sessions, personaStartedSessionsOnly's
 // allowance past them). A search over this node's history has none of those; it asks only what is below.
 
@@ -35,6 +35,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -89,23 +91,23 @@ func (n *Node) claudeCandidateAllowed(c eligCtx, id, base, path string, st os.Fi
 // is counted on its own, not toward the newest 80 or the assistant's 100). It reports the title and the directory
 // the session is listed under (resolved the way scanOffline always has) and whether the transcript at path belongs
 // in this node's Agent work at all.
-func (n *Node) claudeAgentEligible(c eligCtx, id, path string, st os.FileInfo, m quickMeta, assistant, desktopBucket bool) (title, cwd string, ok bool) {
+func (n *Node) claudeAgentEligible(c eligCtx, id, path string, st os.FileInfo, m metadata.Meta, assistant, desktopBucket bool) (title, cwd string, ok bool) {
 	if isLauncherCheckRun(path, m) {
 		return "", "", false // a launcher health check's run, a hundred a day on each computer (#2959)
 	}
-	if m.surface == transcript.SurfaceDesktop && c.desktop.DeletedTranscript(id, st.ModTime(), c.keep[id], c.forked[id]) {
+	if m.Tail().Surface == transcript.SurfaceDesktop && c.desktop.DeletedTranscript(id, st.ModTime(), c.keep[id], c.forked[id]) {
 		return "", "", false // a session deleted in the desktop app: its entry is gone, its transcript stays (#8314)
 	}
-	title, cwd = m.title, m.cwd
+	title, cwd = m.Tail().Title, m.Tail().Cwd
 	if about, ok := c.desktop.About[id]; ok {
 		title, cwd = cmp.Or(title, about.Title), cmp.Or(cwd, about.Cwd)
 	}
 	cwd = n.assistantHome(id, cwd)
 	if assistant && !identity.IsAssistantDir(cwd) && !identity.InSpace(cwd) {
 		base := filepath.Base(filepath.Dir(path))
-		if dir := n.assistantDirOfProject(base); dir != "" {
+		if dir := sessionexec.AssistantProjectOf(n.home, base); dir != "" {
 			cwd = dir
-		} else if !isMeetingRoomProject(base) {
+		} else if !sessionexec.IsMeetingRoomProject(base) {
 			if strings.HasSuffix(base, "-health") {
 				cwd = identity.HealthDir(n.home)
 			} else if strings.HasSuffix(base, "-assistant") {
@@ -127,19 +129,19 @@ func (n *Node) claudeAgentEligible(c eligCtx, id, path string, st os.FileInfo, m
 	}
 	// Sessions that never produced output (hook probes): small files read whole with no title and no words. The
 	// kept and desktop-counted ones are listed whatever their tail holds (#1163).
-	if m.lastText == "" && m.lastTextAt.IsZero() && m.title == "" && !c.keep[id] && !c.forked[id] && !desktopBucket && st.Size() <= quickTail {
+	if m.Tail().LastText == "" && m.Tail().LastTextAt.IsZero() && m.Tail().Title == "" && !c.keep[id] && !c.forked[id] && !desktopBucket && st.Size() <= metadata.QuickTail {
 		return title, cwd, false
 	}
 	return title, cwd, true
 }
 
-// codexAgentEligible is the check codexSessionsIn (codex_registry.go) runs once a Codex thread resolves to a working
+// codexAgentEligible is the check CodexSessionsIn (codex_registry.go) runs once a Codex thread resolves to a working
 // directory on this computer, wherever that directory came from — its resumed rollout's metadata, or the Codex App's
 // own thread row — so both run the same two checks instead of each keeping its own copy: id's transcript or rollout
 // is at path (for agentFiltered, "" when there is none to read), and cwd is the directory it resolved to. keep spares
 // the sessions the hub keeps from the Agent filter, as every other list and scan does.
 //
-// Left out, because codexSessionsIn decides them long before a directory is known and they stay exactly where they
+// Left out, because CodexSessionsIn decides them long before a directory is known and they stay exactly where they
 // are: whether id is this node's own assistant conversation or another program now has it (isAssistantSessionIn,
 // ownedAssistantSource), a program's one-shot run of the Codex CLI (programRun, codex_hierarchy.go), an approval
 // review opened for a tool call rather than an Agent (codexThreadOriginIn's guardian, #5486), and a runtime's live

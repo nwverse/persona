@@ -1,3 +1,6 @@
+import com.android.build.gradle.tasks.factory.AndroidUnitTest
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.testing.Test
 import persona.buildlogic.registerDebugUnitTestShotsShards
 
 plugins {
@@ -69,8 +72,82 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#51464, #52100):
+// Complementary, build-cacheable debug unit-test shards for CI (#51464, #52100, #53034):
 //   - testDebugUnitTestShots: include("**/*Shots*.class") (~134 classes / ~805 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~370 classes / ~2,419 tests)
+//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~377 classes / ~2,456 tests; kept for ad-hoc local runs)
+//   - testDebugUnitTestCoreA / testDebugUnitTestCoreB: strictly complementary split of Core by simple class-name
+//     prefix set P = ('C'..'L') (chosen from local + CI JUnit timings so CoreA ~50.5% / CoreB ~49.5%, 183 vs 194
+//     classes, separating heavy [C]/[D]/[F] tests from [A]/[B]/[M]/[P]/[S]/[T]). Registered here rather than in
+//     build-logic so the remote Android Gradle Build Cache stays valid.
 registerDebugUnitTestShotsShards()
+
+val chatCoreShardAPrefixes = ('C'..'L').toList()
+
+fun registerChatCoreSubShards() {
+    val baseTaskName = "testDebugUnitTest"
+    val shotsPattern = "**/*Shots*.class"
+    val shardAPatterns = chatCoreShardAPrefixes.map { prefix -> "**/${prefix}*.class" }
+    val prefixLabel = chatCoreShardAPrefixes.joinToString("")
+
+    fun registerSubShard(
+        taskName: String,
+        descriptionText: String,
+        includes: List<String> = emptyList(),
+        excludes: List<String> = emptyList(),
+    ) = tasks.register(taskName, Test::class.java) {
+        group = "verification"
+        description = descriptionText
+        maxHeapSize = "1536m"
+        forkEvery = 40L
+        systemProperty("java.awt.headless", "true")
+        jvmArgs(
+            "--add-opens=java.base/java.io=ALL-UNNAMED",
+            "--add-exports=java.base/jdk.internal.access=ALL-UNNAMED",
+            "-XX:+ExitOnOutOfMemoryError",
+        )
+        if (includes.isNotEmpty()) {
+            include(includes)
+        }
+        if (excludes.isNotEmpty()) {
+            exclude(excludes)
+        }
+        reports.junitXml.outputLocation.set(layout.buildDirectory.dir("test-results/$taskName"))
+        reports.html.outputLocation.set(layout.buildDirectory.dir("reports/tests/$taskName"))
+    }
+
+    val coreA = registerSubShard(
+        taskName = "${baseTaskName}CoreA",
+        descriptionText = "Runs $path debug non-Shots unit tests whose class name starts with [$prefixLabel].",
+        includes = shardAPatterns,
+        excludes = listOf(shotsPattern),
+    )
+    val coreB = registerSubShard(
+        taskName = "${baseTaskName}CoreB",
+        descriptionText = "Runs $path debug non-Shots unit tests excluding class names starting with [$prefixLabel].",
+        excludes = listOf(shotsPattern) + shardAPatterns,
+    )
+
+    // Wire upstream inputs directly inside afterEvaluate rather than baseProvider.map { ... } so Gradle does not
+    // add an implicit dependsOn(base) that would run the entire unsharded suite before every shard.
+    afterEvaluate {
+        val base = tasks.named(baseTaskName, AndroidUnitTest::class.java).get()
+        for (shardProvider in listOf(coreA, coreB)) {
+            shardProvider.configure {
+                testClassesDirs = base.testClassesDirs
+                classpath = base.classpath
+                inputs.files(base.testConfigInputs.resourceApk)
+                    .withPropertyName("androidResourceApk")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedAssets)
+                    .withPropertyName("androidMergedAssets")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedManifest)
+                    .withPropertyName("androidMergedManifest")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
+        }
+    }
+}
+
+registerChatCoreSubShards()
 

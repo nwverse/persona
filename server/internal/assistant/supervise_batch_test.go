@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -84,7 +85,7 @@ func TestStartedSignalBypassesRoutineCooldownAfterFailedStart(t *testing.T) {
 	}
 	order := s.gateDigestBatches([]string{"main"}, groups, now, 0, 10*time.Minute)
 	if !slices.Equal(order, []string{"main"}) || len(groups["main"]) != 1 || len(s.supervise.pending) != 0 {
-		t.Fatalf("sigStarted was held by 10m routine cooldown: order=%v groups=%v pending=%v", order, groups, s.supervise.pending)
+		t.Fatalf("supervisequeue.SigStarted was held by 10m routine cooldown: order=%v groups=%v pending=%v", order, groups, s.supervise.pending)
 	}
 }
 
@@ -278,7 +279,7 @@ func TestSupervisionBatchImmediateRescreensReleasedIdleWake(t *testing.T) {
 }
 
 func TestSupervisionBatchRealRecipientsDoNotHoldEachOther(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) { // the background recipient's own deadline passes on the bubble's clock
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) { // the background recipient's own deadline passes on the bubble's clock
 		s.noBackground = false // as newBackgroundService
 		f.mu.Lock()
 		f.made = 100

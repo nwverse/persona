@@ -3,7 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"iter"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/sdk/go/wire"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
@@ -16,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
@@ -32,11 +38,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
-	"iter"
-	"net/http"
-	"strings"
-	"sync/atomic"
-	"time"
 )
 
 // *Service is every component's platform.Base: each method forwards to the Service method of the same name, so a
@@ -296,6 +297,7 @@ func (s *Service) turnResumeComponent() *turnresume.Component {
 		turnresume.WithConversationDisabled(s.healthWriteDisabled),
 		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
 		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
+		turnresume.WithQueuedFor(s.relays.QueueCount),
 	)
 }
 
@@ -371,37 +373,48 @@ func (s *Service) viewsComp() *views.Component {
 		return c
 	}
 	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace:      s.agentCallerSpace,
-		AssistantID:           func() string { return s.id },
-		BroadcastFeedItem:     s.broadcastFeedItem,
-		CanonicalMachine:      s.canonical,
-		ConfirmOutboundOrErr:  s.confirmOutboundOrErr,
-		ConversationAvailable: s.conversationAvailable,
-		ConversationEvent:     s.conversationEvent,
-		ConversationSpace:     s.conversationSpace,
-		DenyMainRead:          s.denyMainRead,
-		ExitRedacts:           s.exitRedacts,
-		GuestOf:               s.guestOf,
-		HandleModuleCardAction: func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in wire.ViewActionInput) bool {
-			if strings.HasPrefix(key, healthhost.CardPrefix) {
-				s.healthTell().CardAction(w, r, st, conversation, key, in)
-				return true
+		AgentCallerSpace: s.agentCallerSpace, BroadcastFeedItem: s.broadcastFeedItem, CanonicalMachine: s.canonical,
+		ConfirmOutboundOrErr: s.confirmOutboundOrErr, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
+		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
+			st, ok := s.store().(logicalhistory.LogicalConversationStore)
+			if !ok {
+				return nil, false, nil
 			}
-			if serve, ours := s.moduleRuntime.Current().Kernel().OwnerWordsProgress().Apply(conversation, key, in); ours {
-				serve(w, r)
-				return true
+			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{SessionID: conv.SessionID, Before: before, Limit: limit, LazyImages: true})
+			if err != nil {
+				return nil, false, err
 			}
-			return false
+			return page.Items, page.HasMore != nil && *page.HasMore, nil
 		},
-		IsBackgroundSupervisor: func(ctx context.Context, session string) bool {
-			return s.isBackground(ctx, s.supervisionHoldKey(ctx, session))
+		MainChat: s.mainChat, OpenTaskPlansForSession: s.openTaskPlansForSession,
+		PageCallerBlock: func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
+			if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
+				return views.PageCallerGuest
+			}
+			var outward, startingRoutine, starting bool
+			if listing {
+				start, known, _ := s.startingToolCatalog(ctx, machine, session)
+				outward = known && (start.Outward() || s.visitor(ctx, machine, session) != "")
+				startingRoutine, starting = start.Origin() == conversationhistory.OriginTask && known, known
+			}
+			switch {
+			case outward || !starting && s.outwardReader(ctx, machine, session):
+				return views.PageCallerOutward
+			case !full:
+				return views.PageCallerAllowed
+			case s.isBackground(ctx, s.supervisionHoldKey(ctx, session)):
+				return views.PageCallerBackgroundSupervisor
+			case startingRoutine:
+				return views.PageCallerStartingRoutine
+			default:
+				return views.PageCallerAllowed
+			}
 		},
-		TimelineHistory: func(ctx context.Context) views.TimelineHistoryStore {
-			return s.historyDB(ctx)
+		PageOwnerSpaceHidden: func(ctx context.Context, callerSpace, ownerRef string) bool {
+			sp, known := s.conversationSpace(ctx, ownerRef)
+			return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DeniesMainRead())
 		},
-		MainChat:                s.mainChat,
-		OpenTaskPlansForSession: s.openTaskPlansForSession,
-		OutwardReader:           s.outwardReader,
+		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
 			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
 				return err
@@ -413,44 +426,37 @@ func (s *Service) viewsComp() *views.Component {
 			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, conversation)
 			return nil
 		},
-		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
-		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
-			st, ok := s.store().(logicalhistory.LogicalConversationStore)
-			if !ok {
-				return nil, false, nil
+		RedactPageAlert: func(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string) {
+			if sp, known := s.conversationSpace(ctx, ownerRef); sp != "" && (!known || s.exitRedacts(ctx, title+"\n"+body, ownerRef, sp)) {
+				return s.redactedNotice(ctx, l, sp)
 			}
-			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{
-				SessionID:  conv.SessionID,
-				Before:     before,
-				Limit:      limit,
-				LazyImages: true,
-			})
-			if err != nil {
-				return nil, false, err
-			}
-			return page.Items, page.HasMore != nil && *page.HasMore, nil
+			return title, body
 		},
-		RedactedNotice: s.redactedNotice,
-		SameMachine:    s.sameMachine,
-		Schedule:       func() views.ScheduleRefresh { return s.schedule() },
-		SendOnce:       s.sendOnce,
-		ShowInSidebar:  s.showInSidebar,
-		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
-			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == conversationhistory.OriginTask && known, known
-		},
-		TimelineModels: func() views.TimelineModels { return s.models() },
+		SameMachine: s.sameMachine, SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
 		ViewSettings: func(ctx context.Context) views.SettingsView {
-			var v Settings
-			if cfg, ok := ctx.Value(&s.prefs.profile).(*Settings); ok {
-				v = *cfg
-			} else {
-				v, _ = s.settingsLastGood(ctx)
+			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
+			if !ok {
+				lg, _ := s.settingsLastGood(ctx)
+				v = &lg
 			}
 			return views.NewSettingsView(v.Pages.Dashboards(), v.Features.On(featurechannel.FeatureTimelineHighlights()), v.Zone.Name())
 		},
-	}))
+	}, views.WithRuntimeConfig(
+		func() string { return s.id }, func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
+		func() views.ScheduleRefresh { return s.schedule() }, func() views.TimelineModels { return s.models() },
+		func(ctx context.Context) views.TimelineHistoryStore { return s.historyDB(ctx) },
+		func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in wire.ViewActionInput) bool {
+			if strings.HasPrefix(key, healthhost.CardPrefix) {
+				s.healthTell().CardAction(w, r, st, conversation, key, in)
+				return true
+			}
+			if serve, ours := s.moduleRuntime.Current().Kernel().OwnerWordsProgress().Apply(conversation, key, in); ours {
+				serve(w, r)
+				return true
+			}
+			return false
+		},
+	)))
 	return s.viewsComponent.Load()
 }
 
@@ -536,9 +542,8 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		return c
 	}
 	s.agentNames.CompareAndSwap(nil, assembly.NewAgentNaming(s, s, s, assembly.AgentNamingPorts{
-		ArchivedRow: s.archives().Lookup,
-		Ask:         s.Ask,
-		FindAgent:   s.findAgent,
+		Ask:       s.Ask,
+		FindAgent: s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {
 			m, ok := s.fleetMachineByID(id, false)
 			if !ok {
@@ -546,24 +551,25 @@ func (s *Service) agentNaming() *agentnaming.Component {
 			}
 			return m.ID, func(sess proto.Session) bool { return fleetIsAssistant(m, sess) }, true
 		},
-		FleetOn: s.fleetOn,
-		InteractionPages: func() agentnaming.InteractionPager {
+		IsMain: s.isMain,
+		NamingPrefs: func(ctx context.Context) (agentnaming.Prefs, bool) {
+			v, ok := s.savedSettings(ctx)
+			return v.Naming.Prefs(), ok
+		},
+		PublishSessions: s.publishSessions,
+	}, agentnaming.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		s.models,
+		func() agentnaming.ArchiveLookup { return s.archives() },
+		func() agentnaming.DisplayPrefs { return s.agentPrefs() },
+		func() agentnaming.InteractionPager {
 			st := s.fleetStore()
 			if st == nil {
 				return nil
 			}
 			return guardedStore{st}
 		},
-		IsMain: s.isMain,
-		Models: s.models,
-		NamingPrefs: func(ctx context.Context) (agentnaming.Prefs, bool) {
-			v, ok := s.savedSettings(ctx)
-			return v.Naming.Prefs(), ok
-		},
-		PublishSessions: s.publishSessions,
-		UseHerdrTabName: s.useHerdrTabName,
-		UserSpoke:       func(err error) bool { return errors.Is(err, errUserSpoke) },
-	}))
+	)))
 	return s.agentNames.Load()
 }
 

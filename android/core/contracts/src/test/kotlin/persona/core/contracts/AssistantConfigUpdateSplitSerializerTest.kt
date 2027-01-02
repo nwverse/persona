@@ -29,7 +29,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "main_tasks_quiet", "main_background_folded", "recent_task_chats",
         "conversation_tag_filters", "conversation_groups", "next_suggestions",
         "main_supervises_own_tasks", "close_ended_terminals", "default_permission_mode",
-        "permission_tier",
+        "permission_tier", "permission_policy",
         "agent_card_supervision", "agent_cards_to_owner", "owner_reply_approval",
         "persistent_owner_action_cards", "owner_reply_approval_phrases",
         "conversation_order", "dashboards", "auto_supervision_messages",
@@ -63,7 +63,7 @@ class AssistantConfigUpdateSplitSerializerTest {
 
     @Test fun flattenedDescriptorKeepsAllWireNamesInOrder() {
         val descriptor = AssistantConfigUpdateSerializer.descriptor
-        assertEquals(88, descriptor.elementsCount)
+        assertEquals(89, descriptor.elementsCount)
         val actual = (0 until descriptor.elementsCount).map { descriptor.getElementName(it) }
         assertEquals(expectedWireNames, actual)
     }
@@ -81,6 +81,9 @@ class AssistantConfigUpdateSplitSerializerTest {
             mainTasksQuiet = true,
             defaultPermissionMode = "plan",
             permissionTier = persona.core.contracts.api.PermissionTier.AcceptEdits,
+            permissionPolicy = persona.core.contracts.api.PermissionPolicyWrite.Preset(
+                persona.core.contracts.api.PermissionPreset.DeveloperVelocity,
+            ),
             agentCardSupervision = "all",
             agentCardsToOwner = false,
             supervisionBatchMinutes = 15,

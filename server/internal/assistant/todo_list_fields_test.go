@@ -88,11 +88,9 @@ func TestTodosListFieldsNotesPreservesFullTextAndWindow(t *testing.T) {
 	notes := "  " + strings.Repeat("draft ", 40) + "  \r\n\nThe final paragraph.\n"
 	wantNotes := map[string]string{latestID: notes, earlierID: ""}
 	s := manyTodos(3)
-	s.todos.mu.Lock()
 	for id, text := range wantNotes {
-		s.todos.todos[id].Notes = text
+		bookEditRow(s, id, func(t *todobook.Todo) { t.Notes = text })
 	}
-	s.todos.mu.Unlock()
 
 	for _, query := range []string{"?closed_limit=2", "?limit=2"} {
 		t.Run(query, func(t *testing.T) {
@@ -135,34 +133,40 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	last := at.Add(2 * time.Minute)
 	until := time.Date(2035, 10, 1, 10, 0, 0, 0, time.UTC)
 	s := manyTodos(4)
-	s.todos.mu.Lock()
-	parked := s.todos.todos[parkedID]
-	parked.DoneAt, parked.DoneBy, parked.DoneReason, parked.Agents = nil, "", "", nil
-	parked.Notes = notes
-	ledger := parked.Supervision
-	ledger.State, ledger.Round, ledger.UpdatedAt = todobook.ReviewParked, 4, last
-	ledger.AutoReview, ledger.Waits, ledger.Investigation = &AutoReview{Judged: long}, &OwnerWait{Reason: long}, &investigationFindings{Version: 1}
-	ledger.Progress = &TaskProgress{At: at, Kind: "progress", Step: 2, Steps: 5, Line: long, Text: "Agent's own wording", Detail: long, Evidence: []string{long}}
-	ledger.Reviews = []TaskReview{
-		{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "older owner question"},
-		{At: at, Verdict: todobook.ReviewNeedsUser, Reason: long, Note: long, Checks: []ReviewCheck{{Criterion: "PR merged to main", Evidence: long}}},
-		{At: at.Add(time.Minute), Verdict: todobook.ReviewRework, Note: "intermediate round"},
-		{At: last, Verdict: todobook.ReviewParked, Reason: "Waiting for a response", Note: long, Until: until, WaitingOn: "external_event", Parks: 3,
-			Evidence: &ParkEvidence{Kind: "external_event", Target: "Response", URL: "https://example.com/status", Wake: "Response arrives",
-				Ready: true, InteractionID: "interaction_fixture", RecordedBy: "conv1"}},
-	}
-	accepted := s.todos.todos[acceptedID].Supervision
-	acceptedAskAt := accepted.UpdatedAt.Add(-time.Minute)
-	accepted.Reviews = append([]TaskReview{{At: acceptedAskAt, Verdict: todobook.ReviewNeedsUser, Reason: "Confirm the result"}}, accepted.Reviews...)
-	accepted.Progress = &TaskProgress{At: at, Kind: "done", Text: "Tests passed", Detail: long}
-	decision := s.todos.todos[decisionID]
-	decision.DoneAt, decision.DoneBy, decision.DoneReason = nil, "", ""
-	decision.Supervision.State, decision.Supervision.DoneWhen = todobook.ReviewNeedsUser, nil
-	decision.Supervision.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Choose a destination",
-		Checks: []ReviewCheck{{Criterion: "Deliver the report", Met: true, Evidence: "Report is ready"}}}}
-	plain := s.todos.todos[plainID]
-	plain.Supervision, plain.Notes = nil, " \r\n\t"
-	s.todos.mu.Unlock()
+	bookEditFull(s, parkedID, func(parked *todobook.Todo) {
+		parked.DoneAt, parked.DoneBy, parked.DoneReason, parked.Agents = nil, "", "", nil
+		parked.Notes = notes
+		ledger := parked.Supervision
+		ledger.State, ledger.Round, ledger.UpdatedAt = todobook.ReviewParked, 4, last
+		ledger.AutoReview, ledger.Waits, ledger.Investigation = &todobook.AutoReview{Judged: long}, &todobook.OwnerWait{Reason: long}, &todobook.InvestigationFindings{Version: 1}
+		ledger.Progress = &todobook.TaskProgress{At: at, Kind: "progress", Step: 2, Steps: 5, Line: long, Text: "Agent's own wording", Detail: long, Evidence: []string{long}}
+		ledger.Reviews = []todobook.TaskReview{
+			{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "older owner question"},
+			{At: at, Verdict: todobook.ReviewNeedsUser, Reason: long, Note: long, Checks: []todobook.ReviewCheck{{Criterion: "PR merged to main", Evidence: long}}},
+			{At: at.Add(time.Minute), Verdict: todobook.ReviewRework, Note: "intermediate round"},
+			{At: last, Verdict: todobook.ReviewParked, Reason: "Waiting for a response", Note: long, Until: until, WaitingOn: "external_event", Parks: 3,
+				Evidence: &todobook.ParkEvidence{Kind: "external_event", Target: "Response", URL: "https://example.com/status", Wake: "Response arrives",
+					Ready: true, InteractionID: "interaction_fixture", RecordedBy: "conv1"}},
+		}
+	})
+	acceptedBefore := todoNow(s, acceptedID)
+	acceptedAskAt := acceptedBefore.Supervision.UpdatedAt.Add(-time.Minute)
+	acceptedUpdatedAt := acceptedBefore.Supervision.UpdatedAt
+	bookEditFull(s, acceptedID, func(accepted *todobook.Todo) {
+		acc := accepted.Supervision
+		acc.Reviews = append([]todobook.TaskReview{{At: acceptedAskAt, Verdict: todobook.ReviewNeedsUser, Reason: "Confirm the result"}}, acc.Reviews...)
+		acc.Progress = &todobook.TaskProgress{At: at, Kind: "done", Text: "Tests passed", Detail: long}
+	})
+	bookEditFull(s, decisionID, func(decision *todobook.Todo) {
+		decision.DoneAt, decision.DoneBy, decision.DoneReason = nil, "", ""
+		decision.Supervision.State, decision.Supervision.DoneWhen = todobook.ReviewNeedsUser, nil
+		decision.Supervision.Reviews = []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Choose a destination",
+			Checks: []todobook.ReviewCheck{{Criterion: "Deliver the report", Met: true, Evidence: "Report is ready"}}}}
+	})
+	bookEditFull(s, plainID, func(plain *todobook.Todo) {
+		plain.Supervision = nil
+		plain.Notes = " \r\n\t"
+	})
 	briefstest.ReplaceRecord(t, &s.tbriefs, s, parkedID, func(rec *briefs.BriefRecord) {
 		rec.Request = &briefs.BriefRequest{Text: long, At: at, Conversation: "conv1", MessageID: "message_fixture"}
 	})
@@ -174,7 +178,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	})
 	briefstest.Unlink(t, &s.tbriefs, s, plainID)
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{decisionID: {AskedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide,
-		Reason: "Where should the report go?", Recommend: "Inbox", Options: []DecisionOption{{Label: "Inbox"}, {Label: "Archive"}}}})
+		Reason: "Where should the report go?", Recommend: "Inbox", Options: []todobook.DecisionOption{{Label: "Inbox"}, {Label: "Archive"}}}})
 
 	full, fullEnvelope := readTodoListJSON(t, s, "")
 	projected, projectedEnvelope := readTodoListJSON(t, s, "?fields=list")
@@ -232,7 +236,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	assertTodoListField(t, acceptedSup, "progress", map[string]any{"at": at, "kind": "done", "text": "Tests passed"})
 	assertTodoListField(t, acceptedSup, "reviews", []map[string]any{
 		{"at": acceptedAskAt, "verdict": todobook.ReviewNeedsUser, "reason": "Confirm the result"},
-		{"at": accepted.UpdatedAt, "verdict": todobook.ReviewAccepted, "note": "merged and covered by a UI test",
+		{"at": acceptedUpdatedAt, "verdict": todobook.ReviewAccepted, "note": "merged and covered by a UI test",
 			"checks": []map[string]any{{"criterion": "PR merged to main", "met": true}, {"criterion": "a test covers landscape", "met": true}}},
 	})
 	decisionRow := todoListJSON[map[string]json.RawMessage](t, projected[2])
@@ -290,7 +294,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 }
 
 // Count the marks the same way as checklist and checkCount in web/src/lib/supervision.ts (#22450).
-func todoListChecklistCount(v *Supervision) (met, total int) {
+func todoListChecklistCount(v *todobook.Supervision) (met, total int) {
 	latest := make(map[string]bool)
 	current := len(v.DoneWhen) > 0 && v.Criteria != nil
 	if current {
@@ -331,28 +335,29 @@ func TestTodosListFieldsKeepsChecklistCounts(t *testing.T) {
 	prefix := strings.Repeat("界", 160) // i18n-ignore
 	passed, stale, missing := prefix+" passes", prefix+" needs fresh evidence", "Release notes are ready"
 	s := manyTodos(2)
-	s.todos.mu.Lock()
-	current, legacy := s.todos.todos[currentID], s.todos.todos[legacyID]
-	at := current.UpdatedAt
-	current.PRStatus = &stages.TodoPRStatus{URL: current.PRURL, HeadOID: "current", State: "open", CheckedAt: at}
-	current.Supervision.DoneWhen = []string{passed, stale, missing}
-	current.Supervision.Criteria = []db.TodoCriterion{
-		{Criterion: passed, State: "met", Evidence: "Tests passed",
-			Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, Path: "report.txt"}}},
-		{Criterion: stale, State: "met", At: &at,
-			Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: current.PRURL, HeadOid: "previous"}}},
-		{Criterion: missing, State: "not_met", Evidence: "Still in draft"},
-	}
-	legacy.Supervision.DoneWhen = nil
-	legacy.Supervision.Reviews = []TaskReview{
-		{At: at.Add(-3 * time.Minute), Verdict: todobook.ReviewRework, Checks: []ReviewCheck{{Criterion: "Send summary", Met: true}}},
-		{At: at.Add(-2 * time.Minute), Verdict: todobook.ReviewNeedsUser, Checks: []ReviewCheck{
-			{Criterion: "Confirm numbers", Met: true}, {Criterion: "Publish report", Met: false, Evidence: "Awaiting a decision"},
-		}},
-		{At: at.Add(-time.Minute), Verdict: todobook.ReviewRework, Checks: []ReviewCheck{{Criterion: "Confirm numbers", Met: false}}},
-		{At: at, Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: "Publish report", Met: true, Evidence: "Report is ready"}}},
-	}
-	s.todos.mu.Unlock()
+	at := todoNow(s, currentID).UpdatedAt
+	bookEditFull(s, currentID, func(current *todobook.Todo) {
+		current.PRStatus = &stages.TodoPRStatus{URL: current.PRURL, HeadOID: "current", State: "open", CheckedAt: at}
+		current.Supervision.DoneWhen = []string{passed, stale, missing}
+		current.Supervision.Criteria = []db.TodoCriterion{
+			{Criterion: passed, State: "met", Evidence: "Tests passed",
+				Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, Path: "report.txt"}}},
+			{Criterion: stale, State: "met", At: &at,
+				Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: current.PRURL, HeadOid: "previous"}}},
+			{Criterion: missing, State: "not_met", Evidence: "Still in draft"},
+		}
+	})
+	bookEditFull(s, legacyID, func(legacy *todobook.Todo) {
+		legacy.Supervision.DoneWhen = nil
+		legacy.Supervision.Reviews = []todobook.TaskReview{
+			{At: at.Add(-3 * time.Minute), Verdict: todobook.ReviewRework, Checks: []todobook.ReviewCheck{{Criterion: "Send summary", Met: true}}},
+			{At: at.Add(-2 * time.Minute), Verdict: todobook.ReviewNeedsUser, Checks: []todobook.ReviewCheck{
+				{Criterion: "Confirm numbers", Met: true}, {Criterion: "Publish report", Met: false, Evidence: "Awaiting a decision"},
+			}},
+			{At: at.Add(-time.Minute), Verdict: todobook.ReviewRework, Checks: []todobook.ReviewCheck{{Criterion: "Confirm numbers", Met: false}}},
+			{At: at, Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: "Publish report", Met: true, Evidence: "Report is ready"}}},
+		}
+	})
 
 	full, _ := readTodoListJSON(t, s, "")
 	projected, _ := readTodoListJSON(t, s, "?fields=list")
@@ -367,8 +372,8 @@ func TestTodosListFieldsKeepsChecklistCounts(t *testing.T) {
 		f := todoListJSON[map[string]json.RawMessage](t, full[i])
 		assertTodoListField(t, p, "id", want.id)
 		assertTodoListField(t, f, "id", want.id)
-		fullMet, fullTotal := todoListChecklistCount(todoListJSON[*Supervision](t, f["supervision"]))
-		projMet, projTotal := todoListChecklistCount(todoListJSON[*Supervision](t, p["supervision"]))
+		fullMet, fullTotal := todoListChecklistCount(todoListJSON[*todobook.Supervision](t, f["supervision"]))
+		projMet, projTotal := todoListChecklistCount(todoListJSON[*todobook.Supervision](t, p["supervision"]))
 		if fullMet != want.met || fullTotal != 3 || projMet != fullMet || projTotal != fullTotal {
 			t.Errorf("%s: projected count %d/%d, full count %d/%d, want both %d/3",
 				want.id, projMet, projTotal, fullMet, fullTotal, want.met)
@@ -400,11 +405,9 @@ func TestTodosListFieldsKeepsChecklistCounts(t *testing.T) {
 
 func TestTodosListFieldsPageBudgetUsesProjectedBytes(t *testing.T) {
 	s := manyTodos(4)
-	s.todos.mu.Lock()
-	for _, row := range s.todos.todos {
-		row.Notes = strings.Repeat("<", todoPageBudgetBytes/4) // JSON escaping makes even one full row oversized.
+	for _, row := range s.book().TreeRows() {
+		bookEditRow(s, row.ID, func(t *todobook.Todo) { t.Notes = strings.Repeat("<", todoPageBudgetBytes/4) }) // JSON escaping makes even one full row oversized.
 	}
-	s.todos.mu.Unlock()
 	full, fullEnvelope := readTodoListJSON(t, s, "?limit=4")
 	if len(full) != 1 || string(fullEnvelope["oversized"]) != "true" {
 		t.Fatal("the full row should exceed the page budget")
@@ -416,11 +419,9 @@ func TestTodosListFieldsPageBudgetUsesProjectedBytes(t *testing.T) {
 
 	// Large fields that survive projection still count at their JSON-encoded size.
 	title := strings.Repeat("<", todoPageBudgetBytes/9)
-	s.todos.mu.Lock()
-	for _, row := range s.todos.todos {
-		row.Title = title
+	for _, row := range s.book().TreeRows() {
+		bookEditRow(s, row.ID, func(t *todobook.Todo) { t.Title = title })
 	}
-	s.todos.mu.Unlock()
 	rows, envelope = readTodoListJSON(t, s, "?limit=4&fields=list")
 	if len(rows) != 1 || len(rows[0]) < 2<<20 || len(rows[0]) >= todoPageBudgetBytes || envelope["oversized"] != nil ||
 		string(envelope["has_more"]) != "true" || envelope["next_cursor"] == nil {

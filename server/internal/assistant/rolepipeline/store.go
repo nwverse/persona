@@ -216,25 +216,6 @@ func ActiveLinkTime[T any](items []T, match func(T) (time.Time, bool)) (time.Tim
 	return time.Time{}, false
 }
 
-// CommitIfTargetLinked runs target ownership verification and conditional pipeline CAS under the caller's task
-// membership write lock, firing onChanged only after releasing that lock.
-func CommitIfTargetLinked(ctx context.Context, h PipelineStoreHost, lock, unlock func(),
-	verify func() (time.Time, bool, bool), p *assistantwire.RolePipeline, expected int64,
-	machine, session string, linkedAt, now time.Time, onChanged func(context.Context)) (*assistantwire.RolePipeline, error) {
-	lock()
-	at, owned, known := verify()
-	if !known || !owned || !linkedAt.IsZero() && !SameLinkTime(at, linkedAt) {
-		unlock()
-		return nil, ErrTargetSessionNotLinked
-	}
-	saved, err := SaveIfAgentLinked(ctx, h, p, expected, machine, session, linkedAt, now)
-	unlock()
-	if err == nil && onChanged != nil {
-		onChanged(ctx)
-	}
-	return saved, err
-}
-
 // ReleaseMatching releases every matching producer item and joins all errors.
 func ReleaseMatching[T any](items []T, match func(T) bool, release func(T) error) error {
 	var errs []error

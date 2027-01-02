@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -198,7 +200,7 @@ func TestCommandGateUsageLeavesProxyWritesUnapproved(t *testing.T) {
 func TestCommandGateUsageRuntimeTool(t *testing.T) {
 	n, fh, cwd := commandGateUsageNode(t)
 	recordtest.Put(n.state, testThread, recordtest.Row{Cwd: cwd})
-	res := n.assistantGateTool(context.Background(), &n.policyConfig().Gates[0], testThread, json.RawMessage(`{"args":["--help"]}`))
+	res := nodeassistant.AssistantGateTool(context.Background(), gateExecDeps{gateCatalogDeps{n}}, &n.policyConfig().Gates[0], testThread, json.RawMessage(`{"args":["--help"]}`))
 	if out := resultText(res); !strings.HasPrefix(out, "usage: ats METHOD PATH") || strings.Contains(out, "script argument") || len(fh.interactions()) != 0 {
 		t.Fatalf("result=%q cards=%d, want usage without running the skill or asking for permission", out, len(fh.interactions()))
 	}

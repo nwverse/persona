@@ -34,13 +34,13 @@ func toolCall(id, name, input string, at time.Time) proto.Item {
 }
 
 // checkFixture is a supervised to-do with one Agent (box/worker) whose latest turn is items, and a check linked to it.
-func checkFixture(t *testing.T, lang i18n.Lang) (*Service, *fakeHub, Todo, schedule.Task, *[]proto.Item) {
+func checkFixture(t *testing.T, lang i18n.Lang) (*Service, *fakeHub, todobook.Todo, schedule.Task, *[]proto.Item) {
 	t.Helper()
 	s, f, todo := scheduledTodoFixture(t)
 	f.mu.Lock()
 	f.hello.Locale = string(lang)
 	f.mu.Unlock()
-	todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "worker"}}
+	todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}}
 	putTodo(s, todo)
 	items := &[]proto.Item{{Role: "user", Kind: proto.KindText, Text: "Find where the limit is decided", TS: time.Now().Add(-time.Hour)}}
 	f.answerNode(DeviceSessionItems, func(machine string, _ json.RawMessage) (any, error) {
@@ -175,7 +175,7 @@ func TestScheduledTodoNoProgressReasonIsEvidence(t *testing.T) {
 			if want := schedule.ScheduleEvidence(lang, s.location(t.Context()), current.TodoProgress.Since, run.At, 2); second.Reason != want {
 				t.Fatalf("the streak's waits are not its reason: %q, want %q", second.Reason, want)
 			}
-			cur, _ := s.todoNow(todo.ID)
+			cur, _ := s.book().Now(todo.ID)
 			review := cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1]
 			if review.Verdict != todobook.ReviewNeedsUser || !strings.HasPrefix(review.Reason, second.Reason) ||
 				strings.Contains(review.Note, "working normally") || !strings.Contains(review.Note, second.Reason) {
@@ -194,7 +194,7 @@ func TestScheduledTodoNoProgressReasonIsEvidence(t *testing.T) {
 func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 	s, _, todo, task, _ := checkFixture(t, i18n.En)
 	s.todoAskAfter = 0 // the real floor
-	cur, _ := s.todoNow(todo.ID)
+	cur, _ := s.book().Now(todo.ID)
 	cur.Supervision.ExpectMinutes = 90
 	putTodo(s, cur)
 	assessTodoBaseline(t, s, task.ID)
@@ -203,7 +203,7 @@ func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 		t.Fatalf("the first no-progress run did not tell the supervisor: %+v", got)
 	}
 	_, second := assessTodoRun(t, s, task.ID, nil)
-	if cur, _ = s.todoNow(todo.ID); second.NoProgress != 2 || cur.Supervision.State == todobook.ReviewNeedsUser {
+	if cur, _ = s.book().Now(todo.ID); second.NoProgress != 2 || cur.Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("a 90-minute task went to the owner after two short windows: %+v %+v", second, cur.Supervision)
 	}
 	// The ask-after floor (SpinAfter/ExpectMinutes) is covered by the schedule package's askAfter unit test.
@@ -213,7 +213,7 @@ func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 	sc.Tasks[sc.IndexLocked(task.ID)].TodoProgress.Since = time.Now().Add(-136 * time.Minute)
 	sc.Mu.Unlock()
 	_, third := assessTodoRun(t, s, task.ID, nil)
-	if cur, _ = s.todoNow(todo.ID); third.NoProgress != 3 || cur.Supervision.State != todobook.ReviewNeedsUser {
+	if cur, _ = s.book().Now(todo.ID); third.NoProgress != 3 || cur.Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("a stall past the floor did not reach the owner: %+v %+v", third, cur.Supervision)
 	}
 }
@@ -542,9 +542,9 @@ func TestScheduledTodoCheckDecisionIsRecorded(t *testing.T) {
 func TestScheduledTodoWorkerCheckDecisionGoesAboveTheLeader(t *testing.T) {
 	s, _, worker := scheduledTodoFixture(t)
 	ctx := t.Context()
-	leader := Todo{ID: "task-leader", Origin: "conv1",
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "leader", Source: sourceLeader}},
-		Supervision: &Supervision{Supervisor: "conv1"}}
+	leader := todobook.Todo{ID: "task-leader", Origin: "conv1",
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "leader", Source: sourceLeader}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, leader)
 	worker.Origin = leaderRef("box", "leader")
 	worker.Supervision.Supervisor = worker.Origin

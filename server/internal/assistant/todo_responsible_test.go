@@ -20,11 +20,11 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		// Create with a session responsible party (kind lowercased, fields trimmed).
 		w := e.must("POST", "/api/v1/todos", `{"title":"Monitor rollout","responsible":{"kind":" Session ","name":" deploy-watch ","machine_id":" host-1 ","session_id":" sess-9 "}}`)
-		var created struct{ Todo Todo }
+		var created struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 			t.Fatalf("decode create: %v (%s)", err, w.Body)
 		}
-		wantSession := TodoResponsible{
+		wantSession := todobook.TodoResponsible{
 			Kind: db.ResponsibleSession, Name: "deploy-watch", MachineID: "host-1", SessionID: "sess-9",
 		}
 		if created.Todo.Responsible == nil || *created.Todo.Responsible != wantSession {
@@ -33,7 +33,7 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 
 		// GET single and LIST both include responsible.
 		w = e.must("GET", "/api/v1/todos/"+created.Todo.ID, "")
-		var fetched struct{ Todo Todo }
+		var fetched struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &fetched); err != nil || fetched.Todo.Responsible == nil || *fetched.Todo.Responsible != wantSession {
 			t.Fatalf("GET single = %s (%v)", w.Body, err)
 		}
@@ -84,11 +84,11 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 
 		// PATCH updates responsible to a person (without machine/session hints).
 		w = e.must("PATCH", "/api/v1/todos/"+created.Todo.ID, `{"responsible":{"kind":"person","name":"  Jordan  "}}`)
-		var updated struct{ Todo Todo }
+		var updated struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
 			t.Fatalf("decode patch person: %v", err)
 		}
-		wantPerson := TodoResponsible{Kind: db.ResponsiblePerson, Name: "Jordan"}
+		wantPerson := todobook.TodoResponsible{Kind: db.ResponsiblePerson, Name: "Jordan"}
 		if updated.Todo.Responsible == nil || *updated.Todo.Responsible != wantPerson {
 			t.Fatalf("updated responsible = %+v, want %+v", updated.Todo.Responsible, wantPerson)
 		}
@@ -103,7 +103,12 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 		// Reloading from Postgres preserves responsible.
 		if database != nil {
 			reloaded := New(Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t)})
-			got, ok, err := reloaded.todo(context.Background(), created.Todo.ID)
+			got, ok, err := func() (todobook.Todo, bool, error) {
+				if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
+					return todobook.Todo{}, false, err
+				}
+				return reloaded.book().Detail(context.Background(), created.Todo.ID)
+			}()
 			if err != nil || !ok || got.Responsible == nil || *got.Responsible != wantPerson {
 				t.Fatalf("reloaded responsible = %+v (ok=%v err=%v), want %+v", got.Responsible, ok, err, wantPerson)
 			}
@@ -140,7 +145,7 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 
 		// PATCH responsible: null clears it cleanly.
 		w = e.must("PATCH", "/api/v1/todos/"+created.Todo.ID, `{"responsible":null}`)
-		var cleared struct{ Todo Todo }
+		var cleared struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &cleared); err != nil {
 			t.Fatalf("decode clear: %v", err)
 		}
@@ -155,7 +160,12 @@ func TestTodoResponsibleAPIAndPersistence(t *testing.T) {
 		}
 		if database != nil {
 			reloaded := New(Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t)})
-			got, ok, err := reloaded.todo(context.Background(), created.Todo.ID)
+			got, ok, err := func() (todobook.Todo, bool, error) {
+				if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
+					return todobook.Todo{}, false, err
+				}
+				return reloaded.book().Detail(context.Background(), created.Todo.ID)
+			}()
 			if err != nil || !ok || got.Responsible != nil {
 				t.Fatalf("reloaded after clear = %+v (ok=%v err=%v), want nil", got.Responsible, ok, err)
 			}
@@ -167,7 +177,7 @@ func TestTodoResponsibleChangedEvents(t *testing.T) {
 	todoEventStores(t, func(t *testing.T, e *todoEventEnv, _ *db.DB) {
 		// Create with responsible includes it in todo.changed.
 		w := e.must("POST", "/api/v1/todos", `{"title":"External run","responsible":{"kind":"session","name":"nightly-bench","machine_id":"gpu-1","session_id":"tmux-7"}}`)
-		var created struct{ Todo Todo }
+		var created struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 			t.Fatal(err)
 		}
@@ -228,55 +238,49 @@ func TestDirectionTreeResponsibleStateAndCounts(t *testing.T) {
 	// 3. Responsible set via real PATCH, no linked agent, stale (no updates for >= 2h) -> stuck (not planned).
 	staleRespID := e.task("External session stale", supervisedBy("conv_lead_a"))
 	e.must("PATCH", "/api/v1/todos/"+staleRespID, `{"responsible":{"kind":"session","name":"old-runner"}}`)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[staleRespID].CreatedAt = stale
-	e.s.todos.todos[staleRespID].UpdatedAt = stale
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, staleRespID, func(t *todobook.Todo) { t.CreatedAt = stale })
+	bookEditFull(e.s, staleRespID, func(t *todobook.Todo) { t.UpdatedAt = stale })
 
 	// 4. Responsible set via real PATCH, no linked agent, pending review -> review.
-	reviewRespID := e.task("External session pending review", func(td *Todo) {
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewPending}
+	reviewRespID := e.task("External session pending review", func(td *todobook.Todo) {
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewPending}
 		td.DirectionID = "conv_lead_a"
 	})
 	e.must("PATCH", "/api/v1/todos/"+reviewRespID, `{"responsible":{"kind":"session","name":"ci-watch"}}`)
 
 	// 5. Responsible set via real PATCH, no linked agent, needs_user -> needs_you.
-	needsRespID := e.task("External person needs owner", func(td *Todo) {
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewNeedsUser}
+	needsRespID := e.task("External person needs owner", func(td *todobook.Todo) {
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", State: todobook.ReviewNeedsUser}
 		td.DirectionID = "conv_lead_a"
 	})
 	e.must("PATCH", "/api/v1/todos/"+needsRespID, `{"responsible":{"kind":"person","name":"Riley"}}`)
 
 	// 6. Linked Persona agent takes precedence over responsible:
 	//    - linked needs_you agent wins over fresh responsible.
-	linkedNeedsID := e.task("Linked agent needs you", func(td *Todo) {
-		td.Supervision = &Supervision{Supervisor: "conv_lead_b"}
+	linkedNeedsID := e.task("Linked agent needs you", func(td *todobook.Todo) {
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
 		td.DirectionID = "conv_lead_b"
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-needs"}}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-needs"}}
 	})
 	e.must("PATCH", "/api/v1/todos/"+linkedNeedsID, `{"responsible":{"kind":"person","name":"Alex"}}`)
 	//    - linked working agent stays working even when to-do updated_at is stale.
-	linkedWorkID := e.task("Linked agent working", func(td *Todo) {
-		td.Supervision = &Supervision{Supervisor: "conv_lead_b"}
+	linkedWorkID := e.task("Linked agent working", func(td *todobook.Todo) {
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
 		td.DirectionID = "conv_lead_b"
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-work"}}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-work"}}
 	})
 	e.must("PATCH", "/api/v1/todos/"+linkedWorkID, `{"responsible":{"kind":"session","name":"ext-1"}}`)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[linkedWorkID].CreatedAt = stale
-	e.s.todos.todos[linkedWorkID].UpdatedAt = stale
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, linkedWorkID, func(t *todobook.Todo) { t.CreatedAt = stale })
+	bookEditFull(e.s, linkedWorkID, func(t *todobook.Todo) { t.UpdatedAt = stale })
 	//    - linked stale idle agent is stuck (linked agent precedence).
-	linkedStaleID := e.task("Linked idle agent stale", func(td *Todo) {
-		td.Supervision = &Supervision{Supervisor: "conv_lead_b"}
+	linkedStaleID := e.task("Linked idle agent stale", func(td *todobook.Todo) {
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
 		td.DirectionID = "conv_lead_b"
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
 	})
 	e.must("PATCH", "/api/v1/todos/"+linkedStaleID, `{"responsible":{"kind":"session","name":"ext-2"}}`)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[linkedStaleID].CreatedAt = stale
-	e.s.todos.todos[linkedStaleID].UpdatedAt = stale
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, linkedStaleID, func(t *todobook.Todo) { t.CreatedAt = stale })
+	bookEditFull(e.s, linkedStaleID, func(t *todobook.Todo) { t.UpdatedAt = stale })
 
 	tree := e.s.directionTree(context.Background(), now)
 	if len(tree.Directions) != 3 {

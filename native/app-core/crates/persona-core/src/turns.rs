@@ -121,13 +121,9 @@ pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     let mut depth: isize = 1;
     let mut best_depth: isize = isize::MAX;
     let mut best_close: Option<(usize, usize)> = None;
-    let bytes = text.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+    while let Some(next) = text[i..].find('<') {
+        i += next;
         let slice = &text[i..];
         let mut matched_close: Option<usize> = None;
         for tag in CONTEXT_TAGS {

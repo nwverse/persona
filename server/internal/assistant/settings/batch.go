@@ -80,6 +80,7 @@ type BatchCardEntry struct {
 	key       string
 	action    string
 	summary   string
+	proposal  string
 	value     json.RawMessage
 	preview   *Preview
 	sensitive bool
@@ -100,10 +101,17 @@ func NewBatchCardEntry(title, key, action, summary string, value json.RawMessage
 	}
 }
 
+// WithProposal attaches the stable stale-check proposal text when the displayed summary includes transient advisories.
+func (e BatchCardEntry) WithProposal(proposal string) BatchCardEntry {
+	e.proposal = proposal
+	return e
+}
+
 func (e BatchCardEntry) Title() string     { return e.title }
 func (e BatchCardEntry) Key() string       { return e.key }
 func (e BatchCardEntry) Action() string    { return e.action }
 func (e BatchCardEntry) Summary() string   { return e.summary }
+func (e BatchCardEntry) Proposal() string  { return cmp.Or(e.proposal, e.summary) }
 func (e BatchCardEntry) Sensitive() bool   { return e.sensitive }
 func (e BatchCardEntry) Digest() string    { return e.digest }
 func (e BatchCardEntry) Preview() *Preview { return e.preview }
@@ -202,6 +210,7 @@ type BatchPlan struct {
 	entries       []BatchCardEntry
 	skipped       []string
 	summary       string
+	proposal      string
 	digest        string
 	decisionClass proto.DecisionClass
 	sensitive     bool
@@ -213,6 +222,7 @@ type BatchPlan struct {
 func (p *BatchPlan) Empty() bool                        { return len(p.entries) == 0 }
 func (p *BatchPlan) NoopResult() string                 { return FormatBatchNoopResult(p.skipped) }
 func (p *BatchPlan) Summary() string                    { return p.summary }
+func (p *BatchPlan) Proposal() string                   { return cmp.Or(p.proposal, p.summary) }
 func (p *BatchPlan) Digest() string                     { return p.digest }
 func (p *BatchPlan) DecisionClass() proto.DecisionClass { return p.decisionClass }
 func (p *BatchPlan) Sensitive() bool                    { return p.sensitive }
@@ -249,6 +259,7 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			return nil, err
 		}
 	}
+	planCtx = withBatchPlacementTargets(planCtx, req.changes)
 	seenNonTrust := map[string]struct{ key, action, value string }{}
 	type pendingTrust struct {
 		order int
@@ -444,6 +455,7 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 		entries:       entries,
 		skipped:       skipped,
 		summary:       FormatBatchSummary(l, entries),
+		proposal:      FormatBatchProposal(l, entries),
 		digest:        BatchDigest(entries, extraDigest),
 		decisionClass: batchClass,
 		sensitive:     anySensitive,
@@ -454,12 +466,12 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 }
 
 // ApplyBatch revalidates the entire approval before invoking exactly one writer.
-func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchHooks, prepared *BatchPlan, wantSummary, wantDigest string) (string, error) {
+func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchHooks, prepared *BatchPlan, wantProposal, wantDigest string) (string, error) {
 	fresh, err := PrepareBatch(ctx, req, l, hooks)
 	if err != nil {
 		return "", fmt.Errorf("%w: validate the approved batch against current state: %v", approval.ErrNotApplied, err)
 	}
-	if len(fresh.entries) == 0 || fresh.summary != wantSummary || fresh.digest != wantDigest || (prepared != nil && len(fresh.items) != len(prepared.items)) {
+	if len(fresh.entries) == 0 || fresh.Proposal() != wantProposal || fresh.digest != wantDigest || (prepared != nil && len(fresh.items) != len(prepared.items)) {
 		return "", approval.ErrStale
 	}
 	var receipts map[string]string
@@ -550,7 +562,7 @@ func RunBatch(
 		Unanswered:  unansweredText,
 		Durable:     durable,
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
-			return ApplyBatch(ctx, req, l, hooks, plan, plan.Summary(), plan.Digest())
+			return ApplyBatch(ctx, req, l, hooks, plan, plan.Proposal(), plan.Digest())
 		},
 	}
 	text, err := Confirm(ctx, h, card, op)
@@ -771,17 +783,70 @@ func BatchTitle(l i18n.Lang, count int) string {
 
 // FormatBatchSummary renders the numbered multi-item diff summary for the approval card.
 func FormatBatchSummary(l i18n.Lang, entries []BatchCardEntry) string {
+	return formatBatchEntries(l, entries, func(e BatchCardEntry) string { return e.summary })
+}
+
+// FormatBatchProposal renders the stable multi-item proposal used for stale-write verification.
+func FormatBatchProposal(l i18n.Lang, entries []BatchCardEntry) string {
+	return formatBatchEntries(l, entries, func(e BatchCardEntry) string { return e.Proposal() })
+}
+
+func formatBatchEntries(l i18n.Lang, entries []BatchCardEntry, text func(BatchCardEntry) string) string {
 	if len(entries) == 1 {
-		return entries[0].summary
+		return text(entries[0])
 	}
 	var b strings.Builder
 	b.WriteString(i18n.T(l, "assistant-settings_tool.batch_header", i18n.Args{"count": len(entries)}))
 	for i, e := range entries {
 		b.WriteByte('\n')
-		line := strings.ReplaceAll(strings.TrimSpace(e.summary), "\n", "\n   ")
+		line := strings.ReplaceAll(strings.TrimSpace(text(e)), "\n", "\n   ")
 		fmt.Fprintf(&b, "%d. %s", i+1, line)
 	}
 	return b.String()
+}
+
+type batchPlacementTargets struct {
+	hasLauncher bool
+	launcher    string
+	machine     string
+}
+
+type batchPlacementKey struct{}
+
+func withBatchPlacementTargets(ctx context.Context, changes []BatchChange) context.Context {
+	var targets batchPlacementTargets
+	for _, c := range changes {
+		if c.action != "set" {
+			continue
+		}
+		switch ManagerKey(c.key) {
+		case "assistant.launcher":
+			var name string
+			_ = json.Unmarshal(c.value, &name)
+			targets.hasLauncher = true
+			targets.launcher = strings.TrimSpace(name)
+		case MachineIDKey:
+			var id string
+			_ = json.Unmarshal(c.value, &id)
+			targets.machine = strings.TrimSpace(id)
+		}
+	}
+	if !targets.hasLauncher && targets.machine == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, batchPlacementKey{}, targets)
+}
+
+// BatchTargetLauncher reports whether the current batch sets assistant.launcher and its decoded launcher name.
+func BatchTargetLauncher(ctx context.Context) (name string, present bool) {
+	t, _ := ctx.Value(batchPlacementKey{}).(batchPlacementTargets)
+	return t.launcher, t.hasLauncher
+}
+
+// BatchTargetMachine returns the decoded assistant.machine_id target when set in the current batch, or "".
+func BatchTargetMachine(ctx context.Context) string {
+	t, _ := ctx.Value(batchPlacementKey{}).(batchPlacementTargets)
+	return t.machine
 }
 
 // BatchKeysSummary returns unique setting keys in first-seen order joined by ", ".

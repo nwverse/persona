@@ -73,7 +73,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 		}
 	})
 	recordtest.Load(n.state, map[string]recordtest.Row{id: {Launcher: "codex", OriginKnown: true}})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("initial list = %+v", rows)
 	}
 	var saved recordtest.Row
@@ -83,7 +83,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 	n.state = newRecords()
 	recordtest.Load(n.state, map[string]recordtest.Row{id: saved})
 	clearOfflineCodexSources(n)
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("list with persisted Cwd and cold registry = %+v", rows)
 	}
 	clearOfflineCodexSources(n)
@@ -272,11 +272,11 @@ func TestOfflineCodexAssistantNewAlternateHomeColdResume(t *testing.T) {
 	if !ok || source.Home() != home || source.Thread() != testThread || !fileExists(source.Path()) {
 		t.Fatalf("new source = %+v, present=%t", source, ok)
 	}
-	p := n.takeAssistant(wantID)
+	p := n.seat().Take(wantID)
 	if p == nil {
 		t.Fatal("the public ID did not own the new process")
 	}
-	stopAndWait([]*nodeassistant.Process{p})
+	nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait)
 	clearOfflineCodexSources(n)
 	codexapptest.ClearTrace(t, trace)
 	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
@@ -394,7 +394,7 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 	cwd := identity.HealthDir(n.home)
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	recordtest.Put(n.state, testThread, recordtest.Row{OriginKnown: true})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
 		t.Fatalf("list = %+v", rows)
 	}
 	if st, _ := recordtest.Get(n.state, testThread); st.Cwd != cwd || st.Launcher != "" {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -473,17 +474,16 @@ func TestAgentModesTargetAndSafetyRefusals(t *testing.T) {
 	t.Run("read-only task blocks permission_mode but allows model and effort", func(t *testing.T) {
 		ft := agentModesRig(t)
 		ft.sessions("mac", runningAgentSession("s1abcdef01"))
-		todo := Todo{
+		todo := todobook.Todo{
 			ID:        "todo_ro_1",
 			Origin:    "conv1",
 			Title:     "Inspect code",
 			CreatedAt: time.Now(),
 		}
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{todo.ID: &todo}
-		ft.s.todos.activeBySession = map[[2]string]string{{"mac", "s1abcdef01"}: todo.ID}
-		ft.s.todos.mu.Unlock()
+		seedTodoMap(ft.s, map[string]*todobook.Todo{todo.ID: &todo})
+		if err := ft.s.linkTodoAgentWithSource(context.Background(), todo.ID, "mac", "s1abcdef01", "", "", "", "", "manual", ""); err != nil {
+			t.Fatal(err)
+		}
 
 		mustSaveTestPlan(t, ft.s, &TaskPlan{ID: "plan_ro", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{{TodoID: todo.ID, Readonly: true}}})
 

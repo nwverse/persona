@@ -163,7 +163,7 @@ func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
 		}
 		return tuisubmittest.WithdrawNode{
 			Read: func(printed io.Reader) { n.readAssistant(p, printed) },
-			Row:  func() proto.Session { return n.assistantSessionsIn(nil)[0] },
+			Row:  func() proto.Session { return n.AssistantSessionsIn(nil)[0] },
 			Write: func(id, text string, midTurn bool, images ...proto.Image) error {
 				n.echoes.AppendRecordForTest(p.ID(), &transcriptindex.EchoRecord{ClientMsgID: id})
 				if !midTurn {
@@ -181,7 +181,7 @@ func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
 		}
 	})
 	n, p, _ := queueTestProc(t, "B", "C") // print mode
-	c := n.assistantSessionsIn(nil)[0].Capabilities
+	c := n.AssistantSessionsIn(nil)[0].Capabilities
 	_, err := request(t, n, proto.MethodSessionQueueWithdraw, map[string]any{"session_id": queueTestID, "client_msg_id": "a"})
 	if refusalCode(err) != "queue_changed" || c.QueueWithdraw != nil || !slices.Equal(queuedNow(p), []string{"B", "C"}) {
 		t.Fatalf("print mode = %v, %+v, left %q", err, c, queuedNow(p))
@@ -577,11 +577,11 @@ func TestRunnerInputLaunchHandover(t *testing.T) {
 		p := testProc(s)
 		p.WatchedOn(&nodeassistant.Runner{}, nil, false)
 		raw, err := json.Marshal(recordOf(p, 0))
-		var rec runnerRecord
+		var rec nodeassistant.RunnerRecord
 		if err != nil || json.Unmarshal(raw, &rec) != nil {
 			t.Fatalf("runner record: %s, %v", raw, err)
 		}
-		start := rec.start("claude", false, nil, s.Stdin, "")
+		start := rec.Start("claude", false, nil, s.Stdin, "")
 		start.TUI = rec.TUI
 		return testProc(start)
 	}, func(p *nodeassistant.Process, in agentexec.ProcessInput) error { return tellClaude(p, in) })

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelimages"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -341,5 +342,196 @@ func TestCollectAllRespectsPrivacyLocalAndCapabilities(t *testing.T) {
 	gotText, _, gotFiles := CollectAll(t.Context(), "plain", answer, channel.OutAnswer, viewNoFiles, i18n.Lang("en"), true, dir, home, "My Mac", nil, nil, t.Logf)
 	if len(gotFiles) != 0 || !strings.Contains(gotText, "My Mac") || !strings.Contains(gotText, mp3Path) {
 		t.Fatalf("files_out=false got text=%q files=%d", gotText, len(gotFiles))
+	}
+}
+
+func TestTwoPassImageThenFileExample(t *testing.T) {
+	const input = "Intro\n\n![photo](https://example.com/a.png)\n    [file](/example.txt)"
+
+	t.Run("photo sent removes line so file link becomes indented code", func(t *testing.T) {
+		afterImages, imgs := channelimages.Take(input, func(_, address string) (channel.Blob, bool) {
+			return channel.Blob{MIME: "image/png", Data: []byte(address)}, true
+		}, func(alt, address string) string {
+			return "[" + alt + " " + address + "]"
+		})
+		if len(imgs) != 1 || afterImages != "Intro\n\n    [file](/example.txt)" {
+			t.Fatalf("afterImages=%q imgs=%d", afterImages, len(imgs))
+		}
+		fileReads := 0
+		finalText, files := Take(afterImages, func(_, _ string) (channel.Blob, bool) {
+			fileReads++
+			return channel.Blob{Name: "example.txt", Data: []byte("ok")}, true
+		}, func(label, address string) string {
+			return "[fallback:" + label + ":" + address + "]"
+		})
+		if fileReads != 0 || len(files) != 0 || finalText != "Intro\n\n    [file](/example.txt)" {
+			t.Fatalf("fileReads=%d files=%d finalText=%q", fileReads, len(files), finalText)
+		}
+	})
+
+	t.Run("photo failed keeps placeholder line before file link", func(t *testing.T) {
+		afterImages, imgs := channelimages.Take(input, func(_, _ string) (channel.Blob, bool) {
+			return channel.Blob{}, false
+		}, func(alt, address string) string {
+			return "[" + alt + " " + address + "]"
+		})
+		wantAfterImages := "Intro\n\n[photo https://example.com/a.png]\n    [file](/example.txt)"
+		if len(imgs) != 0 || afterImages != wantAfterImages {
+			t.Fatalf("afterImages=%q imgs=%d, want %q", afterImages, len(imgs), wantAfterImages)
+		}
+		var asked []string
+		finalText, files := Take(afterImages, func(_, address string) (channel.Blob, bool) {
+			asked = append(asked, address)
+			return channel.Blob{Name: "example.txt", Data: []byte("ok")}, true
+		}, func(label, address string) string {
+			return "[fallback:" + label + ":" + address + "]"
+		})
+		if len(asked) != 1 || asked[0] != "/example.txt" || len(files) != 1 {
+			t.Fatalf("asked=%v files=%d finalText=%q", asked, len(files), finalText)
+		}
+		if finalText != "Intro\n\n[photo https://example.com/a.png]" {
+			t.Fatalf("finalText=%q", finalText)
+		}
+	})
+}
+
+func TestTakeFencesListsAndFailedSends(t *testing.T) {
+	in := strings.Join([]string{
+		"[lead](/lead.txt)",
+		"",
+		"~~~md",
+		"```",
+		"[in-tilde](/in-tilde.txt)",
+		"~~",
+		"[still-in-tilde](/still-in-tilde.txt)",
+		"~~~",
+		"",
+		"Run this:",
+		"    ```",
+		"",
+		"[after-para-ticks](/after-para-ticks.txt)",
+		"",
+		"- - -",
+		"",
+		"    [after-hr](/after-hr.txt)",
+		"",
+		"10. Step",
+		"",
+		"    [in-ordered](/in-ordered.txt)",
+		"",
+		"    [fail](/fail.txt)",
+		"",
+		"        [code-in-ordered](/code-in-ordered.txt)",
+		"",
+		"  ```",
+		"  [fenced-in-item](/fenced-in-item.txt)",
+		"  ```",
+	}, "\n")
+	var asked []string
+	out, blobs := Take(in, func(_, address string) (channel.Blob, bool) {
+		asked = append(asked, address)
+		if address == "/fail.txt" {
+			return channel.Blob{}, false
+		}
+		return channel.Blob{Name: filepath.Base(address), Data: []byte(address)}, true
+	}, func(label, address string) string {
+		return "[fallback:" + label + ":" + address + "]"
+	})
+	wantAsked := []string{"/lead.txt", "/after-para-ticks.txt", "/in-ordered.txt", "/fail.txt"}
+	if strings.Join(asked, ",") != strings.Join(wantAsked, ",") || len(blobs) != 3 {
+		t.Fatalf("asked=%v (want %v) blobs=%d", asked, wantAsked, len(blobs))
+	}
+	for _, keep := range []string{
+		"[in-tilde](/in-tilde.txt)",
+		"[still-in-tilde](/still-in-tilde.txt)",
+		"    [after-hr](/after-hr.txt)",
+		"        [code-in-ordered](/code-in-ordered.txt)",
+		"  [fenced-in-item](/fenced-in-item.txt)",
+		"[fallback:fail:/fail.txt]",
+	} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("output missing %q:\n%s", keep, out)
+		}
+	}
+	if strings.HasPrefix(out, "\n") {
+		t.Errorf("leading blank line not collapsed: %q", out)
+	}
+}
+
+func TestTakeParityWithChannelImages(t *testing.T) {
+	cases := []struct {
+		name string
+		body func(tok string) string
+		want bool
+	}{
+		{"plain line", func(tok string) string { return tok }, true},
+		{"three spaces indent", func(tok string) string { return "   " + tok }, true},
+		{"four spaces after blank", func(tok string) string { return "a\n\n    " + tok }, false},
+		{"four spaces continuing para", func(tok string) string { return "a\n    " + tok }, true},
+		{"list item body", func(tok string) string { return "- item\n\n  " + tok }, true},
+		{"list item code", func(tok string) string { return "- item\n\n      " + tok }, false},
+		{"ordered list item body", func(tok string) string { return "10. item\n\n    " + tok }, true},
+		{"nested list item code", func(tok string) string { return "- outer\n\n  1. inner\n\n         " + tok }, false},
+		{"thematic break resets list", func(tok string) string { return "- item\n\n- - -\n\n    " + tok }, false},
+		{"inside tilde fence", func(tok string) string { return "~~~\n" + tok + "\n~~~" }, false},
+		{"fence indented 4 after para", func(tok string) string { return "a\n    ```\n\n" + tok }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imgIn := tc.body("![x](https://pics.example/x.png)")
+			fileIn := tc.body("[x](/x.txt)")
+			_, imgBlobs := channelimages.Take(imgIn, func(_, a string) (channel.Blob, bool) {
+				return channel.Blob{Data: []byte(a)}, true
+			}, func(_, a string) string { return a })
+			_, fileBlobs := Take(fileIn, func(_, a string) (channel.Blob, bool) {
+				return channel.Blob{Data: []byte(a)}, true
+			}, func(_, a string) string { return a })
+			gotImg := len(imgBlobs) == 1
+			gotFile := len(fileBlobs) == 1
+			if gotImg != tc.want || gotFile != tc.want {
+				t.Fatalf("parity mismatch: img=%v file=%v want=%v", gotImg, gotFile, tc.want)
+			}
+		})
+	}
+}
+
+func benchmarkFileFixtures() map[string]string {
+	var plain, sparse, many []string
+	for i := range 40 {
+		plain = append(plain, "Paragraph line explaining a normal reply without any standalone attachment.")
+		if i%10 == 0 {
+			plain = append(plain, "", "```go", "func example() {}", "```", "")
+		}
+	}
+	for i := range 40 {
+		if i == 10 || i == 30 {
+			sparse = append(sparse, "", "[file](/dir/"+string(rune('a'+i%26))+".txt)", "")
+		} else {
+			sparse = append(sparse, "Paragraph line with ordinary prose and context for the reply.")
+		}
+	}
+	for i := range 12 {
+		many = append(many, "[file](/dir/"+string(rune('a'+i%26))+".txt)", "")
+	}
+	return map[string]string{
+		"plain":  strings.Join(plain, "\n"),
+		"sparse": strings.Join(sparse, "\n"),
+		"many":   strings.Join(many, "\n"),
+	}
+}
+
+func BenchmarkTake(b *testing.B) {
+	for _, name := range []string{"plain", "sparse", "many"} {
+		in := benchmarkFileFixtures()[name]
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Take(in, func(_, address string) (channel.Blob, bool) {
+					return channel.Blob{Name: filepath.Base(address), Data: []byte(address)}, true
+				}, func(label, address string) string {
+					return "[fallback:" + label + ":" + address + "]"
+				})
+			}
+		})
 	}
 }

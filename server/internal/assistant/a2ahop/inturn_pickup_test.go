@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 type pickupDeps struct {
@@ -151,7 +150,7 @@ func TestLateReportRollbackCannotUndoNewAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.A2ACreate(t.Context(), db.A2ARow{ID: "report", Body: body}); err != nil {
+	if _, err := st.A2ACreate(t.Context(), assistantwire.A2ARow{ID: "report", Body: body}); err != nil {
 		t.Fatal(err)
 	}
 	book := new(inturn.Book[inTurnNote])

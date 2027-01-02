@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -25,7 +26,7 @@ func (s *Service) pruneGoneQuiet(machine string) {
 
 // taskStretch is when task t's current stretch of work began, as settleTurn counts it (its since): when one of its
 // agents last started a turn, or its creation when no start was heard (a hub restarted since).
-func (s *Service) taskStretch(t Todo) time.Time {
+func (s *Service) taskStretch(t todobook.Todo) time.Time {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
 	return quiet.TaskStretch(t.ID, s.tasks.working, t.CreatedAt)

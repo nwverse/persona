@@ -11,19 +11,18 @@ import (
 	"runtime"
 	"time"
 
-	codexpolicy "github.com/nwverse/persona/server/internal/node/agentexec/codex"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	codexpolicy "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -36,6 +35,7 @@ import (
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -54,8 +54,8 @@ func (n *Node) transcriptMeta(p string) (start, cwd, title string, ok bool) {
 		return "", "", "", false
 	}
 	if fi, err := os.Stat(p); err == nil {
-		m := n.meta(p, fi)
-		return m.start, m.cwd, m.title, true
+		m := n.metadata().Read(p, fi)
+		return m.Tail().Start, m.Tail().Cwd, m.Tail().Title, true
 	}
 	return "", "", "", false
 }
@@ -178,7 +178,7 @@ func codexResumeOf(st record.View) codexResume {
 func (n *Node) resumeOtherWith(ctx context.Context, id string, st codexResume, text string, images []proto.Image) error {
 	ctx = n.WithResumeHost(ctx, id)
 	if st.task != "" {
-		ctx, _ = withTaskSpace(ctx, st.task, st.workspace, st.workspaceLabel)
+		ctx, _ = startflow.WithSpace(ctx, st.task, st.workspace, st.workspaceLabel)
 	}
 	if r := termflow.NewResume(n.hosts, &n.panes, n, n).EngineRefusal(ctx, id); r != nil {
 		return r
@@ -193,7 +193,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st codexResume, t
 	if n.identityReader().Path(id) == "" {
 		// A non-Codex family reaching here is TRAE: its private terminal resume is retired, and active TRAE runs on
 		// the runtime/remote-driver extension. Historical threads remain readable through the read-only slice.
-		return unsupportedAgentTypeError(traexAgent)
+		return agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	var argv []string
 	var ok bool
@@ -285,7 +285,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		argv = append(argv, "-C", st.cwd)
 	}
 	thread := id
-	if _, raw, ok := n.codexThread(id); ok && raw != "" {
+	if _, raw, ok := n.CodexThread(id); ok && raw != "" {
 		thread = raw
 	}
 	argv = append(argv, "resume", thread)
@@ -322,7 +322,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
-	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(n.agentStartCommand(localInvocation(n.bin, shellQuote)+" codex-start "+localShellQuote(file), shellQuote, shells...), startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
+	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(n.agentStartCommand(localInvocation(n.bin, shellQuote)+" codex-start "+localShellQuote(file), shellQuote, shells...), startflow.ToolEnv(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return modelswitch.UnconfirmedStart(err) // a switch's message may be in it (sessionexec/switchflow/move.go)
@@ -382,7 +382,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 
 func (p handoffCatalog) Restore(ctx context.Context, id string) error {
 	n := p.n
-	home, thread, ok := n.codexThread(id)
+	home, thread, ok := n.CodexThread(id)
 	if !ok {
 		return nil
 	}
@@ -391,25 +391,25 @@ func (p handoffCatalog) Restore(ctx context.Context, id string) error {
 		return nil
 	}
 	// Restore through Codex itself before its TUI or app-server resume can fail or block on an archived thread.
-	restored, err := n.codexArchive(ctx, id, home, thread, false)
+	restored, err := n.ArchiveCodex(ctx, id, home, thread, false)
 	if err != nil {
 		return err
 	}
-	if restored.Native != nativeArchiveDone {
-		return sessionexec.Refusal(nativeArchiveFailed, "Codex cannot restore its archived session: "+restored.Reason, nil)
+	if restored.Native != startflow.NativeArchiveDone {
+		return sessionexec.Refusal(startflow.NativeArchiveFailed, "Codex cannot restore its archived session: "+restored.Reason, nil)
 	}
 	return nil
 }
 
 // newTab opens a tab in workspace ws for cwd, named tabName (or agent-<n>); with no workspace, a new one named after
-// the directory, whose first tab it is. Its shell starts with startShellEnv where the engine takes one (startenv.go).
+// the directory, whose first tab it is. Its shell starts with startShellEnvFor("") where the engine takes one (terminal_launch_env.go).
 // The pane is marked as Persona's (reclaim.TabToken, the session id when it is already known): once its agent exits,
 // the tab stays with the shell, linked to the session (personatab.go).
 func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabName, id string) (*host.Created, error) {
 	ts := taskSpaceIn(ctx, launch)
 	if c := adoptedPane(ctx); c != nil { // "Run Agent Here": the pane the user picked, not a new tab (panes_actions.go)
 		if ts != nil {
-			ts.adopted = true
+			ts.Adopt()
 		}
 		if a, ok := launch.(paneAdopter); ok {
 			if err := a.AdoptPane(ctx, c.Pane, cwd); err != nil {
@@ -418,9 +418,9 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		}
 		return c, nil
 	}
-	if c, err := keptClaimOf(ctx).tab(ctx); err != nil || c != nil { // a failed start's kept tab (startremedy.go)
+	if c, err := startflow.ClaimOf(ctx).Tab(ctx); err != nil || c != nil { // a failed start's kept tab (startremedy.go)
 		if ts != nil {
-			ts.adopted = true
+			ts.Adopt()
 		}
 		return c, err
 	}
@@ -429,7 +429,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 	if ws == "" {
 		label := filepath.Base(cwd)
 		if ts != nil {
-			label = ts.label
+			label = ts.Label()
 		}
 		if created, err = createStartSpaceWithDir(ctx, launch, n.dir, cwd, label); err == nil && created.SlotID != "" {
 			var taken map[string]bool
@@ -446,7 +446,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 	} else {
 		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, scan.TabLabel(tabName, n.tabLabels(ctx, launch, ws)))
 		var missing *herdr.Error
-		if h, ok := launch.(*herdrHost); ok && ctx.Value(reopenWorktreeWorkspaceKey{}) == true &&
+		if h, ok := launch.(*herdrHost); ok && startflow.Reopen(ctx) &&
 			errors.As(err, &missing) && missing.Code == "workspace_not_found" {
 			created, err = n.reopenWorktreeTab(ctx, h, ws, cwd, tabName)
 		}
@@ -461,7 +461,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		return nil, scan.HostFailure(ctx, "terminal_open_failed", err)
 	}
 	n.bindings().Forget(created.Pane.String()) // a new tab: whatever ran in a pane of its id before, nothing runs in it yet
-	ts.opened(created.SpaceID)
+	ts.Opened(created.SpaceID)
 	n.reclaimer().MarkTab(ctx, launch, created.Pane, id)
 	markTaskTerminal(ctx, launch, created.Pane)
 	if h, ok := launch.(*orcaHost); ok {

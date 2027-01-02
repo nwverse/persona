@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/integration"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -35,11 +36,11 @@ type recoveryHost struct {
 
 func (r recoveryHost) Store() platform.Store           { return r.store }
 func (r recoveryHost) RunCtx() context.Context         { return r.t.Context() }
-func (r recoveryHost) HistoryTimeout() time.Duration   { return 10 * time.Second }
 func (r recoveryHost) Logf(format string, args ...any) { r.t.Logf("recovery: "+format, args...) }
 
 type recoveryBeforeSettle struct {
 	*db.DB
+	*sentstore.Store
 	recover func()
 	settles *int
 }
@@ -47,12 +48,12 @@ type recoveryBeforeSettle struct {
 func (s recoveryBeforeSettle) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, ref, action string, merge map[string]string) (int64, bool, error) {
 	*s.settles++
 	s.recover()
-	return s.DB.SetSentAsUserSettlementSeq(ctx, id, outcome, ref, action, merge)
+	return s.Store.SetSentAsUserSettlementSeq(ctx, id, outcome, ref, action, merge)
 }
 func (s recoveryBeforeSettle) SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error {
 	*s.settles++
 	s.recover()
-	return s.DB.SetSentAsUserOutcome(ctx, id, outcome)
+	return s.Store.SetSentAsUserOutcome(ctx, id, outcome)
 }
 func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 	for _, c := range []struct {
@@ -70,31 +71,28 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 			var resolvedAt time.Time
 			var pendingAtRecovery []string
 			settles := 0
-			var facts []struct {
+			type sentFactRec struct {
 				row connectorwire.SentAsUser
 				seq int64
 			}
-			h, database := extmgr.InstallOutwardPGForTest(t, func(row connectorwire.SentAsUser, seq int64) {
-				facts = append(facts, struct {
-					row connectorwire.SentAsUser
-					seq int64
-				}{row, seq})
-			}, func(ctx context.Context, asked proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+			var facts []sentFactRec
+			h, database := extmgr.InstallOutwardPGForTest(t, func(row connectorwire.SentAsUser, seq int64) { facts = append(facts, sentFactRec{row, seq}) }, func(ctx context.Context, asked proto.Interaction, op approval.Operation) (approval.Outcome, error) {
 				ix, resolvedAt = asked, time.Now()
 				allow := true
 				text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
 				return approval.Outcome{Text: text}, err
 			})
-			stray, err := database.RecordSentAsUser(t.Context(), db.SentAsUser{At: time.Now(), Connector: "mcptest", Action: "mcptest_mail", Text: "stray", LetThrough: json.RawMessage(fmt.Sprintf(`{"kind":"card","outcome":"pending","boot_epoch":%q}`, outboundvoice.ProcessBootEpoch()))})
+			ss := sentstore.NewFromDB(database)
+			stray, err := ss.RecordSentAsUser(t.Context(), connectorwire.SentAsUser{At: time.Now(), Connector: "mcptest", Action: "mcptest_mail", Text: "stray", LetThrough: json.RawMessage(fmt.Sprintf(`{"kind":"card","outcome":"pending","boot_epoch":%q}`, outboundvoice.ProcessBootEpoch()))})
 			if err != nil {
 				t.Fatalf("stray row: %v", err)
 			}
-			recovery := approvaldurable.New(recoveryHost{store: database, t: t})
+			recovery := approvaldurable.New(recoveryHost{store: database, t: t}, approvaldurable.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, func() time.Duration { return 10 * time.Second }))
 			if c.recoveryBoot != "" {
 				recovery.SetBootEpoch(c.recoveryBoot)
 			}
-			extmgr.SetOutwardPGStoreForTest(h, recoveryBeforeSettle{DB: database, settles: &settles, recover: func() {
-				rows, err := database.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
+			extmgr.SetOutwardPGStoreForTest(h, recoveryBeforeSettle{DB: database, Store: ss, settles: &settles, recover: func() {
+				rows, err := ss.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
 				if err != nil {
 					t.Errorf("SentAsUsersForInteractions before recovery: %v", err)
 					return
@@ -110,7 +108,7 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 			if res, handled := h.CallTool(t.Context(), "server", "sess-recovery", "mcptest_mail", args, true); !handled || res.IsError != c.fails {
 				t.Fatalf("mcptest_mail = handled:%v %+v, want a result that is an error only when the do fails", handled, res)
 			}
-			rows, err := database.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
+			rows, err := ss.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("the write's rows: %d, err %v", len(rows), err)
 			}
@@ -133,11 +131,11 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 				outwardPGOutcome(t, facts[0].row) != string(c.want) {
 				t.Fatalf("send facts told = %+v, want row %d once with settled seq %d and outcome %q", facts, row.ID, row.SettledSeq, c.want)
 			}
-			delivered, err := database.QuerySendFacts(t.Context(), db.SendFactQuery{DeliveredOnly: true, Limit: 10})
+			delivered, err := ss.QuerySendFacts(t.Context(), sentstore.SendFactQuery{DeliveredOnly: true, Limit: 10})
 			if err != nil {
 				t.Fatalf("QuerySendFacts: %v", err)
 			}
-			if gotDelivered := slices.ContainsFunc(delivered, func(r db.SentAsUser) bool { return r.ID == row.ID }); gotDelivered == c.fails {
+			if gotDelivered := slices.ContainsFunc(delivered, func(r connectorwire.SentAsUser) bool { return r.ID == row.ID }); gotDelivered == c.fails {
 				t.Fatalf("delivered send facts hold the write: %v, want %v", gotDelivered, !c.fails)
 			}
 			allow := true
@@ -146,7 +144,7 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 			if len(receipts) != 1 || receipts[0].Code != wantCode {
 				t.Fatalf("the card's receipt = %+v, want %q", receipts, wantCode)
 			}
-			strayRows, _, err := database.SentAsUsers(t.Context(), 0, 10, "")
+			strayRows, _, err := ss.SentAsUsers(t.Context(), 0, 10, "")
 			if err != nil {
 				t.Fatalf("SentAsUsers: %v", err)
 			}
@@ -159,7 +157,7 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 		})
 	}
 }
-func outwardPGOutcome(t *testing.T, row db.SentAsUser) string {
+func outwardPGOutcome(t *testing.T, row connectorwire.SentAsUser) string {
 	var through struct {
 		Outcome string `json:"outcome"`
 	}

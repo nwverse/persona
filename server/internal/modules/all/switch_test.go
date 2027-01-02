@@ -30,9 +30,13 @@ func TestEverySeamFollowsTheSwitch(t *testing.T) {
 	// Mail extension, whose connector host and database support stay compiled in
 	// every build after the bundled program retirement (#51770); it is extension
 	// HTTP assembly, not the module.mail feature switch.
+	// botport.ReserveChannel records the Feishu channel successor declaration as a
+	// fact present in every build, trimmed ones included: the reservation protects
+	// the channel without providing the bot, so it follows no module switch.
 	switchtest.Check(t, ".", slices.Concat(wantModules, wantStandards),
 		[]string{
 			"kernel.Provide", "collabport.Provide", "builtinext.RegisterBuiltinProgramModule",
 			"extension.SetRetiredBuiltins", "sandbox.RequireInstalled", "recovery.Provide",
+			"botport.ReserveChannel",
 		}, nil)
 }

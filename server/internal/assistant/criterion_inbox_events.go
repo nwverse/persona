@@ -69,15 +69,7 @@ func (s *Service) firstPRURL(it *record.InboxItem) string {
 }
 
 func (s *Service) observeCriterionInboxPR(ctx context.Context, rawURL, head string, state assistantwire.CriterionObservedState, at time.Time) {
-	s.todos.mu.RLock()
-	var tasks []Todo
-	for _, task := range s.todos.todos {
-		if task == nil || task.DoneAt != nil || task.Supervision == nil || !criterionReferencesPR(*task, rawURL) || !inboxEventAfterProof(*task, rawURL, at) {
-			continue
-		}
-		tasks = append(tasks, copyTodoLocked(task))
-	}
-	s.todos.mu.RUnlock()
+	tasks := s.book().CriterionPRTasks(rawURL, at)
 	for _, task := range tasks {
 		observation := assistantwire.CriterionArtifact{
 			Kind: assistantwire.CriterionArtifactKindPr, URL: rawURL, CurrentHeadOid: head,
@@ -87,60 +79,4 @@ func (s *Service) observeCriterionInboxPR(ctx context.Context, rawURL, head stri
 			s.logf("task %s: Inbox criterion observation: %v", task.ID, err)
 		}
 	}
-}
-
-func criterionReferencesPR(t Todo, rawURL string) bool {
-	return len(criterionProofsForPR(t, rawURL)) > 0
-}
-
-type criterionProof struct {
-	proofAt *time.Time
-}
-
-// criterionProofsForPR returns each authored claim that cites this PR. Goal-only tasks keep their evidence on the
-// latest review rather than the formal criteria ledger.
-func criterionProofsForPR(t Todo, rawURL string) []criterionProof {
-	key := triageNormalizePRURL(rawURL)
-	var out []criterionProof
-	add := func(artifacts []assistantwire.CriterionArtifact, proofAt *time.Time) {
-		for _, a := range artifacts {
-			if a.Kind == assistantwire.CriterionArtifactKindPr && triageNormalizePRURL(a.URL) == key {
-				out = append(out, criterionProof{proofAt: proofAt})
-				return
-			}
-		}
-	}
-	if t.Supervision == nil {
-		return nil
-	}
-	for i := range t.Supervision.Criteria {
-		c := &t.Supervision.Criteria[i]
-		proofAt := c.EvidenceAt
-		if proofAt == nil {
-			proofAt = c.At
-		}
-		add(c.Artifacts, proofAt)
-	}
-	if len(t.Supervision.Criteria) == 0 && len(t.Supervision.Reviews) > 0 {
-		r := &t.Supervision.Reviews[len(t.Supervision.Reviews)-1]
-		for _, check := range r.Checks {
-			add(check.Artifacts, &r.At)
-		}
-	}
-	return out
-}
-
-func inboxEventAfterProof(t Todo, rawURL string, at time.Time) bool {
-	proofs := criterionProofsForPR(t, rawURL)
-	if len(proofs) == 0 {
-		return false
-	}
-	// Store the event when at least one claim can still use it. artifactViews then applies it per claim: an older
-	// claim sees the change, while a newer recheck is not rewritten by history.
-	for _, proof := range proofs {
-		if proof.proofAt == nil || !at.Before(*proof.proofAt) {
-			return true
-		}
-	}
-	return false
 }

@@ -5,14 +5,14 @@
 // The core declares it here in its own terms, with the pure types of internal/botcard; the composition root
 // (internal/modules/all) provides it in the init of the lark module's file, under the module's build constraint. With
 // the module left out of the build nothing is provided: Available reports false, the bot cannot be bound or started,
-// and everything else of the hub runs as before.
+// and everything else of the hub runs as before. The channel successor reservation is a fact in every build: the
+// composition root's untagged lark_channel.go registers it, so the reserved channel stays claimed without the bot.
 //
 // Everything is provided while the program initializes, before main runs, and only read afterwards.
 package botport
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -136,6 +136,54 @@ type SyncService interface {
 	PrimaryTier(ctx context.Context) string
 }
 
+// MentionClient is the client subset the mention service uses. It is an unnamed interface alias
+// so the Lark module can declare the same interface without importing botport.
+type MentionClient = interface {
+	AppID() string
+	Message(ctx context.Context, messageID string) ([]botcard.Item, error)
+}
+
+// MentionTarget is the paired bot client and group policy for one mention-wake attempt. It is an
+// unnamed interface alias so the module's structurally identical declaration matches without
+// importing botport.
+type MentionTarget = interface {
+	Client() MentionClient
+	OwnerID() string
+	OwnerChatID() string
+	PairedAt() time.Time
+	Blocked(chatID string) bool
+	Topic(chatID string) bool
+}
+
+// OwnerTokenGrants is the owner grant holder the history lookup refreshes.
+type OwnerTokenGrants = interface {
+	OwnerToken(ctx context.Context, owner, scope, refused string) (token string, granted bool, err error)
+}
+
+// MentionsHost is what the portable mention-wake service asks of the extension manager. The
+// manager keeps authorization, native-route classification and the assistant handoff.
+type MentionsHost interface {
+	Clock() time.Time
+	Wait(ctx context.Context, delay time.Duration) bool
+	Logf(format string, args ...any)
+	BotInfo(api MentionClient) (openID, name string)
+	OwnerGrants() OwnerTokenGrants
+	// NativeRoute reports whether the event is handled by an opted-in topic, /topics, /ai or /read path.
+	NativeRoute(ev botcard.MessageEvent, botOpenID string, reads bool) bool
+	Notice(ctx context.Context, api MentionClient, ownerID, ownerChatID, chatID, status, uuid string)
+	Accept(api MentionClient, ownerID string, pairedAt time.Time, ev botcard.MessageEvent, message assistantwire.FeishuMessage, now time.Time) error
+	MaxRequestBytes() int
+}
+
+// Mentions is the Feishu group-mention wake recognition shared by the built-in Lark module and the
+// standalone Lark extension. Target serves the feishu_bot_identity call, Claim serves feishu_bot_wake
+// and Observe records official group mentions.
+type Mentions interface {
+	Target(target MentionTarget, raw json.RawMessage) (map[string]string, error)
+	Claim(target MentionTarget, raw json.RawMessage) error
+	Observe(target MentionTarget, ev botcard.MessageEvent, botOpenID string, reads bool, now time.Time) bool
+}
+
 // MeetingClient is the subset of Client the meeting service needs (an unnamed interface alias so
 // internal/modules/lark/meetingbot can declare the same Host without importing botport).
 type MeetingClient = interface {
@@ -229,8 +277,8 @@ type MeetingService interface {
 
 // Provider is what the lark module provides.
 type Provider struct {
-	// New is a client of the app on domain ("", "feishu", "lark" or a URL); httpClient replaces its HTTP client when
-	// not nil (tests).
+	// New is a client of the app on the default cloud, one of the Feishu or Lark domains, or a URL; httpClient
+	// replaces its HTTP client when not nil (tests).
 	New func(appID, appSecret, domain string, httpClient *http.Client) Client
 	// NewWithTokens is a client of the app whose tokens come from tokens instead of an app secret
 	// (docs/extensions/lark-token-providers.md); httpClient as New's.
@@ -244,6 +292,8 @@ type Provider struct {
 	Sync larksyncwire.Provider
 	// NewSyncService constructs the manager's user sync service (routes, connector, scheduler and state).
 	NewSyncService func(host SyncHost) SyncService
+	// NewMentions constructs the group mention-wake recognition service (ledger, matching and history lookup).
+	NewMentions func(host MentionsHost) Mentions
 	// SyncSuccessor names the verified extension that may take the sync capability and its connector.
 	SyncSuccessor capabilitywire.SuccessorDecl
 	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
@@ -290,18 +340,23 @@ func SyncSuccessorDeclaration() (capabilitywire.SuccessorDecl, bool) {
 	return provided.SyncSuccessor, true
 }
 
-// The reservation outlives the optional client. It names who can apply,
-// while provenance and the saved tenure decide who can serve the channel.
-//
-//go:embed channel.json
-var channelReservation []byte
+// The channel reservations outlive the optional client. They name who can apply, while provenance and the saved
+// tenure decide who can serve the channel. The composition root registers them in init in every build, including one
+// that leaves the Lark module out.
+var channelReservations []capabilitywire.SuccessorDecl
 
-var reservation capabilitywire.SuccessorDecl
-
-func init() {
-	if err := json.Unmarshal(channelReservation, &reservation); err != nil {
-		panic(err)
+// ReserveChannel records the successor declaration of a reserved channel. It is called once per channel from the
+// composition root's init. Every id is required, and the same channel may not be reserved twice.
+func ReserveChannel(decl capabilitywire.SuccessorDecl) {
+	if decl.Capability == "" || decl.Point == "" || decl.ExtensionID == "" || decl.ContributionID == "" {
+		panic("botport: channel reservation requires capability, point, extension and contribution ids")
 	}
+	for _, existing := range channelReservations {
+		if existing.Point == decl.Point && existing.ContributionID == decl.ContributionID {
+			panic("botport: channel reserved twice: " + decl.Point + "/" + string(decl.ContributionID))
+		}
+	}
+	channelReservations = append(channelReservations, decl)
 }
 
 func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
@@ -312,7 +367,7 @@ func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
 	if provided != nil && provided.InboxSuccessor.ExtensionID != "" {
 		out = append(out, provided.InboxSuccessor)
 	}
-	return append(out, reservation)
+	return append(out, channelReservations...)
 }
 
 // ErrUnavailable: this build has no bot client (the lark module is left out).
@@ -375,6 +430,14 @@ func NewSyncService(host SyncHost) SyncService {
 		return nil
 	}
 	return provided.NewSyncService(host)
+}
+
+// NewMentions constructs the Lark mention-wake service for host (nil when the module is not provided).
+func NewMentions(host MentionsHost) Mentions {
+	if provided == nil || provided.NewMentions == nil {
+		return nil
+	}
+	return provided.NewMentions(host)
 }
 
 type nopMeetingService struct{}

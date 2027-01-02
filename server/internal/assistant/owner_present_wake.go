@@ -118,7 +118,7 @@ func (s *Service) clearOwnerActionCardWait(ix proto.Interaction) {
 
 // hasPendingOwnerOnlyCard reports whether there is already an active (unclaimed) owner-only timed
 // card pending for todo or sessionID, in which case the user already has a card to act on.
-func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
+func (s *Service) hasPendingOwnerOnlyCard(todo *todobook.Todo, sessionID string) bool {
 	for _, v := range s.fleet.cards.Views() {
 		if v.Claimed() {
 			continue
@@ -150,7 +150,7 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 }
 
 // The acceptance book and fleet track different kinds of pending owner cards.
-func (s *Service) ownerCardAlreadyPending(t Todo) bool {
+func (s *Service) ownerCardAlreadyPending(t todobook.Todo) bool {
 	return s.accept.DecisionPending(t.ID, taskFacts(t)) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
 }
 
@@ -180,9 +180,9 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if excludeConv != "" && w.Supervisor == excludeConv {
 			continue
 		}
-		var todoPtr *Todo
+		var todoPtr *todobook.Todo
 		if w.TodoID != "" {
-			t, ok := s.todoNow(w.TodoID)
+			t, ok := s.book().Now(w.TodoID)
 			if !ok || t.DoneAt != nil {
 				s.ownerWaits.mu.Lock()
 				delete(s.ownerWaits.cards, w.MatterKey)
@@ -209,9 +209,10 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 	}
 
 	// 2. Open supervised tasks waiting on an owner-only action.
-	todos := s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return t.DoneAt == nil && t.Supervision != nil
-	})
+	var todos []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		todos = s.book().OpenSupervised(ctx)
+	}
 
 	for _, t := range todos {
 		sup := cmp.Or(t.Supervision.Supervisor, t.Origin)
@@ -242,7 +243,7 @@ func ownerPresentCardDetail(w ownerActionWait) string {
 
 // ownerPresentTodoWait reports whether supervised task t is currently waiting on an owner-only
 // action, returning its deduplication key and a short detail line.
-func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
+func ownerPresentTodoWait(t todobook.Todo) (key, detail string, ok bool) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || t.Cancelled() || v.StateOf(t) == todobook.ReviewUserCheck {
 		return "", "", false
@@ -264,7 +265,7 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 }
 
 // ownerPresentStillHolds revalidates a supervisequeue.SigOwnerPresent signal at digest delivery time.
-func (s *Service) ownerPresentStillHolds(t Todo, g supervisequeue.Signal) bool {
+func (s *Service) ownerPresentStillHolds(t todobook.Todo, g supervisequeue.Signal) bool {
 	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return false
 	}

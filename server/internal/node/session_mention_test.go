@@ -142,8 +142,8 @@ func TestSendNotesASessionQuoteBeforeItsEcho(t *testing.T) {
 		!strings.HasSuffix(got, "</persona-context>\n\nWhat did it change?") {
 		t.Fatalf("typed:\n%s", got)
 	}
-	if check := n.checkEcho(context.Background(), sidA, "msg-quote"); check.state != proto.EchoSeen {
-		t.Fatalf("the noted line was not tied to its client_msg_id: %v", check.state)
+	if check := n.messages().Check(context.Background(), sidA, "msg-quote"); check.State() != proto.EchoSeen {
+		t.Fatalf("the noted line was not tied to its client_msg_id: %v", check.State())
 	}
 }
 

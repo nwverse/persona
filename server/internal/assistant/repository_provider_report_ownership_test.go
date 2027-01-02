@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -75,7 +76,7 @@ func TestReportedProviderResolutionKeepsEachCallersKind(t *testing.T) {
 	}
 }
 
-func repositoryReportTask(t *testing.T, s *Service, id string) Todo {
+func repositoryReportTask(t *testing.T, s *Service, id string) todobook.Todo {
 	t.Helper()
 	todo := todoNow(s, id)
 	if len(todo.Agents) == 0 {
@@ -84,9 +85,7 @@ func repositoryReportTask(t *testing.T, s *Service, id string) Todo {
 		if err := s.ensureTodosLoaded(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.writing.Lock()
-		err := s.writeTodoAgentLink(t.Context(), id, "box", "report-"+id, "Repository work", "/code/app", "claude", "", "manual", "", false)
-		s.todos.writing.Unlock()
+		err := s.writeTodoAgentMembership(t.Context(), id, "box", "report-"+id, "Repository work", "/code/app", "claude", "", "manual", "", todoAgentLinkMode{})
 		if err != nil {
 			t.Fatal(err)
 		}

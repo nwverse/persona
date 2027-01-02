@@ -12,14 +12,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func queuedSideOrphan(t *testing.T) (*Service, *fakeHub, Todo) { return queuedSideOrphanOn(t, nil) }
+func queuedSideOrphan(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
+	return queuedSideOrphanOn(t, nil)
+}
 
-func queuedSideOrphanOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func queuedSideOrphanOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -234,9 +237,9 @@ func TestUsageLimitHeldEscalationPrivacyAndFailedStart(t *testing.T) {
 				sigs, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 				if tc.failStart {
 					sigKind, sigKey, sigs = supervisequeue.SigFailed, "secret-start-boom", []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "secret-start-boom", Detail: "secret-start-boom", To: "conv2", At: now}}
-					s.todos.mu.Lock()
-					s.todos.todos[todo.ID].DoneAt, s.todos.todos[todo.ID].Supervision = &now, nil
-					s.todos.mu.Unlock()
+					bookEditRow(s, todo.ID, func(task *todobook.Todo) {
+						task.DoneAt, task.Supervision = &now, nil
+					})
 				} else if tc.noTodo {
 					sigs = []supervisequeue.Signal{{Kind: supervisequeue.SigOwnerWords, Key: "standing-1", Detail: "keep standing instruction", To: "conv2", At: now}}
 				}

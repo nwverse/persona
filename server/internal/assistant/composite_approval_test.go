@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -129,8 +131,8 @@ type compositeTestEnv struct {
 	f      *fakeHub
 	st     *outboundMemoryStore
 	conn   *compositeTestConnector
-	todo   Todo
-	worker TodoAgent
+	todo   todobook.Todo
+	worker todobook.TodoAgent
 	posts  func() []string
 	notes  func() []string
 }
@@ -149,7 +151,7 @@ func newCompositeTestEnv(t *testing.T, lang i18n.Lang) *compositeTestEnv {
 	f.inbox.conns = []connector.Connector{conn}
 	waitsForReview(t, s, f, todo.ID, "Ready for owner decision.")
 	cur := todoNow(s, todo.ID)
-	worker := lastAgent(cur)
+	worker := todobook.LastAgent(cur)
 	if worker.SessionID == "" {
 		t.Fatal("supervised task has no linked worker agent")
 	}
@@ -165,10 +167,10 @@ func newCompositeTestEnv(t *testing.T, lang i18n.Lang) *compositeTestEnv {
 	}
 }
 
-func (e *compositeTestEnv) auditRows() []db.SentAsUser {
+func (e *compositeTestEnv) auditRows() []connectorwire.SentAsUser {
 	e.st.auditMu.Lock()
 	defer e.st.auditMu.Unlock()
-	return append([]db.SentAsUser(nil), e.st.audit...)
+	return append([]connectorwire.SentAsUser(nil), e.st.audit...)
 }
 
 func (e *compositeTestEnv) sentOutbound() []connector.OutboundSend {
@@ -866,7 +868,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 				Conclusion:      true,
 				Outcome:         acceptance.OutcomeDecide,
 				AskedAt:         time.Now().UTC(),
-				Options:         []DecisionOption{{Label: "Send", LeadsTo: "Send"}},
+				Options:         []todobook.DecisionOption{{Label: "Send", LeadsTo: "Send"}},
 				OptionFollowUps: []*assistantwire.CompositeBotMessage{m},
 			}
 			if ask.IssueFollowUp(context.Background(), e.s, &approvaldurable.CompositeOneShotBook{}, e.todo.ID, e.todo.Origin, "", 0, "dec_forged") {
@@ -1228,7 +1230,7 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 				Headline:      "Round 2 changed direction — keep staged?",
 				Recommend:     "Keep staged",
 				CostOfWaiting: "No rush.",
-				Options: []DecisionOption{
+				Options: []todobook.DecisionOption{
 					{Label: "Keep staged", LeadsTo: "Do not notify."},
 					{Label: "Close task", LeadsTo: "End without notification."},
 				},
@@ -1255,13 +1257,11 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		e.approveGroupMessage(t, targetGroup, msgText)
 		now := time.Now().UTC()
-		e.s.todos.mu.Lock()
-		if cur := e.s.todos.todos[e.todo.ID]; cur != nil {
+		bookEditFull(e.s, e.todo.ID, func(cur *todobook.Todo) {
 			cur.CancelledAt = &now
 			cur.DoneAt = &now
 			cur.DoneBy = db.DoneByCancelled
-		}
-		e.s.todos.mu.Unlock()
+		})
 		e.assertMessageSendPopsCard(t, e.worker.MachineID, e.worker.SessionID, map[string]any{
 			"channel": "larkcli", "target": targetGroup, "text": msgText, "idempotency_key": "manual-cancelled-grant",
 		})
@@ -1281,17 +1281,7 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 	t.Run("released/detached worker cannot consume grant from previous todo", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		e.approveGroupMessage(t, targetGroup, msgText)
-		now := time.Now().UTC()
-		e.s.todos.mu.Lock()
-		delete(e.s.todos.activeBySession, [2]string{e.worker.MachineID, e.worker.SessionID})
-		if cur := e.s.todos.todos[e.todo.ID]; cur != nil {
-			for i := range cur.Agents {
-				if cur.Agents[i].SessionID == e.worker.SessionID {
-					cur.Agents[i].ReleasedAt = &now
-				}
-			}
-		}
-		e.s.todos.mu.Unlock()
+		_, _ = e.s.book().UnlinkAgent(context.Background(), e.todo.ID, e.worker.MachineID, e.worker.SessionID)
 		e.assertMessageSendPopsCard(t, e.worker.MachineID, e.worker.SessionID, map[string]any{
 			"channel": "larkcli", "target": targetGroup, "text": msgText, "idempotency_key": "released-worker-grant",
 		})

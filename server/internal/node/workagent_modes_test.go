@@ -88,7 +88,7 @@ func TestStoppedAgyPaneRowSaysNoCapabilities(t *testing.T) {
 // is marked with the typed agentexec miss so callers reject it strongly. A known
 // family without a work-agent path keeps the exact plain error.
 func TestUnsupportedAgentTypeTyped(t *testing.T) {
-	err := unsupportedAgentTypeError("grok")
+	err := agentexec.UnsupportedAgentTypeError("grok")
 	if !errors.Is(err, agentexec.ErrUnknownLauncher) {
 		t.Fatalf("error %v does not wrap ErrUnknownLauncher", err)
 	}
@@ -96,7 +96,7 @@ func TestUnsupportedAgentTypeTyped(t *testing.T) {
 	if !errors.As(err, &unknown) || unknown.Agent != "grok" {
 		t.Fatalf("error %v is not the typed UnknownFamilyError", err)
 	}
-	if plain := unsupportedAgentTypeError("claude"); plain.Error() != `unsupported agent type "claude"` ||
+	if plain := agentexec.UnsupportedAgentTypeError("claude"); plain.Error() != `unsupported agent type "claude"` ||
 		errors.Is(plain, agentexec.ErrUnknownLauncher) {
 		t.Fatalf("known family must keep the exact plain error: %v", plain)
 	}
