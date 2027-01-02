@@ -104,6 +104,9 @@ fn href_decodes_utf8_once_before_counting_scalars() {
         "a%0D",
         "a%09b",
         "a%7fb",
+        "a\n",
+        "\ra",
+        "a\0b",
         "a#b",
         "a?b",
         "_dir/id",
@@ -212,8 +215,14 @@ fn internal_receipts_require_full_proof_and_correct_provenance() {
             expected
         );
     }
+    let marker = r#"{"background":{"$serde_json::private::RawValue":"true"}}"#;
+    let bad_header = "Created At: 2026-01-01t00:00:00z\nCompleted At: 2026-01-01t00:00:01z\n";
     for extra in [
         json!({"task_review_verdict":"accepted"}),
+        json!({"task_review_verdict":"accepted","task_review_receipt":marker}),
+        json!({"ask_escalate_receipt":marker}),
+        json!({"ask_escalate_receipt":format!("{bad_header}{proof}")}),
+        json!({"task_plan_receipt":r#"{"state":"open","opaque":1e999}"#}),
         json!({"ask_escalate_receipt":r#"{"background":true,"error":""}"#}),
         json!({"task_review_verdict":"accepted","task_review_receipt":r#"{"background":true,"x":1,"\u0078":2}"#}),
         json!({"task_review_verdict":"parked","task_review_receipt":r#"{"OWNER_ACTION":true}"#}),

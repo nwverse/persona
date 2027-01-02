@@ -114,7 +114,7 @@ async function compareWeb(core) {
 function* providers() {
   yield* lookup('provider_wire');
   const prefixes = [[], ['team'], ['dir', 'GH'], [' ', 'a/b', 'a\0b', ' first ', 'gh'], ['/', ''], ['a'.repeat(32)], ['x', 'k', 's']];
-  const targets = ['', 'GH', 'gh', 'team', 'other', 'k', 's'];
+  const targets = ['', 'GH', 'gh', 'team', 'other', 'k', 's', 'K', 'ſ'];
   for (const query of queries()) for (const list of prefixes) for (const target_source of targets) {
     yield { query, prefixes: list, target_source };
   }
@@ -143,6 +143,10 @@ function* rounds() {
   const receipts = ['plain text', '{}', '{', '{"background":true}', '{"background":true}{}', '{"background":true,"error":""}',
     '{"background":true,"error":null}', '{"background":true,"message":"ok"}', '{"background":true,"owner_action":true}',
     '{"background":false,"backgr\\u006fund":true}', '{"background":true,"needs_user":true}', '{"background":true,"NEEDS_USER":true}',
+    '{"background":{"$serde_json::private::RawValue":"true"}}', '{"background":true,"payload":1e999}',
+    '{"background":true,"message":{"$serde_json::private::RawValue":"null"}}',
+    '{"background":true,"needs_user":true,"payload":1e999}', '{"state":"open","payload":1e999}',
+    '{"background":true,"error":{"$serde_json::private::RawValue":"\\"\\""}}',
     '{"verdict":"needs_user"}', '{"state":"open"}', '{"NEEDS_START":true}', '{"needs_start":true,"needs_start":false}',
     'Plan p needs the user\'s Start', 'The owner was asked whether to postpone it', 'waits for the user',
     'started on the next model candidate', 'The card went one level up its custody chain, to lead-1.',
@@ -163,7 +167,8 @@ function* rounds() {
     for (const owner_alert of ['', 'none', 'attempt', 'future']) for (const unrecovered_error of ['', 'none', 'unrecovered', 'future']) {
       for (const legacy_fold_tool_names of names) yield { ...round, owner_alert, unrecovered_error, legacy_fold_tool_names };
     }
-    for (const prefix of ['', header, header.repeat(2) + 'Output:\n']) for (const raw of receipts) {
+    for (const prefix of ['', header, header.repeat(2) + 'Output:\n', header.replace('T00', 't00'),
+      header.replace('2026-01-01', '2026-13-01'), header.replace('Z\r\n', 'Z\r\r\n')]) for (const raw of receipts) {
       yield { ...round, ask_escalate_receipt: prefix + raw };
       yield { ...round, task_plan_receipt: prefix + raw };
       for (const task_review_verdict of verdicts) yield { ...round, task_review_verdict, task_review_receipt: prefix + raw };
@@ -220,10 +225,13 @@ test('native projections agree with production Go and Web readers', async t => {
   await compareWeb(core);
   for (const [key, kind] of [['Providers', people], ['Rounds', 'main_chat_background'], ['Presets', 'onboard_presets']]) {
     assert.equal(answers[key].length, requests[key].length);
+    const official = key === 'Providers' ? lookupCases.filter(r => r.input.operation === 'provider_wire')
+      : key === 'Rounds' ? backgroundCases : presetCases;
     const outcomes = new Map();
     for (const [i, row] of requests[key].entries()) {
       const input = key === 'Providers' ? { operation: 'provider_wire', input: row } : row;
       const expected = key === 'Presets' ? explicitBooleans(answers[key][i]) : answers[key][i];
+      if (i < official.length) assert.deepEqual(expected, official[i].expected, official[i].name);
       const actual = await core.projection(kind, input);
       assert.deepEqual(actual, expected, `${kind} ${i}: ${JSON.stringify(row)}`);
       const outcome = key === 'Providers' ? actual.ok : key === 'Rounds' ? actual || 'inline' : actual.error ?? actual.changes.length;

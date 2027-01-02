@@ -4892,9 +4892,15 @@ static void check_lookup_background_presets(const char *fixtures, const char *ma
                 fail(suite, name, "complete result differs");
             } else {
                 ++matched;
-                JValue *wrong = jnumber(-1);
-                if (!wrong || jequal(got, wrong)) fail(suite, name, "wrong expectation not detected");
-                jfree(wrong);
+                /* Mutate a real answer field, including false, empty and null outcomes. */
+                if (want->kind == J_OBJECT && jcount(want)) {
+                    if (!jset(want, want->u.object.members[0].key, jnumber(-1)))
+                        fail(suite, name, "could not mutate expectation");
+                } else {
+                    jfree(want);
+                    want = jstring("wrong category or href");
+                }
+                if (!want || jequal(got, want)) fail(suite, name, "wrong expectation not detected");
             }
             jfree(got);
             jfree(want);

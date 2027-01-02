@@ -891,6 +891,10 @@ preset returns an empty list of changes. None is a binding failure. Assert the r
 decoding and make a fallback fail the test on these inputs. Also compare previews as typed values: Go omits
 the payload of `false` while the fixture spells it out. A missing stored setting has no `before` at all.
 
+Keep receipt tokens raw until the field's required type is known. With the raw-value feature, decoding a
+nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
+object into `true`. An internal-action flag must be a literal boolean, never that object.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

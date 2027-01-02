@@ -3,8 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+mod receipts;
+
 use crate::background_fold::{cut_off, tools};
-use crate::projection_input::{embedded_fields, replay_record, word};
+use crate::projection_input::{replay_record, word};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,54 +104,6 @@ struct Evidence {
     task_review_receipt: String,
 }
 
-// Go reads the escalation fields into a struct, but requires a separate, duplicate-free
-// whole-object proof to hide an accepted review. Keep the two decoders distinct.
-fn escalated(body: &str) -> bool {
-    if [
-        "The owner was asked whether to postpone it",
-        "waits for the user",
-        "started on the next model candidate",
-    ]
-    .iter()
-    .any(|marker| body.contains(marker))
-    {
-        return true;
-    }
-    let (mut needs, mut owner, mut verdict) = (false, false, false);
-    embedded_fields(body, |key, value| {
-        if !value.is_null() {
-            match key {
-                "needs_user" => needs = value.as_bool()?,
-                "owner_action" => owner = value.as_bool()?,
-                "verdict" => verdict = value.as_str()? == "needs_user",
-                _ => (),
-            }
-        }
-        Some(())
-    })
-    .is_some()
-        && (needs || owner || verdict)
-}
-
-fn plan_needs_start(body: &str) -> bool {
-    if body.starts_with("Plan ") && body.contains(" needs the user's Start") {
-        return true;
-    }
-    let (mut needs, mut open) = (false, false);
-    embedded_fields(body, |key, value| {
-        if !value.is_null() {
-            match key {
-                "needs_start" => needs = value.as_bool()?,
-                "state" => open = value.as_str()? == "open",
-                _ => (),
-            }
-        }
-        Some(())
-    })
-    .is_some()
-        && (needs || open)
-}
-
 impl Evidence {
     fn fold_veto(&self) -> bool {
         if !matches!(self.owner_alert.as_str(), "" | "none") || !matches!(self.unrecovered_error.as_str(), "" | "none")
@@ -183,19 +137,9 @@ impl Evidence {
     }
 
     fn receipt_veto(&self) -> bool {
-        if !self.ask_escalate_receipt.is_empty()
-            && !tools::internal_escalation(tools::receipt_body(&self.ask_escalate_receipt))
-        {
-            return true;
-        }
-        if !self.task_plan_receipt.is_empty() && plan_needs_start(tools::receipt_body(&self.task_plan_receipt).trim()) {
-            return true;
-        }
-        let body = tools::receipt_body(&self.task_review_receipt).trim();
-        self.task_review_verdict == "needs_user"
-            || (!body.is_empty() && escalated(body))
-            || self.task_review_verdict == "accepted"
-                && !tools::strict_object(body).is_some_and(|obj| obj["background"] == true && tools::no_error(&obj))
+        (!self.ask_escalate_receipt.is_empty() && !receipts::internal_climb(&self.ask_escalate_receipt))
+            || receipts::needs_start(&self.task_plan_receipt)
+            || receipts::visible_review(&self.task_review_verdict, &self.task_review_receipt)
     }
 
     fn category(&self) -> Category {

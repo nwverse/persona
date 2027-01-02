@@ -11,7 +11,14 @@ mod frame_replay;
 mod go_unicode;
 mod hub_url;
 mod markdown_syntax;
-#[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
+#[cfg_attr(
+    any(
+        feature = "chat-search",
+        feature = "chat-replay",
+        feature = "lookup-background-presets"
+    ),
+    macro_use
+)]
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;

@@ -127,7 +127,12 @@ expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[
 grep -Fq 'FAIL lookup_background_presets/manifest' "$OUT/negative.log"
 expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "${args[30]}" "${args[@]:32}"
 expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "$OUT/bad-manifest.json" "${args[@]:32}"
-printf '{"people_lookup_bounds":{},"onboard_presets":[],"onboard_presets":[]}' > "$OUT/duplicate-key.json"
+# Preserve every value and key count, replacing just one suite name with its sibling.
+python3 -I -c 'from pathlib import Path
+import sys
+raw = Path(sys.argv[1]).read_text()
+Path(sys.argv[2]).write_text(raw.replace("\"main_chat_background\"", "\"onboard_presets\"", 1))' \
+  "${args[31]}" "$OUT/duplicate-key.json"
 expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "$OUT/duplicate-key.json" "${args[@]:32}"
 printf 'test-c-abi: ok missing or extra argument 32 (exit 2), swapped arguments 31/32, duplicate, wrong keys and bad JSON (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"

@@ -40,6 +40,9 @@ fn valid_query(query: &str) -> bool {
 }
 
 fn parse_href(href: &str) -> Option<ParsedHref> {
+    if href.contains(char::is_control) {
+        return None;
+    }
     let path = person_path(href.trim_matches(web_whitespace))?;
     let (source, raw) = match path.split_once('/') {
         None => (None, path),
@@ -138,7 +141,14 @@ impl ProviderQuery {
                 continue;
             }
             first.get_or_insert(prefix);
-            if prefix.eq_ignore_ascii_case(&self.target_source) {
+            // Manifest prefixes are ASCII. These are the only non-ASCII simple folds to ASCII
+            // in a caller's target source (Go strings.EqualFold).
+            let fold = |c: char| match c {
+                'K' => 'k',
+                'ſ' => 's',
+                _ => c.to_ascii_lowercase(),
+            };
+            if prefix.chars().map(fold).eq(self.target_source.chars().map(fold)) {
                 return Some(prefix);
             }
         }
