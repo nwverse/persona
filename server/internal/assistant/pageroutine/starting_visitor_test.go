@@ -18,9 +18,15 @@ type startingHost struct {
 	sched  *schedule.Component
 }
 
-func (h *startingHost) PageRoutineRuntime() Runtime               { return h }
 func (h *startingHost) Starts() *sessionauth.PageRoutineStartBook { return h.starts }
-func (h *startingHost) Schedule() *schedule.Component             { return h.sched }
+
+func (h *startingHost) options() []Option {
+	return append(h.fakeHost.options(), WithComponents(
+		func() *schedule.Component { return h.sched },
+		func() Runtime { return h },
+		nil,
+	))
+}
 
 // scheduleOnly is the schedule's Host for these tests: no store, so the schedule reads as its default routines, which
 // the test replaces; any other method the embedded nil Host would answer panics.
@@ -37,7 +43,7 @@ func TestStartingVisitorIsTheRoutinesWhileItsRunStarts(t *testing.T) {
 	ctx := context.Background()
 	_, fake := newFake(t)
 	h := &startingHost{fakeHost: fake, starts: &sessionauth.PageRoutineStartBook{}, sched: schedule.New(scheduleOnly{})}
-	c := New(h)
+	c := New(h, h.options()...)
 	sc, err := h.sched.LockedSchedule(ctx)
 	if err != nil {
 		t.Fatal(err)

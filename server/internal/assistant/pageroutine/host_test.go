@@ -15,9 +15,9 @@ import (
 // recordedOrigin is what the fake Host answers of a session's recorded origin.
 type recordedOrigin struct{ origin, machine, ref string }
 
-// fakeHost is the component's Host in its tests: the platform's fake, the sessions' recorded origins (a missing one is
-// no record, as an unreadable book is), and machines that are one machine under two ids. It has no schedule and no
-// views: the tests below reach neither.
+// fakeHost is the component's Host and default test collaborators: the platform's fake, the sessions' recorded
+// origins (a missing one is no record), and machines that are one machine under two ids. It has no schedule and no
+// views by default; tests that need them override via Options.
 type fakeHost struct {
 	*platformtest.FakeBase
 	origins map[string]recordedOrigin
@@ -34,8 +34,6 @@ func (h *fakeHost) GuestOf(context.Context, string, string) ([]string, bool, err
 func (h *fakeHost) BackgroundSupervisor(context.Context, string) bool { return false }
 
 func (h *fakeHost) OutwardReader(context.Context, string, string) bool { return false }
-
-func (h *fakeHost) PageRoutineRuntime() Runtime { return h }
 
 func (h *fakeHost) AccessChanged(context.Context) {}
 
@@ -55,19 +53,25 @@ func (h *fakeHost) SameMachine(a, b string) bool {
 	return a != "" && b != "" && (a == b || h.same[[2]string{a, b}] || h.same[[2]string{b, a}])
 }
 
-func (h *fakeHost) Schedule() *schedule.Component { return nil }
-
 func (h *fakeHost) SessionOrigin(_ context.Context, _ string, session string) (origin, machine, ref string, found bool, err error) {
 	h.asked = append(h.asked, session)
 	o, ok := h.origins[session]
 	return o.origin, o.machine, o.ref, ok, nil
 }
 
-func (h *fakeHost) Pages() Pages { return nil }
+func (h *fakeHost) options() []Option {
+	return []Option{
+		WithMachineIdentity(h.CanonicalMachine, h.SameMachine),
+		WithCallerPolicy(h.GuestOf, h.BackgroundSupervisor, h.OutwardReader),
+		WithSessionOrigin(h.SessionOrigin),
+		WithComponents(nil, func() Runtime { return h }, nil),
+	}
+}
 
-func newFake(t *testing.T) (*Component, *fakeHost) {
+func newFake(t *testing.T, extra ...Option) (*Component, *fakeHost) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), origins: map[string]recordedOrigin{}, same: map[[2]string]bool{}}
-	return New(h), h
+	opts := append(h.options(), extra...)
+	return New(h, opts...), h
 }
 
 // New builds the component on a fake Host alone, so the component's tests compile and run without the assistant's root
