@@ -118,6 +118,8 @@ target_dirs = [
     "Persona", "Shared", "Modules", "PersonaWatch", "PersonaWidgets",
     "PersonaWatchWidgets", "LiveActivity", "Vision", "PersonaShare",
     "PersonaNotify", "PersonaCallIntents", "PersonaTests", "PersonaUITests",
+    # SwiftPM exercises the row values on Linux but cannot type-check the SwiftUI label here.
+    "Packages/PersonaAssistant/Sources/PersonaAssistantUI", "Packages/PersonaAssistant/Tests/PersonaAssistantUITests",
 ]
 files = []
 for name in target_dirs:
@@ -167,7 +169,7 @@ run_packages() {
   run_swift_package PersonaAppCore 300
   run_swift_package PersonaSettings 300
   run_swift_package PersonaChat 300
-  run_swift_package PersonaAssistant 300
+  run_swift_package PersonaAssistant 300 -Xswiftc -strict-concurrency=complete
   run_swift_package PersonaDesign 300 -Xswiftc -strict-concurrency=complete
   run_swift_package PersonaAgentSwitch 300
   run_swift_package PersonaIntegrations 300

@@ -77,7 +77,7 @@ packages:
   # Only the iOS and Vision apps compile the chat composer host (#49348).
   PersonaChat:
     path: Packages/PersonaChat
-  # First-message completion decisions for the iOS and Vision apps and the iOS integration tests (#49349).
+  # The apps and hosted tests use the logic and the All Chats row as separate products (#53027).
   PersonaAssistant:
     path: Packages/PersonaAssistant
   # The apps and both share extensions compile Theme.Sidebar. Widgets select other Shared files (#50991).
@@ -176,6 +176,8 @@ targets:
       - package: PersonaSettings
       - package: PersonaChat
       - package: PersonaAssistant
+      - package: PersonaAssistant
+        product: PersonaAssistantUI
       - package: PersonaDesign
       # The watch app and the share extension are in watch-and-share.yml, which a development build can leave out.
       - target: PersonaWidgets
@@ -387,6 +389,8 @@ targets:
       - package: PersonaSettings
       - package: PersonaChat
       - package: PersonaAssistant
+      - package: PersonaAssistant
+        product: PersonaAssistantUI
       - package: PersonaDesign
       - target: PersonaVisionShare
       - target: PersonaVisionNotify
@@ -847,6 +851,8 @@ targets:
       - package: PersonaClientInfo
       - package: PersonaAppCore
       - package: PersonaAssistant
+      - package: PersonaAssistant
+        product: PersonaAssistantUI
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
       - package: PersonaIntegrations

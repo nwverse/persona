@@ -191,6 +191,13 @@ class AppleDesignRuleTests(unittest.TestCase):
         self.assertEqual(findings(source, "switch AppStyle.current {"),
                          [("app-style-branch", 1), ("app-style-read", 1)])
 
+    def test_orderable_row_keeps_the_host_style_rules(self):
+        source = "apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift"
+        self.assertIn(source, swift_files())
+        self.assertEqual(findings(source, "content.glassEffect(.clear)"), [("direct-glass", 1)])
+        self.assertEqual(findings(source, "switch AppStyle.current {"),
+                         [("app-style-branch", 1), ("app-style-read", 1)])
+
     def test_glass(self):
         page = "apple/Persona/Views/X.swift"
         self.assertEqual(findings(page, "content.glassEffect(.clear, in: shape)"), [("direct-glass", 1)])

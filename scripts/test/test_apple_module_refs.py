@@ -366,6 +366,57 @@ class AppleModuleRefsTests(unittest.TestCase):
             if 'Packages' not in path.parts and uses.search(code):
                 self.assertRegex(code, r'(?m)^import PersonaChat\s*$', path)
 
+    def test_assistant_logic_stays_a_leaf_beside_the_row_product(self):
+        package = ROOT / 'apple/Packages/PersonaAssistant'
+        manifest = apple_comments.strip((package / 'Package.swift').read_text())
+        dependencies = re.findall(r'\.\s*package\s*\(([^)]*)\)', manifest)
+        self.assertEqual([re.sub(r'\s+', '', dep) for dep in dependencies], ['path:"../PersonaDesign"'])
+        self.assertNotRegex(blank(manifest), r'\b(?:binaryTarget|systemLibrary|plugin|resources|defaultIsolation)\b')
+        products = re.findall(r'\.library\(name: "(\w+)", targets: \["(\w+)"\]\)', manifest)
+        self.assertCountEqual(products, [('PersonaAssistant', 'PersonaAssistant'), ('PersonaAssistantUI', 'PersonaAssistantUI')])
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {
+            'PersonaAssistant': [], 'PersonaAssistantTests': ['PersonaAssistant'],
+            'PersonaAssistantUI': ['PersonaAssistant', 'PersonaDesign'],
+            'PersonaAssistantUITests': ['PersonaAssistantUI', 'PersonaAssistant'],
+        })
+        self.assertNotIn('PersonaAssistant', apple_comments.strip((package.parent / 'PersonaDesign/Package.swift').read_text()))
+        scanned = set(swift_files())
+        for path in (package / 'Sources').rglob('*.swift'):
+            self.assertIn(path.relative_to(ROOT), scanned)
+            target = path.relative_to(package / 'Sources').parts[0]
+            self.assertEqual(_APPLE_OWNERS[f'apple/Packages/PersonaAssistant/Sources/{target}'], 'core')
+            code = blank(path.read_text())
+            self.assertNotRegex(code, r'\b(?:UIKit|AppKit|AppModel|APIClient|Session|Theme|Haptics|Bundle|ConversationArrange)\b'
+                                      r'|@_exported\b|\.\s*(?:shared|current|standard|defaultManager)\b', path)
+            if target == 'PersonaAssistantUI':
+                imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
+                self.assertFalse(imports - {'PersonaAssistant', 'PersonaDesign', 'SwiftUI'}, path)
+            else:
+                self.assertEqual(target, 'PersonaAssistant')
+                self.assertNotRegex(code, r'\b(?:SwiftUI|PersonaDesign|PersonaAssistantUI)\b', path)
+
+    def test_only_all_chats_and_its_tests_consume_assistant_ui(self):
+        uses = re.compile(r'\b(?:ConversationRowPresentation|ConversationRowLabel|PersonaAssistantUI)\b')
+        consumers = set()
+        for filename in apple_comments.sources():
+            path = Path(filename).relative_to(ROOT)
+            if path.suffix != '.swift' or path.name == 'Package.swift':
+                continue
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            if uses.search(code) and 'PersonaAssistantUI' not in path.parts:
+                self.assertNotRegex(code, r'@_exported\b', path)
+                self.assertIn('import PersonaAssistantUI', code.splitlines(), path)
+                consumers.add(path.as_posix())
+        self.assertEqual(consumers, {
+            'apple/Persona/Views/Assistant/AutoConversationsView.swift',
+            'apple/PersonaTests/AutoConversationsTests.swift',
+            'apple/Packages/PersonaAssistant/Tests/PersonaAssistantUITests/ConversationRowPresentationTests.swift',
+        })
+
     def test_design_metrics_are_a_standard_library_leaf(self):
         package = ROOT / 'apple/Packages/PersonaDesign'
         manifest = (package / 'Package.swift').read_text()
@@ -381,6 +432,7 @@ class AppleModuleRefsTests(unittest.TestCase):
             self.assertNotRegex(code, r'\b(?:AppModel|Theme|AppStyle|StyleSpec)\b|\.(?:shared|current)\b', source)
 
     def test_only_the_sidebar_adapter_imports_design(self):
+        # In the app only the adapter imports Design. The separate row target depends on it directly.
         uses = re.compile(r'\b(?:SidebarMetrics|PersonaDesign)\b')
         consumers = set()
         for path in swift_files():
@@ -394,7 +446,10 @@ class AppleModuleRefsTests(unittest.TestCase):
                 self.assertIn('import PersonaDesign', code.splitlines(), path)
                 self.assertNotRegex(code, r'@_exported\b', path)
                 consumers.add(path.as_posix())
-        self.assertEqual(consumers, {'apple/Shared/Design/SidebarMetrics.swift'})
+        self.assertEqual(consumers, {
+            'apple/Shared/Design/SidebarMetrics.swift',
+            'apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift',
+        })
 
     def test_every_module_directory_exists_and_declares_types(self):
         syms = symbols(list(swift_files()))

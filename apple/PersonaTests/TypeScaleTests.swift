@@ -19,7 +19,8 @@ struct TypeScaleTests {
         let dir = apple.appending(path: "Persona")
         // The app's own sources and its feature modules' (apple/Modules, docs/apple/ios.md "Modules").
         var files: [URL] = []
-        for root in [dir, apple.appending(path: "Modules")] {
+        for root in [dir, apple.appending(path: "Modules"),
+                     apple.appending(path: "Packages/PersonaAssistant/Sources/PersonaAssistantUI")] {
             let all = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
             files += all.filter { $0.pathExtension == "swift" }
         }

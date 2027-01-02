@@ -31,6 +31,12 @@ MOVED = {
         [],
         ["AssistantStartDecision", "ConversationOrder"],
     ),
+    ("PersonaAssistant", "PersonaAssistantUI"): (
+        "Persona/Views/Assistant",
+        ["ConversationRowLabel.swift"],
+        [],
+        ["ConversationRowLabel", "ConversationRowPresentation"],
+    ),
     ("PersonaChat", "PersonaChat"): (
         "Persona/Views/Chat",
         ["ComposerBannerCoordinator.swift"],
@@ -137,13 +143,41 @@ class MovedCodeStaysMoved(unittest.TestCase):
 
     def test_assistant_decisions_need_only_foundation(self):
         package = APPLE / 'Packages/PersonaAssistant'
-        self.assertNotRegex(blank((package / 'Package.swift').read_text()), r'\.package\s*\(')
-        for source in (package / 'Sources').rglob('*.swift'):
+        # Only the sibling UI target may use the package's design dependency.
+        self.assertIn('.target(name: "PersonaAssistant")', (package / 'Package.swift').read_text())
+        sources = sorted((package / 'Sources/PersonaAssistant').rglob('*.swift'))
+        self.assertTrue(sources)
+        for source in sources:
             code = blank(source.read_text())
-            imports = set(re.findall(r'\bimport\s+(\w+)', code))
+            imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
             self.assertFalse(imports - {'Foundation', 'Swift'}, f'{source.name} imports {imports}')
             self.assertNotRegex(code, r'\b(?:AppModel|PendingStart|Haptics|Session|APIClient|ConversationArrange)\b')
             self.assertNotRegex(code, r'@_exported\b')
+
+    def test_only_the_label_leaves_the_movable_conversation_host(self):
+        host = blank((APPLE / 'Persona/Views/Assistant/AutoConversationsView.swift').read_text())
+        for marker in ('ForEach(shown) { s in row(s, among: ids)', 'ForEach(section.sessions)',
+                       '.onMove { model.moveConversation(in: ids', 'guard section.movable else { return }',
+                       'Button { open(s.key) } label:', 'ConversationRowLabel(', 'ConversationTitle(title)',
+                       'titleFont: Theme.Font.body, detailFont: Theme.Font.label',
+                       'rowSpacing: Theme.Space.m, lineSpacing: Theme.Space.xxs, markSpacing: Theme.Space.xs',
+                       'AutoSourceMark(source: from, opener: opener)', 'RowStateMark(session: s)',
+                       '.padding(.vertical, Theme.Space.xs)', '.contentShape(.rect)', '.sourceLabel([presentation.title]',
+                       'source: filter == .all ? nil : from, opener: opener, [presentation.detail]',
+                       '.moveDisabled(builtIn || among == nil)', '.contextMenu', '.swipeActions(',
+                       'ConversationOrderMenu(id: s.sessionID, shown: among)'):
+            self.assertIn(marker, host)
+        sources = APPLE / 'Packages/PersonaAssistant/Sources/PersonaAssistantUI'
+        label = blank((sources / 'ConversationRowLabel.swift').read_text())
+        for marker in ('public nonisolated struct ConversationRowPresentation: Equatable, Sendable',
+                       '#if canImport(SwiftUI)', 'public struct ConversationRowLabel<',
+                       'HStack(spacing: rowSpacing)', 'VStack(alignment: .leading, spacing: lineSpacing)',
+                       'HStack(spacing: markSpacing)', 'Spacer(minLength: markSpacing)'):
+            self.assertIn(marker, label)
+        self.assertEqual(label.count('.lineLimit(1)'), 2)
+        for path in sources.rglob('*.swift'):
+            self.assertNotRegex(blank(path.read_text()), r'@(?:State|Binding|Environment|AppStorage|escaping)\b'
+                                r'|\b(?:AnyView|Button|NavigationLink|contextMenu|swipeActions|onMove|onTapGesture|List|ForEach)\b', path)
 
     def test_conversation_order_keeps_the_session_adapter_in_the_host(self):
         source = APPLE / 'Packages/PersonaAssistant/Sources/PersonaAssistant/ConversationOrder.swift'

@@ -299,6 +299,36 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
         for path, lines in self.plans(sources).items():
             self.assertIn("queued: scripts/test/test_apple_design_rules.py", lines, path)
 
+    def test_movable_row_runs_both_visual_and_package_guards(self):
+        visual = ['scripts/assets/test_gen_tokens.py', 'scripts/test/test_apple_design_rules.py',
+                  'scripts/test/test_apple_reading_content.py', 'scripts/test/test_apple_ax_branches.py',
+                  'scripts/test/test_apple_disclosure.py', 'scripts/test/test_apple_perf_patterns.py']
+        boundary = ['scripts/test/test_apple_module_refs.py', 'scripts/test/test_apple_shared_loose.py']
+        graph = 'scripts/test/test_apple_offline_project.py'
+        for suite in visual + boundary + [graph]:
+            self.commit_on_top(suite, PASSING, 'base')
+        row = 'apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift'
+        logic = 'apple/Packages/PersonaAssistant/Sources/PersonaAssistant/ConversationOrder.swift'
+        manifest = 'apple/Packages/PersonaAssistant/Package.swift'
+        host = 'apple/Persona/Views/Assistant/AutoConversationsView.swift'
+        project = ['apple/project.yml', 'scripts/ci/apple_offline_project.py']
+        plans = self.plans([row, logic, manifest, host, *project])
+        for suite in boundary:
+            for path in (row, logic, manifest, host):
+                self.assertIn('queued: ' + suite, plans[path], path)
+        for suite in visual:
+            self.assertIn('queued: ' + suite, plans[row])
+            self.assertNotIn('queued: ' + suite, plans[logic])
+        for path in project:
+            self.assertIn('queued: ' + graph, plans[path], path)
+
+    def test_changed_hosted_source_scans_verify_the_packaged_row_root(self):
+        suite = 'scripts/assets/test_gen_tokens.py'
+        self.commit_on_top(suite, PASSING, 'base')
+        scans = ['TokenRatchet', 'TypeScale', 'IconVocabulary', 'ContinuousMotion', 'AppStorageRatchet', 'HoldSource']
+        for path, lines in self.plans([f'apple/PersonaTests/{s}Tests.swift' for s in scans]).items():
+            self.assertIn('queued: ' + suite, lines, path)
+
     def test_token_inputs_run_the_token_suite(self):
         self.commit_on_top("scripts/assets/test_gen_tokens.py", FAILING, "base")
         for path in ("spec/tokens/dimension.json", "apple/Shared/Design/Theme.swift",

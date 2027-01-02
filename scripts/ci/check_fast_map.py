@@ -250,12 +250,27 @@ TABLE = (
     # test_gen_tokens.py checks the token sources against the iOS values and the committed Android Tokens.kt (#4209).
     (
         (("spec/tokens/*", "apple/Shared/Design/*", "apple/Packages/PersonaDesign/*",
+          "apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/*",
+          "apple/PersonaTests/TokenRatchetTests.swift", "apple/PersonaTests/TypeScaleTests.swift",
+          "apple/PersonaTests/IconVocabularyTests.swift", "apple/PersonaTests/ContinuousMotionTests.swift",
+          "apple/PersonaTests/AppStorageRatchetTests.swift", "apple/PersonaTests/HoldSourceTests.swift",
           "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"),
          ("scripts/assets/test_gen_tokens.py",)),
     ),
-    # A change confined to the design package still needs the app's style rules (#50991).
+    # A row-only change must run both the visual checks and the package checks (first match per group).
     (
         (("apple/Shared/Design/*", "apple/Packages/PersonaDesign/*"), ("scripts/test/test_apple_design_rules.py",)),
+        (("apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/*",),
+         ("scripts/test/test_apple_design_rules.py", "scripts/test/test_apple_reading_content.py",
+          "scripts/test/test_apple_ax_branches.py", "scripts/test/test_apple_disclosure.py",
+          "scripts/test/test_apple_perf_patterns.py")),
+    ),
+    (
+        (("apple/Packages/PersonaAssistant/*", "apple/Persona/Views/Assistant/AutoConversationsView.swift",
+          "apple/Persona/Views/Assistant/ConversationArrange.swift", "apple/PersonaTests/AutoConversationsTests.swift",
+          "apple/PersonaTests/ConversationOrderTests.swift"),
+         ("scripts/test/test_apple_module_refs.py", "scripts/test/test_apple_shared_loose.py")),
+        (("apple/project.yml", "scripts/ci/apple_offline_project.py"), ("scripts/test/test_apple_offline_project.py",)),
     ),
     # test_gen_icon_meanings.py checks spec/icons against Theme.Icon and the Phosphor glyphs, and PersonaIcons.kt.
     (

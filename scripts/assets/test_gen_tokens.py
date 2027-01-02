@@ -448,6 +448,13 @@ class RepositoryTests(unittest.TestCase):
         self.assertIsNotNone(tap)
         self.assertGreaterEqual(float(values["row"]), float(tap[1]))
 
+    def test_all_chats_label_keeps_the_hosted_source_checks(self):
+        directory = "Packages/PersonaAssistant/Sources/PersonaAssistantUI"
+        self.assertTrue((gen.ROOT / "apple" / directory / "ConversationRowLabel.swift").is_file())
+        for suite in ("TokenRatchet", "TypeScale", "IconVocabulary", "ContinuousMotion", "AppStorageRatchet", "HoldSource"):
+            source = (gen.ROOT / f"apple/PersonaTests/{suite}Tests.swift").read_text()
+            self.assertIn(f'"{directory}"', source, suite)
+
     def test_ios_split_page_min_matches(self):
         match = re.search(r'static let splitPageMin: CGFloat = ([0-9.]+)$', self.swift_enum("Size"), re.M)
         self.assertIsNotNone(match, "Theme.Size.splitPageMin not found")

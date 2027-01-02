@@ -24,7 +24,7 @@ SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
 ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
-          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaDesign',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaAssistant/PersonaAssistantUI', 'PersonaDesign',
           'PersonaWidgets', 'PersonaNotify', 'MarkdownUI',
           'BeautifulUI', 'PersonaSSH', 'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry',
           'PersonaScreenKit', 'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations',
@@ -122,6 +122,10 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
+                for name in project['targets']:
+                    for product in ('PersonaAssistant', 'PersonaAssistant/PersonaAssistantUI'):
+                        self.assertEqual(dependencies(project, name).count(product),
+                                         int(name in consumers['PersonaAssistant']), (name, product))
                 # Identity never comes through a re-export of the extension product.
                 for name in consumers['PersonaWire']:
                     self.assertEqual(dependencies(project, name).count('PersonaWire'), 1, name)
@@ -435,6 +439,12 @@ class LeanBuildNoteTests(unittest.TestCase):
     def test_chat_package_changes_are_covered_by_the_lean_build(self):
         self.write('apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift', 'new\n')
         self.commit('composer priority')
+        self.assertEqual(self.note(), '')
+
+    def test_lean_build_includes_the_all_chats_label(self):
+        self.write('apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+        self.commit('conversation label')
         self.assertEqual(self.note(), '')
 
     def test_assistant_logic_is_not_skipped_by_the_lean_build(self):

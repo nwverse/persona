@@ -21,6 +21,8 @@ SAMPLES = {
         "android/core/hub/src/main/kotlin/A.kt", "android/core/data/src/main/kotlin/A.kt",
         "android/core/moduleapi/src/main/kotlin/A.kt", "native/app-core/Cargo.toml",
         "apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift",
+        "apple/Packages/PersonaAssistant/Package.swift",
+        "apple/Packages/PersonaAssistant/Sources/PersonaAssistant/ConversationOrder.swift",
         "apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift",
         "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift",
         "apple/Packages/PersonaWire/Sources/PersonaWire/Wire.swift", "apple/Packages/PersonaModuleAPI/Package.swift",
@@ -44,6 +46,7 @@ SAMPLES = {
         "android/core/designsystem/src/main/kotlin/A.kt", "android/core/navigation/src/main/kotlin/A.kt",
         "android/platform/notify/src/main/kotlin/A.kt",
         "apple/Persona/Views/Chat/ChatView.swift", "apple/Shared/Design/Theme.swift", "apple/Vision/V.swift",
+        "apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift",
         "apple/Packages/PersonaSSH/Sources/A.swift",
         "harmony/entry/src/main/ets/core/HubModules.ts", "harmony/entry/src/main/ets/widget/pages/PersonaWidgetCard.ets",
     ],
@@ -278,6 +281,8 @@ class CorePathsTests(unittest.TestCase):
         for p in TESTS_ONLY:
             self.assertFalse(cp.is_core(p), p)
         self.assertEqual(cp.tier("apple/Packages/PersonaWire/Tests/PersonaWireTests/A.swift"), "core")
+        self.assertEqual(cp.tier("apple/Packages/PersonaAssistant/Tests/PersonaAssistantTests/ConversationOrderTests.swift"), "core")
+        self.assertEqual(cp.tier("apple/Packages/PersonaAssistant/Tests/PersonaAssistantUITests/ConversationRowPresentationTests.swift"), "panel")
         self.assertEqual(cp.tier("web/src/views/chat/ChatView.test.tsx"), "panel")
 
     def test_headless_client_directories_have_no_ui_import(self):

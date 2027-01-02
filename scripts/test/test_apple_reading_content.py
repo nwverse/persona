@@ -66,6 +66,12 @@ class ReadingContentTest(unittest.TestCase):
         self.assertEqual(extra, [], "`.readingContent()` outside the reading-content list: add the file to "
                                     "READING_FILES with its reason, or keep the view capped at the interface's size")
 
+    def test_assistant_rows_keep_the_interface_cap(self):
+        sources = APP.parent / "Packages/PersonaAssistant/Sources/PersonaAssistantUI"
+        self.assertTrue((sources / "ConversationRowLabel.swift").is_file())
+        for path in sources.rglob("*.swift"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), USE, path)
+
     def test_listed_files_exist(self):
         missing = [f for f in READING_FILES if not (APP / f).exists()]
         self.assertEqual(missing, [])

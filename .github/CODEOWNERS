@@ -18,7 +18,9 @@
 /apple/modules.yml @chyroc @szupzj18
 /apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
 /apple/Packages/PersonaAppCore/ @chyroc @szupzj18
-/apple/Packages/PersonaAssistant/ @chyroc @szupzj18
+/apple/Packages/PersonaAssistant/Package.swift @chyroc @szupzj18
+/apple/Packages/PersonaAssistant/Sources/PersonaAssistant/ @chyroc @szupzj18
+/apple/Packages/PersonaAssistant/Tests/PersonaAssistantTests/ @chyroc @szupzj18
 /apple/Packages/PersonaChat/ @chyroc @szupzj18
 /apple/Packages/PersonaClientInfo/ @chyroc @szupzj18
 /apple/Packages/PersonaCore/ @chyroc @szupzj18

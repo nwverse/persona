@@ -1,4 +1,5 @@
 import Foundation
+import PersonaAssistantUI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -15,6 +16,26 @@ struct AutoConversationsTests {
     private let tasks = AssistantTaskChats(tasks: [], runs: [APIClient.ScheduleRun(id: "1", kind: "routine", refID: "t", title: "",
                                                                                      due: .now, at: .now, status: "ok",
                                                                                      machineID: "server", sessionID: "task")])
+
+    @MainActor @Test func movableRowUsesTheSameSourceAndStateAsTheHost() throws {
+        let chat = try session("in1", origin: "inbox", state: "needs_you", title: "0102 | chat | Notes")
+        let source = AutoConversations.source(of: chat, tasks: tasks)
+        let all: ConversationRowPresentation = AutoConversationsView.rowPresentation(
+            chat, named: nil, source: source, filter: .all
+        )
+        #expect(all.title == chat.title)
+        #expect(all.detail == AutoConversationSource.inbox.name + " · " + AgentState.needsYou.label)
+        let filtered = AutoConversationsView.rowPresentation(chat, named: "Projects", source: source, filter: .source("inbox"))
+        #expect(filtered.title == "Projects")
+        #expect(filtered.detail == AgentState.needsYou.label)
+    }
+
+    @MainActor @Test func cachedRowWithoutAnOriginOrActivityStillHasATitle() throws {
+        let cached = try session("old")
+        let row = AutoConversationsView.rowPresentation(cached, named: nil, source: nil, filter: .all)
+        #expect(row.title == String(localized: "New Chat [Quick Actions ea4b29]"))
+        #expect(row.detail == nil)
+    }
 
     @Test func decodesOrigin() throws {
         #expect(try session("a", origin: "inbox").origin == "inbox")

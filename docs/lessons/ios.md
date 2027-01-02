@@ -3863,7 +3863,11 @@ stayed red until another lane noticed.
 - Run it before merging any Swift change. The whole `PersonaTests` bundle costs a heavy-lock ticket, so for
   a pre-merge check replicate the test instead: its regexes are `TokenRatchetTests.metrics` and its counts
   are `TokenBaseline.json` beside it — run each regex over the files the branch changed under
-  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources}` and compare with the baseline.
+  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources,Packages/PersonaAssistant/Sources/PersonaAssistantUI}`
+  and compare with the baseline.
+- Extract the label of a movable row, not its button or its menu (#53027). The host still supplies the marks and
+  the localized title interpolation. All Chats moves by session identity, not by title or visible index. A custom
+  long-press preview on a movable Recent row would steal the drag, even if a screenshot looked the same.
 - A package can ship design values without importing SwiftUI (#50991). Moving them from `Shared/Design` keeps
   automatic isolation and style scans but needs explicit token scan roots and path triggers. Check which targets
   compile the adapter: the watch app and both shares do, but widgets list individual files.

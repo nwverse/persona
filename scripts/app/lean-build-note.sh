@@ -9,7 +9,8 @@
 cd "$(dirname "$0")/../.." || exit 0
 WATCH=(apple/PersonaWatch apple/PersonaWatchWidgets)
 # Only packages used by Watch or Share belong here (#11250).
-# The lean host still builds PersonaAppCore, PersonaSettings, PersonaChat and PersonaAssistant.
+# The lean host still builds PersonaAppCore, PersonaSettings, PersonaChat and both products of
+# PersonaAssistant (logic and PersonaAssistantUI). Neither Assistant product goes into Watch or Share.
 WATCH_AND_SHARE=(apple/Shared apple/PersonaShare apple/Packages/PersonaWire apple/Packages/PersonaClientInfo apple/Packages/PersonaDesign)
 base=$(git merge-base HEAD origin/main 2>/dev/null) || exit 0
 changed=$({

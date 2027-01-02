@@ -1,4 +1,5 @@
 import PersonaAssistant
+import PersonaAssistantUI
 import PersonaKit
 import PersonaWire
 import SwiftUI
@@ -204,13 +205,11 @@ struct AutoConversationsView: View {
         .accessibilityIdentifier("auto-filter-" + f.id)
     }
 
-    /// `among`: the ids the list shows, in its order, for the menu's Move Up / Move Down.
-    private func row(_ s: Session, among: [String]?) -> some View {
-        let isDirection = model.assistantLeaders.contains(s.sessionID)
-        let named = isDirection ? model.directionNames[s.sessionID].flatMap { $0.isEmpty ? nil : $0 } : nil
+    /// Resolve app copy once for the label and VoiceOver. Only All shows the source in the detail line.
+    static func rowPresentation(
+        _ s: Session, named: String?, source: AutoConversationSource?, filter: Filter
+    ) -> ConversationRowPresentation {
         let title = named ?? (s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title)
-        let from = AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
-        let opener = ConversationOpener.of(s) // the extension that opened it, whose own icon its mark draws when it can (#10358)
         let stateText: String? = switch RowStateMark.resolve(s) {
         case .needsYou: AgentState.needsYou.label
         case .unread: AgentState.unread.label
@@ -219,27 +218,30 @@ struct AutoConversationsView: View {
         case .backgroundWaiting: AgentViewWords.backgroundWaiting
         case .none: s.updatedAt.map { WhenText.text(of: $0) }
         }
-        let detail = [filter == .all ? from?.name : nil, stateText]
-            .compactMap { $0 }.joined(separator: " · ")
+        return ConversationRowPresentation(title: title, sourceName: filter == .all ? source?.name : nil, stateText: stateText)
+    }
+
+    /// `among`: the ids the list shows, in its order, for the menu's Move Up / Move Down.
+    private func row(_ s: Session, among: [String]?) -> some View {
+        let isDirection = model.assistantLeaders.contains(s.sessionID)
+        let named = isDirection ? model.directionNames[s.sessionID].flatMap { $0.isEmpty ? nil : $0 } : nil
+        let from = AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
+        let opener = ConversationOpener.of(s) // the extension that opened it, whose own icon its mark draws when it can (#10358)
+        let presentation = Self.rowPresentation(s, named: named, source: from, filter: filter)
         // The hub's built-in background supervisor (#5083) stays listed: no Archive, no Pin.
         let builtIn = model.isBackgroundSupervisor(s.sessionID)
         return Button { open(s.key) } label: {
-            HStack(spacing: Theme.Space.m) {
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    HStack(spacing: Theme.Space.xs) {
-                        if let t = ConversationTitle(title) {
-                            Text("\(Text(t.head).foregroundStyle(Color.secondary))\(t.topic)")
-                                .font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
-                        } else {
-                            Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
-                        }
-                        if let from { AutoSourceMark(source: from, opener: opener) } // what opened it, as in the sidebar (#3758, #5195)
-                    }
-                    if !detail.isEmpty {
-                        Text(detail).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-                    }
+            ConversationRowLabel(
+                presentation, titleFont: Theme.Font.body, detailFont: Theme.Font.label,
+                rowSpacing: Theme.Space.m, lineSpacing: Theme.Space.xxs, markSpacing: Theme.Space.xs
+            ) { title in
+                if let t = ConversationTitle(title) {
+                    return Text("\(Text(t.head).foregroundStyle(Color.secondary))\(t.topic)")
                 }
-                Spacer(minLength: Theme.Space.xs)
+                return Text(title)
+            } sourceMark: {
+                if let from { AutoSourceMark(source: from, opener: opener) }
+            } stateMark: {
                 RowStateMark(session: s)
             }
             .padding(.vertical, Theme.Space.xs)
@@ -247,8 +249,8 @@ struct AutoConversationsView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .sourceLabel([title],
-                     source: filter == .all ? nil : from, opener: opener, [detail.isEmpty ? nil : detail],
+        .sourceLabel([presentation.title],
+                     source: filter == .all ? nil : from, opener: opener, [presentation.detail],
                      separator: String(localized: ", ", comment: "Separator between the parts of a VoiceOver label"))
         .accessibilityIdentifier("auto-conversation")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {

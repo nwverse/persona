@@ -347,6 +347,16 @@ class SourceKeysTest(unittest.TestCase):
         source = ROOT / 'apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift'
         self.assertIn(str(source), apple_l10n.source_files())
 
+    def test_orderable_row_takes_resolved_words_from_the_host(self):
+        path = ROOT / 'apple/Packages/PersonaAssistant/Sources/PersonaAssistantUI/ConversationRowLabel.swift'
+        self.assertIn(str(path), apple_l10n.source_files())
+        self.assertIn('Text(detail)', path.read_text())
+        self.assertNotIn('String(localized:', path.read_text())
+        host = (ROOT / 'apple/Persona/Views/Assistant/AutoConversationsView.swift').read_text()
+        self.assertIn('String(localized: "New Chat [Quick Actions ea4b29]")', host)
+        self.assertIn(r'Text("\(Text(t.head).foregroundStyle(Color.secondary))\(t.topic)")', host)
+        self.assertIn('separator: String(localized: ", ",', host)
+
     def test_chinese_catalog_membership_never_excuses_a_source_literal(self):
         problems = self.check_source('Text("打开")', ("打开",))
         self.assertEqual(len(problems), 1)

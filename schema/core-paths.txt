@@ -76,7 +76,10 @@ headless android/core/terminal-vt-android
 headless apple/Packages/PersonaWire
 headless apple/Packages/PersonaAgentSwitch
 headless apple/Packages/PersonaAppCore
-headless apple/Packages/PersonaAssistant
+# The Assistant decisions and ordering stay headless. The All Chats label is panel code.
+headless apple/Packages/PersonaAssistant/Package.swift
+headless apple/Packages/PersonaAssistant/Sources/PersonaAssistant
+core apple/Packages/PersonaAssistant/Tests/PersonaAssistantTests
 headless apple/Packages/PersonaChat
 headless apple/Packages/PersonaClientInfo
 headless apple/Packages/PersonaCore

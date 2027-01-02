@@ -97,6 +97,13 @@ class AppleOfflineProjectTests(unittest.TestCase):
             sources = [Path(path).name for path in compiled_sources(objects, name)]
             count = int(name in expected)
             self.assertEqual(products.count('PersonaDesign'), count, name)
+            host = name in ('Persona', 'PersonaVision')
+            for product in ('PersonaAssistant', 'PersonaAssistantUI'):
+                self.assertEqual(products.count(product), int(host or name == 'PersonaTests'), (name, product))
+            self.assertEqual(sources.count('AutoConversationsView.swift'), int(host), name)
+            self.assertEqual(sources.count('AutoConversationsTests.swift'), int(name == 'PersonaTests'), name)
+            self.assertNotIn('ConversationRowLabel.swift', sources, name)
+            self.assertNotIn('ConversationRowPresentationTests.swift', sources, name)
             for source in ('Theme.swift', 'SidebarMetrics.swift'):
                 self.assertEqual(sources.count(source), count, (name, source))
 
@@ -168,9 +175,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
         for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
                                   (self.result, {'Persona', 'PersonaTests'})):
             self.assertEqual(project['packages']['PersonaAssistant'], {'path': 'Packages/PersonaAssistant'})
-            linked = {name for name, target in project['targets'].items()
-                      if any(dep.get('package') == 'PersonaAssistant' for dep in target.get('dependencies', []))}
-            self.assertEqual(linked, expected)
+            products = [{'package': 'PersonaAssistant'}, {'package': 'PersonaAssistant', 'product': 'PersonaAssistantUI'}]
+            for name, target in project['targets'].items():
+                deps = [dep for dep in target.get('dependencies', []) if dep.get('package') == 'PersonaAssistant']
+                self.assertCountEqual(deps, products if name in expected else [], name)
 
     def test_only_targets_compiling_the_sidebar_adapter_link_design(self):
         apps_and_shares = {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare'}
@@ -220,6 +228,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
                 'TypeScale*'),
             'chat host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaChat'}),
+            'assistant row in host': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaAssistant', 'product': 'PersonaAssistantUI'}),
+            'assistant row in tests': lambda project: project['targets']['PersonaTests']['dependencies'].remove(
+                {'package': 'PersonaAssistant', 'product': 'PersonaAssistantUI'}),
             'design host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaDesign'}),
             'host package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
