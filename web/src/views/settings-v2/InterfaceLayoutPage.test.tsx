@@ -2705,7 +2705,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The hidden-by-default link routing picker controls (core/link-routing.choose-machine and
     // core/link-routing.remember-rule) add two opt-in hidden entries: 92 + 2 = 94.
     // The opt-in remote preview sign-ins shortcut (core/files.preview-signins) adds one: 94 + 1 = 95.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("95");
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("96");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
@@ -2713,6 +2713,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-snooze:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/inbox.handoff-model:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.decision-reply-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

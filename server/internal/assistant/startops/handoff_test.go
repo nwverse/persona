@@ -2,6 +2,7 @@ package startops
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,5 +86,50 @@ func TestSessionHandoffRevocation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCheckQueuedHandoff(t *testing.T) {
+	check := func(in assistantwire.QueuedHandoff) (assistantwire.QueuedHandoff, error) {
+		if in.Text == "" {
+			in.Text = "look"
+		}
+		err := CheckQueuedHandoff(&in, func(e string) bool { return e == "high" }, func(model string) error {
+			if model == "bad model" {
+				return errors.New("bad model id")
+			}
+			return nil
+		}, func(id string) bool { return id == "desk" })
+		return in, err
+	}
+	session := &assistantwire.SessionRef{MachineID: "desk", SessionID: "chat"}
+	for name, in := range map[string]assistantwire.QueuedHandoff{
+		"nothing picked, new":      {},
+		"nothing picked, main":     {Main: true, Launcher: "  "},
+		"nothing picked, existing": {Session: session},
+		"preset":                   {Tier: "review", Launcher: "cx", Model: "m", Effort: "high", MachineID: "desk"},
+		"route":                    {Runtime: "codex", Channel: "relay", ServiceTier: "priority"},
+	} {
+		if _, err := check(in); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, in := range map[string]assistantwire.QueuedHandoff{
+		"no words":         {Text: " "},
+		"two destinations": {Main: true, Session: session},
+		"half a session":   {Session: &assistantwire.SessionRef{MachineID: "desk"}},
+		"main chat":        {Main: true, Model: "m"},
+		"existing chat":    {Session: session, Tier: "review"},
+		"preset and route": {Tier: "review", Channel: "relay"},
+		"effort":           {Launcher: "cx", Effort: "huge"},
+		"model":            {Launcher: "cx", Model: "bad model"},
+		"computer":         {MachineID: "gone"},
+	} {
+		if _, err := check(in); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if got, err := check(assistantwire.QueuedHandoff{Tier: " review ", Model: " m ", MachineID: " desk "}); err != nil || got.Tier != "review" || got.Model != "m" || got.MachineID != "desk" {
+		t.Fatalf("trimmed: %+v, %v", got, err)
 	}
 }

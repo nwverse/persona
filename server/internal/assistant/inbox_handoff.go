@@ -239,8 +239,6 @@ func handoffErr(err error) error {
 	return err
 }
 
-func handoffCapabilities() []string { return []string{assistantwire.CapabilityHandoffImages} }
-
 func (s *Service) sendHandoff(ctx context.Context, text, op string, images ...proto.Image) (SessionRef, error) {
 	to, started, err := s.handoffMainConversation(ctx, text, images...)
 	if err == nil && !started {

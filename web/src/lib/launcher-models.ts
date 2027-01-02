@@ -156,6 +156,8 @@ export interface PickerTier {
   /** "" or absent: the launcher's default (the model settings' when the launcher is theirs). */
   model?: string;
   effort?: string;
+  /** A faster speed the preset asks for (Codex): fast or ultrafast. */
+  speed?: string;
   orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** When to use it. */

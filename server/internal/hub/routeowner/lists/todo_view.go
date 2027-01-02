@@ -52,7 +52,7 @@ func Features(h Reader) []string {
 		}
 	}
 	managers := h.featureManagers()
-	for _, capability := range []string{assistantwire.CapabilityPlanPermissionPreview, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages} {
+	for _, capability := range []string{assistantwire.CapabilityPlanPermissionPreview, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityHandoffModel, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages} {
 		if h.allSupport(managers, capability) {
 			out = append(out, capability)
 		}

@@ -13,11 +13,14 @@ import {
   type ConversationChoice,
   type HandOffJob,
   type HandOffPreset,
+  type HandOffStart,
   type HandOffTarget,
 } from "../../lib/inbox-handoff";
 import { browserStartKeys } from "../../lib/new-agent";
 import { cx, EASE, Menu, Spinner, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { HANDOFF_COMPUTER_SELECT, useHandoffModel } from "../../views/inbox/handoff-model";
+import { NewAgentModel } from "../../views/NewAgentModel";
 import {
   getPersonalTodoHandoffOffers,
   type PersonalTodo,
@@ -40,6 +43,32 @@ const PRESET_ICONS: Record<string, IconName> = {
   background: "search",
   summarize: "list",
 };
+
+/** What the new chat starts on: the computer, when there are several, and the model or preset. */
+function NewChatModel(props: { manager: string; value: HandOffStart | undefined; onChange: (start: HandOffStart | undefined) => void }) {
+  const { model, computers, computer, chooseComputer, defaultKnown } = useHandoffModel(props);
+  return (
+    <span data-testid="personal-todo-handoff-model" className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+      {computers.length > 0 && (
+        <select
+          data-testid="personal-todo-handoff-computer"
+          aria-label={t("chat-modelpanel.switch_computer")}
+          value={computer}
+          onChange={(e) => chooseComputer(e.target.value)}
+          className={HANDOFF_COMPUTER_SELECT}
+        >
+          {!defaultKnown && <option value="">{t("inbox-quick.default_computer")}</option>}
+          {computers.map((m) => (
+            <option key={m.id} value={m.id} disabled={!m.online}>
+              {m.name || m.id}
+            </option>
+          ))}
+        </select>
+      )}
+      {model && <NewAgentModel {...model} />}
+    </span>
+  );
+}
 
 export function PersonalTodoHandOffBar({
   item,
@@ -67,6 +96,10 @@ export function PersonalTodoHandOffBar({
   });
   const offers = offersState.scope === offerScope ? offersState.value : null;
   const target: HandOffTarget = targetState.scope === managerScope ? targetState.value : { kind: "main" };
+
+  // What a new chat starts on, kept with the destination: another manager has its own computers and launchers.
+  const [startState, setStartState] = useState<{ scope: string; value?: HandOffStart }>({ scope: managerScope });
+  const start = startState.scope === managerScope ? startState.value : undefined;
 
   const mountedRef = useRef(true);
   const activeManagerScopeRef = useRef(managerScope);
@@ -103,6 +136,7 @@ export function PersonalTodoHandOffBar({
       prevManagerScopeRef.current = managerScope;
       managerVisitRef.current += 1;
       setTargetState({ scope: managerScope, value: { kind: "main" } });
+      setStartState({ scope: managerScope });
     }
   }, [managerScope]);
 
@@ -157,7 +191,7 @@ export function PersonalTodoHandOffBar({
 
   const send = (ask: { preset: HandOffPreset } | { text: string }) => {
     if (blocked) return;
-    queuePersonalTodoHandOff({ item, manager, onItemUpdated }, target, ask);
+    queuePersonalTodoHandOff({ item, manager, onItemUpdated }, target, ask, false, start);
   };
 
   const sendTyped = () => {
@@ -309,7 +343,7 @@ export function PersonalTodoHandOffBar({
           data-handoff-composer
           className="personal-todo-handoff-composer min-w-0 rounded-control border border-line transition-colors"
         >
-          <div className="flex items-center p-1">
+          <div className="flex flex-wrap items-center gap-1 p-1">
             <button
               type="button"
               onClick={menu.open}
@@ -337,6 +371,9 @@ export function PersonalTodoHandOffBar({
               </span>
               <Icon name="chevron" size={11} className="shrink-0 text-ink-2" />
             </button>
+            {target.kind === "new" && (
+              <NewChatModel manager={manager} value={start} onChange={(value) => setStartState({ scope: managerScope, value })} />
+            )}
           </div>
           <div className="flex min-w-0 items-end border-t border-line">
             <textarea

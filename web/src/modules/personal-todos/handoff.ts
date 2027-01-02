@@ -8,10 +8,12 @@ import { startConversation } from "../../lib/assistant-start";
 import { conversationPage } from "../../lib/conversation-page";
 import { activityOf, baseName, sessionTitle, uuid } from "../../lib/format";
 import {
+  conversationStart,
   HandOffQueue,
   type AgentChoice,
   type HandOffJob,
   type HandOffPreset,
+  type HandOffStart,
   type HandOffTarget,
 } from "../../lib/inbox-handoff";
 import { ownerHeaders } from "../../lib/manager-choice";
@@ -231,7 +233,7 @@ async function deliver(job: HandOffJob<PersonalTodoHandOffPayload>): Promise<voi
   attempts.set(job.id, { text, id });
   let started;
   try {
-    started = await startConversation({ prompt: text }, ownerHeaders(manager), id);
+    started = await startConversation({ prompt: text, ...conversationStart(job.start) }, ownerHeaders(manager), id);
   } catch (e) {
     if (!mayHaveGone(e) || credentialOwner() !== reqOwner) attempts.delete(job.id);
     throw e;
@@ -299,6 +301,7 @@ export function queuePersonalTodoHandOff(
   target: HandOffTarget,
   ask: { preset: HandOffPreset } | { text: string },
   sendNow = false,
+  start?: HandOffStart,
 ): number {
   const pending = personalTodoHandOffs.pending(payload.item.id);
   if (pending?.phase === "sending") return pending.id;
@@ -312,6 +315,7 @@ export function queuePersonalTodoHandOff(
       ask: typed ? ask.text : ask.preset.ask,
       preset: typed ? undefined : ask.preset.id,
       typed,
+      start: target.kind === "new" ? start : undefined,
     },
     sendNow,
   );

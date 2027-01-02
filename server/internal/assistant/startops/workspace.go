@@ -314,6 +314,8 @@ func WorkspaceErrorMachine(handoff *assistantwire.QueuedHandoff, workspace *db.E
 	var handoffMachine, workspaceMachine string
 	if handoff != nil && handoff.Session != nil {
 		handoffMachine = handoff.Session.MachineID
+	} else if handoff != nil {
+		handoffMachine = string(handoff.MachineID)
 	}
 	if workspace != nil {
 		workspaceMachine = workspace.Root.MachineID

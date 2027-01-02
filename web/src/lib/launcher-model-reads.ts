@@ -20,11 +20,13 @@ export function effortOfModel(row: Pick<AgentModel, "effort_models" | "effort_op
   return Object.entries(row.effort_models).find(([, id]) => id.toLowerCase() === target)?.[0];
 }
 
-/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `host`: what a start in
+/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `presets`: with the
+ *  presets, which `assistant` leaves out unless asked (#40534). `host`: what a start in
  *  that engine host can run (New Agent's Open in, #19313); absent, the computer's default host. */
-export function machineLaunchers(mid: string, opts: { purpose?: string; host?: string; manager?: string; signal?: AbortSignal; priority?: "high" | "low" | "auto" } = {}): Promise<MachineLaunchers> {
+export function machineLaunchers(mid: string, opts: { purpose?: string; presets?: boolean; host?: string; manager?: string; signal?: AbortSignal; priority?: "high" | "low" | "auto" } = {}): Promise<MachineLaunchers> {
   const query = new URLSearchParams();
   if (opts.purpose) query.set("purpose", opts.purpose);
+  if (opts.presets) query.set("presets", "1");
   if (opts.host) query.set("host", opts.host);
   const q = query.size ? `?${query}` : "";
   return api<MachineLaunchers>(`/machines/${enc(mid)}/launchers${q}`, {

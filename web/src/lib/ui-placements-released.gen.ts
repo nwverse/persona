@@ -1450,6 +1450,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/inbox.detail-status", visibility: "pinned" },
         { id: "core/inbox.reply-quote", visibility: "pinned" },
         { id: "core/inbox.handoff-images", visibility: "hidden" },
+        { id: "core/inbox.handoff-model", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1464,6 +1465,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/inbox.detail-status", visibility: "pinned" },
         { id: "core/inbox.reply-quote", visibility: "pinned" },
         { id: "core/inbox.handoff-images", visibility: "hidden" },
+        { id: "core/inbox.handoff-model", visibility: "hidden" },
       ],
     },
   },

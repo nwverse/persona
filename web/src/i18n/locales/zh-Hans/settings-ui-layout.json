@@ -560,6 +560,8 @@
   "item_inbox_hand_off_desc": "将这条收件箱事项交办给 Persona 或智能体处理。",
   "item_inbox_handoff_images": "附加图片",
   "item_inbox_handoff_images_desc": "在交办收件箱事项时显示添加图片与仅发图片按钮。",
+  "item_inbox_handoff_model": "为新对话选择模型",
+  "item_inbox_handoff_model_desc": "把收件箱事项交给新对话时，显示模型、预设和电脑选择。",
   "item_inbox_history": "历史视图",
   "item_inbox_history_desc": "在当前收件箱与历史归档视图间切换。",
   "item_inbox_history_refresh": "刷新历史",

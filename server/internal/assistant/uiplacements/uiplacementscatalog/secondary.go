@@ -109,6 +109,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				hostedEntry("core/inbox.reply-quote", pinned, "web", "android", "harmony", "ios").
 					recAtBoth("ios", more),
 				webEntry("core/inbox.handoff-images", hidden),
+				webEntry("core/inbox.handoff-model", hidden),
 			},
 		},
 		{

@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,9 +32,9 @@ func (s *Service) queueInboxHandoff(w http.ResponseWriter, r *http.Request) {
 	if !inboxcontext.DecodeHandoffBody(w, r, &in) || apierr.ImagesOverLimit(w, proto.HubImageLimits.For(""), len(in.Images)) {
 		return
 	}
-	in.Item, in.Text = r.PathValue("id"), strings.TrimSpace(in.Text)
-	if (in.Text == "" && len(in.Images) == 0) || in.Session != nil && (in.Main || in.Session.MachineID == "" || in.Session.SessionID == "") {
-		apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+	in.Item = r.PathValue("id")
+	if err := startops.CheckQueuedHandoff(&in.queuedInboxHandoff, models.ValidPickEffort, models.CheckModelID, func(id string) bool { _, ok := s.device(r.Context(), id); return ok }); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
 	if err := s.inboxReady(r.Context()); err != nil {
@@ -82,8 +82,10 @@ func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxH
 		return interactiveTurnResult{Session: &proto.Session{MachineID: target.MachineID, SessionID: target.SessionID}}, err
 	}
 	if in.Session == nil {
-		started, err := s.launchAppConversation(ctx, appConversationStart{Start: StartParams{Text: in.Text, Images: in.Images, Origin: conversationhistory.OriginUser, ClientMsgID: id}, Device: device})
-		return interactiveTurnResult{Session: &started.Session, LauncherNote: started.LauncherNote}, err
+		return models.StartHandoff(ctx, s.models(), in, id, s.settings(ctx).MachineID, func(p StartParams) (interactiveTurnResult, *proto.Session, error) {
+			started, err := s.launchAppConversation(ctx, appConversationStart{Start: p, Device: device})
+			return interactiveTurnResult{Session: &started.Session, LauncherNote: started.LauncherNote}, &started.Session, err
+		})
 	}
 	to := *in.Session
 	sess, ok := s.session(ctx, to.MachineID, to.SessionID)

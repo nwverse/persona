@@ -45,6 +45,25 @@ export type ConversationChoice = Pick<InboxHandoffConversation, "machine_id" | "
 /** Where a hand-off goes. Existing destinations carry both parts of the session reference. */
 export type HandOffTarget = { kind: "main" } | { kind: "new" } | ({ kind: "agent" } & AgentChoice) | ({ kind: "conversation" } & ConversationChoice);
 
+/** What a hand-off to a new conversation starts on, as the hub takes it (#40534); absent fields are the defaults. */
+export interface HandOffStart {
+  /** A collaboration preset: the Inbox's queue settles it. A conversation start has no such field and takes the rest. */
+  tier?: string;
+  launcher?: string;
+  runtime?: string;
+  channel?: string;
+  model?: string;
+  effort?: string;
+  service_tier?: string;
+  machine_id?: string;
+}
+
+/** `start` for POST /assistant/conversations: the preset's own launcher, model and effort are among the other fields. */
+export function conversationStart(start?: HandOffStart): Omit<HandOffStart, "tier"> {
+  const { tier: _, ...rest } = start ?? {};
+  return rest;
+}
+
 export const sessionTargetPath = (a: Pick<AgentChoice, "machine_id" | "session_id">) => `${a.machine_id}/${a.session_id}`;
 
 export function storedHandOffTarget(target: HandOffTarget): string {
@@ -121,6 +140,8 @@ export interface HandOffJob<I = unknown> {
   typed: boolean;
   /** Attached images sent with a typed hand-off. */
   images?: OutboxImage[];
+  /** What a new conversation starts on, when the user picked it. */
+  start?: HandOffStart;
   /** The dialog's explicit choice to file the item after delivery. */
   markDone?: boolean;
   phase: HandOffPhase;

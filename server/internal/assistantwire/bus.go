@@ -195,6 +195,11 @@ const (
 	// /handoff/queue). The hub lists inbox_handoff_images only while every manager whose inbox it merges names it, and
 	// fails closed with 501 if a request carries images for an older manager so they are never silently dropped.
 	CapabilityHandoffImages = "inbox_handoff_images"
+	// CapabilityHandoffModel: the manager starts a queued inbox hand-off to a new conversation on the preset, launcher,
+	// model, effort, speed and computer it names (POST /api/v1/inbox/{id}/handoff/queue, #40534). The hub lists
+	// inbox_handoff_model only while every manager whose inbox it merges names it, and fails closed with 501 if a
+	// request names one for an older manager, which would start on the default without a word.
+	CapabilityHandoffModel = "inbox_handoff_model"
 	// CapabilityAssistantAsideImages: the manager accepts images (with or without text) on assistant side chats
 	// (POST /api/v1/assistant/conversations/{id}/aside, #42300). The hub lists assistant_aside_images only while every
 	// manager names it, and fails closed with 501 if a request carries images for an older manager so they are never

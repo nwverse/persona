@@ -16,6 +16,7 @@ export const INBOX_HAND_OFF = "core/inbox.hand-off" satisfies WebUIPlacementEntr
 export const INBOX_DETAIL_STATUS = "core/inbox.detail-status" satisfies WebUIPlacementEntryID;
 export const INBOX_REPLY_QUOTE = "core/inbox.reply-quote" satisfies WebUIPlacementEntryID;
 export const INBOX_HANDOFF_IMAGES = "core/inbox.handoff-images" satisfies WebUIPlacementEntryID;
+export const INBOX_HANDOFF_MODEL = "core/inbox.handoff-model" satisfies WebUIPlacementEntryID;
 
 export const INBOX_DETAIL_TOOLBAR_ENTRY_IDS = [
   INBOX_LINK_TASK,
@@ -25,6 +26,7 @@ export const INBOX_DETAIL_TOOLBAR_ENTRY_IDS = [
   INBOX_DETAIL_STATUS,
   INBOX_REPLY_QUOTE,
   INBOX_HANDOFF_IMAGES,
+  INBOX_HANDOFF_MODEL,
 ] as const satisfies readonly WebUIPlacementEntryID[];
 
 export type InboxDetailToolbarEntryID = (typeof INBOX_DETAIL_TOOLBAR_ENTRY_IDS)[number];
@@ -52,6 +54,7 @@ export const inboxDetailToolbarPlacementBinding = {
     [INBOX_DETAIL_STATUS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [INBOX_REPLY_QUOTE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [INBOX_HANDOFF_IMAGES]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [INBOX_HANDOFF_MODEL]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -78,6 +81,8 @@ export interface ProjectedInboxDetailToolbar {
   showReplyQuote: boolean;
   /** Whether the hand-off composer's image attachment and image-only send buttons are visible. */
   showHandoffImages: boolean;
+  /** Whether a hand-off to a new chat offers the model, preset and computer it starts on. */
+  showHandoffModel: boolean;
   limit?: number;
 }
 
@@ -100,6 +105,7 @@ function bundledFallback(formFactor: UIPlacementFormFactor): ProjectedInboxDetai
     showDetailStatus: visibility[INBOX_DETAIL_STATUS] !== "hidden",
     showReplyQuote: visibility[INBOX_REPLY_QUOTE] !== "hidden",
     showHandoffImages: visibility[INBOX_HANDOFF_IMAGES] !== "hidden",
+    showHandoffModel: visibility[INBOX_HANDOFF_MODEL] !== "hidden",
   };
 }
 
@@ -196,6 +202,7 @@ export function projectInboxDetailToolbar(
     showDetailStatus: visibilityById.get(INBOX_DETAIL_STATUS) !== "hidden",
     showReplyQuote: visibilityById.get(INBOX_REPLY_QUOTE) !== "hidden",
     showHandoffImages: visibilityById.get(INBOX_HANDOFF_IMAGES) !== "hidden",
+    showHandoffModel: visibilityById.get(INBOX_HANDOFF_MODEL) !== "hidden",
     limit: resolved.limit,
   };
 }

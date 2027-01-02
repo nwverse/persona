@@ -106,6 +106,7 @@
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [hub-update-idle-after-backup](#hub-update-idle-after-backup) | `P2` | `sync-fix` | `shipped` | `shipped` | `n/a` | `n/a` | `n/a` |
+| [handoff-new-chat-model](#handoff-new-chat-model) | `P2` | `feature` | `shipped` | `experiment` | `gap` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -1901,3 +1902,25 @@
 6. **Evidence**:
    - Issues: [#52440](https://github.com/nwverse/persona/issues/52440)
    - Paths: `server/internal/hub/updateprogram/pipeline.go`, `web/src/views/settings/HubUpdatePipeline.tsx`, `apple/Persona/Views/Settings/HubUpdateViews.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt`, `harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts`
+
+### handoff-new-chat-model
+
+**Title:** Choose the model, preset and computer when handing off to a new chat · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - When an Inbox item or Personal to-do goes to New chat, offer the existing model panel with its presets, effort and speed, and the computer when there are several. Follow the default until the user picks.
+   - Send the pick as `tier`, `launcher`, `runtime`, `channel`, `model`, `effort`, `service_tier` and `machine_id` on `POST /api/v1/inbox/{id}/handoff/queue` while the hub lists `inbox_handoff_model`. A Personal to-do sends the same fields without `tier` to `POST /api/v1/assistant/conversations`.
+   - Read the choices from `GET /api/v1/machines/{mid}/launchers?purpose=assistant&presets=1`, whose `tiers` are the presets a Persona chat can run on.
+2. **Impact**: People can give one hand-off a stronger, cheaper or faster model without changing the default for every new chat.
+3. **Rollout**: The Inbox picker is an optional entry (`core/inbox.handoff-model`) hidden until Interface Layout shows it. An untouched hand-off sends the same request as before.
+4. **Client status**:
+   - **Server** (`shipped`): The queued hand-off keeps the pick, settles a preset for its computer and refuses a launcher that cannot run there. The hub refuses a pick for an older manager.
+   - **Web** (`experiment`): The Inbox bar and Hand to AI show the picker once Interface Layout enables it. Personal to-dos show it whenever New chat is the destination.
+   - **iOS** (`gap`): The Inbox hand-off bar starts a new chat on the default model.
+   - **Android** (`gap`): The Inbox event page has no New chat destination with a model choice.
+   - **Harmony** (`gap`): The Inbox hand-off starts a new chat on the default model.
+   - **Desktop**: Desktop uses the Web picker.
+5. **Exit bar**: Every client that hands off to a new chat offers the pick, sends nothing when it is untouched and shows the reason when the pick cannot run.
+6. **Evidence**:
+   - Issues: [#40534](https://github.com/nwverse/persona/issues/40534)
+   - Paths: `server/internal/assistantwire/queued_handoff.go`, `server/internal/assistant/inbox_handoff_queue.go`, `web/src/views/inbox/handoff-model.ts`, `web/src/views/inbox/HandoffModel.tsx`, `web/src/modules/personal-todos/PersonalTodoHandOff.tsx`

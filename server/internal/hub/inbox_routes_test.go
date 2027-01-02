@@ -354,10 +354,10 @@ func TestInboxHandoffImagesHubGuards(t *testing.T) {
 	h, _, mux := newReceiptHub(t)
 	fm, _ := connectInboxManager(t, h)
 	asked := fm.setHTTPOK(`{"ok":true}`)
-	routes := [][2]string{{"/api/v1/inbox/x/handoff", "inbox_handoff_images_unsupported"}, {"/api/v1/inbox/x/handoff/queue", "inbox_handoff_images_unsupported"}, {"/api/v1/assistant/conversations/main1/aside", "assistant_aside_images_unsupported"}}
 	withImg, big := `{"text":"","images":[{"mime":"image/png","data":"AAAA"}]}`, `{"text":"`+strings.Repeat("a", (1<<20)+1024)+`"}`
+	routes := [][3]string{{"/api/v1/inbox/x/handoff", "inbox_handoff_images_unsupported", withImg}, {"/api/v1/inbox/x/handoff/queue", "inbox_handoff_images_unsupported", withImg}, {"/api/v1/assistant/conversations/main1/aside", "assistant_aside_images_unsupported", withImg}, {"/api/v1/inbox/x/handoff/queue", "inbox_handoff_model_unsupported", `{"text":"ok","model":"m"}`}}
 	for i, rt := range routes {
-		if code, out := call(t, mux, "POST", rt[0], h.cfg.Token, withImg); code != http.StatusNotImplemented || out["code"] != rt[1] || asked.Load() != int32(i) {
+		if code, out := call(t, mux, "POST", rt[0], h.cfg.Token, rt[2]); code != http.StatusNotImplemented || out["code"] != rt[1] || asked.Load() != int32(i) {
 			t.Fatalf("legacy %s with images: %d %v asked=%d", rt[0], code, out, asked.Load())
 		}
 		if code, _ := call(t, mux, "POST", rt[0], h.cfg.Token, `{"text":"ok","images":[]}`); code != http.StatusOK {
@@ -365,10 +365,10 @@ func TestInboxHandoffImagesHubGuards(t *testing.T) {
 		}
 	}
 	h.bus.mu.Lock()
-	h.bus.current[assistantwire.AssistantID].presence.Capabilities = append(h.bus.current[assistantwire.AssistantID].presence.Capabilities, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages)
+	h.bus.current[assistantwire.AssistantID].presence.Capabilities = append(h.bus.current[assistantwire.AssistantID].presence.Capabilities, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityHandoffModel, assistantwire.CapabilityAssistantAsideImages)
 	h.bus.mu.Unlock()
 	for _, rt := range routes {
-		if code, _ := call(t, mux, "POST", rt[0], h.cfg.Token, withImg); code != http.StatusOK {
+		if code, _ := call(t, mux, "POST", rt[0], h.cfg.Token, rt[2]); code != http.StatusOK {
 			t.Fatalf("capable %s with images: %d", rt[0], code)
 		}
 	}

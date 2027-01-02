@@ -65,6 +65,8 @@ export interface NewAgentModelProps {
   expected?: string;
   /** Model settings › New agent as it applies now; null: not followed. */
   configured: ModelBinding | null;
+  /** The name of the row that runs `configured`'s model, where it is not New agent's settings. */
+  followName?: string;
   tiers: PickerTier[];
   /** Persona-managed providers left out on this computer, with why (#8109): listed off in the panel. */
   unavailable?: UnavailableLauncher[];
@@ -137,7 +139,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
 /** The panel while it is open: the computer's launchers with their lists, read again behind the ones shown once per
  *  opening (the one that runs first; not the ones that can't start here, whose rows are off anyway; at most three at a
  *  time, as each may start its agent's CLI on the computer). */
-function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
+function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, followName, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -153,9 +155,9 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
   }, [mid, host, startHost]);
   const { catalog, reload: reloadExecution } = useExecutionCatalog(mid || undefined);
   const { providers, state, presets } = useMemo(
-    () => newAgentPanel({ catalog, machine: mid, launchers, listOf: (name) => modelList(mid, name, undefined, catalogHost(name)), choice, configured, runs, tiers, unavailable, startHost }),
+    () => newAgentPanel({ catalog, machine: mid, launchers, listOf: (name) => modelList(mid, name, undefined, catalogHost(name)), choice, configured, followName, runs, tiers, unavailable, startHost }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` stands for what was read
-    [launchers, mid, host, choice.launcher, choice.model, choice.effort, configured, runs, tiers, unavailable, version, startHost, catalog, choice.runtime, choice.channel],
+    [launchers, mid, host, choice.launcher, choice.model, choice.effort, configured, followName, runs, tiers, unavailable, version, startHost, catalog, choice.runtime, choice.channel],
   );
 
   // The optional model-first view uses the hub's recommended routes.

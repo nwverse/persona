@@ -94,7 +94,7 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == assistantwire.RouteQueueInboxHandoff {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if id, ok := h.owner(w, r, h.byRequest); ok && h.handoffImagesAllowed(w, r, id) {
+				if id, ok := h.owner(w, r, h.byRequest); ok && h.handoffImagesAllowed(w, r, id) && httpauth.GuardHandoffModel(w, r, h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityHandoffModel)) {
 					h.forwardHTTP(w, r, id)
 				}
 			})
