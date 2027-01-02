@@ -3,6 +3,7 @@
     <!-- The front lane (#52083): a message answered or handed on beside the busy main conversation. Same words as the Web's assistant-tasks front_lane_*. -->
     <string name="chat_front_lane_answered">Answered while Persona was working</string>
     <string name="chat_front_lane_handed_to">Handed to %1$s</string>
+    <string name="chat_front_lane_open_lead">Open this chat</string>
     <string name="chat_front_lane_waiting">waiting for it to start</string>
     <string name="chat_front_lane_busy">it is working and takes this next</string>
     <string name="chat_front_lane_offline">its computer is offline</string>

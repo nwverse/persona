@@ -2,6 +2,7 @@
 <resources>
     <string name="chat_front_lane_answered">Persona 忙碌时的回答</string>
     <string name="chat_front_lane_handed_to">已交给 %1$s</string>
+    <string name="chat_front_lane_open_lead">打开这个对话</string>
     <string name="chat_front_lane_waiting">等它开始</string>
     <string name="chat_front_lane_busy">它正在忙，忙完就处理</string>
     <string name="chat_front_lane_offline">它所在的电脑离线</string>

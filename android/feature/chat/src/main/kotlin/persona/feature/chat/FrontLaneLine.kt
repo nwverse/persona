@@ -1,10 +1,12 @@
 package persona.feature.chat
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
@@ -41,7 +43,6 @@ import persona.core.designsystem.AssistantAnswerFrame
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
-import persona.core.designsystem.JChip
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
@@ -133,24 +134,19 @@ private fun FrontLaneLeadRow(receipt: FrontLaneReceipt, lead: FrontLaneLead, hos
     val status = frontLaneLeadStatus(lead)?.let { stringResource(it) }
     val leadKey = frontLaneLeadKey(lead, host).takeIf { placement.shown(SecondaryAction.FrontLaneLeadChat) }
     val handedTo = stringResource(R.string.chat_front_lane_handed_to, lead.title)
+    val openLabel = stringResource(R.string.chat_front_lane_open_lead)
     val takeBack = host.onFrontLaneBack
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
-        if (leadKey != null) {
-            // The lead's own conversation is in the list: its name opens it.
-            JChip(
-                text = handedTo,
-                modifier = Modifier.testTag("front-lane-lead-chat"),
-                onClick = { openAgent(host, leadKey) },
-                icon = PersonaIcons.forwardMessage,
-                role = Role.Button,
-                accent = true,
-            )
-        } else {
-            Row(Modifier.testTag("front-lane-lead-chat"), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                JIcon(PersonaIcons.forwardMessage, decorative = true, size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
-                Text(handedTo, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-            }
+        Row(
+            // The lead's own conversation, when it is in the list: its name opens it.
+            (if (leadKey != null) Modifier.heightIn(min = Tokens.MinTouch.android)
+                .clickable(onClickLabel = openLabel, role = Role.Button) { openAgent(host, leadKey) } else Modifier)
+                .testTag("front-lane-lead-chat"),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            JIcon(PersonaIcons.forwardMessage, decorative = true, size = Tokens.Space.m, tint = PersonaTheme.palette.ink3)
+            Text(handedTo, style = PersonaTheme.type.caption,
+                color = if (leadKey != null) PersonaTheme.palette.accent else PersonaTheme.palette.ink2)
         }
         // The state changes under the reader (waiting, working, answered): said again, without taking focus.
         if (status != null) {
@@ -159,7 +155,7 @@ private fun FrontLaneLeadRow(receipt: FrontLaneReceipt, lead: FrontLaneLead, hos
         }
         if (receipt.canTakeBack && takeBack != null && !takingBack && placement.shown(SecondaryAction.FrontLaneTakeBack)) {
             // It sends the owner's words to the main conversation, as a message of its own.
-            val sendMessage = {
+            val takeBackFromLead = {
                 if (!going) {
                     going = true
                     scope.launch { try { takeBack(receipt) } finally { going = false } }
@@ -168,7 +164,7 @@ private fun FrontLaneLeadRow(receipt: FrontLaneReceipt, lead: FrontLaneLead, hos
             }
             JButton(
                 text = stringResource(R.string.chat_front_lane_take_back),
-                onClick = sendMessage,
+                onClick = takeBackFromLead,
                 modifier = Modifier.testTag("front-lane-take-back"),
                 kind = JButtonKind.Secondary,
                 size = JButtonSize.Medium,
