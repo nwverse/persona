@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable
 import urllib.parse
@@ -26,8 +27,10 @@ import ai_review  # noqa: E402
 import ai_review_merge  # noqa: E402
 
 STALE_CLOSE_MARKER = "<!-- personaside-bot:stale-close -->"
-DEFAULT_STALE_DAYS = 14
+DEFAULT_STALE_DAYS = 7
 DEFAULT_STALE_LABEL = "stale"
+CONTINUATION_TITLE_RE = re.compile(r"\bcontinue\s+#(\d+)\b", re.IGNORECASE)
+CONTINUATION_BODY_RE = re.compile(r"\bcontinuation\s+(?:of|for)\s+#(\d+)\b", re.IGNORECASE)
 DEFAULT_SKIP_LABEL = ai_review.DEFAULT_SKIP_LABEL
 DEFAULT_MAX_DISPATCHES = 5
 DEFAULT_RETRY_COOLDOWN_MINUTES = 60
@@ -89,26 +92,92 @@ def has_label(pr: dict[str, Any], label_name: str) -> bool:
     return any(isinstance(lbl, dict) and str(lbl.get("name") or "") == label_name for lbl in labels)
 
 
+def find_prs_with_open_continuation(open_prs: list[dict[str, Any]]) -> set[int]:
+    """Return PR numbers that already have an open published continuation PR."""
+    covered: set[int] = set()
+    for pr in open_prs:
+        if not isinstance(pr, dict):
+            continue
+        title = str(pr.get("title") or "")
+        body = str(pr.get("body") or "")
+        for match in CONTINUATION_TITLE_RE.finditer(title):
+            covered.add(int(match.group(1)))
+        for match in CONTINUATION_BODY_RE.finditer(body):
+            covered.add(int(match.group(1)))
+    return covered
+
+
 def is_pr_stale(
     pr: dict[str, Any],
     *,
     now: datetime,
     stale_days: int,
     skip_label: str = DEFAULT_SKIP_LABEL,
+    continuation_targets: set[int] | None = None,
+    substantive_activity_at: datetime | None = None,
 ) -> tuple[bool, str]:
-    """Return `(is_stale, reason)` for an open PR (including drafts)."""
+    """Return `(is_stale, reason)` for an open non-draft PR without a published continuation.
+
+    Follows `docs/operations/collaboration.md` Rule 6 & `docs/operations/pr-review-automation.md`:
+    - Draft PRs, `ma-skip`-labeled PRs, and PRs with a published continuation are exempt.
+    - When `substantive_activity_at` is provided (latest commit, review, or non-stale-notice
+      comment timestamp), evaluate inactivity against substantive progress rather than raw
+      `updated_at` so polling/retries/bot stale notices do not reset the clock.
+    """
     if str(pr.get("state") or "").lower() != "open":
         return False, f"state={pr.get('state')!r}"
+    if pr.get("draft"):
+        return False, "exempt (draft PR)"
     if skip_label and has_label(pr, skip_label):
         return False, f"exempt ({skip_label})"
-    updated = parse_iso8601(str(pr.get("updated_at") or ""))
-    if updated is None:
-        return False, "missing/invalid updated_at"
+    pr_num = pr.get("number")
+    if continuation_targets and isinstance(pr_num, int) and pr_num in continuation_targets:
+        return False, "exempt (published continuation PR exists)"
+    reference_ts = substantive_activity_at or parse_iso8601(str(pr.get("updated_at") or ""))
+    if reference_ts is None:
+        return False, "missing/invalid activity timestamp"
     cutoff = now - timedelta(days=stale_days)
-    if updated <= cutoff:
-        age_days = (now - updated).total_seconds() / 86400.0
-        return True, f"inactive for {age_days:.1f}d (updated_at={pr.get('updated_at')})"
-    return False, f"active (updated_at={pr.get('updated_at')})"
+    if reference_ts <= cutoff:
+        age_days = (now - reference_ts).total_seconds() / 86400.0
+        return True, f"inactive for {age_days:.1f}d (last_activity={reference_ts.strftime('%Y-%m-%dT%H:%M:%SZ')})"
+    return False, f"active (last_activity={reference_ts.strftime('%Y-%m-%dT%H:%M:%SZ')})"
+
+
+def latest_substantive_activity(
+    pr: dict[str, Any],
+    *,
+    comments: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+) -> datetime | None:
+    """Compute latest substantive progress timestamp, ignoring bot stale-close notices."""
+    timestamps: list[datetime] = []
+    created = parse_iso8601(str(pr.get("created_at") or ""))
+    if created is not None:
+        timestamps.append(created)
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        body = str(comment.get("body") or "")
+        if STALE_CLOSE_MARKER in body:
+            continue
+        ts = parse_iso8601(str(comment.get("updated_at") or comment.get("created_at") or ""))
+        if ts is not None:
+            timestamps.append(ts)
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        ts = parse_iso8601(str(review.get("submitted_at") or ""))
+        if ts is not None:
+            timestamps.append(ts)
+    # Fallback to PR updated_at when no created_at/comments/reviews timestamps exist.
+    if not timestamps:
+        return parse_iso8601(str(pr.get("updated_at") or ""))
+    # Also consider head commit push / PR update only when no stale-close marker exists yet.
+    if not has_stale_close_comment(comments):
+        updated = parse_iso8601(str(pr.get("updated_at") or ""))
+        if updated is not None:
+            timestamps.append(updated)
+    return max(timestamps)
 
 
 def classify_missed_review_pr(
@@ -226,10 +295,17 @@ def run_stale_cleanup(
     *,
     now: datetime,
 ) -> dict[str, Any]:
-    """Identify stale open PRs (including drafts), re-fetch live state before writing, label, comment, and close."""
+    """Identify stale non-draft open PRs without continuations, re-fetch live state, label, comment, and close."""
+    continuation_targets = find_prs_with_open_continuation(open_prs)
     candidates: list[int] = []
     for pr in open_prs:
-        stale, _ = is_pr_stale(pr, now=now, stale_days=config.stale_days, skip_label=config.skip_label)
+        stale, _ = is_pr_stale(
+            pr,
+            now=now,
+            stale_days=config.stale_days,
+            skip_label=config.skip_label,
+            continuation_targets=continuation_targets,
+        )
         if stale and isinstance(pr.get("number"), int):
             candidates.append(int(pr["number"]))
 
@@ -241,18 +317,23 @@ def run_stale_cleanup(
         gh.ensure_label(
             config.stale_label,
             color="cfd3d7",
-            description=f"Automatically closed after {config.stale_days} days of inactivity",
+            description=f"Automatically closed after {config.stale_days} days without substantive progress",
         )
 
     for pr_number in candidates:
         try:
-            # Double-read live PR state via REST before any write to avoid closing a newly active PR.
+            # Double-read live PR state, comments, and reviews via REST before any write.
             live_pr = gh.get_pull_request(pr_number)
+            comments = gh.list_issue_comments(pr_number)
+            reviews = gh.list_reviews(pr_number)
+            activity_at = latest_substantive_activity(live_pr, comments=comments, reviews=reviews)
             still_stale, reason = is_pr_stale(
                 live_pr,
                 now=now,
                 stale_days=config.stale_days,
                 skip_label=config.skip_label,
+                continuation_targets=continuation_targets,
+                substantive_activity_at=activity_at,
             )
             if not still_stale:
                 log(f"PR #{pr_number} no longer stale on live re-read ({reason}); skipping")
@@ -263,13 +344,12 @@ def run_stale_cleanup(
             if not config.dry_run:
                 if not has_label(live_pr, config.stale_label):
                     gh.add_labels(pr_number, [config.stale_label])
-                comments = gh.list_issue_comments(pr_number)
                 if not has_stale_close_comment(comments):
                     body = (
                         f"{STALE_CLOSE_MARKER}\n"
-                        f"Closing this pull request automatically after {config.stale_days} days without activity "
-                        f"(last updated `{live_pr.get('updated_at')}`). "
-                        f"Add the `{config.skip_label}` label or reopen whenever you are ready to continue."
+                        f"Closing this pull request automatically after {config.stale_days} days without "
+                        f"substantive progress (last updated `{live_pr.get('updated_at')}`). "
+                        f"Add the `{config.skip_label}` label or reopen with an update whenever you are ready to continue."
                     )
                     gh.create_issue_comment(pr_number, body)
                 gh.close_pull_request(pr_number)
@@ -399,6 +479,35 @@ def run_missed_review_sweep(
     }
 
 
+def ensure_default_branch_post_merge_ci(
+    gh: GitHubMaintenanceClient,
+    config: MaintenanceConfig,
+) -> dict[str, Any]:
+    """Ensure the latest default-branch tip has hosted post-merge `ci.yml` (compensating for GITHUB_TOKEN auto-merge)."""
+    if not config.ci_workflow or not config.required_checks:
+        return {"checked": False, "dispatched": False}
+    try:
+        tip_sha = gh.get_branch_tip_sha(config.default_branch)
+        check_runs = gh.list_check_runs(tip_sha)
+    except Exception as err:  # noqa: BLE001
+        log(f"Warning: could not check post-merge CI on '{config.default_branch}': {err}", config.token)
+        return {"checked": False, "dispatched": False, "error": str(err)}
+    present = {str(cr.get("name") or "") for cr in check_runs if isinstance(cr, dict)}
+    if "CI required" in present or "Manual path selection" in present:
+        return {"checked": True, "tip_sha": tip_sha, "dispatched": False}
+    log(
+        f"Dispatching post-merge {config.ci_workflow} on '{config.default_branch}' ({tip_sha[:12]}): "
+        f"no hosted CI check run recorded on default branch tip (dry_run={config.dry_run})"
+    )
+    if not config.dry_run:
+        gh.dispatch_workflow(
+            config.ci_workflow,
+            ref=config.default_branch,
+            inputs={"full": "false", "lanes": "auto"},
+        )
+    return {"checked": True, "tip_sha": tip_sha, "dispatched": True}
+
+
 def run_maintenance(
     config: MaintenanceConfig,
     *,
@@ -420,12 +529,14 @@ def run_maintenance(
         closed_pr_numbers=set(stale_summary["closed"]),
         merge_runner=merge_runner,
     )
+    main_ci_summary = ensure_default_branch_post_merge_ci(gh, config)
     summary = {
         "repo": config.repo,
         "dry_run": config.dry_run,
         "open_prs_scanned": len(open_prs),
         "stale": stale_summary,
         "sweep": sweep_summary,
+        "main_ci": main_ci_summary,
     }
     log(f"Maintenance summary: {json.dumps(summary)}")
     return summary

@@ -218,12 +218,20 @@ class FakeMaintenanceGitHubClient:
         live_prs: dict[int, dict] | None = None,
         check_runs_by_sha: dict[str, list[dict]] | None = None,
         comments_by_pr: dict[int, list[dict]] | None = None,
+        reviews_by_pr: dict[int, list[dict]] | None = None,
+        branch_tip_sha: str = BASE_SHA,
     ):
         self.repo = "example/repo"
         self.open_prs = list(open_prs)
         self.live_prs = dict(live_prs or {})
         self.check_runs_by_sha = dict(check_runs_by_sha or {})
         self.comments_by_pr = dict(comments_by_pr or {})
+        self.reviews_by_pr = dict(reviews_by_pr or {})
+        self.branch_tip_sha = branch_tip_sha
+        self.check_runs_by_sha.setdefault(
+            branch_tip_sha,
+            [{"id": 999, "name": "CI required", "head_sha": branch_tip_sha, "status": "completed", "conclusion": "success"}],
+        )
 
         self.ensured_labels: list[str] = []
         self.added_labels: list[tuple[int, list[str]]] = []
@@ -234,6 +242,9 @@ class FakeMaintenanceGitHubClient:
 
     def list_open_pulls(self) -> list[dict]:
         return list(self.open_prs)
+
+    def get_branch_tip_sha(self, branch: str) -> str:
+        return self.branch_tip_sha
 
     def get_pull_request(self, pr_number: int) -> dict:
         self.get_pr_calls.append(pr_number)
@@ -249,6 +260,9 @@ class FakeMaintenanceGitHubClient:
 
     def list_issue_comments(self, pr_number: int) -> list[dict]:
         return list(self.comments_by_pr.get(pr_number, []))
+
+    def list_reviews(self, pr_number: int) -> list[dict]:
+        return list(self.reviews_by_pr.get(pr_number, []))
 
     def ensure_label(self, name: str, *, color: str = "cfd3d7", description: str = "") -> None:
         self.ensured_labels.append(name)
@@ -510,6 +524,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(
             gh.dispatched_workflows,
             [
+                ("ci.yml", "main", {"full": "false", "lanes": "auto", "base": BASE_SHA}),
                 (
                     "extensions-publish.yml",
                     "main",
@@ -519,7 +534,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
                         "confirm_cutover": "true",
                         "publish_catalog": "true",
                     },
-                )
+                ),
             ],
         )
 
@@ -871,6 +886,28 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             self.assertFalse(ok_partial)
             self.assertIn("Q2/Q3", reason_partial)
 
+            # Uncommented PR-template question prompts without real answers must fail closed.
+            ok_prompts, reason_prompts = ai_review_merge.check_core_admission_metadata(
+                ROOT,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                pr=make_pr(
+                    labels=["core-change"],
+                    body=(
+                        "Fixes #1\n\n## Why this must change the core\n\n"
+                        "Q1. Why can this neither extend an existing extensions/<id>/ nor ship as a new standalone "
+                        "extensions/<id>/ using the existing extension points and scopes? Name the missing capability "
+                        "or hard requirement.\n"
+                        "Q2. Why can it not be split into a minimal generic Core seam (an experimental single-domain "
+                        "seam is allowed) plus the business logic in an existing or new extensions/<id>/?\n"
+                        "Q3. Confirm the change does not hardcode one channel, one vendor or one vertical workflow "
+                        "into Core; name the domain-neutral capability it adds (domain-noun strip test).\n"
+                    ),
+                ),
+            )
+            self.assertFalse(ok_prompts)
+            self.assertIn("Q1/Q2/Q3", reason_prompts)
+
             # Complete Q1, Q2, Q3 answers pass.
             ok_good, _ = ai_review_merge.check_core_admission_metadata(
                 ROOT,
@@ -1025,20 +1062,48 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(gh_fail_am.auto_merges, [])
 
 
+    def test_sanitize_gate_env_strips_tokens_and_secrets_from_subprocesses(self):
+        dirty = {
+            "PATH": "/usr/bin",
+            "HOME": "/tmp/home",
+            "GITHUB_TOKEN": "ghs_secret_write_token",
+            "GH_TOKEN": "ghp_secret",
+            "ACTIONS_RUNTIME_TOKEN": "rt_secret",
+            "PERSONASIDE_BOT_PRIVATE_KEY": "pem",
+            "MA_REVIEW_ARK_API_KEY": "ark_key",
+            "CUSTOM_SECRET_VALUE": "nope",
+        }
+        cleaned = ai_review_merge._sanitize_gate_env(ROOT, base_env=dirty)
+        self.assertEqual(cleaned["PATH"], "/usr/bin")
+        self.assertEqual(cleaned["PYTHONUTF8"], "1")
+        for forbidden in (
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "PERSONASIDE_BOT_PRIVATE_KEY",
+            "MA_REVIEW_ARK_API_KEY",
+            "CUSTOM_SECRET_VALUE",
+        ):
+            self.assertNotIn(forbidden, cleaned)
+
+
 class PRMaintenanceTests(unittest.TestCase):
-    def test_stale_cleanup_double_reads_live_pr_respects_ma_skip_and_closes_drafts(self):
+    def test_stale_cleanup_double_reads_live_pr_exempts_drafts_ma_skip_and_continuations(self):
         now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
-        old_ts = (now - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_ts = (now - timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%SZ")
         fresh_ts = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         open_prs = [
-            make_pr(number=10, draft=True, updated_at=old_ts),  # stale draft -> close
+            make_pr(number=10, draft=False, updated_at=old_ts),  # stale non-draft -> close
             make_pr(number=11, labels=["ma-skip"], updated_at=old_ts),  # exempt via ma-skip
             make_pr(number=12, updated_at=old_ts),  # revived during scan -> live re-read saves it
             make_pr(number=13, updated_at=fresh_ts),  # fresh -> untouched
+            make_pr(number=14, draft=True, updated_at=old_ts),  # draft -> exempt
+            make_pr(number=15, draft=False, updated_at=old_ts),  # has open continuation #16 -> exempt
+            make_pr(number=16, title="fix: continue #15 verification repair", updated_at=fresh_ts),
         ]
         live_prs = {
-            10: make_pr(number=10, draft=True, updated_at=old_ts),
+            10: make_pr(number=10, draft=False, updated_at=old_ts),
             12: make_pr(number=12, updated_at=fresh_ts),  # revived!
         }
         gh = FakeMaintenanceGitHubClient(open_prs=open_prs, live_prs=live_prs)
@@ -1046,7 +1111,7 @@ class PRMaintenanceTests(unittest.TestCase):
             repo="example/repo",
             token="ghs_tok",
             root=ROOT,
-            stale_days=14,
+            stale_days=7,
             max_dispatches=0,
             dry_run=False,
         )

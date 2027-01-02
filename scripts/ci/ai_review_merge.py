@@ -673,6 +673,39 @@ def fetch_pr_objects_for_gates(
     return fetched_base, fetched_head
 
 
+def _sanitize_gate_env(root: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a credential-free subprocess environment for running repository gate scripts.
+
+    Strips GitHub tokens, Actions runtime tokens, private keys, and cloud/model credentials so
+    even a gate that inspects a merged worktree can never read a write-scoped token.
+    """
+    source = os.environ if base_env is None else base_env
+    sensitive_exact = frozenset(
+        {
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "ACTIONS_CACHE_SERVICE_V2",
+            "PERSONASIDE_BOT_PRIVATE_KEY",
+            "MA_REVIEW_ARK_API_KEY",
+            "MA_REVIEW_BYOK_MODEL_KEY",
+        }
+    )
+    sensitive_substrings = ("TOKEN", "SECRET", "PRIVATE_KEY", "API_KEY", "PASSWORD", "CREDENTIAL", "AUTH")
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if upper in sensitive_exact:
+            continue
+        if any(sub in upper for sub in sensitive_substrings) and upper not in ("PYTHONUTF8",):
+            continue
+        cleaned[key] = value
+    cleaned["PYTHONUTF8"] = "1"
+    cleaned["PERSONA_PRIVACY_ROOT"] = str(Path(root).resolve())
+    return cleaned
+
+
 def run_trusted_public_gates(
     root: Path,
     *,
@@ -687,7 +720,7 @@ def run_trusted_public_gates(
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> tuple[bool, list[str]]:
-    """Run trusted default-branch repository gates (`privacy_check`, `pr_text_check`, `changed_ratchets`, `merge_wire_types`).
+    """Run trusted default-branch repository gates in a credential-free child environment.
 
     Adapts gracefully across repositories (such as `nwverse/persona-extensions`) by running each
     optional script only when present in the trusted checkout. In `persona` mode (or when a
@@ -695,9 +728,7 @@ def run_trusted_public_gates(
     """
     failures: list[str] = []
     root = Path(root).resolve()
-    base_env = dict(os.environ)
-    base_env["PYTHONUTF8"] = "1"
-    base_env["PERSONA_PRIVACY_ROOT"] = str(root)
+    base_env = _sanitize_gate_env(root)
 
     with tempfile.TemporaryDirectory(prefix="ai-review-merge-gates-") as tmp:
         msg_path = Path(tmp) / "squash-message.txt"
@@ -861,8 +892,39 @@ def extract_core_change_section_lines(body: str, heading: str) -> list[str]:
     return section_lines
 
 
+_TEMPLATE_CORE_PROMPTS: tuple[str, ...] = (
+    "why can this neither extend an existing extensions/<id>/ nor ship as a new standalone extensions/<id>/ using the existing extension points and scopes? name the missing capability or hard requirement.",
+    "why can this not be a standalone extension under top-level extensions/<id>/ using the existing extension points and scopes?",
+    "why can it not be split into a minimal generic core seam (an experimental single-domain seam is allowed) plus the business logic in an existing or new extensions/<id>/?",
+    "why can it not be split into a minimal generic core seam (an experimental single-domain seam is allowed) plus the business logic in an extension?",
+    "confirm the change does not hardcode one channel, one vendor or one vertical workflow into core; name the domain-neutral capability it adds (domain-noun strip test).",
+    "confirm the change does not hardcode one channel, one vendor or one vertical workflow into core; name the domain-neutral capability.",
+)
+
+
+def _strip_known_core_prompt(text: str) -> str:
+    """Remove copied PR-template / core-change-check question prompts so unanswered prompts fail closed."""
+    normalized = re.sub(r"\s+", " ", text.strip()).lower()
+    for prompt in _TEMPLATE_CORE_PROMPTS:
+        if normalized == prompt:
+            return ""
+        if normalized.startswith(prompt):
+            remainder = text.strip()[len(prompt) :]
+            return re.sub(r"^[\s:*_\-–—.]+", "", remainder).strip()
+    # Also reject lines that only repeat a bare question ending with '?' without an answer after it.
+    if normalized.endswith("?") and any(
+        normalized.startswith(prefix)
+        for prefix in (
+            "why can this ",
+            "why can it not be split ",
+        )
+    ):
+        return ""
+    return text.strip()
+
+
 def missing_core_q1_q3_answers(body: str, *, heading: str, placeholder_re: re.Pattern[str]) -> list[str]:
-    """Return which of Q1, Q2, Q3 lack a substantive (non-placeholder) answer under `heading`."""
+    """Return which of Q1, Q2, Q3 lack a substantive (non-placeholder, non-prompt) answer under `heading`."""
     section_lines = extract_core_change_section_lines(body, heading)
     if not section_lines:
         return ["Q1", "Q2", "Q3"]
@@ -875,10 +937,11 @@ def missing_core_q1_q3_answers(body: str, *, heading: str, placeholder_re: re.Pa
         if match:
             current_q = match.group(1).upper()
             remainder = re.sub(r"^[\s:*_\-–—.]+", "", match.group(2)).strip()
-            if remainder:
-                answers[current_q].append(remainder)
+            cleaned = _strip_known_core_prompt(remainder)
+            if cleaned:
+                answers[current_q].append(cleaned)
         elif current_q is not None:
-            cleaned = re.sub(r"^[-*>]\s*", "", line).strip()
+            cleaned = _strip_known_core_prompt(re.sub(r"^[-*>]\s*", "", line).strip())
             if cleaned:
                 answers[current_q].append(cleaned)
 
@@ -1140,10 +1203,24 @@ def _dispatch_post_merge_workflows(
     config: MergeConfig,
     *,
     base_branch: str,
+    base_sha_before_merge: str,
     changed_paths: list[str],
 ) -> list[str]:
-    """Compensate for GITHUB_TOKEN event suppression after a direct squash merge onto `main`."""
+    """Compensate for GITHUB_TOKEN event suppression after a direct squash merge onto `main`.
+
+    Dispatches hosted post-merge `ci.yml` on `main` (`full=false`, `lanes=auto`, `base=<pre-merge tip>`)
+    and `extensions-publish.yml` when extension publication paths changed.
+    """
     dispatched: list[str] = []
+    if config.ci_workflow:
+        try:
+            ci_inputs: dict[str, Any] = {"full": "false", "lanes": "auto"}
+            if SHA_RE.match(base_sha_before_merge):
+                ci_inputs["base"] = base_sha_before_merge
+            gh.dispatch_workflow(config.ci_workflow, ref=base_branch, inputs=ci_inputs)
+            dispatched.append(config.ci_workflow)
+        except MergeGateError as err:
+            log(f"Warning: failed to dispatch post-merge {config.ci_workflow} on '{base_branch}': {err}")
     if config.extensions_publish_workflow and touches_extensions_publish_paths(changed_paths):
         try:
             gh.dispatch_workflow(
@@ -1469,6 +1546,7 @@ def run_exact_head_merge(
                 gh,
                 config,
                 base_branch=base_branch,
+                base_sha_before_merge=fetched_base_sha,
                 changed_paths=changed_paths,
             )
         return {

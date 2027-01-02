@@ -1,4 +1,4 @@
-# Scheduled PR maintenance: 14-day stale PR cleanup + missed AI Review / auto-merge sweep (#53194).
+# Scheduled PR maintenance: stale PR cleanup + missed AI Review / CI / auto-merge sweep (#53194).
 #
 # Security boundary:
 # - Uses ONLY `schedule` and `workflow_dispatch` (never `pull_request_target`).
@@ -17,10 +17,10 @@ on:
         type: boolean
         default: true
       stale_days:
-        description: 'Inactivity threshold in days before closing stale PRs'
+        description: 'Inactivity threshold in days before closing stale non-draft PRs'
         required: false
         type: string
-        default: '14'
+        default: '7'
       max_dispatches:
         description: 'Maximum missed AI Review workflows to dispatch per run'
         required: false
@@ -64,7 +64,7 @@ jobs:
           AI_REVIEW_AUTO_MERGE_ENABLED: ${{ vars.AI_REVIEW_AUTO_MERGE_ENABLED }}
           AI_REVIEW_REQUIRE_LOCAL_GATE: ${{ vars.AI_REVIEW_REQUIRE_LOCAL_GATE }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-          STALE_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_days || '14' }}
+          STALE_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_days || '7' }}
           PR_MAINTENANCE_MAX_DISPATCHES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_dispatches || '5' }}
         run: |
           set -euo pipefail
