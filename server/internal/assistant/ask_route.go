@@ -39,7 +39,7 @@ var askHoldFor = 5 * time.Minute
 // askBusyMax bounds that pause: a turn still running this long after the card came is stuck, so the hold runs again.
 var askBusyMax = time.Hour
 
-// askRemindMax bounds how often a card parked with its task's supervisor (past its last rung) reminds that supervisor,
+// askRemindMax bounds how often a card parked with its task's supervisor reminds it; then the user has it (releaseExhausted).
 var askRemindMax = 3
 
 func (s *Service) askLadderMachines(ctx context.Context, ladder []string, fallback string) []string {
@@ -91,12 +91,6 @@ func (s *Service) escalatedCardOf(ctx context.Context, ix proto.Interaction) (ca
 	return s.fleet.cards.EscalationOf(ix.ID, s.escalatedFingerprint(ix), time.Now())
 }
 
-// escalatedByID: card id itself went to the owner as an escalation (a fingerprint match is a recreated card).
-func (s *Service) escalatedByID(ctx context.Context, id string) bool {
-	s.ensureEscalatedLoaded(ctx)
-	_, ok := s.fleet.cards.EscalationOf(id, "", time.Now())
-	return ok
-}
 func (s *Service) wasEscalated(ctx context.Context, ix proto.Interaction) bool {
 	_, ok := s.escalatedCardOf(ctx, ix)
 	return ok
@@ -394,8 +388,7 @@ func ownerAuthLinkQuestion(ix proto.Interaction) bool { return cardpolicy.OwnerA
 func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !ix.Private {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		direct := s.hardOwnerOnlyDirect(ctx, ix)
-		if direct {
+		if s.hardOwnerOnlyDirect(ctx, ix) {
 			s.tellDirectOwner(ctx, ix)
 			cancel()
 			return true
@@ -408,10 +401,14 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !ladderRoutable(ix) {
 		return false
 	}
+	if esc, was := s.escalatedCardOf(context.Background(), ix); was && esc.InApp() && s.restoreRoute(context.Background(), ix) {
+		return true // raised again after a restart: in the user's list still, and with its supervisor
+	}
 	forget := func() {}
 	if toolcaps.ForQuestion(ix.ToolName).Work() {
 		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
-		escalated := s.escalatedByID(lookup, ix.ID)
+		s.ensureEscalatedLoaded(lookup)
+		_, escalated := s.fleet.cards.EscalationOf(ix.ID, "", time.Now()) // this card: a fingerprint match is a recreated one
 		var fresh bool
 		if !escalated && !routable(ix) {
 			forget, fresh = s.claimDelegate(lookup, ix)
@@ -542,17 +539,13 @@ func (s *Service) askTick(now time.Time) {
 				s.stampHardOwnerClass(ctx, c.Ix)
 				s.workEvent(c.Ix.MachineID, c.Ix.SessionID, "ask_owner_fallback", map[string]any{"id": c.Ix.ID, "todo": c.Todo, "kind": c.Ix.Kind})
 				due.ToUser[c.Todo] = append(due.ToUser[c.Todo], c.Ix.ID)
-			} else if m, remind := s.fleet.cards.KeepParked(c, holds); remind {
-				due.Remind = append(due.Remind, m)
+			} else {
+				s.fleet.cards.KeepParked(c, holds, &due)
 			}
 		}
 	}
 	for _, m := range due.Up {
-		reason := fmt.Sprintf("not handled in %v", askHoldFor)
-		if m.NeedsUser {
-			reason = "its supervisor needs the user"
-		}
-		s.logf("ask %s: %s, up to %s", m.Ix.ID, reason, m.To)
+		s.logf("ask %s: not handled in %v (its supervisor needs the user: %v), up to %s", m.Ix.ID, askHoldFor, m.NeedsUser, m.To)
 		s.signalAsk(m.Todo, m.To, m.Ix, m.Step)
 	}
 	for _, m := range due.Remind {
@@ -564,30 +557,7 @@ func (s *Service) askTick(now time.Time) {
 		s.ringAsks(todo, ids, nil, escalation{})
 	}
 	if len(due.Exhausted) > 0 {
-		// Rule work cards only the user can unblock escalate once supervisor reminders run out; ordinary parked cards stay parked.
-		ruleToUser := map[string][]cardbook.OwnerCheck{}
-		for _, c := range due.Exhausted {
-			if cardpolicy.RuleUserWorkCardFor(c.Ix, s.canonical(c.Ix.MachineID), func(m, sid string) (string, proto.WorkState, bool) {
-				e, ok := s.workEntry([2]string{m, sid})
-				return e.InteractionID, e.Work, ok
-			}) {
-				ruleToUser[c.Todo] = append(ruleToUser[c.Todo], c)
-			}
-		}
-		if len(ruleToUser) > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			s.ensureEscalatedLoaded(ctx)
-			level := escalateLevel("", false)
-			esc := escalation{level: level, held: level != assistantwire.LevelP0 && s.quietModeOn(ctx), wakeQuiet: true, at: now}
-			cancel()
-			for todo, checks := range ruleToUser {
-				esc.exhausted = checks
-				for _, ix := range s.ringAsks(todo, nil, nil, esc) {
-					s.logf("ask %s of task %s: supervisor reminders ran out on rule work card, to the user", ix.ID, todo)
-					s.workEvent(ix.MachineID, ix.SessionID, "ask_rule_escalated", map[string]any{"id": ix.ID, "todo": todo, "kind": ix.Kind})
-				}
-			}
-		}
+		s.releaseExhausted(due.Exhausted, now)
 	}
 	for todo, ids := range due.Unreachable {
 		s.logf("asks %v of task %q: no conversation they could go to takes messages, to the user", ids, todo)
@@ -604,32 +574,62 @@ func (s *Service) askTick(now time.Time) {
 	}
 }
 
+// releaseExhausted gives the user the cards whose supervisor let every reminder pass: a rule work card, which only they
+// can unblock, rings; any other goes to their list in silence, except a space's (spaceAsk), which stays where it is.
+func (s *Service) releaseExhausted(checks []cardbook.OwnerCheck, now time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s.ensureEscalatedLoaded(ctx)
+	level, work := escalateLevel("", false), func(m, sid string) (string, proto.WorkState, bool) {
+		e, ok := s.workEntry([2]string{m, sid})
+		return e.InteractionID, e.Work, ok
+	}
+	rules, quiet := cardbook.SortExhausted(checks, func(ix proto.Interaction) bool {
+		return cardpolicy.RuleUserWorkCardFor(ix, s.canonical(ix.MachineID), work)
+	},
+		func(c cardbook.OwnerCheck) bool { return s.spaceAsk(ctx, c) })
+	for todo, checks := range rules {
+		out := s.fleet.cards.ReleaseExhausted(checks, cardbook.NewEscalation(todo, true, false, level, "", ""), s.escalatedFingerprint, now)
+		for _, ix := range s.tellRungAsks(out, false, escalation{level: level, held: level != assistantwire.LevelP0 && s.quietModeOn(ctx), wakeQuiet: true}) {
+			s.workEvent(ix.MachineID, ix.SessionID, "ask_rule_escalated", map[string]any{"id": ix.ID, "todo": todo, "kind": ix.Kind})
+		}
+	}
+	shown := s.fleet.cards.ShowExhausted(quiet, level, now)
+	if len(shown.Cards) > 0 {
+		s.saveEscalatedAsks(ctx, shown.Save)
+	}
+	for _, ix := range shown.Cards {
+		s.heldAnnounced(ix.ID) // before the hub has it: no Feishu card or channel message for it
+		s.ShowCard(ix)
+		s.workEvent(ix.MachineID, ix.SessionID, "ask_shown_to_user", map[string]any{"id": ix.ID, "kind": ix.Kind})
+	}
+}
+
+// spaceAsk: parked card c is a space's or a restricted task's, or the space of who holds it cannot be told.
+func (s *Service) spaceAsk(ctx context.Context, c cardbook.OwnerCheck) bool {
+	space, known := s.conversationSpace(ctx, c.At)
+	t, _ := s.book().Now(c.Todo)
+	return !known || space != "" || s.ixSpace(ctx, c.Ix) != "" || s.todoRestrictedForOutbound(ctx, c.Ix.MachineID, t)
+}
+
 // ringAsks tells the user of task todo's cards ids, still pending and not told yet, as one: the apps get each card
 func (s *Service) ringAsks(todo string, ids []string, d *proto.Delegate, esc escalation) []proto.Interaction {
-	explicit := d != nil || esc.level != "" || esc.key != "" || esc.whyOwner != ""
-	rec := cardbook.NewEscalation(todo, explicit, false, esc.level, esc.key, esc.whyOwner)
-	var out cardbook.Released
-	if len(esc.exhausted) > 0 {
-		out = s.fleet.cards.ReleaseExhausted(esc.exhausted, rec, s.escalatedFingerprint, esc.at)
-	} else {
-		out = s.fleet.cards.ReleaseToUser(ids, d, rec, s.escalatedFingerprint, time.Now())
-	}
+	rec := cardbook.NewEscalation(todo, d != nil || esc.level != "" || esc.key != "" || esc.whyOwner != "", false, esc.level, esc.key, esc.whyOwner)
+	return s.tellRungAsks(s.fleet.cards.ReleaseToUser(ids, d, rec, s.escalatedFingerprint, time.Now()), d != nil, esc)
+}
+
+// tellRungAsks publishes out's cards after their routes have been released, and returns them.
+func (s *Service) tellRungAsks(out cardbook.Released, explicit bool, esc escalation) []proto.Interaction {
 	if len(out.Cards) > 0 {
 		s.saveEscalatedAsks(context.Background(), out.Save)
 	}
-	s.tellRungAsks(out.Cards, d != nil, out.MaybeTold, esc)
-	return out.Cards
-}
-
-// tellRungAsks publishes cards after their routes have been released.
-func (s *Service) tellRungAsks(list []proto.Interaction, explicit bool, maybeTold map[string]bool, esc escalation) {
 	pushed := false
-	for _, ix := range list {
+	for _, ix := range out.Cards {
 		if explicit {
 			ix = s.suggestOnCard(ix) // a card a supervisor passed up may offer a standing rule (rule_suggest.go)
 		}
 		ix = s.tellApps(ix)
-		if !explicit && (maybeTold[ix.ID] || !esc.wakeQuiet && s.quietSession(ix.MachineID, ix.SessionID)) {
+		if !explicit && (out.MaybeTold[ix.ID] || !esc.wakeQuiet && s.quietSession(ix.MachineID, ix.SessionID)) {
 			continue // a question that may have rung before, or a quiet task's: the apps, no second push
 		}
 		switch {
@@ -651,6 +651,7 @@ func (s *Service) tellRungAsks(list []proto.Interaction, explicit bool, maybeTol
 		}
 		pushed = true
 	}
+	return out.Cards
 }
 
 // waitingCards are the pending cards of task t's agents the user has not been told of: held by a supervisor, or put
@@ -670,8 +671,6 @@ func (s *Service) waitingCards(t todobook.Todo, terminalOnly bool) []string {
 type escalation struct {
 	level, key, whyOwner string
 	held, wakeQuiet      bool
-	exhausted            []cardbook.OwnerCheck
-	at                   time.Time
 }
 
 func escalateLevel(why string, p0 bool) string { return cardburst.EscalateLevel(why, p0) }
@@ -825,9 +824,8 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 		return cardpolicy.EscalationResult("The card went one level up its custody chain, to " + m.To + ".")
 	}
 	ix := out.Ix
-	s.saveEscalatedAsks(context.Background(), out.Escalate)
 	s.relays.RetireRoutedWakes(ctx, self, id, out.Before)
-	s.tellRungAsks([]proto.Interaction{ix}, true, nil, esc)
+	s.tellRungAsks(cardbook.Released{Cards: []proto.Interaction{ix}, Save: out.Escalate}, true, esc)
 	s.recordAskEscalation(ix, self, "", d.Recommend, esc)
 	if err := s.promoteSupervision(self); err != nil {
 		s.logf("ask_escalate: promote supervision hold for %s failed: %v; releasing hold fail-open", short(self), err)

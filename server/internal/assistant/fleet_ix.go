@@ -1956,12 +1956,8 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 	}
 }
 
-// restoreRoute puts card ix, restored after a restart, back on its way to the supervisor of the task it belongs to:
-// the route lived on the pending card only, and the apps got the card back without it. The ladder is derived now, as
-// routeAsk does for a new card, so a card whose task is done or already waits for the user stays the user's. The
-// supervisor hears of it as any card held with it (signalAsk). Whether the user was told of the card before the
-// restart is not kept: a question that may have rung then only goes back on the apps when its time is up, while an
-// approval rings (ringAsks). True when it was routed.
+// restoreRoute puts card ix, restored after a restart, back with the supervisor of its task, who hears of it as of a new
+// one (routeAsk). One the user had in their list in silence stays there, and nobody hears of it again. True when routed.
 func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 	if !ix.Private && s.hardOwnerOnlyDirect(ctx, ix) {
 		return false
@@ -1977,12 +1973,15 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 	}
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	if s.wasEscalated(ctx, ix) {
+	esc, was := s.escalatedCardOf(ctx, ix)
+	if was && !esc.InApp() {
 		return false
+	} else if was {
+		s.heldAnnounced(ix.ID)
 	}
 	ladder, todo, home, ok := s.askLadder(ctx, ix)
 	if !ok {
-		return s.handNonOwnerCard(ix)
+		return !was && s.handNonOwnerCard(ix)
 	}
 	machines := s.askLadderMachines(ctx, ladder, home)
 	shown, ok := s.fleet.cards.RouteRestored(ix, todo, cardbook.NewLadder(home, machines, ladder), time.Now())
@@ -1994,8 +1993,9 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 		// explicit escalation after reconnect must still be able to post it.
 		s.channels().ScreenReopened(ix)
 	}
-	s.ShowCard(shown)
-	s.signalAsk(todo, ladder[0], ix, 0)
+	if s.ShowCard(shown); shown.Delegating {
+		s.signalAsk(todo, ladder[0], ix, 0)
+	}
 	return true
 }
 

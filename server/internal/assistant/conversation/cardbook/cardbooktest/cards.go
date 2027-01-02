@@ -97,6 +97,23 @@ func HeldBy(todo, home string, machines, ladder []string, at time.Time) Route {
 	}
 }
 
+// ShownInSilence has lead hold the card for task todo until every reminder ran out: the user has it in their list too.
+func ShownInSilence(todo, lead string, at time.Time) Route {
+	return func(b *cardbook.Book, ix proto.Interaction) {
+		HeldBy(todo, "", nil, []string{lead}, at)(b, ix)
+		for due := (cardbook.Overdue{}); len(due.Exhausted) == 0; {
+			at = at.Add(time.Minute)
+			due = b.AdvanceOverdue(at, cardbook.NewHolds(time.Second, time.Second, 1), noRungs{}, func(string) bool { return false }, "", func(proto.Interaction) bool { return false })
+			b.ShowExhausted(due.Exhausted, "P1", at)
+		}
+	}
+}
+
+// noRungs has no session's state.
+type noRungs struct{}
+
+func (noRungs) RungStates(map[[2]string]struct{}) map[[2]string]string { return nil }
+
 // ReviewedBy hands the card to one internal reviewer for hold; 0: until the card itself ends.
 func ReviewedBy(todo, home, reviewer string, hold time.Duration, at time.Time) Route {
 	return func(b *cardbook.Book, ix proto.Interaction) {

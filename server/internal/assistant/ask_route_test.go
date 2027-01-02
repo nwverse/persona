@@ -1494,21 +1494,18 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 }
 
 // Rule work cards only the user can unblock escalate through ask_escalate's push grading once supervisor reminders
-// run out; ordinary parked cards keep staying with their supervisor (#35336).
+// run out (#35336). An ordinary parked card goes to the user's list in silence instead, and its supervisor may still answer.
 func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 	now := time.Now().UTC()
 	wakeWork := func(wait string) proto.WorkState {
 		w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: wait, TurnAt: now, At: now}
-		if _, ok := turnrecovery.ActOnWakeLimit(&w, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop)); !ok {
-			t.Fatal("ActOnWakeLimit did not produce a rule card")
-		}
+		_, ok := turnrecovery.ActOnWakeLimit(&w, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop))
+		failSupervisionIf(t, !ok, "ActOnWakeLimit did not produce a rule card")
 		return w
 	}
 	limitWork := func() proto.WorkState {
 		e := db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: now, Retries: limitwait.MaxLimitContinues, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: now.Add(time.Hour), TurnAt: now, At: now}}
-		if !actOnLimit(proto.Session{SessionID: "worker-1", TurnError: "usage limit reached"}, &e, true, "zh-Hans", now) {
-			t.Fatal("actOnLimit did not produce a rule card")
-		}
+		failSupervisionIf(t, !actOnLimit(proto.Session{SessionID: "worker-1", TurnError: "usage limit reached"}, &e, true, "zh-Hans", now), "actOnLimit did not produce a rule card")
 		return e.Work
 	}
 	invalidArgWork := func() proto.WorkState {
@@ -1523,9 +1520,7 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 	}
 	tickPastReminders := func(e *routeEnv, start time.Time, id string) {
 		parkedAtCap(e, start, id)
-		if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || e.pushesOf(id) != 0 || !e.lastShown(id).Delegating {
-			t.Fatalf("before exhaustion: reminded=%d pushes=%d delegating=%v", len(workEventsOf(e.s, "ask_quiet_reminded")), e.pushesOf(id), e.lastShown(id).Delegating)
-		}
+		failSupervisionIf(t, len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || e.pushesOf(id) != 0 || !e.lastShown(id).Delegating, "before exhaustion: reminded=%d pushes=%d", len(workEventsOf(e.s, "ask_quiet_reminded")), e.pushesOf(id))
 		e.s.askTick(start.Add(time.Duration(2*(2+askRemindMax)) * askHoldFor))
 		e.settle()
 	}
@@ -1542,52 +1537,58 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 	}{{"wake_cap", func() proto.WorkState { return wakeWork("CI checks") }, false}, {"usage_limit", limitWork, false}, {"invalid_argument", invalidArgWork, false}, {"quiet_mode_grading", func() proto.WorkState { return wakeWork("CI checks") }, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, id, start := newRouteEnv(t, nil, true), "work_"+tc.name, time.Now()
-			if tc.quiet {
-				pushQuietFor(t, e.s, true)
-			}
+			pushQuietFor(t, e.s, tc.quiet)
 			raiseRule(e, tc.work(), id)
 			tickPastReminders(e, start, id)
 			waitFor(t, "rule work card escalated to user", func() bool { s, ok := e.shown(id); return ok && !s.Delegating && e.pushesOf(id) == 1 })
-			shown := e.lastShown(id)
 			_, held := e.s.fleet.cards.AnswersFrom(id, "lead1", false)
-			var levels []string
-			for _, p := range e.f.pushed() {
-				if p.Interaction != nil && p.Interaction.ID == id {
-					levels = append(levels, p.Level)
-				}
-			}
-			if shown.PushLevel != assistantwire.LevelP1 || held || !e.s.escalatedUserSessions()[[2]string{"mac", "worker-1"}] || len(levels) != 1 || levels[0] != assistantwire.LevelP1 || tc.quiet && announcedSince(e.s, shown) {
-				t.Fatalf("escalated=%+v held=%v levels=%v quiet=%v announced=%v", shown, held, levels, tc.quiet, announcedSince(e.s, shown))
+			shown, p1 := e.lastShown(id), slices.ContainsFunc(e.f.pushed(), func(p Notification) bool { return p.Interaction != nil && p.Level == assistantwire.LevelP1 })
+			if shown.PushLevel != assistantwire.LevelP1 || held || !e.s.escalatedUserSessions()[[2]string{"mac", "worker-1"}] || !p1 || tc.quiet && announcedSince(e.s, shown) {
+				t.Fatalf("escalated=%+v held=%v p1=%v quiet=%v announced=%v", shown, held, p1, tc.quiet, announcedSince(e.s, shown))
 			}
 			e.s.askTick(start.Add(time.Duration(2*(4+askRemindMax)) * askHoldFor))
 			e.settle()
-			if e.pushesOf(id) != 1 || len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax {
-				t.Fatalf("after extra tick: pushes=%d reminded=%d", e.pushesOf(id), len(workEventsOf(e.s, "ask_quiet_reminded")))
-			}
+			failSupervisionIf(t, e.pushesOf(id) != 1 || len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax, "after extra tick: pushes=%d reminded=%d", e.pushesOf(id), len(workEventsOf(e.s, "ask_quiet_reminded")))
 		})
 	}
-	for _, tc := range []struct {
-		name string
-		make func(*routeEnv) proto.Interaction
-	}{
-		{"ordinary_question", func(*routeEnv) proto.Interaction { return askQuestion("ix_ord_q", "worker-1") }},
-		{"ordinary_permission", func(*routeEnv) proto.Interaction { return askPermission("ix_ord_p", "worker-1") }},
-		{"closeout_statement", func(e *routeEnv) proto.Interaction {
-			w := statementWork()
-			ix := managerWorkCard(w, "work_stmt", "worker-1")
-			e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: *w, InteractionID: ix.ID})
-			return ix
-		}},
-	} {
-		t.Run("parked_"+tc.name, func(t *testing.T) {
-			e, start := newRouteEnv(t, nil, true), time.Now()
-			ix := tc.make(e)
-			e.raise(ix)
-			tickPastReminders(e, start, ix.ID)
+	for _, name := range []string{"question", "permission", "statement", "space_folder", "space_supervisor", "space_task"} {
+		t.Run("parked_"+name, func(t *testing.T) {
+			st := &trackRegistryStore{memStore: &memStore{}, rows: []db.Track{{Slug: "qa-plain", Kind: trackKindSpace, Template: trackTemplateSpace, Revision: 1}}}
+			e, start, ix, inSpace := newRouteEnv(t, st, true), time.Now(), askQuestion("ix", "worker-1"), strings.HasPrefix(name, "space_")
+			e.s.channels().CatchUp(nil) // connected: a card the channels have not heard of is one they missed
+			switch name {
+			case "permission":
+				ix = askPermission("ix", "worker-1")
+			case "statement":
+				w := statementWork()
+				ix = managerWorkCard(w, "ix", "worker-1")
+				e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: *w, InteractionID: "ix"})
+			case "space_folder":
+				ix.Cwd = "/home/me/.persona/health/reports"
+			case "space_task":
+				mustDo(t, e.s.linkTodoAgent(t.Context(), e.todo.ID, "mac", "worker-3", "t", "/home/me/.persona/health", "claude"))
+			}
+			answered := e.raise(ix)
+			if name == "space_supervisor" { // a space with nothing sensitive in it
+				e.s.trackReg.mu.Lock()
+				e.s.trackKindsExt, e.s.trackReg.list = testTrackKinds{}, nil // read the registry again, with its kind
+				e.s.trackReg.mu.Unlock()
+				e.s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "server", SessionID: "lead1", Space: "qa-plain"}})
+			}
+			tickPastReminders(e, start, "ix")
 			e.s.askTick(start.Add(time.Duration(2*(4+askRemindMax)) * askHoldFor))
 			e.settle()
-			if todo, ok := e.s.fleet.cards.AnswersFrom(ix.ID, "lead1", false); !ok || todo != e.todo.ID || !e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
-				t.Fatalf("ordinary parked card %s left supervisor: ok=%v todo=%q delegating=%v pushes=%d", ix.ID, ok, todo, e.lastShown(ix.ID).Delegating, e.pushesOf(ix.ID))
+			todo, held := e.s.fleet.cards.AnswersFrom("ix", "lead1", false)
+			if shown := e.lastShown("ix"); !held || todo != e.todo.ID || shown.Delegating != inSpace || len(e.f.pushed()) != 0 || len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || !inSpace && len(e.s.channels().CatchUp([]proto.Interaction{shown}).Missed()) != 0 {
+				t.Fatalf("parked card: held=%v todo=%q delegating=%v pushes=%d", held, todo, shown.Delegating, len(e.f.pushed()))
+			}
+			switch name {
+			case "permission":
+				_, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1", "interaction_id": "ix", "allow": true})
+				failSupervisionIf(t, err != nil || answerOf(t, answered).AnsweredBy != proto.AnsweredByAssistant, "its supervisor could not answer it: %v", err)
+			case "question":
+				mustDo(t, e.s.resolve("ix", proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "main"}}))
+				failSupervisionIf(t, answerOf(t, answered).AnsweredBy != "", "the user's answer was not taken as theirs")
 			}
 		})
 	}
@@ -1615,14 +1616,18 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 			t.Fatalf("race: escErr=%v pushes=%d rule_events=%d esc_events=%d", escErr, e.pushesOf(id), len(workEventsOf(e.s, "ask_rule_escalated")), len(workEventsOf(e.s, "ask_escalated")))
 		}
 	})
-	for _, waitText := range []string{"CI checks", "CI checks?"} {
+	for waitText, pushes := range map[string]int{"CI checks": 1, "CI checks?": 1, "": 0} { // "": an ordinary card, shown in silence
 		t.Run("restart_"+waitText, func(t *testing.T) {
 			st := newHeldRestartStore()
-			e, start := newRouteEnv(t, st, true), time.Now()
-			id := "work_restart_" + strings.ReplaceAll(strings.ReplaceAll(waitText, " ", "_"), "?", "_q")
-			ix := raiseRule(e, wakeWork(waitText), id)
+			e, start, id := newRouteEnv(t, st, true), time.Now(), "work_restart_"+strings.ReplaceAll(strings.ReplaceAll(waitText, " ", "_"), "?", "_q")
+			ix := askPermission(id, "worker-1")
+			if pushes == 0 {
+				e.raise(ix)
+			} else {
+				ix = raiseRule(e, wakeWork(waitText), id)
+			}
 			tickPastReminders(e, start, id)
-			waitFor(t, "initial push", func() bool { return e.pushesOf(id) == 1 })
+			waitFor(t, "the card in the user's list", func() bool { return e.pushesOf(id) == pushes && !e.lastShown(id).Delegating })
 			settleService(t, e.s)
 			s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: e.d})
 			withSettings(t, e.f, s2)
@@ -1631,20 +1636,19 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 			s2.FleetUp(t.Context())
 			mustDo(t, s2.ensureTodosLoaded(t.Context()))
 			s2.superviseTodo(t.Context(), e.todo.ID, "lead1", []string{"PR 合并到 main"}, 30)
-			s2.askOnPhone([]proto.Interaction{ix})
-			waitFor(t, "re-announced card on apps", func() bool { _, ok := s2.pendingIx(id); return ok })
+			e.raiseWG.Go(func() { _, _ = s2.waitInteractionReady(e.raiseCtx, ix, nil, make(chan struct{})) }) // its node raises it again
+			waitFor(t, "re-announced card on apps", func() bool {
+				_, held := s2.fleet.cards.AnswersFrom(id, "lead1", false)
+				return s2.fleet.cards.Has(id) && held == (pushes == 0) // its supervisor keeps one shown in silence
+			})
 			settleService(t, s2)
-			if _, held := s2.fleet.cards.AnswersFrom(id, "lead1", false); held || e.pushesOf(id) != 1 || e.lastShown(id).Delegating {
-				t.Fatalf("after restart (%q): held=%v pushes=%d delegating=%v", waitText, held, e.pushesOf(id), e.lastShown(id).Delegating)
-			}
+			failSupervisionIf(t, e.pushesOf(id) != pushes || len(e.f.noticesTo("lead1")) != 1+askRemindMax || e.lastShown(id).Delegating, "after restart (%q): pushes=%d delegating=%v", waitText, e.pushesOf(id), e.lastShown(id).Delegating)
 			w2 := wakeWork("other check?")
 			fresh := managerWorkCard(&w2, id+"_fresh", "worker-1")
 			pendCard(s2, cardbooktest.Card{Ix: fresh})
-			if routed := s2.routeAsk(fresh); !routed {
-				t.Fatal("fresh rule card with new ID was not routed")
-			}
-			if _, held := s2.fleet.cards.AnswersFrom(fresh.ID, "lead1", false); !held {
-				t.Fatal("fresh rule card with new ID not held by lead1")
+			routed := s2.routeAsk(fresh)
+			if _, held := s2.fleet.cards.AnswersFrom(fresh.ID, "lead1", false); !routed || !held {
+				t.Fatalf("fresh rule card with new ID: routed=%v, held by lead1=%v", routed, held)
 			}
 		})
 	}
@@ -1674,12 +1678,7 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 				if up, _ := e.s.fleet.cards.ClimbTask("lead1", []string{id}, cardbook.NewLadder("server", []string{"server"}, []string{"conv1"}), tickAt.Add(time.Second)); len(up) != 1 || up[0].To != "conv1" {
 					t.Fatalf("ClimbTask = %+v", up)
 				}
-			} else if tr := e.s.fleet.cards.Transfer("conv1", tickAt.Add(time.Second), func(todo, from string, _ proto.Interaction) string {
-				if from == "lead1" {
-					return todo
-				}
-				return ""
-			}); len(tr.Moves) != 1 || tr.Moves[0].To != "conv1" {
+			} else if tr := e.s.fleet.cards.Transfer("conv1", tickAt.Add(time.Second), func(todo, from string, _ proto.Interaction) string { return map[string]string{"lead1": todo}[from] }); len(tr.Moves) != 1 || tr.Moves[0].To != "conv1" {
 				t.Fatalf("Transfer = %+v", tr.Moves)
 			}
 			close(release)
@@ -1708,12 +1707,11 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 		e.s.askTick(start.Add(time.Duration(2*(1+askRemindMax)) * askHoldFor))
 		waitFor(t, "quiet task rule card pushes like manual", func() bool { return e.pushesOf(ruleID) == 1 })
 		e.settle()
-		if e.lastShown(ruleID).PushLevel != assistantwire.LevelP1 || e.lastShown(ruleID).Delegating || len(workEventsOf(e.s, "ask_rule_escalated")) != 1 || e.pushesOf(ordID) != 0 || !e.lastShown(ordID).Delegating {
+		if e.lastShown(ruleID).PushLevel != assistantwire.LevelP1 || e.lastShown(ruleID).Delegating || len(workEventsOf(e.s, "ask_rule_escalated")) != 1 || e.pushesOf(ordID) != 0 || e.lastShown(ordID).Delegating {
 			t.Fatalf("quiet before manual: rule=(%s del=%v pushes=%d) ord=(del=%v pushes=%d)", e.lastShown(ruleID).PushLevel, e.lastShown(ruleID).Delegating, e.pushesOf(ruleID), e.lastShown(ordID).Delegating, e.pushesOf(ordID))
 		}
-		if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": quiet.ID, "reason": "manual parity"}); err != nil {
-			t.Fatalf("manual ask_escalate on quiet task: %v", err)
-		}
+		_, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": quiet.ID, "reason": "manual parity"})
+		mustDo(t, err)
 		waitFor(t, "quiet task manual escalate pushes", func() bool { return e.pushesOf(ordID) == 1 })
 		if e.lastShown(ordID).PushLevel != assistantwire.LevelP1 || e.lastShown(ordID).Delegating {
 			t.Fatalf("quiet manual escalate: %+v", e.lastShown(ordID))

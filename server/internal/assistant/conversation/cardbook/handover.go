@@ -43,9 +43,7 @@ func (b *Book) ReleaseToUser(ids []string, d *proto.Delegate, esc Escalation, fi
 		}
 		c.unrouteLocked()
 		c.told = true
-		if esc.level != "" {
-			c.ix.PushLevel = esc.level
-		}
+		c.ix.PushLevel = esc.level // also over the silent level of one the user had in the list (showLocked)
 		if d != nil {
 			own := *d
 			c.ix.Delegate = &own
@@ -70,15 +68,11 @@ func (b *Book) ReleaseExhausted(checks []OwnerCheck, esc Escalation, fingerprint
 	defer b.mu.Unlock()
 	out := Released{MaybeTold: map[string]bool{}}
 	for _, ch := range checks {
-		c := ch.card
-		if !ch.parked || c == nil || ch.route == nil || !b.isCurrentLocked(c) || c.claimed || c.told || !now.Before(c.ix.ExpiresAt) {
+		c := b.exhaustedLocked(ch, now)
+		if c == nil {
 			continue
 		}
-		r := c.route
-		if r != ch.route || !r.Parked() || r.OnChain() || r.Todo() != ch.Todo || r.At() != ch.at || r.Step() != ch.step || !r.Held().Equal(ch.held) || r.Reminders() < ch.reminders {
-			continue
-		}
-		if r.MaybeTold() {
+		if c.route.MaybeTold() {
 			out.MaybeTold[c.ix.ID] = true
 		}
 		c.unrouteLocked()
@@ -96,6 +90,37 @@ func (b *Book) ReleaseExhausted(checks []OwnerCheck, esc Escalation, fingerprint
 	}
 	slices.SortStableFunc(out.Cards, func(a, b proto.Interaction) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	out.Save = b.escalations.snapshotLocked(now)
+	return out
+}
+
+// exhaustedLocked is the card of ch while it is still open on the stay ch names.
+func (b *Book) exhaustedLocked(ch OwnerCheck, now time.Time) *Card {
+	c := ch.card
+	if !ch.parked || c == nil || ch.route == nil || !b.isCurrentLocked(c) || c.claimed || c.told || !now.Before(c.ix.ExpiresAt) {
+		return nil
+	}
+	r := c.route
+	if r != ch.route || !r.Parked() || r.OnChain() || r.Todo() != ch.Todo || r.At() != ch.At || r.Step() != ch.step || !r.Held().Equal(ch.held) || r.Reminders() < ch.reminders {
+		return nil
+	}
+	return c
+}
+
+// ShowExhausted puts parked cards whose reminders ran out in the user's list, to be told without a push. Each stays with
+// its supervisor too, who may still answer it or pass it up; the first answer counts. level is the cards' push level.
+func (b *Book) ShowExhausted(checks []OwnerCheck, level string, now time.Time) Released {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out Released
+	for _, ch := range checks {
+		if c := b.exhaustedLocked(ch, now); c != nil && c.ix.Delegating {
+			out.Cards = append(out.Cards, c.showLocked(level))
+			b.escalations.noteLocked(c.ix.ID, "", NewEscalation(ch.Todo, false, true, level, "", "").stamped(now))
+		}
+	}
+	if len(out.Cards) > 0 {
+		out.Save = b.escalations.snapshotLocked(now)
+	}
 	return out
 }
 
