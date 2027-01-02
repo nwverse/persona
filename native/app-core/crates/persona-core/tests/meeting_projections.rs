@@ -226,6 +226,54 @@ fn whitespace_only_labels_keep_the_view_but_suppress_both_markdown_results() {
 }
 
 #[test]
+fn debate_labels_only_withhold_markdown_when_the_writer_would_render_different_text() {
+    let input = json!({"minutes":{"title":"Review","when":"Now","start":"2026-01-01T00:00:00Z","language":"en",
+        "debates":[{"question":"Q","topic":"T","status":"settled","at":1,
+            "positions":[{"stance":"A","who":"X","at":1},{"stance":"B","at":2},{"stance":"C","at":3}],
+            "outcome":{"text":"Done","at":4}}]}});
+    for path in [
+        "/question",
+        "/positions/0/stance",
+        "/positions/0/who",
+        "/outcome/text",
+        "/topic",
+    ] {
+        for value in [
+            "",
+            " ",
+            "\t",
+            "\u{3000}",
+            "\u{feff}",
+            "\u{85}",
+            " A ",
+            "\u{feff}A\u{85}",
+        ] {
+            let mut request = input.clone();
+            *request["minutes"]["debates"][0].pointer_mut(path).unwrap() = json!(value);
+            let result = project(minutes_debates::project_json, &request);
+            let md = &result["markdown"];
+            assert_eq!(*md, project(minutes_overview::project_json, &request)["markdown"]);
+            let differs = matches!(value, "\u{feff}" | "\u{85}") && path != "/topic";
+            assert_eq!(md.is_null(), differs, "{path}: {value:?}");
+            let blank = matches!(value, "" | " " | "\t" | "\u{3000}" | "\u{feff}");
+            let debate = &result["debates"][0];
+            match path {
+                "/question" => assert_eq!(debate.is_null(), blank),
+                "/positions/0/stance" => assert_eq!(debate["positions"][0]["stance"] == "B", blank),
+                "/outcome/text" => assert_eq!(debate["outcome"].is_null(), blank),
+                _ => assert_eq!(debate.pointer(path).unwrap().is_null(), blank),
+            }
+        }
+    }
+    // Both readers drop the entire debate; a label in it cannot affect the export.
+    let mut dropped = input;
+    dropped["minutes"]["debates"][0]["positions"] = json!([{"stance":"A","who":"\u{feff}","at":1}]);
+    let result = project(minutes_debates::project_json, &dropped);
+    assert_eq!(result["debates"], json!([]));
+    assert_eq!(result["markdown"], "# Review\n\n- When: Now");
+}
+
+#[test]
 fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
     let input = json!({"minutes":{"title":"Sync","when":"now","start":"2026-01-01T00:00:00Z","language":"en",
         "overview":{"headline":"Ready","conclusions":[{"text":"C","at":0}],"groups":[{"title":"","topics":[

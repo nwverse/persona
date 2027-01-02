@@ -36,15 +36,19 @@ pub(super) struct Disagreement<'a> {
     pub outcome: Option<Outcome<'a>>,
 }
 
-fn clean_one(row: &Value, decisions: usize) -> Option<Disagreement<'_>> {
-    let question = text(&row["question"])?;
+fn clean_one<'a>(
+    row: &'a Value,
+    decisions: usize,
+    mut label: impl FnMut(&'a Value) -> Option<&'a str>,
+) -> Option<Disagreement<'a>> {
+    let question = label(&row["question"])?;
     let positions: Vec<_> = array(&row["positions"])
         .iter()
         .filter_map(|p| {
             Some(Position {
-                stance: text(&p["stance"])?,
+                stance: label(&p["stance"])?,
                 at: time(&p["at"]),
-                who: text(&p["who"]),
+                who: label(&p["who"]),
             })
         })
         .collect();
@@ -58,7 +62,7 @@ fn clean_one(row: &Value, decisions: usize) -> Option<Disagreement<'_>> {
     };
     let outcome = if status == Some(Resolution::Settled) {
         let value = &row["outcome"];
-        text(&value["text"]).map(|text| Outcome {
+        label(&value["text"]).map(|text| Outcome {
             text,
             at: time(&value["at"]),
             decision: whole(&value["decision"])
@@ -78,8 +82,30 @@ fn clean_one(row: &Value, decisions: usize) -> Option<Disagreement<'_>> {
     })
 }
 
-pub(super) fn clean(raw: &Value, decisions: usize) -> Vec<Disagreement<'_>> {
-    array(raw).iter().filter_map(|row| clean_one(row, decisions)).collect()
+// Unlike the overview writer, the hub cleans debate labels before rendering. Its
+// strings.TrimSpace uses Unicode White_Space, not the clients' ECMAScript trim.
+fn writer_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+pub(super) fn clean(raw: &Value, decisions: usize) -> (Vec<Disagreement<'_>>, bool) {
+    let mut renderable = true;
+    let mut debates = Vec::new();
+    for row in array(raw) {
+        let mut differs = false;
+        let client = clean_one(row, decisions, |value| {
+            let shown = text(value);
+            differs |= shown.is_some() != writer_text(value).is_some();
+            shown
+        });
+        // Only U+FEFF and U+0085 can change the blank test. A discarded row matters
+        // only if the hub would keep it. Topic is display-only, never a Markdown label.
+        if differs && (client.is_some() || clean_one(row, decisions, writer_text).is_some()) {
+            renderable = false;
+        }
+        debates.extend(client);
+    }
+    (debates, renderable)
 }
 
 #[derive(Serialize)]

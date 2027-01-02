@@ -64,11 +64,11 @@ pub(super) struct Views<'a> {
 }
 
 pub(super) fn views(doc: &Value) -> Views<'_> {
-    let (card, can_render) = minutes_overview::clean(&doc["overview"]);
-    let debates = minutes_debates::clean(&doc["debates"], array(&doc["decisions"]).len());
+    let (card, card_renderable) = minutes_overview::clean(&doc["overview"]);
+    let (debates, debates_renderable) = minutes_debates::clean(&doc["debates"], array(&doc["decisions"]).len());
     // Partial client data can still be read. Do not invent a writer's document from lost
     // bullets or invalid citations (in particular, missing time is not a citation at zero).
-    let markdown = if can_render {
+    let markdown = if card_renderable && debates_renderable {
         markdown::render(doc, card.as_ref(), &debates)
     } else {
         None
