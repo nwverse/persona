@@ -145,7 +145,6 @@ func TestRequestPrerequisitesMissingAndCancelled(t *testing.T) {
 				requestTestApprove(t, env, plan)
 			}
 			requestTestIdle(t, env.s)
-
 		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -314,7 +315,7 @@ func TestGatewayQuotaWaitKeepsUnconfirmedClaimAcrossRestart(t *testing.T) {
 	task.planID, task.planIndex = plan.ID, 0
 	claimed := *task.Queue
 	claimed.Claimed, claimed.NextAt = true, time.Now().Add(-time.Second)
-	if !before.replaceTaskQueue(ctx, task, &claimed, queueQuotaStart) {
+	if !before.replaceTaskQueue(ctx, task, &claimed, gates.QueueQuotaStart()) {
 		t.Fatal("fixture must persist the release claim before stopping")
 	}
 	restarted, f1, d1 := admissionHubOn(t, database)
@@ -352,7 +353,7 @@ func TestGatewayQuotaWaitChecksPeerCancellationAndLink(t *testing.T) {
 				task.planID, task.planIndex = p.ID, 0
 				claim := *task.Queue
 				claim.Claimed = true
-				if phase == "before dispatch" && !peer.replaceTaskQueue(ctx, task, &claim, queueQuotaStart) {
+				if phase == "before dispatch" && !peer.replaceTaskQueue(ctx, task, &claim, gates.QueueQuotaStart()) {
 					t.Fatal("fixture must claim the task before peer change")
 				}
 				now := time.Now().UTC()
@@ -367,7 +368,7 @@ func TestGatewayQuotaWaitChecksPeerCancellationAndLink(t *testing.T) {
 					t.Fatal("fixture must retain the now-obsolete peer cache")
 				}
 				if phase == "before claim" {
-					if peer.replaceTaskQueue(ctx, task, &claim, queueQuotaStart) {
+					if peer.replaceTaskQueue(ctx, task, &claim, gates.QueueQuotaStart()) {
 						t.Fatal("the atomic claim took a task already handled by another service")
 					}
 					peer.retryGatewayWait(ctx, p, 0, task, now)

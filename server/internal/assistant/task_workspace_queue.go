@@ -290,10 +290,10 @@ func (w *workspaceQueueCandidate) Ready(ctx context.Context, machine string) boo
 	if len(readiness.after) == 0 {
 		q := s.blockerWaitQueue(ctx, blockers)
 		q.Retry = pt.Queue.Retry
-		s.replaceTaskQueue(ctx, pt, q, queueCAS)
+		s.replaceTaskQueue(ctx, pt, q, gates.QueueCAS())
 	} else if pt.Queue.Workspace.OwnerID != "" || !slices.Equal(pt.Queue.Blockers, blockers) {
 		updated := s.workspaceAfterWaitEntry(ctx, machine, pt.Queue.Workspace.Path, blockers, pt.Queue)
-		s.replaceTaskQueue(ctx, pt, &updated, queueCAS)
+		s.replaceTaskQueue(ctx, pt, &updated, gates.QueueCAS())
 	}
 	return false
 }
@@ -304,7 +304,7 @@ func (w *workspaceQueueCandidate) SaveClaim(ctx context.Context) bool {
 	claimed.Claimed = true
 	claimed.Blockers = nil
 	claimed.NextAt = time.Now().UTC()
-	if !w.s.replaceTaskQueue(ctx, w.task, &claimed, queueCAS) {
+	if !w.s.replaceTaskQueue(ctx, w.task, &claimed, gates.QueueCAS()) {
 		return false
 	}
 	w.prevQueue = &prev
@@ -316,7 +316,7 @@ func (w *workspaceQueueCandidate) ShowOwner(ctx context.Context, machine, id, ti
 	q := w.task.Queue
 	updated := w.s.workspaceQueueEntry(ctx, machine, q.Workspace.Path, id, title, q.Retry, q)
 	updated.Attempt = q.Attempt // Display refresh is not a new refusal attempt.
-	w.s.replaceTaskQueue(ctx, w.task, &updated, queueCAS)
+	w.s.replaceTaskQueue(ctx, w.task, &updated, gates.QueueCAS())
 }
 
 func (w *workspaceQueueCandidate) Start(ctx context.Context, machine string, finished func()) {

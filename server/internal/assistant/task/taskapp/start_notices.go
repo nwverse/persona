@@ -10,17 +10,18 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// UnsupportedStartNotices records launch-receipt notes for a permission mode or effort the selected agent cannot
-// take. Resolution drops those options instead of refusing; each unsupported value yields one note, mode first.
-func UnsupportedStartNotices(lang i18n.Lang, launcher, agent, mode, effort string) []assistantwire.LaunchNoticeWire {
+// UnsupportedStartNotices records launch-receipt notes for a permission mode or effort the selected launcher cannot
+// take, by its agent and the modes it advertises. Resolution drops those options instead of refusing; each unsupported
+// value yields one note, mode first.
+func UnsupportedStartNotices(lang i18n.Lang, launcher string, agent models.StartAgent, mode, effort string) []assistantwire.LaunchNoticeWire {
 	var notices []assistantwire.LaunchNoticeWire
-	if droppedMode, _ := dispatchcap.DroppedStartOptions(mode, ""); droppedMode != "" && !models.StartTakesModes(agent) {
+	if droppedMode, _ := dispatchcap.DroppedStartOptions(mode, ""); droppedMode != "" && !agent.TakesModes() {
 		notices = append(notices, assistantwire.LaunchNoticeWire{
 			Kind: assistantwire.LaunchNoticeNote, Original: droppedMode,
 			Text: dispatchcap.StartOptionDroppedWarning(lang, dispatchcap.NoticeStartModeDroppedKey, launcher, droppedMode),
 		})
 	}
-	if _, droppedEffort := dispatchcap.DroppedStartOptions("", effort); droppedEffort != "" && !models.StartTakesEffort(agent) {
+	if _, droppedEffort := dispatchcap.DroppedStartOptions("", effort); droppedEffort != "" && !models.StartTakesEffort(agent.Agent) {
 		notices = append(notices, assistantwire.LaunchNoticeWire{
 			Kind: assistantwire.LaunchNoticeNote, DroppedEffort: droppedEffort,
 			Text: dispatchcap.StartOptionDroppedWarning(lang, dispatchcap.NoticeStartEffortDroppedKey, launcher, droppedEffort),

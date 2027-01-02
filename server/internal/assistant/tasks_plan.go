@@ -636,11 +636,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 					policyWarnings = append(policyWarnings, dispatchcap.StartOptionDroppedWarning(s.lang(ctx), dispatchcap.NoticeStartModeDroppedKey, launcherName, asked))
 				}
 			}
+			unsupportedEffort := "" // besides an effort only the selected model refused, which resolution dropped
 			if !models.StartTakesEffort(fit.Agent) {
-				if warning := dispatchcap.StartEffortDropWarning(s.lang(ctx), cmp.Or(t.Launcher, resolvedLauncher), t.Effort, droppedEffortNotice); warning != "" {
-					policyWarnings = append(policyWarnings, warning)
-				}
-				t.Effort = ""
+				unsupportedEffort, t.Effort = t.Effort, ""
+			}
+			if warning := dispatchcap.StartEffortDropWarning(s.lang(ctx), cmp.Or(t.Launcher, resolvedLauncher), unsupportedEffort, droppedEffortNotice); warning != "" {
+				policyWarnings = append(policyWarnings, warning)
 			}
 		}
 		// Unset: settled on the computer it lands on, so the card shows what will run (tasks_permission.go). An agent

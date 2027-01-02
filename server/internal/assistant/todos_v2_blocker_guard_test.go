@@ -14,7 +14,7 @@ import (
 )
 
 // memBlockerGuardStore extends memBlockerQueueStore with gatewayQueueStore support so
-// gateway_quota_wait and queueQuotaStart CAS transitions can be tested in memory.
+// gateway_quota_wait and quota-start CAS transitions can be tested in memory.
 type memBlockerGuardStore struct {
 	*memBlockerQueueStore
 	svc *Service

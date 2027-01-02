@@ -111,24 +111,24 @@ func (s *Service) checkRequestStart(ctx context.Context, task PlanTask) error {
 }
 
 func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
-	if task.Queue == nil || task.Queue.Claimed {
+	if task.Queue == nil {
 		return false
 	}
-	if err := s.checkRequestStart(ctx, *task); err != nil {
-		blocked := err.(*requestBlocked)
-		if !slices.Equal(task.Queue.Blockers, blocked.ids) || task.Queue.Key != requestGateKey {
-			s.requeueRequestStart(ctx, *task, blocked.ids)
-		}
+	var blockers []string
+	if blocked, ok := errors.AsType[*requestBlocked](s.checkRequestStart(ctx, *task)); ok {
+		blockers = blocked.ids
+	}
+	claim, requeue := gates.NextRequestStep(task.Queue.Key, task.Queue.Claimed, task.Queue.Blockers, blockers)
+	if requeue {
+		s.requeueRequestStart(ctx, *task, blockers)
+	}
+	if !claim {
 		return false
 	}
 	claimed := *task.Queue
 	claimed.Claimed, claimed.Blockers = true, nil
 	claimed.Reason = gates.RequestClaimReason(s.lang(ctx), task.OwnerStarted)
-	policy := queueOwnerStart
-	if !task.OwnerStarted {
-		policy = queueDispatch
-	}
-	if !s.replaceTaskQueue(ctx, *task, &claimed, policy) {
+	if !s.replaceTaskQueue(ctx, *task, &claimed, gates.RequestClaimPolicy(task.OwnerStarted)) {
 		return false
 	}
 	task.Queue = &claimed
@@ -136,36 +136,17 @@ func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
 }
 
 func (s *Service) requeueRequestStart(ctx context.Context, task PlanTask, blockers []string) {
-	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), task.requestWaitPolicy())
+	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), gates.RequestWaitPolicy(task.OwnerStarted))
 }
-
-// requestWaitPolicy is the policy that puts a request-gated start back in its queue: the owner-start one rejects a plan
-// that was released automatically.
-func (t *PlanTask) requestWaitPolicy() queueCASPolicy {
-	if t.OwnerStarted {
-		return queueOwnerStart
-	}
-	return queueCAS
-}
-
-type queueCASPolicy int
-
-const (
-	queueCAS queueCASPolicy = iota
-	queueOwnerStart
-	queueQuotaStart
-	queueDispatch
-	queueReconnectWait
-)
 
 // Compare the exact queue entry before any remote mutation. A launch left
 // unanswered after a claim is never replayed automatically.
-func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *TaskQueue, policy queueCASPolicy) bool {
+func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *TaskQueue, policy gates.QueuePolicy) bool {
 	changed, _ := replaceTaskQueueStatus(ctx, s, task, next, policy)
 	return changed
 }
 
-func replaceTaskQueueStatus(ctx context.Context, s *Service, task PlanTask, next *TaskQueue, policy queueCASPolicy) (bool, error) {
+func replaceTaskQueueStatus(ctx context.Context, s *Service, task PlanTask, next *TaskQueue, policy gates.QueuePolicy) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	edit := &taskQueueEdit{s: s, task: task, next: next, policy: policy}
@@ -181,7 +162,7 @@ type taskQueueEdit struct {
 	s      *Service
 	task   PlanTask
 	next   *TaskQueue
-	policy queueCASPolicy
+	policy gates.QueuePolicy
 	plan   *TaskPlan
 }
 
@@ -195,8 +176,8 @@ func (q *taskQueueEdit) PrepareQueue(ctx context.Context, row db.TaskPlanRow, in
 	current := &plan.Tasks[index]
 	expected, _ := json.Marshal(task.Queue)
 	actual, _ := json.Marshal(current.Queue)
-	if current.TodoID != task.TodoID || current.RequestGate != task.RequestGate || policy == queueOwnerStart && !current.OwnerStarted ||
-		policy == queueReconnectWait && !sameStartSettlement(*current, task) || string(expected) != string(actual) {
+	same := current.TodoID == task.TodoID && current.RequestGate == task.RequestGate && string(expected) == string(actual)
+	if !policy.Admits(same, current.OwnerStarted, policy == gates.QueueReconnectWait() && sameStartSettlement(*current, task)) {
 		return records.QueueChange{}, false
 	}
 	current.Queue = next
@@ -216,20 +197,20 @@ func (q *taskQueueEdit) PrepareQueue(ctx context.Context, row db.TaskPlanRow, in
 	}
 
 	var gate *db.TodoDispatchGate
-	if policy == queueDispatch || next != nil && next.Claimed && (task.Queue == nil || !task.Queue.Claimed) {
+	if policy == gates.QueueDispatch() || next != nil && next.Claimed && (task.Queue == nil || !task.Queue.Claimed) {
 		dispatch := s.todoDispatchGate(ctx, task)
 		gate = &dispatch
 	}
 	replacement, _ := json.Marshal(next)
 	run := task.run
-	if policy == queueReconnectWait && current.run == nil {
+	if policy == gates.QueueReconnectWait() && current.run == nil {
 		run = nil
 	}
 	out := records.CompareQueue(task.TodoID, expected, replacement, decision).ForRun(run, gate)
-	if policy == queueReconnectWait {
+	if policy == gates.QueueReconnectWait() {
 		out = out.Reconnecting(task.startAttempt.KeyString())
 	}
-	if policy == queueQuotaStart {
+	if policy == gates.QueueQuotaStart() {
 		if task.Queue.Gateway == nil {
 			return records.QueueChange{}, false
 		}
@@ -239,7 +220,7 @@ func (q *taskQueueEdit) PrepareQueue(ctx context.Context, row db.TaskPlanRow, in
 }
 
 func (q *taskQueueEdit) QueueTasks(ctx context.Context) (json.RawMessage, bool) {
-	if q.policy == queueQuotaStart {
+	if q.policy == gates.QueueQuotaStart() {
 		ready, err := q.s.gatewayTaskReadyAt(ctx, q.task, q.task.Queue.Gateway.Since)
 		if err != nil || !ready {
 			return nil, false

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -89,7 +90,7 @@ func TestTodoTopologyPostgresReopenWinsQueuedClaim(t *testing.T) {
 	go func() {
 		next := *task.Queue
 		next.Claimed = true
-		claimResult <- e.s.replaceTaskQueue(ctx, task, &next, queueCAS)
+		claimResult <- e.s.replaceTaskQueue(ctx, task, &next, gates.QueueCAS())
 	}()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()

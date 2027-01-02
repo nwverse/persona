@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -138,7 +139,7 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 			if m, hasM := s.reconnectStartMachine(ctx, t); hasM {
 				q.ReconnectMachine = m.ID
 			}
-			return s.replaceTaskQueue(ctx, t, q, queueReconnectWait)
+			return s.replaceTaskQueue(ctx, t, q, gates.QueueReconnectWait())
 		},
 		func() { s.todosChanged(ctx) })
 }
@@ -201,7 +202,7 @@ func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int
 	t.planID, t.planIndex = p.ID, i
 	q := *t.Queue
 	q.Claimed = true
-	if todo, ok := s.book().Now(t.TodoID); !ok || !todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, queueDispatch) {
+	if todo, ok := s.book().Now(t.TodoID); !ok || !todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, gates.QueueDispatch()) {
 		s.tasks.starts.Finish(st, proto.Session{}, false)
 		return false
 	}
@@ -226,7 +227,7 @@ func (s *Service) releaseReconnectClaim(ctx context.Context, t PlanTask) {
 		q := *t.Queue
 		q.Claimed, next = false, &q
 	}
-	if s.replaceTaskQueue(ctx, t, next, queueReconnectWait) {
+	if s.replaceTaskQueue(ctx, t, next, gates.QueueReconnectWait()) {
 		s.todosChanged(ctx)
 	}
 }
@@ -239,11 +240,11 @@ func (s *Service) sweepReconnectStart(ctx context.Context, p *TaskPlan, i int, t
 		return hasM && m.Reachable
 	}) {
 	case "clear":
-		s.replaceTaskQueue(ctx, t, nil, queueCAS)
+		s.replaceTaskQueue(ctx, t, nil, gates.QueueCAS())
 	case "fail":
 		claim := *t.Queue
 		claim.Claimed = true
-		if s.replaceTaskQueue(ctx, t, &claim, queueDispatch) {
+		if s.replaceTaskQueue(ctx, t, &claim, gates.QueueDispatch()) {
 			t.Queue = &claim
 			s.failQueuedStart(ctx, p, i, t, &claim)
 			s.releaseReconnectClaim(ctx, t)
