@@ -29,8 +29,8 @@ func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.Ra
 		if err := lockFeedRef(ctx, tx, before.Kind, before.Ref); err != nil {
 			return err
 		}
-		var one int
-		err := tx.QueryRow(ctx, `SELECT 1 FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, decision.TodoID).Scan(&one)
+		var updatedAt time.Time
+		err := tx.QueryRow(ctx, `SELECT updated_at FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, decision.TodoID).Scan(&updatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTodoNotFound
 		}
@@ -57,7 +57,7 @@ func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.Ra
 		if err := insertDecisionAudit(ctx, tx, recorded); err != nil {
 			return err
 		}
-		if err := advanceTodoUpdatedAt(ctx, tx, decision.TodoID, recorded.CreatedAt); err != nil {
+		if recorded.TodoUpdatedAt, err = advanceTodoUpdatedAt(ctx, tx, decision.TodoID, updatedAt, recorded.CreatedAt); err != nil {
 			return err
 		}
 		changed = true

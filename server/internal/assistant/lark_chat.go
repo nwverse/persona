@@ -505,7 +505,7 @@ func (h larkHost) TopicDecision(ctx context.Context, todoID, question, text, mes
 	case !inserted:
 		return assistantwire.DecisionSeen
 	}
-	h.s.decisionsChanged(ctx, todoID, saved.CreatedAt)
+	h.s.decisionsChanged(ctx, todoID, saved.TodoChangedAt())
 	return assistantwire.DecisionNoted
 }
 

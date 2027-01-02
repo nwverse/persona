@@ -192,7 +192,7 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 		}); err != nil {
 			s.logf("task %s: record oral user_check pass decision: %v", id, err)
 		} else if inserted {
-			s.decisionsChanged(ctx, id, saved.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 		}
 	}
 	return fmt.Sprintf("Recorded: the owner passed task %s's personal verification (%q). The task is now accepted, verified, and closed (out of their Needs you).", id, option), nil
@@ -283,7 +283,7 @@ func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptan
 			return err
 		} else if ok {
 			s.ownerDecided(id, row.ID, a.WhyOwner)
-			s.decisionsChanged(ctx, id, saved.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 		}
 	}
 	return nil

@@ -337,7 +337,7 @@ func TestOwnerDecisionsListInCommitOrderPostgres(t *testing.T) {
 		}
 	}
 	if err := d.Transaction(ctx, func(tx pgx.Tx) error {
-		ok, err := CopyTodoDecisionTx(ctx, tx, row("dec_copied", DecisionManual, time.Second))
+		_, ok, err := CopyTodoDecisionTx(ctx, tx, row("dec_copied", DecisionManual, time.Second))
 		if err == nil && !ok {
 			err = errors.New("the copy was not written")
 		}
@@ -354,8 +354,8 @@ func TestOwnerDecisionsListInCommitOrderPostgres(t *testing.T) {
 	}
 }
 
-// A decision that waited behind both an intent and a later edit sorts after the intent without taking the to-do's
-// updated_at back before the edit.
+// A decision that waited behind both an intent and a later edit sorts after the intent. The to-do's updated_at does not go
+// back before the edit, nor stay at it: apps reload the decisions only when it moves.
 func TestOwnerDecisionNeverMovesUpdatedAtBack(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	base := time.Now().UTC().Truncate(time.Microsecond)
@@ -376,8 +376,9 @@ func TestOwnerDecisionNeverMovesUpdatedAtBack(t *testing.T) {
 	if err != nil || !ok || !saved.CreatedAt.Equal(intentAt.Add(time.Microsecond)) {
 		t.Fatalf("keep: %+v %v %v", saved, ok, err)
 	}
-	if got, err := d.GetTodo(ctx, id); err != nil || !got.UpdatedAt.Equal(editAt) {
-		t.Fatalf("updated_at=%v err=%v, want the edit's %v", got.UpdatedAt, err, editAt)
+	want := editAt.Truncate(time.Millisecond).Add(time.Millisecond)
+	if got, err := d.GetTodo(ctx, id); err != nil || !got.UpdatedAt.Equal(want) || !saved.TodoUpdatedAt.Equal(want) {
+		t.Fatalf("updated_at=%v, returned %v, err=%v, want %v, just past the edit's %v", got.UpdatedAt, saved.TodoUpdatedAt, err, want, editAt)
 	}
 }
 

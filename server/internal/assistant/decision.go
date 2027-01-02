@@ -392,7 +392,7 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.A
 		return acceptResult{}, errors.New("the finding-drop decision was already recorded")
 	}
 	s.ownerDecided(id, row.ID, a.WhyOwner)
-	s.decisionsChanged(ctx, id, row.CreatedAt)
+	s.decisionsChanged(ctx, id, row.TodoChangedAt())
 	if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
 		return acceptResult{}, err
 	}
@@ -558,7 +558,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		} else if ok {
 			decisionID = row.ID
 			s.ownerDecided(id, row.ID, a.WhyOwner)
-			s.decisionsChanged(ctx, id, saved.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 		}
 	}
 	if err := s.checkDecided(ctx, t, a, label, false); err != nil {
@@ -730,7 +730,7 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		return assistantwire.FeedItem{}, acceptResult{}, acceptance.ErrStore
 	}
 	completeDismissal()
-	s.decisionsChanged(ctx, id, row.CreatedAt)
+	s.decisionsChanged(ctx, id, row.TodoChangedAt())
 	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
 		return assistantwire.FeedItem{}, acceptResult{}, err
 	}

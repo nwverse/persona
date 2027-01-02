@@ -333,7 +333,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			if saved, ok, err := s.insertDecision(ctx, st, row); err != nil {
 				s.logf("task %s: acceptance decision: %v", id, err)
 			} else if ok {
-				s.decisionsChanged(ctx, id, saved.CreatedAt)
+				s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 			}
 		}
 		var err error

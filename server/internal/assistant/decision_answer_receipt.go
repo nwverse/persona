@@ -155,7 +155,7 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 			}
 			if first {
 				s.ownerDecided(id, r.ID, a.WhyOwner)
-				s.decisionsChanged(ctx, id, r.CreatedAt)
+				s.decisionsChanged(ctx, id, r.TodoChangedAt())
 			}
 			return nil
 		},
@@ -588,7 +588,7 @@ func (s *Service) finishObservedDecision(ctx context.Context, id string, a *acce
 		func(row db.TodoDecisionRow) {
 			s.decisionInserted(ctx, row)
 			s.ownerDecided(id, row.ID, a.WhyOwner)
-			s.decisionsChanged(ctx, id, row.CreatedAt)
+			s.decisionsChanged(ctx, id, row.TodoChangedAt())
 		},
 		func(choice string, cause error) (acceptResult, string, error) {
 			res, err := s.decisionNotDelivered(ctx, id, a.AskedAt, choice, cause)

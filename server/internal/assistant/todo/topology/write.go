@@ -150,19 +150,25 @@ func (w Write) ImportLinks(ctx context.Context, id string, links []repository.Li
 	return err
 }
 
-func (w Write) CopyDecisions(ctx context.Context, source, target string, newID func() string) error {
+// CopyDecisions copies source's decisions to target and returns target's updated_at after them, zero if it copied none.
+func (w Write) CopyDecisions(ctx context.Context, source, target string, newID func() string) (time.Time, error) {
+	var updatedAt time.Time
 	rows, err := db.ListTodoDecisionsTx(ctx, w.tx, source)
 	if err != nil {
-		return err
+		return updatedAt, err
 	}
 	for _, row := range rows {
 		row.ID, row.TodoID = newID(), target
 		row.SupersedesID, row.SupersededBy = "", ""
-		if _, err := db.CopyTodoDecisionTx(ctx, w.tx, row); err != nil {
-			return err
+		copied, ok, err := db.CopyTodoDecisionTx(ctx, w.tx, row)
+		if err != nil {
+			return updatedAt, err
+		}
+		if ok {
+			updatedAt = copied.TodoUpdatedAt
 		}
 	}
-	return nil
+	return updatedAt, nil
 }
 
 func optional(row *db.TodoBlockerRow, err error) (*db.TodoBlockerRow, error) {

@@ -560,8 +560,8 @@ func TestTodoDecisionsAddAndSupersede(t *testing.T) {
 	var first struct{ Decision db.TodoDecisionRow }
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos/"+todoID+"/decisions", `{"question":"先发哪个平台？","choice":"iOS","reason":"测试员多"}`).Body.Bytes(), &first)
 	// The todo moves with it, so apps that reload decisions on updated_at see it.
-	if got := e.get(todoID); !got.UpdatedAt.Equal(first.Decision.CreatedAt) {
-		t.Fatalf("todo updated_at = %v, want the decision's %v", got.UpdatedAt, first.Decision.CreatedAt)
+	if got := e.get(todoID); got.UpdatedAt.Before(first.Decision.CreatedAt) {
+		t.Fatalf("todo updated_at = %v, want the decision's %v or later", got.UpdatedAt, first.Decision.CreatedAt)
 	}
 	if first.Decision.ID == "" || first.Decision.Source != db.DecisionManual || first.Decision.Reason != "测试员多" {
 		t.Fatalf("added = %+v", first.Decision)

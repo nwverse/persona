@@ -865,21 +865,23 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 	}
 	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	wrote := false
+	var last time.Time
 	for i, q := range ix.Questions {
 		c := decisionText(answers[q.Question])
 		if c == "" {
 			continue
 		}
-		_, ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
+		saved, ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
 		if err != nil {
 			s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 			return
 		}
-		wrote = wrote || ok
+		if ok {
+			last = saved.TodoChangedAt()
+		}
 	}
-	if wrote {
-		s.decisionsChanged(ctx, todo, at)
+	if !last.IsZero() {
+		s.decisionsChanged(ctx, todo, last)
 	}
 }
 
@@ -957,15 +959,14 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 	if q == "" || c == "" {
 		return sent, nil
 	}
-	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	_, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
+	saved, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: decisionNow()})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return sent, nil
 	}
 	if wrote {
-		s.decisionsChanged(ctx, todo, at)
+		s.decisionsChanged(ctx, todo, saved.TodoChangedAt())
 	}
 	return sent, nil
 }
@@ -990,15 +991,14 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 	if q == "" || c == "" {
 		return nil
 	}
-	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	_, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
+	saved, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: decisionNow()})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return nil
 	}
 	if wrote {
-		s.decisionsChanged(ctx, todo, at)
+		s.decisionsChanged(ctx, todo, saved.TodoChangedAt())
 	}
 	return nil
 }
@@ -1026,14 +1026,13 @@ func (s *Service) escalatedResolved(ctx context.Context, ix proto.Interaction, r
 	if q == "" || c == "" {
 		return
 	}
-	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	saved, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
+	saved, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: decisionNow()})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return
 	}
 	if wrote {
-		s.decisionsChanged(ctx, todo, saved.CreatedAt)
+		s.decisionsChanged(ctx, todo, saved.TodoChangedAt())
 	}
 }

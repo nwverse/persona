@@ -719,7 +719,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 			if !a.ByDefault {
 				s.ownerDecided(id, row.ID, a.WhyOwner)
 			}
-			s.decisionsChanged(ctx, id, saved.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 		}
 	}
 	result := acceptSucceeded()

@@ -66,6 +66,17 @@ type TodoDecisionRow struct {
 	SupersedesID       string    `json:"supersedes_id"`
 	SupersededBy       string    `json:"superseded_by"`
 	CreatedAt          time.Time `json:"created_at"`
+	// TodoUpdatedAt is the to-do's updated_at once this row was written. Zero on a row that was only read.
+	TodoUpdatedAt time.Time `json:"-"`
+}
+
+// TodoChangedAt is the to-do's updated_at to announce once r was written. It can be later than CreatedAt
+// (decisionTodoStamp), and is CreatedAt when the store did not say.
+func (r TodoDecisionRow) TodoChangedAt() time.Time {
+	if r.TodoUpdatedAt.IsZero() {
+		return r.CreatedAt
+	}
+	return r.TodoUpdatedAt
 }
 
 // ListTodoDecisions returns a todo's decisions, oldest first: only those in effect, or all of them with all.
@@ -308,26 +319,26 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 }
 
 // InsertTodoDecisionTx writes a decision as part of the caller's transaction. It returns the row as recorded: its
-// CreatedAt is later than r's when r is an owner decision that waited for another one (afterOwnerDecisionsTx).
+// CreatedAt is later than r's when r is an owner decision that waited for another one (afterOwnerDecisionsTx), and its
+// TodoUpdatedAt is the to-do's new updated_at.
 func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (TodoDecisionRow, bool, error) {
 	return insertTodoDecisionTx(ctx, tx, r, afterOwnerDecisionsTx)
 }
 
 // CopyTodoDecisionTx is InsertTodoDecisionTx for a decision copied from another to-do. It keeps the time the owner made
 // it, so an old decision never becomes the latest one here.
-func CopyTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bool, error) {
-	_, inserted, err := insertTodoDecisionTx(ctx, tx, r, func(context.Context, pgx.Tx, TodoDecisionRow) (time.Time, error) {
+func CopyTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (TodoDecisionRow, bool, error) {
+	return insertTodoDecisionTx(ctx, tx, r, func(context.Context, pgx.Tx, TodoDecisionRow) (time.Time, error) {
 		return r.CreatedAt, nil
 	})
-	return inserted, err
 }
 
 func insertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow, recordedAt func(context.Context, pgx.Tx, TodoDecisionRow) (time.Time, error)) (TodoDecisionRow, bool, error) {
 	if r.Source == DecisionReported {
 		return r, false, errors.New("a report is written by ReportConcern")
 	}
-	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(&one)
+	var updatedAt time.Time
+	err := tx.QueryRow(ctx, `SELECT updated_at FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(&updatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, false, ErrTodoNotFound
 	}
@@ -347,17 +358,30 @@ func insertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow, rec
 	if err != nil || !inserted {
 		return r, false, err
 	}
-	if err := advanceTodoUpdatedAt(ctx, tx, r.TodoID, recorded.CreatedAt); err != nil {
+	if recorded.TodoUpdatedAt, err = advanceTodoUpdatedAt(ctx, tx, r.TodoID, updatedAt, recorded.CreatedAt); err != nil {
 		return r, false, err
 	}
 	return recorded, true, nil
 }
 
-// advanceTodoUpdatedAt moves a to-do's updated_at to at, never back: a decision that waited for the to-do lock can be
+// advanceTodoUpdatedAt moves a to-do's updated_at on from cur for a decision written at at, and returns the new one. The
+// caller read cur under the to-do lock.
+func advanceTodoUpdatedAt(ctx context.Context, tx pgx.Tx, todoID string, cur, at time.Time) (time.Time, error) {
+	stamp := decisionTodoStamp(at, cur)
+	_, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, todoID, stamp)
+	return stamp, err
+}
+
+// decisionTodoStamp is the updated_at that a decision written at at gives a to-do whose updated_at is cur. Apps reload a
+// to-do's decisions only when its updated_at moves, and iOS and JavaScript read it to the millisecond. So it is at when
+// that is in a later millisecond than cur, else the start of the next one: a decision that waited for the to-do lock can be
 // older than the edit it waited for.
-func advanceTodoUpdatedAt(ctx context.Context, tx pgx.Tx, todoID string, at time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = GREATEST(updated_at, $2) WHERE id = $1`, todoID, at)
-	return err
+func decisionTodoStamp(at, cur time.Time) time.Time {
+	stamp := at.UTC().Truncate(time.Microsecond)
+	if next := cur.UTC().Truncate(time.Millisecond).Add(time.Millisecond); !cur.IsZero() && stamp.Before(next) {
+		return next
+	}
+	return stamp
 }
 
 // afterOwnerDecisionsTx returns when r is recorded. Writers read their clock before they wait for the to-do lock, so an
@@ -455,8 +479,7 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 				return err
 			}
 		} else {
-			cur.UpdatedAt = at
-			if _, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, cur.ID, at); err != nil {
+			if cur.UpdatedAt, err = advanceTodoUpdatedAt(ctx, tx, cur.ID, cur.UpdatedAt, at); err != nil {
 				return err
 			}
 		}
@@ -467,14 +490,6 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 		return nil, false, err
 	}
 	return row, closed, nil
-}
-
-func monotonicSupersedeStamp(at, curUpdatedAt time.Time) time.Time {
-	stamp := at.UTC().Truncate(time.Microsecond)
-	if curUpdated := curUpdatedAt.UTC().Truncate(time.Microsecond); !curUpdated.IsZero() && !stamp.After(curUpdated) {
-		return curUpdated.Add(time.Microsecond)
-	}
-	return stamp
 }
 
 // SetTodoDecisionSupersedes marks decision id of todoID as superseding the earlier decision supersedesID ("" clears
@@ -510,12 +525,8 @@ func (d *DB) SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersed
 		if _, err := tx.Exec(ctx, `UPDATE todo_decisions SET supersedes_id = NULLIF($2, '') WHERE id = $1`, id, supersedesID); err != nil {
 			return err
 		}
-		stamp := monotonicSupersedeStamp(at, cur.UpdatedAt)
-		if _, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, todoID, stamp); err != nil {
-			return err
-		}
-		updatedAt = stamp
-		return nil
+		updatedAt, err = advanceTodoUpdatedAt(ctx, tx, todoID, cur.UpdatedAt, at)
+		return err
 	})
 	if err != nil {
 		return nil, time.Time{}, err

@@ -394,7 +394,7 @@ func (s *Service) recordOutsideDecision(ctx context.Context, id string, a *accep
 	if saved, ok, err := s.insertDecision(ctx, st, row); err != nil {
 		s.logf("outside decision %s: record answer: %v", a.OutsideID, err)
 	} else if ok {
-		s.decisionsChanged(ctx, id, saved.CreatedAt)
+		s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 	}
 }
 

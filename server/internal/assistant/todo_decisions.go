@@ -100,7 +100,7 @@ func (s *Service) todoDecisionRoutes() {
 		func(ctx context.Context, row db.TodoDecisionRow) {
 			s.dbridge.Decision(ctx, decisionbridge.Created, row)
 			s.todoDecisionEvent(row)
-			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
+			s.decisionsChanged(ctx, row.TodoID, row.TodoChangedAt())
 		},
 		decisionErr,
 	))
@@ -144,7 +144,7 @@ func (s *Service) todoDecisionRoutes() {
 func (s *Service) saveTodoDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
 	row, inserted, err := s.insertDecision(ctx, st, row)
 	if err == nil && inserted {
-		s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
+		s.decisionsChanged(ctx, row.TodoID, row.TodoChangedAt())
 	}
 	return row, inserted, err
 }
@@ -285,7 +285,7 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 			return
 		}
 		if ok {
-			last = row.CreatedAt
+			last = row.TodoChangedAt()
 		}
 	}
 	if !last.IsZero() {
@@ -375,13 +375,13 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", fmt.Errorf("too many decisions: at most %d in %d minutes; note only the calls that change the work",
 			reportLimit, int(reportWindow.Minutes()))
 	}
-	if _, _, err := s.insertDecision(ctx, st, row); err != nil {
-		if errors.Is(err, db.ErrDecisionSupersede) {
-			return "", errors.New("supersedes_id must be an earlier decision of this todo (see todo_decisions)")
-		}
+	row, _, err := s.insertDecision(ctx, st, row)
+	if errors.Is(err, db.ErrDecisionSupersede) {
+		return "", errors.New("supersedes_id must be an earlier decision of this todo (see todo_decisions)")
+	} else if err != nil {
 		return "", err
 	}
-	s.decisionsChanged(ctx, t.ID, row.CreatedAt)
+	s.decisionsChanged(ctx, t.ID, row.TodoChangedAt())
 	s.logf("todo %s: %s noted decision %s", t.ID, short(session), row.ID)
 	return fmt.Sprintf("Noted on todo %s as decision %s (yours, not the user's: it shows as noted by an agent).", t.ID, row.ID), nil
 }

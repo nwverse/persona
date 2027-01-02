@@ -259,13 +259,12 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 			func() {
 				if st := s.todoDB(); st != nil {
 					for _, c := range choices {
-						at := decisionNow()
 						// The hub's call at the deadline, not the owner's (an agent's source): not handed to askTodoDecided again.
-						if _, ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, Question: decisionText(c.Question),
-							Choice: decisionText(c.Choice), Reason: reason, Source: db.DecisionAgent, CreatedAt: at}); err != nil {
+						if saved, ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, Question: decisionText(c.Question),
+							Choice: decisionText(c.Choice), Reason: reason, Source: db.DecisionAgent, CreatedAt: decisionNow()}); err != nil {
 							s.logf("ask_user to-do %s: default decision: %v", id, err)
 						} else if ok {
-							s.decisionsChanged(ctx, id, at)
+							s.decisionsChanged(ctx, id, saved.TodoChangedAt())
 						}
 					}
 				}

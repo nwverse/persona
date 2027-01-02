@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestCommitTodoDecisionAnswer(t *testing.T) {
@@ -540,9 +542,10 @@ func TestIssueOwnerCancelIntentRejectsReviewedWithLeftoverStartError(t *testing.
 	}
 }
 
-func TestMonotonicSupersedeStamp(t *testing.T) {
+func TestDecisionTodoStamp(t *testing.T) {
 	base := time.Date(2026, 12, 29, 10, 0, 0, 123456789, time.UTC)
 	baseTrunc := base.Truncate(time.Microsecond)
+	next := base.Truncate(time.Millisecond).Add(time.Millisecond)
 	nonUTC := time.FixedZone("UTC+8", 8*3600)
 
 	cases := []struct {
@@ -551,45 +554,34 @@ func TestMonotonicSupersedeStamp(t *testing.T) {
 		curUpdatedAt time.Time
 		want         time.Time
 	}{
-		{
-			name:         "later_timestamp_truncated_to_utc_microsecond",
-			at:           base.Add(5 * time.Second).In(nonUTC),
-			curUpdatedAt: baseTrunc,
-			want:         baseTrunc.Add(5 * time.Second),
-		},
-		{
-			name:         "same_microsecond_clamps_plus_one_microsecond",
-			at:           baseTrunc.Add(999 * time.Nanosecond),
-			curUpdatedAt: baseTrunc,
-			want:         baseTrunc.Add(time.Microsecond),
-		},
-		{
-			name:         "earlier_timestamp_clamps_plus_one_microsecond",
-			at:           baseTrunc.Add(-2 * time.Minute),
-			curUpdatedAt: baseTrunc,
-			want:         baseTrunc.Add(time.Microsecond),
-		},
-		{
-			name:         "zero_input_with_existing_updated_at_clamps",
-			at:           time.Time{},
-			curUpdatedAt: baseTrunc,
-			want:         baseTrunc.Add(time.Microsecond),
-		},
-		{
-			name:         "zero_existing_updated_at_uses_input",
-			at:           base.In(nonUTC),
-			curUpdatedAt: time.Time{},
-			want:         baseTrunc,
-		},
+		{"later_timestamp_truncated_to_utc_microsecond", base.Add(5 * time.Second).In(nonUTC), baseTrunc, baseTrunc.Add(5 * time.Second)},
+		{"next_millisecond_is_late_enough", next, baseTrunc, next},
+		{"later_in_the_same_millisecond_takes_the_next", baseTrunc.Add(time.Microsecond), baseTrunc, next},
+		{"same_microsecond_takes_the_next_millisecond", baseTrunc.Add(999 * time.Nanosecond), baseTrunc, next},
+		{"earlier_timestamp_takes_the_next_millisecond", baseTrunc.Add(-2 * time.Minute), baseTrunc, next},
+		{"whole_millisecond_still_moves", next, next, next.Add(time.Millisecond)},
+		{"zero_input_with_existing_updated_at", time.Time{}, baseTrunc, next},
+		{"zero_existing_updated_at_uses_input", base.In(nonUTC), time.Time{}, baseTrunc},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := monotonicSupersedeStamp(tc.at, tc.curUpdatedAt)
+			got := decisionTodoStamp(tc.at, tc.curUpdatedAt)
 			if !got.Equal(tc.want) || got.Location() != time.UTC {
-				t.Fatalf("monotonicSupersedeStamp(%v, %v) = %v (%s), want %v (UTC)", tc.at, tc.curUpdatedAt, got, got.Location(), tc.want)
+				t.Fatalf("decisionTodoStamp(%v, %v) = %v (%s), want %v (UTC)", tc.at, tc.curUpdatedAt, got, got.Location(), tc.want)
 			}
 		})
 	}
+	// Whatever the two clocks say, an app that reads milliseconds sees the to-do move, and Postgres keeps the stamp as it is.
+	t.Run("always_visible", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			cur := base.Add(time.Duration(rapid.Int64Range(-3e6, 3e6).Draw(rt, "cur")))
+			at := base.Add(time.Duration(rapid.Int64Range(-3e6, 3e6).Draw(rt, "at")))
+			got := decisionTodoStamp(at, cur)
+			if got.UnixMilli() <= cur.UnixMilli() || got.Before(at.Truncate(time.Microsecond)) || !got.Equal(got.Truncate(time.Microsecond)) {
+				rt.Fatalf("decisionTodoStamp(%v, %v) = %v", at, cur, got)
+			}
+		})
+	})
 }
 
 func TestSetTodoDecisionSupersedesReturnsPersistedUpdatedAt(t *testing.T) {
@@ -623,12 +615,12 @@ func TestSetTodoDecisionSupersedesReturnsPersistedUpdatedAt(t *testing.T) {
 		t.Fatalf("forward persisted updated_at = %v (err=%v), want %v", row1, err, updatedAt)
 	}
 
-	// 2. Same-microsecond input: clamped to prev + 1us and returned identically.
+	// 2. Same-microsecond input: moved to the next millisecond and returned identically.
 	got2, updatedAt2, err := d.SetTodoDecisionSupersedes(ctx, todoID, "dec_2", "", want1)
 	if err != nil || got2.SupersedesID != "" {
 		t.Fatalf("same-microsecond clear: got=%+v err=%v", got2, err)
 	}
-	want2 := want1.Add(time.Microsecond)
+	want2 := want1.Truncate(time.Millisecond).Add(time.Millisecond)
 	if !updatedAt2.Equal(want2) {
 		t.Fatalf("same-microsecond returned updatedAt = %v, want %v", updatedAt2, want2)
 	}
@@ -637,12 +629,12 @@ func TestSetTodoDecisionSupersedesReturnsPersistedUpdatedAt(t *testing.T) {
 		t.Fatalf("same-microsecond persisted updated_at = %v (err=%v), want %v", row2, err, updatedAt2)
 	}
 
-	// 3. Rolled-back timestamp (< prev): clamped to prev + 1us and returned identically.
+	// 3. Rolled-back timestamp (< prev): moved to the next millisecond and returned identically.
 	got3, updatedAt3, err := d.SetTodoDecisionSupersedes(ctx, todoID, "dec_2", "dec_1", base.Add(-time.Minute))
 	if err != nil || got3.SupersedesID != "dec_1" {
 		t.Fatalf("rollback supersede: got=%+v err=%v", got3, err)
 	}
-	want3 := want2.Add(time.Microsecond)
+	want3 := want2.Add(time.Millisecond)
 	if !updatedAt3.Equal(want3) {
 		t.Fatalf("rollback returned updatedAt = %v, want %v", updatedAt3, want3)
 	}

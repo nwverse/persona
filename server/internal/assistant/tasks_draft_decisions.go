@@ -154,7 +154,7 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 		}
 		card.Body = raw
 		s.broadcastFeedItem(ctx, card.Conversation, *card)
-		s.decisionsChanged(ctx, b.TodoID, recorded.CreatedAt)
+		s.decisionsChanged(ctx, b.TodoID, recorded.TodoChangedAt())
 		return *card, nil
 	}
 	if latest, err := s.feedItem(ctx, id); err == nil && latest != nil && latest.Kind == feedMessage {

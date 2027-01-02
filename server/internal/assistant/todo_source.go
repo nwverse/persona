@@ -636,7 +636,7 @@ func (s *Service) stopReportOf(ctx context.Context, messageID string, t Todo, to
 		case err != nil:
 			s.logf("todo %s: record don't report back: %v", t.ID, err)
 		case inserted:
-			s.decisionsChanged(ctx, t.ID, saved.CreatedAt)
+			s.decisionsChanged(ctx, t.ID, saved.TodoChangedAt())
 		}
 	}
 	say("source_noreply_done")

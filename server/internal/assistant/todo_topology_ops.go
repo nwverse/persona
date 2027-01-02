@@ -327,6 +327,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		}
 		return s.reviewInvestigationCloseErrorLocked(ctx, source, true, cancelChecked, cancelGone, staleChecked, staleGone)
 	}
+	var copiedAt time.Time // the target's updated_at with the source's decisions copied to it, zero if there are none
 	_, err := s.writeTodoTopology(ctx, []string{sourceID, targetID}, prepare, func(w *todoTopologyWrite) error {
 		if replay {
 			return nil
@@ -369,7 +370,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 			return err
 		}
 		if w.pg != nil {
-			if err := w.pg.CopyDecisions(ctx, sourceID, targetID, func() string { return "dec_" + randomHex(8) }); err != nil {
+			if copiedAt, err = w.pg.CopyDecisions(ctx, sourceID, targetID, func() string { return "dec_" + randomHex(8) }); err != nil {
 				return err
 			}
 		}
@@ -393,6 +394,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		return empty, err
 	}
 	if !replay {
+		s.decisionsChanged(ctx, targetID, copiedAt)
 		s.todoPushOver(sourceID)
 		s.onTodoWorkspaceReleased(ctx, source, false)
 	}

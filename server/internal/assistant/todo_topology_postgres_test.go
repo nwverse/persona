@@ -221,7 +221,7 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 				t.Fatalf("unexpected stored row: row=%+v", durable)
 			}
 			live, ok := e.s.todoNow(expected.todo.ID)
-			if !ok || (live.DoneAt != nil) != wantClosed || live.PartOf != expected.parent || live.Notes != durable.Notes {
+			if !ok || (live.DoneAt != nil) != wantClosed || live.PartOf != expected.parent || live.Notes != durable.Notes || merged && expected.todo.ID == target.ID && !live.UpdatedAt.Equal(durable.UpdatedAt) {
 				t.Fatalf("stored and live topology differ for %s: live=%+v durable=%+v", expected.todo.ID, live, durable)
 			}
 			if durable.Notes != expected.todo.Notes {
