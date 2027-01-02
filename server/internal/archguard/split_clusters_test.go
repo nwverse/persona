@@ -548,6 +548,17 @@ var movedClusters = []struct {
 		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
 		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
 	}},
+	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "devices/heldstore", []string{"held_operations"}, []string{
+		"HeldKindMessage", "HeldKindStart",
+		"HeldWaiting", "HeldSending", "HeldFailed",
+		"HeldUnclear", "HeldRefused", "HeldExpired", "HeldUnconfirmed", "HeldSignedOut",
+		"HeldOperation",
+		"HoldOperation", "HeldOperationOf", "HeldOperations", "RecoverHeldOperations",
+		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
+		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
+	}},
 	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
 	// onto db.Executor / db.NewExecutor(d).
 	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{

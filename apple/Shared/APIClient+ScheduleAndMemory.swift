@@ -174,9 +174,13 @@ nonisolated extension APIClient {
             }
         }
     }
-    struct TasksBody: Decodable { var tasks: [ScheduledTask] }
+    struct TasksBody: Decodable, Sendable { var tasks: [ScheduledTask] }
     struct TaskBody: Codable { var task: ScheduledTask }
-    func scheduledTasks() async throws -> [ScheduledTask] { try await get("/api/v1/assistant/tasks", as: TasksBody.self).tasks }
+    /// Decoded off the main actor: a long list has several dates a task, which took the main thread longer than anything
+    /// else the app decoded there.
+    func scheduledTasks() async throws -> [ScheduledTask] {
+        try await getDecodedOffMain("/api/v1/assistant/tasks", as: TasksBody.self).tasks
+    }
     /// Creates `t` (no id yet) or saves the user's changes to it; returns it as the hub has it.
     func saveTask(_ t: ScheduledTask, includesModelSettings: Bool = true) async throws -> ScheduledTask {
         var t = t
