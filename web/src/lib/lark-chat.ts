@@ -5,7 +5,7 @@
 import { api, ApiError, credentialOwner, enc, getToken, onCredentialChange } from "./api";
 import { BASE } from "./base";
 import { storedCredentials } from "./compatibility";
-import { credentialEpoch } from "./credential-epoch";
+import { credentialEpoch, unsharedCredentialEpoch } from "./credential-epoch";
 import { fingerprint } from "./feed-cache";
 import { safeWebURL } from "./format";
 import { safeApiPath } from "./safe-media-url";
@@ -439,7 +439,7 @@ function fullStore(): Storage | undefined {
   }
 }
 
-function readPersistedDraftScope(): { base: string; hasPersisted: boolean; hasToken: boolean; hub: string } {
+function readPersistedDraftScope(): { base: string; hasPersisted: boolean; hasToken: boolean; hub: string; unshared: boolean } {
   let token = "";
   let deviceId = "";
   let epoch = "";
@@ -458,6 +458,7 @@ function readPersistedDraftScope(): { base: string; hasPersisted: boolean; hasTo
     hasPersisted,
     hasToken: Boolean(token),
     hub,
+    unshared: unsharedCredentialEpoch(token, deviceId, epoch),
   };
 }
 
@@ -471,10 +472,33 @@ let trackedDraftBase: string | null = null;
 let trackedDraftHasToken = false;
 const departedDraftScopes = new Set<string>();
 const retiredDraftScopes = new Map<string, number>();
+interface MigratedPendingEntry {
+  sourceKey: string;
+  scope: string;
+  snapshot: string;
+}
+const migratedFromPending = new Map<string, MigratedPendingEntry>();
+let reconciledPendingScope: string | null = null;
 
 function effectiveDraftScope(base: string): string {
   const retired = retiredDraftScopes.get(base);
   return retired ? fingerprint(JSON.stringify(["cred-retired", base, retired])) : base;
+}
+
+function hasPersistedDraftsForScope(scope: string, s: Storage | undefined = fullStore()): boolean {
+  if (!s || !scope) return false;
+  const prefix = `${DRAFT_V2_PREFIX}${scope}:`;
+  try {
+    if (typeof s.length !== "number" || typeof s.key !== "function") return true;
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k && k.startsWith(prefix)) return true;
+    }
+    return false;
+  } catch {
+    // Blocked or unreadable storage: assume stale drafts may exist and retire defensively.
+    return true;
+  }
 }
 
 function purgeDraftsForScope(scope: string, s: Storage | undefined = fullStore()): void {
@@ -498,18 +522,23 @@ function retireDraftScope(base: string): void {
   purgeDraftsForScope(base);
   if (active !== base) purgeDraftsForScope(active);
   retiredDraftScopes.set(base, (retiredDraftScopes.get(base) ?? 0) + 1);
+  migratedFromPending.clear();
+  reconciledPendingScope = null;
 }
 
 function noteDraftCredentialChange(nextOwner: string): void {
-  const { base, hasPersisted, hasToken } = readPersistedDraftScope();
+  const { base, hasPersisted, hasToken, unshared } = readPersistedDraftScope();
+  migratedFromPending.clear();
+  reconciledPendingScope = null;
   if (trackedDraftOwner === null) {
     trackedDraftOwner = nextOwner;
     trackedDraftBase = hasPersisted ? base : null;
     trackedDraftHasToken = hasToken;
-    // If credentialOwner() initialized before this module loaded and now advanced again with an unchanged
-    // persisted scope (same-token re-pair whose persona.credentialEpoch write failed), retire the old scope.
-    if (hasPersisted && hasToken && nextOwner !== "credential-1" && initialPersistedDraftBase !== null && base === initialPersistedDraftBase) {
+    // A local re-pair can fail to publish its epoch before the first owner notification here.
+    if (hasToken && unshared && base === initialPersistedDraftBase) {
       retireDraftScope(base);
+    } else if (initialPersistedDraftBase !== null && initialPersistedDraftBase !== base) {
+      departedDraftScopes.add(initialPersistedDraftBase);
     }
     return;
   }
@@ -522,7 +551,7 @@ function noteDraftCredentialChange(nextOwner: string): void {
       // even if persona.credentialEpoch fails to persist.
       departedDraftScopes.add(prevBase);
       retireDraftScope(prevBase);
-    } else if (hasPersisted && base === prevBase) {
+    } else if (hasToken && unshared && base === prevBase) {
       // Credential owner advanced while persisted scope stayed identical (same-token re-pair with failed
       // persona.credentialEpoch write): purge persisted drafts and bump the in-memory generation so an
       // unmounting composer cannot write old drafts back under the retired key.
@@ -544,7 +573,7 @@ onCredentialChange(noteDraftCredentialChange);
 /** Non-secret fingerprint of the active credential partition so drafts survive reloads for the same sign-in
  *  while staying isolated across account switches, re-pairs, and signed-out or cookie-only sessions. */
 function draftCredentialScope(): string {
-  const { base, hasPersisted, hasToken, hub } = readPersistedDraftScope();
+  const { base, hasPersisted, hasToken, hub, unshared } = readPersistedDraftScope();
   if (trackedDraftOwner === null) {
     try {
       const owner = typeof credentialOwner === "function" ? credentialOwner() : "";
@@ -552,6 +581,10 @@ function draftCredentialScope(): string {
         trackedDraftOwner = owner;
         trackedDraftBase = hasPersisted ? base : null;
         trackedDraftHasToken = hasToken;
+        // Only a local pairing with an unshared epoch can leave this persisted partition stale.
+        if (hasToken && unshared && hasPersistedDraftsForScope(base)) {
+          retireDraftScope(base);
+        }
       }
     } catch {
       // Minimal test environment.
@@ -597,50 +630,18 @@ function pendingDraftRemainder(key: string, scope: string): string | null {
   return key.startsWith(prefix) ? key.slice(prefix.length) : null;
 }
 
-function migratePendingDrafts(settledManager: string, s: Storage | undefined = fullStore()): void {
-  const targetManager = settledManager.trim();
-  if (!s || !targetManager) return;
-  const currentScope = draftCredentialScope();
-  const prefix = `${DRAFT_V2_PREFIX}${currentScope}:${PENDING_MANAGER_PREFIX}`;
-  const targetPrefix = `${DRAFT_V2_PREFIX}${currentScope}:m:${encodeURIComponent(targetManager)}:`;
-  try {
-    const pendingKeys: string[] = [];
-    for (let i = 0; i < s.length; i++) {
-      const k = s.key(i);
-      if (k && k.startsWith(prefix)) pendingKeys.push(k);
-    }
-    for (const k of pendingKeys) {
-      const pending = loadDraft(k, s);
-      s.removeItem(k);
-      if (isEmptyDraft(pending)) continue;
-      const targetKey = `${targetPrefix}${k.slice(prefix.length)}`;
-      if (isEmptyDraft(loadDraft(targetKey, s))) {
-        s.setItem(targetKey, JSON.stringify({ text: pending.text, replyTo: pending.replyTo, mentions: pending.mentions?.length ? pending.mentions : undefined }));
-      }
-    }
-  } catch {
-    // Blocked or full storage: leave existing drafts untouched.
-  }
+function settledTargetRemainder(key: string, scope: string, settledManager: string): string | null {
+  const prefix = `${DRAFT_V2_PREFIX}${scope}:m:${encodeURIComponent(settledManager)}:`;
+  return key.startsWith(prefix) ? key.slice(prefix.length) : null;
 }
 
-onDefaultManager(() => {
-  const settled = currentKnownDefault();
-  if (settled) migratePendingDrafts(settled);
-});
-
-/** One draft per credential partition, resolved assistant manager (or non-colliding pending default), Feishu account, and chat. */
-export const draftKey = (feed: string, ol?: number, manager?: string) =>
-  `${DRAFT_V2_PREFIX}${draftCredentialScope()}:${draftManagerSegment(manager)}:${ol ?? 0}:${encodeURIComponent(feed)}`;
-
-export function isEmptyDraft(d: LarkDraft): boolean {
-  return !d.text.trim() && !d.replyTo;
+function serializeDraft(d: LarkDraft): string {
+  return JSON.stringify({ text: d.text, replyTo: d.replyTo, mentions: d.mentions?.length ? d.mentions : undefined });
 }
 
-export function loadDraft(key: string, s: DraftStore | undefined = store()): LarkDraft {
-  const keyCred = draftKeyCredential(key);
-  if (keyCred !== null && keyCred !== draftCredentialScope()) return { text: "" };
+function parseDraft(raw: string | null): LarkDraft {
   try {
-    const v = JSON.parse(s?.getItem(key) ?? "null") as LarkDraft | null;
+    const v = JSON.parse(raw ?? "null") as LarkDraft | null;
     if (!v || typeof v.text !== "string") return { text: "" };
     return { text: v.text, replyTo: v.replyTo?.id ? v.replyTo : undefined, mentions: Array.isArray(v.mentions) ? v.mentions : undefined };
   } catch {
@@ -648,33 +649,234 @@ export function loadDraft(key: string, s: DraftStore | undefined = store()): Lar
   }
 }
 
+function readStoredDraft(key: string, s: DraftStore | undefined): LarkDraft {
+  try {
+    return parseDraft(s?.getItem(key) ?? null);
+  } catch {
+    return { text: "" };
+  }
+}
+
+function pendingMigration(targetKey: string, pendingKey: string, currentScope: string): MigratedPendingEntry | undefined {
+  const entry = migratedFromPending.get(targetKey);
+  return entry?.sourceKey === pendingKey && entry.scope === currentScope ? entry : undefined;
+}
+
+function isFreshlyMigratedTarget(targetKey: string, pendingKey: string, currentScope: string, s: DraftStore | undefined): boolean {
+  const entry = pendingMigration(targetKey, pendingKey, currentScope);
+  if (!entry) return false;
+  try {
+    return s?.getItem(targetKey) === entry.snapshot;
+  } catch {
+    return false;
+  }
+}
+
+function migrateSinglePendingDraft(pendingKey: string, targetKey: string, currentScope: string, s: DraftStore | undefined): boolean {
+  if (!s) return false;
+  let rawPending: string | null;
+  try {
+    rawPending = s.getItem(pendingKey);
+  } catch {
+    return false;
+  }
+  if (rawPending === null) return true;
+  const pending = parseDraft(rawPending);
+  if (isEmptyDraft(pending)) {
+    try {
+      s.removeItem(pendingKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let rawTarget: string | null;
+  try {
+    rawTarget = s.getItem(targetKey);
+  } catch {
+    return false;
+  }
+  const migration = pendingMigration(targetKey, pendingKey, currentScope);
+  const payload = serializeDraft(pending);
+  if (!isEmptyDraft(parseDraft(rawTarget)) && rawTarget !== migration?.snapshot) {
+    // If the target gained independent edits after a partial migration, keep both edits.
+    if (migration && payload !== migration.snapshot) return false;
+    // A genuine pre-existing target draft wins; remove the superseded pending entry.
+    try {
+      s.removeItem(pendingKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    // Write the target before removing the source so quota/blocked storage errors keep the pending copy recoverable.
+    if (rawTarget !== payload) s.setItem(targetKey, payload);
+  } catch {
+    return false;
+  }
+  migratedFromPending.set(targetKey, { sourceKey: pendingKey, scope: currentScope, snapshot: payload });
+  try {
+    s.removeItem(pendingKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function migratePendingDrafts(settledManager: string, s: Storage | undefined = fullStore()): boolean {
+  const targetManager = settledManager.trim();
+  if (!s || !targetManager) return false;
+  const currentScope = draftCredentialScope();
+  const prefix = `${DRAFT_V2_PREFIX}${currentScope}:${PENDING_MANAGER_PREFIX}`;
+  const targetPrefix = `${DRAFT_V2_PREFIX}${currentScope}:m:${encodeURIComponent(targetManager)}:`;
+  let pendingKeys: string[];
+  try {
+    if (typeof s.length !== "number" || typeof s.key !== "function") return false;
+    pendingKeys = [];
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k && k.startsWith(prefix)) pendingKeys.push(k);
+    }
+  } catch {
+    reconciledPendingScope = null;
+    return false;
+  }
+  let allMigrated = true;
+  for (const k of pendingKeys) {
+    const targetKey = `${targetPrefix}${k.slice(prefix.length)}`;
+    if (!migrateSinglePendingDraft(k, targetKey, currentScope, s)) {
+      allMigrated = false;
+    }
+  }
+  reconciledPendingScope = allMigrated ? `${currentScope}\0${targetManager}` : null;
+  return allMigrated;
+}
+
+function reconcilePendingDrafts(s: Storage | undefined = fullStore()): void {
+  const settled = currentKnownDefault();
+  if (!settled) return;
+  migratePendingDrafts(settled, s);
+}
+
+function ensurePendingDraftsReconciled(s: Storage | undefined = fullStore()): void {
+  const settled = currentKnownDefault();
+  if (!settled || !s) return;
+  const currentScope = draftCredentialScope();
+  if (reconciledPendingScope === `${currentScope}\0${settled}`) return;
+  migratePendingDrafts(settled, s);
+}
+
+onDefaultManager(() => {
+  reconciledPendingScope = null;
+  migratedFromPending.clear();
+  reconcilePendingDrafts();
+});
+
+// Reconcile any persisted pending drafts immediately when this lazy module loads after watchRoster() already settled.
+reconcilePendingDrafts();
+
+/** One draft per credential partition, resolved assistant manager (or non-colliding pending default), Feishu account, and chat. */
+export const draftKey = (feed: string, ol?: number, manager?: string) => {
+  const scope = draftCredentialScope();
+  ensurePendingDraftsReconciled();
+  return `${DRAFT_V2_PREFIX}${scope}:${draftManagerSegment(manager)}:${ol ?? 0}:${encodeURIComponent(feed)}`;
+};
+
+export function isEmptyDraft(d: LarkDraft): boolean {
+  return !d.text.trim() && !d.replyTo;
+}
+
+export function loadDraft(key: string, s: DraftStore | undefined = store()): LarkDraft {
+  const currentScope = draftCredentialScope();
+  const keyCred = draftKeyCredential(key);
+  if (keyCred !== null && keyCred !== currentScope) return { text: "" };
+  const defaultStore = fullStore();
+  if (s && s === defaultStore) ensurePendingDraftsReconciled(defaultStore);
+  const loaded = readStoredDraft(key, s);
+  const settled = currentKnownDefault();
+  const targetRest = settled && keyCred === currentScope ? settledTargetRemainder(key, currentScope, settled) : null;
+  if (targetRest !== null) {
+    const pendingKey = `${DRAFT_V2_PREFIX}${currentScope}:${PENDING_MANAGER_PREFIX}${targetRest}`;
+    if (!isEmptyDraft(loaded) && !isFreshlyMigratedTarget(key, pendingKey, currentScope, s)) return loaded;
+    const pending = readStoredDraft(pendingKey, s);
+    if (!isEmptyDraft(pending)) {
+      // A failed retry can leave the latest edits only in the pending copy.
+      return migrateSinglePendingDraft(pendingKey, key, currentScope, s) ? readStoredDraft(key, s) : pending;
+    }
+  }
+  return loaded;
+}
+
 /** Keeps the draft (an empty one removes it). */
 export function saveDraft(key: string, d: LarkDraft, s: DraftStore | undefined = store()) {
   const currentScope = draftCredentialScope();
   const keyCred = draftKeyCredential(key);
   if (keyCred !== null && keyCred !== currentScope) return;
+  const defaultStore = fullStore();
+  if (s && s === defaultStore) ensurePendingDraftsReconciled(defaultStore);
   const pendingRest = pendingDraftRemainder(key, currentScope);
   if (pendingRest !== null) {
     const settled = currentKnownDefault();
     if (settled) {
-      try { s?.removeItem(key); } catch { /* ignore */ }
-      if (!isEmptyDraft(d)) {
-        const targetKey = `${DRAFT_V2_PREFIX}${currentScope}:m:${encodeURIComponent(settled)}:${pendingRest}`;
-        if (isEmptyDraft(loadDraft(targetKey, s))) {
+      const targetKey = `${DRAFT_V2_PREFIX}${currentScope}:m:${encodeURIComponent(settled)}:${pendingRest}`;
+      const freshMigrated = isFreshlyMigratedTarget(targetKey, key, currentScope, s);
+      if (isEmptyDraft(d)) {
+        if (freshMigrated) {
           try {
-            s?.setItem(targetKey, JSON.stringify({ text: d.text, replyTo: d.replyTo, mentions: d.mentions?.length ? d.mentions : undefined }));
+            s?.removeItem(targetKey);
+            migratedFromPending.delete(targetKey);
           } catch {
-            // a full or blocked storage: the draft lives as long as the box
+            // blocked storage: leave consistent
           }
         }
+        try { s?.removeItem(key); } catch { /* ignore */ }
+        return;
       }
+      const targetEmpty = isEmptyDraft(readStoredDraft(targetKey, s));
+      if (targetEmpty || freshMigrated) {
+        const payload = serializeDraft(d);
+        try {
+          // Write the target before deleting the pending entry so a failed write never drops the only copy.
+          s?.setItem(targetKey, payload);
+          migratedFromPending.delete(targetKey);
+        } catch {
+          reconciledPendingScope = null;
+          try {
+            if (s?.getItem(key) !== payload) s?.setItem(key, payload);
+          } catch {
+            // keep any previously persisted pending copy untouched
+          }
+          return;
+        }
+        try { s?.removeItem(key); } catch { reconciledPendingScope = null; }
+        return;
+      }
+      // Genuine pre-existing target draft wins; remove the superseded pending entry.
+      try { s?.removeItem(key); } catch { reconciledPendingScope = null; }
       return;
     }
+    reconciledPendingScope = null;
   }
+  const settled = currentKnownDefault();
+  const targetRest = settled && keyCred === currentScope ? settledTargetRemainder(key, currentScope, settled) : null;
+  const lingeringPendingKey = targetRest !== null ? `${DRAFT_V2_PREFIX}${currentScope}:${PENDING_MANAGER_PREFIX}${targetRest}` : null;
+  const payload = isEmptyDraft(d) ? null : serializeDraft(d);
   try {
-    if (isEmptyDraft(d)) s?.removeItem(key);
-    else s?.setItem(key, JSON.stringify({ text: d.text, replyTo: d.replyTo, mentions: d.mentions?.length ? d.mentions : undefined }));
+    if (payload === null) s?.removeItem(key);
+    else s?.setItem(key, payload);
+    migratedFromPending.delete(key);
+    if (lingeringPendingKey) {
+      try { s?.removeItem(lingeringPendingKey); } catch { /* ignore */ }
+    }
   } catch {
-    // a full or blocked storage: the draft lives as long as the box
+    if (!s || !lingeringPendingKey || payload === null) return;
+    // Refresh an existing pending copy so reopening does not restore older text or quotes.
+    try {
+      const previous = s.getItem(lingeringPendingKey);
+      if (previous !== null && previous !== payload) s.setItem(lingeringPendingKey, payload);
+    } catch {
+      // Keep the last persisted copy if neither location is writable.
+    }
   }
 }
