@@ -164,11 +164,40 @@ type modelRelaySession struct {
 	mux      *streams.Mux
 	cancel   context.CancelFunc
 	closed   atomic.Bool
+	// terminalQueued is closed once streams.Mux has enqueued the terminal outbound frame (EventEOF or EventClose)
+	// onto machine.bulkNotes, or when the session is released without an active mux reader (e.g. dial barrier).
+	// Waiting on terminalQueued before machine.waitBulkNotes guarantees the terminal frame is already in bulkNotes
+	// before flushing, so trailing response/EOF bytes cannot be truncated by links.closeAll.
+	terminalQueued chan struct{}
+	terminalOnce   sync.Once
 	// shutdown begins graceful http.Server.Shutdown during manager drain so idle keep-alive streams close
 	// immediately while an in-flight HTTP/SSE request completes naturally and then closes with Connection: close.
 	mu          sync.Mutex
 	shutdown    func(context.Context) error
 	shutdownCtx context.Context
+}
+
+func (s *modelRelaySession) markTerminalQueued() {
+	if s == nil {
+		return
+	}
+	s.terminalOnce.Do(func() {
+		if s.terminalQueued != nil {
+			close(s.terminalQueued)
+		}
+	})
+}
+
+func (s *modelRelaySession) waitTerminalQueued(ctx context.Context) bool {
+	if s == nil || s.terminalQueued == nil {
+		return true
+	}
+	select {
+	case <-s.terminalQueued:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (s *modelRelaySession) setShutdown(fn func(context.Context) error) {
@@ -264,11 +293,12 @@ func (h *modelRelayHost) reserve(m *Machine, streamID, provider string, mux *str
 		return nil, nodeproto.ModelRelayCodeLimit, m.name() + " already has the maximum number of active model relay streams."
 	}
 	sess := &modelRelaySession{
-		machine:  m,
-		streamID: streamID,
-		provider: provider,
-		mux:      mux,
-		cancel:   cancel,
+		machine:        m,
+		streamID:       streamID,
+		provider:       provider,
+		mux:            mux,
+		cancel:         cancel,
+		terminalQueued: make(chan struct{}),
 	}
 	if len(h.active) == 0 {
 		h.idle = make(chan struct{})
@@ -338,32 +368,75 @@ func (d *Devices) modelRelayShutdownDrainBudget() time.Duration {
 //
 // Each active stream's per-stream http.Server is asked to Shutdown(ctx) concurrently so idle HTTP/1.1 keep-alive
 // connections close immediately and in-flight HTTP/SSE responses finish cleanly with Connection: close rather than
-// lingering on an idle keep-alive socket until the drain budget expires. Once active streams drain to zero, any
-// machines that hosted them flush their queued bulk stream notes so trailing response/EOF frames reach the node
-// before links.closeAll tears down the transport.
+// lingering on an idle keep-alive socket until the drain budget expires.
+//
+// Terminal frame delivery is synchronized per machine independently of global drain: as soon as every session on a
+// machine has enqueued its terminal mux frame (stream.eof or stream.close), that machine flushes its bulk note queue
+// so completed responses are written to the node even if another stream on another machine hits the drain deadline.
+// On drain deadline expiry, any machine that had at least one completed session also receives a bounded flush of
+// already-enqueued bulk notes before links.closeAll tears down the transport.
 func (d *Devices) modelRelayDrain(ctx context.Context) {
 	sessions := d.modelRelay.snapshotFor(nil)
 	if len(sessions) == 0 {
 		return
 	}
-	machines := make(map[*Machine]struct{}, len(sessions))
+	byMachine := make(map[*Machine][]*modelRelaySession)
 	for _, sess := range sessions {
 		if sess.machine != nil {
-			machines[sess.machine] = struct{}{}
+			byMachine[sess.machine] = append(byMachine[sess.machine], sess)
 		}
 		go sess.beginShutdown(ctx)
 	}
-	if d.modelRelay.drain(ctx) == nil {
-		for m := range machines {
-			wait := time.Second
-			if dl, ok := ctx.Deadline(); ok {
-				wait = min(wait, time.Until(dl))
-			}
-			if wait > 0 {
-				m.waitBulkNotes(wait)
+
+	const postDeadlineFlushCap = 100 * time.Millisecond
+	flushMachine := func(m *Machine) {
+		wait := time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > 0 {
+				wait = min(wait, rem)
+			} else {
+				wait = postDeadlineFlushCap
 			}
 		}
+		if wait > 0 {
+			m.waitBulkNotes(wait)
+		}
 	}
+
+	var flushWG sync.WaitGroup
+	for m, ms := range byMachine {
+		flushWG.Add(1)
+		go func(m *Machine, ms []*modelRelaySession) {
+			defer flushWG.Done()
+			allTerminal := true
+			for _, sess := range ms {
+				if !sess.waitTerminalQueued(ctx) {
+					allTerminal = false
+					break
+				}
+			}
+			if allTerminal {
+				flushMachine(m)
+				return
+			}
+			// Partial completion on this machine: if at least one session enqueued its terminal frame before ctx
+			// expired, flush already-queued bulk notes briefly so that completed stream's tail is not lost.
+			anyCompleted := false
+			for _, sess := range ms {
+				select {
+				case <-sess.terminalQueued:
+					anyCompleted = true
+				default:
+				}
+			}
+			if anyCompleted {
+				m.waitBulkNotes(postDeadlineFlushCap)
+			}
+		}(m, ms)
+	}
+
+	_ = d.modelRelay.drain(ctx)
+	flushWG.Wait()
 }
 
 func (h *modelRelayHost) lookup(m *Machine, streamID string) *modelRelaySession {
@@ -398,6 +471,7 @@ func (h *modelRelayHost) closeSession(sess *modelRelaySession, reason string) {
 		}
 		sess.mux.CloseAll()
 	}
+	sess.markTerminalQueued()
 }
 
 func (d *Devices) modelRelayCutMachine(m *Machine, reason string) {
@@ -546,12 +620,18 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 
 	// Each stream gets a tiny dedicated streams.Mux bound to m.queueNote so stream.ack stays on the control lane while
 	// stream.data/eof/close stay ordered on the bulk lane, matching net_bridge.go without blocking the RPC read loop.
+	var sessPtr atomic.Pointer[modelRelaySession]
 	mux := streams.New(func(event string, payload any) error {
 		raw, merr := json.Marshal(payload)
 		if merr != nil {
 			return merr
 		}
 		m.queueNote(event, raw)
+		if event == streams.EventEOF || event == streams.EventClose {
+			if s := sessPtr.Load(); s != nil {
+				s.markTerminalQueued()
+			}
+		}
 		return nil
 	})
 	if err := mux.Open(streamID); err != nil {
@@ -565,6 +645,7 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		mux.CloseAll()
 		return refuse(limCode, limMsg)
 	}
+	sessPtr.Store(sess)
 
 	// Register-then-check barrier (mirroring conn.go trackConn): if the machine disconnected, switched peers, was revoked,
 	// or the manager started stopping while ModelRelayResolve/transport setup ran, modelRelayCutMachine/CutAll may have
@@ -666,7 +747,12 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 
 	trackedMuxSide := &modelRelayTrackedConn{
 		HalfCloseConn: muxSide,
-		onClose:       closeRelay,
+		onClose: func() {
+			// When streams.Mux finishes closing muxSide (including peer-initiated abort/close without an outbound
+			// EventEOF/EventClose), ensure drain waiters are never left blocked on terminalQueued.
+			sess.markTerminalQueued()
+			closeRelay()
+		},
 	}
 	mux.StartHalfClose(streamID, trackedMuxSide, true)
 

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -553,4 +555,221 @@ func TestResidentReloadPrepareWithoutModelRelayUnchanged(t *testing.T) {
 	} else {
 		reload.Resume()
 	}
+}
+
+// Property test (#53367, REVIEW.md / server/REVIEW.md): verifies ResidentReload + ModelRelayProxy drain protocol
+// across randomized sequences of Freeze(onlyIdle), Prepare(cancel / grace expiry / natural drain), Resume, and
+// concurrent probe requests.
+func TestResidentReloadModelRelayProtocolRapid(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/hold" {
+			flusher := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "open\n")
+			flusher.Flush()
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	defer proxy.Close()
+	bindReloadModelRelayProxy(t, proxy, upstream)
+	routeURL := proxy.RouteURL("rapid_gw")
+
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   3 * time.Second,
+	}
+
+	probe := func() (int, string, error) {
+		resp, err := client.Get(routeURL + "/v1/probe")
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, resp.Header.Get("Retry-After"), nil
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		reload := &node.ResidentReload{}
+		reload.SetModelRelay(proxy)
+		reload.Resume()
+
+		var activeCancels []context.CancelFunc
+		var activeWG sync.WaitGroup
+		defer func() {
+			for _, c := range activeCancels {
+				c()
+			}
+			activeWG.Wait()
+			reload.Resume()
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.After(2 * time.Second)
+			for proxy.ActiveRequests() != 0 {
+				select {
+				case <-ticker.C:
+				case <-deadline:
+					rt.Fatalf("cleanup leaked ActiveRequests = %d", proxy.ActiveRequests())
+				}
+			}
+		}()
+
+		frozen := false
+		steps := rapid.IntRange(4, 12).Draw(rt, "steps")
+		for step := range steps {
+			op := rapid.SampledFrom([]string{
+				"start_stream",
+				"stop_stream",
+				"freeze_idle",
+				"resume",
+				"prepare_cancel",
+				"prepare_complete",
+			}).Draw(rt, fmt.Sprintf("op_%d", step))
+
+			switch op {
+			case "start_stream":
+				if frozen {
+					status, retryAfter, err := probe()
+					if err != nil {
+						rt.Fatalf("probe while frozen failed: %v", err)
+					}
+					if status != http.StatusServiceUnavailable || retryAfter != "2" {
+						rt.Fatalf("probe while frozen = (%d, %q), want (503, \"2\")", status, retryAfter)
+					}
+					continue
+				}
+				before := proxy.ActiveRequests()
+				reqCtx, reqCancel := context.WithCancel(context.Background())
+				started := make(chan struct{})
+				activeWG.Add(1)
+				go func() {
+					defer activeWG.Done()
+					req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, routeURL+"/v1/hold", nil)
+					if err != nil {
+						close(started)
+						return
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						close(started)
+						return
+					}
+					defer resp.Body.Close()
+					var one [1]byte
+					_, _ = resp.Body.Read(one[:])
+					close(started)
+					_, _ = io.Copy(io.Discard, resp.Body)
+				}()
+				<-started
+				activeCancels = append(activeCancels, reqCancel)
+				if got := proxy.ActiveRequests(); got != before+1 {
+					rt.Fatalf("ActiveRequests after start_stream = %d, want %d", got, before+1)
+				}
+
+			case "stop_stream":
+				if len(activeCancels) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(activeCancels)-1).Draw(rt, fmt.Sprintf("stop_%d", step))
+				cancel := activeCancels[idx]
+				activeCancels = append(activeCancels[:idx], activeCancels[idx+1:]...)
+				cancel()
+				ticker := time.NewTicker(5 * time.Millisecond)
+				deadline := time.After(2 * time.Second)
+				for proxy.ActiveRequests() != len(activeCancels) {
+					select {
+					case <-ticker.C:
+					case <-deadline:
+						ticker.Stop()
+						rt.Fatalf("ActiveRequests = %d, want %d", proxy.ActiveRequests(), len(activeCancels))
+					}
+				}
+				ticker.Stop()
+
+			case "freeze_idle":
+				got := reload.Freeze(true)
+				if len(activeCancels) > 0 {
+					if got {
+						rt.Fatal("Freeze(true) succeeded while streams were active")
+					}
+				} else {
+					if !got {
+						rt.Fatal("Freeze(true) failed while idle")
+					}
+					frozen = true
+				}
+
+			case "resume":
+				reload.Resume()
+				frozen = false
+				status, _, err := probe()
+				if err != nil {
+					rt.Fatalf("probe after Resume failed: %v", err)
+				}
+				if status != http.StatusOK {
+					rt.Fatalf("probe after Resume = %d, want 200", status)
+				}
+
+			case "prepare_cancel":
+				if len(activeCancels) == 0 {
+					continue
+				}
+				reload.SetGrace(0)
+				pctx, pcancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- reload.Prepare(pctx) }()
+				// Wait until Prepare has paused new admission, verify 503 + Retry-After: 2, then cancel.
+				ticker := time.NewTicker(5 * time.Millisecond)
+				deadline := time.After(2 * time.Second)
+				for {
+					status, retryAfter, err := probe()
+					if err == nil && status == http.StatusServiceUnavailable && retryAfter == "2" {
+						break
+					}
+					select {
+					case <-ticker.C:
+					case <-deadline:
+						ticker.Stop()
+						rt.Fatalf("Prepare did not pause admission; last probe = (%d, %q, %v)", status, retryAfter, err)
+					}
+				}
+				ticker.Stop()
+				pcancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					rt.Fatalf("canceled Prepare err = %v, want context.Canceled", err)
+				}
+				// Canceled Prepare must always Resume admission.
+				frozen = false
+				status, _, err := probe()
+				if err != nil || status != http.StatusOK {
+					rt.Fatalf("probe after canceled Prepare = (%d, %v), want (200, nil)", status, err)
+				}
+
+			case "prepare_complete":
+				if len(activeCancels) == 0 {
+					reload.SetGrace(time.Second)
+					if err := reload.Prepare(context.Background()); err != nil {
+						rt.Fatalf("idle Prepare failed: %v", err)
+					}
+				} else {
+					// Bounded grace: Prepare must pause admission immediately and return cleanly at expiry.
+					reload.SetGrace(30 * time.Millisecond)
+					if err := reload.Prepare(context.Background()); err != nil {
+						rt.Fatalf("grace-bounded Prepare failed: %v", err)
+					}
+				}
+				frozen = true
+				status, retryAfter, err := probe()
+				if err != nil || status != http.StatusServiceUnavailable || retryAfter != "2" {
+					rt.Fatalf("probe after completed Prepare = (%d, %q, %v), want (503, \"2\", nil)", status, retryAfter, err)
+				}
+			}
+		}
+	})
 }
