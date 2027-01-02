@@ -163,8 +163,9 @@ class FakeMergeGitHubClient:
 
     def create_issue_comment(self, pr_number: int, body: str) -> dict:
         self.created_comments.append((pr_number, body))
-        self.comments.append({"id": 100 + len(self.created_comments), "body": body})
-        return {"id": 100 + len(self.created_comments), "body": body}
+        comment = {"id": 100 + len(self.created_comments), "user": {"login": "github-actions[bot]"}, "body": body}
+        self.comments.append(comment)
+        return comment
 
     def update_branch(self, pr_number: int, expected_head_sha: str) -> dict:
         self.updated_branches.append((pr_number, expected_head_sha))
@@ -220,6 +221,7 @@ class FakeMaintenanceGitHubClient:
         comments_by_pr: dict[int, list[dict]] | None = None,
         review_comments_by_pr: dict[int, list[dict]] | None = None,
         reviews_by_pr: dict[int, list[dict]] | None = None,
+        timeline_by_pr: dict[int, list[dict]] | None = None,
         commits_by_sha: dict[str, dict] | None = None,
         branch_tip_sha: str = BASE_SHA,
     ):
@@ -230,6 +232,7 @@ class FakeMaintenanceGitHubClient:
         self.comments_by_pr = dict(comments_by_pr or {})
         self.review_comments_by_pr = dict(review_comments_by_pr or {})
         self.reviews_by_pr = dict(reviews_by_pr or {})
+        self.timeline_by_pr = dict(timeline_by_pr or {})
         self.commits_by_sha = dict(commits_by_sha or {})
         self.branch_tip_sha = branch_tip_sha
         self.check_runs_by_sha.setdefault(
@@ -276,6 +279,9 @@ class FakeMaintenanceGitHubClient:
     def list_reviews(self, pr_number: int) -> list[dict]:
         return list(self.reviews_by_pr.get(pr_number, []))
 
+    def list_issue_timeline_events(self, pr_number: int) -> list[dict]:
+        return list(self.timeline_by_pr.get(pr_number, []))
+
     def ensure_label(self, name: str, *, color: str = "cfd3d7", description: str = "") -> None:
         self.ensured_labels.append(name)
 
@@ -284,8 +290,9 @@ class FakeMaintenanceGitHubClient:
 
     def create_issue_comment(self, pr_number: int, body: str) -> dict:
         self.created_comments.append((pr_number, body))
-        self.comments_by_pr.setdefault(pr_number, []).append({"id": 1, "body": body})
-        return {"id": 1, "body": body}
+        comment = {"id": 1, "user": {"login": "github-actions[bot]"}, "body": body}
+        self.comments_by_pr.setdefault(pr_number, []).append(comment)
+        return comment
 
     def close_pull_request(self, pr_number: int) -> dict:
         self.closed_prs.append(pr_number)
@@ -1235,6 +1242,32 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertEqual(summary3["stale"]["closed"], [])
         self.assertEqual(summary3["stale"]["rechecked_active"], [45])
         self.assertEqual(gh3.closed_prs, [])
+
+        # Spoofed marker from an untrusted user must NOT suppress our stale/conflict notice.
+        self.assertFalse(
+            ai_review_merge.has_conflict_comment_for_head(
+                [{"user": {"login": "random-user"}, "body": ai_review_merge.conflict_marker(HEAD_SHA)}],
+                HEAD_SHA,
+            )
+        )
+        self.assertFalse(
+            pr_maintenance.has_stale_close_comment(
+                [{"user": {"login": "random-user"}, "body": pr_maintenance.STALE_CLOSE_MARKER}]
+            )
+        )
+
+        # Force-push timeline event with an old-date commit still counts as fresh progress across runs.
+        pr_force_pushed = make_pr(number=46, head_sha=HEAD_SHA, updated_at=old_ts)
+        pr_force_pushed["created_at"] = old_ts
+        gh4 = FakeMaintenanceGitHubClient(
+            open_prs=[pr_force_pushed],
+            commits_by_sha={HEAD_SHA: {"sha": HEAD_SHA, "commit": {"committer": {"date": old_ts}}}},
+            timeline_by_pr={46: [{"event": "head_ref_force_pushed", "created_at": fresh_ts}]},
+        )
+        summary4 = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh4)
+        self.assertEqual(summary4["stale"]["closed"], [])
+        self.assertEqual(summary4["stale"]["rechecked_active"], [46])
+        self.assertEqual(gh4.closed_prs, [])
 
     def test_main_ci_backfill_supplies_first_parent_base_and_comment_pagination_fails_closed(self):
         tip = "e" * 40

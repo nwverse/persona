@@ -35,6 +35,14 @@ CONFLICT_MARKER_PREFIX = "<!-- personaside-bot:conflict head="
 MA_MERGED_LABEL = "ma-merged"
 DEFAULT_SKIP_LABEL = ai_review.DEFAULT_SKIP_LABEL
 CHECK_RUN_NAME = ai_review.CHECK_RUN_NAME
+TRUSTED_AUTOMATION_LOGINS = frozenset(
+    {
+        "github-actions",
+        "github-actions[bot]",
+        "personaside-bot",
+        "personaside-bot[bot]",
+    }
+)
 REQUIRED_CHECK_DEFAULT = "CI required"
 LOCAL_GATE_CONTEXT = "persona/local-gate"
 LOCAL_GATE_WRITER_PERMISSIONS = frozenset({"write", "maintain", "admin"})
@@ -141,12 +149,19 @@ def conflict_marker(head_sha: str) -> str:
     return f"{CONFLICT_MARKER_PREFIX}{head_sha} -->"
 
 
+def is_trusted_automation_comment(comment: dict[str, Any]) -> bool:
+    """Return True only when the comment was authored by our trusted workflow/bot automation account."""
+    user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    login = str(user.get("login") or "").lower()
+    return login in TRUSTED_AUTOMATION_LOGINS
+
+
 def has_conflict_comment_for_head(comments: list[dict[str, Any]], head_sha: str) -> bool:
     marker = conflict_marker(head_sha)
     for comment in comments:
         if not isinstance(comment, dict):
             continue
-        if marker in str(comment.get("body") or ""):
+        if is_trusted_automation_comment(comment) and marker in str(comment.get("body") or ""):
             return True
     return False
 
@@ -852,11 +867,26 @@ def run_trusted_public_gates(
         elif repo_kind == "persona":
             failures.append("changed_ratchets script missing in trusted persona checkout")
 
-        # Trusted exact-merge gates matching scripts/hooks/merge-pr.sh (zero PR code execution:
-        # every script runs from the trusted default-branch checkout against fetched immutable objects;
-        # each script exits 0 immediately when no relevant files changed, and fails closed otherwise).
+        # Trusted exact-merge gates that execute ONLY trusted default-branch code (zero PR code
+        # execution on the privileged runner):
+        # - `merge_gofmt.py` reads .go blobs from Git objects and runs gofmt.
+        # - `voice_package_record.py` computes digests via git merge-tree/worktree without executing PR scripts.
+        # - `merge_assistant_root.py` checks out the trusted base before running the base's `TestAssistantRootMerge`
+        #   over copied `.go` files (zero PR code compilation).
+        # - `merge_wire_types.py` runs `go test ./internal/archguard/wirecount` inside the merged worktree;
+        #   if the PR modifies `server/internal/archguard/wirecount/**`, `server/go.mod`, or `server/go.sum`,
+        #   running it in the merged tree would compile PR-controlled Go code on the privileged runner, so we
+        #   skip running it directly in that case (fail-closed: deferring to manual merge / hosted `CI required`
+        #   on the unprivileged pull_request runner).
+        # - `merge_docs_checks.py` executes `scripts/test/test_doc_*.py` from the merged PR tree
+        #   (`merge_docs_checks.py:60`), so we NEVER execute it on the privileged merge runner; docs checks
+        #   are enforced by hosted `CI required` on the unprivileged `pull_request` runner.
+        pr_changed_paths = list_changed_files_from_git(root, base_sha, head_sha) or []
+        touches_wirecount_code = any(
+            p.startswith("server/internal/archguard/wirecount/") or p in ("server/go.mod", "server/go.sum")
+            for p in pr_changed_paths
+        )
         merge_gate_scripts = (
-            ("merge_docs_checks", root / "scripts" / "ci" / "merge_docs_checks.py"),
             ("merge_gofmt", root / "scripts" / "ci" / "merge_gofmt.py"),
             ("voice_package_record", root / "scripts" / "ci" / "voice_package_record.py"),
             ("merge_wire_types", root / "scripts" / "ci" / "merge_wire_types.py"),
@@ -864,6 +894,12 @@ def run_trusted_public_gates(
         )
         for gate_name, gate_script in merge_gate_scripts:
             if not gate_script.is_file():
+                continue
+            if gate_name == "merge_wire_types" and touches_wirecount_code:
+                failures.append(
+                    "merge_wire_types refused on privileged runner because PR modifies wirecount/go.mod; "
+                    "requires unprivileged CI / maintainer merge"
+                )
                 continue
             proc = run_cmd(
                 [

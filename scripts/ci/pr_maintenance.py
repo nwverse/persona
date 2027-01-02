@@ -150,12 +150,15 @@ def latest_substantive_activity(
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
     review_comments: list[dict[str, Any]] = (),
+    timeline_events: list[dict[str, Any]] = (),
     head_commit_at: datetime | None = None,
 ) -> datetime | None:
-    """Compute latest substantive progress timestamp (commits, reviews, non-stale-notice comments & inline replies).
+    """Compute latest substantive progress timestamp (commits, pushes, reviews, non-stale-notice comments & replies).
 
     Uses comment `created_at` (not `updated_at`) so editing an old comment or changing a label
     does not reset the seven-day substantive-progress clock (`docs/operations/collaboration.md` Rule 6).
+    Includes `head_ref_force_pushed` timeline events so resetting/force-pushing an older commit still
+    counts as new progress based on the push time rather than the commit's historical committer date.
     """
     timestamps: list[datetime] = []
     created = parse_iso8601(str(pr.get("created_at") or ""))
@@ -167,7 +170,7 @@ def latest_substantive_activity(
         if not isinstance(comment, dict):
             continue
         body = str(comment.get("body") or "")
-        if STALE_CLOSE_MARKER in body:
+        if ai_review_merge.is_trusted_automation_comment(comment) and STALE_CLOSE_MARKER in body:
             continue
         ts = parse_iso8601(str(comment.get("created_at") or ""))
         if ts is not None:
@@ -176,7 +179,7 @@ def latest_substantive_activity(
         if not isinstance(rcomment, dict):
             continue
         body = str(rcomment.get("body") or "")
-        if STALE_CLOSE_MARKER in body:
+        if ai_review_merge.is_trusted_automation_comment(rcomment) and STALE_CLOSE_MARKER in body:
             continue
         ts = parse_iso8601(str(rcomment.get("created_at") or ""))
         if ts is not None:
@@ -187,6 +190,14 @@ def latest_substantive_activity(
         ts = parse_iso8601(str(review.get("submitted_at") or ""))
         if ts is not None:
             timestamps.append(ts)
+    for event in timeline_events:
+        if not isinstance(event, dict):
+            continue
+        etype = str(event.get("event") or "").lower()
+        if etype in ("head_ref_force_pushed", "reopened", "ready_for_review"):
+            ts = parse_iso8601(str(event.get("created_at") or ""))
+            if ts is not None:
+                timestamps.append(ts)
     if not timestamps:
         return parse_iso8601(str(pr.get("updated_at") or ""))
     return max(timestamps)
@@ -295,6 +306,31 @@ class GitHubMaintenanceClient(ai_review_merge.GitHubMergeClient):
                 return out
         return out
 
+    def list_issue_timeline_events(self, pr_number: int, *, max_pages: int = 10) -> list[dict[str, Any]]:
+        """List PR/issue timeline events (including `head_ref_force_pushed` / `committed`) fail-closed."""
+        out: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.rest(
+                "GET",
+                f"repos/{self.repo}/issues/{pr_number}/timeline?per_page=100&page={page}",
+            )
+            if not isinstance(batch, list):
+                raise MaintenanceError(f"Unexpected timeline response type on page {page}")
+            if not batch:
+                return out
+            out.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                return out
+        probe = self.rest(
+            "GET",
+            f"repos/{self.repo}/issues/{pr_number}/timeline?per_page=1&page={max_pages * 100 + 1}",
+        )
+        if isinstance(probe, list) and probe:
+            raise MaintenanceError(
+                f"PR #{pr_number} timeline events exceed pagination limit ({max_pages * 100}); failing closed"
+            )
+        return out
+
     def close_pull_request(self, pr_number: int) -> dict[str, Any]:
         return self.rest("PATCH", f"repos/{self.repo}/pulls/{pr_number}", body={"state": "closed"})
 
@@ -308,7 +344,11 @@ class GitHubMaintenanceClient(ai_review_merge.GitHubMergeClient):
 
 def has_stale_close_comment(comments: list[dict[str, Any]]) -> bool:
     for comment in comments:
-        if isinstance(comment, dict) and STALE_CLOSE_MARKER in str(comment.get("body") or ""):
+        if (
+            isinstance(comment, dict)
+            and ai_review_merge.is_trusted_automation_comment(comment)
+            and STALE_CLOSE_MARKER in str(comment.get("body") or "")
+        ):
             return True
     return False
 
@@ -363,12 +403,14 @@ def run_stale_cleanup(
         comments = gh.list_issue_comments(pr_number)
         reviews = gh.list_reviews(pr_number)
         review_comments = gh.list_review_comments(pr_number)
+        timeline_events = gh.list_issue_timeline_events(pr_number)
         head_commit_at = _read_head_commit_timestamp(gh, live_pr)
         activity_at = latest_substantive_activity(
             live_pr,
             comments=comments,
             reviews=reviews,
             review_comments=review_comments,
+            timeline_events=timeline_events,
             head_commit_at=head_commit_at,
         )
         still_stale, reason = is_pr_stale(
