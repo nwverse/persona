@@ -40,6 +40,13 @@ func (c *Card) unrouteLocked() proto.Interaction {
 	return c.ix
 }
 
+// showLocked puts a held card in the user's list and leaves it on its way: its supervisor may still answer it or pass
+// it up, and no clock runs on it any more (advanceLocked).
+func (c *Card) showLocked(level string) proto.Interaction {
+	c.ix.Delegating, c.ix.PushLevel = false, level
+	return c.ix
+}
+
 func (c *Card) releaseUndecidedLocked(lang i18n.Lang, reasonKey string) proto.Interaction {
 	if cardpolicy.InternalQuestion(c.ix) && (c.ix.Delegate == nil || c.ix.Delegate.Reason == "") {
 		c.ix.Delegate = cardpolicy.WithOwnerReason(c.ix.Delegate, i18n.T(lang, reasonKey))
@@ -71,7 +78,7 @@ func (b *Book) RouteAsk(ix proto.Interaction, todo string, l Ladder, now time.Ti
 }
 
 // RouteRestored puts ix, read back after a restart, with its supervisor again. A question may have rung the user
-// before the restart; an approval rings when its time is up.
+// before the restart; an approval rings when its time is up. One the user already had in the app in silence stays there.
 func (b *Book) RouteRestored(ix proto.Interaction, todo string, l Ladder, now time.Time) (proto.Interaction, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -79,7 +86,11 @@ func (b *Book) RouteRestored(ix proto.Interaction, todo string, l Ladder, now ti
 	if c == nil {
 		return proto.Interaction{}, false
 	}
-	return c.holdLocked(cardroute.Restored(todo, l.home, l.machines, l.rungs, ix.Kind == proto.IxQuestion, now)), true
+	c.holdLocked(cardroute.Restored(todo, l.home, l.machines, l.rungs, ix.Kind == proto.IxQuestion, now))
+	if esc, ok := b.escalations.cards[ix.ID]; ok && esc.inApp && now.Sub(esc.at) <= escalatedFor {
+		return c.showLocked(esc.level), true
+	}
+	return c.ix, true
 }
 
 // RouteChain puts ix on the custody chain of the agent that raised it; tasks are the A2A tasks its agent rungs are
@@ -225,14 +236,20 @@ type ownerCheck struct {
 	parked    bool
 	card      *Card
 	route     *cardroute.Route
-	at        string
+	At        string // the conversation it is parked with
 	step      int
 	held      time.Time
 	reminders int
 }
 
-// OwnerCheck is a card past its last rung that may be the owner's alone: KeepParked keeps it when it is not.
+// OwnerCheck is a card past its last rung that may be the owner's alone (KeepParked keeps it when it is not), or one
+// whose reminders ran out. It names this stay of the card: one that moved on since is not released by it.
 type OwnerCheck = ownerCheck
+
+func (c *Card) checkLocked() OwnerCheck {
+	r := c.route
+	return OwnerCheck{Ix: c.ix, Todo: r.Todo(), parked: r.Parked(), card: c, route: r, At: r.At(), step: r.Step(), held: r.Held(), reminders: r.Reminders()}
+}
 
 type overdue struct {
 	Up, Remind, Chain   []RouteMove
@@ -281,6 +298,9 @@ func (b *Book) AdvanceOverdue(now time.Time, h Holds, sessions Rungs, dead func(
 
 func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2]string]string, dead func(string) bool, lang i18n.Lang, internal func(proto.Interaction) bool) {
 	r, id := c.route, c.ix.ID
+	if !c.ix.Delegating {
+		return // in the user's list already (showLocked)
+	}
 	// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
 	if dead(r.At()) && !cardpolicy.RungLeft(r.Step(), r.Len(), r.OnChain(), r.Parked(), func(i int) bool { return dead(r.RungAt(i)) }) {
 		c.ix.Delegate = cardpolicy.WithOwnerReason(c.ix.Delegate, i18n.T(lang, "assistant-supervisors.unreachable"))
@@ -342,15 +362,12 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 		out.Up = append(out.Up, RouteMove{Ix: c.ix, Todo: r.Todo(), From: at, To: to, Step: r.Step(), NeedsUser: early})
 	case !c.ix.Private && cardpolicy.MayBeHardOwnerOnly(c.ix):
 		r.ResetRungClock(now)
-		out.Check = append(out.Check, OwnerCheck{Ix: c.ix, Todo: r.Todo(), parked: r.Parked()})
+		out.Check = append(out.Check, c.checkLocked())
 	case r.Parked():
 		if r.NoteParkedReminder(now, h.reminders) {
 			out.Remind = append(out.Remind, RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.At(), Step: r.Reminders()})
-		} else if cardpolicy.MayBeRuleUserWorkCard(c.ix) {
-			out.Exhausted = append(out.Exhausted, OwnerCheck{
-				Ix: c.ix, Todo: r.Todo(), parked: true,
-				card: c, route: r, at: r.At(), step: r.Step(), held: r.Held(), reminders: r.Reminders(),
-			})
+		} else if !c.ix.Private {
+			out.Exhausted = append(out.Exhausted, c.checkLocked())
 		}
 	default: // past its last rung: back to the task's supervisor, not the user, and kept there
 		r.ParkAtSupervisor(now)
@@ -358,21 +375,38 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 	}
 }
 
-// KeepParked keeps a checked card, which is not the owner's alone, with its supervisor; ok says to remind it.
-func (b *Book) KeepParked(check OwnerCheck, h Holds) (m RouteMove, ok bool) {
+// KeepParked keeps a checked card, which is not the owner's alone, with its supervisor: due has its reminder, or the
+// card itself once those ran out.
+func (b *Book) KeepParked(check OwnerCheck, h Holds, due *Overdue) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := b.cards[check.Ix.ID]
 	if c == nil || c.claimed || c.route == nil || c.route.Len() == 0 {
-		return RouteMove{}, false
+		return
 	}
 	r := c.route
-	if check.parked {
-		if !r.CountParkedReminder(h.reminders) {
-			return RouteMove{}, false
-		}
-		return RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.At(), Step: r.Reminders()}, true
+	switch {
+	case !check.parked:
+		r.MarkParkedAtRungZero()
+		due.Remind = append(due.Remind, RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.RungAt(0), Step: 1})
+	case r.CountParkedReminder(h.reminders):
+		due.Remind = append(due.Remind, RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.At(), Step: r.Reminders()})
+	default:
+		due.Exhausted = append(due.Exhausted, check)
 	}
-	r.MarkParkedAtRungZero()
-	return RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.RungAt(0), Step: 1}, true
+}
+
+// SortExhausted splits exhausted cards into those the user is rung for, by task, and those they get in silence. stays
+// says which of the latter they do not get at all.
+func SortExhausted(checks []OwnerCheck, rings func(proto.Interaction) bool, stays func(OwnerCheck) bool) (rung map[string][]OwnerCheck, quiet []OwnerCheck) {
+	rung = map[string][]OwnerCheck{}
+	for _, c := range checks {
+		switch {
+		case rings(c.Ix):
+			rung[c.Todo] = append(rung[c.Todo], c)
+		case !stays(c):
+			quiet = append(quiet, c)
+		}
+	}
+	return rung, quiet
 }

@@ -218,11 +218,11 @@ func TestMissedCardsDeliverThreeBoundedRemindersWithoutPushingOwner(t *testing.T
 			e.sessions("mac", rows...)
 			done := e.raise(tc.ix)
 			e.noticeWith(tc.to, "interaction_id="+tc.ix.ID)
-			for step := 1; step <= 4; step++ {
+			for step := 1; step <= 4; step++ { // the last shows the screen, which had one rung, to the user in silence
 				e.s.askTick(time.Now().Add(time.Duration(2*step) * askHoldFor))
 				e.settle()
 			}
-			if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || len(e.f.noticesTo(tc.to)) != 1+askRemindMax || !e.lastShown(tc.ix.ID).Delegating || e.pushesOf(tc.ix.ID) != 0 {
+			if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || len(e.f.noticesTo(tc.to)) != 1+askRemindMax || e.lastShown(tc.ix.ID).Delegating != tc.leaders || e.pushesOf(tc.ix.ID) != 0 {
 				t.Fatalf("reminded=%d notices=%d pushes=%d", len(workEventsOf(e.s, "ask_quiet_reminded")), len(e.f.noticesTo(tc.to)), e.pushesOf(tc.ix.ID))
 			}
 			mustDo(t, e.s.resolve(tc.ix.ID, proto.Resolution{Dismiss: true}))

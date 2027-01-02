@@ -329,6 +329,7 @@ func TestCardReadersOutsideTheCardFiles(t *testing.T) {
 		"prepared, waiting": {cardbooktest.Card{Prepared: cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, at)}, false, "true true 1 1 true 0 false"},
 		"native question":   {cardbooktest.Card{Ix: proto.Interaction{Kind: proto.IxQuestion, ToolName: "request_user_input"}}, true, "true true 1 0 true 0 false"},
 		"with a supervisor": {cardbooktest.Card{Route: cardbooktest.HeldBy("t1", "", nil, nil, time.Now())}, false, "true true 0 0 false 0 false"},
+		"shown in silence":  {cardbooktest.Card{Ix: proto.Interaction{ExpiresAt: time.Now().Add(time.Hour)}, Route: cardbooktest.ShownInSilence("t1", "lead", time.Now())}, false, "true true 1 0 false 0 false"},
 		"the manager's":     {cardbooktest.Card{Ix: proto.Interaction{Kind: proto.IxQuestion, ToolName: "persona_triage"}}, false, "true true 1 0 true 1 true"},
 	} {
 		ix := &tc.p.Ix

@@ -15,14 +15,15 @@ import (
 
 // TestRapidParkedRemindersExhaustionAndSingleRelease exercises the parked-reminder state machine across
 // randomized ladder lengths, reminder caps, tick intervals, card kinds, restart restorations, answers,
-// supervisor climbs/transfers, and concurrent manual releases. It checks five invariants:
-//  1. A rule work card is never reported exhausted before all askRemindMax reminders and their hold run out.
-//  2. Ordinary parked cards (permissions, plans, non-work questions, private work cards, closeout work cards)
-//     never escalate to the user.
+// supervisor climbs/transfers, and concurrent manual releases. It checks six invariants:
+//  1. No card is reported exhausted before all askRemindMax reminders and their hold run out.
+//  2. An ordinary parked card (permission, plan, non-work question, closeout work card) is never rung for: it is shown
+//     to the user in silence, once, and stays with its supervisor. A private card is neither.
 //  3. ReleaseExhausted/ReleaseToUser atomically mark a card told so it is handed off to the user at most once,
 //     even under concurrent manual ask_escalate calls.
 //  4. Once answered/claimed or already escalated (including across restart restoration), a card never escalates again.
 //  5. A stale Exhausted check can never steal a card after ClimbTask or Transfer moved it to a new supervisor.
+//  6. A card shown in silence is never hidden, reminded of or reported again, whatever becomes of its route.
 func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		base := time.Unix(1_700_000_000, 0).UTC()
@@ -103,6 +104,28 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 		releases := 0
 		claimed := false
 		escalated := false
+		shown := false
+		show := func(ex OwnerCheck) {
+			out := b.ShowExhausted([]OwnerCheck{ex}, assistantwire.LevelP1, now)
+			if len(out.Cards) != 1 || out.Cards[0].Delegating || out.Cards[0].PushLevel != assistantwire.LevelP1 {
+				t.Fatalf("ShowExhausted = %+v, want the card in the user's list, saved as such", out)
+			}
+			if again := b.ShowExhausted([]OwnerCheck{ex}, assistantwire.LevelP1, now); len(again.Cards) != 0 {
+				t.Fatal("the card was shown twice")
+			}
+			if v, _ := b.View(ix.ID); v.Told() || !v.Routed() {
+				t.Fatalf("shown in silence: told=%v routed=%v, want it untold and still with its supervisor", v.Told(), v.Routed())
+			}
+			if _, ok := b.AnswersFrom(ix.ID, ex.At, false); !ok {
+				t.Fatalf("supervisor %s may not answer the card any more", ex.At)
+			}
+			shown = true
+		}
+		checkShown := func(due Overdue) {
+			if v, ok := b.View(ix.ID); shown && ok && (v.Ix().Delegating || len(due.Up)+len(due.Remind)+len(due.Check)+len(due.Exhausted)+len(due.ToUser)+len(due.Unreachable) != 0) {
+				t.Fatalf("a shown card was hidden or moved: delegating=%v due=%+v", v.Ix().Delegating, due)
+			}
+		}
 		var savedSnap = b.escalations.snapshotLocked(base)
 		var staleChecks []OwnerCheck
 		handoffSeq := 0
@@ -124,6 +147,7 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 				now = now.Add(time.Duration(dtSec) * time.Second)
 				due := b.AdvanceOverdue(now, holds, list, neverDead, "", notInternal)
 				remindersSinceHandoff += len(due.Remind)
+				checkShown(due)
 				for _, ex := range due.Exhausted {
 					if ex.Ix.ID != ix.ID {
 						t.Fatalf("unexpected exhausted id %q", ex.Ix.ID)
@@ -136,11 +160,12 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 					if claimed || escalated {
 						t.Fatalf("step %d: claimed=%v escalated=%v card appeared in Exhausted", step, claimed, escalated)
 					}
-					// Invariant 2: non-work cards and private work cards never enter Exhausted.
-					if ix.Private || ix.Kind != proto.IxQuestion || ix.ToolName != assistantwire.WorkCardTool {
-						t.Fatalf("step %d: non-eligible card %s entered Exhausted", step, cardKind)
+					// Invariant 2: private cards never enter Exhausted; an ordinary one is shown in silence.
+					if ix.Private {
+						t.Fatalf("step %d: private card %s entered Exhausted", step, cardKind)
 					}
 					if !cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
+						show(ex)
 						continue
 					}
 					if !isRuleUser {
@@ -287,6 +312,7 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 				}
 			}
 
+			checkShown(Overdue{})
 			// Stale checks collected before a ClimbTask/Transfer can never steal the card on any later step.
 			if len(staleChecks) > 0 {
 				if out := b.ReleaseExhausted(staleChecks, escRec, fp, now); len(out.Cards) != 0 {
@@ -311,14 +337,24 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 				t.Fatal("restored book lost escalated card ID")
 			}
 		}
+		if shown && !escalated {
+			var b2 Book
+			b2.RestoreEscalations(b.escalations.snapshotLocked(now), now)
+			if esc, ok := b2.EscalationOf(ix.ID, "", now); !ok || !esc.InApp() || esc.Explicit() {
+				t.Fatalf("restored book: escalation %+v (%v), want one in the app only", esc, ok)
+			}
+		}
 		// If never claimed or manually escalated, push well past every hold + remindMax reminders to verify terminal behavior.
 		if !claimed && !escalated {
 			for range ladderLen + remindMax + handoffSeq + 4 {
 				now = now.Add(2 * holdDur)
 				due := b.AdvanceOverdue(now, holds, list, neverDead, "", notInternal)
 				remindersSinceHandoff += len(due.Remind)
+				checkShown(due)
 				for _, ex := range due.Exhausted {
-					if cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
+					if !cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
+						show(ex)
+					} else {
 						out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now)
 						releases += len(out.Cards)
 						if len(out.Cards) > 0 {
@@ -332,6 +368,9 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 			}
 			if !isRuleUser && releases != 0 {
 				t.Fatalf("ordinary parked card %s was released %d times, want 0", cardKind, releases)
+			}
+			if shown == (isRuleUser || ix.Private) {
+				t.Fatalf("parked card %s: shown to the user in silence %v", cardKind, shown)
 			}
 		}
 	})

@@ -12,8 +12,8 @@ import (
 // escalated card pushes only when what it asks is the owner's alone (the root's escalateLevel), a card parked with its
 // supervisor emits only an internal reminder (the root's ask_route.go quietRemind), and conclusions, "Please verify"
 // asks and leader progress reach the owner through the briefing and the board instead of a card (the root's
-// quietHoldsAsk, and LeaderReportLevel). With the switch off, everything is as before. Either way no agent card climbs
-// to the owner on its own (the root's askTick): that is the supervisor's, switch or not.
+// quietHoldsAsk, and LeaderReportLevel). With the switch off, everything is as before. Either way no timeout rings the
+// owner for an ordinary agent card (the root's askTick): one its supervisor let pass is only listed for them.
 
 // Quiet overrides the hub's answer in tests. The root keeps it on its Service (service.go's pushQuiet) and hands it
 // to New; its zero value overrides nothing.

@@ -3,6 +3,7 @@ package cardbook
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -223,7 +224,7 @@ func TestAHandoffIsSavedBeforeTheCardIsLetGo(t *testing.T) {
 	}
 }
 
-func TestAdvanceOverdueReportsExhaustedWorkCardsOnly(t *testing.T) {
+func TestAdvanceOverdueReportsExhaustedCardsExceptPrivate(t *testing.T) {
 	var b Book
 	workIx := proto.Interaction{
 		ID: "work_1", MachineID: "mac", SessionID: "run", Kind: proto.IxQuestion, ToolName: assistantwire.WorkCardTool,
@@ -249,10 +250,14 @@ func TestAdvanceOverdueReportsExhaustedWorkCardsOnly(t *testing.T) {
 			t.Fatalf("step %d: remind=%d exhausted=%d, want 4 and 0", step, len(due.Remind), len(due.Exhausted))
 		}
 	}
-	// Tick 3: reminders ran out; only the non-private work card is reported in Exhausted.
+	// Tick 3: reminders ran out; every card but the private one is reported in Exhausted.
 	due := b.AdvanceOverdue(start.Add(6*time.Minute), holds, list, neverDead, "", notInternal)
-	if len(due.Remind) != 0 || len(due.Exhausted) != 1 || due.Exhausted[0].Ix.ID != "work_1" || due.Exhausted[0].Todo != "todo_1" {
-		t.Fatalf("step 3: remind=%d exhausted=%+v, want only work_1", len(due.Remind), due.Exhausted)
+	got := map[string]string{}
+	for _, ch := range due.Exhausted {
+		got[ch.Ix.ID] = ch.Todo
+	}
+	if want := map[string]string{"work_1": "todo_1", ordQ.ID: "todo_1", ordPerm.ID: "todo_1"}; len(due.Remind) != 0 || !maps.Equal(got, want) {
+		t.Fatalf("step 3: remind=%d exhausted=%v, want %v", len(due.Remind), got, want)
 	}
 }
 

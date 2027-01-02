@@ -1469,12 +1469,18 @@ permissions and questions go to its supervising conversation (the main conversat
   when the turn ends. A conversation still on a turn an hour (`askBusyMax`) after the card came is counted as stuck
   instead, and the card moves on all the same. If the conversation holding a permission or plan itself is
   `needs_you`, the card moves to the next rung on the 30-second routing tick instead of staying behind another
-  decision; the last rung needing the user does not hand it to them. No timeout hands a card to the user, with the
+  decision; the last rung needing the user does not hand it to them. No timeout rings the user, with the
   hub's push tiering on or off: past its last rung a card goes back to the task's supervisor and stays there
   (parked), the entry saying it came back; the supervisor is reminded each `askHoldFor`, at most `askRemindMax` (3)
-  times, the card stays on the apps marked `delegating`, and only `ask_escalate` hands it to the user. A reminder
+  times, and the card stays on the apps marked `delegating` meanwhile. A reminder
   records its work event and wakes the supervisor only. It constructs no owner notice, regardless of push grading
-  or attention settings. Two exceptions apply: a manager rule work card that only the user can unblock (`agents_work`
+  or attention settings. Once the reminders run out, the card is put in the user's list in silence
+  (`Book.ShowExhausted`): it loses `delegating`, takes push level `P1` and is answerable in the app, with no push, bot
+  card or channel message. Its supervisor keeps it too and may still answer it or ring the user with `ask_escalate`;
+  the first answer counts, and no clock runs on it any more. Never shown this way: a private card, a card on a custody
+  chain ("The chain stops at main" below), and a card of a space (its supervisor's conversation, the folder it was asked
+  in, or its task is a space's or restricted, or the space cannot be told: `spaceAsk`).
+  Two kinds of card leave otherwise: a manager rule work card that only the user can unblock (`agents_work`
   with `WorkState{On: WaitUser, By: "rule"}` and no closeout or link — wake cap reached, usage limit with no reset
   time that does not auto-resume or still hit after `maxLimitContinues` automatic continues, invalid-argument stop,
   model fallback unavailable, or non-transient model error) escalates to the user through `ask_escalate`'s push
@@ -1490,7 +1496,8 @@ permissions and questions go to its supervising conversation (the main conversat
   channel message.
 - **Limits**: the route lives on the pending card, not in the store. After a manager restart the card is back on the
   apps without a push (as every card is); its route is made again from the task's supervisor, so the supervisor can
-  still answer, allow or escalate it, and its time starts again from restoration. Whether the user was told of the
+  still answer, allow or escalate it, and its time starts again from restoration. A card that was in the user's list in
+  silence stays there, still with its supervisor too, and nobody is reminded of it again. Whether the user was told of the
   card before the restart is not kept either, so a restored question escalated without context only goes back on the
   apps (it may have rung before). A timeout neither answers a card nor becomes a decision. The supervisor may answer a
   question the user was already asked, and an explicit `ask_escalate` rings — that is the supervisor saying the user
