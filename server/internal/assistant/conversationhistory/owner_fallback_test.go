@@ -1154,3 +1154,45 @@ func TestReceiptItemIDRequiresStrictDigestForTruncatedItem(t *testing.T) {
 		t.Fatalf("truncated item-id match = (%+v, %v), want unpromoted", msg, ok)
 	}
 }
+
+// TestReadMessagesClearFloorDisablesFallback ensures a logical clear floor makes the read partial: receipts for
+// cleared items remain loaded but the fallback must not claim from the post-clear page.
+func TestReadMessagesClearFloorDisablesFallback(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "Shared phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "root"}: {rcpt},
+	}}}
+	floor := 10
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root", ClearFloorSeq: &floor,
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+		},
+	}
+	it := proto.Item{
+		Seq: 11, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText,
+		ID: "segment:seg2:line-post#0", Text: "Shared phrase.",
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != "" {
+		t.Fatalf("clear-floor read must not fallback-claim: %+v", res.Messages)
+	}
+	if len(store.claims) != 0 {
+		t.Fatalf("clear-floor read persisted a claim: %v", store.claims)
+	}
+}

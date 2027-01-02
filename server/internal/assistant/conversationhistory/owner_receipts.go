@@ -52,6 +52,9 @@ type OwnerReceipts struct {
 	firstTurnRows []int
 	// loadComplete is false when a required receipt/segment lookup failed, so fallback claims must stay disabled.
 	loadComplete bool
+	// clearFloorSeq is the logical conversation's clear floor (0 when none). A nonzero floor omits pre-clear items
+	// from the page while their receipts remain loaded, so fallback claims must be disabled for such reads.
+	clearFloorSeq int
 }
 
 // Logical segment scope for a receipt row. The logical root pair is unrestricted: app sends recorded there are
@@ -305,7 +308,11 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 			add(seg.MachineID, seg.SessionID)
 		}
 	}
-	return newOwnerReceipts(rows, pairSeg, loadComplete)
+	out := newOwnerReceipts(rows, pairSeg, loadComplete)
+	if lc != nil && lc.ClearFloorSeq != nil && *lc.ClearFloorSeq > 0 {
+		out.clearFloorSeq = *lc.ClearFloorSeq
+	}
+	return out
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.
@@ -388,7 +395,8 @@ func (o Options) ReadMessages(
 	}
 	var pending []pendingItem
 	flush := func() assistantwire.AssistantMessagesResult {
-		batch.SetFallbackEnabled(receipts.loadComplete && startAfter == 0 && since.IsZero() && !truncated)
+		batch.SetFallbackEnabled(receipts.loadComplete && receipts.clearFloorSeq == 0 &&
+			startAfter == 0 && since.IsZero() && !truncated)
 		batch.Resolve()
 		// Persist each unique fallback binding before projecting so the claim is cross-read one-to-one.
 		batch.Claim(ctx, store)
