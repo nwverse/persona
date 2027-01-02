@@ -375,6 +375,7 @@ internal/botport legacy
 internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
 internal/browsercookies core-capability pure stateless cookie and site validation, normalization, filtering, aggregation and CDP conversion rules extracted from the computer-use nodebrowser module (issue-51948)
 internal/browsercookieswire core-capability pure stdlib cookie wire records shared by internal/browsercookies and the computer-use nodebrowser module (issue-51948)
+internal/browserhost refactor-split extracted the headless Chromium discovery, isolated policy profile and authenticated loopback SSRF proxy helpers from internal/node/preview/local so the preview browser and the computer-use nodebrowser module share one leaf library
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy

@@ -751,6 +751,7 @@ go server/internal/botport core
 go server/internal/breakerreg core
 go server/internal/browsercookies core
 go server/internal/browsercookieswire core
+go server/internal/browserhost core
 go server/internal/browsersite core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core

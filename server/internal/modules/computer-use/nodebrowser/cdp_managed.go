@@ -1,0 +1,825 @@
+package nodebrowser
+
+// Opt-in Persona-managed Linux loopback Chromium CDP (RFC #51834 PR 3). With PERSONA_BROWSER_MANAGED=1 and no
+// explicit PERSONA_BROWSER_CDP_URL / PERSONA_BROWSER_CDP_PORT, the node discovers a headless Chromium, starts it on an
+// isolated 0700 profile with its traffic pinned to the authenticated loopback policy proxy, enforces a machine-wide
+// tab ceiling, and shuts the browser down after an idle timeout. Explicit attach mode is unchanged.
+//
+// The managed mode is driven by browserOS (not runtime.GOOS) so tests can exercise the full lifecycle on macOS and
+// Linux. When the opt-in is off no browser is discovered, probed, or started.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/browserhost"
+	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+const (
+	managedProfileBase   = "managed-browser"
+	managedProcessMarker = "persona-managed-browser.pid"
+)
+
+var managedProfileLockEntries = []string{"SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"}
+
+var (
+	// managedCDPIdle is how long a managed browser stays after its last call releases it.
+	managedCDPIdle = 5 * time.Minute
+	// managedTabsMax is the most session tabs (across all sessions) one managed browser keeps open.
+	managedTabsMax = 4
+	// managedFindBrowser discovers the browser binary; tests may swap it.
+	managedFindBrowser = browserhost.FindBrowser
+	// managedStartProcess spawns the prepared managed browser; tests may swap it.
+	managedStartProcess = spawnManagedBrowser
+	// managedStartBrowser starts one managed browser for a policy slot; tests replace it with a fake launcher.
+	managedStartBrowser = startManagedCDPBrowser
+	// managedAfterFunc schedules the managed idle shutdown timer; tests replace it with a deterministic clock.
+	managedAfterFunc = func(d time.Duration, fn func()) managedTimer { return time.AfterFunc(d, fn) }
+	// managedWatchExit waits for a running managed browser process to exit; tests replace it with a controlled event.
+	managedWatchExit = func(s *managedSlot, b *managedBrowser) {
+		go func() {
+			<-b.exited
+			s.onExit(b)
+		}()
+	}
+)
+
+// managedTimer is the idle shutdown timer used by managedSlot; *time.Timer and test clocks satisfy it.
+type managedTimer interface {
+	Stop() bool
+}
+
+// errManagedBrowserClosed is returned by acquireManagedCDP after CloseManagedCDPBrowsers or when Close raced an
+// in-flight launch.
+var errManagedBrowserClosed = errors.New("managed Linux Chromium CDP is shut down")
+
+// managedSlot is the shared state of one private-network policy's managed browser.
+type managedSlot struct {
+	allowPrivate bool
+	mu           sync.Mutex
+	b            *managedBrowser
+	refs         int
+	starting     chan struct{}
+	startCancel  context.CancelFunc
+	idle         managedTimer
+	idleSeq      uint64
+	gen          uint64
+	closed       bool
+}
+
+var managedSlots = map[bool]*managedSlot{
+	false: {allowPrivate: false},
+	true:  {allowPrivate: true},
+}
+
+func managedSlotFor(allowPrivate bool) *managedSlot {
+	if allowPrivate {
+		return managedSlots[true]
+	}
+	return managedSlots[false]
+}
+
+// managedBrowser is one running managed Chromium process and its policy proxy.
+type managedBrowser struct {
+	allowPrivate bool
+	profile      browserhost.Profile
+	proxy        *browserhost.Proxy
+	cfg          cdpConfig
+	stopProc     func()
+	proxyClose   func()
+	exited       chan struct{}
+	stopOnce     sync.Once
+	tabMu        sync.Mutex
+	stderr       *osproc.TailBuffer
+}
+
+func (b *managedBrowser) alive() bool {
+	if b == nil || b.exited == nil {
+		return false
+	}
+	select {
+	case <-b.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+func (b *managedBrowser) stop() {
+	if b == nil {
+		return
+	}
+	b.stopOnce.Do(func() {
+		if b.stopProc != nil {
+			b.stopProc()
+		}
+		if b.proxyClose != nil {
+			b.proxyClose()
+		} else if b.proxy != nil {
+			b.proxy.Close()
+		}
+		invalidateCDPCache()
+	})
+}
+
+// managedLease is one active reference to a managed browser; Release must be called once.
+type managedLease struct {
+	b    *managedBrowser
+	slot *managedSlot
+	once sync.Once
+}
+
+func (l *managedLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.slot != nil {
+			l.slot.release(l.b)
+		}
+	})
+}
+
+func (s *managedSlot) stopIdleLocked() {
+	if s.idle != nil {
+		s.idle.Stop()
+		s.idle = nil
+	}
+	s.idleSeq++
+}
+
+func (s *managedSlot) release(b *managedBrowser) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.b != b {
+		return
+	}
+	if s.refs > 0 {
+		s.refs--
+	}
+	if s.refs > 0 {
+		return
+	}
+	s.stopIdleLocked()
+	seq := s.idleSeq
+	gen := s.gen
+	s.idle = managedAfterFunc(managedCDPIdle, func() { s.onIdle(b, gen, seq) })
+}
+
+// onIdle stops the instance an idle timer belongs to. A stale callback from an earlier generation, an already
+// stopped timer or an instance released after reuse must never stop the current browser.
+func (s *managedSlot) onIdle(b *managedBrowser, gen, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.gen != gen || s.idleSeq != seq || s.b != b || s.refs != 0 {
+		return
+	}
+	s.b = nil
+	s.gen++
+	s.idle = nil
+	s.idleSeq++
+	// Stop while holding the slot lock so a concurrent acquire cannot start a replacement on the same profile
+	// before the old Chromium has released its SingleInstanceLock.
+	b.stop()
+}
+
+// onExit reaps an instance whose process exited unexpectedly, closing its probe state and policy proxy without
+// waiting for the idle timer.
+func (s *managedSlot) onExit(b *managedBrowser) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.b != b {
+		return
+	}
+	s.b = nil
+	s.refs = 0
+	s.gen++
+	s.stopIdleLocked()
+	b.stop()
+}
+
+// acquireManagedCDP returns a lease on the policy's running managed browser, starting it when needed. Concurrent
+// callers share one browser process; the idle timer starts only after the last lease is released. Once
+// CloseManagedCDPBrowsers has marked the slot closed, acquire fails without starting a browser.
+func acquireManagedCDP(ctx context.Context, allowPrivate bool) (*managedLease, error) {
+	slot := managedSlotFor(allowPrivate)
+	for {
+		slot.mu.Lock()
+		if slot.closed {
+			slot.mu.Unlock()
+			return nil, errManagedBrowserClosed
+		}
+		if b := slot.b; b != nil && b.alive() {
+			slot.refs++
+			slot.stopIdleLocked()
+			slot.mu.Unlock()
+			return &managedLease{b: b, slot: slot}, nil
+		}
+		if wait := slot.starting; wait != nil {
+			slot.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		stale := slot.b
+		slot.b = nil
+		slot.refs = 0
+		if stale != nil {
+			slot.gen++
+		}
+		slot.stopIdleLocked()
+		done := make(chan struct{})
+		startCtx, cancel := context.WithCancel(ctx)
+		slot.starting = done
+		slot.startCancel = cancel
+		startGen := slot.gen
+		slot.mu.Unlock()
+		if stale != nil {
+			stale.stop()
+		}
+		b, err := managedStartBrowser(startCtx, allowPrivate)
+		cancel()
+		var discard *managedBrowser
+		slot.mu.Lock()
+		if err == nil {
+			if slot.closed || slot.gen != startGen {
+				discard = b
+				err = errManagedBrowserClosed
+			} else {
+				slot.b = b
+				slot.refs = 1
+				slot.gen++
+			}
+		}
+		if discard != nil {
+			// Stop the late process group and close its proxy while still holding the slot lock so Close waits
+			// for the cleanup before it returns.
+			discard.stop()
+		}
+		if slot.starting == done {
+			slot.starting = nil
+			slot.startCancel = nil
+		}
+		slot.mu.Unlock()
+		if err == nil {
+			managedWatchExit(slot, b)
+		}
+		close(done)
+		if err != nil {
+			return nil, err
+		}
+		return &managedLease{b: b, slot: slot}, nil
+	}
+}
+
+// beginClose marks one slot closed and stops its running browser. It returns the in-flight launch's cancel and wait
+// channel so CloseManagedCDPBrowsers can mark every slot closed before cancelling and waiting for launch cleanup.
+func (s *managedSlot) beginClose() (context.CancelFunc, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.gen++
+	s.stopIdleLocked()
+	b := s.b
+	s.b = nil
+	s.refs = 0
+	if b != nil {
+		b.stop()
+	}
+	return s.startCancel, s.starting
+}
+
+// CloseManagedCDPBrowsers stops every managed Linux Chromium process and loopback policy proxy synchronously and
+// idempotently. It cancels in-flight launches and waits for their cleanup, so no process group or listener survives
+// its return. The node composition root registers it as the browser shutdown hook.
+func CloseManagedCDPBrowsers() {
+	var cancels []context.CancelFunc
+	var waits []<-chan struct{}
+	for _, s := range []*managedSlot{managedSlots[false], managedSlots[true]} {
+		cancel, wait := s.beginClose()
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+		if wait != nil {
+			waits = append(waits, wait)
+		}
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, wait := range waits {
+		<-wait
+	}
+}
+
+// managedLaunch is the prepared input for starting one managed browser process.
+type managedLaunch struct {
+	bin          browserhost.BrowserBin
+	profile      browserhost.Profile
+	proxy        *browserhost.Proxy
+	args         []string
+	allowPrivate bool
+}
+
+func startManagedCDPBrowser(ctx context.Context, allowPrivate bool) (*managedBrowser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	profile, err := browserhost.EnsureProfile(managedProfileBase, allowPrivate, nil)
+	if err != nil {
+		return nil, fmt.Errorf("the managed browser's profile folder: %w", err)
+	}
+	proxy, err := browserhost.StartProxy(allowPrivate)
+	if err != nil {
+		return nil, fmt.Errorf("could not start the managed browser's network filter: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		proxy.Close()
+		return nil, err
+	}
+	bin, err := managedFindBrowser()
+	if err != nil {
+		proxy.Close()
+		return nil, fmt.Errorf("managed Linux Chromium CDP could not find a browser: %w", err)
+	}
+	args := managedBrowserArgs(profile.Dir(), proxy.Addr())
+	b, err := managedStartProcess(ctx, managedLaunch{
+		bin:          bin,
+		profile:      profile,
+		proxy:        proxy,
+		args:         args,
+		allowPrivate: allowPrivate,
+	})
+	if err != nil {
+		proxy.Close()
+		return nil, err
+	}
+	b.allowPrivate = allowPrivate
+	b.profile = profile
+	b.proxy = proxy
+	return b, nil
+}
+
+// managedBrowserArgs are the Chromium switches for the managed loopback CDP browser: headless, loopback-only
+// debugging on an ephemeral port, its isolated policy profile, no first-run/sync/extensions, and the loopback
+// policy proxy for every connection (including loopback and WebRTC/QUIC). The proxy credential never appears here.
+func managedBrowserArgs(profile, proxyAddr string) []string {
+	args := []string{
+		"--headless=new",
+		"--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port=0",
+		"--user-data-dir=" + profile,
+		"--window-size=1280,800",
+		"--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
+		"--disable-default-apps", "--disable-sync", "--disable-extensions", "--metrics-recording-only", "--mute-audio",
+		"--password-store=basic", "--use-mock-keychain", "--force-color-profile=srgb",
+		"--force-device-scale-factor=2",
+		"--disable-features=Translate,MediaRouter,OptimizationHints,DialMediaRouteProvider",
+		"--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+	}
+	if browserOS == "linux" && os.Geteuid() == 0 { // Chrome's sandbox refuses root (a container)
+		args = append(args, "--no-sandbox")
+	}
+	args = append(args, browserhost.ProxyFlags(proxyAddr)...)
+	return append(args, "about:blank")
+}
+
+// managedProcessError is a managed Chromium that failed to start, with the browser's own words.
+type managedProcessError struct {
+	err    error
+	stderr string
+}
+
+func (e *managedProcessError) Error() string {
+	if e.stderr == "" {
+		return e.err.Error()
+	}
+	return e.err.Error() + ": " + osproc.LastLines(e.stderr, 4)
+}
+
+func (e *managedProcessError) Unwrap() error { return e.err }
+
+func noUsableManagedSandbox(err error) bool {
+	var pe *managedProcessError
+	return errors.As(err, &pe) && strings.Contains(pe.stderr, "No usable sandbox")
+}
+
+// spawnManagedBrowser launches Chromium, retrying once with --no-sandbox when Linux refuses its sandbox, and waits
+// for its loopback /json/version endpoint to answer.
+func spawnManagedBrowser(ctx context.Context, launch managedLaunch) (*managedBrowser, error) {
+	args := launch.args
+	for attempt := 0; attempt < 2; attempt++ {
+		b, err := startManagedProcessOnce(ctx, launch.bin, args, launch.profile.Dir())
+		if err == nil {
+			return b, nil
+		}
+		if attempt == 0 && noUsableManagedSandbox(err) && !slices.Contains(args, "--no-sandbox") {
+			args = append([]string{"--no-sandbox"}, args...)
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("managed Chromium did not start")
+}
+
+// managedProcessIdentityLive reports whether pid is still the exact process instance. With a known start identity a
+// reused pid is not mistaken for the recorded browser, and the check also waits for the process to be reaped.
+func managedProcessIdentityLive(pid int, id osproc.ProcIdentity) bool {
+	if pid <= 1 {
+		return false
+	}
+	if id.Canonical().Start != "" {
+		return id.StillIs(pid) && osproc.AliveMine(pid)
+	}
+	return osproc.AliveMine(pid)
+}
+
+func writeManagedProcessMarker(profileDir string, pid int) error {
+	start := osproc.Identify(pid).Canonical().Start
+	if start == "" {
+		start = "-"
+	}
+	path := filepath.Join(profileDir, managedProcessMarker)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", pid, start)), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func readManagedProcessMarker(profileDir string) (int, osproc.ProcIdentity, bool) {
+	data, err := os.ReadFile(filepath.Join(profileDir, managedProcessMarker))
+	if err != nil {
+		return 0, osproc.ProcIdentity{}, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 {
+		return 0, osproc.ProcIdentity{}, false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 1 {
+		return 0, osproc.ProcIdentity{}, false
+	}
+	var id osproc.ProcIdentity
+	if fields[1] != "-" {
+		id = osproc.ProcIdentity{Start: fields[1]}.Canonical()
+	}
+	return pid, id, true
+}
+
+func removeManagedProcessMarker(profileDir string) {
+	_ = os.Remove(filepath.Join(profileDir, managedProcessMarker))
+	_ = os.Remove(filepath.Join(profileDir, managedProcessMarker+".tmp"))
+}
+
+func managedChromiumLockPID(profileDir string) (int, bool) {
+	target, err := os.Readlink(filepath.Join(profileDir, "SingletonLock"))
+	if err != nil {
+		return 0, false
+	}
+	i := strings.LastIndexByte(target, '-')
+	if i <= 0 || i == len(target)-1 {
+		return 0, false
+	}
+	host := target[:i]
+	local, err := os.Hostname()
+	if err != nil || local == "" || host != local {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(target[i+1:])
+	if err != nil || pid <= 1 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func managedChromiumExecutable(pid int) bool {
+	path, err := osproc.ProcessExecPath(pid)
+	if err != nil {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(path))
+	for _, name := range []string{"chrome", "chromium", "edge", "brave"} {
+		if strings.Contains(base, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func managedProfileLockLive(profileDir string) (bool, error) {
+	path := filepath.Join(profileDir, "SingletonLock")
+	target, err := os.Readlink(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, nil
+	}
+	i := strings.LastIndexByte(target, '-')
+	if i <= 0 || i == len(target)-1 {
+		return true, nil
+	}
+	host := target[:i]
+	pid, err := strconv.Atoi(target[i+1:])
+	if err != nil || pid <= 1 {
+		return true, nil
+	}
+	local, err := os.Hostname()
+	if err != nil || local == "" || host != local {
+		return true, nil
+	}
+	return osproc.AliveMine(pid), nil
+}
+
+func waitManagedProcessExit(pid int, id osproc.ProcIdentity, within time.Duration) bool {
+	if !managedProcessIdentityLive(pid, id) {
+		return true
+	}
+	deadline := time.NewTimer(within)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-deadline.C:
+			return !managedProcessIdentityLive(pid, id)
+		case <-tick.C:
+			if !managedProcessIdentityLive(pid, id) {
+				return true
+			}
+		}
+	}
+}
+
+func stopManagedOrphanProcessGroup(pid int, id osproc.ProcIdentity) error {
+	if pid <= 1 {
+		return fmt.Errorf("invalid managed browser process id %d", pid)
+	}
+	if !managedProcessIdentityLive(pid, id) {
+		return nil
+	}
+	_ = osproc.StopGroup(pid, false)
+	if waitManagedProcessExit(pid, id, 2*time.Second) {
+		_ = osproc.SweepGroup(pid, 2*time.Second)
+		return nil
+	}
+	if !managedProcessIdentityLive(pid, id) {
+		_ = osproc.SweepGroup(pid, 2*time.Second)
+		return nil
+	}
+	_ = osproc.StopGroup(pid, true)
+	if waitManagedProcessExit(pid, id, 2*time.Second) {
+		_ = osproc.SweepGroup(pid, 2*time.Second)
+		return nil
+	}
+	return fmt.Errorf("could not stop orphaned managed browser process %d", pid)
+}
+
+// recoverManagedProfile stops a managed Chromium left running on this profile by an abnormal node exit, and only then
+// clears the stale port and singleton lock files before a new browser starts. The recorded process group or the
+// profile singleton lock identifies the live browser; an unprovable live lock fails closed rather than deleting the
+// port file and launching a browser that cannot acquire the profile.
+func recoverManagedProfile(ctx context.Context, profileDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stoppedPID := 0
+	lockPID, lockKnown := managedChromiumLockPID(profileDir)
+	if pid, id, ok := readManagedProcessMarker(profileDir); ok {
+		if managedProcessIdentityLive(pid, id) {
+			if err := stopManagedOrphanProcessGroup(pid, id); err != nil {
+				return err
+			}
+			stoppedPID = pid
+		}
+		removeManagedProcessMarker(profileDir)
+	}
+	if lockKnown && lockPID != stoppedPID && osproc.AliveMine(lockPID) && managedChromiumExecutable(lockPID) {
+		id := osproc.Identify(lockPID)
+		if err := stopManagedOrphanProcessGroup(lockPID, id); err != nil {
+			return fmt.Errorf("managed browser profile %s is held by live Chromium process %d: %w", profileDir, lockPID, err)
+		}
+	}
+	live, err := managedProfileLockLive(profileDir)
+	if err != nil {
+		return err
+	}
+	if live && lockKnown && lockPID == stoppedPID {
+		live = false // the process that held this lock was just stopped
+	}
+	if live {
+		return fmt.Errorf("managed browser profile %s is still locked by a live Chromium process", profileDir)
+	}
+	for _, name := range append([]string{"DevToolsActivePort"}, managedProfileLockEntries...) {
+		if err := os.Remove(filepath.Join(profileDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("clear stale managed browser profile file %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, args []string, profileDir string) (*managedBrowser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := recoverManagedProfile(ctx, profileDir); err != nil {
+		return nil, fmt.Errorf("recover managed browser profile: %w", err)
+	}
+	portFile := filepath.Join(profileDir, "DevToolsActivePort")
+	b := &managedBrowser{exited: make(chan struct{}), stderr: &osproc.TailBuffer{}}
+	cmd := exec.Command(bin.Path(), args...)
+	cmd.Stdout = b.stderr
+	cmd.Stderr = b.stderr
+	cmd.SysProcAttr = osproc.GroupAttr()
+	if err := cmd.Start(); err != nil {
+		return nil, &managedProcessError{err: fmt.Errorf("could not start %s: %w", bin.Name(), err)}
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(b.exited)
+	}()
+	if err := writeManagedProcessMarker(profileDir, cmd.Process.Pid); err != nil {
+		_ = osproc.StopGroup(cmd.Process.Pid, true)
+		select {
+		case <-b.exited:
+		case <-time.After(2 * time.Second):
+		}
+		_ = osproc.SweepGroup(cmd.Process.Pid, 2*time.Second)
+		removeManagedProcessMarker(profileDir)
+		return nil, &managedProcessError{err: fmt.Errorf("record %s managed browser process: %w", bin.Name(), err)}
+	}
+	var stopOnce sync.Once
+	stopProc := func() {
+		stopOnce.Do(func() {
+			pid := cmd.Process.Pid
+			_ = osproc.StopGroup(pid, false)
+			select {
+			case <-b.exited:
+			case <-time.After(2 * time.Second):
+				_ = osproc.StopGroup(pid, true)
+				select {
+				case <-b.exited:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			_ = osproc.SweepGroup(pid, 2*time.Second)
+			select {
+			case <-b.exited:
+				removeManagedProcessMarker(profileDir)
+			default:
+			}
+		})
+	}
+	b.stopProc = stopProc
+
+	port, err := waitDevToolsActivePort(ctx, portFile, b.exited, b.stderr)
+	if err == nil {
+		cfg := cdpConfig{
+			BaseURL: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+			Host:    "127.0.0.1",
+			Port:    port,
+		}
+		if waitErr := waitManagedEndpoint(ctx, cfg, b.exited); waitErr == nil {
+			b.cfg = cfg
+			return b, nil
+		} else {
+			err = waitErr
+		}
+	}
+	stopProc()
+	return nil, &managedProcessError{err: fmt.Errorf("%s did not start managed loopback CDP: %w", bin.Name(), err), stderr: b.stderr.String()}
+}
+
+func waitDevToolsActivePort(ctx context.Context, path string, exited <-chan struct{}, stderr *osproc.TailBuffer) (int, error) {
+	deadline := time.NewTimer(20 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if len(lines) > 0 {
+				if port, err := strconv.Atoi(strings.TrimSpace(lines[0])); err == nil && port >= 1 && port <= 65535 {
+					return port, nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-deadline.C:
+			return 0, errors.New("timed out waiting for DevToolsActivePort")
+		case <-exited:
+			return 0, fmt.Errorf("browser exited before its debugging port was ready: %s", osproc.LastLines(stderr.String(), 2))
+		case <-tick.C:
+		}
+	}
+}
+
+func waitManagedEndpoint(ctx context.Context, cfg cdpConfig, exited <-chan struct{}) error {
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	var lastErr error
+	for {
+		if _, err := discoverCDP(ctx, cfg); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for loopback CDP: %w", lastErr)
+		case <-exited:
+			return errors.New("browser exited before loopback CDP answered")
+		case <-tick.C:
+		}
+	}
+}
+
+// managedCDPStatus answers browser.status for managed Linux Chromium CDP. It discovers and starts the policy
+// browser on demand and probes its loopback /json/version endpoint.
+func managedCDPStatus(ctx context.Context) proto.Browser {
+	lease, err := acquireManagedCDP(ctx, false)
+	if err != nil {
+		return proto.Browser{
+			Backend:   cdpBackendName,
+			Installed: true,
+			SetUp:     true,
+			Analytics: "off",
+			Ready:     false,
+			Note:      "Managed Linux Chromium CDP is unavailable: " + err.Error(),
+		}
+	}
+	defer lease.Release()
+	ok, info, note := probeCDP(ctx, lease.b.cfg)
+	return proto.Browser{
+		Backend:   cdpBackendName,
+		Installed: true,
+		SetUp:     true,
+		Analytics: "off",
+		Ready:     ok,
+		Version:   info.Browser,
+		Note:      note,
+	}
+}
+
+// withTabSlot serializes persistent session-tab creation for this managed browser and refuses a new tab once the
+// machine-wide ceiling is reached. Ephemeral runner and cookie tabs are not session tabs and do not take a slot.
+func (b *managedBrowser) withTabSlot(ctx context.Context, client *cdpClient, fn func() error) error {
+	b.tabMu.Lock()
+	defer b.tabMu.Unlock()
+	ids := cdpSessions.mappedTargetIDs()
+	if len(ids) > 0 {
+		var resp struct {
+			TargetInfos []struct {
+				TargetID string `json:"targetId"`
+			} `json:"targetInfos"`
+		}
+		if err := client.call(ctx, "", "Target.getTargets", map[string]any{}, &resp); err != nil {
+			return fmt.Errorf("check managed browser tab ceiling: %w", err)
+		}
+		live := make(map[string]struct{}, len(resp.TargetInfos))
+		for _, info := range resp.TargetInfos {
+			if info.TargetID != "" {
+				live[info.TargetID] = struct{}{}
+			}
+		}
+		open := 0
+		for id := range ids {
+			if _, ok := live[id]; ok {
+				open++
+			}
+		}
+		if open >= managedTabsMax {
+			return fmt.Errorf("managed Linux Chromium reached its tab ceiling of %d open tabs", managedTabsMax)
+		}
+	}
+	return fn()
+}

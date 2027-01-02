@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/browserhost"
 )
 
 type cdpRPCError struct {
@@ -48,6 +50,12 @@ type cdpClient struct {
 	done      chan struct{}
 	err       error
 	closeOnce sync.Once
+
+	// Managed Linux CDP only: the loopback policy proxy credential answered through Fetch.authRequired, the lease
+	// release that starts the browser's idle shutdown timer, and the shared tab-ceiling gate for session tabs.
+	proxyAuth *browserhost.ProxyAuth
+	release   func()
+	tabGate   func(ctx context.Context, fn func() error) error
 }
 
 type httpClientCloser struct {
@@ -83,13 +91,45 @@ func dialCDP(ctx context.Context, rawWSURL string, expectedPort int) (*cdpClient
 }
 
 func cdpConnect(ctx context.Context) (*cdpClient, cdpVersionInfo, error) {
-	cfg, configured, err := loadCDPConfig()
+	ep, configured, err := loadCDPEndpoint()
 	if !configured {
-		return nil, cdpVersionInfo{}, errors.New("Linux browser CDP is not configured: set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL to a loopback Chromium endpoint")
+		return nil, cdpVersionInfo{}, errors.New("Linux browser CDP is not configured: set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL to a loopback Chromium endpoint, or opt in to managed mode with PERSONA_BROWSER_MANAGED=1")
 	}
 	if err != nil {
 		return nil, cdpVersionInfo{}, err
 	}
+	if ep.managed {
+		lease, err := acquireManagedCDP(ctx, false)
+		if err != nil {
+			return nil, cdpVersionInfo{}, err
+		}
+		cfg := lease.b.cfg
+		info, err := discoverCDP(ctx, cfg)
+		if err != nil {
+			lease.Release()
+			if ctx.Err() == nil {
+				invalidateCDPCache()
+			}
+			return nil, cdpVersionInfo{}, fmt.Errorf("reach managed loopback CDP at %s: %w", cfg.BaseURL, err)
+		}
+		client, err := dialCDP(ctx, info.WebSocketDebuggerURL, cfg.Port)
+		if err != nil {
+			lease.Release()
+			if ctx.Err() == nil {
+				invalidateCDPCache()
+			}
+			return nil, cdpVersionInfo{}, err
+		}
+		auth := lease.b.proxy.Auth()
+		client.proxyAuth = &auth
+		client.release = lease.Release
+		b := lease.b
+		client.tabGate = func(callCtx context.Context, fn func() error) error {
+			return b.withTabSlot(callCtx, client, fn)
+		}
+		return client, info, nil
+	}
+	cfg := ep.cfg
 	info, err := discoverCDP(ctx, cfg)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -249,6 +289,10 @@ func (c *cdpClient) close() {
 		<-c.done
 		if c.httpClient != nil {
 			c.httpClient.closeIdle()
+		}
+		if c.release != nil {
+			c.release()
+			c.release = nil
 		}
 	})
 }

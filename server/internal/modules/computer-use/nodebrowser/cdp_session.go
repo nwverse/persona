@@ -45,6 +45,27 @@ func (s *cdpSessionStore) reset() {
 	cdpSnapshotLocks.reset()
 }
 
+// mappedTargetIDs returns every Chromium target ID currently tracked by any session.
+func (s *cdpSessionStore) mappedTargetIDs() map[string]struct{} {
+	s.mu.Lock()
+	states := make([]*cdpSessionState, 0, len(s.sessions))
+	for _, st := range s.sessions {
+		states = append(states, st)
+	}
+	s.mu.Unlock()
+	out := map[string]struct{}{}
+	for _, st := range states {
+		st.mu.Lock()
+		for _, tid := range st.pages {
+			if tid != "" {
+				out[tid] = struct{}{}
+			}
+		}
+		st.mu.Unlock()
+	}
+	return out
+}
+
 func (s *cdpSessionStore) get(session string) *cdpSessionState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,41 +251,55 @@ func (s *cdpSessionStore) attachOrCreateTargetLocked(ctx context.Context, client
 		}
 	}
 
-	var created struct {
-		TargetID string `json:"targetId"`
-	}
-	guard.beginCreateTarget()
-	err = client.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created)
-	guard.endCreateTarget()
-	if err != nil {
-		return "", "", pruned, fmt.Errorf("create browser tab: %w", err)
-	}
-	if created.TargetID == "" {
-		return "", "", pruned, fmt.Errorf("create browser tab: empty targetId")
-	}
-	guard.markKnownTarget(created.TargetID)
-	var attach struct {
-		SessionID string `json:"sessionId"`
-	}
-	guard.beginAttachTarget(created.TargetID)
-	err = client.call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": created.TargetID,
-		"flatten":  true,
-	}, &attach)
-	guard.endAttachTarget(created.TargetID, attach.SessionID)
-	if err != nil || attach.SessionID == "" {
-		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		_ = client.call(cleanCtx, "", "Target.closeTarget", map[string]any{"targetId": created.TargetID}, nil)
-		cleanCancel()
-		if err != nil {
-			return "", "", pruned, fmt.Errorf("attach browser tab: %w", err)
+	createAndAttach := func() (string, string, error) {
+		var created struct {
+			TargetID string `json:"targetId"`
 		}
-		return "", "", pruned, fmt.Errorf("attach browser tab: empty sessionId")
+		guard.beginCreateTarget()
+		createErr := client.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}, &created)
+		guard.endCreateTarget()
+		if createErr != nil {
+			return "", "", fmt.Errorf("create browser tab: %w", createErr)
+		}
+		if created.TargetID == "" {
+			return "", "", fmt.Errorf("create browser tab: empty targetId")
+		}
+		guard.markKnownTarget(created.TargetID)
+		var attach struct {
+			SessionID string `json:"sessionId"`
+		}
+		guard.beginAttachTarget(created.TargetID)
+		attachErr := client.call(ctx, "", "Target.attachToTarget", map[string]any{
+			"targetId": created.TargetID,
+			"flatten":  true,
+		}, &attach)
+		guard.endAttachTarget(created.TargetID, attach.SessionID)
+		if attachErr != nil || attach.SessionID == "" {
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = client.call(cleanCtx, "", "Target.closeTarget", map[string]any{"targetId": created.TargetID}, nil)
+			cleanCancel()
+			if attachErr != nil {
+				return "", "", fmt.Errorf("attach browser tab: %w", attachErr)
+			}
+			return "", "", fmt.Errorf("attach browser tab: empty sessionId")
+		}
+		st.mu.Lock()
+		st.pages[alias] = created.TargetID
+		st.mu.Unlock()
+		return created.TargetID, attach.SessionID, nil
 	}
-	st.mu.Lock()
-	st.pages[alias] = created.TargetID
-	st.mu.Unlock()
-	return created.TargetID, attach.SessionID, pruned, nil
+	if client.tabGate != nil {
+		if gateErr := client.tabGate(ctx, func() error {
+			var callErr error
+			targetID, cdpSessionID, callErr = createAndAttach()
+			return callErr
+		}); gateErr != nil {
+			return "", "", pruned, gateErr
+		}
+		return targetID, cdpSessionID, pruned, nil
+	}
+	targetID, cdpSessionID, err = createAndAttach()
+	return targetID, cdpSessionID, pruned, err
 }
 
 // createNewPage allocates a new isolated about:blank tab inside the session, capped at maxCDPTabsPerSession.
@@ -673,6 +708,7 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 		"patterns": []map[string]any{
 			{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
 		},
+		"handleAuthRequests": g.client.proxyAuth != nil,
 	}, nil); err != nil {
 		return fmt.Errorf("enable site guard (Fetch.enable): %w", err)
 	}
