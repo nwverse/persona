@@ -126,7 +126,7 @@ func TestSplitCLIArgs(t *testing.T) {
 		{[]string{"--help", "im", "+messages-send", "--", "extra"}, false},
 		{[]string{"--unknown", "value", "im", "+messages-send"}, true},
 	} {
-		words, _, unknown := SplitCLIArgs(tc.args, map[string]bool{"--help": true}, map[string]bool{"--as": true})
+		words, _, unknown, _ := SplitCLIArgs(tc.args, map[string]bool{"--help": true}, map[string]bool{"--as": true})
 		if unknown != tc.unknown || len(words) != 2 || words[0] != "im" || words[1] != "+messages-send" {
 			t.Fatalf("%v: words=%v unknown=%v", tc.args, words, unknown)
 		}
@@ -166,7 +166,7 @@ func TestReadonlyArgs(t *testing.T) {
 		check(cmd, true)
 	}
 	for _, flag := range []string{"--unknown=val", "-xfoo", "-x=foo", "-hx"} {
-		if _, _, unknown := SplitCLIArgs([]string{flag, "docs", "get"}, switches, values); !unknown {
+		if _, _, unknown, _ := SplitCLIArgs([]string{flag, "docs", "get"}, switches, values); !unknown {
 			t.Errorf("trusted %s", flag)
 		}
 	}

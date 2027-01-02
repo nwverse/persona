@@ -74,6 +74,16 @@ struct ReplyUsageMap: Equatable {
 /// while a translation of it runs or shows (#21695).
 struct ReplyUsageFooter: View {
     var item: Item
+    /// When true, renders only the inline metadata controls (`[Translate?]  16:15  ~$0.17`) without top spacing or
+    /// `ReplyTranslationStatus`, for merging on the same row to the right of `MessagePinnedActions` (#53284).
+    var inline = false
+    #if os(iOS)
+    /// Optional pre-resolved message footer placement projection; falls back to `\.messagePlacementHub` when nil.
+    var placement: UIPlacementProjection? = nil
+    #endif
+    #if DEBUG && os(iOS)
+    var probeSpace: String? = nil
+    #endif
     @Environment(\.replyUsage) private var usage
     @Environment(\.chatLayout) private var layout
     @Environment(\.replyAnswers) private var answers
@@ -84,38 +94,95 @@ struct ReplyUsageFooter: View {
     @Environment(\.messagePlacementHub) private var hub
     #endif
 
+    /// Resolved footer state shared with `MessagePinnedActions` so inline merging and standalone rendering agree on
+    /// whether a reply has visible timestamp/usage or translation metadata.
+    struct Resolved {
+        let translation: (row: ReplyTranslationRow, text: String, group: String)?
+        let showsTranslate: Bool
+        let showsUsage: Bool
+        let usageView: ReplyUsageView?
+        let hasTimestamp: Bool
+
+        var hasUsageLine: Bool { usageView != nil && (hasTimestamp || showsUsage) }
+        var hasTranslateControl: Bool { translation != nil && showsTranslate }
+        var hasInlineRow: Bool { hasTranslateControl || hasUsageLine }
+        var hasAnyContent: Bool { translation != nil || hasUsageLine }
+    }
+
+    static func resolve(
+        item: Item,
+        usage: ReplyUsageMap,
+        layout: ChatLayout,
+        answers: Set<String>,
+        group: String?,
+        memoScope: String,
+        showsTranslate: Bool,
+        showsUsage: Bool
+    ) -> Resolved {
+        let translation: (row: ReplyTranslationRow, text: String, group: String)?
+        if let group, answers.contains(item.id), let text = item.text,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item))
+            let offers = (showsTranslate && !layout.reading && !TranslationSwitch.shared.isOff(group)
+                          && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target))
+                || row.translating(text)
+            translation = offers ? (row, text, group) : nil
+        } else {
+            translation = nil
+        }
+        return Resolved(
+            translation: translation,
+            showsTranslate: showsTranslate,
+            showsUsage: showsUsage,
+            usageView: usage[item.id],
+            hasTimestamp: item.ts?.isMeaningful == true
+        )
+    }
+
     var body: some View {
         #if os(iOS)
-        let placement = hub?.uiPlacementProjection(in: MessageFooterPlacement.region.id)
-        let showsTranslate = placement?.deviceVisibility(of: MessageFooterPlacement.translate.id) == nil
-        let showsUsage = placement?.deviceVisibility(of: MessageFooterPlacement.turnUsage.id) == nil
+        let resolvedPlacement = placement ?? hub?.uiPlacementProjection(in: MessageFooterPlacement.region.id)
+        let showsTranslate = resolvedPlacement?.deviceVisibility(of: MessageFooterPlacement.translate.id) == nil
+        let showsUsage = resolvedPlacement?.deviceVisibility(of: MessageFooterPlacement.turnUsage.id) == nil
         #else
         let showsTranslate = true
         let showsUsage = true
         #endif
-        let view = usage[item.id]
-        if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           case let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item)),
-           (showsTranslate && !layout.reading && !TranslationSwitch.shared.isOff(group)
-            && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
+        let resolved = Self.resolve(
+            item: item,
+            usage: usage,
+            layout: layout,
+            answers: answers,
+            group: group,
+            memoScope: memoScope,
+            showsTranslate: showsTranslate,
+            showsUsage: showsUsage
+        )
+        if let translation = resolved.translation, !inline || resolved.hasInlineRow {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                ReplyTranslationStatus(row: row, text: text)
-                HStack(spacing: Theme.Space.sm) {
-                    if showsTranslate { ReplyTranslationControl(row: row, text: text, group: group) }
-                    if let view { usageLine(view, showsUsage: showsUsage) }
+                if !inline {
+                    ReplyTranslationStatus(row: translation.row, text: translation.text)
+                }
+                HStack(alignment: .center, spacing: Theme.Space.sm) {
+                    if showsTranslate {
+                        ReplyTranslationControl(row: translation.row, text: translation.text, group: translation.group)
+                    }
+                    if let view = resolved.usageView, !inline || resolved.hasUsageLine {
+                        usageLine(view, showsUsage: showsUsage)
+                    }
                 }
                 // Translate's 44 pt reach past the row, which is as tall as its icon.
-                .padding(.vertical, -Theme.Space.sm)
+                .padding(.vertical, inline ? -Theme.Space.s : -Theme.Space.sm)
             }
             .font(Theme.Font.caption)
             .foregroundStyle(Theme.Reply.secondaryInk)
             // 12 pt under the reply: at 4 pt a press on its last line went to Translate below it (#24011).
-            .padding(.top, Theme.Space.m)
-        } else if let view {
+            .padding(.top, inline ? Theme.Space.flush : Theme.Space.m)
+        } else if let view = resolved.usageView, !inline || resolved.hasUsageLine {
             usageLine(view, showsUsage: showsUsage)
                 .font(Theme.Font.caption)
                 .foregroundStyle(Theme.Reply.secondaryInk)
-                .padding(.top, Theme.Space.m)
+                .padding(.top, inline ? Theme.Space.flush : Theme.Space.m)
         }
     }
 
@@ -136,6 +203,9 @@ struct ReplyUsageFooter: View {
             }
         }
         .accessibilityIdentifier("chat.reply-usage")
+        #if DEBUG && os(iOS)
+        .messageFooterFrameProbe(id: "chat.reply-usage", space: probeSpace)
+        #endif
         .onAppear {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-showReplyUsage") { open = true }

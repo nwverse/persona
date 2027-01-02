@@ -965,11 +965,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			InternalFleetAutonomyCallerOK: func(context.Context, string, string) bool { return false },
 			KnownSpace:                    func(context.Context, string) (string, error) { return "", nil },
 			SourceRequiresChosenSender:    func(string) bool { return false },
-			SavedLeaders:                  func(context.Context) ([]string, bool) { return nil, true },
-			MainOn:                        func(context.Context, string, string) bool { return false },
-			TodoTitle:                     func(string) (string, bool) { return "", false },
-			TodosChanged:                  func(context.Context) {},
-			TrackTitle:                    func(context.Context, string) (string, bool) { return "", false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewExternalSources(nil, nonNilRequest, full) })
 		assertMissingPortPanic(t, "Request", func() { NewExternalSources(nonNilBase, nil, full) })
@@ -979,11 +974,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"EnsureTodosLoaded", func(p *ExternalSourcesPorts) { p.EnsureTodosLoaded = nil }},
 			{"InternalFleetAutonomyCallerOK", func(p *ExternalSourcesPorts) { p.InternalFleetAutonomyCallerOK = nil }},
 			{"KnownSpace", func(p *ExternalSourcesPorts) { p.KnownSpace = nil }},
-			{"SavedLeaders", func(p *ExternalSourcesPorts) { p.SavedLeaders = nil }},
-			{"MainOn", func(p *ExternalSourcesPorts) { p.MainOn = nil }},
-			{"TodoTitle", func(p *ExternalSourcesPorts) { p.TodoTitle = nil }},
-			{"TodosChanged", func(p *ExternalSourcesPorts) { p.TodosChanged = nil }},
-			{"TrackTitle", func(p *ExternalSourcesPorts) { p.TrackTitle = nil }},
 			{"SourceRequiresChosenSender", func(p *ExternalSourcesPorts) { p.SourceRequiresChosenSender = nil }},
 		}, func(p ExternalSourcesPorts) { NewExternalSources(nonNilBase, nonNilRequest, p) })
 		if NewExternalSources(nonNilBase, nonNilRequest, full) == nil {
@@ -1013,29 +1003,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationMachine: func(context.Context, string, string) string { return "m1" },
 			ConversationSpace:   func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:   func(context.Context) error { return nil },
-			InteractionStore:    func(string) (feed.InteractionStore, string) { return nil, "" },
 			LaterTodos:          func(context.Context) (map[string]string, bool) { return nil, false },
-			MachineAllowed:      func(context.Context, string, string) bool { return true },
 			PendingInteractions: func() []proto.Interaction { return nil },
 			PresentItem:         func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
-			SessionTodos:        func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Todo:                func(string) (bool, bool) { return false, false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewFeed(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[FeedPorts]{
 			{"ConversationMachine", func(p *FeedPorts) { p.ConversationMachine = nil }},
 			{"ConversationSpace", func(p *FeedPorts) { p.ConversationSpace = nil }},
 			{"EnsureTodosLoaded", func(p *FeedPorts) { p.EnsureTodosLoaded = nil }},
-			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
-			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
 			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
-			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
 		if NewFeed(nonNilBase, full) == nil {
 			t.Fatal("NewFeed returned nil")
+		}
+		if NewFeed(nonNilBase, full, feed.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewFeed with collaborators returned nil")
 		}
 	})
 	t.Run("NewInfoTag", func(t *testing.T) {

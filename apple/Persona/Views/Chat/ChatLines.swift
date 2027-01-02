@@ -631,6 +631,7 @@ struct ChatLines {
         switch line.content {
         case .row(let row): return transcriptItems(row)
         case .userImages(_, let items), .recaps(_, let items): return items
+        case .supervisionInput(let item): return [item]
         case .apiError(let item, _, _): return [item]
         case .collaboration(let activity): return transcriptItems(.tools([.call(activity.call)]))
         case .work(_, let items, _, _, _):

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -112,7 +113,7 @@ func (s *rbLedgerProvStore) ListAssistantEntries(_ context.Context, p proto.Assi
 	return proto.AssistantEntriesResult{Entries: out}, nil
 }
 
-func (s *rbLedgerProvStore) AppendArtifactProvenanceVersion(_ context.Context, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *rbLedgerProvStore) AppendArtifactProvenanceVersion(_ context.Context, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	list := s.versions[in.ArtifactID]
@@ -121,7 +122,7 @@ func (s *rbLedgerProvStore) AppendArtifactProvenanceVersion(_ context.Context, i
 		latestVer = list[len(list)-1].Version
 	}
 	if in.ExpectedVersion > 0 && latestVer != in.ExpectedVersion {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactVersionConflict
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactVersionConflict
 	}
 	v := assistantwire.ArtifactProvenanceVersion{
 		ArtifactID:          in.ArtifactID,
@@ -132,7 +133,7 @@ func (s *rbLedgerProvStore) AppendArtifactProvenanceVersion(_ context.Context, i
 		Source:              in.Source,
 		PinnedOwner:         in.PinnedOwner || in.Source.IsOwner(),
 		Author:              in.Author,
-		ContentDigest:       db.ArtifactContentDigest(in.ContentText),
+		ContentDigest:       provenancestore.ArtifactContentDigest(in.ContentText),
 		ContentText:         in.ContentText,
 		ContentBytes:        int64(len(in.ContentText)),
 		RestoredFromVersion: in.RestoredFromVersion,
@@ -147,7 +148,7 @@ func (s *rbLedgerProvStore) LatestArtifactProvenanceVersion(_ context.Context, i
 	defer s.mu.Unlock()
 	list := s.versions[id]
 	if len(list) == 0 {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return list[len(list)-1], nil
 }
@@ -159,9 +160,9 @@ func (s *rbLedgerProvStore) GetArtifactProvenanceVersion(_ context.Context, id a
 			return v, nil
 		}
 	}
-	return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
-func (s *rbLedgerProvStore) ListArtifactProvenanceArtifacts(context.Context, db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (s *rbLedgerProvStore) ListArtifactProvenanceArtifacts(context.Context, provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return nil, nil
 }
 func (s *rbLedgerProvStore) ListArtifactProvenanceHistory(_ context.Context, id assistantwire.ProvenanceArtifactID, _ int) ([]assistantwire.ArtifactProvenanceVersion, error) {
@@ -171,7 +172,7 @@ func (s *rbLedgerProvStore) ListArtifactProvenanceHistory(_ context.Context, id 
 	slices.Reverse(out)
 	return out, nil
 }
-func (s *rbLedgerProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (s *rbLedgerProvStore) CreateArtifactProvenanceStaged(_ context.Context, in provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.LineageID != "" {
@@ -193,7 +194,7 @@ func (s *rbLedgerProvStore) CreateArtifactProvenanceStaged(_ context.Context, in
 		Source:          in.Source,
 		BaseVersion:     in.BaseVersion,
 		BaseDigest:      in.BaseDigest,
-		ProposedDigest:  db.ArtifactContentDigest(in.ProposedContent),
+		ProposedDigest:  provenancestore.ArtifactContentDigest(in.ProposedContent),
 		ProposedContent: in.ProposedContent,
 		Author:          in.Author,
 		LineageID:       in.LineageID,
@@ -208,7 +209,7 @@ func (s *rbLedgerProvStore) GetArtifactProvenanceStaged(_ context.Context, id as
 	defer s.mu.Unlock()
 	st, ok := s.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return st, nil
 }
@@ -230,25 +231,25 @@ func (s *rbLedgerProvStore) DecideArtifactProvenanceStaged(_ context.Context, id
 	defer s.mu.Unlock()
 	st, ok := s.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	if st.Status != expected {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactStagedAlreadyDecided
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactStagedAlreadyDecided
 	}
 	st.Status = next
 	st.DecidedBy = by
 	s.staged[id] = st
 	return st, nil
 }
-func (s *rbLedgerProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Context, id assistantwire.ProvenanceStageID, by string, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+func (s *rbLedgerProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Context, id assistantwire.ProvenanceStageID, by string, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	if st.Status != assistantwire.ProvenanceStagePending {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactStagedAlreadyDecided
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactStagedAlreadyDecided
 	}
 	list := s.versions[in.ArtifactID]
 	var latestVer int64
@@ -256,7 +257,7 @@ func (s *rbLedgerProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.C
 		latestVer = list[len(list)-1].Version
 	}
 	if st.BaseVersion > 0 && latestVer != st.BaseVersion {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactVersionConflict
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactVersionConflict
 	}
 	st.Status = assistantwire.ProvenanceStageApproved
 	st.DecidedBy = by
@@ -270,7 +271,7 @@ func (s *rbLedgerProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.C
 		Source:        in.Source,
 		PinnedOwner:   in.PinnedOwner || in.Source.IsOwner(),
 		Author:        in.Author,
-		ContentDigest: db.ArtifactContentDigest(in.ContentText),
+		ContentDigest: provenancestore.ArtifactContentDigest(in.ContentText),
 		ContentText:   in.ContentText,
 		ContentBytes:  int64(len(in.ContentText)),
 		Note:          in.Note,
@@ -336,7 +337,7 @@ func openRulebookProvStore(t *testing.T, base *platformtest.FakeBase) (platform.
 			t.Fatalf("TruncateForTest: %v", err)
 		}
 		t.Cleanup(d.Close)
-		return d, d
+		return d, provenancestore.NewFromDB(d)
 	}
 	s := newRBLedgerProvStore(base.MemStore())
 	return s, s

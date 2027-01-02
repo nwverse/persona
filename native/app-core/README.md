@@ -150,6 +150,7 @@ emulator results never fill the physical-device column.
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
 | `meeting_echo` / `meeting_transcription_problems` / `capability_matrix` | [25 echo decisions](../../spec/fixtures/meeting-echo/README.md), [9 transcription problems](../../spec/fixtures/meeting-transcription-problems/README.md), [6 snapshots](../../spec/fixtures/capability-matrix/cases.json) and bounded matrices | All 40 under CheckJNI, test declarations only | All 40, independent C11 client | | All 40 through the helper and explicitly registered hooks | Compile and declaration checks only | Offline replay only (#53189) | No device run |
+| `people_lookup_bounds` / `main_chat_background` / `onboard_presets` | [30 lookup boundaries](../../spec/fixtures/people-lookup-bounds/README.md), [46 detachment decisions](../../spec/fixtures/main-chat-background/cases.json), [7 preset previews](../../spec/fixtures/onboard-presets/cases.json) and bounded matrices | All 83 under CheckJNI, test declarations only | All 83, independent C11 client | | All 83 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53266) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1333,6 +1334,43 @@ The isolated host link retains the constructor's registration descriptor and nam
 callbacks, argument conversions and return values are the generated binding's. This is not an OHOS device or HAP
 run. The regular core lane uses `host_replay`, checks the OHOS target and verifies the NAPI declarations.
 
+## People lookup, main-chat background and preset previews (#53266)
+
+For native maintainers testing existing contracts off the UI thread. `lookup-background-presets` enables
+three pure readers in default host builds and the OHOS adapter, not Android Release. No page registers
+these optional hooks. The [manifest](tests/lookup_background_presets_manifest.json) pins names and order;
+the harnesses expand repeated strings, never sending names, repeat counts or expected answers. Each request
+is one JSON object of at most 512 KiB. Invalid requests yield empty bytes in C, an empty JNI string or a NAPI error.
+
+- `people_lookup_bounds` takes `{operation, input}`. `parse_href` takes `{href}` and returns `{query, source}`
+  (nullable source) or JSON `null`. Unlike legacy clients that can keep malformed escapes, this reader rejects
+  them, invalid UTF-8 and decoded controls. It counts Unicode scalars after decoding: at most 128 in a bare ID
+  or in a complete scoped query. `client_wire` takes `{queries, supports_sourceless_uri?}` and returns
+  `{wire_queries}` in first-seen order after fallback. `provider_wire` takes `{query, prefixes, target_source?}`
+  and returns `{ok, wire_query}` after the hub's rewrite for one provider. Declared prefixes are ASCII;
+  for synthetic aliases the comparison follows Go's Unicode simple folds without expanding a scalar.
+  No provider is contacted.
+- `main_chat_background` takes one shared `evidence` object, not a transcript. The JSON string `""` means
+  keep the round visible. Session attention, owner provenance, failed turns and owner-facing actions override
+  routine categories. The legacy fixture represents a fold with an error; explicit `owner_alert` and
+  `unrecovered_error` describe newer fold evidence. The server still owns pairing and live notifications.
+- `onboard_presets` takes `{preset, enabled?, before?, request_changes?}` and returns `{changes}` in catalog
+  order or `{error}` (`invalid` or `unavailable`). Only the three catalog keys can be overridden. Missing
+  stored values omit `before`; boolean false is explicit as in the fixture. The reader cannot apply or undo.
+
+The [optional differential](tests/lookup_background_presets_differential.mjs) runs `providerWireQuery`,
+`StrictMainBackgroundCategory` and `onboardpreset.Preview` through a Go test overlay. Node loads the Web
+parser and captures the outgoing `resolveBatch` list instead of sending it. Run from `native/app-core`
+with Go, Node.js 24 and Python 3:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/lookup_background_presets_differential.mjs
+```
+
+On Linux, `bash tests/snapshot_napi.sh` also exercises all 83 cases through the generated Node-API callbacks
+and the registry. Use the same host prerequisites as for speaker alignment above. No device library is loaded.
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1914,6 +1952,8 @@ timelines and `persona_core_project_screen_tier_policy` for 29 decision timeline
 nine classifications, `persona_core_project_capability_matrix` for six readiness snapshots,
 `persona_core_project_speakers_align` for 23 timelines, `persona_core_project_agent_highlights` for four rankings
 and `persona_core_project_todo_push` for eight decisions,
+`persona_core_project_people_lookup_bounds` for 30 queries, `persona_core_project_main_chat_background` for
+46 rounds and `persona_core_project_onboard_presets` for seven previews,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -2245,6 +2285,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectScreenTierLadder`, `coreProjectScreenTierSignals`, `coreProjectScreenTierPolicy`,
 `coreProjectMeetingEcho`, `coreProjectMeetingTranscriptionProblems`, `coreProjectCapabilityMatrix`,
 `coreProjectSpeakersAlign`, `coreProjectAgentHighlights`, `coreProjectTodoPush`,
+`coreProjectPeopleLookupBounds`, `coreProjectMainChatBackground`, `coreProjectOnboardPresets`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

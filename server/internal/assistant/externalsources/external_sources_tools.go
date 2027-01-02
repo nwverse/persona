@@ -36,7 +36,7 @@ func (c *Component) ToolCaller(ctx context.Context, machine, session string) boo
 	if machine == "" || session == "" {
 		return false
 	}
-	return c.host.MainOn(ctx, machine, session)
+	return c.isMainOn(ctx, machine, session)
 }
 
 // ReadToolCaller says whether external_sources_read serves session on machine:
@@ -352,7 +352,7 @@ func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTarg
 	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	if _, exists := c.host.TodoTitle(string(id)); !exists {
+	if _, exists := c.todoTitle(string(id)); !exists {
 		return db.ErrTodoNotFound
 	}
 	return nil
@@ -384,7 +384,7 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 			}
 		}
 	} else if binding.TargetKind == w.ExternalTargetTodo {
-		if title, ok := c.host.TodoTitle(label); ok && title != "" {
+		if title, ok := c.todoTitle(label); ok && title != "" {
 			label = title
 		}
 	} else if name, exists, loaded := c.directionSnapshot(ctx, label); loaded && exists && name != "" {
@@ -394,7 +394,7 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 }
 
 // LookupBindingLabels returns privacy-safe (targetKind, title) pairs for explicit external
-// bindings matching path, resolving direction names and to-do titles through the Host.
+// bindings matching path, resolving direction names and to-do titles through the wired collaborators.
 func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRef) [][2]string {
 	if c == nil || len(path) == 0 {
 		return nil
@@ -415,7 +415,7 @@ func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRe
 				label = strings.TrimSpace(name)
 			}
 		} else if label == "" && m.TargetKind == w.ExternalTargetTodo {
-			if title, found := c.host.TodoTitle(string(m.TargetID)); found {
+			if title, found := c.todoTitle(string(m.TargetID)); found {
 				label = strings.TrimSpace(title)
 			}
 		}
