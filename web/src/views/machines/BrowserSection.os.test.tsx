@@ -50,6 +50,13 @@ const MAC_ONLY: readonly RegExp[] = [
   /\u753b\u9762\u5171\u6709/, // Screen Sharing (ja)
 ];
 
+// The generic unknown-OS allow copy per language, escaped so this test file stays ASCII.
+const GENERIC_ALLOW: Record<(typeof LANGS)[number], string> = {
+  en: "Let the assistant use this computer's browser",
+  "zh-Hans": "\u5141\u8bb8\u52a9\u624b\u4f7f\u7528\u8fd9\u53f0\u7535\u8111\u7684\u6d4f\u89c8\u5668",
+  ja: "\u30a2\u30b7\u30b9\u30bf\u30f3\u30c8\u306b\u3053\u306e\u30b3\u30f3\u30d4\u30e5\u30fc\u30bf\u30fc\u306e\u30d6\u30e9\u30a6\u30b6\u3092\u4f7f\u308f\u305b\u308b",
+};
+
 let state: MachineBrowser = { enabled: false };
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
 function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -126,6 +133,50 @@ describe("BrowserSection OS copy", () => {
     const ready = await render("darwin", { enabled: true, installed: true, set_up: true, ready: true, version: "0.6.2" });
     expect(ready).toContain("Mac");
     expect(ready).toContain("0.6.2");
+  });
+
+  it.each(LANGS)("keeps the older-hub macOS copy when os is absent or blank in %s", async (lang) => {
+    await initI18n(lang);
+    const darwinInstall = await render("darwin", { enabled: true, installed: false });
+    const darwinSetup = await render("darwin", { enabled: true, installed: true, set_up: false });
+    for (const missing of [undefined, "", "   "]) {
+      const install = await render(missing, { enabled: true, installed: false });
+      expect(install, `${lang} os=${JSON.stringify(missing)} install`).toBe(darwinInstall);
+      expect(install).toContain("Mac");
+      expect(MAC_ONLY.some((re) => re.test(install))).toBe(true);
+      const setup = await render(missing, { enabled: true, installed: true, set_up: false });
+      expect(setup, `${lang} os=${JSON.stringify(missing)} setup`).toBe(darwinSetup);
+      expect(setup).toContain("Mac");
+      expect(MAC_ONLY.some((re) => re.test(setup))).toBe(true);
+      expect(host.querySelectorAll("[data-step]")).toHaveLength(4);
+    }
+  });
+
+  it.each(LANGS)("renders the generic copy for a reported unrecognized OS in %s", async (lang) => {
+    await initI18n(lang);
+    const darwinInstall = await render("darwin", { enabled: true, installed: false });
+    for (const os of ["freebsd", "unknown"]) {
+      const states: [string, MachineBrowser][] = [
+        ["install", { enabled: true, installed: false }],
+        ["setup", { enabled: true, installed: true, set_up: false }],
+        ["unready", { enabled: true, installed: true, set_up: true, ready: false }],
+        ["ready", { enabled: true, installed: true, set_up: true, ready: true, version: "1.2.3", analytics: "on" }],
+      ];
+      for (const [name, b] of states) {
+        const text = await render(os, b);
+        expect(text.trim().length, `${lang} ${os} ${name} rendered nothing`).toBeGreaterThan(0);
+        expect(MAC_ONLY.filter((re) => re.test(text)).map(String), `${lang} ${os} ${name}: ${text}`).toEqual([]);
+        expect(text, `${lang} ${os} ${name} leaked a raw i18n key`).not.toMatch(/(?:lib-browser|machines-browsersection)\./);
+        if (name === "install") {
+          expect(text, `${lang} ${os} install uses the generic allow copy`).toContain(GENERIC_ALLOW[lang]);
+          expect(text, `${lang} ${os} install differs from the macOS copy`).not.toBe(darwinInstall);
+        }
+        if (name === "setup") {
+          expect(host.querySelectorAll("[data-step]")).toHaveLength(4);
+          expect(text, `${lang} ${os} setup uses generic steps`).not.toContain("Mac");
+        }
+      }
+    }
   });
 
   it("shows OS-specific install, setup and takeover guidance", async () => {

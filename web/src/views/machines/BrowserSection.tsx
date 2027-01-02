@@ -27,7 +27,7 @@ export function BrowserSection({ mid, browser, online, os, remoteBrowserCookies 
   mid: string;
   browser: MachineBrowser;
   online: boolean;
-  /** Machine.os: "darwin", "linux", "windows", or anything else as unknown. Absent reads as macOS (older hubs). */
+  /** Machine.os: "darwin", "linux", "windows", or anything else as unknown. Absent or blank reads as macOS (older hubs). */
   os?: string;
   remoteBrowserCookies?: boolean;
   initialCookieProfile?: RemoteBrowserCookieProfile;
@@ -48,7 +48,7 @@ function AssistantBrowserSection({ mid, browser, online, os, remoteBrowserCookie
   remoteBrowserCookies: boolean;
   initialCookieProfile?: RemoteBrowserCookieProfile;
 }) {
-  const kind = browserOS(os);
+  const kind = (os ?? "").trim() ? browserOS(os) : "darwin";
   const { shown, enabled, saving, acting, checking, toggle, postAction, recheck } = useMachineExtensionControl({
     mid,
     resource: "browser",

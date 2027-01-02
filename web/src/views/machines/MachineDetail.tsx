@@ -659,7 +659,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </div>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
-        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} os={m.os ?? m.system?.os} remoteBrowserCookies={m.remote_browser_cookies === true} initialCookieProfile={signinsProfile} />}
+        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} os={m.os?.trim() || m.system?.os} remoteBrowserCookies={m.remote_browser_cookies === true} initialCookieProfile={signinsProfile} />}
         {m.desktop && <DesktopSection mid={mid} desktop={m.desktop} online={online} screenModule={standaloneOn(SCREEN_PAGE)} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 
