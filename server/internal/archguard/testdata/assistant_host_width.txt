@@ -93,6 +93,7 @@ ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
 promisecheck          4    # embeds nothing
 todo/categories       4    # embeds platform.Base, platform.Routes
+todo/events             10   # embeds nothing
 workouts              3    # embeds platform.Base, platform.Routes
 agentprefs            3    # embeds platform.Base, platform.Routes
 appointments          3    # embeds nothing
