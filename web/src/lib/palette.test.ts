@@ -113,6 +113,16 @@ describe("registered commands", () => {
     expect(jump).toMatchObject({ title: "前往会话或标签页", chord: "Mod+K", section: "全局" });
     expect(list.find((c) => c.id === "app:right-panel")).toMatchObject({ section: "会话页", chord: "Mod+B" });
     expect(list.find((c) => c.id === "app:collapse-tree")).toMatchObject({ section: "侧边栏", chord: "Mod+Alt+Shift+Up" });
+    expect(list.find((c) => c.id === "app:new-conversation")).toMatchObject({ title: "新建对话", chord: "Mod+Alt+N", section: "全局" });
+  });
+  it("deduplicates app:new-conversation when both the registered shortcut and extra fallback are supplied", () => {
+    const fallback: PaletteCommand = { id: "app:new-conversation", title: "新对话", section: "全局", icon: "compose", run: () => {} };
+    const list = appCommands({ ...base, extra: [fallback] });
+    expect(list.filter((c) => c.id === "app:new-conversation")).toHaveLength(1);
+    expect(list.find((c) => c.id === "app:new-conversation")!.chord).toBe("Mod+Alt+N");
+    // When the shortcut is unavailable (e.g. standalone palette), the fallback extra entry still appears once.
+    const fallbackList = appCommands({ ...base, available: () => false, extra: [fallback] });
+    expect(fallbackList.map((c) => c.id)).toEqual(["app:new-conversation"]);
   });
   it("requires opt-in for new app commands, even with an available handler or a default chord", () => {
     const extra = { id: "app:future", title: "Future", run: () => {} };

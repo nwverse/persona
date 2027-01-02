@@ -248,4 +248,110 @@ describe("Mod+I focus-input shortcut (#15777)", () => {
     pressModI();
     expect(document.activeElement).toBe(host.querySelector(".xterm-helper-textarea"));
   });
+
+  it("navigates to /persona/new, closes the narrow drawer, and focuses the composer on new-conversation shortcut", async () => {
+    const closeDrawer = vi.fn();
+    function NarrowShell({ route, children }: { route: Route; children?: React.ReactNode }) {
+      useShortcuts({ route, narrow: true, toggleDrawer: vi.fn(), closeDrawer });
+      return <main>{children}</main>;
+    }
+    const pressNewChat = () => {
+      const mac = currentPlatform() === "mac";
+      const ev = new KeyboardEvent("keydown", {
+        key: "n",
+        code: "KeyN",
+        altKey: true,
+        metaKey: mac,
+        ctrlKey: !mac,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        window.dispatchEvent(ev);
+      });
+      return ev;
+    };
+
+    // From another page: navigates to /persona/new, closes drawer, and focuses on the next animation frame once rendered.
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    window.cancelAnimationFrame = () => {};
+    try {
+      history.replaceState(null, "", "/settings");
+      act(() => {
+        root.render(<NarrowShell route={{ name: "settings" }} />);
+      });
+      const navEv = pressNewChat();
+      expect(navEv.defaultPrevented).toBe(true);
+      expect(location.pathname).toBe("/persona/new");
+      expect(closeDrawer).toHaveBeenCalledTimes(1);
+      expect(rafQueue).toHaveLength(1);
+
+      // Route switches to /persona/new and mounts the composer; the scheduled rAF focuses it.
+      act(() => {
+        root.render(
+          <NarrowShell route={{ name: "persona-new" }}>
+            <button id="other-btn" type="button">Other</button>
+            <RichComposer />
+          </NarrowShell>,
+        );
+      });
+      const other = host.querySelector<HTMLButtonElement>("#other-btn")!;
+      other.focus();
+      expect(document.activeElement).toBe(other);
+      act(() => {
+        rafQueue.shift()!(0);
+      });
+      expect(document.activeElement).toBe(host.querySelector("[data-composer-input]"));
+
+      // Once on /persona/new, pressing the shortcut again refocuses the composer and closes the drawer without pushing history.
+      other.focus();
+      expect(document.activeElement).toBe(other);
+      const entries = history.length;
+      const refocusEv = pressNewChat();
+      expect(refocusEv.defaultPrevented).toBe(true);
+      expect(history.length).toBe(entries);
+      expect(closeDrawer).toHaveBeenCalledTimes(2);
+      expect(document.activeElement).toBe(host.querySelector("[data-composer-input]"));
+
+      // Invoked via runShortcut (command palette, no event): while a modal overlay is open, never steal focus synchronously or in rAF.
+      const dialog = document.createElement("div");
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("aria-modal", "true");
+      const dialogBtn = document.createElement("button");
+      dialog.append(dialogBtn);
+      host.append(dialog);
+      dialogBtn.focus();
+      const { runShortcut } = await import("./shortcuts");
+      act(() => {
+        runShortcut("new-conversation");
+      });
+      expect(document.activeElement).toBe(dialogBtn);
+      expect(rafQueue).toHaveLength(1);
+      act(() => {
+        rafQueue.shift()!(0);
+      });
+      expect(document.activeElement).toBe(dialogBtn);
+      dialog.remove();
+
+      // Invoked via runShortcut with no modal open: focuses the composer on rAF.
+      other.focus();
+      act(() => {
+        runShortcut("new-conversation");
+      });
+      expect(rafQueue).toHaveLength(1);
+      act(() => {
+        rafQueue.shift()!(0);
+      });
+      expect(document.activeElement).toBe(host.querySelector("[data-composer-input]"));
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+    }
+  });
 });

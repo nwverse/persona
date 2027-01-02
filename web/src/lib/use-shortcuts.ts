@@ -127,6 +127,7 @@ export function useShortcuts(ctx: ShortcutContext) {
   at.current = ctx;
 
   useEffect(() => {
+    let focusRaf = 0;
     const off = [
       registerShortcut("jump", () => paletteKey("jump")),
       registerShortcut("commands", () => paletteKey("command")),
@@ -137,6 +138,26 @@ export function useShortcuts(ctx: ShortcutContext) {
         navigate({ name: "persona" });
         // a route change closes the drawer (App.tsx); already on Persona it would stay open over it
         if (at.current.narrow) at.current.closeDrawer?.();
+      }),
+      // start a new assistant conversation (/persona/new, #53593) and ensure the composer takes focus
+      registerShortcut("new-conversation", ({ event }) => {
+        const already = at.current.route.name === "persona-new";
+        if (!already) navigate({ name: "persona-new" });
+        if (at.current.narrow) at.current.closeDrawer?.();
+        if (already && event) focusInput({ name: "persona-new" });
+        if (!already || !event) {
+          // Composer autoFocus handles fine pointers after mount; follow up once the route renders (or after the
+          // command palette closes and restores modal focus) so keyboard invocation focuses reliably without stealing
+          // focus from an open modal dialog underneath the palette.
+          cancelAnimationFrame(focusRaf);
+          focusRaf = requestAnimationFrame(() => {
+            focusRaf = 0;
+            const st = overlayState();
+            if (at.current.route.name === "persona-new" && (st === "none" || st === "drawer")) {
+              focusInput({ name: "persona-new" });
+            }
+          });
+        }
       }),
       // the Terminal page (/shell), where the hub opens My terminals; else the key is left to the page. On the page
       // already it takes the place of the shell on screen (which the page puts back), so Back does not repeat it.
@@ -249,6 +270,7 @@ export function useShortcuts(ctx: ShortcutContext) {
     addEventListener("mouseup", sideUp);
     addEventListener("auxclick", sideAux);
     return () => {
+      cancelAnimationFrame(focusRaf);
       removeEventListener("keydown", key);
       removeEventListener("mousedown", sideDown);
       removeEventListener("mouseup", sideUp);

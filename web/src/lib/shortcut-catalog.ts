@@ -6,6 +6,7 @@ import { commandLabel, SHORTCUTS } from "./shortcut-labels";
 import {
   chordText,
   currentPlatform,
+  currentWindowKind,
   DIGITS,
   formatChord,
   modName,
@@ -15,6 +16,7 @@ import {
   type Chord,
   type LabeledLocalShortcut,
   type Platform,
+  type WindowKind,
 } from "./shortcuts";
 import { conflictOf, LOCAL_SHORTCUTS as STRUCTURAL_LOCAL_SHORTCUTS } from "./shortcuts-edit";
 
@@ -32,7 +34,13 @@ export const LOCAL_SHORTCUTS: readonly LabeledLocalShortcut[] = STRUCTURAL_LOCAL
  * answer is the canonical chord, or why not: no Mod ("needs Ctrl"), a key chords do not use, a reserved chord, or
  * another command's ("already used by "X""). `bindings` are the chords as set (getConfigured): a command turned off keeps its chord.
  */
-export function checkBinding(id: string, pressed: (Chord & { mod: boolean }) | null, bindings: Bindings, platform: Platform = currentPlatform()): Check {
+export function checkBinding(
+  id: string,
+  pressed: (Chord & { mod: boolean }) | null,
+  bindings: Bindings,
+  platform: Platform = currentPlatform(),
+  windowKind: WindowKind = currentWindowKind(),
+): Check {
   if (!pressed) return { ok: false, reason: "key", message: t("lib-shortcuts.check_key") };
   if (!pressed.mod) return { ok: false, reason: "mod", message: t("lib-shortcuts.check_mod", { mod: modName(platform) }) };
   const def = shortcutDef(id);
@@ -42,7 +50,7 @@ export function checkBinding(id: string, pressed: (Chord & { mod: boolean }) | n
     if (!/^[1-9]$/.test(pressed.key)) return { ok: false, reason: "digits", message: t("lib-shortcuts.check_digits") };
     chord = chordText({ ...pressed, key: DIGITS });
   }
-  const why = reservedWhy(chord, platform);
+  const why = reservedWhy(chord, platform, windowKind);
   if (why) return { ok: false, reason: "reserved", message: t("lib-shortcuts.check_reserved", { chord: formatChord(chord, platform), why: t(`lib-shortcuts.reserved_${why}`) }) };
   const other = conflictOf(id, chord, bindings);
   if (other) return { ok: false, reason: "conflict", message: t("lib-shortcuts.check_conflict", { label: commandLabel(other.id) }), with: other.id, chord };

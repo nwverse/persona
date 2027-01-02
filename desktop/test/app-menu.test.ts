@@ -235,6 +235,27 @@ test("an application menu template exists on macOS only", async () => {
   }
 });
 
+test("macOS application menu does not bind Cmd/Ctrl+N or Cmd/Ctrl+T so renderer shortcuts receive them", async () => {
+  const strings = await loadStrings(locales, "en");
+  const entries = new EntryPreferences("darwin", { update: async () => {} }, { locateInSidebar: true });
+  const template = appMenuTemplate("darwin", "persona-desktop", strings, entries, { locateInSidebar() {} });
+  assert.ok(template);
+  const items: MenuItemConstructorOptions[] = [];
+  const walk = (list: readonly MenuItemConstructorOptions[]) => {
+    for (const item of list) {
+      items.push(item);
+      if (Array.isArray(item.submenu)) walk(item.submenu);
+    }
+  };
+  walk(template);
+  for (const item of items) {
+    assert.equal(item.accelerator, undefined, `unexpected menu accelerator on ${item.label ?? item.role ?? item.type}`);
+  }
+  const fileMenu = template.find((item) => item.role === "fileMenu");
+  assert.ok(Array.isArray(fileMenu?.submenu));
+  assert.deepEqual(fileMenu.submenu.map((item) => item.role), ["close"]);
+});
+
 test("all locale files have the same keys and include their own Locate label", async () => {
   const read = async (locale: Locale) => JSON.parse(await readFile(join(locales, `${locale}.json`), "utf8")) as Record<string, string>;
   const english = await read("en");
