@@ -279,9 +279,9 @@ import UIKit
         #expect(frame.width == Theme.Size.box280)
         #expect(frame.height == 204)
 
-        // Tight vertical space clamps panel height without overlapping card or top safe area.
+        // Tight vertical space above card (>= minimumUsableHeight) stays above card and enables scrolling.
         let tightCard = CGRect(x: 12, y: 220, width: 369, height: 108)
-        let tight = PhoneEffortPopoverGeometry.panelFrame(
+        let tight = PhoneEffortPopoverGeometry.placement(
             windowBounds: window,
             safeAreaInsets: safe,
             cardFrame: tightCard,
@@ -291,8 +291,27 @@ import UIKit
             edgeMargin: Theme.Space.m,
             verticalGap: Theme.Space.s
         )
-        #expect(tight.minY >= safe.top + Theme.Space.m - 0.5)
-        #expect(tight.maxY <= tightCard.minY - Theme.Space.s + 0.5)
+        #expect(tight.frame.minY >= safe.top + Theme.Space.m - 0.5)
+        #expect(tight.frame.maxY <= tightCard.minY - Theme.Space.s + 0.5)
+        #expect(tight.frame.height >= Theme.Size.box120)
+        #expect(tight.scrollsVertically, "constrained height must enable vertical scrolling so Cancel/Apply stay reachable")
+
+        // Extreme constrained viewport (e.g. compact landscape with tall draft leaving < minimumUsableHeight above card)
+        // falls back to a usable scrollable frame inside the safe vertical band instead of collapsing to 0 pt.
+        let extremeCard = CGRect(x: 12, y: 120, width: 369, height: 108)
+        let extreme = PhoneEffortPopoverGeometry.placement(
+            windowBounds: CGRect(x: 0, y: 0, width: 667, height: 375),
+            safeAreaInsets: UIEdgeInsets(top: 20, left: 0, bottom: 20, right: 0),
+            cardFrame: extremeCard,
+            triggerFrame: trigger,
+            preferredWidth: Theme.Size.box280,
+            fittedHeight: 220,
+            edgeMargin: Theme.Space.m,
+            verticalGap: Theme.Space.s
+        )
+        #expect(extreme.frame.height >= Theme.Size.box120, "panel must never collapse to unusable height (\(extreme.frame.height))")
+        #expect(extreme.frame.minY >= 20 + Theme.Space.m - 0.5)
+        #expect(extreme.frame.maxY <= 375 - 20 - Theme.Space.m + 0.5)
     }
 
     @Test func phoneEffortPanelOpenCancelApplyAndOutsideTapKeepComposerAndBaselineStable() async throws {
@@ -387,12 +406,64 @@ import UIKit
 
                 saveShotIfRequested(window, name: "effort-panel-closed-\(scheme == .dark ? "dark" : "light")")
 
-                // 3. Re-open and dismiss via escape / outside backdrop with 0 pt displacement.
+                // 3. Re-open, move the UISlider to "xhigh", tap Apply, and assert the new effort is applied with 0 pt shift.
+                try await activateButton("shell-composer-modes", in: window)
+                _ = try await waitForElements(["composer-effort-slider", "composer-effort-apply"], in: window)
+                let applyOverlay = try #require(
+                    window.rootViewController?.view.subviews.last { $0 is PhoneEffortOverlayContainer } as? PhoneEffortOverlayContainer
+                )
+                let applyPanelView = try #require(applyOverlay.panelView)
+                let uiSlider = try #require(findView(ofType: UISlider.self, in: applyPanelView))
+                uiSlider.setValue(3, animated: false)
+                uiSlider.sendActions(for: .valueChanged)
+                try await waitUntil("effort preview updated to Extra High and Apply enabled") {
+                    window.layoutIfNeeded()
+                    let preview = self.findAccessibilityElement(id: "composer-effort-preview", in: window)
+                    let applyEnabled = RuntimeCLI.elements(matching: ["id": "composer-effort-apply"]).first {
+                        RuntimeCLI.view(of: $0.object)?.window === window
+                    }?.traits.contains(.notEnabled) == false
+                    return (preview?.accessibilityLabel == "Extra High" || preview?.accessibilityValue == "Extra High") && applyEnabled
+                }
+                try await activateButton("composer-effort-apply", in: window)
+                try await waitUntil("Apply dismissed PhoneEffortPanel and recorded choice") {
+                    self.elementFrame(id: "composer-effort-apply", in: window) == nil && state.selectedEffort == "xhigh"
+                }
+                #expect(state.appliedEfforts == ["xhigh"], "Apply must invoke choice.apply with the selected slider level")
+                let fieldAfterApply = field.convert(field.bounds, to: window)
+                let modesAfterApply = modesView.convert(modesView.bounds, to: window)
+                #expect(abs(fieldAfterApply.minY - fieldFrameBefore.minY) <= 0.5)
+                #expect(abs(modesAfterApply.midY - modesFrameBefore.midY) <= 0.5)
+
+                // 4. Re-open and exercise real outside-tap vs inside-panel hit testing & dismissal through PhoneEffortOverlayContainer.
                 try await activateButton("shell-composer-modes", in: window)
                 _ = try await waitForElements(["composer-effort-cancel"], in: window)
-                let overlay = try #require(window.rootViewController?.view.subviews.last { $0.accessibilityViewIsModal })
-                #expect(overlay.accessibilityPerformEscape())
-                try await waitUntil("PhoneEffortPanel dismissed via escape/outside") {
+                let overlay = try #require(
+                    window.rootViewController?.view.subviews.last { $0 is PhoneEffortOverlayContainer } as? PhoneEffortOverlayContainer
+                )
+                let panelView = try #require(overlay.panelView)
+                let insidePoint = CGPoint(x: panelView.frame.midX, y: panelView.frame.midY)
+                let outsidePoint = CGPoint(x: overlay.bounds.minX + 4, y: overlay.bounds.minY + 4)
+                #expect(overlay.hitTest(insidePoint, with: nil) !== overlay, "touches inside panel must forward to panel controls")
+                #expect(overlay.hitTest(outsidePoint, with: nil) === overlay, "touches outside panel must land on overlay backdrop")
+                #expect(!overlay.dismissIfOutside(insidePoint), "touch inside panel must not dismiss")
+                #expect(elementFrame(id: "composer-effort-cancel", in: window) != nil, "panel stays open after inside touch")
+                #expect(overlay.dismissIfOutside(outsidePoint), "touch outside panel must dismiss")
+                try await waitUntil("PhoneEffortPanel dismissed via outside tap") {
+                    self.elementFrame(id: "composer-effort-cancel", in: window) == nil
+                }
+                let fieldAfterOutsideTap = field.convert(field.bounds, to: window)
+                let modesAfterOutsideTap = modesView.convert(modesView.bounds, to: window)
+                #expect(abs(fieldAfterOutsideTap.minY - fieldFrameBefore.minY) <= 0.5)
+                #expect(abs(modesAfterOutsideTap.midY - modesFrameBefore.midY) <= 0.5)
+
+                // 5. Re-open and dismiss via VoiceOver escape with 0 pt displacement.
+                try await activateButton("shell-composer-modes", in: window)
+                _ = try await waitForElements(["composer-effort-cancel"], in: window)
+                let escapeOverlay = try #require(
+                    window.rootViewController?.view.subviews.last { $0 is PhoneEffortOverlayContainer } as? PhoneEffortOverlayContainer
+                )
+                #expect(escapeOverlay.accessibilityPerformEscape())
+                try await waitUntil("PhoneEffortPanel dismissed via VoiceOver escape") {
                     self.elementFrame(id: "composer-effort-cancel", in: window) == nil
                 }
                 let fieldAfterEscape = field.convert(field.bounds, to: window)
@@ -477,6 +548,13 @@ import UIKit
         return first.frame
     }
 
+    private func findAccessibilityElement(id: String, in window: UIWindow) -> NSObject? {
+        RuntimeCLI.elements(matching: ["id": id]).first { element in
+            guard let view = RuntimeCLI.view(of: element.object) else { return false }
+            return view.window === window
+        }?.object
+    }
+
     private func activateButton(_ id: String, in window: UIWindow) async throws {
         var control: NSObject?
         try await waitUntil("Missing button \(id)") {
@@ -503,9 +581,13 @@ import UIKit
     }
 
     private func findComposerTextView(in view: UIView) -> ComposerTextView? {
-        if let tv = view as? ComposerTextView { return tv }
+        findView(ofType: ComposerTextView.self, in: view)
+    }
+
+    private func findView<T: UIView>(ofType type: T.Type, in view: UIView) -> T? {
+        if let match = view as? T { return match }
         for subview in view.subviews {
-            if let found = findComposerTextView(in: subview) { return found }
+            if let found = findView(ofType: type, in: subview) { return found }
         }
         return nil
     }

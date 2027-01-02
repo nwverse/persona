@@ -1097,6 +1097,7 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
     let menu: ComposerModesMenu<Items>
     let choice: PhoneEffortChoice
     @Binding var presented: Bool
+    var scrollsVertically = false
     @State private var preview: String?
     @Environment(\.buiTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -1115,11 +1116,10 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
         })
     }
 
-    var body: some View {
+    private var content: some View {
         let level = options[index]
         let selected = choice.snapshot.selected
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
             moreTools(model: menu.items) {
                 HStack(spacing: Theme.Space.xs) {
                     Text(menu.title.model)
@@ -1181,7 +1181,22 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
             .lineLimit(1)
         }
         .padding(.horizontal, Theme.Space.l).padding(.vertical, Theme.Space.m)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+        Group {
+            if scrollsVertically {
+                ScrollView(.vertical) {
+                    content
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                content
+            }
+        }
         .frame(maxWidth: Theme.Size.box280, alignment: .leading)
+        .clipShape(shape)
         .background {
             shape
                 .fill(Theme.Shell.composer)
@@ -1196,8 +1211,63 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
 }
 
 /// Computes the non-modal floating frame for `PhoneEffortPanel` directly above the composer card's top edge,
-/// guaranteed never to cover the composer's text input line or clip outside the window's safe area.
+/// keeping controls reachable (and scrollable when height is constrained) without clipping outside safe areas.
 nonisolated enum PhoneEffortPopoverGeometry {
+    struct Placement: Equatable {
+        let frame: CGRect
+        let scrollsVertically: Bool
+    }
+
+    static func placement(
+        windowBounds: CGRect,
+        safeAreaInsets: UIEdgeInsets,
+        cardFrame: CGRect,
+        triggerFrame: CGRect,
+        preferredWidth: CGFloat,
+        fittedHeight: CGFloat,
+        minimumUsableHeight: CGFloat = Theme.Size.box120,
+        edgeMargin: CGFloat,
+        verticalGap: CGFloat
+    ) -> Placement {
+        let minX = windowBounds.minX + safeAreaInsets.left + edgeMargin
+        let maxRight = windowBounds.maxX - safeAreaInsets.right - edgeMargin
+        let maxWidth = max(0, maxRight - minX)
+        let width = min(preferredWidth, maxWidth)
+
+        let topLimit = windowBounds.minY + safeAreaInsets.top + edgeMargin
+        let windowBottomLimit = max(topLimit, windowBounds.maxY - safeAreaInsets.bottom - edgeMargin)
+        let anchorTop = cardFrame.height > 0 ? cardFrame.minY : triggerFrame.minY
+        let bottomLimit = anchorTop - verticalGap
+        let aboveSpace = max(0, bottomLimit - topLimit)
+        let usableFloor = min(fittedHeight, minimumUsableHeight)
+
+        let height: CGFloat
+        let y: CGFloat
+        if aboveSpace >= fittedHeight {
+            height = fittedHeight
+            y = bottomLimit - height
+        } else if aboveSpace >= usableFloor {
+            height = aboveSpace
+            y = topLimit
+        } else {
+            // Extreme tight-viewport fallback (e.g. compact landscape with tall draft): keep a usable scrollable card
+            // inside the safe vertical band instead of collapsing controls to 0 pt.
+            let windowSpace = max(0, windowBottomLimit - topLimit)
+            height = min(fittedHeight, windowSpace)
+            y = topLimit
+        }
+
+        let desiredX = cardFrame.width > 0 ? cardFrame.minX : triggerFrame.minX
+        let clampedX = min(max(desiredX, minX), max(minX, maxRight - width))
+        let frame = CGRect(
+            x: clampedX.rounded(.toNearestOrAwayFromZero),
+            y: y.rounded(.toNearestOrAwayFromZero),
+            width: width.rounded(.up),
+            height: height.rounded(.up)
+        )
+        return Placement(frame: frame, scrollsVertically: frame.height + 0.5 < fittedHeight)
+    }
+
     static func panelFrame(
         windowBounds: CGRect,
         safeAreaInsets: UIEdgeInsets,
@@ -1208,32 +1278,22 @@ nonisolated enum PhoneEffortPopoverGeometry {
         edgeMargin: CGFloat,
         verticalGap: CGFloat
     ) -> CGRect {
-        let minX = windowBounds.minX + safeAreaInsets.left + edgeMargin
-        let maxRight = windowBounds.maxX - safeAreaInsets.right - edgeMargin
-        let maxWidth = max(0, maxRight - minX)
-        let width = min(preferredWidth, maxWidth)
-
-        let topLimit = windowBounds.minY + safeAreaInsets.top + edgeMargin
-        let anchorTop = cardFrame.height > 0 ? cardFrame.minY : triggerFrame.minY
-        let bottomLimit = anchorTop - verticalGap
-        let maxHeight = max(0, bottomLimit - topLimit)
-        let height = min(fittedHeight, maxHeight)
-
-        let desiredX = cardFrame.width > 0 ? cardFrame.minX : triggerFrame.minX
-        let clampedX = min(max(desiredX, minX), max(minX, maxRight - width))
-        let y = max(topLimit, bottomLimit - height)
-        return CGRect(
-            x: clampedX.rounded(.toNearestOrAwayFromZero),
-            y: y.rounded(.toNearestOrAwayFromZero),
-            width: width.rounded(.up),
-            height: height.rounded(.up)
-        )
+        placement(
+            windowBounds: windowBounds,
+            safeAreaInsets: safeAreaInsets,
+            cardFrame: cardFrame,
+            triggerFrame: triggerFrame,
+            preferredWidth: preferredWidth,
+            fittedHeight: fittedHeight,
+            edgeMargin: edgeMargin,
+            verticalGap: verticalGap
+        ).frame
     }
 }
 
 /// Full-window non-modal backdrop hosting `PhoneEffortPanel` directly above the composer card without triggering
 /// UIKit modal transitions, safe-area recalculations, keyboard disruption, or source-view morphing.
-private final class PhoneEffortOverlayContainer: UIView {
+final class PhoneEffortOverlayContainer: UIView {
     var onDismiss: (() -> Void)?
     var onLayout: (() -> Void)?
     var onWindowStyleChange: ((UIUserInterfaceStyle) -> Void)?
@@ -1251,12 +1311,18 @@ private final class PhoneEffortOverlayContainer: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// Dismisses when a touch ends outside `panelView.frame`; ignores touches inside the panel.
+    @discardableResult
+    func dismissIfOutside(_ point: CGPoint) -> Bool {
+        if let panelView, panelView.frame.contains(point) { return false }
+        onDismiss?()
+        return true
+    }
+
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         guard let touch = touches.first else { return }
-        let point = touch.location(in: self)
-        if let panelView, panelView.frame.contains(point) { return }
-        onDismiss?()
+        dismissIfOutside(touch.location(in: self))
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -1312,8 +1378,10 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
         private var lastMenu: ComposerModesMenu<Items>?
         private var lastSnapshot: PhoneEffortChoice.Snapshot?
         private var lastLook: IslandLook?
-        private var rootBuilder: ((ColorScheme) -> AnyView)?
+        private var rootBuilder: ((ColorScheme, Bool) -> AnyView)?
         private var appliedStyle: UIUserInterfaceStyle = .unspecified
+        private var appliedScrolls = false
+        private var naturalPanelHeight: CGFloat = 0
         private var keyboardObserver: NSObjectProtocol?
         private var isDismissing = false
 
@@ -1351,9 +1419,9 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             let resolvedStyle: UIUserInterfaceStyle = resolvedScheme == .dark ? .dark : .light
             let look = IslandLook(env, colorScheme: resolvedScheme)
 
-            let builder: (ColorScheme) -> AnyView = { [menu, choice, env] scheme in
+            let builder: (ColorScheme, Bool) -> AnyView = { [menu, choice, env] scheme, scrolls in
                 AnyView(
-                    PhoneEffortPanel(menu: menu, choice: choice, presented: isPresented)
+                    PhoneEffortPanel(menu: menu, choice: choice, presented: isPresented, scrollsVertically: scrolls)
                         .modifier(IslandEnvironment(env, colorScheme: scheme))
                 )
             }
@@ -1366,9 +1434,11 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
                     lastSnapshot = choice.snapshot
                     lastLook = look
                     appliedStyle = resolvedStyle
+                    appliedScrolls = false
+                    naturalPanelHeight = 0
                     existingHost.overrideUserInterfaceStyle = resolvedStyle
                     existingHost.view.overrideUserInterfaceStyle = resolvedStyle
-                    existingHost.rootView = builder(resolvedScheme)
+                    existingHost.rootView = builder(resolvedScheme, false)
                 }
                 existingOverlay.onDismiss = {
                     if isPresented.wrappedValue { isPresented.wrappedValue = false }
@@ -1378,7 +1448,7 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             }
 
             let container = PhoneEffortOverlayContainer(frame: hostRootView.bounds)
-            let host = UIHostingController(rootView: builder(resolvedScheme))
+            let host = UIHostingController(rootView: builder(resolvedScheme, false))
             host.safeAreaRegions = []
             host.view.backgroundColor = .clear
             host.overrideUserInterfaceStyle = resolvedStyle
@@ -1407,6 +1477,8 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             lastSnapshot = choice.snapshot
             lastLook = look
             appliedStyle = resolvedStyle
+            appliedScrolls = false
+            naturalPanelHeight = 0
             isDismissing = false
 
             repositionPanel()
@@ -1431,7 +1503,7 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             let scheme: ColorScheme = style == .dark ? .dark : .light
             lastLook?.colorScheme = scheme
             if let rootBuilder {
-                host.rootView = rootBuilder(scheme)
+                host.rootView = rootBuilder(scheme, appliedScrolls)
             }
         }
 
@@ -1480,19 +1552,26 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             let verticalGap = Theme.Space.s
             let maxWidth = max(0, bounds.width - safe.left - safe.right - edgeMargin * 2)
             let targetWidth = min(Theme.Size.box280, maxWidth)
-            let anchorTop = cardFrame.height > 0 ? cardFrame.minY : triggerFrame.minY
-            let availableHeight = max(Theme.Size.box120, anchorTop - verticalGap - (bounds.minY + safe.top + edgeMargin))
-            let fit = host.sizeThatFits(in: CGSize(width: targetWidth, height: availableHeight))
-            let nextFrame = PhoneEffortPopoverGeometry.panelFrame(
+            if naturalPanelHeight <= 0 || !appliedScrolls {
+                let fit = host.sizeThatFits(in: CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
+                naturalPanelHeight = ceil(fit.height)
+            }
+            let placement = PhoneEffortPopoverGeometry.placement(
                 windowBounds: bounds,
                 safeAreaInsets: safe,
                 cardFrame: cardFrame,
                 triggerFrame: triggerFrame,
                 preferredWidth: Theme.Size.box280,
-                fittedHeight: ceil(fit.height),
+                fittedHeight: naturalPanelHeight,
                 edgeMargin: edgeMargin,
                 verticalGap: verticalGap
             )
+            if placement.scrollsVertically != appliedScrolls, let rootBuilder {
+                appliedScrolls = placement.scrollsVertically
+                let scheme: ColorScheme = appliedStyle == .dark ? .dark : .light
+                host.rootView = rootBuilder(scheme, appliedScrolls)
+            }
+            let nextFrame = placement.frame
             let savedTransform = host.view.transform
             if savedTransform != .identity {
                 host.view.transform = .identity
@@ -1547,6 +1626,8 @@ private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresenta
             lastLook = nil
             rootBuilder = nil
             appliedStyle = .unspecified
+            appliedScrolls = false
+            naturalPanelHeight = 0
         }
 
         private static func presentationParent(for view: UIView?, in window: UIWindow) -> UIViewController? {
