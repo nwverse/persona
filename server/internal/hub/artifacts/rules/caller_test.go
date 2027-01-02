@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 func TestCallerPermissions(t *testing.T) {
@@ -59,13 +60,13 @@ func TestCallerPermissions(t *testing.T) {
 	}
 
 	// Read: visitors cannot read the mine scope; everyone can read other scopes.
-	if !owner.CanRead(db.ArtifactStateMine) || !preview.CanRead(db.ArtifactStateMine) {
+	if !owner.CanRead(statestore.ArtifactStateMine) || !preview.CanRead(statestore.ArtifactStateMine) {
 		t.Error("owner/preview can read mine")
 	}
-	if visitor.CanRead(db.ArtifactStateMine) {
+	if visitor.CanRead(statestore.ArtifactStateMine) {
 		t.Error("visitor cannot read mine")
 	}
-	if !visitor.CanRead(db.ArtifactStatePublicRead) {
+	if !visitor.CanRead(statestore.ArtifactStatePublicRead) {
 		t.Error("visitor can read public-read")
 	}
 }

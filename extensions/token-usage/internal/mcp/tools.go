@@ -38,6 +38,7 @@ type usageSelection struct {
 	StartDate *string            `json:"start_date"`
 	EndDate   *string            `json:"end_date"`
 	Filter    map[string]*string `json:"filter"`
+	byHour    bool
 }
 
 func reportingDate(raw string, loc *time.Location) (time.Time, error) {
@@ -151,14 +152,19 @@ func (s *server) readUsage(q usageSelection) (usage.Range, error) {
 		return usage.Range{}, errors.New("range must be today, yesterday, 7d, 30d, week_to_date, last_week, month_to_date, last_month, date or custom")
 	}
 	var r usage.Range
+	var hourlyErr error
 	err := s.st.View(func(st *store.State) error {
-		r = usage.Summarize(st, end, days, s.loc, filter)
+		if q.byHour {
+			r, hourlyErr = usage.SummarizeHours(st, end, s.loc, filter)
+		} else {
+			r = usage.Summarize(st, end, days, s.loc, filter)
+		}
 		return nil
 	})
 	if err != nil {
 		return usage.Range{}, errUsageUnavailable
 	}
-	return r, nil
+	return r, hourlyErr
 }
 
 func (s *server) period(name string, r usage.Range, fields map[string]*string, rankBy string) map[string]any {
@@ -166,7 +172,8 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string, r
 	if rankBy != "" {
 		out["dim"] = rankBy
 	}
-	if calendarReport(name) || rankBy == "day" {
+	timeBreakdown := rankBy == "day" || r.Hours != nil
+	if calendarReport(name) || timeBreakdown {
 		out["start_date"] = r.Trend[0].Date
 		out["end_date"] = r.Trend[len(r.Trend)-1].Date
 		out["time_zone"] = s.loc.String()
@@ -175,7 +182,7 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string, r
 		out["filter"] = fields
 	}
 	// Preserve the original month_to_date reply for unfiltered group rankings and summaries.
-	if (calendarReport(name) && name != monthToDate) || fields != nil || rankBy == "day" {
+	if (calendarReport(name) && name != monthToDate) || fields != nil || timeBreakdown {
 		out["recorded_days"] = r.RecordedDays
 	}
 	return out
@@ -210,8 +217,13 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 	if p.GroupBy != nil {
 		switch *p.GroupBy {
 		case "model", "machine", "launcher", "day":
+		case "hour":
+			if p.Range != "today" && p.Range != yesterday && p.Range != onDate {
+				return nil, errors.New("group_by=hour requires range=today, yesterday or date")
+			}
+			p.byHour = true
 		default:
-			return nil, fmt.Errorf("group_by 只能是 model、machine、launcher 或 day")
+			return nil, errors.New("group_by must be model, machine, launcher, day or hour")
 		}
 	}
 	r, err := s.readUsage(p.usageSelection)
@@ -229,6 +241,9 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 	}
 	if p.IncludeCoverage {
 		out["coverage"] = r.Coverage(s.loc, !calendar)
+	}
+	if p.byHour {
+		out["by_hour"] = r.Hours
 	}
 	want := func(dim string) bool { return p.GroupBy == nil || *p.GroupBy == dim }
 	if want("model") {

@@ -4,7 +4,7 @@
 
 use crate::projection_input::Record;
 use serde::{Deserialize, Serialize};
-use std::fmt::Write;
+use std::borrow::Cow;
 
 const SIZE: usize = 16;
 const TYPE: u8 = 200;
@@ -121,9 +121,10 @@ impl PixelScroll {
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
-enum Request {
+enum Request<'a> {
     Decode {
-        hex: String,
+        #[serde(borrow)]
+        hex: Cow<'a, str>,
     },
     Encode {
         kind: u8,
@@ -134,12 +135,30 @@ enum Request {
     },
 }
 
-fn canonical(record: PixelScroll) -> Result<String, Refusal> {
-    let mut hex = String::with_capacity(SIZE * 2);
-    for b in record.encode()? {
-        write!(hex, "{b:02x}").expect("writing to a String");
+fn canonical(record: PixelScroll) -> Result<[u8; SIZE * 2], Refusal> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0; SIZE * 2];
+    for (pair, byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(record.encode()?) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
     }
     Ok(hex)
+}
+
+// Preserve the sorted field order and the exact f32-to-f64 widening of the JSON value reader.
+#[derive(Serialize)]
+struct Decoded<'a> {
+    dx: f64,
+    dy: f64,
+    hex: &'a str,
+    kind: u8,
+    momentum: u8,
+    phase: u8,
+}
+
+#[derive(Serialize)]
+struct Diagnostic {
+    error: Refusal,
 }
 
 /// A bad record is a successful diagnostic. An invalid request (including malformed hex) fails the bridge.
@@ -148,22 +167,18 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     let request: Record<Request> = serde_json::from_str(json).map_err(|_| INVALID)?;
     let result = match *request {
         Request::Decode { ref hex } => {
-            if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(INVALID);
-            }
             if hex.len() != 2 * SIZE {
+                if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(INVALID);
+                }
                 Err(Refusal::Length)
             } else {
                 let mut bytes = [0; SIZE];
-                for (i, byte) in bytes.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| INVALID)?;
+                for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+                    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8).ok_or(INVALID);
+                    *byte = digit(pair[0])? << 4 | digit(pair[1])?;
                 }
-                PixelScroll::decode(&bytes).and_then(|r| {
-                    Ok(
-                        serde_json::json!({"kind":r.kind as u8, "phase":r.phase as u8, "momentum":r.momentum as u8,
-                        "dy":r.dy, "dx":r.dx, "hex":canonical(r)?}),
-                    )
-                })
+                PixelScroll::decode(&bytes)
             }
         }
         Request::Encode {
@@ -172,11 +187,23 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
             momentum,
             dy,
             dx,
-        } => PixelScroll::checked(kind, phase, momentum, dy, dx)
-            .and_then(canonical)
-            .map(serde_json::Value::String),
+        } => PixelScroll::checked(kind, phase, momentum, dy, dx),
     };
-    Ok(result
-        .unwrap_or_else(|error| serde_json::json!({"error":error}))
-        .to_string())
+    let (r, hex) = match result.and_then(|r| Ok((r, canonical(r)?))) {
+        Ok(pair) => pair,
+        Err(error) => return serde_json::to_string(&Diagnostic { error }).map_err(|_| INVALID),
+    };
+    let hex = std::str::from_utf8(&hex).map_err(|_| INVALID)?;
+    if matches!(*request, Request::Encode { .. }) {
+        return serde_json::to_string(hex).map_err(|_| INVALID);
+    }
+    serde_json::to_string(&Decoded {
+        dx: f64::from(r.dx),
+        dy: f64::from(r.dy),
+        hex,
+        kind: r.kind as u8,
+        momentum: r.momentum as u8,
+        phase: r.phase as u8,
+    })
+    .map_err(|_| INVALID)
 }

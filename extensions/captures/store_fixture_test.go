@@ -38,6 +38,7 @@ func keyOf(scope Scope) scopeKey {
 
 func cloneCapture(capture Capture) Capture {
 	out := capture
+	out.Tags = append([]string(nil), capture.Tags...)
 	out.Classification.Categories = append([]Category(nil), capture.Classification.Categories...)
 	if capture.Notice != nil {
 		notice := *capture.Notice
@@ -96,6 +97,9 @@ func (f *fixtureStore) List(_ context.Context, scope Scope, filter Filter) ([]Ca
 	}
 	var rows []Capture
 	for _, capture := range f.records[keyOf(scope)] {
+		if filter.Project != "" && capture.Project != filter.Project {
+			continue
+		}
 		if len(filter.Statuses) > 0 && !containsStatus(filter.Statuses, capture.Status) {
 			continue
 		}
@@ -132,7 +136,7 @@ func (f *fixtureStore) Get(_ context.Context, scope Scope, id CaptureID) (Captur
 	return cloneCapture(row), ok, nil
 }
 
-func (f *fixtureStore) HistoryPage(_ context.Context, scope Scope, cursor HistoryCursor, limit int) (HistoryPage, error) {
+func (f *fixtureStore) HistoryPage(_ context.Context, scope Scope, cursor HistoryCursor, limit int, project string) (HistoryPage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if limit <= 0 {
@@ -151,6 +155,9 @@ func (f *fixtureStore) HistoryPage(_ context.Context, scope Scope, cursor Histor
 	}
 	var rows []Capture
 	for _, capture := range f.records[keyOf(scope)] {
+		if project != "" && capture.Project != project {
+			continue
+		}
 		if position != nil && !isOlderCapture(capture, *position) {
 			continue
 		}
@@ -198,7 +205,7 @@ func (f *fixtureStore) SaveClassification(_ context.Context, scope Scope, id Cap
 	if !exists {
 		return false, ErrCaptureNotFound
 	}
-	if row.Status != StatusNew && row.Status != StatusSorted {
+	if (row.AutoTag != nil && !*row.AutoTag) || (row.Status != StatusNew && row.Status != StatusSorted) {
 		return false, nil
 	}
 	if notify && row.Status == StatusNew {

@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/db"
@@ -2564,8 +2565,7 @@ func (h *Manager) mailAvailable() bool {
 }
 
 func (h *Manager) startMail() {
-	_, ok := h.store.(mailStore)
-	if !ok {
+	if _, ok := accountstore.Resolve[mailStore](h.store); !ok {
 		return
 	}
 	h.mail = h.mailClient(nil)
@@ -2573,7 +2573,7 @@ func (h *Manager) startMail() {
 
 func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *extension.Extension, method string, raw json.RawMessage) (any, error) {
 	h := ps.h
-	store, ok := h.store.(mailStore)
+	store, ok := accountstore.Resolve[mailStore](h.store)
 	if !ok || h.mail == nil || !h.trustedMail(ctx, p) {
 		return nil, extension.ErrIdentity
 	}
@@ -2592,7 +2592,7 @@ func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *ex
 	// The compiled built-in and a verified same-install predecessor keep the legacy global rows. A fresh
 	// marketplace package gets its own host-derived scope: its empty replacement can never wipe those accounts.
 	if !mailLegacyHistory(p) {
-		provider, ok := store.(installationScopeStore)
+		provider, ok := accountstore.Resolve[installationScopeStore](h.store)
 		if !ok || p.Record.InstalledAt.IsZero() {
 			return nil, extension.ErrIdentity
 		}

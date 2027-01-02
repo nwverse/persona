@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod text;
-mod tools;
+pub(crate) mod tools;
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::projection_input::{Record, Time};
 use text::Prompt;
-#[cfg(feature = "chat-replay")]
+#[cfg(any(feature = "chat-replay", feature = "lookup-background-presets"))]
 pub(crate) use text::cut_off;
 use tools::Call;
 

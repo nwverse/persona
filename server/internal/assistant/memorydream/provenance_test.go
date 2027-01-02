@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -84,7 +85,7 @@ func newDreamProvStore() *dreamProvStore {
 
 func (s *dreamProvStore) VerifyWriterLease(context.Context) error { return nil }
 
-func (s *dreamProvStore) AppendArtifactProvenanceVersion(_ context.Context, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *dreamProvStore) AppendArtifactProvenanceVersion(_ context.Context, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.appendCalls++
@@ -108,7 +109,7 @@ func (s *dreamProvStore) AppendArtifactProvenanceVersion(_ context.Context, in d
 		MachineID:           in.MachineID,
 		LineageID:           in.LineageID,
 		PrevDigest:          prevDigest,
-		ContentDigest:       db.ArtifactContentDigest(in.ContentText),
+		ContentDigest:       provenancestore.ArtifactContentDigest(in.ContentText),
 		ContentText:         in.ContentText,
 		ContentBytes:        int64(len(in.ContentText)),
 		Note:                in.Note,
@@ -129,7 +130,7 @@ func (s *dreamProvStore) LatestArtifactProvenanceVersion(_ context.Context, id a
 	}
 	list := s.versions[id]
 	if len(list) == 0 {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return list[len(list)-1], nil
 }
@@ -142,10 +143,10 @@ func (s *dreamProvStore) GetArtifactProvenanceVersion(_ context.Context, id assi
 			return v, nil
 		}
 	}
-	return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
 
-func (s *dreamProvStore) ListArtifactProvenanceArtifacts(context.Context, db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (s *dreamProvStore) ListArtifactProvenanceArtifacts(context.Context, provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return nil, nil
 }
 
@@ -157,7 +158,7 @@ func (s *dreamProvStore) ListArtifactProvenanceHistory(_ context.Context, id ass
 	return out, nil
 }
 
-func (s *dreamProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (s *dreamProvStore) CreateArtifactProvenanceStaged(_ context.Context, in provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.LineageID != "" {
@@ -179,7 +180,7 @@ func (s *dreamProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db
 		Source:          in.Source,
 		BaseVersion:     in.BaseVersion,
 		BaseDigest:      in.BaseDigest,
-		ProposedDigest:  db.ArtifactContentDigest(in.ProposedContent),
+		ProposedDigest:  provenancestore.ArtifactContentDigest(in.ProposedContent),
 		ProposedContent: in.ProposedContent,
 		MachineID:       in.MachineID,
 		LineageID:       in.LineageID,
@@ -194,7 +195,7 @@ func (s *dreamProvStore) GetArtifactProvenanceStaged(_ context.Context, id assis
 	defer s.mu.Unlock()
 	st, ok := s.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return st, nil
 }
@@ -211,11 +212,11 @@ func (s *dreamProvStore) ListArtifactProvenanceStaged(_ context.Context, _ assis
 }
 
 func (s *dreamProvStore) DecideArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, assistantwire.ProvenanceStageStatus, assistantwire.ProvenanceStageStatus, string) (assistantwire.ArtifactProvenanceStaged, error) {
-	return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 }
 
-func (s *dreamProvStore) ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
-	return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+func (s *dreamProvStore) ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+	return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
 
 func openDreamProvStore(t *testing.T) (Store, provenance.Store) {
@@ -230,7 +231,7 @@ func openDreamProvStore(t *testing.T) (Store, provenance.Store) {
 			t.Fatalf("TruncateForTest: %v", err)
 		}
 		t.Cleanup(d.Close)
-		return d, d
+		return d, provenancestore.NewFromDB(d)
 	}
 	ms := newDreamProvStore()
 	return ms, ms
@@ -583,7 +584,7 @@ func TestMemoryDreamLegacyBodyOnlyIntentDoesNotInventFrontmatter(t *testing.T) {
 		t.Fatalf("ensureDreamBaselineLocked: %v", err)
 	}
 	artID := dreamArtifactID("machine-legacy", "/home/me")
-	if _, err := pStore.LatestArtifactProvenanceVersion(t.Context(), artID); !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if _, err := pStore.LatestArtifactProvenanceVersion(t.Context(), artID); !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		t.Fatalf("legacy body-only intent must NOT synthesize baseline version: err=%v", err)
 	}
 
@@ -614,7 +615,7 @@ func TestMemoryDreamLegacyBodyOnlyIntentDoesNotInventFrontmatter(t *testing.T) {
 	if err != nil || undoRes != assistantwire.MemoryDreamUndoUndone {
 		t.Fatalf("finishMemoryDreamUndo legacy = %v err=%v", undoRes, err)
 	}
-	if _, err := pStore.LatestArtifactProvenanceVersion(t.Context(), artID); !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if _, err := pStore.LatestArtifactProvenanceVersion(t.Context(), artID); !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		t.Fatalf("legacy undo must NOT store fabricated frontmatter version: err=%v", err)
 	}
 
@@ -813,7 +814,7 @@ type memPlatformProvStore struct {
 func (m *memPlatformProvStore) VerifyWriterLease(ctx context.Context) error {
 	return m.pStore.VerifyWriterLease(ctx)
 }
-func (m *memPlatformProvStore) AppendArtifactProvenanceVersion(ctx context.Context, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memPlatformProvStore) AppendArtifactProvenanceVersion(ctx context.Context, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
 	return m.pStore.AppendArtifactProvenanceVersion(ctx, in)
 }
 func (m *memPlatformProvStore) LatestArtifactProvenanceVersion(ctx context.Context, id assistantwire.ProvenanceArtifactID) (assistantwire.ArtifactProvenanceVersion, error) {
@@ -822,13 +823,13 @@ func (m *memPlatformProvStore) LatestArtifactProvenanceVersion(ctx context.Conte
 func (m *memPlatformProvStore) GetArtifactProvenanceVersion(ctx context.Context, id assistantwire.ProvenanceArtifactID, v int64) (assistantwire.ArtifactProvenanceVersion, error) {
 	return m.pStore.GetArtifactProvenanceVersion(ctx, id, v)
 }
-func (m *memPlatformProvStore) ListArtifactProvenanceArtifacts(ctx context.Context, f db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memPlatformProvStore) ListArtifactProvenanceArtifacts(ctx context.Context, f provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return m.pStore.ListArtifactProvenanceArtifacts(ctx, f)
 }
 func (m *memPlatformProvStore) ListArtifactProvenanceHistory(ctx context.Context, id assistantwire.ProvenanceArtifactID, l int) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	return m.pStore.ListArtifactProvenanceHistory(ctx, id, l)
 }
-func (m *memPlatformProvStore) CreateArtifactProvenanceStaged(ctx context.Context, in db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (m *memPlatformProvStore) CreateArtifactProvenanceStaged(ctx context.Context, in provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
 	return m.pStore.CreateArtifactProvenanceStaged(ctx, in)
 }
 func (m *memPlatformProvStore) GetArtifactProvenanceStaged(ctx context.Context, id assistantwire.ProvenanceStageID) (assistantwire.ArtifactProvenanceStaged, error) {
@@ -840,6 +841,6 @@ func (m *memPlatformProvStore) ListArtifactProvenanceStaged(ctx context.Context,
 func (m *memPlatformProvStore) DecideArtifactProvenanceStaged(ctx context.Context, id assistantwire.ProvenanceStageID, exp, next assistantwire.ProvenanceStageStatus, by string) (assistantwire.ArtifactProvenanceStaged, error) {
 	return m.pStore.DecideArtifactProvenanceStaged(ctx, id, exp, next, by)
 }
-func (m *memPlatformProvStore) ApproveAndAppendArtifactProvenanceStaged(ctx context.Context, id assistantwire.ProvenanceStageID, by string, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memPlatformProvStore) ApproveAndAppendArtifactProvenanceStaged(ctx context.Context, id assistantwire.ProvenanceStageID, by string, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
 	return m.pStore.ApproveAndAppendArtifactProvenanceStaged(ctx, id, by, in)
 }

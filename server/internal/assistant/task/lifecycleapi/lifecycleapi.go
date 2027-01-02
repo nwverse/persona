@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/closeguard"
 	"github.com/nwverse/persona/server/internal/assistant/todo/closeguard/closeguardadapt"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -51,111 +49,12 @@ func OwnerReadCloseCtx(ctx context.Context, r *http.Request) context.Context {
 	return ctx
 }
 
-// DecisionMatchesFinding reports whether any active decision in rows answers a NeedsUser finding ask.
-func DecisionMatchesFinding(rows []db.TodoDecisionRow, next, headline, reason string, askedAt time.Time, byDefault bool) bool {
-	return slices.ContainsFunc(rows, func(d db.TodoDecisionRow) bool {
-		return (d.Question == next || headline == next && d.Question == reason) &&
-			!d.CreatedAt.Before(askedAt.Truncate(time.Microsecond)) &&
-			(d.Source == db.DecisionManual || byDefault && d.Source == db.DecisionAgent)
-	})
-}
-
-// DropDecisionRecorded reports whether any active decision in rows authorizes dropping findingID.
-func DropDecisionRecorded(rows []db.TodoDecisionRow, dropID, findingID string, reportedAt time.Time) bool {
-	return slices.ContainsFunc(rows, func(d db.TodoDecisionRow) bool {
-		return taskapp.OwnerFindingDrop(d, dropID, findingID, reportedAt)
-	})
-}
-
-// DecodeInvestigationFindings validates the finding count and decodes each reported finding in order.
-func DecodeInvestigationFindings(in []json.RawMessage, max int, add func(id, summary, next, source string)) error {
-	if len(in) > max {
-		return fmt.Errorf("report at most %d investigation findings", max)
-	}
-	seen := make(map[string]bool, len(in))
-	for _, raw := range in {
-		id, summary, next, source, err := taskapp.DecodeReportedFinding(raw, seen)
-		if err != nil {
-			return err
-		}
-		add(id, summary, next, source)
-	}
-	return nil
-}
-
-// ValidateFindingDropScope verifies that every dropped finding ID is valid, distinct, and present in the current report.
-func ValidateFindingDropScope(scope []string, hasCurrent func(string) bool) error {
-	if !taskapp.ValidFindingDropIDs(scope) {
-		return errors.New("drops_findings requires at most 30 distinct valid finding IDs across the options")
-	}
-	for _, id := range scope {
-		if !hasCurrent(id) {
-			return fmt.Errorf("drops_findings: %q is missing or changed in the current investigation report", id)
-		}
-	}
-	return nil
-}
-
-// ValidateReviewedFindings enforces single wait_target and stale-report explicit-disposition rules.
-func ValidateReviewedFindings(wasStale bool, waitIDs, missing []string) error {
-	if len(waitIDs) > 1 {
-		return fmt.Errorf("at most one investigation finding may use wait_target at a time (got %s); give follow_up_todo_id, done_evidence, owner_drop_decision_id, or needs_user_todo_id for the others",
-			strings.Join(waitIDs, ", "))
-	}
-	if wasStale && len(missing) > 0 {
-		return fmt.Errorf("stale investigation findings require fresh verification via rework or an explicit disposition "+
-			"(follow_up_todo_id, done_evidence, owner_drop_decision_id, needs_user_todo_id, or wait_target) for every finding: missing %s",
-			strings.Join(missing, ", "))
-	}
-	return nil
-}
-
 // AgentReconnectWaitOpen reports whether a recently reconnected machine is still within its orphan grace window.
 func AgentReconnectWaitOpen(connected, orphanObserved, now time.Time, wait time.Duration, hasOrphan bool) bool {
 	if connected.IsZero() {
 		return false
 	}
 	return now.Sub(connected) < wait || hasOrphan && (orphanObserved.IsZero() || connected.After(orphanObserved))
-}
-
-// InvestigationTransitionError formats the localized investigation review or open-findings guard error.
-func InvestigationTransitionError(supervisor any, reviewRequired bool, missing []string) error {
-	if reviewRequired {
-		if supervisor != nil {
-			return i18n.ErrEnglish("assistant-tasks.investigation_review_required_by_supervisor", i18n.Args{"supervisor": supervisor})
-		}
-		return i18n.ErrEnglish("assistant-tasks.investigation_review_required")
-	}
-	findings := strings.Join(missing, ", ")
-	if supervisor != nil {
-		return i18n.ErrEnglish("assistant-tasks.investigation_findings_open_by_supervisor", i18n.Args{"supervisor": supervisor, "findings": findings})
-	}
-	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
-}
-
-// InvestigationReviewWake formats the dedupe key and detail for a supervisor review-blocked handoff wake.
-func InvestigationReviewWake(round int, version, confirmed uint64, stale bool, verdict string) (stateKey, detail string) {
-	stateKey = fmt.Sprintf("r%d|v%d|c%d|stale=%t", round, version, confirmed, stale)
-	state := "unconfirmed"
-	if stale {
-		state = "stale"
-	}
-	detail = fmt.Sprintf(
-		"Owner tried to accept or close this task, but closure was blocked because investigation findings (version %d, confirmed %d, %s) require supervisor review. Inspect the task and call task_review(verdict=%q, findings_review=...) to confirm or dispose of every finding so the owner can proceed.",
-		version, confirmed, state, verdict,
-	)
-	return stateKey, detail
-}
-
-// CheckInvestigationWakeCooldown returns the next wake sequence and whether the wake should be suppressed by cooldown.
-func CheckInvestigationWakeCooldown(prevKey string, prevAt time.Time, prevSeq uint64, hasPrev bool, stateKey string, now time.Time, cooldown time.Duration) (uint64, bool) {
-	if !hasPrev || prevKey != stateKey {
-		return 1, false
-	}
-	if now.Sub(prevAt) < cooldown {
-		return 0, true
-	}
-	return prevSeq + 1, false
 }
 
 type silentGuardKey struct{}
@@ -344,7 +243,6 @@ func ServeDelete(
 	deleteAndReply func(context.Context, http.ResponseWriter, *http.Request, string) error,
 	isStoreErr func(error) bool,
 	isOutsidePending func(error) bool,
-	notifyBlocked func(context.Context, string, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
@@ -354,13 +252,8 @@ func ServeDelete(
 		if !readable(r.Context(), w) {
 			return
 		}
-		decisionID, expectedVersion, ok := parseDeleteOwnerCancel(w, r)
-		if !ok {
-			return
-		}
-		ctx := WithOwnerCancelExpectedVersion(WithOwnerCancelDecision(r.Context(), decisionID), expectedVersion)
 		id := r.PathValue("id")
-		err := deleteAndReply(ctx, w, r, id)
+		err := deleteAndReply(r.Context(), w, r, id)
 		if err == nil {
 			return
 		}
@@ -373,7 +266,6 @@ func ServeDelete(
 		case isStoreErr(err):
 			apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
 		case isOutsidePending(err):
-			notifyBlocked(ctx, id, err)
 			apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 		case errors.Is(err, db.ErrConcernUnreported):
 			apierr.Write(w, http.StatusConflict, err)
@@ -393,7 +285,6 @@ func WritePatchError(
 	r *http.Request,
 	err error,
 	isStoreErr, isOutsidePending, isCloseHold, isPieceErr func(error) bool,
-	notifyBlocked func(),
 	sanitizePiece func() (error, bool),
 ) {
 	if WriteEditCommonError(w, r, err) {
@@ -403,9 +294,6 @@ func WritePatchError(
 	case isStoreErr(err):
 		apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
 	case isOutsidePending(err):
-		if notifyBlocked != nil {
-			notifyBlocked()
-		}
 		apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 	case isCloseHold(err):
 		apierr.WriteCode(w, http.StatusConflict, "todo_close_active", i18n.Err("assistant-todos.close_not_confirmed"))
@@ -838,16 +726,8 @@ func ServeCancel(h Host) http.HandlerFunc {
 			apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
 			return
 		}
-		ctx := r.Context()
-		if decisionID := strings.TrimSpace(string(in.OwnerCancelDecisionID)); decisionID != "" {
-			if !OwnPersonFullDevice(r) {
-				apierr.Write(w, http.StatusForbidden, errOwnerCancelRequiresDevice)
-				return
-			}
-			ctx = WithOwnerCancelDecision(ctx, decisionID)
-		}
 		id := r.PathValue("id")
-		err := h.CancelAndReply(ctx, w, r, id, reason, in.ExpectedVersion)
+		err := h.CancelAndReply(r.Context(), w, r, id, reason, in.ExpectedVersion)
 		if err != nil {
 			WriteCancelError(w, r, err)
 		}
@@ -901,26 +781,6 @@ func WriteCloseBlocked(w http.ResponseWriter, code, message string, blockers []a
 	})
 }
 
-// InvestigationGuardKey returns the i18n message key when err is an investigation closeout or handoff guard error.
-func InvestigationGuardKey(err error) string {
-	var message *i18n.Message
-	if errors.As(err, &message) && strings.HasPrefix(message.Key, "assistant-tasks.investigation_") {
-		return message.Key
-	}
-	return ""
-}
-
-// IsInvestigationGuardError reports whether err is an investigation closeout or handoff guard error.
-func IsInvestigationGuardError(err error) bool {
-	return InvestigationGuardKey(err) != ""
-}
-
-// IsInvestigationReviewRequiredError reports whether err requires supervisor review of investigation findings.
-func IsInvestigationReviewRequiredError(err error) bool {
-	k := InvestigationGuardKey(err)
-	return k == "assistant-tasks.investigation_review_required_by_supervisor" || k == "assistant-tasks.investigation_review_required"
-}
-
 // EvictCapped prunes expired entries and oldest entries until len(m) < limit.
 func EvictCapped[K comparable, V any](m map[K]V, limit int, expired func(V) bool, older func(a, b V) bool) {
 	if len(m) < limit {
@@ -956,8 +816,6 @@ func WriteCancelError(w http.ResponseWriter, r *http.Request, err error) {
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, db.ErrConcernUnreported):
 		apierr.Write(w, http.StatusConflict, err)
-	case IsInvestigationGuardError(err):
-		apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 	case errors.Is(err, db.ErrCatchupInProgress):
 		apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 	case errors.Is(err, db.ErrTodoWorkspaceReclaiming):
@@ -1011,7 +869,7 @@ func ParsePatchRequest(
 	r *http.Request,
 	full, curOwnerRequested bool,
 	curWaitingKind, curWaitingOn string,
-) (edit db.TodoEdit, project *string, partOf, after json.RawMessage, force bool, forceReason, ownerCancelDecisionID string, requireGuard, ok bool) {
+) (edit db.TodoEdit, project *string, partOf, after json.RawMessage, force bool, forceReason string, requireGuard, ok bool) {
 	var in struct {
 		Title                 *string         `json:"title"`
 		Notes                 *string         `json:"notes"`
@@ -1020,7 +878,6 @@ func ParsePatchRequest(
 		Force                 bool            `json:"force"`
 		ForceReason           string          `json:"force_reason"`
 		RequireCloseGuard     bool            `json:"require_close_guard"`
-		OwnerCancelDecisionID string          `json:"owner_cancel_decision_id"`
 		Project               *string         `json:"project"`
 		PartOf                json.RawMessage `json:"part_of"`
 		After                 json.RawMessage `json:"after"`
@@ -1068,21 +925,6 @@ func ParsePatchRequest(
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	if decisionID := strings.TrimSpace(in.OwnerCancelDecisionID); decisionID != "" {
-		if !OwnPersonFullDevice(r) {
-			apierr.Write(w, http.StatusForbidden, errOwnerCancelRequiresDevice)
-			return
-		}
-		if in.Done == nil || !*in.Done {
-			apierr.Write(w, http.StatusBadRequest, errOwnerCancelRequiresDone)
-			return
-		}
-		if hasNonClosePatchEdits(e, in.Project, in.PartOf, in.After, in.OwnerRequested, in.OwnerPriorityOverride, in.ItemType) {
-			apierr.Write(w, http.StatusBadRequest, errOwnerCancelConflictingEdits)
-			return
-		}
-		ownerCancelDecisionID = decisionID
-	}
 	if override, err := tododir.EditOwnerOverride(full, curOwnerRequested, in.OwnerRequested, in.OwnerPriorityOverride, e.Priority); err != nil {
 		apierr.Write(w, http.StatusForbidden, err)
 		return
@@ -1111,7 +953,7 @@ func ParsePatchRequest(
 		}
 		e.ItemType = &it
 	}
-	return e, in.Project, in.PartOf, in.After, in.Force, in.ForceReason, ownerCancelDecisionID, in.RequireCloseGuard, true
+	return e, in.Project, in.PartOf, in.After, in.Force, in.ForceReason, in.RequireCloseGuard, true
 }
 
 // ParseCreatePlan validates the shared POST /api/v1/todos and POST /api/v1/tasks metadata fields.

@@ -141,6 +141,70 @@ fn closing_prose_work_and_quiet_receipts() {
 }
 
 #[test]
+fn plain_and_marked_questions_preserve_clipping_and_closeout() {
+    for prefix in ["", "  - ", " 1) ", "\t## Heading\n", "```\nSkip?\n```\n", "> Ignore?\n"] {
+        for length in [1, 118, 119, 120, 121] {
+            let word = "é".repeat(length);
+            let line = format!("{prefix}**{word}**? Anything else?");
+            let input = json!({"row":{"status":"idle", "last_text":line},"seen_at":""});
+            let expected = if length >= 120 {
+                format!("{}…", "é".repeat(120))
+            } else {
+                format!("{word}?")
+            };
+            assert_eq!(project(bot_sessions::project_json, &input)["asks"], expected);
+        }
+    }
+    for (line, expected) in [
+        ("Ready?", "Ready?"),
+        ("Ship? <closeout status=\"done\"></closeout>", ""),
+        ("Ship? `no?`", "Ship?"),
+        ("What\t\tabout `a.b?` now?", "What about a.b? now?"),
+        ("Which? https://example.invalid/a?b", "Which?"),
+        ("Let me know if you need help.", ""),
+    ] {
+        let input = json!({"row":{"status":"idle", "last_text":line},"seen_at":""});
+        assert_eq!(project(bot_sessions::project_json, &input)["asks"], expected);
+    }
+}
+
+#[test]
+fn reuse_never_carries_a_mute_path_or_tool_block_to_the_next_row() {
+    let mut sessions = vec![];
+    let mut cards = vec![];
+    for (i, id) in ["long/slash", "s", "é/🦀", "four"].iter().enumerate() {
+        sessions.push(json!({"machine_id":"m", "session_id":id,"assistant":true,"space_name":"team"}));
+        cards.push(json!({"machine_id":"m", "session_id":id, "id":format!("c{i}"),"kind":"question", "delegate":{"what":"Go?"}}));
+    }
+    let mut tray = json!({"main":"main","lead":"lead","manager":"owner","sessions":sessions,"interactions":cards,
+        "mutes":{"sessions":["m/long/slash"],"spaces":["m/team"],"allowed":["m/long/slash","m/s","m/four"]}});
+    assert_eq!(
+        project(passed_up_cards::project_json, &tray)["main"],
+        json!(["c1", "c3"])
+    );
+    tray["interactions"].as_array_mut().unwrap().reverse();
+    assert_eq!(
+        project(passed_up_cards::project_json, &tray)["main"],
+        json!(["c3", "c1"])
+    );
+
+    let doc: Value = serde_json::from_str(EXPORT).unwrap();
+    let mut input = export_input(&doc, &doc["cases"][1]);
+    input["items"] = json!([
+        {"id":"t", "kind":"tool_use", "role":"assistant", "tool_name":" Inspect\t<&> ", "tool_use_id":"k"},
+        {"id":"r", "kind":"tool_result", "role":"user", "tool_use_id":"k", "text":"`".repeat(4001)},
+        {"id":"w", "kind":"thinking", "role":"assistant", "text":""},
+        {"id":"x", "kind":"tool_result", "role":"user", "text":"ok\n\n"}]);
+    let output = project(chat_export::project_json, &input);
+    let md = output.as_str().unwrap();
+    assert_eq!(md.matches("<details>").count(), 2);
+    assert!(md.contains("Inspect &lt;&amp;&gt;"));
+    assert_eq!(md.matches(&"`".repeat(4001)).count(), 2);
+    assert_eq!(md.matches("_1 more characters not included_").count(), 1);
+    assert!(md.contains("```\nok\n```"));
+}
+
+#[test]
 fn whole_card_matrix_preserves_ownership_and_checks_the_asker_not_the_parent() {
     let doc: Value = serde_json::from_str(CARDS).unwrap();
     for field in ["reason", "recommend", "what", "why_now", "cost", "deadline"] {

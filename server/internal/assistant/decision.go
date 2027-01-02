@@ -297,9 +297,6 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask, waits boo
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, a.NeverTaken(waits, a.FollowUp(0) != nil), func(i int) string {
-		if o := a.Options[i]; len(o.DropsFindings) > 0 {
-			return decisionformat.FindingDropNotice(l, i, o)
-		}
 		if fu := a.FollowUp(i); fu != nil {
 			return approvaldurable.FormatCompositeFollowUpPlainLine(l, fu)
 		}
@@ -308,96 +305,6 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask, waits boo
 }
 
 // ---- answering ----
-
-type ownerFindingDropContextKey struct{}
-
-func withOwnerFindingDrop(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ownerFindingDropContextKey{}, true)
-}
-
-func ownerFindingDropRequested(ctx context.Context) bool {
-	allowed, _ := ctx.Value(ownerFindingDropContextKey{}).(bool)
-	return allowed
-}
-
-var (
-	errFindingDropOwnerRequired  = i18n.ErrEnglish("assistant-reports.finding_drop_owner_required")
-	errFindingDropTextCannotDrop = i18n.ErrEnglish("assistant-reports.finding_drop_text_cannot_drop")
-)
-
-func findingDropTextMatchesDropOption(a *acceptance.Ask, text string) bool {
-	answer := taskapp.OptionAnswerText(text)
-	if answer == "" {
-		return false
-	}
-	return slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool {
-		return len(o.DropsFindings) > 0 && strings.EqualFold(answer, taskapp.OptionAnswerText(o.Label))
-	})
-}
-
-// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings. Only an option that drops findings needs them unchanged in the current report: any other answer settles the card however old its report is.
-func (s *Service) settleFindingDrop(ctx context.Context, t todobook.Todo, a *acceptance.Ask, choice, leadsTo string, freeText bool) (acceptResult, error) {
-	if !ownerFindingDropRequested(ctx) || a.ByDefault {
-		return acceptResult{}, errFindingDropOwnerRequired
-	}
-	var drops []string
-	structured := hasFindingDropOption(a.Options)
-	if structured && !freeText {
-		index := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == choice })
-		if index < 0 {
-			return acceptResult{}, errDecisionOption
-		}
-		if drops = a.Options[index].DropsFindings; len(drops) > 0 {
-			if err := validateFindingDropOptions(t, a.Options[index:index+1], a.AskedAt); err != nil {
-				return acceptResult{}, err
-			}
-		}
-	}
-	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
-	if err != nil {
-		return acceptResult{}, err
-	}
-	id := t.ID
-	st := s.todoDB()
-	if st == nil {
-		return acceptResult{}, errNoDecisionStore
-	}
-	at := decisionNow()
-	row := db.TodoDecisionRow{
-		ID: "dec_" + randomHex(8), TodoID: id,
-		Question: decisionText(cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide"))),
-		Choice:   decisionText(choice), Reason: clip(oneLine(leadsTo), 600),
-		Source: db.DecisionManual, CreatedAt: at,
-	}
-	grantedDrop := len(drops) > 0 || !structured && row.Choice == "Drop"
-	if grantedDrop {
-		row.DropsFindings = slices.Clone(drops)
-		row.SourceMessage = findingOwnerDecisionPrefix + row.ID
-		row.Reason = cmp.Or(row.Reason, "The owner chose Drop for this investigation finding.")
-	}
-	ok, err := s.insertDecision(ctx, st, row)
-	if err != nil {
-		return acceptResult{}, err
-	}
-	if !ok {
-		return acceptResult{}, errors.New("the finding-drop decision was already recorded")
-	}
-	s.ownerDecided(id, row.ID, a.WhyOwner)
-	s.decisionsChanged(ctx, id, at)
-	if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-		return acceptResult{}, err
-	}
-	s.accept.AnsweredElsewhere(ctx, id, a.AskedAt)
-	if err := s.endAsk(ctx, id, a.AskedAt, "", row.Choice, acceptance.TextRecorded, nil); err != nil {
-		return acceptResult{}, err
-	}
-	completeDismissal()
-	s.signal(supervisequeue.Signal{
-		Todo: id, Kind: supervisequeue.SigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: taskapp.FindingNotice(s.botLang(ctx), a.Reason, a.Options, row, grantedDrop),
-	})
-	return acceptResult{taken: true, supervisorHandled: true}, nil
-}
 
 // errDecisionOption: the option named is none of the decision's.
 var errDecisionOption = errors.New("option is not one of the decision's options")
@@ -492,12 +399,6 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	}
 	if i >= 0 && terminalResumeLabel(label, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
-	}
-	if a.IsFindingDrop() {
-		if i < 0 {
-			return acceptResult{}, errDecisionOption
-		}
-		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i), false)
 	}
 	settlement, relay := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 	switch {
@@ -672,24 +573,6 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if manualTerminalAnswer(a, text, t.Agents) {
 		return assistantwire.FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
-	if a.IsFindingDrop() {
-		if !ownerFindingDropRequested(ctx) || a.ByDefault {
-			return assistantwire.FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
-		}
-		if len(storedImgs) > 0 {
-			return assistantwire.FeedItem{}, acceptResult{}, errDecisionOption
-		}
-		if hasFindingDropOption(a.Options) && findingDropTextMatchesDropOption(a, text) {
-			return assistantwire.FeedItem{}, acceptResult{}, errFindingDropTextCannotDrop
-		}
-		choice := decisionText(text)
-		leadsTo := ""
-		if option := slices.IndexFunc(a.Options, func(option todobook.DecisionOption) bool { return option.Label == choice }); option >= 0 {
-			leadsTo = fullOptionLeadsTo(a, option)
-		}
-		result, err := s.settleFindingDrop(ctx, t, a, choice, leadsTo, true)
-		return assistantwire.FeedItem{}, result, err
-	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
 		return assistantwire.FeedItem{}, acceptResult{}, err
@@ -758,9 +641,6 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 	if a.OutsideID != "" {
 		result, err := s.answerOutside(ctx, id, asked, assistantwire.OutsideDecisionAnswer{Response: response}, false)
 		return result.taken, err
-	}
-	if a.IsFindingDrop() && !ownerFindingDropRequested(ctx) {
-		return false, errFindingDropOwnerRequired
 	}
 	t, _ := s.book().Now(id)
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))

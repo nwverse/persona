@@ -35,6 +35,15 @@ def prefix_mappings(args):
                 roots.setdefault(real, name)
                 roots.setdefault(Path(os.path.abspath(path)), name)
 
+    # Xcode can drop /private from app inputs even when the caller passed only resolved paths.
+    aliases = ((Path("/var"), Path("/private/var")), (Path("/tmp"), Path("/private/tmp")))
+    for path, name in list(roots.items()):
+        for link, target in aliases:
+            if path.is_relative_to(target):
+                roots.setdefault(link / path.relative_to(target), name)
+            elif path.is_relative_to(link) and link.resolve() == target:
+                roots.setdefault(target / path.relative_to(link), name)
+
     # OTHER_PREFIX_MAPPINGS is an Xcode string list inside one argv element.
     def mapping(path, name):
         escaped = re.sub(r"([\s\\'\"])", r"\\\1", str(path))

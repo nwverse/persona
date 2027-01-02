@@ -1832,8 +1832,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `conversation_delete.go`). The command that empties the index lives in `managercli/database_commands.go`
   (`searchReindexCommand`, which reads `hub.json` through `managerhost.ReadHubConfigAt`; the emptying itself moved on
   to `assistant/owndb`). The `searchKey` in `logicalhistory_compat.go` keeps the spelling
-  `supervise_owner_result.go` needs, and `searchTitleOf` in `investigation_findings.go` stays beside its only root
-  caller, so the files #19908's lane owns remain unchanged. The root's integration tests of the index stay
+  `supervise_owner_result.go` needs, so the files #19908's lane owns remain unchanged. The root's integration tests of the index stay
   in the root while they build a `Service`, and take its fakes, sweeps, reads, cursors, retries and lock through
   `hooks.go`; the tests that need no root production code are the component's own.
 - **The readiness component** is `assistant/readiness` (#7891): the main conversation's readiness (its machine,

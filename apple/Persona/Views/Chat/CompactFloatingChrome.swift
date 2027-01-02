@@ -218,10 +218,28 @@ nonisolated enum CompactFloatingFoldedRailLayout {
     }
 
     /// Local top padding inside a page container padded by `containerTopPad` so the closed-state
-    /// vertical rail aligns pixel-for-pixel with `DuoFoldedCodexRailOverlay` at
-    /// `TabSwitchLayout.systemBarTop(windowWidth:)`, staying clear of the Dynamic Island and clock/battery ring.
-    static func topOffset(windowWidth: CGFloat, containerTopPad: CGFloat) -> CGFloat {
-        let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: windowWidth)
+    /// vertical rail aligns pixel-for-pixel with `DuoFoldedCodexRailOverlay` at the dynamic vertical bar top
+    /// (`TabSwitchLayout.systemBarTop(...)`), staying clear of the Dynamic Island (including expanded Live
+    /// Activities) and clock/battery ring.
+    static func topOffset(
+        windowWidth: CGFloat,
+        containerTopPad: CGFloat,
+        edge: HorizontalEdge? = nil,
+        clearance: SideBarTopClearance? = nil,
+        occlusionFrames: [CGRect] = [],
+        pageHeight: CGFloat = 0,
+        sideSafeInset: CGFloat = 0,
+        rightToLeft: Bool = false
+    ) -> CGFloat {
+        let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(
+            windowWidth: windowWidth,
+            edge: edge,
+            clearance: clearance,
+            occlusionFrames: occlusionFrames,
+            pageHeight: pageHeight,
+            sideSafeInset: sideSafeInset,
+            rightToLeft: rightToLeft
+        )
         guard containerTopPad.isFinite, containerTopPad >= 0 else { return topMin }
         return max(0, topMin - containerTopPad)
     }
@@ -484,6 +502,9 @@ struct CompactFloatingTopChrome<Primary: View, Actions: View>: View {
 /// `ShellRailDrawerFade`.
 struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
     @Environment(\.duoFoldedCodexTopPad) private var containerTopPad
+    @Environment(\.sideBarTopClearance) private var sideBarTopClearance
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let edge: HorizontalEdge
     var hasPrimary: Bool = true
     @ViewBuilder var primary: () -> Primary
@@ -495,9 +516,16 @@ struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
                 let inset = max(0, whole.size.width - inside.size.width)
                 let column = DuoFoldedCodexDrawerLayout.railColumnWidth(inset: inset)
                 let outerPad = DuoFoldedCodexDrawerLayout.railOuterPadding(inset: inset)
+                let effectiveHeight = whole.size.height + max(0, containerTopPad.isFinite ? containerTopPad : 0)
                 let topOffset = CompactFloatingFoldedRailLayout.topOffset(
                     windowWidth: whole.size.width,
-                    containerTopPad: containerTopPad
+                    containerTopPad: containerTopPad,
+                    edge: edge,
+                    clearance: sideBarTopClearance,
+                    occlusionFrames: whole.duoOcclusionFrames(offsetY: containerTopPad),
+                    pageHeight: effectiveHeight,
+                    sideSafeInset: inset,
+                    rightToLeft: layoutDirection == .rightToLeft
                 )
                 VStack(spacing: Theme.Shell.systemBarBackGap) {
                     if hasPrimary {
@@ -516,6 +544,7 @@ struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
                     maxHeight: .infinity,
                     alignment: edge == .trailing ? .topTrailing : .topLeading
                 )
+                .animation(reduceMotion ? nil : Theme.Motion.layout, value: topOffset)
                 .modifier(ShellRailDrawerFade())
             }
             .ignoresSafeArea(.container, edges: edge == .trailing ? .trailing : .leading)

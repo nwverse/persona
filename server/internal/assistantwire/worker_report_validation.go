@@ -1,13 +1,11 @@
 package assistantwire
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // ValidateReportKind checks the normalized report kind and returns an actionable error when invalid.
@@ -28,83 +26,6 @@ func ValidateReportText(raw string) (string, error) {
 		return "", fmt.Errorf(`text is empty; required fields: "kind" and non-empty "text"; example: %s`, WorkerReportMinimalExample)
 	}
 	return full, nil
-}
-
-// AdmitReportFindings checks findings after the caller has resolved the effective report kind.
-func AdmitReportFindings(a *WorkerReportArgs) error {
-	if a.Findings == nil || a.Handoff == nil && (a.Kind == "done" || a.Kind == "blocked") {
-		return nil
-	}
-	if len(*a.Findings) != 0 {
-		return errors.New(`investigation findings are for the task's done or blocked report (not progress, question, or handoff_receipt); keep the current kind, omit "findings" and put the details in "text" and "evidence"`)
-	}
-	a.Findings = nil
-	return nil
-}
-
-// ValidInvestigationFindingID reports whether id is a valid 1-48 ASCII identifier for a finding.
-func ValidInvestigationFindingID(id string) bool {
-	return id != "" && len(id) <= 48 && !strings.ContainsFunc(id, func(c rune) bool {
-		return !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' || c == '_')
-	})
-}
-
-// DecodeReportedFinding accepts alternate action names only at report ingress.
-// The ledger and the tool schema always use next.
-func DecodeReportedFinding(raw json.RawMessage, seen map[string]bool) (string, string, string, string, error) {
-	var f struct {
-		ID         string `json:"id"`
-		Summary    string `json:"summary"`
-		Next       string `json:"next"`
-		Source     string `json:"source"`
-		NextStep   string `json:"next_step"`
-		NextAction string `json:"next_action"`
-	}
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return "", "", "", "", fmt.Errorf("findings require id, summary, next and source: %w", err)
-	}
-	for _, alias := range []string{f.NextStep, f.NextAction} {
-		if alias == "" {
-			continue
-		}
-		if f.Next != "" && strings.TrimSpace(f.Next) != strings.TrimSpace(alias) {
-			return "", "", "", "", fmt.Errorf("finding %q has conflicting next actions. Send only findings[].next", f.ID)
-		}
-		f.Next = alias
-	}
-	return CleanInvestigationFinding(f.ID, f.Summary, f.Next, f.Source, seen)
-}
-
-// CleanInvestigationFinding normalizes and validates one reported investigation finding.
-func CleanInvestigationFinding(id, summary, next, source string, seen map[string]bool) (string, string, string, string, error) {
-	id = strings.TrimSpace(id)
-	summary = strings.Join(strings.Fields(summary), " ")
-	next = strings.Join(strings.Fields(next), " ")
-	source = strings.Join(strings.Fields(source), " ")
-	var problems []string
-	if !ValidInvestigationFindingID(id) {
-		id = "" // An invalid ID can contain arbitrary report text.
-		problems = append(problems, `a finding id must be 1–48 ASCII letters, digits, hyphens or underscores (e.g. "finding-1")`)
-	}
-	if seen[id] {
-		problems = append(problems, "duplicate id")
-	}
-	if summary == "" {
-		problems = append(problems, "missing summary")
-	}
-	if next == "" {
-		problems = append(problems, "missing next")
-	} else if utf8.RuneCountInString(next) > 200 {
-		problems = append(problems, "next exceeds 200 characters")
-	}
-	if source == "" {
-		problems = append(problems, "missing source")
-	}
-	if len(problems) > 0 {
-		return "", "", "", "", fmt.Errorf(`finding %q (%s) needs a unique id, summary, next (the action, up to 200 characters), and source; expected {"id":"finding-1","summary":"...","next":"...","source":"..."}`, id, strings.Join(problems, ", "))
-	}
-	seen[id] = true
-	return id, summary, next, source, nil
 }
 
 // ReadTaskRuntimeReport validates a structured task runtime phase and optional wait state at admission.
@@ -153,9 +74,6 @@ func AdmitReportEnvelope(a *WorkerReportArgs) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := AdmitReportFindings(a); err != nil {
-		return "", err
-	}
 	if a.Watch != nil && a.Kind != WorkerReportBlocked {
 		return "", errors.New("watch is allowed only on a blocked report; omit watch here")
 	}
@@ -179,17 +97,6 @@ func PreflightWorkerReport(a WorkerReportArgs) error {
 			return errors.New("omit phase, wait_state and delivery_pr on a handoff_receipt; send task updates separately")
 		}
 		return nil
-	}
-	if a.Findings != nil {
-		if len(*a.Findings) > 30 {
-			return errors.New("report at most 30 investigation findings")
-		}
-		seen := make(map[string]bool)
-		for i, raw := range *a.Findings {
-			if _, _, _, _, err := DecodeReportedFinding(raw, seen); err != nil {
-				return fmt.Errorf("findings[%d]: %w", i+1, err)
-			}
-		}
 	}
 	seen := make(map[int]bool)
 	for i, r := range a.Criteria {

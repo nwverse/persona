@@ -484,6 +484,106 @@ var movedClusters = []struct {
 		"CreateReviewInvite", "ListReviewInvites", "ReviewInviteByID", "RevokeReviewInvite", "MarkReviewInviteUsed",
 		"PendingReviewCommentDigests", "MarkReviewSnapshotSeen", "MarkReviewCommentsDigested",
 	}},
+	// Published page state, preview state, guest-append switch, and owner browser session persistence
+	// (#34788, #53072): extracted out of internal/db onto db.Executor / db.NewExecutor(d).
+	{"db", "hub/artifacts/statestore", []string{"artifacts_state.go"}, []string{
+		"ArtifactStateMine", "ArtifactStatePublicRead", "ArtifactStateGuestAppend",
+		"ArtifactStateByOwnerPage", "ArtifactStateByOwnerApp", "ArtifactStateByAssistant", "ArtifactStateByGuest",
+		"ArtifactStateMaxKeyBytes", "ArtifactGuestAppendMaxPrefixBytes",
+		"ErrArtifactStateConflict", "ErrArtifactStateLocked", "ErrArtifactStateQuotaExceeded",
+		"ErrArtifactStateValueTooLarge", "ErrArtifactStateInvalidKey", "ErrArtifactStateInvalidValue",
+		"ErrArtifactStateInvalidScope", "ErrArtifactStateAppendOnly", "ErrArtifactGuestAppendDisabled",
+		"ErrArtifactOwnerSessionInvalid",
+		"ArtifactStateConflictError", "ArtifactStateItem", "ArtifactStateLimits", "ArtifactStateUsage",
+		"ArtifactStateListOptions", "ArtifactStateListPage", "ArtifactStateWrite", "ArtifactStateDelete",
+		"ArtifactStateAppend", "ArtifactOwnerClaim", "ArtifactOwnerSession",
+		"ValidArtifactStateScope", "NewArtifactGuestAppendKey", "ValidArtifactStateKey",
+		"ValidArtifactStatePrefix", "NormalizeArtifactStateValue",
+		"GetArtifactState", "GetArtifactStateMany", "ListArtifactState", "ExportArtifactState",
+		"SetArtifactState", "AppendArtifactState", "DeleteArtifactState", "ClearArtifactState",
+		"SetArtifactGuestAppend", "ArtifactStateUsageFor", "ArtifactStateUsagesForOwner",
+		"ArtifactStateTotals", "ArtifactStateHubTotals",
+		"GetArtifactPreviewState", "GetArtifactPreviewStateMany", "ListArtifactPreviewState",
+		"ArtifactPreviewStateUsage", "SetArtifactPreviewState", "AppendArtifactPreviewState",
+		"DeleteArtifactPreviewState",
+		"CreateArtifactOwnerClaim", "ClaimArtifactOwnerSession", "LookupArtifactOwnerSession",
+		"RevokeArtifactOwnerSession", "RevokeAllArtifactOwnerSessions",
+	}},
+	// Prepared approval lifecycle persistence (#34788, #53109): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "assistant/approvaldurable/approvalstore", []string{"prepared_approvals.go"}, []string{
+		"PreparedApprovalComposing", "PreparedApprovalPending", "PreparedApprovalExecuting",
+		"PreparedApprovalCompleted", "PreparedApprovalDenied", "PreparedApprovalCancelled",
+		"PreparedApprovalWithdrawn", "PreparedApprovalExpired", "PreparedApprovalFailed",
+		"PreparedApprovalUncertain", "PreparedApprovalLifecycle",
+		"SavePreparedApproval", "SavePreparedApprovalTracked",
+		"ReservePreparedApprovalComposing", "CancelComposingPreparedApproval",
+		"ReservePreparedApprovalComposingChecked", "PromotePreparedApprovalFromComposing",
+		"WithdrawPreparedApproval", "GetPreparedApprovalLifecycle",
+		"FindActiveMessageSendByOrigin", "ListActiveMessageSendApprovalsForOrigin",
+		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
+		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
+	}},
+	// Lark user sync persistence and writer-handover table copy (#34788, #53153): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and the existing capability_owners methods on *db.DB.
+	{"db", "botport/syncstore", []string{"lark_sync"}, []string{
+		"LarkSyncOutbox", "LarkSyncChat", "LarkSyncDoc",
+		"LarkSyncTenure", "LarkSyncCursors", "DeleteLarkSyncCursors", "LarkSyncIndex",
+		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
+		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
+	}},
+	// Mail account persistence (global and installation-scoped) (#34788, #53160): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/mailwire from internal/db.
+	{"db", "connector/accountstore", []string{"mail_accounts.go", "mail_accounts_scoped.go"}, []string{
+		"MailAccountRow",
+		"MailAccounts", "ReplaceMailAccounts",
+		"MailAccountsScoped", "ReplaceMailAccountsScoped",
+		"MailClientSettingScoped", "PutMailClientSettingScoped",
+		"ForInstallation",
+	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
+	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "devices/heldstore", []string{"held_operations"}, []string{
+		"HeldKindMessage", "HeldKindStart",
+		"HeldWaiting", "HeldSending", "HeldFailed",
+		"HeldUnclear", "HeldRefused", "HeldExpired", "HeldUnconfirmed", "HeldSignedOut",
+		"HeldOperation",
+		"HoldOperation", "HeldOperationOf", "HeldOperations", "RecoverHeldOperations",
+		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
+		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
+	}},
+	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
+	// db.VerifyWriterLease helpers.
+	{"db", "assistant/memorycontrols/provenance/provenancestore", []string{"artifact_provenance.go"}, []string{
+		"ArtifactTextSnapshotMaxBytes", "ArtifactSkillArchiveMaxRawBytes", "ArtifactSkillSnapshotMaxBytes",
+		"ErrArtifactProvenanceNotFound", "ErrArtifactVersionConflict", "ErrArtifactContentTooLarge",
+		"ErrArtifactDigestMismatch", "ErrArtifactStagedAlreadyDecided", "ErrArtifactInvalidInput",
+		"ArtifactProvenanceAppend", "ArtifactProvenanceFilter", "ArtifactProvenanceStageCreate",
+		"ArtifactContentDigest",
+		"AppendArtifactProvenanceVersion", "EraseArtifactHistory",
+		"LatestArtifactProvenanceVersion", "GetArtifactProvenanceVersion",
+		"ListArtifactProvenanceArtifacts", "ListArtifactProvenanceHistory",
+		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
+		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
+	}},
+	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{
+		"OutlineNodeRow", "OutlinePromptConfigRow",
+		"ErrOutlineNodeNotFound", "ErrInvalidOutlineNode", "ErrOutlineNodeProtected",
+		"ListOutlineNodes", "GetOutlineNode", "GetOutlineNodeBySourceKey",
+		"InsertOutlineNode", "EditOutlineNode", "UpdateOutlineNodeAuto",
+		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
+		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

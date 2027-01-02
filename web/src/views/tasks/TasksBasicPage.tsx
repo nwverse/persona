@@ -66,8 +66,8 @@ import { TasksRailToggle } from "./TasksRailToggle";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
 import { clearShownTaskAgents, useTaskPaneLayout } from "./tasks-session-layout";
 import { prefetchTaskDetail, taskRowHover, TaskRowHoverHost } from "./TaskRowHover";
-import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
-import { projectTasksBoardToolbar, TASKS_BOARD_FIND } from "./tasks-board-toolbar-placements";
+import { TasksViewSwitcher, useTasksViewPref, type TasksViewMode } from "./TasksViewSwitcher";
+import { projectTasksBoardToolbar, TASKS_BOARD_FIND, TASKS_BOARD_MODE } from "./tasks-board-toolbar-placements";
 import { NAVIGATION_PIN_TO_SIDEBAR, projectPagePin } from "../page-pin-placements";
 import { PinPageButton } from "../PinPageButton";
 import "./tasks-core.css";
@@ -81,29 +81,12 @@ export interface TasksBasicPageProps {
 }
 
 const RolePipelineMiniRail = lazy(() => import("../assistant/RolePipelineMiniRail"));
+const TasksRequestGraph = lazy(() => import("../TodoRequestGraph").then((m) => ({ default: m.TasksRequestGraph })));
 
 const LIST_PAGE_LIMIT = 50;
 // Cap consecutive cursor pages that yield zero new matching rows so rolling-upgrade
 // Hub filtering or misbehaving cursors cannot loop forever.
 const MAX_EMPTY_AUTO_PAGES = 8;
-const TASKS_VIEW_KEY = "persona.tasks.view";
-
-function readTasksViewPref(): TasksViewMode {
-  try {
-    return localStorage.getItem(TASKS_VIEW_KEY) === "basic" ? "basic" : "workspace";
-  } catch {
-    return "workspace";
-  }
-}
-
-function writeTasksViewPref(mode: TasksViewMode): void {
-  try {
-    if (mode === "workspace") localStorage.removeItem(TASKS_VIEW_KEY);
-    else localStorage.setItem(TASKS_VIEW_KEY, mode);
-  } catch {
-    // ignore storage failures in private browsing
-  }
-}
 
 function waitSummary(task: TaskSummary): string {
   return taskWaitWords(task.wait);
@@ -215,7 +198,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const [newTitle, setNewTitle] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
-  const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
+  const [storedViewMode, setStoredViewMode] = useTasksViewPref();
+  const [transientBasic, setTransientBasic] = useState(false);
+  const rawViewMode: TasksViewMode = transientBasic ? "basic" : storedViewMode;
   const [detailRevealTick, setDetailRevealTick] = useState(0);
   const quickInputRef = useRef<HTMLInputElement>(null);
   const quickCreateRetry = useRef<TaskCreateRetry>({});
@@ -231,26 +216,36 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const listPaneId = useId();
 
+  const tasks = useMemo(() => cachedList?.tasks ?? [], [cachedList]);
   const hasWorkspaceSlot = useHasTasksSlot("tasks.page");
-  const workspaceActive = !isStandaloneDetail && hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
+  const effectiveViewMode: TasksViewMode =
+    rawViewMode === "request"
+      ? (hasWorkspaceSlot && boardPlacement.showBoardMode ? "request" : "basic")
+      : rawViewMode === "workspace"
+        ? (hasWorkspaceSlot ? "workspace" : "basic")
+        : "basic";
+  const workspaceActive = !isStandaloneDetail && hasWorkspaceSlot && effectiveViewMode === "workspace" && !kernelUnavailable;
   const { fillers: activeWorkspaceFillers, pending: workspacePending } = useTasksSlot("tasks.page", workspaceActive);
-  const showBasic = !isStandaloneDetail && !workspacePending && activeWorkspaceFillers.length === 0;
+  const showCorePane = !isStandaloneDetail && !workspacePending && activeWorkspaceFillers.length === 0;
+  const requestActive = showCorePane && effectiveViewMode === "request" && !kernelUnavailable;
+  const showBasic = showCorePane && !requestActive;
   const rail = useTasksRailCollapsed({ narrow });
   const isRailCollapsed = rail.collapsed;
+  const effectiveRailCollapsed = requestActive ? false : isRailCollapsed;
   const splitPane = useTasksSplitWidth({
     containerRef: bodyRef,
     observeKey: !narrow && showBasic && !isRailCollapsed,
   });
 
   // the detail and the session pane right of the tree (#30043), from the room the detail's host has
-  const panes = useTaskPaneLayout(detailHostRef, narrow, `${Boolean(selectedId)}:${narrow}:${isStandaloneDetail}`);
+  const panes = useTaskPaneLayout(detailHostRef, narrow, `${Boolean(selectedId)}:${narrow}:${isStandaloneDetail}:${requestActive}`);
   // an Agent picked with Show here is kept while the Tasks page is open
   useEffect(() => clearShownTaskAgents, []);
 
   const chooseViewMode = useCallback((next: TasksViewMode) => {
-    setViewMode(next);
-    writeTasksViewPref(next);
-  }, []);
+    setTransientBasic(false);
+    setStoredViewMode(next);
+  }, [setStoredViewMode]);
 
   const toggleComposer = useCallback(() => {
     setComposerOpen((open) => !open);
@@ -283,7 +278,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     setGapFailed(false);
 
     // An active page slot also shows the owner list's Requests total.
-    const followChanges = showBasic || includeOwnerRows;
+    const followChanges = showCorePane || includeOwnerRows;
     const retry = new ListReadRetry();
     const gapRetry = new RestartReadRetry();
     let dirty = false;
@@ -412,7 +407,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       loadMoreAbortRef.current = null;
       loadingMoreRef.current = false;
     };
-  }, [isStandaloneDetail, showBasic, listManager, filter, apiFilter, includeOwnerRows, search, owner, refreshTick, requestScope]);
+  }, [isStandaloneDetail, showCorePane, listManager, filter, apiFilter, includeOwnerRows, search, owner, refreshTick, requestScope]);
 
   const loadMore = useCallback(async () => {
     const current = getCachedTaskList(listManager, filter, search, includeOwnerRows);
@@ -534,7 +529,6 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     }
   };
 
-  const tasks = useMemo(() => cachedList?.tasks ?? [], [cachedList]);
   const counts = cachedList?.counts ?? getCachedTaskCounts(listManager, includeOwnerRows) ?? { open: 0, closed: 0, needs_you: 0 };
   // Filter totals cover every page. Only the color follows the current attention count.
   const attention = useStore((s) => s.readOnlySession ? undefined : todosNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, listManager));
@@ -659,7 +653,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   );
   const showListPane = !isStandaloneDetail && (!narrow || !selectedId);
   const showDetailPane = !narrow || Boolean(selectedId);
-  const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
+  const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed && !requestActive;
 
   const filterLabel =
     filter === "needs_you" ? t("tasks-core.filter_needs_you") : filter === "done" ? t("tasks-core.filter_done") : t("tasks-core.filter_active");
@@ -749,13 +743,13 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       taskId={selectedId}
       manager={routeManager || listManager}
       canWrite={detailCapability.canWrite}
-      onBack={narrow ? () => navigate({ name: "tasks" }) : undefined}
+      onBack={narrow || requestActive ? () => navigate({ name: "tasks" }) : undefined}
       onMutated={refreshList}
       onDeleted={() => navigate({ name: "tasks" }, true)}
       onOpenTask={isStandaloneDetail ? openStandaloneTask : undefined}
       onToggleSidebar={onToggleSidebar}
-      railCollapsed={isStandaloneDetail ? false : isRailCollapsed}
-      onToggleRail={!narrow && !isStandaloneDetail ? rail.toggle : undefined}
+      railCollapsed={isStandaloneDetail ? false : effectiveRailCollapsed}
+      onToggleRail={!narrow && !isStandaloneDetail && !requestActive ? rail.toggle : undefined}
       panes={panes}
       preferDetailWhileLoading={selectedPreferDetail}
       detailRevealTick={detailRevealTick}
@@ -764,17 +758,30 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     detailPlaceholderElement
   );
 
+  const requestGraphElement = boardPlacement.showBoardMode && requestActive ? (
+    <Suspense fallback={<PageLoading className="flex-1" />}>
+      <TasksRequestGraph
+        data-ui-placement={TASKS_BOARD_MODE}
+        manager={listManager}
+        includeOwnerRows={includeOwnerRows}
+        refreshTick={refreshTick}
+        selectedId={selectedId}
+        onOpenTodo={(id) => (id === selectedId ? navigate({ name: "tasks" }) : selectTaskById(id))}
+      />
+    </Suspense>
+  ) : null;
+
   const basicLeftPane = showListPane ? (
     <>
       <section
         id={listPaneId}
         className="tasks-core-list-pane"
-        data-split-pane={!narrow ? "true" : "false"}
-        data-collapsed={isRailCollapsed ? "true" : "false"}
-        data-rail-animating={rail.animating ? "true" : "false"}
-        style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
-        aria-hidden={isRailCollapsed || undefined}
-        inert={isRailCollapsed || undefined}
+        data-split-pane={!narrow && !requestActive ? "true" : "false"}
+        data-collapsed={effectiveRailCollapsed ? "true" : "false"}
+        data-rail-animating={!requestActive && rail.animating ? "true" : "false"}
+        style={!narrow && !requestActive ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
+        aria-hidden={effectiveRailCollapsed || undefined}
+        inert={effectiveRailCollapsed || undefined}
         aria-label={t("tasks-core.title")}
       >
         <header className="tasks-core-header flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-line px-3 sm:px-4">
@@ -789,7 +796,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {hasWorkspaceSlot && !kernelUnavailable && (
-              <TasksViewSwitcher mode="basic" onChange={chooseViewMode} />
+              <TasksViewSwitcher
+                mode={requestActive ? "request" : "basic"}
+                onChange={chooseViewMode}
+              />
             )}
             {pagePinPlacement.showPin && (
               <PinPageButton pageKey="tasks" size={26} iconSize={14} data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />
@@ -814,8 +824,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           </div>
         </header>
 
+      {composerElement}
+
+      {requestActive ? requestGraphElement : (
       <div className="tasks-core-pane-enter">
-        {composerElement}
 
         {!kernelUnavailable && (
               <div className="tasks-core-toolbar">
@@ -852,15 +864,14 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                 </SegmentedTrack>
 
                 {boardPlacement.showBoardFind && (
-                  <div data-ui-placement={TASKS_BOARD_FIND}>
-                    <SearchField
-                      value={query}
-                      onChange={setQuery}
-                      placeholder={t("tasks-core.search_placeholder")}
-                      tone="inset"
-                      size="sm"
-                    />
-                  </div>
+                  <SearchField
+                    data-ui-placement={TASKS_BOARD_FIND}
+                    value={query}
+                    onChange={setQuery}
+                    placeholder={t("tasks-core.search_placeholder")}
+                    tone="inset"
+                    size="sm"
+                  />
                 )}
 
                 {canWriteList && (
@@ -1094,6 +1105,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
               )}
             </div>
           </div>
+      )}
         </section>
       {showBasicSplitter && (
         <TreePaneSplitter
@@ -1117,14 +1129,14 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   ) : (
     <>
       {basicLeftPane}
-      {showDetailPane && detailPlaceholderElement}
+      {showDetailPane && !requestActive && detailPlaceholderElement}
     </>
   );
 
   return (
     <div
       className="tasks-core-shell @container"
-      data-testid={isStandaloneDetail ? "tasks-standalone-page" : showBasic ? "tasks-basic-page" : undefined}
+      data-testid={isStandaloneDetail ? "tasks-standalone-page" : requestActive ? "tasks-request-page" : showBasic ? "tasks-basic-page" : undefined}
       data-standalone={isStandaloneDetail ? "true" : undefined}
     >
       <div ref={bodyRef} className="tasks-core-body">
@@ -1147,7 +1159,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                 setHubWords("");
                 setFilter("needs_you");
                 if (isRailCollapsed) rail.setCollapsed(false);
-                setViewMode("basic");
+                setTransientBasic(true);
               },
             } : undefined}
             onRefresh={refreshList}
@@ -1161,7 +1173,12 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         )}
 
         {showDetailPane && selectedId && (
-          <div key="tasks-shared-detail" ref={detailHostRef} className="tasks-core-detail-host">
+          <div
+            key="tasks-shared-detail"
+            ref={detailHostRef}
+            className="tasks-core-detail-host"
+            data-request-detail={requestActive ? "true" : undefined}
+          >
             {detailPaneElement}
           </div>
         )}

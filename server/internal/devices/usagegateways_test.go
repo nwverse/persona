@@ -811,3 +811,26 @@ func TestUsageGatewaysKeepQuotaDocumentWithItsSamples(t *testing.T) {
 		t.Fatalf("usage sources off: %+v", docs)
 	}
 }
+
+func TestUsageGatewaySourcesForURLDistinguishesUnboundAndConflict(t *testing.T) {
+	d := &Devices{}
+	d.usageGW.setConfig(UsageConfig{
+		Sources: []UsageSourceConfig{
+			{ID: "src-a", Type: "relay", URL: "https://gw.example.com/v1"},
+			{ID: "src-b", Type: "relay", URL: "https://GW.EXAMPLE.COM/v1/responses"},
+			{ID: "src-solo", Type: "relay", URL: "https://solo.example.com"},
+		},
+	})
+	if srcs := d.UsageGatewaySourcesForURL("https://other.example.com"); len(srcs) != 0 {
+		t.Fatalf("unbound URL = %v, want empty", srcs)
+	}
+	if srcs := d.UsageGatewaySourcesForURL("https://solo.example.com/v1"); len(srcs) != 1 || srcs[0] != "src-solo" {
+		t.Fatalf("solo URL = %v, want [src-solo]", srcs)
+	}
+	if srcs := d.UsageGatewaySourcesForURL("https://gw.example.com"); len(srcs) != 2 {
+		t.Fatalf("conflicting URL = %v, want 2 sources", srcs)
+	}
+	if src, ok := d.UsageGatewaySourceForURL("https://gw.example.com"); ok || src != "" {
+		t.Fatalf("UsageGatewaySourceForURL on conflict = %q, %v, want empty/false", src, ok)
+	}
+}

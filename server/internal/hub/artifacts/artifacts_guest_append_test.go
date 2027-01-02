@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // The guest-append scope on the publishing origin (#27556).
@@ -127,7 +127,7 @@ func TestArtifactGuestAppendPageRoutes(t *testing.T) {
 		"entry over 4 KiB": {add(big, "", nil), http.StatusRequestEntityTooLarge, "VALUE_TOO_LARGE"},
 		"body over 16 KiB": {add(strings.Repeat("y", 20<<10), "", nil), http.StatusRequestEntityTooLarge, "VALUE_TOO_LARGE"},
 		"bad prefix":       {add(1, "../up", nil), http.StatusBadRequest, "INVALID_KEY"},
-		"long prefix":      {add(1, strings.Repeat("p", db.ArtifactGuestAppendMaxPrefixBytes+1), nil), http.StatusBadRequest, "INVALID_KEY"},
+		"long prefix":      {add(1, strings.Repeat("p", statestore.ArtifactGuestAppendMaxPrefixBytes+1), nil), http.StatusBadRequest, "INVALID_KEY"},
 		"not JSON":         {f.state(http.MethodPost, appendPath, []byte(`{"value":`), nil, nil), http.StatusBadRequest, "INVALID_VALUE"},
 		"no value":         {f.state(http.MethodPost, appendPath, []byte(`{"prefix":"a/"}`), nil, nil), http.StatusBadRequest, "INVALID_VALUE"},
 		"not json type":    {f.state(http.MethodPost, appendPath, []byte(`{"value":1}`), nil, map[string]string{"Content-Type": "text/plain"}), http.StatusBadRequest, "INVALID_VALUE"},
@@ -219,13 +219,14 @@ func TestArtifactGuestAppendRateLimitsAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ss := statestore.NewFromDB(f.store)
 	filler, _ := json.Marshal(strings.Repeat("f", artifactGuestAppendMaxValue-2))
 	for i := 0; ; i++ {
-		key, _ := db.NewArtifactGuestAppendKey("fill/", time.Now())
-		_, err := f.store.AppendArtifactState(ctx, art.Issuer, art.OwnerSubject, art.ArtifactID, db.ArtifactStateAppend{
-			Key: key, Value: filler, By: db.ArtifactStateByGuest, Limits: f.h.artifactGuestAppendLimits(false), Now: time.Now().UTC(),
+		key, _ := statestore.NewArtifactGuestAppendKey("fill/", time.Now())
+		_, err := ss.AppendArtifactState(ctx, art.Issuer, art.OwnerSubject, art.ArtifactID, statestore.ArtifactStateAppend{
+			Key: key, Value: filler, By: statestore.ArtifactStateByGuest, Limits: f.h.artifactGuestAppendLimits(false), Now: time.Now().UTC(),
 		})
-		if errors.Is(err, db.ErrArtifactStateQuotaExceeded) {
+		if errors.Is(err, statestore.ErrArtifactStateQuotaExceeded) {
 			break
 		}
 		if err != nil || i > artifactGuestAppendMaxKeys {
@@ -236,7 +237,7 @@ func TestArtifactGuestAppendRateLimitsAndCaps(t *testing.T) {
 	if r.Code != http.StatusConflict || decodeJSON(t, r)["code"] != "QUOTA_EXCEEDED" {
 		t.Fatalf("append past the byte cap = %d %s", r.Code, r.Body.String())
 	}
-	usage, err := f.store.ArtifactStateUsageFor(ctx, art.Issuer, art.OwnerSubject, art.ArtifactID)
+	usage, err := ss.ArtifactStateUsageFor(ctx, art.Issuer, art.OwnerSubject, art.ArtifactID)
 	if err != nil || usage.GuestAppendBytes > artifactGuestAppendMaxBytes || usage.Keys() != 0 {
 		t.Fatalf("usage after filling = %+v %v", usage, err)
 	}

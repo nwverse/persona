@@ -17,6 +17,9 @@ import (
 
 const (
 	launchWait = 30 * time.Second
+	// localLauncherAnswerWait is how long a local launcher's program has to answer initialize: its script runs first
+	// (sourced files, version managers), so longer than an external adapter's.
+	localLauncherAnswerWait = 30 * time.Second
 	// externalAnswerWait is how long an external adapter has to answer initialize; externalPipeGrace how long after its
 	// exit its pipes may stay open.
 	externalAnswerWait = 5 * time.Second
@@ -71,10 +74,10 @@ func (l *Launch) AsAppServer(link agentexec.CodexLink, nameGates func(id string)
 	return l
 }
 
-// AsksLocal has a local launcher's program answer initialize within wait. dir and note are what the conversation's first
-// turn owes (OwesFirstTurn), "" for nothing.
-func (l *Launch) AsksLocal(wait time.Duration, dir, note string) *Launch {
-	l.answerWait, l.firstTurnDir, l.firstTurnNote = wait, dir, note
+// AsksLocal has a local launcher's program answer initialize within localLauncherAnswerWait. dir and note are what the
+// conversation's first turn owes (OwesFirstTurn), "" for nothing.
+func (l *Launch) AsksLocal(dir, note string) *Launch {
+	l.answerWait, l.firstTurnDir, l.firstTurnNote = localLauncherAnswerWait, dir, note
 	return l
 }
 

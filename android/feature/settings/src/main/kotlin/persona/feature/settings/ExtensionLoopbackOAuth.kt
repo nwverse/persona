@@ -17,7 +17,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import persona.core.contracts.api.BindPrompt
@@ -32,7 +35,10 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Generic loopback OAuth client flow for any extension that declares `loopback_oauth` in `manifest.auth.flows`.
@@ -108,17 +114,12 @@ internal object ExtensionLoopbackOAuth {
             val authUrl = first.url?.takeIf { StepView.isWebLink(it) } ?: return Outcome.InvalidPrompt
             val expectedState = first.state?.takeIf { it.isNotBlank() } ?: return Outcome.InvalidPrompt
             onPrompt(first)
+            coroutineContext.ensureActive()
             openBrowser(authUrl)
+            coroutineContext.ensureActive()
             val callback = try {
                 withTimeout(timeoutMs) {
-                    withContext(ioDispatcher) {
-                        val innerHandle = coroutineContext[Job]?.invokeOnCompletion { closeQuietly(server) }
-                        try {
-                            awaitCallback(server, expectedState, timeoutMs)
-                        } finally {
-                            innerHandle?.dispose()
-                        }
-                    }
+                    awaitCallbackCancellable(server, expectedState, timeoutMs, ioDispatcher)
                 }
             } catch (_: TimeoutCancellationException) {
                 closeQuietly(server)
@@ -144,6 +145,46 @@ internal object ExtensionLoopbackOAuth {
         } finally {
             completionHandle?.dispose()
             closeQuietly(server)
+        }
+    }
+
+    /**
+     * Runs the blocking [ServerSocket.accept] loop on [ioDispatcher] while wiring prompt cancellation via
+     * [suspendCancellableCoroutine]: `invokeOnCancellation` fires immediately when the enclosing coroutine enters
+     * the cancelling state (unlike `Job.invokeOnCompletion` without `onCancelling`), closing [server] to wake up any
+     * blocked `accept()` without waiting for `soTimeout`.
+     */
+    private suspend fun awaitCallbackCancellable(
+        server: ServerSocket,
+        expectedState: String,
+        timeoutMs: Long,
+        ioDispatcher: CoroutineDispatcher,
+    ): CallbackResult? = suspendCancellableCoroutine { continuation ->
+        val cancelled = AtomicBoolean(false)
+        continuation.invokeOnCancellation {
+            cancelled.set(true)
+            closeQuietly(server)
+        }
+        val executor = ioDispatcher.asExecutor()
+        try {
+            executor.execute {
+                if (cancelled.get() || !continuation.isActive) {
+                    closeQuietly(server)
+                    return@execute
+                }
+                val outcome = runCatching { awaitCallback(server, expectedState, timeoutMs) }
+                outcome.fold(
+                    onSuccess = { result ->
+                        if (continuation.isActive) continuation.resume(result)
+                    },
+                    onFailure = { error ->
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                    },
+                )
+            }
+        } catch (rejected: Throwable) {
+            closeQuietly(server)
+            if (continuation.isActive) continuation.resumeWithException(rejected)
         }
     }
 

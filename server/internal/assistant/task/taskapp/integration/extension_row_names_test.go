@@ -87,16 +87,6 @@ func TestExtensionRowsNameTodosTheExtensionIsShown(t *testing.T) {
 		"handoff": map[string]any{"id": "msg1", "target": map[string]any{"todo_id": open, "title": openTitle, "check": "The package"}, "round": 1, "machine": "server", "session": "s1"}})
 	add(db.TodoRow{ID: "row_follow_up", Title: "Left it for later"})
 	supervise("row_follow_up", "accepted", map[string]any{"note": "ok", "deferred_scope": "Later", "follow_up_todo_id": open, "follow_up_mode": "linked"})
-	add(db.TodoRow{ID: "row_findings", Title: "Looked into it"})
-	findings, err := json.Marshal(map[string]any{"version": 1, "confirmed": 1, "round": 1, "items": []any{
-		map[string]any{"id": "followed", "summary": "Left for later", "next": "Look again", "source": "notes", "reported_at": at,
-			"disposition":                map[string]any{"id": "followed", "follow_up_todo_id": open, "follow_up_todo_ids": []string{open, closed}},
-			"owner_abandoned_follow_ups": map[string]any{closed: map[string]any{"id": "decision_1", "todo_id": closed, "question": "Drop it?", "choice": "Yes"}}},
-		map[string]any{"id": "asked", "summary": "Needs a decision", "next": "Ask", "source": "notes", "reported_at": at,
-			"disposition": map[string]any{"id": "asked", "needs_user_todo_id": open}},
-	}})
-	must("findings", err)
-	must("supervise row_findings", database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "row_findings", Supervisor: "conv1", State: "working", UpdatedAt: at, InvestigationFindings: findings}))
 	add(db.TodoRow{ID: "row_brief", Title: "Told apart from it"})
 	brief, err := json.Marshal(map[string]any{"id": "brief_1", "created_at": at, "started_by": "owner", "goal": "Brief", "done_when": []string{"Done"},
 		"distinct_from": []map[string]string{{"todo_id": open, "reason": "Another subject"}}})
@@ -142,9 +132,6 @@ func TestExtensionRowsNameTodosTheExtensionIsShown(t *testing.T) {
 			}
 		}
 	}
-	const items = ".supervision.investigation_findings.items[]"
-	findingNames := []string{items + ".disposition.follow_up_todo_id", items + ".disposition.follow_up_todo_ids[]", items + ".disposition.needs_user_todo_id",
-		items + ".owner_abandoned_follow_ups.<id>", items + ".owner_abandoned_follow_ups.<id>.todo_id"}
 	// what the owner's app reads on the row and, for the Core detail, on the task
 	wants := map[string][2][]string{
 		"row_after":      {{".prerequisites[].title", ".prerequisites[].todo_id"}, nil},
@@ -157,7 +144,6 @@ func TestExtensionRowsNameTodosTheExtensionIsShown(t *testing.T) {
 			{".supervision.parked.handoff.title", ".supervision.parked.handoff.todo_id", ".supervision.reviews[].handoff.target.title", ".supervision.reviews[].handoff.target.todo_id"}},
 		"row_follow_up": {{".supervision.reviews[].follow_up_todo_id"}, {".supervision.reviews[].follow_up_todo_id"}},
 		"row_merged":    {{".cancelled_reason", ".done_reason", ".merged_into"}, {".cancelled_reason", ".done_reason", ".merged_into"}},
-		"row_findings":  {findingNames, findingNames},
 		"row_brief":     {{".brief.distinct_from[].todo_id"}, {".brief.distinct_from[].todo_id"}},
 	}
 	listed := func(role string) map[string]any {

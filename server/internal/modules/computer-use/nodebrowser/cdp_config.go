@@ -17,6 +17,7 @@ import (
 const (
 	envBrowserCDPURL   = "PERSONA_BROWSER_CDP_URL"
 	envBrowserCDPPort  = "PERSONA_BROWSER_CDP_PORT"
+	envBrowserManaged  = "PERSONA_BROWSER_MANAGED"
 	cdpBackendName     = "cdp"
 	cdpVersionMaxBytes = 64 << 10
 	cdpWSReadLimit     = 64 << 20
@@ -34,6 +35,47 @@ type cdpConfig struct {
 	BaseURL string
 	Host    string
 	Port    int
+}
+
+// cdpEndpoint is where the Linux CDP browser comes from: an explicit loopback URL/port (explicit attach mode) or a
+// Persona-managed headless Chromium (managed mode).
+type cdpEndpoint struct {
+	cfg     cdpConfig
+	managed bool
+}
+
+// loadCDPEndpoint resolves the Linux CDP browser endpoint mode. Explicit PERSONA_BROWSER_CDP_URL /
+// PERSONA_BROWSER_CDP_PORT always win and keep their existing behavior. Only when neither is set, the browser is the
+// Linux driver (browserOS) and PERSONA_BROWSER_MANAGED opts in does managed mode apply. With no explicit env and no
+// managed opt-in, configured is false and nothing is probed.
+func loadCDPEndpoint() (ep cdpEndpoint, configured bool, err error) {
+	if cfg, explicit, err := loadCDPConfig(); explicit || err != nil {
+		return cdpEndpoint{cfg: cfg}, explicit, err
+	}
+	if browserOS != "linux" {
+		return cdpEndpoint{}, false, nil
+	}
+	managed, err := managedModeRequested()
+	if err != nil {
+		return cdpEndpoint{}, true, err
+	}
+	if !managed {
+		return cdpEndpoint{}, false, nil
+	}
+	return cdpEndpoint{managed: true}, true, nil
+}
+
+// managedModeRequested reports whether PERSONA_BROWSER_MANAGED opts in to the managed Linux Chromium lifecycle.
+func managedModeRequested() (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(envBrowserManaged))
+	switch strings.ToLower(raw) {
+	case "", "0", "false", "no", "off":
+		return false, nil
+	case "1", "true", "yes", "on":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be 1 or 0 (got %q)", envBrowserManaged, raw)
+	}
 }
 
 // loadCDPConfig parses the explicit Linux loopback CDP configuration.

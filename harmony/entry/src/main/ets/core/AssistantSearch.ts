@@ -7,6 +7,7 @@
 
 import { BackgroundProjection } from './BackgroundProjection.ts';
 import type { ProjectionWorker } from './BackgroundProjection.ts';
+import { projectedArchiveMatch } from './SessionInfoProjection.ts';
 import type { SearchTextPart } from './PhoneSearchExcerpt.ts';
 import { phoneSearchExcerpt, searchHitRanges } from './PhoneSearchExcerpt.ts';
 
@@ -237,10 +238,11 @@ export async function readSessionDetail(query: SessionDetailQuery, current: () =
   fetchPage: (path: string) => Promise<Record<string, Object>>): Promise<Record<string, Object> | undefined> {
   const matches = (row: Record<string, Object>): boolean => {
     const manager = rawString(row['manager'] ?? row['manager_id']);
-    return rawString(row['machine_id'] ?? row['machine']) === query.machine &&
-      rawString(row['session_id'] ?? row['id']) === query.session &&
-      (!manager || !query.manager || manager === query.manager) && typeof row['waiting'] !== 'boolean' &&
-      row['deleted'] !== true;
+    const local = (): boolean => rawString(row['machine_id'] ?? row['machine']) === query.machine &&
+      rawString(row['session_id'] ?? row['id']) === query.session && row['deleted'] !== true;
+    // Manager scope and the waiting placeholder belong to this list, not to the archived detail.
+    if ((manager && query.manager && manager !== query.manager) || typeof row['waiting'] === 'boolean') return false;
+    return query.includeArchived ? projectedArchiveMatch(query.machine, query.session, row, local) : local();
   };
   if (!current()) return undefined;
   if (query.exact) {

@@ -2928,3 +2928,8 @@ needs the list as well. The test had one list, where both are the same: give the
 
 One dialog guarded its own reads against a late answer, and a title kept on the side was written by every read, also those of
 another view. What more than one reader writes has to check the order itself, by when each read was asked.
+
+A list that skips a hint's read once it stands at the hint's revision must also skip it where the hint waits: at the
+window's end, and in the trailing read queued while a read was out (#53191). Those timers used to call `invalidate()`
+again with no hint, which reads as "something without a revision changed" and defeats the skip. Timers re-enter the
+scheduler, not the public entry that records what a caller asked for.

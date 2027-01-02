@@ -325,7 +325,8 @@ func TestInstanceFields(t *testing.T) {
 	}
 	for mt, want := range map[string]wire.CloudSpec{
 		"e2-micro":       {Size: "e2-micro", Cpu: 0.25, MemoryMb: 1024},
-		"e2-standard-8":  {Size: "e2-standard-8", Cpu: 8},
+		"e2-standard-8":  {Size: "e2-standard-8", Cpu: 8, MemoryMb: 32768},
+		"e2-highmem-8":   {Size: "e2-highmem-8", Cpu: 8, MemoryMb: 65536},
 		"custom-2-4096":  {Size: "custom-2-4096", Cpu: 2, MemoryMb: 4096},
 		"t2a-standard-1": {Size: "t2a-standard-1", Cpu: 1},
 		"a3-highgpu-8g":  {Size: "a3-highgpu-8g"}, // the 8 counts GPUs, not vCPUs

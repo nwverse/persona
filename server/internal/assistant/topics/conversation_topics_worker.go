@@ -1356,7 +1356,7 @@ func (c *Component) organizeConversationTopicsWithOptions(ctx context.Context, r
 		Freshness: board.Freshness, UpdatedAt: board.UpdatedAt}); err != nil {
 		return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicBoardInvalid, err, history.watermark())
 	}
-	topicprogress.Enrich(ctx, history.Items, reconciled.Topics, board, c.host.TodoJourney)
+	topicprogress.Enrich(ctx, history.Items, reconciled.Topics, board, c.todoJourney)
 	updated, err := topicprogress.Apply(ctx, resolved.Store, resolved.Key, expected, board, reconciled.Topics, reconciled.pruned...)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
 		c.conversationTopicsDirty(resolved.Key)

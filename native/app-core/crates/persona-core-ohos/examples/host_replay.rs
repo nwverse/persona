@@ -485,6 +485,54 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         }
         "screen_link" => return persona_core::screen_link::project_json(frame.input.get()).map_err(str::to_owned),
         "screen_video" => return persona_core::screen_video::project_json(frame.input.get()).map_err(str::to_owned),
+        "screen_tier_ladder"
+        | "screen_tier_signals"
+        | "screen_tier_policy"
+        | "screen_tier_ladder_raw"
+        | "screen_tier_signals_raw"
+        | "screen_tier_policy_raw" => {
+            use persona_core::screen_tiers::{ladder, policy, signals};
+            // ArkTS hooks pass the original string, including invalid syntax and whitespace.
+            let raw = kind
+                .ends_with("_raw")
+                .then(|| serde_json::from_str::<String>(frame.input.get()))
+                .transpose()
+                .map_err(|_| "projection: expected a JSON string")?;
+            let input = raw.as_deref().unwrap_or(frame.input.get());
+            let project = match kind {
+                "screen_tier_ladder" | "screen_tier_ladder_raw" => ladder::project_json,
+                "screen_tier_signals" | "screen_tier_signals_raw" => signals::project_json,
+                _ => policy::project_json,
+            };
+            return project(input).map_err(str::to_owned);
+        }
+        "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
+        "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
+        "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_echo" => return persona_core::meeting_echo::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_transcription_problems" => {
+            return persona_core::meeting_transcription_problems::project_json(frame.input.get())
+                .map_err(str::to_owned);
+        }
+        "capability_matrix" => {
+            return persona_core::capability_matrix::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "speakers_align" => {
+            return persona_core::speakers_align::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "agent_highlights" => {
+            return persona_core::agent_highlights::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "todo_push" => return persona_core::todo_push::project_json(frame.input.get()).map_err(str::to_owned),
+        "people_lookup_bounds" => {
+            return persona_core::people_lookup_bounds::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "main_chat_background" => {
+            return persona_core::main_chat_background::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "onboard_presets" => {
+            return persona_core::onboard_presets::project_json(frame.input.get()).map_err(str::to_owned);
+        }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

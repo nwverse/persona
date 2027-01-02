@@ -1,8 +1,6 @@
 package book
 
 import (
-	"encoding/json"
-	"slices"
 	"testing"
 	"time"
 
@@ -56,29 +54,5 @@ func TestOpenTodoLikeMatchesTheDueTime(t *testing.T) {
 		if _, ok := OpenTodoLike(rows, "Pay rent", "", "", "", due); ok != want {
 			t.Errorf("due %v: found %v, want %v", due, ok, want)
 		}
-	}
-}
-
-func TestReceivedFindingIsACopyWithTheSameJSON(t *testing.T) {
-	finding := RecordedFinding{InvestigationFinding: InvestigationFinding{ID: "f1"},
-		Disposition: FindingDisposition{ID: "f1", FollowUps: []string{"child"}}, DeletedAbandonments: map[string]string{"x": "y"}}
-	rows := map[string]*Todo{"parent": {ID: "parent", Supervision: &Supervision{Investigation: &InvestigationFindings{Items: []RecordedFinding{finding}}}}}
-	got := ReceivedFindings(rows, nil, "child")
-	if len(got) != 1 || got[0].ParentID() != "parent" {
-		t.Fatalf("received: %+v", got)
-	}
-	want, _ := json.Marshal([]any{struct {
-		ParentID  string          `json:"parent_todo_id"`
-		FindingID string          `json:"finding_id"`
-		Finding   RecordedFinding `json:"finding"`
-	}{"parent", "f1", finding}})
-	if raw, err := json.Marshal(got); err != nil || !slices.Equal(raw, want) {
-		t.Fatalf("JSON changed (%v):\n%s\n%s", err, raw, want)
-	}
-	got[0].Finding().DeletedAbandonments["x"] = "changed"
-	got[0].Finding().Disposition.FollowUps[0] = "elsewhere"
-	kept := rows["parent"].Supervision.Investigation.Items[0]
-	if kept.DeletedAbandonments["x"] != "y" || kept.Disposition.FollowUps[0] != "child" || len(ReceivedFindings(rows, nil, "child")) != 1 {
-		t.Fatalf("a caller's change reached the book's row: %+v", kept)
 	}
 }
