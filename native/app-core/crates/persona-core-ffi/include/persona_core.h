@@ -208,6 +208,12 @@ PersonaCoreBytes persona_core_project_meeting_echo(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_meeting_transcription_problems(const uint8_t *input, size_t length);
 // Six readiness booleans -> {version, state, capabilities}. Does not probe the device or the hub.
 PersonaCoreBytes persona_core_project_capability_matrix(const uint8_t *input, size_t length);
+// {operation: parse_href | client_wire | provider_wire, input}. An invalid href projects JSON null.
+PersonaCoreBytes persona_core_project_people_lookup_bounds(const uint8_t *input, size_t length);
+// One evidence object -> a JSON category string. The empty category keeps the round inline.
+PersonaCoreBytes persona_core_project_main_chat_background(const uint8_t *input, size_t length);
+// {preset, enabled?, before?, request_changes?} -> {changes} or {error}. Never applies a change.
+PersonaCoreBytes persona_core_project_onboard_presets(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

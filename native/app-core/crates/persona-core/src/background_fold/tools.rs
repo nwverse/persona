@@ -15,7 +15,7 @@ pub(super) struct Call<'a> {
     incomplete: bool,
 }
 
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     // PersonaToolName accepts both generations, but not an identically named tool on another server.
     let namespaces = crate::compat::message_namespaces();
     if let Some((server, tool)) = name
@@ -260,7 +260,7 @@ impl Finish {
 }
 
 // Runtime timestamps wrap the receipt. Do not treat an embedded JSON example as a receipt.
-fn receipt_body(mut text: &str) -> &str {
+pub(crate) fn receipt_body(mut text: &str) -> &str {
     let mut wrapped = false;
     while let Some((created, rest)) = text.strip_prefix("Created At: ").and_then(|s| s.split_once('\n'))
         && let Some((completed, tail)) = rest.strip_prefix("Completed At: ").and_then(|s| s.split_once('\n'))
@@ -281,7 +281,7 @@ fn receipt_body(mut text: &str) -> &str {
 
 // Successful close receipts must be whole objects. In particular, deserializing to Value first
 // would lose duplicate keys, including unknown ones that a future peer might act on.
-fn strict_object(body: &str) -> Option<Value> {
+pub(crate) fn strict_object(body: &str) -> Option<Value> {
     struct Fields;
     impl<'de> serde::de::Visitor<'de> for Fields {
         type Value = Value;
@@ -331,7 +331,7 @@ pub(super) fn tool_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Optio
     Ok(Some(value))
 }
 
-fn no_error(receipt: &Value) -> bool {
+pub(crate) fn no_error(receipt: &Value) -> bool {
     receipt
         .get("error")
         .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
@@ -351,7 +351,7 @@ fn quiet_receipt(body: &str) -> bool {
 
 // Historical receipts predate the structured background flag. Match the entire sentence, not
 // just the phrase: an appended owner request must never count as an internal escalation.
-fn internal_escalation(body: &str) -> bool {
+pub(crate) fn internal_escalation(body: &str) -> bool {
     if body.trim_start().starts_with('{') {
         return strict_object(body.trim()).is_some_and(|r| {
             r["background"] == true

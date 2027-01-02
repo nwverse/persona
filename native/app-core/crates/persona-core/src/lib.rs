@@ -66,6 +66,8 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+#[cfg(feature = "lookup-background-presets")]
+pub mod main_chat_background;
 pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
@@ -77,8 +79,12 @@ pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
+#[cfg(feature = "lookup-background-presets")]
+pub mod onboard_presets;
 #[cfg(feature = "chat-replay")]
 pub mod passed_up_cards;
+#[cfg(feature = "lookup-background-presets")]
+pub mod people_lookup_bounds;
 pub mod permission_title;
 pub mod pref_scope;
 pub mod prompt_cache;

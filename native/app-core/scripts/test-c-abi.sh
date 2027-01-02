@@ -23,6 +23,7 @@
 # to-do writes (24 outcomes and 3 settlements), comments (14) and map tiles (9 descriptors and 11 coordinates),
 # display tiers (13 ladders, 14 receiver timelines and 29 policy timelines),
 # meeting echo (25), transcription problems (9) and capability snapshots (6),
+# people lookup (17 hrefs + 6 batches + 7 rewrites), main-chat background (46) and preset previews (7),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -71,7 +72,8 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/approval_screen_manifest.json" \
   "$OUT/todo_comments_map_manifest.json" \
   "$WORK/tests/screen_tiers_manifest.json" \
-  "$WORK/tests/meeting_capabilities_manifest.json")
+  "$WORK/tests/meeting_capabilities_manifest.json" \
+  "$WORK/tests/lookup_background_presets_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
@@ -119,6 +121,15 @@ expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[
 printf '{' > "$OUT/bad-manifest.json"
 expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "$OUT/bad-manifest.json" "${args[@]:31}"
 printf 'test-c-abi: ok missing or extra argument 31 (exit 2), swapped arguments 30/31, duplicate, wrong keys and bad JSON (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:31}" "${args[@]:32}"
+expect_failure 2 'usage: c_abi_smoke' "${args[@]}" "${args[31]}"
+expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[31]}" "${args[30]}" "${args[@]:32}"
+grep -Fq 'FAIL lookup_background_presets/manifest' "$OUT/negative.log"
+expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "${args[30]}" "${args[@]:32}"
+expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "$OUT/bad-manifest.json" "${args[@]:32}"
+printf '{"people_lookup_bounds":{},"onboard_presets":[],"onboard_presets":[]}' > "$OUT/duplicate-key.json"
+expect_failure 1 'FAIL lookup_background_presets/manifest' "${args[@]:0:31}" "$OUT/duplicate-key.json" "${args[@]:32}"
+printf 'test-c-abi: ok missing or extra argument 32 (exit 2), swapped arguments 31/32, duplicate, wrong keys and bad JSON (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -132,7 +143,7 @@ extra=sorted(actual-set(required))
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Detect a declaration and its definition disappearing together, too.
-expected = 78 + 3  # Existing C API plus echo, transcription problems and capabilities.
+expected = 81 + 3  # Existing C API plus lookup, main-chat background and presets.
 if len(actual) != expected:
     raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \
