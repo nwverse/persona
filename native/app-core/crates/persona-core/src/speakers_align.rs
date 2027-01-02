@@ -33,6 +33,7 @@ enum Operation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FirstTimeline {
+    #[serde(default, deserialize_with = "nullable")]
     raw_turns: Vec<Timed<Cluster>>,
 }
 
@@ -113,7 +114,9 @@ fn length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Timeline {
+    #[serde(default, deserialize_with = "nullable")]
     turns: Vec<Timed<StableId>>,
+    #[serde(default, deserialize_with = "nullable")]
     covered: Vec<Interval>,
     #[serde(deserialize_with = "word")]
     timing: Timing,
@@ -121,6 +124,7 @@ struct Timeline {
     next: i64,
     #[serde(default, deserialize_with = "nullable")]
     people: Vec<Record<Member>>,
+    #[serde(default, deserialize_with = "nullable")]
     segments: Vec<Record<Line>>,
     #[serde(default, deserialize_with = "crate::projection_input::optional_word")]
     quality: Option<Confidence>,

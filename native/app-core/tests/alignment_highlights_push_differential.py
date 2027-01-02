@@ -25,8 +25,31 @@ def fixtures(file):
         yield dict(operation=case['kind'], input=case['input']) if 'kind' in case else case['input']
 
 
+def sparse_timelines():
+    # Go slices can be omitted or null independently. Include nonempty siblings
+    # to distinguish no coverage (hole) from covered silence (no_overlap).
+    absent = object()
+    raw = [[0, 2, 'a']]
+    turns = [[0, 2, 's1']]
+    timeline = dict(turns=turns, covered=[[0, 3]], segments=[dict(start=0, end=2, source='hub')])
+    for op, required, lists in [
+        ('number', {}, dict(raw_turns=raw)),
+        ('pair', dict(next=2, people=[dict(id='s1', name='A')]), dict(raw_turns=raw, prev_turns=turns)),
+        ('trim', dict(length=1), dict(turns=turns)),
+        ('align', dict(timing='exact', quality='ok'), timeline),
+        ('stats', dict(timing='exact'), timeline),
+        ('quality', dict(timing='exact', duration=100, attendees=3), timeline),
+    ]:
+        for values in itertools.product(*([absent, None, [], rows] for rows in lists.values())):
+            supplied = {k: v for k, v in zip(lists, values) if v is not absent}
+            yield dict(operation=op, input={**required, **supplied})
+        for key in lists:
+            yield dict(operation=op, input={**required, **lists, key: {}})
+
+
 def intervals():
     yield from fixtures('speakers-align/cases.json')
+    yield from sparse_timelines()
     rng = random.Random(53152)
     people = [dict(id='s10', name='  A  ', me=True), dict(id='s2'), dict(id='s3', merged_into='s2')]
     # Include empty snapshots, duplicate and overlapping spans, holes and numeric/lexical ties.

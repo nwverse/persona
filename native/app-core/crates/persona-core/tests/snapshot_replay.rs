@@ -110,6 +110,55 @@ fn overlap_is_a_union_before_merging_and_thresholds_are_not_rounded_for_display(
 }
 
 #[test]
+fn absent_and_null_timeline_lists_are_empty_but_not_arbitrary_values() {
+    let empty = json!({"turns":[], "people":[], "next":1});
+    for (op, input, lists, expected) in [
+        ("number", json!({}), vec!["raw_turns"], empty.clone()),
+        ("pair", json!({}), vec!["raw_turns", "prev_turns"], empty),
+        ("trim", json!({"length":1}), vec!["turns"], json!({"turns":[]})),
+        (
+            "align",
+            json!({"timing":"turn", "quality":"ok"}),
+            vec!["turns", "covered", "segments"],
+            json!({"results":[]}),
+        ),
+        (
+            "stats",
+            json!({"timing":"exact"}),
+            vec!["turns", "covered", "segments"],
+            json!({"original":{}, "merged":{}, "minor_ids":[]}),
+        ),
+        (
+            "quality",
+            json!({"timing":"exact", "duration":100, "attendees":3}),
+            vec!["turns", "covered", "segments"],
+            json!({"quality":"low", "reason":"too_little_speech"}),
+        ),
+    ] {
+        let request = |body: &Value| json!({"operation":op, "input":body});
+        assert_eq!(run(speakers_align::project_json, request(&input)), expected, "{op}");
+        for field in lists {
+            let mut body = input.clone();
+            for value in [Value::Null, json!([])] {
+                body[field] = value;
+                assert_eq!(
+                    run(speakers_align::project_json, request(&body)),
+                    expected,
+                    "{op}.{field}"
+                );
+            }
+            for bad in [json!({}), json!(false), json!([null])] {
+                body[field] = bad;
+                assert!(
+                    speakers_align::project_json(&request(&body).to_string()).is_err(),
+                    "{op}.{field}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn malformed_timelines_and_expansion_are_refused() {
     for turn in [
         json!([0, 0, "c"]),

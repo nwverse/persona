@@ -1263,6 +1263,8 @@ TypeScript fallback once. The [manifest](tests/alignment_highlights_push_manifes
 only. No case name or expected object is a projection input.
 
 - `speakers_align` takes `{operation, input}` with the [original kind and input](../../spec/fixtures/speakers-align/README.md).
+  Omitted or null lists are empty, as in Go. Other types and malformed elements are refused. Without coverage a
+  line falls in a hole; with coverage but no turns it has no overlap.
   Merge overlapping or touching intervals per original ID before pairing or attributing a line. Pair on rounded
   nanosecond ticks below 2²² seconds, then numeric ID, first speech and cluster name. Resolve line ties by numeric
   ID within the reference epsilon (1 ns). Count lines before merging; use the roster to combine seconds and decide

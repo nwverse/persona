@@ -183,7 +183,9 @@ pub(super) fn index<K: Ord>(turns: &[Timed<K>]) -> Option<BTreeMap<&K, Vec<Inter
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pairing {
+    #[serde(default, deserialize_with = "nullable")]
     pub raw_turns: Vec<Timed<Cluster>>,
+    #[serde(default, deserialize_with = "nullable")]
     pub prev_turns: Vec<Timed<StableId>>,
     #[serde(default)]
     pub next: i64,
@@ -287,6 +289,7 @@ pub(super) fn pair(input: Pairing) -> Option<Numbered> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cut {
+    #[serde(default, deserialize_with = "nullable")]
     turns: Vec<Timed<StableId>>,
     #[serde(deserialize_with = "finite_number")]
     length: f64,
