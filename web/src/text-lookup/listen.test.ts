@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { FOCUS_REFRESH_MS, lookupSnapshot, replaceLookupSnapshot, TEXT_LOOKUP_CHANGED, type LookupApi, type LookupState } from "./client";
 import { startTextLookup } from "./listen";
 
 const READY: LookupState = { available: true, underline_saved: false, words: [], name: "Example" };
+
+// listen.ts dynamically imports ./highlight only when underline_saved is on. Warm it
+// before assertions so a cold on-demand transform under CI shard load cannot outrun
+// the waitFor deadline below.
+beforeAll(async () => {
+  await import("./highlight");
+}, 30_000);
 
 function harness(state: LookupState | null, features: string[]) {
   const calls: string[] = [];
@@ -385,12 +392,12 @@ describe("the saved-word underline from the listener", () => {
   it("adds the underline only when underline_saved is on", async () => {
     stubHighlights();
     const on = harness({ ...READY, underline_saved: true, words: ["hello"] }, ["text_lookup"]);
-    await vi.waitFor(() => expect(document.head.querySelector("[data-text-lookup]")).not.toBeNull());
+    await vi.waitFor(() => expect(document.head.querySelector("[data-text-lookup]")).not.toBeNull(), { timeout: 5_000 });
     on.stop();
     expect(document.head.querySelector("[data-text-lookup]")).toBeNull();
 
     const off = harness({ ...READY, underline_saved: false, words: ["hello"] }, ["text_lookup"]);
-    await vi.waitFor(() => expect(lookupSnapshot()?.available).toBe(true));
+    await vi.waitFor(() => expect(lookupSnapshot()?.available).toBe(true), { timeout: 5_000 });
     await settle();
     expect(document.head.querySelector("[data-text-lookup]")).toBeNull();
     off.stop();
