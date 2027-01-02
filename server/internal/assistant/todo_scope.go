@@ -17,6 +17,7 @@ import (
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -97,7 +98,7 @@ func (s *Service) todosHidden(ctx context.Context, ids []string, read map[[2]str
 // (extensionHiddenCards): a conversation whose space cannot be told (conversationSpaces: not listed, never noted, no
 // deletion record), a history whose conversations cannot be read, or a run whose link keeps no directory and whose
 // session cannot be read, makes it todoUntold, and a to-do asked about that is no longer kept todoHidden. read are
-// sessions already read of the active runs of the open to-dos (todoFactsOf: a list's view), by computer and id; the
+// sessions already read of the active runs of the open to-dos (readmodel.Reader.Project: a list's view), by computer and id; the
 // others its views would read are read in one call a computer, so the verdict is the same whichever route asks, and
 // the conversations are told at once.
 func (s *Service) todoVerdicts(ctx context.Context, ids []string, gone map[string]todobook.Todo, read map[[2]string]proto.Session) map[string]todoVerdict {
@@ -356,7 +357,7 @@ func (s *Service) unshownConversationsFor(ctx context.Context, conversations []s
 }
 
 // todoFeedConversations are the conversations the feed's items about each of to-dos ids were written in, by to-do
-// (every item of the kinds the timeline reads, not only the newest todoTimelineFeedCap): from the store in one query,
+// (every item of the kinds the timeline reads, not only the newest readmodel.TimelineFeedCap): from the store in one query,
 // else from memory. An error when the store cannot tell.
 func (s *Service) todoFeedConversations(ctx context.Context, ids []string) (map[string][]string, error) {
 	kinds := timelinewire.FeedKinds()
@@ -374,9 +375,9 @@ func (s *Service) todoFeedConversations(ctx context.Context, ids []string) (map[
 // the to-dos todoVerdicts shows, each as a device reads it, and partial when one it cannot be told about yet
 // (todoUntold) is left out, so a mirror keeps its copy (#12216). An error when the store cannot tell the to-dos'
 // history and that left one out: the list answers 503 rather than drop it. The views' sessions are not read again.
-func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoProjection) (rows []listedTodo, partial bool, err error) {
+func (s *Service) extensionRows(ctx context.Context, list []readmodel.ListedTodo, p readmodel.TodoProjection) (rows []readmodel.ListedTodo, partial bool, err error) {
 	read := map[[2]string]proto.Session{}
-	for _, f := range p.facts {
+	for _, f := range p.Facts {
 		for _, c := range f.Sessions {
 			read[[2]string{c.MachineID, c.SessionID}] = c
 		}
@@ -385,36 +386,24 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	if p.historicalEvidence == nil {
-		p.historicalEvidence = historicalRows(list)
+	if p.HistoricalEvidence == nil {
+		p.HistoricalEvidence = readmodel.HistoricalRows(list)
 	}
-	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, p.historicalEvidence, read)
-	out := make([]listedTodo, 0, len(list))
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, p.HistoricalEvidence, read)
+	out := make([]readmodel.ListedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
 		case !decided || v == todoHidden:
 		case v == todoUntold:
 			partial = true
 		default:
-			out = append(out, t.forExtension())
+			out = append(out, t.ForExtension())
 		}
 	}
 	if partial && storeErr != nil {
 		return nil, false, storeErr
 	}
 	return out, partial, nil
-}
-
-// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology. What it
-// names of other to-dos is left out of the finished answer (serveTold).
-func (t listedTodo) forExtension() listedTodo {
-	t.DecisionLater, t.EffectiveDirectionID, t.EffectiveDirectionName = nil, "", ""
-	if t.Ask != nil {
-		ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
-		ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
-		t.Ask = &ask
-	}
-	return t
 }
 
 // serveTold serves r with next. An answer to an extension's token, and a chat's feed to a read-only device, names no to-do
@@ -647,5 +636,5 @@ func (s *Service) taskRestricted(ctx context.Context, home, id string) (bool, er
 type todoEvidence struct {
 	conversations []string             // its origin and its supervisor
 	links         []todobook.TodoAgent // every run it ever had: released, dismissed and done included
-	open          bool                 // its view reads its active runs (todoFactsOf): it is open, or its start failed
+	open          bool                 // its view reads its active runs (readmodel): it is open, or its start failed
 }

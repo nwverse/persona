@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -30,16 +31,16 @@ func (s *Service) snapshotOpenTodos(ctx context.Context, web string) ([]prompts.
 	}
 	asked := s.askedInSnapshot(ctx)
 	list, failed, allTodos := s.book().SnapshotOpen(asked)
-	var all []listedTodo
+	var all []readmodel.ListedTodo
 	if len(allTodos) > 0 {
-		all = make([]listedTodo, 0, len(allTodos))
+		all = make([]readmodel.ListedTodo, 0, len(allTodos))
 		for _, t := range allTodos {
-			all = append(all, listedTodo{Todo: t})
+			all = append(all, readmodel.ListedTodo{Todo: t})
 		}
 	}
 	cfg := s.settings(ctx)
 	if len(failed) > 0 {
-		s.populateTodoActiveBlockers(ctx, all)
+		s.todoReads().ActiveBlockers(ctx, all, s.todoReadAudience(ctx))
 	}
 	open := snapshotFailedStartsWithConfig(failed, all, time.Now(), s.location(ctx), cfg)
 	for _, t := range failed {
@@ -61,14 +62,14 @@ func (s *Service) snapshotOpenTodos(ctx context.Context, web string) ([]prompts.
 }
 
 // snapshotFailedStartsWithConfig uses the same projection as the app to count failed starts that still need attention.
-func snapshotFailedStartsWithConfig(failed []todobook.Todo, all []listedTodo, now time.Time, loc *time.Location, cfg Settings) map[string]bool {
+func snapshotFailedStartsWithConfig(failed []todobook.Todo, all []readmodel.ListedTodo, now time.Time, loc *time.Location, cfg Settings) map[string]bool {
 	if len(failed) == 0 {
 		return nil
 	}
-	facts := make([]projection.Facts, len(all))
+	facts, prefs := make([]projection.Facts, len(all)), todoRevisionPrefsOf(cfg)
 	for i := range all {
-		facts[i] = projectionFacts(all[i], nil, loc)
-		applyTodoProjectionSettings(&facts[i], cfg)
+		facts[i] = readmodel.Facts(all[i], nil, loc)
+		prefs.Apply(&facts[i])
 	}
 	views := projection.Views(facts, now)
 	viewByID := make(map[string]assistantwire.TodoSummary, len(all))
@@ -79,8 +80,8 @@ func snapshotFailedStartsWithConfig(failed []todobook.Todo, all []listedTodo, no
 	for _, t := range failed {
 		v, ok := viewByID[t.ID]
 		if !ok {
-			f := projectionFacts(listedTodo{Todo: t}, nil, loc)
-			applyTodoProjectionSettings(&f, cfg)
+			f := readmodel.Facts(readmodel.ListedTodo{Todo: t}, nil, loc)
+			prefs.Apply(&f)
 			v = projection.View(f, now)
 		}
 		if workspace.ViewCountsAsOpen(v) {
@@ -124,11 +125,11 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 	var blockersByTodo map[string][]assistantwire.TodoActiveBlocker
 	hasPrerequisites := make(map[string]bool)
 	if len(list) > 0 {
-		tmp := make([]listedTodo, len(list))
+		tmp := make([]readmodel.ListedTodo, len(list))
 		for i := range list {
-			tmp[i] = listedTodo{Todo: list[i]}
+			tmp[i] = readmodel.ListedTodo{Todo: list[i]}
 		}
-		s.populateTodoActiveBlockers(ctx, tmp)
+		s.todoReads().ActiveBlockers(ctx, tmp, s.todoReadAudience(ctx))
 		blockersByTodo = make(map[string][]assistantwire.TodoActiveBlocker)
 		for i := range tmp {
 			if len(tmp[i].Prerequisites) > 0 {
@@ -170,11 +171,11 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			if t.Supervision != nil {
 				review = t.Supervision.StateOf(t)
 			}
-			var ask *todoAsk
+			var ask *readmodel.TodoAsk
 			if a, ok := asks[t.ID]; ok {
 				ask = triageOpenAsk(&a)
 			}
-			decisionRow := []listedTodo{{Todo: t}}
+			decisionRow := []readmodel.ListedTodo{{Todo: t}}
 			if err := s.listDecisionReviews(ctx, decisionRow); err != nil {
 				decisionRow[0].DecisionReview = nil // a missing dismissal record fails closed: the owner wait stays
 			}
@@ -205,7 +206,7 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			if st == "not_started" || st == "followup" {
 				var gate *assistantwire.RepoGate
 				if bound := reposByTodo[t.ID]; len(bound) > 0 {
-					gate = projectRepoGate(t, bound)
+					gate = readmodel.RepoGate(t, bound)
 				}
 				if prState := openPRSnapshotState(triageOpenPRs(t, now), gate); prState != "" {
 					st = prState
@@ -396,12 +397,12 @@ func reported(task *prompts.SnapshotTask, p *todobook.TaskProgress, lead proto.S
 // snapshotDoneRule reuses the clients' triage decision table for owner decisions and the two open-at-rest Done
 // transitions the snapshot needs: accepted and ordinarily Seen. Working, concern, open-PR and acceptance-required rows
 // keep their existing snapshot projection instead of getting a second, divergent copy of those rules here.
-func snapshotDoneRule(t todobook.Todo, agents []proto.Session, ask *todoAsk, decision *projection.DecisionReview, now time.Time, loc *time.Location) string {
+func snapshotDoneRule(t todobook.Todo, agents []proto.Session, ask *readmodel.TodoAsk, decision *projection.DecisionReview, now time.Time, loc *time.Location) string {
 	rule, _ := snapshotDoneRuleWithConfig(t, agents, ask, decision, nil, now, loc, Settings{})
 	return rule
 }
 
-func snapshotDoneRuleWithConfig(t todobook.Todo, agents []proto.Session, ask *todoAsk, decision *projection.DecisionReview, activeBlockers []assistantwire.TodoActiveBlocker, now time.Time, loc *time.Location, cfg Settings) (rule string, canWait bool) {
+func snapshotDoneRuleWithConfig(t todobook.Todo, agents []proto.Session, ask *readmodel.TodoAsk, decision *projection.DecisionReview, activeBlockers []assistantwire.TodoActiveBlocker, now time.Time, loc *time.Location, cfg Settings) (rule string, canWait bool) {
 	lookup := func(machine, session string) (proto.Session, bool) {
 		for _, c := range agents {
 			if c.MachineID == machine && c.SessionID == session {
@@ -410,13 +411,13 @@ func snapshotDoneRuleWithConfig(t todobook.Todo, agents []proto.Session, ask *to
 		}
 		return proto.Session{}, false
 	}
-	lt := listedTodo{Todo: t, Ask: ask, DecisionReview: decision, ActiveBlockers: activeBlockers}
+	lt := readmodel.ListedTodo{Todo: t, Ask: ask, DecisionReview: decision, ActiveBlockers: activeBlockers}
 	sessions := make(map[[2]string]proto.Session, len(agents))
 	for _, c := range agents {
 		sessions[[2]string{c.MachineID, c.SessionID}] = c
 	}
-	f := projectionFacts(lt, sessions, loc)
-	applyTodoProjectionSettings(&f, cfg)
+	f := readmodel.Facts(lt, sessions, loc)
+	todoRevisionPrefsOf(cfg).Apply(&f)
 	view := projection.View(f, now)
 	return todoTriageFromProjectionView(lt, view, lookup).Rule, view.CanWait
 }

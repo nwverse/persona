@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -626,7 +627,7 @@ func TestDirectionTreeCountsAddUpToTheOpenCount(t *testing.T) {
 	e.task("Closed", func(t *todobook.Todo) { with("conv_lead_a", "")(t); t.DoneAt = &now })
 	e.task("Shelved", func(t *todobook.Todo) { t.Origin, t.CreatedAt, t.UpdatedAt = treeMain, long, long })
 
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
@@ -846,7 +847,7 @@ func TestDirectionTreeUnifiesNeedsYouWithProjectionAndSeparatesUserCheck(t *test
 
 	// Cross-surface invariant: direction tree NeedsYou total equals projection Counts.NeedsYou.
 	listed := e.s.treeTodos()
-	projCounts := e.s.todoProjectionOf(ctx, listed, now).counts()
+	projCounts := projectTodosForTest(ctx, e.s, listed, now).Counts()
 	treeNeedsTotal := 0
 	for _, d := range tr.Directions {
 		treeNeedsTotal += d.Counts.NeedsYou
@@ -887,7 +888,7 @@ func TestDirectionTreeDoesNotDoubleCountCarriedPartOfStepInNeedsYou(t *testing.T
 	if leadA.Counts.NeedsYou != 1 {
 		t.Fatalf("leadA counts.NeedsYou = %d, want 1 (parent carries PartOf step without double-counting)", leadA.Counts.NeedsYou)
 	}
-	projCounts := e.s.todoProjectionOf(ctx, e.s.treeTodos(), now).counts()
+	projCounts := projectTodosForTest(ctx, e.s, e.s.treeTodos(), now).Counts()
 	if leadA.Counts.NeedsYou != projCounts.NeedsYou {
 		t.Fatalf("leadA NeedsYou = %d, projection Counts.NeedsYou = %d (must match)", leadA.Counts.NeedsYou, projCounts.NeedsYou)
 	}
@@ -992,7 +993,7 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 		}
 		return n
 	}
-	if treeNeeds, projNeeds := sumNeeds(tr), e.s.todoProjectionOf(ctx, e.s.treeTodos(), now).counts().NeedsYou; treeNeeds != projNeeds || treeNeeds != 2 {
+	if treeNeeds, projNeeds := sumNeeds(tr), projectTodosForTest(ctx, e.s, e.s.treeTodos(), now).Counts().NeedsYou; treeNeeds != projNeeds || treeNeeds != 2 {
 		t.Fatalf("before escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 2", treeNeeds, projNeeds)
 	}
 	// Escalate the folded sub-agent's card to the user: counts must move to 2 in dir-alpha and 3 overall.
@@ -1007,13 +1008,13 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	if alphaAfter[foldedHeldID].State != treeNeedsYou || alphaAfter[foldedHeldID].Agents[0].State != proto.StateNeedsYou {
 		t.Fatalf("after escalation: folded task=%+v, want task/agent needs_you", alphaAfter[foldedHeldID])
 	}
-	if asks := e.s.todoProjectionOf(ctx, e.s.treeTodos(), now).byID()[foldedHeldID].Asks; len(asks) != 1 {
+	if asks := projectTodosForTest(ctx, e.s, e.s.treeTodos(), now).ByID()[foldedHeldID].Asks; len(asks) != 1 {
 		t.Fatalf("after escalation: the folded task asks %d times, want once (two of its runs see the card)", len(asks))
 	}
 	if dirAlphaAfter.Counts.NeedsYou != 2 {
 		t.Fatalf("after escalation: dir-alpha counts=%+v, want NeedsYou=2", dirAlphaAfter.Counts)
 	}
-	if treeNeedsAfter, projAfter := sumNeeds(trAfter), e.s.todoProjectionOf(ctx, e.s.treeTodos(), now).counts().NeedsYou; treeNeedsAfter != projAfter || treeNeedsAfter != 3 {
+	if treeNeedsAfter, projAfter := sumNeeds(trAfter), projectTodosForTest(ctx, e.s, e.s.treeTodos(), now).Counts().NeedsYou; treeNeedsAfter != projAfter || treeNeedsAfter != 3 {
 		t.Fatalf("after escalation: treeNeeds=%d projCounts.NeedsYou=%d, want both 3", treeNeedsAfter, projAfter)
 	}
 }
@@ -1185,7 +1186,7 @@ func TestDirectionTreeEffectiveDirectionsTodosV2(t *testing.T) {
 	}
 
 	boardResp := doTodoHTTP(e.s, http.MethodGet, "/api/v1/todos", "")
-	var list todosList
+	var list readmodel.List
 	if boardResp.Code != http.StatusOK || json.Unmarshal(boardResp.Body.Bytes(), &list) != nil || list.Board == nil {
 		t.Fatalf("GET /api/v1/todos: %d %s", boardResp.Code, boardResp.Body.String())
 	}

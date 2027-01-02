@@ -16,6 +16,7 @@ import (
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -50,7 +51,7 @@ type taskDetailRow struct {
 	Images         []todobook.TodoImage             `json:"images,omitempty"`
 	Brief          *briefs.TaskBrief                `json:"brief,omitempty"`
 	Supervision    *todobook.Supervision            `json:"supervision,omitempty"`
-	Ask            *todoAsk                         `json:"ask,omitempty"`
+	Ask            *readmodel.TodoAsk               `json:"ask,omitempty"`
 	DecisionReview *projection.DecisionReview       `json:"decision_review,omitempty"`
 	DecisionLater  *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
 	Delivery       *stages.TodoDelivery             `json:"delivery,omitempty"`
@@ -68,20 +69,22 @@ type taskDetailRow struct {
 	ExternalRun  *assistantwire.TaskExternalRun `json:"external_run,omitempty"`
 }
 
-// waitingCardRow is a detail row with its long parts cut as fields=list cuts them (todoListRow).
+// waitingCardRow is a detail row with its long parts cut as fields=list cuts them (readmodel.ListedTodo.Short).
 type waitingCardRow struct {
 	taskDetailRow
-	Notes        struct{}             `json:"notes,omitzero"`
-	NotesPreview string               `json:"notes_preview,omitempty"`
-	Brief        *todoListBrief       `json:"brief,omitempty"`
-	Supervision  *todoListSupervision `json:"supervision,omitempty"`
+	Notes        struct{}                   `json:"notes,omitzero"`
+	NotesPreview string                     `json:"notes_preview,omitempty"`
+	Brief        *readmodel.ListBrief       `json:"brief,omitempty"`
+	Supervision  *readmodel.ListSupervision `json:"supervision,omitempty"`
 }
 
 // waitingCard is row's whole detail row and the short one its card carries in the list (assistantwire.WaitingCard).
-func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRow, waitingCardRow) {
+func (s *Service) waitingCard(ctx context.Context, row readmodel.ListedTodo) (taskDetailRow, waitingCardRow) {
 	row.Todo, row.ResultReport = s.withBrief(row.Todo), s.taskResultReport(ctx, row.Todo)
-	detail, short := taskDetailOf(row, false), row.listRow()
-	return detail, waitingCardRow{taskDetailRow: detail, NotesPreview: short.NotesPreview, Brief: short.Brief, Supervision: short.Supervision}
+	detail := taskDetailOf(row, false)
+	short := waitingCardRow{taskDetailRow: detail}
+	short.NotesPreview, short.Brief, short.Supervision = row.Short()
+	return detail, short
 }
 
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
@@ -182,15 +185,15 @@ func taskCriteria(t todobook.Todo) []briefs.BriefCriterion {
 	}
 }
 
-func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
+func taskDetailOf(t readmodel.ListedTodo, ext bool) taskDetailRow {
 	row := taskDetailRow{
-		TaskSummary: *t.taskSummary, Notes: t.Notes, Origin: t.Origin, PlanID: t.PlanID,
+		TaskSummary: *t.TaskSummary, Notes: t.Notes, Origin: t.Origin, PlanID: t.PlanID,
 		StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
 		Stage: t.Stage, StageKind: t.StageKind,
 		PRURL: t.PRURL, PRStatus: t.PRStatus, OtherPRs: t.OtherPRs, StageDone: t.StageDone,
-		RuntimePhase: taskview.NormalizedRuntimePhase(t.taskSummary, t.Phase), WaitState: t.WaitState,
-		Ask: taskview.ReleaseBriefingHold(t.Ask, func(a *todoAsk) *bool { return &a.ForBriefing }, t.View), DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
+		RuntimePhase: taskview.NormalizedRuntimePhase(t.TaskSummary, t.Phase), WaitState: t.WaitState,
+		Ask: taskview.ReleaseBriefingHold(t.Ask, func(a *readmodel.TodoAsk) *bool { return &a.ForBriefing }, t.View), DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	// The detail neighborhood resolves direction with the sibling-aware pass; override the summary's pass with it.
 	row.EffectiveDirectionID, row.EffectiveDirectionName = wireids.ConversationID(t.EffectiveDirectionID), t.EffectiveDirectionName
@@ -231,9 +234,9 @@ func (s *Service) readTaskGates(ctx context.Context, id string) ([]assistantwire
 	for _, row := range rows {
 		records = append(records, gates.Record(row))
 	}
-	return taskview.NameGateTargets(records, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
+	return taskview.NameGateTargets(records, s.todoReads().ResolveBlockers(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
 		return rows[i].TodoID, rows[i].Kind, rows[i].TargetRef, rows[i].State
-	}))), nil
+	}), s.todoReadAudience(ctx))), nil
 }
 
 // readTaskBlocks is the open tasks waiting for task id to be done, for its page's Blocks (#26743).

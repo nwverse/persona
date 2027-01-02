@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -100,7 +101,7 @@ func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t todobook.Todo
 
 func prerequisiteMergedPRsExcept(t todobook.Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	if len(bound) > 0 {
-		_, merged := assessRepoDelivery(buildRepoGateInputs(t, bound))
+		_, merged := assessRepoDelivery(readmodel.RepoGateInputs(t, bound))
 		return merged
 	}
 	delivery := deliveryPRURLsExcept(t, bound, excluded)

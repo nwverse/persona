@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -128,8 +128,8 @@ func trayPlanFrom(p *TaskPlan) (assistantwire.TrayPlan, bool) {
 }
 
 // countsTodos is the to-do list's counts the view carries as todos_needs_you (docs/protocol/counts.md): the Counts() of
-// the whole list's projection, the call GET /api/v1/todos answers its counts with (todoProjection.counts), as the
-// manager last worked it out. Every whole-list read keeps its counts (todosCounted). Every {"type":"todos"} has each
+// the whole list's projection, the call GET /api/v1/todos answers its counts with (readmodel.TodoProjection.counts), as the
+// manager last worked it out. Every whole-list read keeps its counts (todosCountedWith). Every {"type":"todos"} has each
 // app read the list again; once todosCountSettle passed after one that no such read followed, the manager reads the
 // list itself (todosCountSoon), so the number follows the list while no app is open too. None until the to-dos are
 // first counted: the view then leaves the count out, which reads as unknown, never 0, and each round asks for a count
@@ -144,14 +144,14 @@ type countsTodos struct {
 // it, before it reads the list itself.
 const todosCountSettle = time.Second
 
-func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.TodoCounts, p todoProjection, list []listedTodo, now time.Time) {
+func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.TodoCounts, p readmodel.TodoProjection, list []readmodel.ListedTodo, now time.Time) {
 	t := &s.fleet.live.counts.todos
 	if t.tracker.Stale(gen) || writes != s.revision.Writes() {
 		return
 	}
 	trayRows := []assistantwire.TrayTodo{}
 	if list != nil {
-		trayRows = traytell.FromProjection(p.facts, p.views, p.waits, p.primaryWaits, now, func(i int, dst *assistantwire.TrayTodo) {
+		trayRows = traytell.FromProjection(p.Facts, p.Views, p.Waits, p.PrimaryWaits, now, func(i int, dst *assistantwire.TrayTodo) {
 			if i < len(list) {
 				applyTrayExtra(&list[i], dst)
 			}
@@ -165,7 +165,7 @@ func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.Todo
 	}
 }
 
-func applyTrayExtra(row *listedTodo, dst *assistantwire.TrayTodo) {
+func applyTrayExtra(row *readmodel.ListedTodo, dst *assistantwire.TrayTodo) {
 	traytell.ApplyWireDetails(dst, row.ItemType, row.Audience, row.PrerequisiteBlockers, row.DecisionLater, row.RepoGate, row.ChildSummary)
 	if row.Ask != nil && dst.Ask != nil {
 		dst.Ask.Questions = traytell.CloneQuestions(row.Ask.Questions)
@@ -235,30 +235,22 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	list := make([]listedTodo, 0, len(live.Rows()))
-	for _, row := range live.Rows() {
-		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
-	}
-	liveIDs := live.IDs()
-	list, err = s.hydrateTodoReadRows(ctx, list, false, true, true, liveIDs, loc)
+	list, err := s.todoReads().CollectRead(ctx, live.Rows(), live.IDs(), loc)
 	if err != nil {
 		return err
 	}
-	var superseded map[string][2]string
-	if slices.ContainsFunc(list, func(row listedTodo) bool { return row.StartError != "" }) {
-		superseded = s.todoSupersededFor(list, now)
-	}
+	superseded := s.todoSupersededFor(list, now)
 	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
-	p := s.projectTodoReads(ctx, list, now, superseded, cfg, true, true)
-	if p.err != nil {
-		return p.err
+	p := s.todoReads().Project(ctx, list, now, s.todoReadRequest(ctx, cfg), superseded, true, true)
+	if p.Err != nil {
+		return p.Err
 	}
-	applyTodoProjection(list, p)
-	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
-		s.viewBook.SeedStartupViews(s, &s.revision, gen, writes, len(p.facts), func(i int) (string, assistantwire.TodoSummary, time.Time, *assistantwire.TaskSummary, bool, time.Time) {
-			return p.facts[i].ID, p.views[i], p.facts[i].DecisionLaterUntil, &p.tasks[i].summary, p.tasks[i].listed || p.tasks[i].own, p.tasks[i].nextChangeAt
+	p.Apply(list)
+	if p.TaskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
+		s.viewBook.SeedStartupViews(s, &s.revision, gen, writes, len(p.Facts), func(i int) (string, assistantwire.TodoSummary, time.Time, *assistantwire.TaskSummary, bool, time.Time) {
+			return p.Facts[i].ID, p.Views[i], p.Facts[i].DecisionLaterUntil, &p.Tasks[i].Summary, p.Tasks[i].Listed || p.Tasks[i].Own, p.Tasks[i].NextChangeAt
 		})
-		counts := p.counts()
+		counts := p.Counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
 		counts.Sections.Done += live.ColdDone() + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)

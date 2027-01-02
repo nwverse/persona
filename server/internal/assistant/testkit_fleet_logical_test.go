@@ -612,7 +612,7 @@ func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, todobook.
 	f.setSessions("box", c)
 	task.Delivery, task.Origin, task.PRURL = nil, "conv1", ""
 	task.Supervision.UpdatedAt = now.Add(-2 * time.Hour)
-	copy := copyTodoLocked(&task)
+	copy := todobook.CopyTodo(&task)
 	seedTodoMap(s, map[string]*todobook.Todo{task.ID: &copy})
 	return s, f, task, c, now
 }

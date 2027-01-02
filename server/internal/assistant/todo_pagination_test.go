@@ -16,6 +16,8 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -55,7 +57,7 @@ func walkTodoPages(t *testing.T, s *Service, limit int) []todoPageRows {
 	}
 }
 
-func todoIDs(rows []listedTodo) []string {
+func todoIDs(rows []readmodel.ListedTodo) []string {
 	ids := make([]string, len(rows))
 	for i := range rows {
 		ids[i] = rows[i].ID
@@ -73,7 +75,7 @@ func pageIDs(pages []todoPageRows) []string {
 
 func TestTodosPaginationWalksEveryRowOnce(t *testing.T) {
 	s := manyTodos(23)
-	var full todosList
+	var full readmodel.List
 	if err := json.Unmarshal(todosListBody(t, s), &full); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +92,7 @@ func TestTodosPaginationWalksEveryRowOnce(t *testing.T) {
 	if got, want := pageIDs(second), pageIDs(first); !slices.Equal(got, want) {
 		t.Fatalf("the second walk differs:\n%v\n%v", got, want)
 	}
-	var rows []listedTodo
+	var rows []readmodel.ListedTodo
 	for _, p := range first {
 		rows = append(rows, p.Todos...)
 		if !reflect.DeepEqual(p.Counts, full.Counts) {
@@ -110,7 +112,7 @@ func TestTodosPaginationWalksEveryRowOnce(t *testing.T) {
 // A row added after the first page sorts before the cursor: the rest of the walk neither repeats nor skips a row.
 func TestTodosPaginationIsNotAnOffset(t *testing.T) {
 	s := manyTodos(11)
-	var full todosList
+	var full readmodel.List
 	if err := json.Unmarshal(todosListBody(t, s), &full); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func TestTodosPaginationKeepsCompleteAnswerWithoutParameters(t *testing.T) {
 	if w.Header().Get(assistantwire.TodoRevisionHeader) == "" {
 		t.Error("the complete answer lost its revision header")
 	}
-	var full todosList
+	var full readmodel.List
 	if err := json.Unmarshal(w.Body.Bytes(), &full); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +180,7 @@ func TestTodosCompleteAnswerKeepsMoreThanFiftyClosedRowsAndTheCompleteBoard(t *t
 	if w.Code != http.StatusOK {
 		t.Fatalf("complete answer: %d %s", w.Code, w.Body)
 	}
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
@@ -228,10 +230,10 @@ func TestTodosV2FoldedMetadataIncludesClosedHistoryOutsideTheWindow(t *testing.T
 		putTodoAt(s, row.ID, row)
 	}
 
-	read := func() todosList {
+	read := func() readmodel.List {
 		t.Helper()
 		_, body := todoPageGet(t, s, "?closed_limit=50")
-		var out todosList
+		var out readmodel.List
 		if err := json.Unmarshal(body, &out); err != nil {
 			t.Fatal(err)
 		}
@@ -241,7 +243,7 @@ func TestTodosV2FoldedMetadataIncludesClosedHistoryOutsideTheWindow(t *testing.T
 	if list.Board == nil || len(list.Todos) != 54 {
 		t.Fatalf("expected a board, 50 closed rows and four open rows: board present = %v, %d rows", list.Board != nil, len(list.Todos))
 	}
-	rows := map[string]listedTodo{}
+	rows := map[string]readmodel.ListedTodo{}
 	for _, row := range list.Todos {
 		rows[row.ID] = row
 	}
@@ -328,7 +330,7 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 		}
 	}
 	var closedNext struct {
-		Todos      []listedTodo                       `json:"todos"`
+		Todos      []readmodel.ListedTodo             `json:"todos"`
 		NextCursor string                             `json:"closed_next_cursor"`
 		HasMore    bool                               `json:"closed_has_more"`
 		Board      *assistantwire.TodoBoardProjection `json:"board"`
@@ -340,7 +342,7 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 		t.Fatalf("the bounded default has no closed cursor: %+v", closedNext)
 	}
 
-	byID := make(map[string]listedTodo, len(bounded.Todos))
+	byID := make(map[string]readmodel.ListedTodo, len(bounded.Todos))
 	closed := 0
 	for _, row := range bounded.Todos {
 		byID[row.ID] = row
@@ -474,7 +476,7 @@ func TestTodosPaginationRefusesBadLimitAndCursor(t *testing.T) {
 		{"?cursor=" + enc(`{"created_at":"not-a-time","id":"x"}`), "invalid_todo_cursor"},
 		{"?cursor=" + enc(`{"created_at":"2026-01-01T00:00:00Z","id":""}`), "invalid_todo_cursor"},
 		{"?cursor=" + enc(`{"created_at":"2026-01-01T00:00:00Z","id":"x","extra":1}`), "invalid_todo_cursor"},
-		{"?cursor=" + strings.Repeat("a", todoCursorMaxLen+1), "invalid_todo_cursor"},
+		{"?cursor=" + strings.Repeat("a", todolist.CursorMaxLen+1), "invalid_todo_cursor"},
 	}
 	for _, c := range bad {
 		w := serve(s, "GET", "/api/v1/todos"+c.query, "")
@@ -520,11 +522,11 @@ func TestTodosPaginationKeepsPagesUnderFourMiB(t *testing.T) {
 	if len(fullBody) <= 4<<20 {
 		t.Fatalf("the fixture's complete answer is %d bytes, not over 4 MiB", len(fullBody))
 	}
-	var full todosList
+	var full readmodel.List
 	if err := json.Unmarshal(fullBody, &full); err != nil {
 		t.Fatal(err)
 	}
-	pages := walkTodoPages(t, s, todoPageLimitMax)
+	pages := walkTodoPages(t, s, todolist.PageLimitMax)
 	if len(pages) < 2 {
 		t.Fatalf("the walk read %d pages", len(pages))
 	}
@@ -536,7 +538,7 @@ func TestTodosPaginationKeepsPagesUnderFourMiB(t *testing.T) {
 	}
 	cursor := ""
 	for i, page := range pages {
-		query := fmt.Sprintf("?limit=%d", todoPageLimitMax)
+		query := fmt.Sprintf("?limit=%d", todolist.PageLimitMax)
 		if cursor != "" {
 			query += "&cursor=" + url.QueryEscape(cursor)
 		}
@@ -606,7 +608,7 @@ func TestTodosPaginationPagesExtensionRowsAfterScoping(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("the extension's complete list: %d %s", w.Code, w.Body)
 	}
-	var full todosList
+	var full readmodel.List
 	if err := json.Unmarshal(w.Body.Bytes(), &full); err != nil {
 		t.Fatal(err)
 	}

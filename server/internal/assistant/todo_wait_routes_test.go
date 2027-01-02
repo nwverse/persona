@@ -11,6 +11,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -83,12 +84,12 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 
 		body := e.must("GET", "/api/v1/todos", "").Body.Bytes()
 		var listResp struct {
-			Todos []listedTodo `json:"todos"`
+			Todos []readmodel.ListedTodo `json:"todos"`
 		}
 		if err := json.Unmarshal(body, &listResp); err != nil {
 			t.Fatalf("decode list: %v", err)
 		}
-		byID := map[string]listedTodo{}
+		byID := map[string]readmodel.ListedTodo{}
 		for _, row := range listResp.Todos {
 			byID[row.ID] = row
 		}
@@ -127,7 +128,7 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 		// GET /api/v1/todos/{id} must return the exact same wait object as the list.
 		detailBody := e.must("GET", "/api/v1/todos/"+parkedID, "").Body.Bytes()
 		var detailResp struct {
-			Todo listedTodo `json:"todo"`
+			Todo readmodel.ListedTodo `json:"todo"`
 		}
 		if err := json.Unmarshal(detailBody, &detailResp); err != nil {
 			t.Fatalf("decode detail: %v", err)
@@ -139,7 +140,7 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 }
 
 func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
-	list := []listedTodo{
+	list := []readmodel.ListedTodo{
 		{
 			Todo: todobook.Todo{ID: "t1", Title: "Deploy release"},
 			ActiveBlockers: []assistantwire.TodoActiveBlocker{
@@ -156,7 +157,7 @@ func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
 	}
 	facts := make([]projection.Facts, len(list))
 	for i, row := range list {
-		facts[i] = projectionFacts(row, nil, nil)
+		facts[i] = readmodel.Facts(row, nil, nil)
 	}
 	views, waits := projection.ViewsAndWaits(facts, time.Now())
 

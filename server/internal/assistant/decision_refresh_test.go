@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -30,9 +31,9 @@ import (
 // Stale decisions and their origins (#3804, acceptance AC1 and AC2). All names, ids and texts are placeholders.
 
 // refreshListedTodo is the hub's owner-facing projection of one to-do, including the needs_user fallback used when there is no complete ask. The clients apply the same triage rules to the fields returned by GET /api/v1/todos.
-func refreshListedTodo(ctx context.Context, s *Service, id string) listedTodo {
+func refreshListedTodo(ctx context.Context, s *Service, id string) readmodel.ListedTodo {
 	cur := formatTodo(todoNow(s, id))
-	listed := listedTodo{Todo: cur, DecisionReview: currentDecisionReview(cur)}
+	listed := readmodel.ListedTodo{Todo: cur, DecisionReview: currentDecisionReview(cur)}
 	if ask, ok := s.todoAsks(ctx)[id]; ok {
 		listed.Ask = &ask
 	}
@@ -61,7 +62,7 @@ func requireRefreshOwnerFacing(t *testing.T, s *Service, id string) {
 		t.Error("the current decision is absent from the owner board")
 	}
 	listed := refreshListedTodo(ctx, s, id)
-	if tr := triageTodo(listed, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section != triageWaiting {
+	if tr := placeForTest(listed, noSessions, time.Now()); tr.Section != triageWaiting {
 		t.Errorf("the current decision is not in Needs you: %+v", tr)
 	}
 	title := todoNow(s, id).Title
@@ -96,7 +97,7 @@ func requireRefreshNotOwnerFacing(t *testing.T, s *Service, id string) {
 	if listed.DecisionReview != nil {
 		t.Errorf("the handed-back round still exposes decision_review: %+v", listed.DecisionReview)
 	}
-	if tr := triageTodo(listed, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting {
+	if tr := placeForTest(listed, noSessions, time.Now()); tr.Section == triageWaiting {
 		t.Errorf("the handed-back needs_user fallback is still in Needs you: %+v", tr)
 	}
 	now := time.Now()
@@ -155,7 +156,7 @@ func TestDecisionRefreshDismissedRecheckLeavesActualGET(t *testing.T) {
 
 	w := e.must("GET", "/api/v1/todos", "")
 	var out struct {
-		Todos []listedTodo `json:"todos"`
+		Todos []readmodel.ListedTodo `json:"todos"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -167,7 +168,7 @@ func TestDecisionRefreshDismissedRecheckLeavesActualGET(t *testing.T) {
 	if row.Ask != nil || row.Supervision.State != "" || row.DecisionReview != nil {
 		t.Fatalf("the handed-back dismissal is still a live owner round: %+v", row)
 	}
-	if tr := triageTodo(row, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting || tr.Rule == ruleOwnerDecides {
+	if tr := placeForTest(row, noSessions, time.Now()); tr.Section == triageWaiting || tr.Rule == ruleOwnerDecides {
 		t.Fatalf("the handed-back dismissal returned to Needs you: %+v", tr)
 	}
 }

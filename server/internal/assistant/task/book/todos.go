@@ -154,7 +154,7 @@ type Todo struct {
 	// task_review when the covered_by_task setting is on. It does not close or merge this task.
 	CoveredBy string `json:"covered_by,omitempty"`
 	// ItemType: stored explicit 2-type classification ("personal" or "task"), or "" when unset (#15758).
-	// The list projection emits the classification on listedTodo.
+	// The list projection emits the classification on readmodel.ListedTodo.
 	ItemType string `json:"-"`
 	// When it is due (DueAt a moment, DueDate a day "2006-01-02" in the user's time zone; at most one), when the phone
 	// is reminded of it and whether it was, and its priority ("" normal, high, low): #1683, todo_plan.go. Clients that do

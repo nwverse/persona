@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -32,7 +33,7 @@ func requireLegacyNeedsYou(t *testing.T, s *Service, id string) todobook.Todo {
 	if cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewNeedsUser || cur.Supervision.Parked != nil {
 		t.Fatalf("legacy owner choice is still hidden or was closed: %+v", cur)
 	}
-	if tr := triageTodo(listedTodo{Todo: cur}, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section != triageWaiting {
+	if tr := placeForTest(readmodel.ListedTodo{Todo: cur}, noSessions, time.Now()); tr.Section != triageWaiting {
 		t.Fatalf("legacy owner choice is not in Needs you: %+v", tr)
 	}
 	return cur

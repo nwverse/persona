@@ -5,23 +5,10 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func todoItemType(raw string) (string, error) { return tododir.ItemType(raw) }
-
-// workspaceHasTaskWork also recognizes execution on rows marked personal by an older client.
-func workspaceHasTaskWork(t todobook.Todo, linkedWork bool) bool {
-	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todobook.HasTaskWork(t, linkedWork)
-}
-
-// Classify the row once with both repository links and brief criteria, even on a header-only read.
-// Callers must invoke this only when todos_v2 is enabled so todos_v2=false omits item_type on the wire.
-func (row *listedTodo) classifyTask(linkedWork bool) bool {
-	row.ItemType = todobook.EffectiveItemType(row.Todo, linkedWork)
-	return workspaceHasTaskWork(row.Todo, linkedWork)
-}
 
 // todoSessionActive reports whether session c is currently running/live (not offline, interrupted, or stopped).
 func todoSessionActive(c proto.Session) bool {

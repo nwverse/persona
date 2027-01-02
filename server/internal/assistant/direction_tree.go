@@ -26,6 +26,7 @@ import (
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -578,7 +579,7 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 				cid := cp.ID
 				privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(cp.Origin, cp.ConversationID, cp.Agents, func(a todobook.TodoAgent) string { return a.SessionID })...)
 				if _, inTree := tb.todos[cid]; !inTree {
-					tb.index(listedTodo{Todo: cp})
+					tb.index(readmodel.ListedTodo{Todo: cp})
 				}
 			}
 		}
@@ -706,17 +707,14 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	// Resolve attribution before a hot window drops history needed for umbrella inference.
 	effectiveDirs := s.directionOwners(all, true).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	if cutoff := todolist.FromContext(ctx); !cutoff.IsZero() {
-		all, _, _ = todolist.Select(all, cutoff, func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
+		all, _, _ = todolist.Select(all, cutoff, func(row readmodel.ListedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 	}
 	reviewErr := s.listDecisionReviews(ctx, all)
 	if reviewErr != nil {
 		s.logf("direction tree decision reviews: %v", reviewErr)
 	}
-	states, stateErr := s.readTodoDisplays(ctx, all, now)
 	ctx = roundread.With(ctx)
-	queueIDs := todoQueuedPlanIDs(all)
-	s.populateTodoReadiness(ctx, all, states, false, queueIDs)
-	startErr := s.populateTodoStartWaits(ctx, all, states, now, false, queueIDs)
+	states, stateErr, startErr := s.todoReads().Waits(ctx, all, s.todoReadAudience(ctx), now)
 	asks := s.todoAsks(ctx) // once the to-dos are let go: it reads them itself
 	var undone []todobook.Todo
 	wantCards := map[string]map[string]bool{}
@@ -741,7 +739,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 			}
 		}
 	}
-	hydrateTodoFreshness(ctx, s.store(), all, map[string]bool{}, now)
+	s.todoReads().Freshness(ctx, all, map[string]bool{}, now)
 	lists, reached := s.agentSessionLists(ctx, undone)
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
@@ -770,7 +768,7 @@ func (tb *treeBuild) treeDeadlines() {
 		tb.noteTreeDeadline(tb.views[id].NextChangeAt)
 		tb.noteTreeDeadline(tb.attention[id].FreshnessNext())
 		placed := tb.placed[id]
-		if todo.blockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
+		if todo.BlockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
 			tb.result.partial = true
 		}
 		if todo.DoneAt == nil {
@@ -796,21 +794,21 @@ func (tb *treeBuild) treeDeadlines() {
 }
 
 // directionTreeTodos returns the open/failed to-dos and the closed closure that can affect their tree placement.
-func (s *Service) directionTreeTodos() []listedTodo {
+func (s *Service) directionTreeTodos() []readmodel.ListedTodo {
 	return formatTreeTodos(s.book().DirectionTreeRows(s.canonical))
 }
 
 // treeTodos are every to-do as the tree reads them, by id.
-func (s *Service) treeTodos() []listedTodo {
+func (s *Service) treeTodos() []readmodel.ListedTodo {
 	return formatTreeTodos(s.book().TreeRows())
 }
 
-func formatTreeTodos(rows []todobook.Todo) []listedTodo {
-	out := make([]listedTodo, 0, len(rows))
+func formatTreeTodos(rows []todobook.Todo) []readmodel.ListedTodo {
+	out := make([]readmodel.ListedTodo, 0, len(rows))
 	for _, raw := range rows {
 		shown := formatOwnedTodo(raw)
 		shown.DoneBy = raw.DoneBy
-		out = append(out, listedTodo{Todo: shown})
+		out = append(out, readmodel.ListedTodo{Todo: shown})
 	}
 	return out
 }
@@ -844,9 +842,9 @@ func hotTodoMeta(t *todobook.Todo) todolist.Meta {
 
 // directionOwners indexes to-dos and their task-leader Agents for attribution. When leadersOnly is true,
 // only rows carrying a sourceLeader agent are stored in todos (avoiding copying thousands of non-leader rows).
-func (s *Service) directionOwners(all []listedTodo, leadersOnly ...bool) *treeBuild {
+func (s *Service) directionOwners(all []readmodel.ListedTodo, leadersOnly ...bool) *treeBuild {
 	sparse := len(leadersOnly) > 0 && leadersOnly[0]
-	tb := &treeBuild{s: s, todos: map[string]listedTodo{}, leaderAgent: map[[2]string][]string{}}
+	tb := &treeBuild{s: s, todos: map[string]readmodel.ListedTodo{}, leaderAgent: map[[2]string][]string{}}
 	for i := range all {
 		if !sparse || slices.ContainsFunc(all[i].Agents, func(a todobook.TodoAgent) bool { return a.Source == sourceLeader }) {
 			tb.index(all[i])
@@ -861,7 +859,7 @@ type treeBuild struct {
 	main          string
 	leads         []string
 	effectiveDirs map[string]string // effective direction ID by to-do ID
-	todos         map[string]listedTodo
+	todos         map[string]readmodel.ListedTodo
 	placed        map[string]todoTriage
 	views         map[string]assistantwire.TodoSummary
 	waits         map[string]*assistantwire.TodoWait
@@ -888,7 +886,7 @@ type treeBuild struct {
 }
 
 // index adds to-do t, and the leader Agents it has.
-func (tb *treeBuild) index(t listedTodo) {
+func (tb *treeBuild) index(t readmodel.ListedTodo) {
 	tb.todos[t.ID] = t
 	for _, a := range t.Agents {
 		if a.Source == sourceLeader {
@@ -903,9 +901,9 @@ type treeAttach struct {
 	agent [2]string
 }
 
-func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, all []listedTodo, lists map[string][]proto.Session,
+func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, all []readmodel.ListedTodo, lists map[string][]proto.Session,
 	cards map[[2]string][]proto.Interaction, heldOnly map[[2]string]bool, reached map[string]bool, now time.Time, loc *time.Location, cfg Settings, states map[string]assistantwire.TodoDisplayState) (*treeBuild, error) {
-	tb := &treeBuild{s: s, main: main, leads: leads, todos: map[string]listedTodo{}, views: map[string]assistantwire.TodoSummary{},
+	tb := &treeBuild{s: s, main: main, leads: leads, todos: map[string]readmodel.ListedTodo{}, views: map[string]assistantwire.TodoSummary{},
 		waits: map[string]*assistantwire.TodoWait{}, carried: map[string]bool{}, heldOnly: heldOnly, reached: reached, now: now,
 		sessions: map[[2]string]proto.Session{}, lists: lists, listed: map[string]bool{}, codexKid: map[[2]string][]proto.Session{},
 		leaderAgent: map[[2]string][]string{}, workerAt: map[string]treeAttach{}, workersUnder: map[treeAttach][]string{}}
@@ -928,12 +926,12 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		c, ok := tb.sessions[[2]string{machine, id}]
 		return c, ok
 	}
-	facts := make([]projection.Facts, len(all))
+	facts, prefs := make([]projection.Facts, len(all)), todoRevisionPrefsOf(cfg)
 	for i := range all {
 		all[i].Agents = s.taskRunLinks(ctx, all[i].Agents)
-		f := projectionFacts(all[i], tb.sessions, loc)
+		f := readmodel.Facts(all[i], tb.sessions, loc)
 		f.StartInFlight = all[i].DoneAt == nil && !all[i].Cancelled() && s.taskStartInFlight(all[i].ID)
-		applyTodoProjectionSettings(&f, cfg)
+		prefs.Apply(&f)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical
 		}
@@ -950,7 +948,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		facts[i] = f
 	}
 	// Hydrate role pipelines from the sessions and cards this build already read, rather than reading runs again.
-	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, nil, now)
+	pipelineErr := s.projectRolePipelines(ctx, all, facts, readmodel.RunInputs{Sessions: tb.sessions, Cards: cards}, nil, now)
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		tb.views[all[i].ID] = v
 		if wait != nil {
@@ -1119,12 +1117,12 @@ func (tb *treeBuild) directionOf(t todobook.Todo) string {
 }
 
 // isUserCheck: an open task accepted by its supervisor awaiting optional owner verification (not blocking Needs you).
-func isUserCheck(t listedTodo) bool {
+func isUserCheck(t readmodel.ListedTodo) bool {
 	return t.DoneAt == nil && triageReviewState(t.Todo) == todobook.ReviewUserCheck
 }
 
 // taskWaiting reports whether an open non-running task is waiting externally, matching todo/projection.
-func (tb *treeBuild) taskWaiting(t listedTodo, v assistantwire.TodoSummary, hasView, running bool) bool {
+func (tb *treeBuild) taskWaiting(t readmodel.ListedTodo, v assistantwire.TodoSummary, hasView, running bool) bool {
 	if running {
 		return false
 	}
@@ -1144,11 +1142,11 @@ func (tb *treeBuild) taskWaiting(t listedTodo, v assistantwire.TodoSummary, hasV
 
 // state returns listed task t's tree state (first match wins), following todo/projection for needs_you while
 // keeping user_check in review with counts.user_check.
-func (tb *treeBuild) state(t listedTodo) string {
+func (tb *treeBuild) state(t readmodel.ListedTodo) string {
 	return tb.stateWithRunning(t, sidebar.TreeRunning(tb.agents(t.ID, map[[2]string]bool{})))
 }
 
-func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
+func (tb *treeBuild) stateWithRunning(t readmodel.ListedTodo, running bool) string {
 	tr := tb.placed[t.ID]
 	v, hasView := tb.views[t.ID]
 	att := tb.attention[t.ID]

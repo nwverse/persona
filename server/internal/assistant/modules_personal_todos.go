@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -43,7 +44,7 @@ func (p personalTodoPort) ListRevision(ctx context.Context) (string, bool) {
 	}
 	rev := p.s.revision.ListRevision()
 	cfg, _ := p.s.settingsLastGood(ctx)
-	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.book().Generation(), p.s.viewBook.Gen(), cfg.Zone.Name(), todoReadMetadataOf(cfg).SettingsRevision), true
+	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.book().Generation(), p.s.viewBook.Gen(), cfg.Zone.Name(), todoRevisionPrefsOf(cfg).Metadata().SettingsRevision), true
 }
 
 func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
@@ -154,7 +155,7 @@ func (p personalTodoPort) project(ctx context.Context, rows []todobook.Todo, sna
 		return nil, err
 	}
 	for _, t := range rows {
-		execution := work[t.ID] || workspaceHasTaskWork(t, false)
+		execution := work[t.ID] || readmodel.HasTaskWork(t, false)
 		if !execution {
 			_, execution = p.s.tbriefs.OfTodo(p.s, t.ID)
 		}
@@ -189,17 +190,17 @@ func (p personalTodoPort) addLinkedTasks(ctx context.Context, items []modapi.Per
 	}
 	taskIDs := modapi.PersonalTodoLinkedTaskIDSet(links)
 	cfg, _ := p.s.settingsLastGood(ctx)
-	rows, err := p.s.collectTodoReadRows(ctx, false, false, taskIDs, cfg.Zone.Location())
+	rows, err := p.s.todoReads().Collect(ctx, false, false, taskIDs, cfg.Zone.Location())
 	if err != nil {
 		return err
 	}
-	tasks := p.s.projectTodoReads(ctx, rows, p.s.viewBook.Now(), nil, cfg, false, false)
-	if tasks.err != nil {
-		return tasks.err
+	tasks := p.s.todoReads().Project(ctx, rows, p.s.viewBook.Now(), p.s.todoReadRequest(ctx, cfg), nil, false, false)
+	if tasks.Err != nil {
+		return tasks.Err
 	}
-	byID := make(map[string]modapi.PersonalTodoLinkedTask, len(tasks.tasks))
-	for _, row := range tasks.tasks {
-		task := row.summary
+	byID := make(map[string]modapi.PersonalTodoLinkedTask, len(tasks.Tasks))
+	for _, row := range tasks.Tasks {
+		task := row.Summary
 		byID[string(task.ID)] = modapi.PersonalTodoLinkedTask{ID: task.ID, Title: task.Title, Phase: task.Phase}
 	}
 	for i, id := range ids {

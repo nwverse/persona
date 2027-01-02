@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -17,8 +18,8 @@ import (
 )
 
 type workspaceRead struct {
-	rows []listedTodo
-	todoProjection
+	rows []readmodel.ListedTodo
+	readmodel.TodoProjection
 	directions   map[string]string
 	now          time.Time
 	foldChildren bool
@@ -37,37 +38,38 @@ func (port briefTodoPort) TraceBoardLock(ctx context.Context, target string) fun
 func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead, error) {
 	s, list := port.s, telemetry.ListFromContext(ctx, telemetry.ListBoard)
 	cfg := todolist.RunPhase(ctx, list, telemetry.PhaseSettings, s.todoListSettings)
-	rows, err := todolist.RunPhaseRows(db.WithTerminalHeaders(records.WithHeaderOnly(ctx)), list, telemetry.PhaseCollect, func(ctx context.Context) ([]listedTodo, error) {
-		return s.collectTodoReadRows(ctx, false, false, nil, cfg.Zone.Location())
+	rows, err := todolist.RunPhaseRows(db.WithTerminalHeaders(records.WithHeaderOnly(ctx)), list, telemetry.PhaseCollect, func(ctx context.Context) ([]readmodel.ListedTodo, error) {
+		return s.todoReads().Collect(ctx, false, false, nil, cfg.Zone.Location())
 	})
 	if err != nil {
 		return workspaceRead{}, err
 	}
 	now := s.viewBook.Now()
 	pctx, endProject := telemetry.ListPhase(ctx, list, telemetry.PhaseProject)
-	p := s.viewedWithSettings(pctx, rows, now, cfg)
-	if p.err != nil {
+	p := s.todoReads().Project(pctx, rows, now, s.todoReadRequest(pctx, cfg), nil, false, true)
+	p.Apply(rows)
+	if p.Err != nil {
 		endProject(len(rows))
-		return workspaceRead{}, p.err
+		return workspaceRead{}, p.Err
 	}
 	directions := s.todoDirectionLabels(pctx, cfg)
 	observeTodoListInput(ctx, directions, func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, cfg) })
 	s.observeTodoDirectionAliases(ctx, rows)
 	s.populateTodoEffectiveDirections(rows, directions)
-	for i, task := range p.tasks {
-		if p.facts[i].Canonical == nil {
-			applyWorkspaceTerminalSection(&rows[i], task.summary.Phase)
+	for i, task := range p.Tasks {
+		if p.Facts[i].Canonical == nil {
+			applyWorkspaceTerminalSection(&rows[i], task.Summary.Phase)
 		}
 	}
 	endProject(len(rows))
 	return workspaceRead{rows, p, directions, now, cfg.todosV2FoldChildrenOn()}, nil
 }
 
-func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
+func applyWorkspaceTerminalSection(row *readmodel.ListedTodo, phase assistantwire.CoreTaskPhase) {
 	terminal := assistantwire.TodoBoardSectionKey(phase)
 	// Keep the v2 sort order for rows already in the correct terminal bucket.
-	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && section != terminal {
-		row.stateSection = string(terminal)
+	if section, _ := row.BoardSection(); workspace.ClosedSection(terminal) && section != terminal {
+		row.StateSection = string(terminal)
 	}
 }
 
@@ -97,17 +99,17 @@ func (port briefTodoPort) buildWorkspaceBoard(ctx context.Context, query modapi.
 		endBuild(-1)
 		return nil, err
 	}
-	matched, keptFacts := workspace.FilterBoardRows(ctx, query, read.rows, read.facts, read.now, func(i int, row listedTodo) (bool, modapi.WorkspaceDirectionID, []repository.TaskRepository) {
-		return read.tasks[i].listed, modapi.WorkspaceDirectionID(row.EffectiveDirectionID), read.repos[row.ID]
-	}, func(row listedTodo) (assistantwire.TodoBoardSectionKey, time.Time, string, string, bool, string) {
-		section, _ := classifyBoardSection(row)
+	matched, keptFacts := workspace.FilterBoardRows(ctx, query, read.rows, read.Facts, read.now, func(i int, row readmodel.ListedTodo) (bool, modapi.WorkspaceDirectionID, []repository.TaskRepository) {
+		return read.Tasks[i].Listed, modapi.WorkspaceDirectionID(row.EffectiveDirectionID), read.Repos[row.ID]
+	}, func(row readmodel.ListedTodo) (assistantwire.TodoBoardSectionKey, time.Time, string, string, bool, string) {
+		section, _ := row.BoardSection()
 		if sv := row.Supervision; sv != nil && sv.Progress != nil {
 			return section, sv.Progress.At, sv.Progress.Line, sv.Progress.Text, row.Responsible != nil, row.Notes
 		}
 		return section, time.Time{}, "", "", row.Responsible != nil, row.Notes
-	}, func(row *listedTodo) { row.ChildSummary = nil })
-	populateTodoParentTitles(matched)
-	board := port.s.todoBoardOf(ctx, matched, todoProjection{repos: read.repos, facts: keptFacts}, read.directions, todoBoardOptions{
+	}, func(row *readmodel.ListedTodo) { row.ChildSummary = nil })
+	readmodel.NameParents(matched)
+	board := port.s.todoBoardOf(ctx, matched, readmodel.TodoProjection{Repos: read.Repos, Facts: keptFacts}, read.directions, todoBoardOptions{
 		foldChildren: read.foldChildren, includeOpenChildren: query.IncludeOpenChildren,
 	})
 	endBuild(len(matched))
@@ -128,16 +130,16 @@ func (port briefTodoPort) workspaceHistoryRows(ctx context.Context) ([]workspace
 	if err != nil {
 		return nil, err
 	}
-	populateTodoParentTitles(read.rows)
+	readmodel.NameParents(read.rows)
 	var history []workspaceHistoryRow
 	for i, row := range read.rows {
-		section, _ := classifyBoardSection(row)
-		if !read.tasks[i].listed || !workspace.ClosedSection(section) {
+		section, _ := row.BoardSection()
+		if !read.Tasks[i].Listed || !workspace.ClosedSection(section) {
 			continue
 		}
 		history = append(history, workspaceHistoryRow{
 			item:  workspace.HistoryItem(row.ID, row.Title, section, row.UpdatedAt, row.CreatedAt, row.EffectiveDirectionID, row.EffectiveDirectionName, row.PartOf, row.ParentTitle),
-			repos: read.repos[row.ID],
+			repos: read.Repos[row.ID],
 		})
 	}
 	return history, nil

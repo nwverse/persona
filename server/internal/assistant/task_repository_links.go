@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -118,13 +119,13 @@ func repositoryTaskLinkRecord(row repository.TaskRepository, link repository.Tas
 }
 
 func observedRepositoryTaskLinkState(todo todobook.Todo, raw string) assistantwire.TaskLinkDeliveryState {
-	key := normalizeRepoGateURL(raw)
+	key := projection.NormalizeRepoGateURL(raw)
 	state := ""
-	if todo.PRStatus != nil && normalizeRepoGateURL(todo.PRStatus.URL) == key {
+	if todo.PRStatus != nil && projection.NormalizeRepoGateURL(todo.PRStatus.URL) == key {
 		state = todo.PRStatus.State
 	} else {
 		for _, pr := range todo.OtherPRs {
-			if normalizeRepoGateURL(pr.URL) == key {
+			if projection.NormalizeRepoGateURL(pr.URL) == key {
 				state = pr.State
 				break
 			}

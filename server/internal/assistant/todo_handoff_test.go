@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -115,7 +116,7 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 	s.superviseWatch(ctx, later)
 	for _, id := range []string{a.ID, b.ID} {
 		current := todoNow(s, id)
-		view := projection.View(projectionFacts(listedTodo{Todo: current}, nil, time.UTC), later)
+		view := projection.View(readmodel.Facts(readmodel.ListedTodo{Todo: current}, nil, time.UTC), later)
 		if p := current.Supervision.Parked; p == nil || !strings.Contains(p.Reason, receiving.Title) ||
 			!strings.Contains(p.Reason, handoffCheck) || !p.Until.After(later) || view.Section != assistantwire.TodoListSectionWaiting {
 			t.Fatalf("%s after 61 minutes: park=%+v view=%+v", current.Title, p, view)

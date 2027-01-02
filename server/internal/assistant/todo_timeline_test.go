@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -173,7 +174,7 @@ func TestTodoTimelineOnTheItem(t *testing.T) {
 		if err := json.Unmarshal(body, &item); err != nil || item.RoundsTotal == nil {
 			t.Fatalf("%v %s", err, body)
 		}
-		var row listedTodo
+		var row readmodel.ListedTodo
 		if err := json.Unmarshal(item.Todo, &row); err != nil || row.ID != id || row.View == nil {
 			t.Fatalf("the row: %v %s", err, item.Todo)
 		}
@@ -629,7 +630,7 @@ func readTodoRows(t *testing.T, role string, w *httptest.ResponseRecorder) (map[
 	return out, w.Body.Bytes()
 }
 
-// A to-do past the feed items one read takes (todoTimelineFeedCap, the newest) serves the rounds that began within
+// A to-do past the feed items one read takes (readmodel.TimelineFeedCap, the newest) serves the rounds that began within
 // them, each whole: not its start, nor the round of a decision older than the oldest item kept; rounds_total counts
 // from there, and the page before the first round served is empty with nothing more.
 func TestTodoTimelinePastItsFeedCap(t *testing.T) {
@@ -642,13 +643,13 @@ func TestTodoTimelinePastItsFeedCap(t *testing.T) {
 		}
 		t0 := time.Now().UTC().Add(time.Minute)
 		var ids []string
-		for i := range todoTimelineFeedCap + 1 {
+		for i := range readmodel.TimelineFeedCap + 1 {
 			it := keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": fmt.Sprint("letter ", i)}, t0.Add(time.Duration(i)*time.Second))
 			ids = append(ids, "r:feed:"+it.ID)
 		}
 		var item struct{ assistantwire.TodoItemDetail }
 		body := e.must("GET", "/api/v1/todos/"+id, "").Body.Bytes()
-		if err := json.Unmarshal(body, &item); err != nil || item.RoundsTotal == nil || *item.RoundsTotal != todoTimelineFeedCap {
+		if err := json.Unmarshal(body, &item); err != nil || item.RoundsTotal == nil || *item.RoundsTotal != readmodel.TimelineFeedCap {
 			t.Fatalf("rounds_total: %v %s", err, body)
 		}
 		var tl assistantwire.TodoTimeline

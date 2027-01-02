@@ -13,6 +13,7 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -62,7 +63,7 @@ func TestTodosListCarriesTheView(t *testing.T) {
 		plain, worked, closed, failed := todoViewRows(t, e)
 		body := e.must("GET", "/api/v1/todos", "").Body.Bytes()
 		var got struct {
-			Todos  []listedTodo
+			Todos  []readmodel.ListedTodo
 			Counts *assistantwire.TodoCounts
 		}
 		if err := json.Unmarshal(body, &got); err != nil || len(got.Todos) != 4 || got.Counts == nil {
@@ -77,14 +78,14 @@ func TestTodosListCarriesTheView(t *testing.T) {
 			views[r.ID] = *r.View
 			rows[i].View = nil
 		}
-		p := e.s.todoProjectionOf(ctx, rows, time.Now())
+		p := projectTodosForTest(ctx, e.s, rows, time.Now())
 		listed, _ := json.Marshal(views)
-		projected, _ := json.Marshal(p.byID())
+		projected, _ := json.Marshal(p.ByID())
 		if !bytes.Equal(listed, projected) {
 			t.Fatalf("the list's views:\n%s\nthe projection's:\n%s", listed, projected)
 		}
-		if !reflect.DeepEqual(*got.Counts, p.counts()) || got.Counts.Open != 3 || got.Counts.InProgress != 1 || got.Counts.NeedsYou != 1 {
-			t.Fatalf("the list's counts %+v, the projection's %+v", *got.Counts, p.counts())
+		if !reflect.DeepEqual(*got.Counts, p.Counts()) || got.Counts.Open != 3 || got.Counts.InProgress != 1 || got.Counts.NeedsYou != 1 {
+			t.Fatalf("the list's counts %+v, the projection's %+v", *got.Counts, p.Counts())
 		}
 		for id, reason := range map[string]assistantwire.TodoReason{plain: assistantwire.TodoReasonRest, worked: assistantwire.TodoReasonAgentRunning,
 			closed: assistantwire.TodoReasonClosedUnseen, failed: assistantwire.TodoReasonFailedStart} {
@@ -97,8 +98,8 @@ func TestTodosListCarriesTheView(t *testing.T) {
 		if again := e.must("GET", "/api/v1/todos", "").Body.Bytes(); !bytes.Equal(again, body) {
 			t.Fatalf("unchanged state read twice:\n%s\n%s", body, again)
 		}
-		a, _ := json.Marshal(e.s.todoProjectionOf(ctx, rows, time.Now()).views)
-		b, _ := json.Marshal(e.s.todoProjectionOf(ctx, rows, time.Now().Add(time.Minute)).views)
+		a, _ := json.Marshal(projectTodosForTest(ctx, e.s, rows, time.Now()).Views)
+		b, _ := json.Marshal(projectTodosForTest(ctx, e.s, rows, time.Now().Add(time.Minute)).Views)
 		if !bytes.Equal(a, b) {
 			t.Fatalf("the views moved with the clock alone:\n%s\n%s", a, b)
 		}

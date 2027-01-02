@@ -12,9 +12,8 @@ import (
 	"net/url"
 	"slices"
 	"testing"
-	"time"
 
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 )
 
 // Batch plan reads keep GET /api/v1/todos paged, byte-identical and free of per-row plan queries.
@@ -50,13 +49,13 @@ func batchExtensionGet(tb testing.TB, s *Service, path string) []byte {
 
 // batchTodoPageRows is the paged answer's test-side decoding shape; production keeps the page rows encoded.
 type batchTodoPageRows struct {
-	Todos      []listedTodo `json:"todos"`
-	NextCursor string       `json:"next_cursor"`
-	HasMore    bool         `json:"has_more"`
+	Todos      []readmodel.ListedTodo `json:"todos"`
+	NextCursor string                 `json:"next_cursor"`
+	HasMore    bool                   `json:"has_more"`
 }
 
 // batchListedRow finds the row with id, failing the test when it is absent.
-func batchListedRow(t testing.TB, rows []listedTodo, id string) listedTodo {
+func batchListedRow(t testing.TB, rows []readmodel.ListedTodo, id string) readmodel.ListedTodo {
 	t.Helper()
 	for _, row := range rows {
 		if row.ID == id {
@@ -64,14 +63,14 @@ func batchListedRow(t testing.TB, rows []listedTodo, id string) listedTodo {
 		}
 	}
 	t.Fatalf("listed row %s not found", id)
-	return listedTodo{}
+	return readmodel.ListedTodo{}
 }
 
 func TestTodoListReadsGatedPlansInOneBatch(t *testing.T) {
 	st := newCountingBatchPlanStore()
 	s := batchPlansService(t, st)
 
-	rows, err := s.listedTodos(withBatchPlanCount(context.Background()), false)
+	rows, err := listTodosForTest(withBatchPlanCount(context.Background()), s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,30 +114,6 @@ func TestTodoListReadsGatedPlansInOneBatch(t *testing.T) {
 	w := serve(s, "GET", "/api/v1/todos", "")
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a failed batch read answered %d, want 503", w.Code)
-	}
-}
-
-func TestTodoPageOfRowsEncodeLikeTheRowsDidBeforeTheRawMessageChange(t *testing.T) {
-	at := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
-	list := []listedTodo{
-		{Todo: todobook.Todo{ID: "todo_one", Title: "One", CreatedAt: at, UpdatedAt: at}},
-		{Todo: todobook.Todo{ID: "todo_two", Title: "Two", CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute)}},
-	}
-	raw, _, _, _ := todoPageOf(list, len(list), nil, todoFieldsFull)
-	got, err := json.Marshal(struct {
-		Todos []json.RawMessage `json:"todos"`
-	}{Todos: raw})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := json.Marshal(struct {
-		Todos []listedTodo `json:"todos"`
-	}{Todos: list})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("the raw-message page encodes %s, want the previous row-marshalled bytes %s", got, want)
 	}
 }
 
@@ -260,7 +235,7 @@ func TestTodoListBatchStorelessKeepsTheSameShape(t *testing.T) {
 	if !bytes.Equal(first, second) {
 		t.Fatal("two storeless reads differ byte for byte")
 	}
-	rows, err := s.listedTodos(withBatchPlanCount(context.Background()), false)
+	rows, err := listTodosForTest(withBatchPlanCount(context.Background()), s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +251,7 @@ func TestTodoListBatchStorelessKeepsTheSameShape(t *testing.T) {
 
 	// A plan missing from memory is tolerated, exactly as errPlanNotFound was per row.
 	s = batchPlansService(t, nil, "plan_gate000007")
-	if _, err := s.listedTodos(context.Background(), false); err != nil {
+	if _, err := listTodosForTest(context.Background(), s, false); err != nil {
 		t.Fatalf("a missing in-memory plan failed the list: %v", err)
 	}
 }
@@ -294,7 +269,7 @@ func BenchmarkTodosListBatchPlans(b *testing.B) {
 		{"full", func() { batchListGet(b, s, "") }},
 		{"paged/limit=200", func() { batchListGet(b, s, "?limit=200") }},
 		{"collect", func() {
-			if _, err := s.listedTodos(ctx, false); err != nil {
+			if _, err := listTodosForTest(ctx, s, false); err != nil {
 				b.Fatal(err)
 			}
 		}},

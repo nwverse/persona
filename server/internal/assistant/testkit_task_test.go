@@ -578,7 +578,7 @@ func briefTask(over map[string]any) map[string]any {
 func todoByTitle(s *Service, title string) (todobook.Todo, bool) {
 	for _, t := range todoRowsForTest(s) {
 		if t.Title == title {
-			return copyTodoLocked(t), true
+			return todobook.CopyTodo(t), true
 		}
 	}
 	return todobook.Todo{}, false

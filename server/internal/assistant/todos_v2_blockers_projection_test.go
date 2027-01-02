@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -170,11 +171,11 @@ func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
 		t.Fatalf("ListActiveTodoBlockers calls = %d, want 1", calls)
 	}
 
-	var resp todosList
+	var resp readmodel.List
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode todosList: %v", err)
 	}
-	byID := make(map[string]listedTodo, len(resp.Todos))
+	byID := make(map[string]readmodel.ListedTodo, len(resp.Todos))
 	for _, item := range resp.Todos {
 		byID[item.ID] = item
 	}
@@ -220,7 +221,7 @@ func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
 	}
 	foundInWaiting := false
 	for _, g := range resp.Board.StatusGroups {
-		if g.Key == boardSectionWaiting {
+		if g.Key == assistantwire.TodoBoardSectionKeyWaiting {
 			for _, e := range g.Entries {
 				if string(e.TodoID) == plainBlocked.ID {
 					foundInWaiting = true
@@ -246,11 +247,11 @@ func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
 	}
 	e.must("PATCH", "/api/v1/todos/"+closed, `{"done":true}`)
 
-	list, full, err := s.todosViewed(t.Context(), false)
+	list, full, err := todosViewedForTest(t.Context(), s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	byID := full.byID()
+	byID := full.ByID()
 	ranks := []int{byID[first].Rank, byID[second].Rank}
 	if byID[first].Section != assistantwire.TodoListSectionWaiting || byID[second].Section != assistantwire.TodoListSectionWaiting ||
 		ranks[0]+ranks[1] != 1 || ranks[0] == ranks[1] {
@@ -271,11 +272,11 @@ func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
 	if err != nil || hostErr != nil || hosted[first].Section != byID[first].Section || hosted[first].Reason != byID[first].Reason {
 		t.Fatal(err, hostErr, hosted)
 	}
-	if len(recheck.waits) != 1 || recheck.waits[0] == nil || recheck.waits[0].Kind != assistantwire.TodoWaitKindPrMerge {
-		t.Errorf("recheck lost the blocker wait: %+v", recheck.waits)
+	if len(recheck.Waits) != 1 || recheck.Waits[0] == nil || recheck.Waits[0].Kind != assistantwire.TodoWaitKindPrMerge {
+		t.Errorf("recheck lost the blocker wait: %+v", recheck.Waits)
 	}
-	if s.todoViewsSeen(gen, writes, recheck, ids) {
-		t.Errorf("rechecking an unchanged blocker changed the published class: %+v", recheck.views)
+	if s.todoReads().ViewsSeen(s, gen, writes, recheck, ids) {
+		t.Errorf("rechecking an unchanged blocker changed the published class: %+v", recheck.Views)
 	}
 }
 
@@ -332,7 +333,7 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos: code=%d body=%s", w.Code, w.Body.String())
 	}
 
-	var resp todosList
+	var resp readmodel.List
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode todosList: %v", err)
 	}
@@ -391,7 +392,7 @@ func TestTodosV2BlockersProjectionWithSavedOptOut(t *testing.T) {
 	}
 
 	onBody := getRaw()
-	var onResp todosList
+	var onResp readmodel.List
 	if err := json.Unmarshal(onBody, &onResp); err != nil {
 		t.Fatalf("decode todos_v2=true response: %v", err)
 	}
@@ -434,7 +435,7 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	check := func(title, status string) {
 		t.Helper()
 		type row struct {
-			listedTodo
+			readmodel.ListedTodo
 			Blockers []map[string]any `json:"active_blockers"`
 		}
 		var resp struct {
@@ -518,7 +519,7 @@ func TestTodosV2CanonicalTodoDoneEdgeProjectsIntoAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +543,7 @@ func TestTodosV2MissingPrerequisiteUsesLocalizedLabel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}

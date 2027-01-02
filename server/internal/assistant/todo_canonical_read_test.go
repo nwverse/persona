@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,11 +35,11 @@ func TestTodoCanonicalDetailReadsOnlyNeighborhoodPostgres(t *testing.T) {
 		Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "todo_done", WaitReference: sibling.ID, Wake: "on_event",
 	})
 	storeTodoViewState(t, st.Store.DB, unrelated.ID, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"})
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	i := slices.IndexFunc(list.Todos, func(row listedTodo) bool { return row.ID == target.ID })
+	i := slices.IndexFunc(list.Todos, func(row readmodel.ListedTodo) bool { return row.ID == target.ID })
 	if i < 0 || list.Board == nil {
 		t.Fatalf("missing target or board in list: %+v", list)
 	}
@@ -50,7 +51,7 @@ func TestTodoCanonicalDetailReadsOnlyNeighborhoodPostgres(t *testing.T) {
 	st.mu.Lock()
 	st.full, st.displays, st.blockers = 0, nil, nil
 	st.mu.Unlock()
-	var detail struct{ Todo listedTodo }
+	var detail struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos/"+target.ID, "").Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,7 @@ func TestTodoExternalRunWithStoredIdleStatePostgres(t *testing.T) {
 	} {
 		e.must(http.MethodPut, path+"/external-run", externalRunBody("workflow", "run-1", step.status, step.at))
 		list := readTodoBoardForTest(t, e)
-		var item struct{ Todo listedTodo }
+		var item struct{ Todo readmodel.ListedTodo }
 		if err := json.Unmarshal(e.must(http.MethodGet, path, "").Body.Bytes(), &item); err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +113,7 @@ func TestTodoDetailIndexRebuildsWithInventoryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetColdBookForTest(e.s)
-	var detail struct{ Todo listedTodo }
+	var detail struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos/"+root.ID, "").Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}

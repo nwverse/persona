@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +36,7 @@ func todosSent(e *todoEnv) int {
 // todoViewsNow reads GET /api/v1/todos (which an app does after every push) and answers each row's view by id.
 func todoViewsNow(e *todoEnv) map[string]assistantwire.TodoSummary {
 	e.t.Helper()
-	var got struct{ Todos []listedTodo }
+	var got struct{ Todos []readmodel.ListedTodo }
 	if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &got); err != nil {
 		e.t.Fatal(err)
 	}
@@ -369,11 +370,11 @@ func TestTodoViewOldReadKeepsTheClock(t *testing.T) {
 		todoViewsNow(e)
 		ctx := context.Background()
 		gen, writes := e.s.viewBook.Gen(), e.s.revision.Writes()
-		list, err := e.s.listedTodos(ctx, false) // the slow read: it started while the to-do was open
+		list, err := listTodosForTest(ctx, e.s, false) // the slow read: it started while the to-do was open
 		if err != nil {
 			t.Fatal(err)
 		}
-		old := e.s.todoProjectionOf(ctx, list, clock.Now())
+		old := projectTodosForTest(ctx, e.s, list, clock.Now())
 
 		if closed, err := e.s.reviewDoneTodoWithSupervision(t.Context(), id, "Reviewed the delivery", true, nil, true); err != nil || !closed {
 			t.Fatalf("accept delivery: closed=%v err=%v", closed, err)
@@ -384,7 +385,7 @@ func TestTodoViewOldReadKeepsTheClock(t *testing.T) {
 			t.Fatalf("a closed to-do nobody saw: %+v", v)
 		}
 		sent := todosSent(e)
-		if e.s.todoViewsSeen(gen, writes, old, nil) {
+		if e.s.todoReads().ViewsSeen(e.s, gen, writes, old, nil) {
 			t.Fatal("views from before the push read as a change")
 		}
 		clock.advance(v.NextChangeAt.Sub(clock.Now()) + todosSettle)

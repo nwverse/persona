@@ -875,8 +875,8 @@ func assertOwnerResultClosed(t *testing.T, s *Service, id string, phase assistan
 		t.Fatalf("a finished investigation is still in Needs you: %+v", a)
 	}
 	projection, err := s.todoViewsOf(t.Context(), map[string]bool{id: true}, time.Now())
-	view := projection.byID()[id]
-	if needsYou := projection.counts().NeedsYou; err != nil || view.Phase != phase || needsYou != 0 {
+	view := projection.ByID()[id]
+	if needsYou := projection.Counts().NeedsYou; err != nil || view.Phase != phase || needsYou != 0 {
 		t.Fatalf("expected a finished investigation in phase %s and no attention count: view=%+v, count=%d, err=%v", phase, view, needsYou, err)
 	}
 }
@@ -1101,7 +1101,7 @@ func TestOwnerResultDeliveryPersistsWithReview(t *testing.T) {
 	assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 	if projection, err := s.todoViewsOf(t.Context(), map[string]bool{todo.ID: true}, time.Now()); err != nil {
 		t.Fatal(err)
-	} else if view := projection.byID()[todo.ID]; view.Section != assistantwire.TodoListSectionJustFinished || view.Reason != assistantwire.TodoReasonClosedUnseen || view.Seen {
+	} else if view := projection.ByID()[todo.ID]; view.Section != assistantwire.TodoListSectionJustFinished || view.Reason != assistantwire.TodoReasonClosedUnseen || view.Seen {
 		t.Fatalf("expected unseen delivery in just_finished/closed_unseen: view=%+v", view)
 	}
 	assertOwnerResultNotice(t, s, todo, at)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,10 +42,10 @@ func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 			proto.Session{SessionID: string(proto.CloseoutDone), State: proto.StateUnread, Status: proto.StatusIdle,
 				StateSince: old, UpdatedAt: old, Work: &proto.WorkState{TurnAt: old,
 					Closeout: &proto.Closeout{Status: proto.CloseoutDone}}})
-		read := func() map[string]listedTodo {
+		read := func() map[string]readmodel.ListedTodo {
 			t.Helper()
 			var list struct {
-				Todos  []listedTodo
+				Todos  []readmodel.ListedTodo
 				Counts assistantwire.TodoCounts
 			}
 			if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
@@ -53,12 +54,12 @@ func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 			if list.Counts.Open != 2 {
 				t.Fatalf("expected two open tasks: %+v", list.Counts)
 			}
-			rows := map[string]listedTodo{}
+			rows := map[string]readmodel.ListedTodo{}
 			for _, row := range list.Todos {
 				if row.View == nil || row.DoneAt != nil || row.Supervision == nil || row.Supervision.State != todobook.ReviewPending {
 					t.Fatalf("a view cannot accept a task: %+v", row)
 				}
-				var item struct{ Todo listedTodo }
+				var item struct{ Todo readmodel.ListedTodo }
 				if err := json.Unmarshal(e.must("GET", "/api/v1/todos/"+row.ID, "").Body.Bytes(), &item); err != nil {
 					t.Fatal(err)
 				}

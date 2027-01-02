@@ -18,7 +18,9 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,8 +192,9 @@ func TestSilentTaskTurnIsNotShownAsDone(t *testing.T) {
 				}
 				todo := onlyTodo(s)
 				look := func(m, sid string) (proto.Session, bool) { return s.decoratedSession(m, sid) }
-				if st := triageStatus(todo, look, time.Now()); st != "interrupted" {
-					t.Fatalf("app task state %q", st)
+				todo.Supervision = nil // how the run itself reads: under a supervisor the interruption is the supervisor's
+				if v := viewForTest(readmodel.ListedTodo{Todo: todo}, look, time.Now()); v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonInterrupted {
+					t.Fatalf("app task view %+v", v)
 				}
 				var shown string
 				for _, task := range s.snapshotTasks(ctx, "") {

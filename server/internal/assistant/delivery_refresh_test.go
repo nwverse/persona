@@ -18,7 +18,7 @@ import (
 func checkDeliveryApproval(t *testing.T, s *Service, id, state, gate, unblock string) {
 	t.Helper()
 	ctx := context.Background()
-	list, err := s.listedTodosOf(ctx, false, map[string]bool{id: true})
+	list, err := s.todoReads().Collect(ctx, false, true, map[string]bool{id: true}, s.location(ctx))
 	if err != nil || len(list) != 1 {
 		t.Fatalf("read task: %d rows, %v", len(list), err)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -27,7 +28,7 @@ func TestTaskDecisionLaterPostgresRoundTrip(t *testing.T) {
 	restarted := dismissalEnv(t, store, round, false)
 	restarted.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 	w = restarted.must(http.MethodGet, "/api/v1/todos/task", "")
-	var response struct{ Todo listedTodo }
+	var response struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(w.Body.Bytes(), &response); stateErr != nil || err != nil || response.Todo.DecisionLater == nil || *response.Todo.DecisionLater != state {
 		t.Fatalf("reading saved deferral on restart: %s (%v, %v)", w.Body, stateErr, err)
 	}
@@ -40,10 +41,10 @@ func TestTaskDecisionLaterSurvivesRestartAndExpires(t *testing.T) {
 	env := dismissalEnv(t, store, round, true)
 	env.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 	path := "/api/v1/todos/task/decision-later"
-	read := func() listedTodo {
+	read := func() readmodel.ListedTodo {
 		t.Helper()
 		w := env.must(http.MethodGet, "/api/v1/todos?fields=list", "")
-		var out struct{ Todos []listedTodo }
+		var out struct{ Todos []readmodel.ListedTodo }
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || len(out.Todos) != 1 {
 			t.Fatalf("to-do list: %s (%v)", w.Body, err)
 		}

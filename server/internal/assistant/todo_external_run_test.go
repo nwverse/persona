@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -357,7 +358,7 @@ func TestTodoExternalRunKeepsProjectionWithSavedOptOut(t *testing.T) {
 	if len(list.Todos) != 1 || list.Todos[0].View.Section != assistantwire.TodoListSectionWorking || list.Counts.InProgress != 1 {
 		t.Fatalf("projection with saved opt-out = %+v", list)
 	}
-	if last := triageLastActivity(listedTodo{Todo: got}, nil, time.Time{}, true); !last.Equal(runAt) {
+	if last := triageLastActivity(readmodel.ListedTodo{Todo: got}, nil, time.Time{}, true); !last.Equal(runAt) {
 		t.Fatalf("v2 last activity ignored the external run: %v", last)
 	}
 	if !todoHasWork(got) {

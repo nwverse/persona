@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -33,7 +34,7 @@ func currentDecisionReview(t todobook.Todo) *projection.DecisionReview {
 	return &projection.DecisionReview{ReviewAt: r.At}
 }
 
-func (s *Service) listDecisionReviews(ctx context.Context, list []listedTodo) error {
+func (s *Service) listDecisionReviews(ctx context.Context, list []readmodel.ListedTodo) error {
 	rows := make([]acceptance.Waiting, len(list))
 	for i, t := range list {
 		var asked time.Time

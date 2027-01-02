@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -268,12 +269,12 @@ func TestTodosV2AttentionPrefsPendingReviewSLA(t *testing.T) {
 	}
 	sectionOf := func() assistantwire.TodoListSection {
 		t.Helper()
-		list, p, err := s.todosViewed(ctx, true)
+		list, p, err := todosViewedForTest(ctx, s, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = list
-		return p.byID()[td.ID].Section
+		return p.ByID()[td.ID].Section
 	}
 
 	// 15h old pending_review:
@@ -303,9 +304,9 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	askedAt := now.Add(-30 * time.Hour)
-	rows := []listedTodo{{
+	rows := []readmodel.ListedTodo{{
 		Todo: td,
-		Ask: &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+		Ask: &readmodel.TodoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 			Outcome:     acceptance.OutcomeDecide,
 			Verdict:     "Needs your decision",
 			AskedAt:     askedAt,
@@ -326,7 +327,7 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 	}
 	checkView := func(wantCanWait bool) {
 		t.Helper()
-		view := s.todoProjectionOf(ctx, rows, now).byID()[td.ID]
+		view := projectTodosForTest(ctx, s, rows, now).ByID()[td.ID]
 		if view.Section != assistantwire.TodoListSectionNeedsYou || view.CanWait != wantCanWait {
 			t.Fatalf("can_wait projection = %+v, want needs_you with CanWait=%t", view, wantCanWait)
 		}
@@ -429,7 +430,7 @@ func TestTodosV2AttentionPrefsFoldChildrenWithSavedOptOut(t *testing.T) {
 		if len(foldedPayload.Board.SidebarTree) != 2 {
 			t.Fatalf("fold_children=true sidebar_tree len = %d, want 2", len(foldedPayload.Board.SidebarTree))
 		}
-		todoGroup := requireBoardStatusGroup(t, foldedPayload.Board, boardSectionTodo)
+		todoGroup := requireBoardStatusGroup(t, foldedPayload.Board, assistantwire.TodoBoardSectionKeyTodo)
 		if todoGroup.TotalCount != 1 || todoGroup.VisibleCount != 0 {
 			t.Fatalf("fold_children=true todo group = %+v, want total=1 visible=0", todoGroup)
 		}

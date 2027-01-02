@@ -195,7 +195,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 		return nil, nil, err
 	}
 	p, err := h.s.todoViewsOf(ctx, h.s.book().AroundIDs(ids), h.s.viewBook.Now())
-	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
+	return p.ByID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {

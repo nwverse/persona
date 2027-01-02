@@ -610,10 +610,10 @@ func reviewArtifactFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, pro
 	s.born = now
 	c.Rev = 7
 	f.setSessions(c.MachineID, c)
-	task = copyTodoLocked(todoRowsForTest(s)[task.ID])
+	task = todobook.CopyTodo(todoRowsForTest(s)[task.ID])
 	task.PRURL = reviewArtifactURL
 	task.PRStatus = &stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-1", Review: "pending", CheckedAt: now}
-	putTodoAt(s, task.ID, copyTodoLocked(&task))
+	putTodoAt(s, task.ID, todobook.CopyTodo(&task))
 	recordToldCloseout(t, s, task, c, now)
 	return s, f, task, c, now
 }
@@ -777,7 +777,7 @@ func TestAutomaticCloseoutStartupBackfillReadinessAndGuards(t *testing.T) {
 			if len(inventory) > 0 {
 				inventory[0] = c
 			}
-			putTodoAt(s, task.ID, copyTodoLocked(&task))
+			putTodoAt(s, task.ID, todobook.CopyTodo(&task))
 			lists := backfillInventory(inventory...)
 			if guard == "missing inventory" {
 				lists[c.MachineID] = machineList{err: errors.New("node inventory unavailable")}
@@ -926,7 +926,7 @@ func TestAutomaticCloseoutStartupBackfillBudget(t *testing.T) {
 	sessions := []proto.Session{c}
 	ids := []string{task.ID}
 	for i := 1; i <= closeoutBackfillMost; i++ {
-		clone, agent := copyTodoLocked(&task), c
+		clone, agent := todobook.CopyTodo(&task), c
 		clone.ID, agent.SessionID = fmt.Sprintf("todo-backfill-%d", i), fmt.Sprintf("backfill-agent-%d", i)
 		clone.Agents[0].SessionID = agent.SessionID
 		putTodoAt(s, clone.ID, clone)

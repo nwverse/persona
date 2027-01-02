@@ -47,7 +47,7 @@ func (s *Service) conversationTopicTodoViews(ctx context.Context, topics []db.As
 	if len(ids) == 0 {
 		return out
 	}
-	rows, err := s.listedTodosOf(ctx, false, ids)
+	rows, err := s.todoReads().Collect(ctx, false, true, ids, s.location(ctx))
 	if err != nil {
 		for id := range ids {
 			out[id] = assistantwire.ConversationTopicTodoProjection{State: "unavailable"}
@@ -55,16 +55,16 @@ func (s *Service) conversationTopicTodoViews(ctx context.Context, topics []db.As
 		return out
 	}
 	cfg, _ := s.settingsLastGood(ctx)
-	projection := s.projectTodoRows(ctx, rows, s.viewBook.Now(), s.todoSupersededFor(rows, s.viewBook.Now()), cfg, true)
-	applyTodoProjection(rows, projection)
-	if projection.err != nil {
+	projection := s.todoReads().Project(ctx, rows, s.viewBook.Now(), s.todoReadRequest(ctx, cfg), s.todoSupersededFor(rows, s.viewBook.Now()), true, true)
+	projection.Apply(rows)
+	if projection.Err != nil {
 		for id := range ids {
 			out[id] = assistantwire.ConversationTopicTodoProjection{State: "unavailable"}
 		}
 		return out
 	}
 	for i := range rows {
-		summary := projection.views[i]
+		summary := projection.Views[i]
 		out[rows[i].ID] = assistantwire.ConversationTopicTodoProjection{State: "available", Summary: &summary}
 	}
 	return out

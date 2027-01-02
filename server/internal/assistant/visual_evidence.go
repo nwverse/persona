@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/localimage"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -46,28 +47,6 @@ var (
 	// visualEvidenceTotalTimeout bounds total visual-evidence preparation time before card send.
 	visualEvidenceTotalTimeout = 10 * time.Second
 )
-
-// todoVisualEvidence is the sanitized client-facing visual evidence payload exposed on todoAsk.
-// It deliberately omits raw local filesystem paths, machine IDs, and internal upload error markers.
-type todoVisualEvidence struct {
-	Screenshots []todoVisualScreenshot       `json:"screenshots,omitempty"`
-	Metrics     []acceptance.VisualMetricRow `json:"metrics,omitempty"`
-	Links       []todobook.VisualLink        `json:"links,omitempty"`
-}
-
-// todoVisualScreenshot is one sanitized screenshot entry exposed to Web/App clients.
-type todoVisualScreenshot struct {
-	ImageURL   string `json:"image_url,omitempty"`
-	FileIndex  int    `json:"-"`
-	Label      string `json:"label,omitempty"`
-	Caption    string `json:"caption,omitempty"`
-	ImgKey     string `json:"img_key,omitempty"`
-	PreviewURL string `json:"preview_url,omitempty"`
-	// Unavailable marks a screenshot whose bytes are deterministically rejected (path outside the
-	// allowed roots, unreadable, too large or wrong type): clients render an "image unavailable"
-	// marker instead of an empty image slot. It never carries a path or machine id.
-	Unavailable bool `json:"unavailable,omitempty"`
-}
 
 // taskReviewVisualRejectionNotice names deterministic rejects; the stored ask wins, and an unprepared clone is classified read-only.
 func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t todobook.Todo, fallback *acceptance.VisualEvidence) string {
@@ -118,13 +97,13 @@ func (s *Service) classifyUnresolvedVisualEvidence(ctx context.Context, t todobo
 		visualEvidencePerImageTimeout, visualEvidenceTotalTimeout)
 }
 
-// ToTodoView converts ve into a sanitized client-facing todoVisualEvidence (omitting raw local
+// ToTodoView converts ve into a sanitized client-facing readmodel.VisualEvidence (omitting raw local
 // paths, machine IDs, and unsafe URLs). Returns nil when nothing safe remains.
-func visualEvidenceView(ve *acceptance.VisualEvidence) *todoVisualEvidence {
+func visualEvidenceView(ve *acceptance.VisualEvidence) *readmodel.VisualEvidence {
 	if !ve.HasAny() {
 		return nil
 	}
-	out := &todoVisualEvidence{}
+	out := &readmodel.VisualEvidence{}
 	for i, ss := range ve.Screenshots {
 		if i >= visualEvidenceMaxScreenshots {
 			break
@@ -134,7 +113,7 @@ func visualEvidenceView(ve *acceptance.VisualEvidence) *todoVisualEvidence {
 			// add a second, URL-less visual_evidence entry (or a misleading unavailable note).
 			continue
 		}
-		var item todoVisualScreenshot
+		var item readmodel.VisualScreenshot
 		item.Label = clipWordSafe(oneLine(ss.Label), visualEvidenceLabelMaxRunes)
 		item.Caption = clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes)
 		if botcard.ValidImageKey(strings.TrimSpace(ss.ImgKey)) {
@@ -1015,7 +994,7 @@ func appendBoundedDecisionPanel(c *botcard.Card, l i18n.Lang, title string, ve *
 }
 
 // formatVisualEvidencePlain renders a concise plain-text summary of ve for Web/App question
-// views (todoAsk.Question) and push notifications (decisionLines), without leaking local paths.
+// views (readmodel.TodoAsk.Question) and push notifications (decisionLines), without leaking local paths.
 func formatVisualEvidencePlain(l i18n.Lang, ve *acceptance.VisualEvidence) string {
 	if !ve.HasAny() {
 		return ""

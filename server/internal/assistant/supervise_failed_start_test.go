@@ -13,11 +13,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func reviewTestAsk(s *Service, id string) *todoAsk {
+func reviewTestAsk(s *Service, id string) *readmodel.TodoAsk {
 	ask, ok := s.todoAsks(context.Background())[id]
 	if !ok {
 		return nil
@@ -44,8 +47,7 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 				failSupervisionIf(t, before.StartError == "" || before.DoneAt == nil || before.DoneBy != "", "failed-start fixture = %+v", before)
 				p, i, err := s.currentPlanAssignment(t.Context(), before)
 				failSupervisionIf(t, err != nil || s.planWithSpace(t.Context(), p).Tasks[i].Error == "", "open failure projection: plan=%+v error=%v", p, err)
-				tr := triageTodo(listedTodo{Todo: before}, noSessions, time.Now(), time.Time{}, time.UTC, false)
-				failSupervisionIf(t, tr.Section != triageWaiting || tr.Rule != ruleFailedStart, "unreviewed failed start is not actionable: %+v", tr)
+				requireOpenFailedStart(t, before)
 				waitFor(t, "the original failed-start report", func() bool {
 					r, waits := waitingReport(t, s, todo.ID)
 					return waits && r.Is(reports.Failed)
@@ -80,8 +82,9 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 						t.Fatalf("stored = %+v, memory = %+v, err=%v", stored, got, err)
 					}
 				}
-				tr = triageTodo(listedTodo{Todo: got}, noSessions, time.Now(), time.Time{}, time.UTC, false)
+				tr := placeForTest(readmodel.ListedTodo{Todo: got}, noSessions, time.Now())
 				failSupervisionIf(t, tr.Section == triageWaiting || tr.Rule == ruleFailedStart, "the reviewed failed start still asks for action: %+v", tr)
+				failSupervisionIf(t, workspace.ViewCountsAsOpen(viewForTest(readmodel.ListedTodo{Todo: got}, noSessions, time.Now())), "the reviewed failed start is still open work")
 
 				afterReport, hasReport := waitingReport(t, s, todo.ID)
 				if hadReport != hasReport || afterReport.State() != reportBefore.State() || afterReport.Text() != reportBefore.Text() {
@@ -144,14 +147,14 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			}
 
 			firstNow, secondNow := todoNow(s, first.ID), todoNow(s, second.ID)
-			firstTriage := triageTodo(listedTodo{Todo: firstNow}, noSessions, time.Now(), time.Time{}, time.UTC, false)
+			firstTriage := placeForTest(readmodel.ListedTodo{Todo: firstNow}, noSessions, time.Now())
 			if firstNow.StartError != "" || firstNow.DoneBy != db.DoneByCancelled || firstTriage.Section == triageWaiting || firstTriage.Rule == ruleFailedStart {
 				t.Fatalf("cancelled predecessor still has a failed-start reminder: todo=%+v triage=%+v", firstNow, firstTriage)
 			}
 			if secondNow.DoneAt != nil || secondNow.Supervision.StateOf(secondNow) != todobook.ReviewParked || askOf(s, second.ID) != nil {
 				t.Fatalf("continuation is no longer parked without a decision: %+v, ask=%+v", secondNow, askOf(s, second.ID))
 			}
-			secondTriage := triageTodo(listedTodo{Todo: secondNow, Ask: reviewTestAsk(s, second.ID)}, noSessions, time.Now(), time.Time{}, time.UTC, false)
+			secondTriage := placeForTest(readmodel.ListedTodo{Todo: secondNow, Ask: reviewTestAsk(s, second.ID)}, noSessions, time.Now())
 			failSupervisionIf(t, secondTriage.Section == triageWaiting || secondTriage.Rule == ruleOwnerDecides, "parked continuation asks for action: %+v", secondTriage)
 			staleAgent := proto.Session{MachineID: "box", SessionID: secondNow.Agents[0].SessionID, State: proto.StateWorking,
 				Status: proto.StatusWorking, UpdatedAt: time.Now().Add(-6 * time.Hour)}
@@ -167,8 +170,8 @@ func TestPendingReviewAndNeedsUserRemainActionable(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "the requested work is ready for review")
 	got := todoNow(s, todo.ID)
 	failSupervisionIf(t, got.DoneAt != nil || got.Supervision.State != todobook.ReviewPending, "pending-review fixture = %+v", got)
-	tr := triageTodo(listedTodo{Todo: got, Ask: reviewTestAsk(s, todo.ID)}, noSessions, time.Now(), time.Time{}, time.UTC, false)
-	failSupervisionIf(t, tr.Section != triageJustDone || tr.Rule != ruleFinishedUnseen, "pending review is no longer visible: %+v", tr)
+	v := viewForTest(readmodel.ListedTodo{Todo: got, Ask: reviewTestAsk(s, todo.ID)}, noSessions, time.Now())
+	failSupervisionIf(t, v.Reason != assistantwire.TodoReasonPersonaWorking || !workspace.ViewCountsAsOpen(v), "pending review is no longer its supervisor's open work: %+v", v)
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +179,7 @@ func TestPendingReviewAndNeedsUserRemainActionable(t *testing.T) {
 	if got.DoneAt != nil || got.Supervision.State != todobook.ReviewNeedsUser || askOf(s, todo.ID) == nil {
 		t.Fatalf("needs-user fixture = %+v, ask=%+v", got, askOf(s, todo.ID))
 	}
-	tr = triageTodo(listedTodo{Todo: got, Ask: reviewTestAsk(s, todo.ID)}, noSessions, time.Now(), time.Time{}, time.UTC, false)
+	tr := placeForTest(readmodel.ListedTodo{Todo: got, Ask: reviewTestAsk(s, todo.ID)}, noSessions, time.Now())
 	failSupervisionIf(t, tr.Section != triageWaiting || tr.Rule != ruleOwnerDecides, "needs user is no longer actionable: %+v", tr)
 }
 
@@ -195,7 +198,7 @@ func TestLeaderCancelsAFailedWorkerStart(t *testing.T) {
 	failSupervisionIf(t, res.IsError, "leader cancellation: %+v", res)
 	got := todoNow(s, worker.ID)
 	failSupervisionIf(t, got.StartError != "" || got.DoneBy != db.DoneByCancelled || got.DoneAt == nil, "leader-cancelled worker = %+v", got)
-	tr := triageTodo(listedTodo{Todo: got}, noSessions, time.Now(), time.Time{}, time.UTC, false)
+	tr := placeForTest(readmodel.ListedTodo{Todo: got}, noSessions, time.Now())
 	failSupervisionIf(t, tr.Section == triageWaiting || tr.Rule == ruleFailedStart, "leader-cancelled worker still asks for action: %+v", tr)
 }
 

@@ -1,16 +1,16 @@
 package assistant
 
 import (
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // todoTriageFromProjectionView maps a projection TodoSummary into todoTriage so server consumers
 // (direction_tree, leader_reports, tasks_snapshot) follow todo/projection.
-func todoTriageFromProjectionView(t listedTodo, v assistantwire.TodoSummary, look triageLookup) todoTriage {
+func todoTriageFromProjectionView(t readmodel.ListedTodo, v assistantwire.TodoSummary, look triageLookup) todoTriage {
 	last := triageLastActivity(t, look, time.Time{}, true)
 	if last.IsZero() && !v.Since.IsZero() {
 		last = v.Since
@@ -74,67 +74,5 @@ func todoTriageFromProjectionView(t listedTodo, v assistantwire.TodoSummary, loo
 			return at(triageShelved, ruleStale)
 		}
 		return at(triageOther, ruleRest)
-	}
-}
-
-// populateTodoChildSummaries computes read-only direct-child rollups from already-projected views
-// and attaches ChildSummary only to parents with at least one direct child.
-func populateTodoChildSummaries(list []listedTodo, views []assistantwire.TodoSummary) {
-	if len(list) == 0 || len(views) == 0 {
-		return
-	}
-	byParent := make(map[string]*assistantwire.TodoChildSummary)
-	for i := range list {
-		if i >= len(views) {
-			break
-		}
-		parentID := strings.TrimSpace(list[i].PartOf)
-		if parentID == "" || parentID == list[i].ID {
-			continue
-		}
-		sum := byParent[parentID]
-		if sum == nil {
-			sum = &assistantwire.TodoChildSummary{}
-			byParent[parentID] = sum
-		}
-		sum.Total++
-		v := views[i]
-		if workspace.ViewIsClosed(v) {
-			sum.Done++
-			continue
-		}
-		if !workspace.ViewCountsAsOpen(v) {
-			continue
-		}
-		sum.Open++
-		switch {
-		case workspace.ViewNeedsYou(v, list[i].Quiet):
-			sum.NeedsYou++
-		case v.Section == assistantwire.TodoListSectionWorking || v.Phase == assistantwire.TodoPhaseWorking:
-			sum.Working++
-		}
-	}
-	for i := range list {
-		if sum := byParent[list[i].ID]; sum != nil && sum.Total > 0 {
-			list[i].ChildSummary = sum
-		}
-	}
-}
-
-// populateTodoParentTitles resolves direct parents before pagination can remove their rows. Callers provide the
-// complete device list so the title comes from the same rows as the board and counts.
-func populateTodoParentTitles(list []listedTodo) {
-	titles := make(map[string]string, len(list))
-	for i := range list {
-		titles[list[i].ID] = list[i].Title
-	}
-	for i := range list {
-		row := &list[i]
-		if parentID := strings.TrimSpace(row.PartOf); parentID != "" && parentID != row.ID {
-			row.ParentTitle = strings.TrimSpace(titles[parentID])
-		}
-		if coverID := strings.TrimSpace(row.CoveredBy); coverID != "" && coverID != row.ID {
-			row.CoveredByTitle = strings.TrimSpace(titles[coverID])
-		}
 	}
 }

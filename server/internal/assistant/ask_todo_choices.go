@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -43,7 +44,7 @@ func (s *Service) lateGrant(ctx context.Context, a askTodo, choices []askChoice)
 	return card, r, ok
 }
 
-func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]bool, out map[string]todoAsk) {
+func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]bool, out map[string]readmodel.TodoAsk) {
 	b := &s.askTodos
 	b.Lock()
 	if !s.loadAskTodosLocked(ctx) {
@@ -68,7 +69,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 			continue
 		}
 		questions := s.askTodoQuestions(ctx, a)
-		ask := todoAsk{TodoDecisionAsk: a.Decision(questions), Questions: questions, SourceCheck: a.SourceCheck(t.ReopenedAt),
+		ask := readmodel.TodoAsk{TodoDecisionAsk: a.Decision(questions), Questions: questions, SourceCheck: a.SourceCheck(t.ReopenedAt),
 			AskConversation: string(a.SessionID)} // homes it in the asking conversation's Needs-you tray (#1617)
 		out[string(a.TodoID)] = ask
 	}

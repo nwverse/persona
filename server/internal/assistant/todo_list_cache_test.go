@@ -19,6 +19,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -152,9 +154,9 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 	target := env.create("Sign off the release")
 	rowPath := "/api/v1/todos/" + row.ID
 	listPath := "/api/v1/todos?closed_limit=50"
-	read := func() *listedTodo {
+	read := func() *readmodel.ListedTodo {
 		t.Helper()
-		var list todosList
+		var list readmodel.List
 		if err := json.Unmarshal(env.must(http.MethodGet, listPath, "").Body.Bytes(), &list); err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +226,7 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 	if before != env.s.revision.ListRevision() {
 		t.Fatal("canonical-state fixture unexpectedly advanced the in-process revision")
 	}
-	var current todosList
+	var current readmodel.List
 	if err := json.Unmarshal(env.must(http.MethodGet, listPath, "").Body.Bytes(), &current); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +252,7 @@ func TestTodoListResponseCacheRefreshesProjectRename(t *testing.T) {
 	env.must(http.MethodPost, "/api/v1/todos", `{"title":"Prepare the release","project":"release"}`)
 	read := func(wantLabel string, wantBuilds int) {
 		t.Helper()
-		var list todosList
+		var list readmodel.List
 		if err := json.Unmarshal(env.must(http.MethodGet, "/api/v1/todos?closed_limit=50", "").Body.Bytes(), &list); err != nil {
 			t.Fatal(err)
 		}
@@ -346,11 +348,11 @@ func TestTodoListResponseCacheSeparatesQueriesAndVisibility(t *testing.T) {
 				t.Fatalf("response crossed filter %s", query)
 			}
 		}
-		var first todoPage
+		var first readmodel.Page
 		if err := json.Unmarshal(read(roleFull, "?limit=1"), &first); err != nil || len(first.Todos) != 1 || first.NextCursor == "" {
 			t.Fatalf("first page is invalid: %+v %v", first, err)
 		}
-		var next todoPage
+		var next readmodel.Page
 		if err := json.Unmarshal(read(roleFull, "?limit=1&cursor="+url.QueryEscape(first.NextCursor)), &next); err != nil ||
 			len(next.Todos) != 1 || bytes.Equal(first.Todos[0], next.Todos[0]) {
 			t.Fatalf("cursor was ignored: %+v %v", next, err)
@@ -396,7 +398,7 @@ func TestTodoListResponseCacheExpiresAtProjectionBoundary(t *testing.T) {
 	env.must(http.MethodPut, "/api/v1/todos/"+row.ID+"/someday", string(body))
 	section := func() assistantwire.TodoListSection {
 		t.Helper()
-		var list todosList
+		var list readmodel.List
 		response := env.must(http.MethodGet, "/api/v1/todos", "")
 		if err := json.Unmarshal(response.Body.Bytes(), &list); err != nil || len(list.Todos) != 1 || list.Todos[0].View == nil {
 			t.Fatalf("invalid projection: %s %v", strings.TrimSpace(response.Body.String()), err)
@@ -430,7 +432,7 @@ func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
 	if before := read(); before != assistantwire.TodoListSectionWorking {
 		t.Fatalf("working run projected as %s", before)
 	}
-	key := todoListQuery{limit: todoPageLimitDefault}
+	key := todoListQuery{limit: todolist.PageLimitDefault}
 	entry := env.s.todoListResponses.replies.Entry(key)
 	if read() != assistantwire.TodoListSectionWorking || entry == nil || env.s.todoListResponses.replies.Entry(key) != entry {
 		t.Fatal("unchanged live run did not reuse the cached response")

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -51,7 +52,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 		const listPath = "/api/v1/tasks?limit=1"
 		open := createLegacyTask(t, e, "Current task")
 		legacyList := e.must(http.MethodGet, "/api/v1/todos?closed_limit=1", "")
-		var oldList todosList
+		var oldList readmodel.List
 		if err := json.Unmarshal(legacyList.Body.Bytes(), &oldList); err != nil || oldList.Board == nil {
 			t.Fatalf("legacy list did not carry its board: %v", err)
 		}
@@ -159,8 +160,8 @@ func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 		}
 		acceptancetest.PutAll(e.s.accept, asks)
 
-		legacy := decodeTaskReply[todosList](t, e.must(http.MethodGet, "/api/v1/todos", ""))
-		i := slices.IndexFunc(legacy.Todos, func(todo listedTodo) bool { return todo.ID == deferred.ID })
+		legacy := decodeTaskReply[readmodel.List](t, e.must(http.MethodGet, "/api/v1/todos", ""))
+		i := slices.IndexFunc(legacy.Todos, func(todo readmodel.ListedTodo) bool { return todo.ID == deferred.ID })
 		if i < 0 || legacy.Todos[i].View == nil || legacy.Todos[i].View.Section != assistantwire.TodoListSectionNeedsYou || legacy.Todos[i].View.Reason != assistantwire.TodoReasonCanWait {
 			t.Fatal("the deferred decision fixture did not project to Needs you with the Can wait reason")
 		}
@@ -303,7 +304,7 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 			const legacyPath = "/api/v1/todos"
 			const legacyRevisionPath = legacyPath + "/revision"
 			before := e.must(http.MethodGet, legacyPath, "")
-			legacy := decodeTaskReply[todosList](t, before)
+			legacy := decodeTaskReply[readmodel.List](t, before)
 			legacyViews := make(map[string]*assistantwire.TodoSummary, len(legacy.Todos))
 			for _, row := range legacy.Todos {
 				legacyViews[row.ID] = row.View
@@ -448,7 +449,7 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 	})
 	detail := decodeTaskReply[taskDetails](t, e.must(http.MethodGet, path, "")).Task
 	legacy := decodeTaskReply[struct{ Todo todobook.Todo }](t, e.must(http.MethodGet, "/api/v1/todos/"+task.ID, "")).Todo
-	list := decodeTaskReply[todosList](t, e.must(http.MethodGet, "/api/v1/todos", "")).Todos
+	list := decodeTaskReply[readmodel.List](t, e.must(http.MethodGet, "/api/v1/todos", "")).Todos
 	brief := (briefTodoPort{s: e.s}).OpenProgressTodos(t.Context())
 	if len(list) != 1 || len(brief) != 1 || detail.Stage != "merge" || legacy.Stage != detail.Stage ||
 		list[0].Stage != detail.Stage || brief[0].Stage != detail.Stage {
@@ -477,7 +478,7 @@ func TestCoreTaskReadsGateWaitsWithSavedOptOut(t *testing.T) {
 	legacyPath := "/api/v1/todos/" + subject.ID
 	before := e.must(http.MethodGet, legacyPath, "")
 	legacyList := e.must(http.MethodGet, "/api/v1/todos", "")
-	var legacy struct{ Todo listedTodo }
+	var legacy struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(before.Body.Bytes(), &legacy); err != nil || legacy.Todo.View == nil ||
 		legacy.Todo.Wait == nil || legacy.Todo.View.Phase != assistantwire.TodoPhaseWaiting {
 		t.Fatalf("expected the compatibility route to show the gate wait: %s (%v)", before.Body, err)
@@ -664,7 +665,7 @@ func TestCoreTaskReadsRetryIncompleteExtensionLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := e.doAs(roleExtension, http.MethodGet, "/api/v1/todos", "")
-	var oldList todosList
+	var oldList readmodel.List
 	if err := json.Unmarshal(legacy.Body.Bytes(), &oldList); legacy.Code != http.StatusOK || err != nil ||
 		!oldList.Partial || len(oldList.Todos) != 1 {
 		t.Fatalf("legacy extension partial list: %d %s (%v)", legacy.Code, legacy.Body, err)

@@ -13,10 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func (row listedTodo) decisionHidden() bool {
-	return row.DecisionLater != nil || (row.DecisionReview != nil && row.DecisionReview.DismissalID != "")
-}
-
 func (s *Service) changeDecisionLater(ctx context.Context, id string, in assistantwire.TodoDecisionLaterRequest, undo bool) (state assistantwire.TodoDecisionLater, changed bool, err error) {
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()

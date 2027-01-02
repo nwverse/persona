@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -284,7 +285,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	if detail.Code != http.StatusOK {
 		t.Fatalf("detail: %d %s", detail.Code, detail.Body)
 	}
-	item := todoListJSON[struct{ Todo listedTodo }](t, detail.Body.Bytes()).Todo
+	item := todoListJSON[struct{ Todo readmodel.ListedTodo }](t, detail.Body.Bytes()).Todo
 	if item.Notes != notes || item.Brief == nil || item.Brief.Request.Text != long || len(item.Brief.Log) == 0 ||
 		item.Brief.Result == nil || len(item.Lineage) != 2 || item.Supervision == nil || len(item.Supervision.Reviews) != 4 ||
 		len(item.Supervision.Criteria) == 0 || item.Supervision.AutoReview == nil || item.Supervision.Progress.Detail != long ||
@@ -404,9 +405,10 @@ func TestTodosListFieldsKeepsChecklistCounts(t *testing.T) {
 }
 
 func TestTodosListFieldsPageBudgetUsesProjectedBytes(t *testing.T) {
+	const budget = 3 << 20 // the documented row budget of a page
 	s := manyTodos(4)
 	for _, row := range s.book().TreeRows() {
-		bookEditRow(s, row.ID, func(t *todobook.Todo) { t.Notes = strings.Repeat("<", todoPageBudgetBytes/4) }) // JSON escaping makes even one full row oversized.
+		bookEditRow(s, row.ID, func(t *todobook.Todo) { t.Notes = strings.Repeat("<", budget/4) }) // JSON escaping makes even one full row oversized.
 	}
 	full, fullEnvelope := readTodoListJSON(t, s, "?limit=4")
 	if len(full) != 1 || string(fullEnvelope["oversized"]) != "true" {
@@ -418,12 +420,12 @@ func TestTodosListFieldsPageBudgetUsesProjectedBytes(t *testing.T) {
 	}
 
 	// Large fields that survive projection still count at their JSON-encoded size.
-	title := strings.Repeat("<", todoPageBudgetBytes/9)
+	title := strings.Repeat("<", budget/9)
 	for _, row := range s.book().TreeRows() {
 		bookEditRow(s, row.ID, func(t *todobook.Todo) { t.Title = title })
 	}
 	rows, envelope = readTodoListJSON(t, s, "?limit=4&fields=list")
-	if len(rows) != 1 || len(rows[0]) < 2<<20 || len(rows[0]) >= todoPageBudgetBytes || envelope["oversized"] != nil ||
+	if len(rows) != 1 || len(rows[0]) < 2<<20 || len(rows[0]) >= budget || envelope["oversized"] != nil ||
 		string(envelope["has_more"]) != "true" || envelope["next_cursor"] == nil {
 		t.Fatalf("projected page did not respect the encoded budget: %d rows, metadata %v", len(rows), envelope)
 	}
@@ -454,7 +456,7 @@ func TestTodosListFieldsKeepsExtensionScope(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", query, w.Code, w.Body)
 		}
-		out := todoListJSON[todosList](t, w.Body.Bytes())
+		out := todoListJSON[readmodel.List](t, w.Body.Bytes())
 		if out.Partial || len(out.Todos) != 1 || out.Todos[0].ID != shown {
 			t.Errorf("%s: the projected list must still hide a to-do whose brief log names a hidden conversation: %s", query, w.Body)
 		}

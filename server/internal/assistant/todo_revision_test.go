@@ -19,6 +19,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,7 +70,7 @@ func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
 			}
 			after := serve(s, "GET", "/api/v1/todos", "")
 			next := after.Header().Get(assistantwire.TodoRevisionHeader)
-			var list todosList
+			var list readmodel.List
 			if err := json.Unmarshal(after.Body.Bytes(), &list); after.Code != http.StatusOK || err != nil ||
 				list.Board == nil || next == "" || next == tag {
 				t.Fatalf("next list did not reflect the new SLA %dh: %d %s with revision %q", 36-hours, after.Code, after.Body, next)
@@ -118,7 +119,8 @@ func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 	}{
 		{"seen", http.MethodPut, "/api/v1/todos/todo_bench000001/seen", ""},
 		{"restored", http.MethodPut, "/api/v1/todos/todo_bench000002/restored", ""},
-		{"someday", http.MethodPut, "/api/v1/todos/todo_bench000003/someday", `{"until":"2027-01-01T00:00:00Z"}`},
+		{"someday", http.MethodPut, "/api/v1/todos/todo_bench000003/someday",
+			`{"until":"` + time.Now().UTC().AddDate(0, 0, 7).Format(time.RFC3339) + `"}`}, // ahead of whenever the test runs
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := readTodosRevision(s, "").Header().Get("ETag")
@@ -146,7 +148,7 @@ func TestTodosRevisionChangesWithV2SettingsWithoutRows(t *testing.T) {
 	full := func(t *testing.T) string {
 		t.Helper()
 		w := e.must(http.MethodGet, "/api/v1/todos", "")
-		var body todosList
+		var body readmodel.List
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body.Todos) != 0 || body.Board == nil {
 			t.Fatalf("full list: %s, %v", w.Body.String(), err)
 		}

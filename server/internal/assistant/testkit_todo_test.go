@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
@@ -1115,8 +1116,7 @@ func withDelayedWaitCAS(st Store) Store { return &delayedWaitTestStore{Store: st
 func copyReceiptFixtureTasks(first, second *Service) {
 	rows := map[string]*todobook.Todo{}
 	for id, todo := range todoRowsForTest(first) {
-		copy := copyTodoLocked(todo)
-		rows[id] = &copy
+		rows[id] = new(todobook.CopyTodo(todo))
 	}
 	active := todoActiveForTest(first)
 	restoreTodoInventoryForTest(second, rows, active, todoSpacesForTest(rows))
@@ -1583,7 +1583,7 @@ func rowAsks(t *testing.T, s *Service, id string) []string {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/todos/"+id, nil))
-	var out struct{ Todo listedTodo }
+	var out struct{ Todo readmodel.ListedTodo }
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Todo.View == nil {
 		t.Fatalf("GET /api/v1/todos/%s: %d %s", id, rec.Code, rec.Body)
 	}
@@ -2328,7 +2328,7 @@ const outcomeReply = "修好了：登录页在横屏时用了固定宽度。PR h
 // todoPageRows is a paginated answer decoded back into rows for assertions: the wire type keeps the rows as the
 // json.RawMessage the handler already encoded, and decoding them here keeps these assertions on the row values.
 type todoPageRows struct {
-	Todos          []listedTodo                      `json:"todos"`
+	Todos          []readmodel.ListedTodo            `json:"todos"`
 	Counts         assistantwire.TodoCounts          `json:"counts"`
 	SharedBlockers []assistantwire.TodoSharedBlocker `json:"shared_blockers,omitempty"`
 	assistantwire.TodoPageMetadata

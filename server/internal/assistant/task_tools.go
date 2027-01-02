@@ -88,7 +88,7 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 
 	result := assistantwire.TaskList{Tasks: make([]assistantwire.TaskSummary, 0, len(rows))}
 	for _, row := range rows {
-		summary := *row.taskSummary
+		summary := *row.TaskSummary
 		taskview.Count(&result.Counts, summary.Phase)
 		if page.Shows(summary.Phase, row.Title, row.Notes) {
 			result.Tasks = append(result.Tasks, summary)
@@ -189,8 +189,8 @@ func (s *Service) toolTaskUpdate(ctx context.Context, machine, self string, args
 // savedStatus is the owner-visible Tasks-row status ("Waiting · the deploy") the write reply reports directly.
 // Readback failure returns tododir.StatusUnavailable (one bounded read allowed), never an empty "not saved".
 func (s *Service) savedStatus(ctx context.Context, id string) string {
-	if t, _, found, err := s.viewedTodoRuns(ctx, id, false, false); err == nil && found && t.taskSummary != nil {
-		return inboxview.FormatTaskReceiptStatus(i18n.En, *t.taskSummary)
+	if t, _, found, err := s.viewedTodoRuns(ctx, id, false, false); err == nil && found && t.TaskSummary != nil {
+		return inboxview.FormatTaskReceiptStatus(i18n.En, *t.TaskSummary)
 	}
 	return tododir.StatusUnavailable
 }

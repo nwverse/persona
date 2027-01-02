@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -105,7 +106,7 @@ func (h taskRoutesHost) WriteRepositoriesError(w http.ResponseWriter, err error)
 func (s *Service) taskWritten(t todobook.Todo) assistantwire.TaskWritten {
 	return taskview.Written(s.taskManagerID(), (&todoview.Facts{
 		ID: t.ID, Title: t.Title, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError,
-		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt, Agents: projectionAgents(t.Agents),
+		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt, Agents: readmodel.Agents(t.Agents),
 		DueAt: t.DueAt, Priority: t.Priority, Project: t.Project, Quiet: t.Quiet, StateRevision: t.StateRevision, ExternalRun: t.ExternalRun,
 	}).WithSessions(true, s.nodeSession), t.Cancelled(), t.Notes)
 }

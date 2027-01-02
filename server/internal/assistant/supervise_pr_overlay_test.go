@@ -198,12 +198,12 @@ func TestSupervisePendingReviewNudgeTodosV2(t *testing.T) {
 
 	projectAt := func(at time.Time) (assistantwire.TodoSummary, assistantwire.TodoCounts) {
 		t.Helper()
-		list, err := s.listedTodos(ctx, false)
+		list, err := listTodosForTest(ctx, s, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := s.todoProjectionOf(ctx, list, at)
-		return p.byID()[todo.ID], p.counts()
+		p := projectTodosForTest(ctx, s, list, at)
+		return p.ByID()[todo.ID], p.Counts()
 	}
 
 	// < 2h: stays in working, no nudge yet.

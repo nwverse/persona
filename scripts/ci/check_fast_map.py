@@ -404,7 +404,7 @@ TABLE = (
     (
         (("spec/fixtures/todo-detail/*", "spec/fixtures/todo-layout/*", "spec/fixtures/todo-view/README.md",
           "spec/fixtures/agent-names/*", "schema/wire/todo-view.schema.json",
-          "server/internal/assistant/task/book/todos.go", "server/internal/assistant/todo_ask.go",
+          "server/internal/assistant/task/book/todos.go", "server/internal/assistant/todo/readmodel/rows.go",
           "scripts/test/test_wire_schema.py", "scripts/test/test_extension_schema.py"), ("scripts/test/test_todo_fixtures.py",)),
     ),
     # The counts surface table (#11900): its guard reads the table, its README, the needs-you cases its replays report

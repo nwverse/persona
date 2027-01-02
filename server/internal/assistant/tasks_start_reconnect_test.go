@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -49,9 +50,9 @@ func TestPlannedStartReconnectWaitsAndDispatchesOnce(t *testing.T) {
 			if todo.DoneAt != nil || todo.StartError != "" || q == nil || q.Key != reconnectStartQueue || q.Claimed {
 				t.Fatalf("offline task not waiting: todo=%+v queue=%+v", todo, q)
 			}
-			view := s.todoProjectionOf(ctx, []listedTodo{{Todo: todo}}, time.Now())
-			if view.err != nil || view.views[0].Section != assistantwire.TodoListSectionWaiting ||
-				view.waits[0] == nil || view.waits[0].Reason != q.Reason {
+			view := projectTodosForTest(ctx, s, []readmodel.ListedTodo{{Todo: todo}}, time.Now())
+			if view.Err != nil || view.Views[0].Section != assistantwire.TodoListSectionWaiting ||
+				view.Waits[0] == nil || view.Waits[0].Reason != q.Reason {
 				t.Fatalf("waiting projection: %+v", view)
 			}
 			if action == "cancel" {

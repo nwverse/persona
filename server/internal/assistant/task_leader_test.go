@@ -1643,7 +1643,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 	// goroutines already read them).
 	rows := make(map[string]*todobook.Todo, len(todoRowsForTest(s)))
 	for id, row := range todoRowsForTest(s) {
-		cloned := copyTodoLocked(row)
+		cloned := todobook.CopyTodo(row)
 		rows[id] = &cloned
 	}
 	replaceTodoRowsForTest(restarted, rows)

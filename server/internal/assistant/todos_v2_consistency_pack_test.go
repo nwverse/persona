@@ -64,7 +64,7 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	}
 
 	// Verify single-source-of-truth parity with buildTodoBoardProjection for explicitMove.
-	listed, err := e.s.listedTodos(ctx, false)
+	listed, err := listTodosForTest(ctx, e.s, false)
 	if err != nil {
 		t.Fatal(err)
 	}

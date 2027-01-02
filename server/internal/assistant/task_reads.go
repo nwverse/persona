@@ -4,28 +4,18 @@ import (
 	"cmp"
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
-
-type taskReadProjection struct {
-	historical   bool
-	summary      assistantwire.TaskSummary
-	view         assistantwire.TodoSummary
-	wait         *assistantwire.TodoWait
-	nextChangeAt time.Time
-	fingerprint  [32]byte
-	listed, own  bool // in this list; a concern or a question of the owner's, which a list without owner rows may leave out
-}
 
 func (s *Service) taskReadRoutes() {
 	routes.Register(s.handle, s.tasksKernelEnabled, s.readTaskList, s.readTaskRevision, s.readTaskDetail, s.readTaskTimeline, s.todoRoundsHandler, s.todoImageHandler(writeTaskNotFound), s.taskItemWindow)
@@ -41,12 +31,12 @@ func (s *Service) taskManagerID() assistantwire.TaskManagerID {
 	return assistantwire.TaskManagerID(cmp.Or(s.id, assistantwire.AssistantID))
 }
 
-func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, needHistorical bool) ([]listedTodo, todoProjection, error) {
-	rows, err := todolist.RunPhaseRows(ctx, telemetry.ListTasks, telemetry.PhaseCollect, func(ctx context.Context) ([]listedTodo, error) {
-		return s.collectTodoReadRows(ctx, false, false, nil, cfg.Zone.Location())
+func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, needHistorical bool) ([]readmodel.ListedTodo, readmodel.TodoProjection, error) {
+	rows, err := todolist.RunPhaseRows(ctx, telemetry.ListTasks, telemetry.PhaseCollect, func(ctx context.Context) ([]readmodel.ListedTodo, error) {
+		return s.todoReads().Collect(ctx, false, false, nil, cfg.Zone.Location())
 	})
 	if err != nil {
-		return nil, todoProjection{}, err
+		return nil, readmodel.TodoProjection{}, err
 	}
 	pctx, endProject := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseProject)
 	directions := s.todoDirectionLabels(pctx, cfg)
@@ -54,25 +44,25 @@ func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings, need
 	s.observeTodoDirectionAliases(ctx, rows)
 	s.populateTodoEffectiveDirections(rows, directions)
 	now := s.viewBook.Now()
-	p := s.projectTodoReads(pctx, rows, now, s.todoSupersededFor(rows, now), cfg, false, false)
+	p := s.todoReads().Project(pctx, rows, now, s.todoReadRequest(pctx, cfg), s.todoSupersededFor(rows, now), false, false)
 	endProject(len(rows))
-	if p.err != nil {
-		return nil, todoProjection{}, p.err
+	if p.Err != nil {
+		return nil, readmodel.TodoProjection{}, p.Err
 	}
-	applyTodoProjection(rows, p)
+	p.Apply(rows)
 	if needHistorical {
-		p.historicalEvidence = historicalRows(rows)
+		p.HistoricalEvidence = readmodel.HistoricalRows(rows)
 	}
 	tasks := rows[:0]
 	for i, row := range rows {
-		if p.tasks[i].listed {
+		if p.Tasks[i].Listed {
 			tasks = append(tasks, row)
 		}
 	}
 	return tasks, p, nil
 }
 
-func taskConversationFields(row listedTodo) (string, string, string, string, string, string, string) {
+func taskConversationFields(row readmodel.ListedTodo) (string, string, string, string, string, string, string) {
 	return row.ID, row.Origin, row.ConversationID, todobook.SupervisorOf(row.Todo), row.DirectionID, row.EffectiveDirectionID, row.PartOf
 }
 
@@ -102,7 +92,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 				return routes.ListSnapshot{}, err
 			}
 		} else {
-			if s.todoViewsSeen(gen, writes, p, nil, moves) {
+			if s.todoReads().ListSeen(s, gen, writes, moves, p) {
 				s.viewBook.Differ(s)
 			}
 			var cacheable bool
@@ -113,26 +103,26 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		hasCold := s.book().ColdInventory()
-		shown, cardCtx := taskview.ShownTo(ext, rows, func(row listedTodo) string { return row.ID }), context.WithoutCancel(ctx)
+		shown, cardCtx := taskview.ShownTo(ext, rows, func(row readmodel.ListedTodo) string { return row.ID }), context.WithoutCancel(ctx)
 		var links briefLinks
 		if page.Planning() {
-			links = s.briefLinksWith(p.historicalEvidence) // Only lineage needs the links. Brief criteria must not change summary progress.
+			links = s.briefLinksWith(p.HistoricalEvidence) // Only lineage needs the links. Brief criteria must not change summary progress.
 		}
 		var related map[string]bool
 		if conversation := page.RelatedConversationID(); conversation != "" {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
 		}
 		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, full, full && page.Cards(),
-			func(row listedTodo) bool { return related == nil || related[row.ID] },
-			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
-				task := *row.taskSummary
+			func(row readmodel.ListedTodo) bool { return related == nil || related[row.ID] },
+			func(row readmodel.ListedTodo) (assistantwire.TaskSummary, string, string) {
+				task := *row.TaskSummary
 				if page.Planning() {
-					p := taskview.Planning(row.Notes, row.planningAfter, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
+					p := taskview.Planning(row.Notes, row.PlanningAfter, row.PrerequisiteBlockers, row.RequireAcceptedAfter)
 					var ch, cid string
 					if row.Thread != nil {
 						ch, cid = row.Thread.Channel, row.Thread.ChatID
 					}
-					taskview.SetPlanningMetadata(p, !row.blockerReadFailed, row.StartError, row.Stage, row.StageKind, row.PRURL, row.DueDate, ch, cid)
+					taskview.SetPlanningMetadata(p, !row.BlockerReadFailed, row.StartError, row.Stage, row.StageKind, row.PRURL, row.DueDate, ch, cid)
 					for _, a := range row.Agents {
 						p.Agents = append(p.Agents, taskview.PlanningAgent(a.MachineID, a.SessionID, a.Title, a.Cwd, a.LinkedAt, a.ReleasedAt, a.DismissedAt, a.StartError))
 					}
@@ -143,7 +133,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 				}
 				return shown(task), row.Title, row.Notes
 			}, taskview.Count,
-			func(row listedTodo) (any, any) { return s.waitingCard(cardCtx, row) },
+			func(row readmodel.ListedTodo) (any, any) { return s.waitingCard(cardCtx, row) },
 		), nil
 	}
 	s.todoListResponses.taskValidators.ServeTaskList(ctx, w, r, page, full, i18n.From(ctx), &s.todoListResponses.tasks, source,
@@ -160,13 +150,13 @@ func (s *Service) currentTaskRevision(ctx context.Context, cfg Settings, moves u
 	return taskview.RevisionSorted(s.revision.Instance(), writes, todoRevisionPrefsOf(cfg), stale, s.todoDirectionLabels(ctx, cfg), views)
 }
 
-func (s *Service) taskListRevision(ctx context.Context, cfg Settings, p todoProjection, writes, moves uint64) (string, bool) {
-	if p.taskListErr != nil {
+func (s *Service) taskListRevision(ctx context.Context, cfg Settings, p readmodel.TodoProjection, writes, moves uint64) (string, bool) {
+	if p.TaskListErr != nil {
 		return "", false
 	}
-	views := taskview.CollectFingerprints(len(p.tasks), func(i int) (bool, [32]byte, assistantwire.TaskSummary) {
-		return p.tasks[i].listed || p.tasks[i].own, p.tasks[i].fingerprint, p.tasks[i].summary // as todoViewsSeen: the lists with and without owner rows have one revision
-	}, p.historical)
+	views := taskview.CollectFingerprints(len(p.Tasks), func(i int) (bool, [32]byte, assistantwire.TaskSummary) {
+		return p.Tasks[i].Listed || p.Tasks[i].Own, p.Tasks[i].Fingerprint, p.Tasks[i].Summary // as readmodel.ListSeen: the lists with and without owner rows have one revision
+	}, p.Historical)
 	tag := taskview.Revision(s.revision.Instance(), writes, todoRevisionPrefsOf(cfg), false, s.todoDirectionLabels(ctx, cfg), views)
 	return tag, writes == s.revision.Writes() && tag == s.currentTaskRevision(ctx, cfg, moves) && writes == s.revision.Writes()
 }

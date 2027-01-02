@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -241,11 +242,11 @@ func (s *Service) batchDecisionErrText(ctx context.Context, err error) string {
 
 type pendingDecisionEntry struct {
 	todo     todobook.Todo
-	ask      todoAsk
+	ask      readmodel.TodoAsk
 	blockers []db.TodoBlockerRow
 }
 
-func batchDecisionCandidate(todo todobook.Todo, ask *todoAsk) bool {
+func batchDecisionCandidate(todo todobook.Todo, ask *readmodel.TodoAsk) bool {
 	// A blocked round (#25490) waits for its own answer to be sent again, not for a pick among its options.
 	return todo.DoneAt == nil && ask != nil && ask.Outcome == acceptance.OutcomeDecide && len(ask.Questions) == 0 && ask.Delivery == "" &&
 		slices.ContainsFunc(ask.Options, func(o todobook.DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })

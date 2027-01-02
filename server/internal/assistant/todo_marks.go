@@ -9,6 +9,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -100,7 +101,7 @@ func (s *Service) todoMarkRoutes() {
 		return lifecycleapi.ServeTaskMark(s.markAllowed,
 			func(id string) bool {
 				current, ok := s.book().Now(id)
-				return ok && taskapp.ClassifyTodo(todobook.RowFromTodo(current), false, workspaceHasTaskWork(current, false)).HasTask()
+				return ok && taskapp.ClassifyTodo(todobook.RowFromTodo(current), false, readmodel.HasTaskWork(current, false)).HasTask()
 			},
 			func(ctx context.Context, id string) (assistantwire.TaskWritten, error) {
 				t, err := mutate(ctx, id)

@@ -2262,18 +2262,25 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   tests drive the real `Service` and `entities.session_links`.
   The `entitylinks/entitylinkstest` test kit checks the same visible resources, links and revision through the
   service and the component's routes on a `platformtest.FakeBase`. It needs no production test hook.
+- **The to-dos' read model** is `assistant/todo/readmodel`: the listed row, its hydration, readiness, view, Core summary
+  and board section, the page and field representations, the read revision (`tr1`), the recheck's commit and the
+  timeline's inputs. A `readmodel.Reader` holds the to-do book, the view book and the write revision it is given and no
+  state of its own, so the root makes one at each read (`todoReads`, `todo_projection.go`) and the `Service` gains no
+  field. Its `Host` has 18 methods and answers facts, never a service or a store. The root keeps the routes, who may
+  read a row, the settings a read is made under (`todoReadRequest`), direction ownership, the kept answers and the
+  pushes. A read never asks its `Host` with the to-do book's or the view book's lock held, and a projection is worked
+  out before it is committed to the view book.
 - **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
   the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
   a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
   codemod (`server/scripts/assistant_extract/workspace.map` has the replay command, which runs only after the two
   commits that prepared the root's side, and the hand edits). It uses no `Service` member and holds no state, so it is a
   package of functions with no `Host`: it reads a listed to-do through `workspace.Row` and `workspace.DirectionRow`,
-  which the root's listed rows answer in `todo_board_rows.go` (the section from `classifyBoardSection`, the owner from
-  the direction tree's `taskOwner`), and the names the rest of the root calls it by stay as one-line root functions, so
-  the files of #19908's lane compile unchanged. The rest of the board's root code stays: the section of a listed to-do,
+  which the listed rows answer in `assistant/todo/readmodel` (`board.go`) and the root's `todo_board_rows.go` (the owner
+  from the direction tree's `taskOwner`). The rest of the board's root code stays:
   the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
   view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
-  root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
+  board tests that go through a route stay in the root; the package's own tests run on fake rows.
   Its read views joined it in the second part of step 2: a to-do's causal trace (the legacy `/trace` route) and journey
   with the adaptive visual's route, and the merge train's queue view with its route. `todo_causal_trace.go` and
   `todo_mergetrain_wiring.go` moved with the codemod (`server/scripts/assistant_extract/taskworkspace.map` has the

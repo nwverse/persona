@@ -16,14 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func readTodoBoardForTest(t *testing.T, e *todoEnv) todosList {
+func readTodoBoardForTest(t *testing.T, e *todoEnv) readmodel.List {
 	t.Helper()
-	var list todosList
+	var list readmodel.List
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}

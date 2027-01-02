@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -122,20 +124,21 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	}
 
 	// Verify open count matches board projection OpenTotal.
-	listed, err := e.s.listedTodos(ctx, false)
+	listed, err := listTodosForTest(ctx, e.s, false)
 	if err != nil {
 		t.Fatalf("listedTodos: %v", err)
 	}
-	p := e.s.viewed(ctx, listed, now)
+	p := projectTodosForTest(ctx, e.s, listed, now)
 	directions := e.s.todoDirectionLabels(ctx, e.s.settings(ctx))
 	e.s.populateTodoEffectiveDirections(listed, directions)
-	board := buildTodoBoardProjectionWithOptions(listed, directions, true, p.counts())
+	counts := p.Counts()
+	board := workspace.Project(readmodel.BoardRows(listed), directions, true, false, &counts)
 	treeOpen := leadDir.Counts.NeedsYou + leadDir.Counts.Working + leadDir.Counts.Review + leadDir.Counts.Stuck + leadDir.Counts.Waiting + leadDir.Counts.Planned
 	if treeOpen != board.Counts.OpenTotal {
 		t.Fatalf("direction tree open count (%d) != board projection OpenTotal (%d)", treeOpen, board.Counts.OpenTotal)
 	}
-	if leadDir.Counts.NeedsYou != p.counts().NeedsYou {
-		t.Fatalf("direction tree needs_you (%d) != projection counts.NeedsYou (%d)", leadDir.Counts.NeedsYou, p.counts().NeedsYou)
+	if leadDir.Counts.NeedsYou != p.Counts().NeedsYou {
+		t.Fatalf("direction tree needs_you (%d) != projection counts.NeedsYou (%d)", leadDir.Counts.NeedsYou, p.Counts().NeedsYou)
 	}
 }
 
@@ -232,7 +235,7 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 		DoneAt: &oldFailedAt, StartError: "offline", SomedayUntil: &somedayUntil,
 	}
 	failedList := []todobook.Todo{supFailed, supersededFailed, somedayFailed}
-	allListed := []listedTodo{
+	allListed := []readmodel.ListedTodo{
 		{Todo: supFailed},
 		{Todo: supersededFailed},
 		{Todo: finishedReplacement},
@@ -273,8 +276,8 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 	}
 
 	// Can-wait decisions are visible before and after their urgency SLA.
-	canWaitFresh := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}}
-	canWaitAged := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}}
+	canWaitFresh := &readmodel.TodoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}}
+	canWaitAged := &readmodel.TodoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}}
 	plainTodo := todobook.Todo{ID: "todo_cw", Title: "Can wait task", CreatedAt: now.Add(-40 * time.Hour), UpdatedAt: now.Add(-6 * time.Hour)}
 	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=true can_wait within 24h SLA must be visible as %q", ruleOwnerDecides)
@@ -324,30 +327,6 @@ func TestTodosV2TasksSnapshotUsesProjectedCanWait(t *testing.T) {
 		if len(order) != 2 || order[0] != "todo_escalated" {
 			t.Errorf("snapshot v2=%v task order = %v", v2, order)
 		}
-	}
-}
-
-func TestTodosV2ChildSummaryExcludesSomedayAndDeferredAttention(t *testing.T) {
-	items := []listedTodo{
-		{Todo: todobook.Todo{ID: "parent"}},
-		{Todo: todobook.Todo{ID: "immediate", PartOf: "parent"}},
-		{Todo: todobook.Todo{ID: "quiet", PartOf: "parent", Quiet: true}},
-		{Todo: todobook.Todo{ID: "deferred", PartOf: "parent"}},
-		{Todo: todobook.Todo{ID: "someday", PartOf: "parent"}},
-		{Todo: todobook.Todo{ID: "closed", PartOf: "parent"}},
-	}
-	views := []assistantwire.TodoSummary{
-		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
-		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
-		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
-		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionCanWait, CanWait: true},
-		{Phase: assistantwire.TodoPhaseSomeday, Section: assistantwire.TodoListSectionSomeday},
-		{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished},
-	}
-	populateTodoChildSummaries(items, views)
-	want := assistantwire.TodoChildSummary{Total: 5, Open: 3, NeedsYou: 1, Done: 1}
-	if got := items[0].ChildSummary; got == nil || *got != want {
-		t.Fatalf("child_summary = %+v, want %+v", got, want)
 	}
 }
 
@@ -422,13 +401,13 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 		MachineID: "mac1", SessionID: "sess_work", State: proto.StateWorking, UpdatedAt: now.Add(-5 * time.Minute),
 	}}
 
-	list, err := s.listedTodos(ctx, false)
+	list, err := listTodosForTest(ctx, s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = s.viewed(ctx, list, now)
+	_ = projectTodosForTest(ctx, s, list, now)
 
-	byID := map[string]listedTodo{}
+	byID := map[string]readmodel.ListedTodo{}
 	for _, item := range list {
 		byID[item.ID] = item
 	}
@@ -483,11 +462,11 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 		t.DoneBy = db.DoneByReview
 	})
 
-	list2, err := s.listedTodos(ctx, false)
+	list2, err := listTodosForTest(ctx, s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = s.viewed(ctx, list2, now)
+	_ = projectTodosForTest(ctx, s, list2, now)
 	for _, item := range list2 {
 		if item.ID == allDoneParent.ID {
 			if item.DoneAt != nil {

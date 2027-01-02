@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -88,8 +89,8 @@ func TestPipelineConsistencyBatchSettlement(t *testing.T) {
 	require(t, err == nil, "%v", err)
 	h := rolePipelineStoreHost{s}
 	h.DropCached(todo.ID)
-	list := []listedTodo{{Todo: todo}}
-	s.hydrateTodoRolePipelines(t.Context(), list)
+	list := []readmodel.ListedTodo{{Todo: todo}}
+	projectTodosForTest(t.Context(), s, list, s.viewBook.Now())
 	latest := h.Cached(todo.ID)
 	got := list[0].RolePipeline
 	require(t, latest.State == assistantwire.RolePipelineNeedsUser && got != nil && got.State == latest.State && int64(got.Revision) == latest.Revision, "projected %+v after settlement to %s at %d", got, latest.State, latest.Revision)

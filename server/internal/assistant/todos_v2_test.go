@@ -932,11 +932,11 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 
 	// After the ordinary PR freshness window, the bound gate still holds both a list read and a view recheck.
 	later := now.Add(2 * time.Hour)
-	list, err := s.listedTodos(t.Context(), false)
+	list, err := listTodosForTest(t.Context(), s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	full := s.todoProjectionOf(t.Context(), list, later)
+	full := projectTodosForTest(t.Context(), s, list, later)
 	recheck, err := s.todoViewsOf(t.Context(), map[string]bool{blockedID: true}, later)
 	if err != nil {
 		t.Fatal(err)
@@ -945,13 +945,13 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 		if row.ID != blockedID {
 			continue
 		}
-		wait := full.waits[i]
+		wait := full.Waits[i]
 		if wait == nil || wait.URL != wantBlocked.BlockingPr ||
 			!reflect.DeepEqual(wait.PrBlockers, []assistantwire.TodoWaitPRBlocker{assistantwire.TodoWaitPRBlockerChecksFailing}) {
 			t.Fatalf("bound gate did not keep its structured waiting evidence: %+v", wait)
 		}
-		if len(recheck.waits) != 1 || !reflect.DeepEqual(recheck.waits[0], wait) ||
-			projection.ClassOf(recheck.views[0]) != projection.ClassOf(full.views[i]) {
+		if len(recheck.Waits) != 1 || !reflect.DeepEqual(recheck.Waits[0], wait) ||
+			projection.ClassOf(recheck.Views[0]) != projection.ClassOf(full.Views[i]) {
 			t.Fatalf("recheck diverged from the bound gate in the list: %+v", recheck)
 		}
 	}
@@ -1065,7 +1065,7 @@ func TestTodosV2RepoGateUnlinkedTargetNeedsExplicitPR(t *testing.T) {
 		t.Fatalf("got %d todos, want 1", len(payload.Todos))
 	}
 	want := &assistantwire.RepoGate{
-		State: repoGateMissingPR, TargetCount: 2, ReadyCount: 0, ReferenceCount: 0, Reason: "missing_pr",
+		State: assistantwire.TodoRepoGateStateMissingPr, TargetCount: 2, ReadyCount: 0, ReferenceCount: 0, Reason: "missing_pr",
 	}
 	if !reflect.DeepEqual(payload.Todos[0].RepoGate, want) {
 		t.Fatalf("repo_gate = %+v, want %+v", payload.Todos[0].RepoGate, want)
@@ -1084,7 +1084,7 @@ func TestTodosV2RepoGateUnlinkedTargetNeedsExplicitPR(t *testing.T) {
 	if err := json.Unmarshal(get.Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
-	if detail.Todo.RepoGate["state"] != string(repoGateMissingPR) || detail.Todo.RepoGate["target_count"] != float64(2) ||
+	if detail.Todo.RepoGate["state"] != string(assistantwire.TodoRepoGateStateMissingPr) || detail.Todo.RepoGate["target_count"] != float64(2) ||
 		detail.Todo.RepoGate["blocking_repo"] != nil || detail.Todo.RepoGate["blocking_pr"] != nil ||
 		detail.Todo.View.Section != assistantwire.TodoListSectionTodo || detail.Todo.Wait != nil {
 		t.Fatalf("bound to-do without delivery should stay in Todo with a pending gate: %+v", detail.Todo)

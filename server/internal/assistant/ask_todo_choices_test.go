@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ import (
 // wire fields (ask_conversation, #1617) are asserted without a parallel anonymous shape.
 type expiredQuestionView struct {
 	todobook.Todo
-	Ask *todoAsk `json:"ask"`
+	Ask *readmodel.TodoAsk `json:"ask"`
 }
 
 func expiredQuestionPayload(e *askTodoEnv, id string) expiredQuestionView {

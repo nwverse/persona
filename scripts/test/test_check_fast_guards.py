@@ -195,7 +195,7 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
         for path in ("spec/fixtures/todo-detail/x.json", "spec/fixtures/todo-layout/README.md",
                      "spec/fixtures/todo-view/README.md", "spec/fixtures/agent-names/names.json",
                      "schema/wire/todo-view.schema.json",
-                     "server/internal/assistant/task/book/todos.go", "server/internal/assistant/todo_ask.go",
+                     "server/internal/assistant/task/book/todos.go", "server/internal/assistant/todo/readmodel/rows.go",
                      "scripts/test/test_wire_schema.py", "scripts/test/test_extension_schema.py"):
             with self.subTest(path=path):
                 self.write(path, "# changed\n")

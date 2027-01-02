@@ -379,7 +379,7 @@ func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {
 			other.SessionID = "mech-agent-2"
 			tc.setup(&todo, &c, &other, now)
 			f.setSessions("box", c, other)
-			copy := copyTodoLocked(&todo)
+			copy := todobook.CopyTodo(&todo)
 			bookEditRow(s, todo.ID, func(task *todobook.Todo) { *task = copy })
 			g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)

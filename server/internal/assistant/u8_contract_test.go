@@ -17,6 +17,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection/needsyoutest"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -27,7 +28,7 @@ import (
 // expected documents, the assertions and the random properties are in todo/projection/needsyoutest; the counts view's own
 // tests are in traytell and fleetcount/fleetcountadapt. What is left here needs the inside of the package:
 //
-//   - u8Read: the contract compares todoProjectionOf's facts and waits, which no route answers, with the direction tree
+//   - u8Read: the contract compares the projection's facts and waits, which no route answers, with the direction tree
 //     at the same instant;
 //   - the seeds: whether a pending card is held by a supervisor or handed over (Delegating) is decided by the Service's
 //     card routing, so a test outside cannot set it. The other seeds go into the same Service's books beside it;
@@ -379,16 +380,16 @@ func u8AddTask(t *testing.T, e *todoEventEnv, spec needsyoutest.TaskSpec, now, r
 // u8Read reads the to-do projection and the direction tree at now, the surfaces the contract compares.
 func u8Read(e *todoEventEnv, now time.Time) (needsyoutest.Reading, error) {
 	ctx := context.Background()
-	list, err := e.s.listedTodos(ctx, false)
+	list, err := listTodosForTest(ctx, e.s, false)
 	if err != nil {
 		return needsyoutest.Reading{}, fmt.Errorf("listedTodos: %w", err)
 	}
-	p := e.s.todoProjectionOf(ctx, list, now)
-	if p.err != nil {
-		return needsyoutest.Reading{}, fmt.Errorf("todoProjectionOf: %w", p.err)
+	p := projectTodosForTest(ctx, e.s, list, now)
+	if p.Err != nil {
+		return needsyoutest.Reading{}, fmt.Errorf("projection: %w", p.Err)
 	}
-	r := needsyoutest.Reading{Now: now, Facts: p.facts, Views: p.views, Waits: p.waits, Counts: p.counts()}
-	r.Pipelines = needsyoutest.Pipelines(p.facts, func(i int) *assistantwire.RolePipelineSummary { return p.tasks[i].summary.RolePipeline })
+	r := needsyoutest.Reading{Now: now, Facts: p.Facts, Views: p.Views, Waits: p.Waits, Counts: p.Counts()}
+	r.Pipelines = needsyoutest.Pipelines(p.Facts, func(i int) *assistantwire.RolePipelineSummary { return p.Tasks[i].Summary.RolePipeline })
 	for _, d := range e.s.directionTree(ctx, now).Directions {
 		g := needsyoutest.TreeGroup{ID: d.ID, NeedsYou: d.Counts.NeedsYou, CanWait: d.Counts.CanWait}
 		g.Tasks = needsyoutest.TreeTasks(d.Tasks, func(tk treeTask) string { return tk.ID }, func(tk treeTask) string { return tk.State })
@@ -507,7 +508,7 @@ func TestU8ServiceCountsWriteFence(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	gen := s.viewBook.Gen()
 	writes := s.revision.Writes()
-	s.todosCountedWith(gen, writes, assistantwire.TodoCounts{NeedsYou: 2}, todoProjection{}, nil, now)
+	s.todosCountedWith(gen, writes, assistantwire.TodoCounts{NeedsYou: 2}, readmodel.TodoProjection{}, nil, now)
 	kept, ok := u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 2 {
 		t.Fatalf("kept after first count = %+v (%v), want NeedsYou=2", kept, ok)
@@ -516,19 +517,19 @@ func TestU8ServiceCountsWriteFence(t *testing.T) {
 	// counts even though its generation is higher.
 	s.revision.Changed()
 	newerWrites := s.revision.Writes()
-	s.todosCountedWith(gen+1, writes, assistantwire.TodoCounts{NeedsYou: 9}, todoProjection{}, nil, now)
+	s.todosCountedWith(gen+1, writes, assistantwire.TodoCounts{NeedsYou: 9}, readmodel.TodoProjection{}, nil, now)
 	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 2 {
 		t.Fatalf("stale write revision overwrote newer counts: kept=%+v (%v), want NeedsYou=2", kept, ok)
 	}
 	// The current revision and a newer generation is accepted.
-	s.todosCountedWith(gen+1, newerWrites, assistantwire.TodoCounts{NeedsYou: 3}, todoProjection{}, nil, now)
+	s.todosCountedWith(gen+1, newerWrites, assistantwire.TodoCounts{NeedsYou: 3}, readmodel.TodoProjection{}, nil, now)
 	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 3 {
 		t.Fatalf("fresh write revision was rejected: kept=%+v (%v), want NeedsYou=3", kept, ok)
 	}
 	// The same fence refuses a stale generation even at the current revision.
-	s.todosCountedWith(gen, newerWrites, assistantwire.TodoCounts{NeedsYou: 8}, todoProjection{}, nil, now)
+	s.todosCountedWith(gen, newerWrites, assistantwire.TodoCounts{NeedsYou: 8}, readmodel.TodoProjection{}, nil, now)
 	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 3 {
 		t.Fatalf("stale generation overwrote newer counts: kept=%+v (%v), want NeedsYou=3", kept, ok)
@@ -560,31 +561,31 @@ func TestU8HeldOnlySessionProjectsAsWorking(t *testing.T) {
 	if !held[[2]string{"mac", "s-held-only"}] {
 		t.Fatalf("heldOnlySessions = %v, want mac/s-held-only held", held)
 	}
-	list, err := e.s.listedTodos(ctx, false)
+	list, err := listTodosForTest(ctx, e.s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := e.s.todoProjectionOf(ctx, list, now)
-	if p.err != nil {
-		t.Fatal(p.err)
+	p := projectTodosForTest(ctx, e.s, list, now)
+	if p.Err != nil {
+		t.Fatal(p.Err)
 	}
 	idx := -1
-	for i := range p.facts {
-		if p.facts[i].ID == id {
+	for i := range p.Facts {
+		if p.Facts[i].ID == id {
 			idx = i
 		}
 	}
 	if idx < 0 {
 		t.Fatal("held-only task missing from projection")
 	}
-	view := p.views[idx]
+	view := p.Views[idx]
 	if view.Phase != assistantwire.TodoPhaseWorking || view.Section != assistantwire.TodoListSectionWorking || view.Reason != assistantwire.TodoReasonPersonaWorking {
 		t.Errorf("held-only view = %s/%s/%s, want working/working/persona_working", view.Phase, view.Section, view.Reason)
 	}
-	if counts := p.counts(); counts.NeedsYou != 0 || counts.InProgress != 1 {
+	if counts := p.Counts(); counts.NeedsYou != 0 || counts.InProgress != 1 {
 		t.Errorf("held-only counts = %+v, want NeedsYou=0 InProgress=1", counts)
 	}
-	core := taskview.SummaryAt(assistantwire.TaskManagerID("assistant"), &p.facts[idx], view, p.waits[idx], false, now)
+	core := taskview.SummaryAt(assistantwire.TaskManagerID("assistant"), &p.Facts[idx], view, p.Waits[idx], false, now)
 	if core.Phase != assistantwire.CoreTaskPhaseWorking {
 		t.Errorf("held-only Core phase = %s, want working", core.Phase)
 	}

@@ -12,13 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The ask a to-do waits on, on the to-do itself (#2056, docs/assistant/todos.md "Waiting for the owner"): the apps list
@@ -28,75 +27,12 @@ import (
 // task's conclusion (conclusion.go). A decision that recommends an option is also pushed with that option, and the
 // push's OK takes it the same way (pushDecision).
 
-// todoAsk is a to-do's open ask, as GET /api/v1/todos carries it: the verdict line in the words of its Lark card; outcome a
-// conclusion's verdict (done, cannot or decide; none for a deployed task's "Please verify"); recommend a decision's
-// recommended option, which OK takes; asked_at the round, which the accept route takes; risk how risky answering it is
-// (askRisk), which the view's decision reads; link the direct evidence/PR/MR URL when present and not merely the
-// to-do's own /todos/<id> page.
-//
-// A decision also carries what makes it answerable where it is listed (#3804, decision.go): question, what is to be
-// decided, in one text for older clients, and the same apart: headline (one sentence), detail (the rest) and
-// follow_up_preview (what an option sends, #23229); why_owner, why only the owner can decide; options, the recommended
-// first, each with what it leads to; cost_of_waiting; from and stands, where the task came from and where it stands, as
-// the hub knows them, and background, both in one line in the request's language; deadline, and default: "taken" when
-// the recommendation is taken at the deadline, "never" when it never is; responses, the fixed answers the accept route
-// takes besides an option. A decision from before #3804 has none of them.
-type todoAsk struct {
-	Depth string `json:"depth,omitempty"`
-	assistantwire.TodoDecisionAsk
-	SourceCheck assistantwire.DecisionCheck `json:"-"`
-	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
-	Questions []proto.Question `json:"questions,omitempty"`
-	// AskConversation is the session whose ask_user card expired into this todo (#1617): the ask record's
-	// SessionID. It homes the question in that conversation's Needs-you tray. It never sets origin, so the
-	// to-do stays a personal question rather than a task the conversation handed out (#1852, #1909).
-	AskConversation string `json:"ask_conversation,omitempty"`
-	// VisualEvidence carries sanitized, client-ready visual acceptance evidence (metrics, links, and
-	// screenshot preview metadata without local filesystem paths) for Web/App renderers.
-	VisualEvidence *todoVisualEvidence `json:"visual_evidence,omitempty"`
-}
-
-// How a decision's default reads on its to-do (todoAsk.Default). The wire values and the rule that picks them
+// How a decision's default reads on its to-do (readmodel.TodoAsk.Default). The wire values and the rule that picks them
 // live with the ask record in askround (ExpiredQuestionDeadline).
 const (
 	defaultTaken = askround.DefaultTaken
 	defaultNever = askround.DefaultNever
 )
-
-// listedTodo is a to-do as GET /api/v1/todos lists it: with its ask while one waits (none: no `ask`, which a client that
-// does not know it never reads), and, while it is open and nobody works on it, why (`orphaned`, tasks_orphan.go); on
-// the routes, its view (todo_view_routes.go).
-type listedTodo struct {
-	todobook.Todo
-	stateSection           string
-	taskSummary            *assistantwire.TaskSummary
-	hasChildren            bool
-	planningAfter          []string // Editable prerequisites before After is narrowed to active waits.
-	blockerReadFailed      bool
-	cachedPlan             *TaskPlan
-	cachedPlanKnown        bool
-	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
-	readinessWaits         []assistantwire.TodoWait
-	startWait              *assistantwire.TodoWait
-	StartWaiting           bool                                 `json:"start_waiting,omitempty"`
-	PrerequisiteBlockers   []string                             `json:"prerequisite_blockers,omitzero"`
-	Prerequisites          []assistantwire.PlanTaskPrerequisite `json:"prerequisites,omitempty"`
-	ActiveBlockers         []assistantwire.TodoActiveBlocker    `json:"active_blockers,omitempty"`
-	Ask                    *todoAsk                             `json:"ask,omitempty"`
-	DecisionReview         *projection.DecisionReview           `json:"decision_review,omitempty"`
-	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
-	StoryProgress          *assistantwire.TaskStoryProgress     `json:"story_progress,omitempty"`
-	Orphaned               *orphans.Observation                 `json:"orphaned,omitempty"`
-	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
-	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
-	RepoGate               *assistantwire.RepoGate              `json:"repo_gate,omitempty"`
-	ItemType               string                               `json:"item_type,omitempty"`
-	ChildSummary           *assistantwire.TodoChildSummary      `json:"child_summary,omitempty"`
-	ParentTitle            string                               `json:"parent_title,omitempty"`
-	CoveredByTitle         string                               `json:"covered_by_title,omitempty"`
-	EffectiveDirectionID   string                               `json:"effective_direction_id,omitempty"`
-	EffectiveDirectionName string                               `json:"effective_direction_name,omitempty"`
-}
 
 // askEvidenceLink returns raw when it is a valid http(s) URL and not merely the to-do's own /todos/<id> page.
 func askEvidenceLink(raw, web, todoID string) string {
@@ -117,12 +53,12 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 
 // todoAsks are the open asks by to-do id, in the request's language: the ones the briefing lists (not passed, not ended,
 // not from before the to-do's latest reopen).
-func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
+func (s *Service) todoAsks(ctx context.Context) map[string]readmodel.TodoAsk {
 	return s.todoAsksInZone(ctx, s.location(ctx), nil)
 }
 
-func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
-	out := map[string]todoAsk{}
+func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]readmodel.TodoAsk {
+	out := map[string]readmodel.TodoAsk{}
 	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
 	for _, w := range rounds {
 		out[w.todo] = s.projectTodoAsk(ctx, loc, w)
@@ -134,9 +70,9 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 // projectTodoAsk is the single owner-facing projection used by both persisted Journey reads and
 // a just-prepared Feishu decision. Keeping the round conversion here prevents their story revisions
 // from diverging on responses, defaults, risk, evidence detail, or unclipped option/cost text.
-func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awaitingAccept) todoAsk {
+func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awaitingAccept) readmodel.TodoAsk {
 	l, web := s.botLang(ctx), s.webBase(ctx)
-	a := todoAsk{Depth: w.ask.Depth, TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+	a := readmodel.TodoAsk{Depth: w.ask.Depth, TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 		Outcome: w.ask.Outcome,
 		Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 		AskedAt: w.ask.AskedAt,

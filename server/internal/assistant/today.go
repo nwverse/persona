@@ -17,6 +17,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -111,7 +112,7 @@ func (h todayHost) TodayDue(ctx context.Context, conversation string, now time.T
 	date := now.Format(todobook.DayLayout)
 	rows, err := s.book().ReadSelected(records.ForLiveWork(ctx), nil, func(t todobook.Todo) bool {
 		if t.DoneAt != nil || t.Origin != "" || t.DueDate == "" && t.DueAt == nil || isAskTodo(t.ID) || t.IsConcern() ||
-			t.ConversationID != "" && t.ConversationID != conversation || workspaceHasTaskWork(t, false) {
+			t.ConversationID != "" && t.ConversationID != conversation || readmodel.HasTaskWork(t, false) {
 			return false
 		}
 		return t.DueDate == date || t.DueAt != nil && t.DueAt.In(now.Location()).Format(todobook.DayLayout) == date

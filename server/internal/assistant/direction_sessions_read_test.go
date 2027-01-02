@@ -16,6 +16,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -223,7 +224,7 @@ func TestDirectionReadTodosV2SharesBoardAttribution(t *testing.T) {
 	e.s.directionsSync(context.Background())
 
 	boardResp := doTodoHTTP(e.s, http.MethodGet, "/api/v1/todos", "")
-	var list todosList
+	var list readmodel.List
 	if boardResp.Code != http.StatusOK || json.Unmarshal(boardResp.Body.Bytes(), &list) != nil || list.Board == nil {
 		t.Fatalf("GET /api/v1/todos: %d %s", boardResp.Code, boardResp.Body.String())
 	}

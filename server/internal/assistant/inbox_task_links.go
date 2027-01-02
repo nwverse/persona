@@ -49,27 +49,27 @@ func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.In
 func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[string]bool) (inboxview.TaskBatch, error) {
 	ctx = s.moduleRuntime.Capture(ctx)
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
+	rows, err := s.todoReads().Collect(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return inboxview.TaskBatch{}, err
 	}
-	views := s.projectTodoReads(ctx, rows, s.viewBook.Now(), nil, cfg, false, false)
-	if views.err != nil || views.taskListErr != nil {
-		return inboxview.TaskBatch{}, errors.Join(views.err, views.taskListErr)
+	views := s.todoReads().Project(ctx, rows, s.viewBook.Now(), s.todoReadRequest(ctx, cfg), nil, false, false)
+	if views.Err != nil || views.TaskListErr != nil {
+		return inboxview.TaskBatch{}, errors.Join(views.Err, views.TaskListErr)
 	}
 	tasks, personal, hints := make(map[string]assistantwire.TaskSummary), make(map[string]assistantwire.InboxLinkedPersonalTodo), make(map[string]inboxview.TaskOwnerHints)
 	// Without the personal checklist, Tasks lists every owner to-do (#26743): each linked one is a task, shown once.
 	modules := s.moduleKernel(ctx)
 	checklist, listedIDs := modules.Loaded(modapi.PersonalTodosModule), []string(nil)
 	for i, row := range rows {
-		view := views.tasks[i]
-		if view.listed {
-			tasks[row.ID] = view.summary
+		view := views.Tasks[i]
+		if view.Listed {
+			tasks[row.ID] = view.Summary
 			listedIDs = append(listedIDs, row.ID)
 			agentMID, agentSID := activeTaskAgent(row.Agents)
-			hints[row.ID] = inboxview.TaskHintsFromFacts(row.DirectionID, agentMID, agentSID, &views.facts[i], view.view, view.wait, view.summary)
+			hints[row.ID] = inboxview.TaskHintsFromFacts(row.DirectionID, agentMID, agentSID, &views.Facts[i], view.View, view.Wait, view.Summary)
 		}
-		if captured, ok := backlinks[row.ID]; ok && checklist && !isAskTodo(row.ID) && !row.IsConcern() && personalTodoMember(row.Todo, view.listed, captured) {
+		if captured, ok := backlinks[row.ID]; ok && checklist && !isAskTodo(row.ID) && !row.IsConcern() && personalTodoMember(row.Todo, view.Listed, captured) {
 			personal[row.ID] = assistantwire.InboxLinkedPersonalTodo{ID: wireids.TodoID(row.ID), Title: row.Title, Done: row.DoneAt != nil}
 		}
 	}

@@ -6,11 +6,12 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 )
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
-func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
-	if !slices.ContainsFunc(rows, func(r listedTodo) bool { return r.StartError != "" && !r.Cancelled() }) {
+func (s *Service) todoSupersededFor(rows []readmodel.ListedTodo, now time.Time) map[string][2]string {
+	if !slices.ContainsFunc(rows, func(r readmodel.ListedTodo) bool { return r.StartError != "" && !r.Cancelled() }) {
 		return nil
 	}
 	candidates := make([]todobook.Todo, len(rows))
@@ -32,6 +33,6 @@ func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string
 
 // todoSuperseded reports whether failed start t is already covered by a related active or completed to-do.
 func (s *Service) todoSuperseded(t todobook.Todo) bool {
-	_, ok := s.todoSupersededFor([]listedTodo{{Todo: t}}, s.viewBook.Now())[t.ID]
+	_, ok := s.todoSupersededFor([]readmodel.ListedTodo{{Todo: t}}, s.viewBook.Now())[t.ID]
 	return ok
 }

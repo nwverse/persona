@@ -12,6 +12,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -119,7 +120,7 @@ func (s *Service) runtimeInputs(ctx context.Context, id string) (stages.RuntimeI
 		return stages.RuntimeInputs{}, err
 	}
 	excluded, err := s.prExclusions(ctx, id, bound)
-	missing := slices.ContainsFunc(linkedRepoGateInputs(bound, nil), func(repo repoGateRepo) bool {
+	missing := slices.ContainsFunc(readmodel.LinkedRepoGateInputs(bound, nil), func(repo repoGateRepo) bool {
 		return repo.IsTarget && len(repo.PRs) == 0
 	})
 	return stages.NewRuntimeInputs(func() string {

@@ -211,14 +211,14 @@ func BenchmarkTodoChangedFlush(b *testing.B) {
 func BenchmarkTodosView(b *testing.B) {
 	run := func(b *testing.B, s *Service) {
 		ctx := context.Background()
-		list, err := s.listedTodos(ctx, true)
+		list, err := listTodosForTest(ctx, s, true)
 		if err != nil {
 			b.Fatal(err)
 		}
 		now := time.Now()
 		b.ReportAllocs()
 		for b.Loop() {
-			s.viewed(ctx, list, now).counts()
+			projectTodosForTest(ctx, s, list, now).Counts()
 		}
 	}
 	for _, n := range []int{250, 1000, 4000} {
@@ -370,7 +370,7 @@ func todoCopyForBench(s *Service, from string) string {
 
 // BenchmarkTodoItem: GET /api/v1/todos/{id} with 250 finished supervised tasks (manyTodos), the one read having feed
 // items in its conversation: the item route works the view out over the whole list, and with todo_timeline (#10465)
-// reads that to-do's history too, at most todoTimelineFeedCap items of it. old: turns from before #10465, which also
+// reads that to-do's history too, at most readmodel.TimelineFeedCap items of it. old: turns from before #10465, which also
 // read the computers' names, on a manager that carries the fleet as a deployed one does. db: the feed and the
 // decisions read from Postgres (FeedByRef, ListTodoDecisions), as on a hub with a database; skipped without
 // PERSONA_TEST_DATABASE_URL.

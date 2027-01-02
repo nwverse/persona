@@ -54,8 +54,8 @@ var parseParkUntil = taskapp.ParseParkUntil
 // parkedDueResendAfter is how long a told parked_due waits for the supervisor's task_review before it is told again, and
 // maxParkedDueResends how many times it is resent (#14048).
 const (
-	parkedDueResendAfter = time.Hour
-	maxParkedDueResends  = 3
+	parkedDueResendAfter = parkwatch.DueResendAfter
+	maxParkedDueResends  = parkwatch.MaxDueResends
 )
 
 const (

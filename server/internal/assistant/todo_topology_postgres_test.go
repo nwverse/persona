@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -566,7 +567,7 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 
 	ranks := func() map[string]int {
 		t.Helper()
-		var list todosList
+		var list readmodel.List
 		mustDo(t, json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos", "").Body.Bytes(), &list))
 		ranks := make(map[string]int)
 		for _, item := range list.Todos {

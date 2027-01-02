@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -27,10 +27,6 @@ import (
 
 // The To-dos view's adapter (todo_projection.go, #10226): the facts it hands the projection are the list's row, so the
 // shared cases (which decode rows of GET /api/v1/todos) say what the manager answers.
-
-// projectionNotListedYet are the Facts fields GET /api/v1/todos does not carry yet; a field the row starts carrying is
-// reported here, to be copied in projectionFacts and dropped from this set.
-var projectionNotListedYet = map[string]bool{}
 
 func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	f := newFakeHub().withMachine()
@@ -67,93 +63,6 @@ func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	}
 }
 
-// Every field of a listed row, filled, reads the same through the adapter as through the row's JSON, and every JSON
-// field of projection.Facts is one the row writes: a field added to either side without the other fails here, field
-// by field.
-func TestProjectionFactsMatchTheList(t *testing.T) {
-	var row listedTodo
-	n := 0
-	fillForTest(reflect.ValueOf(&row).Elem(), 0, &n)
-	raw, err := json.Marshal(row)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded projection.Facts
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	got := projectionFacts(row, nil, nil)
-	ft, gv, dv := reflect.TypeOf(decoded), reflect.ValueOf(got), reflect.ValueOf(decoded)
-	for i := range ft.NumField() {
-		name, tag := ft.Field(i).Name, ft.Field(i).Tag.Get("json")
-		if tag == "-" {
-			continue
-		}
-		listed := !dv.Field(i).IsZero()
-		switch {
-		case projectionNotListedYet[name] && listed:
-			t.Errorf("GET /api/v1/todos carries %s now: copy it in projectionFacts and drop it from "+
-				"projectionNotListedYet", name)
-		case !projectionNotListedYet[name] && !listed:
-			t.Errorf("projection.Facts.%s (%q) is not a field of the listed row", name, strings.Split(tag, ",")[0])
-		case !reflect.DeepEqual(gv.Field(i).Interface(), dv.Field(i).Interface()):
-			a, _ := json.Marshal(gv.Field(i).Interface())
-			j, _ := json.Marshal(dv.Field(i).Interface())
-			t.Errorf("projection.Facts.%s: the adapter gives %s, the row's JSON %s", name, a, j)
-		}
-	}
-}
-
-// fillForTest gives every JSON-serialized exported field v reaches a value that is not zero (one element for a slice
-// or map), at most eight levels deep; n makes each time and number its own.
-func fillForTest(v reflect.Value, depth int, n *int) {
-	if depth > 8 {
-		return
-	}
-	*n++
-	switch {
-	case v.Type() == reflect.TypeFor[time.Time]():
-		v.Set(reflect.ValueOf(time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC).Add(time.Duration(*n) * time.Minute)))
-		return
-	case v.Type() == reflect.TypeFor[json.RawMessage]():
-		v.SetBytes([]byte(`{}`))
-		return
-	}
-	switch v.Kind() {
-	case reflect.String:
-		v.SetString("v" + strings.Repeat("x", *n%3+1))
-	case reflect.Bool:
-		v.SetBool(true)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		v.SetInt(int64(*n%100 + 1))
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		v.SetUint(uint64(*n%100 + 1))
-	case reflect.Float32, reflect.Float64:
-		v.SetFloat(float64(*n) + 0.5)
-	case reflect.Pointer:
-		p := reflect.New(v.Type().Elem())
-		fillForTest(p.Elem(), depth+1, n)
-		v.Set(p)
-	case reflect.Slice:
-		s := reflect.MakeSlice(v.Type(), 1, 1)
-		fillForTest(s.Index(0), depth+1, n)
-		v.Set(s)
-	case reflect.Map:
-		m := reflect.MakeMap(v.Type())
-		k, e := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
-		fillForTest(k, depth+1, n)
-		fillForTest(e, depth+1, n)
-		m.SetMapIndex(k, e)
-		v.Set(m)
-	case reflect.Struct:
-		for i := range v.NumField() {
-			if f := v.Type().Field(i); f.IsExported() && f.Tag.Get("json") != "-" {
-				fillForTest(v.Field(i), depth+1, n)
-			}
-		}
-	}
-}
-
 // The projection compares the manager's own words (review states, outcomes, kinds, delivery, who closed it): each row
 // below is written with the manager's constants and reads as the reason they mean, so a renamed constant fails here
 // rather than filing the to-do under rest.
@@ -182,34 +91,34 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 	deployed.Delivery = &stages.TodoDelivery{State: stages.DeliveryLive, At: *ago(2)}
 	auto := base("auto")
 	auto.DoneAt, auto.DoneBy = ago(1), db.DoneByAuto
-	asked := func(id, outcome string, briefing bool) listedTodo {
-		a := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcome, Verdict: "Needs your decision", AskedAt: *ago(2), Question: "Which one?"}}
+	asked := func(id, outcome string, briefing bool) readmodel.ListedTodo {
+		a := &readmodel.TodoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcome, Verdict: "Needs your decision", AskedAt: *ago(2), Question: "Which one?"}}
 		if briefing {
 			a.ForBriefing, a.Deadline, a.Default = true, now.Add(time.Hour), defaultTaken
 		}
-		return listedTodo{Todo: base(id), Ask: a}
+		return readmodel.ListedTodo{Todo: base(id), Ask: a}
 	}
 	rows := []struct {
-		row    listedTodo
+		row    readmodel.ListedTodo
 		reason assistantwire.TodoReason
 		line   string
 	}{
-		{listedTodo{Todo: formatTodo(parked)}, assistantwire.TodoReasonSomeoneElse, "parked"},
-		{listedTodo{Todo: formatTodo(accepted)}, assistantwire.TodoReasonFinishedUnseen, "accepted"},
-		{listedTodo{Todo: formatTodo(needsUser)}, assistantwire.TodoReasonOwnerDecides, "decision"},
-		{listedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonPersonaWorking, "persona_working"},
-		{listedTodo{Todo: formatTodo(cancelled)}, assistantwire.TodoReasonClosedUnseen, "canceled"},
-		{listedTodo{Todo: formatTodo(reported)}, assistantwire.TodoReasonClosedUnseen, "reported"},
-		{listedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
-		{listedTodo{Todo: formatTodo(concern)}, assistantwire.TodoReasonRest, ""},
-		{listedTodo{Todo: formatTodo(deployed)}, assistantwire.TodoReasonFinishedUnseen, "deployed"},
+		{readmodel.ListedTodo{Todo: formatTodo(parked)}, assistantwire.TodoReasonSomeoneElse, "parked"},
+		{readmodel.ListedTodo{Todo: formatTodo(accepted)}, assistantwire.TodoReasonFinishedUnseen, "accepted"},
+		{readmodel.ListedTodo{Todo: formatTodo(needsUser)}, assistantwire.TodoReasonOwnerDecides, "decision"},
+		{readmodel.ListedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonPersonaWorking, "persona_working"},
+		{readmodel.ListedTodo{Todo: formatTodo(cancelled)}, assistantwire.TodoReasonClosedUnseen, "canceled"},
+		{readmodel.ListedTodo{Todo: formatTodo(reported)}, assistantwire.TodoReasonClosedUnseen, "reported"},
+		{readmodel.ListedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
+		{readmodel.ListedTodo{Todo: formatTodo(concern)}, assistantwire.TodoReasonRest, ""},
+		{readmodel.ListedTodo{Todo: formatTodo(deployed)}, assistantwire.TodoReasonFinishedUnseen, "deployed"},
 		{asked("decide", acceptance.OutcomeDecide, false), assistantwire.TodoReasonOwnerDecides, "decision"},
 		{asked("cannot", acceptance.OutcomeCannot, false), assistantwire.TodoReasonOwnerDecides, "cannot"},
 		{asked("done", acceptance.OutcomeDone, false), assistantwire.TodoReasonFinishedUnseen, "finished"},
 		{asked("briefing", acceptance.OutcomeDecide, true), assistantwire.TodoReasonCanWait, "decision_default"},
 	}
 	for _, r := range rows {
-		v := projection.View(projectionFacts(r.row, nil, nil), now)
+		v := projection.View(readmodel.Facts(r.row, nil, nil), now)
 		key := ""
 		if v.Line != nil {
 			key = v.Line.Key
@@ -218,7 +127,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 			t.Errorf("%s: %s with line %q, want %s with %q", r.row.ID, v.Reason, key, r.reason, r.line)
 		}
 	}
-	if v := projection.View(projectionFacts(listedTodo{Todo: formatTodo(cancelled)}, nil, nil), now); v.Line == nil ||
+	if v := projection.View(readmodel.Facts(readmodel.ListedTodo{Todo: formatTodo(cancelled)}, nil, nil), now); v.Line == nil ||
 		v.Line.Args["reason"] != "Not needed" {
 		t.Errorf("a cancellation's line: %+v", v.Line)
 	}
@@ -228,7 +137,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 	high.Priority, low.Priority = db.PriorityHigh, db.PriorityLow
 	var facts []projection.Facts
 	for _, td := range []todobook.Todo{low, normal, high} {
-		facts = append(facts, projectionFacts(listedTodo{Todo: formatTodo(td)}, nil, nil))
+		facts = append(facts, readmodel.Facts(readmodel.ListedTodo{Todo: formatTodo(td)}, nil, nil))
 	}
 	if views := projection.Views(facts, now); views[2].Rank != 0 || views[1].Rank != 1 || views[0].Rank != 2 {
 		t.Errorf("ranks by priority: low %d, normal %d, high %d", views[0].Rank, views[1].Rank, views[2].Rank)
@@ -269,13 +178,13 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 	}
 
 	body := e.must("GET", "/api/v1/todos", "").Body.Bytes()
-	var listed struct{ Todos []listedTodo }
+	var listed struct{ Todos []readmodel.ListedTodo }
 	if err := json.Unmarshal(body, &listed); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	got := e.s.todoProjectionOf(ctx, listed.Todos, now)
-	views := got.byID()
+	got := projectTodosForTest(ctx, e.s, listed.Todos, now)
+	views := got.ByID()
 
 	type place struct {
 		phase   assistantwire.TodoPhase
@@ -298,7 +207,7 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 		l.Args["text"] != "measuring the hedge" {
 		t.Errorf("the working run's line: %+v", l)
 	}
-	if c := got.counts(); c.Open != 3 || c.InProgress != 1 || c.NeedsYou != 1 || c.Sections.Of(assistantwire.TodoListSectionJustFinished) != 1 {
+	if c := got.Counts(); c.Open != 3 || c.InProgress != 1 || c.NeedsYou != 1 || c.Sections.Of(assistantwire.TodoListSectionJustFinished) != 1 {
 		t.Errorf("counts %+v", c)
 	}
 	places := e.s.todoPlaces(ctx, got).Places
@@ -309,7 +218,7 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 	// Two days on, the failed start is a To do; its run's session, fetched though no open to-do has a run on that
 	// computer, holds the Inactive mark back.
 	later := now.Add(50 * time.Hour)
-	if v := e.s.todoProjectionOf(ctx, listed.Todos, later).byID()[failed.ID]; v.Reason != assistantwire.TodoReasonRest ||
+	if v := projectTodosForTest(ctx, e.s, listed.Todos, later).ByID()[failed.ID]; v.Reason != assistantwire.TodoReasonRest ||
 		!v.Inactive.IsZero() || !v.NextChangeAt.Equal(moved.Add(48*time.Hour)) {
 		t.Errorf("the failed start two days on: %+v (its run moved at %v)", v, moved)
 	}
@@ -334,7 +243,7 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 		rows.Todos[i].Loc = e.s.location(ctx)
 	}
 	for _, at := range []time.Time{now, later} {
-		fromJSON, fromAdapter := projection.Views(rows.Todos, at), e.s.todoProjectionOf(ctx, listed.Todos, at).byID()
+		fromJSON, fromAdapter := projection.Views(rows.Todos, at), projectTodosForTest(ctx, e.s, listed.Todos, at).ByID()
 		for i, r := range rows.Todos {
 			if !reflect.DeepEqual(fromJSON[i], fromAdapter[r.ID]) {
 				t.Errorf("%s at %v from the JSON: %+v, from the adapter %+v", r.ID, at, fromJSON[i], fromAdapter[r.ID])
@@ -347,7 +256,7 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 	e.f.mu.Lock()
 	e.f.sessionsFail["box"] = 1
 	e.f.mu.Unlock()
-	if v := e.s.todoProjectionOf(ctx, listed.Todos, later).byID()[failed.ID]; v.Reason != assistantwire.TodoReasonRest ||
+	if v := projectTodosForTest(ctx, e.s, listed.Todos, later).ByID()[failed.ID]; v.Reason != assistantwire.TodoReasonRest ||
 		!v.Inactive.IsZero() || !v.NextChangeAt.IsZero() {
 		t.Errorf("the failed start with its computer unreached: %+v", v)
 	}
@@ -379,31 +288,31 @@ func TestProjectionReadsOnlyTheLinkedRunsOnTheFleet(t *testing.T) {
 	})
 	s.publishList("box")
 	created := began.Add(-time.Hour)
-	todo := func(id, machine, sid string) listedTodo {
-		return listedTodo{Todo: formatTodo(todobook.Todo{ID: id, Title: id, CreatedAt: created, UpdatedAt: created,
+	todo := func(id, machine, sid string) readmodel.ListedTodo {
+		return readmodel.ListedTodo{Todo: formatTodo(todobook.Todo{ID: id, Title: id, CreatedAt: created, UpdatedAt: created,
 			Agents: []todobook.TodoAgent{{MachineID: machine, SessionID: sid, LinkedAt: created}}})}
 	}
-	list := []listedTodo{todo("todo_worked", "box", "s1"), todo("todo_archived", "box", "gone"),
+	list := []readmodel.ListedTodo{todo("todo_worked", "box", "s1"), todo("todo_archived", "box", "gone"),
 		todo("todo_elsewhere", "nowhere", "s9")}
 	now := time.Now()
 
 	d.mu.Lock()
 	lists := d.machines["box"].lists
 	d.mu.Unlock()
-	got := s.todoProjectionOf(ctx, list, now)
+	got := projectTodosForTest(ctx, s, list, now)
 	d.mu.Lock()
 	if d.machines["box"].lists != lists {
 		t.Error("the computer's whole list was read")
 	}
 	d.mu.Unlock()
-	if n := len(got.facts[0].Sessions); n != 1 || got.facts[0].Sessions[0].SessionID != "s1" {
-		t.Errorf("the working run's sessions: %+v", got.facts[0].Sessions)
+	if n := len(got.Facts[0].Sessions); n != 1 || got.Facts[0].Sessions[0].SessionID != "s1" {
+		t.Errorf("the working run's sessions: %+v", got.Facts[0].Sessions)
 	}
-	if ss := got.facts[1].Sessions; len(ss) != 1 || ss[0].SessionID != "gone" || ss[0].State != proto.StateOffline {
+	if ss := got.Facts[1].Sessions; len(ss) != 1 || ss[0].SessionID != "gone" || ss[0].State != proto.StateOffline {
 		t.Errorf("the archived run's sessions: %+v", ss)
 	}
-	if !got.facts[2].Unreached || got.facts[0].Unreached || got.facts[1].Unreached {
-		t.Errorf("unreached: %v %v %v", got.facts[0].Unreached, got.facts[1].Unreached, got.facts[2].Unreached)
+	if !got.Facts[2].Unreached || got.Facts[0].Unreached || got.Facts[1].Unreached {
+		t.Errorf("unreached: %v %v %v", got.Facts[0].Unreached, got.Facts[1].Unreached, got.Facts[2].Unreached)
 	}
 
 	whole, err := s.sessions(ctx, "box")
@@ -417,13 +326,13 @@ func TestProjectionReadsOnlyTheLinkedRunsOnTheFleet(t *testing.T) {
 	}
 	facts := make([]projection.Facts, len(list))
 	for i := range list {
-		facts[i] = projectionFacts(list[i], all, s.location(ctx))
+		facts[i] = readmodel.Facts(list[i], all, s.location(ctx))
 	}
 	facts[2].Unreached = true
-	if want := projection.Views(facts, now); !reflect.DeepEqual(got.views, want) {
-		t.Fatalf("from the linked runs:\n%+v\nfrom the whole list:\n%+v", got.views, want)
+	if want := projection.Views(facts, now); !reflect.DeepEqual(got.Views, want) {
+		t.Fatalf("from the linked runs:\n%+v\nfrom the whole list:\n%+v", got.Views, want)
 	}
-	if v := got.views[0]; v.Reason != assistantwire.TodoReasonAgentRunning {
+	if v := got.Views[0]; v.Reason != assistantwire.TodoReasonAgentRunning {
 		t.Errorf("the working run's to-do: %+v", v)
 	}
 }
@@ -457,7 +366,7 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 
 	runAsk := func(body []byte) assistantwire.OwnerAsk {
 		t.Helper()
-		var got struct{ Todos []listedTodo }
+		var got struct{ Todos []readmodel.ListedTodo }
 		if err := json.Unmarshal(body, &got); err != nil {
 			t.Fatal(err)
 		}
@@ -491,56 +400,6 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 	if a := runAsk(e.must("GET", "/api/v1/todos", "").Body.Bytes()); a.Kind != assistantwire.OwnerAskKindQuestion ||
 		a.Interaction != "" || a.Risk != assistantwire.OwnerAskRiskOpen {
 		t.Fatalf("the run's ask with its cards answered %+v", a)
-	}
-}
-
-func TestDeliveryApprovalProjectsToNeedsYou(t *testing.T) {
-	now := time.Now().UTC()
-	task := listedTodo{Todo: todobook.Todo{
-		ID: "todo_release", Title: "Release sample page", Origin: "main", PRURL: "https://github.com/example/app/pull/12",
-		Delivery: &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockUser, Gate: "Approve the release", At: now.Add(-time.Hour)},
-		PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/app/pull/12", State: "open", CheckedAt: now},
-	}}
-	project := func() assistantwire.TodoSummary { return projection.View(projectionFacts(task, nil, time.UTC), now) }
-	if view := project(); view.Section != assistantwire.TodoListSectionNeedsYou || view.Line == nil ||
-		view.Line.Args["text"] != "Approve the release" || len(view.Asks) != 0 {
-		t.Fatalf("delivery approval view: %+v", view)
-	}
-	if old := triageTodo(task, nil, now, time.Time{}, time.UTC, false); old.Section != triageWaiting {
-		t.Fatalf("legacy placement: %+v", old)
-	}
-	task.Delivery.Unblock = stages.UnblockOther
-	if view := project(); view.Section == assistantwire.TodoListSectionNeedsYou {
-		t.Fatalf("reviewer or CI wait needs the owner: %+v", view)
-	}
-	task.Delivery.Unblock, task.Todo.DoneAt = stages.UnblockUser, &now
-	if view := project(); view.Phase != assistantwire.TodoPhaseDone {
-		t.Fatalf("closed task returned to the owner: %+v", view)
-	}
-}
-
-func TestProjectionWatchUsesCurrentParkAndLatestReview(t *testing.T) {
-	at := time.Date(2026, 12, 2, 10, 0, 0, 123, time.UTC)
-	current := &todobook.ParkWatchObservation{CheckedAt: at.Add(time.Minute), Result: proto.RoutineCheckResult{ExitCode: 1, Summary: "Current check", Matched: true}, Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "offline"}, Failures: 2}
-	row := listedTodo{Todo: todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewParked,
-		Parked:  &todobook.Parked{WatchStopped: true, Until: at.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Wake: "Build completes", Watch: &todobook.ParkWatch{Machine: "computer", Command: "check-build", Interval: 300, Timeout: 30, Trigger: "exit_code", Risk: "low"}}, WatchObservation: current},
-		Reviews: []todobook.TaskReview{{At: at.Add(-time.Hour), Verdict: todobook.ReviewParked, WatchObservation: &todobook.ParkWatchObservation{Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "stale"}}}, {At: at, Verdict: todobook.ReviewParked}},
-	}}}
-	facts := projectionFacts(row, nil, time.UTC)
-	wait := projection.Wait(facts, at.Add(time.Minute))
-	if wait == nil {
-		t.Fatal("missing parked wait")
-	}
-	watch := wait.Watch
-	if watch == nil || !watch.Stopped || !watch.ParkAt.Equal(at) || watch.ExitCode != 0 || watch.IntervalS != 300 || watch.TimeoutS != 30 {
-		t.Fatalf("watch identity/config lost: %+v", watch)
-	}
-	if watch.Observation == nil || watch.Observation.Failure == nil || watch.Observation.Failure.Message != "offline" || watch.Observation.Result.Summary != "Current check" || !watch.Observation.Result.Matched {
-		t.Fatalf("current observation lost: %+v", watch.Observation)
-	}
-	current.Result.Summary = "Changed later"
-	if watch.Observation.Result.Summary != "Current check" {
-		t.Fatal("adapter retained mutable observation")
 	}
 }
 
@@ -677,11 +536,11 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 
 	acceptancetest.PutAll(e.s.accept, decisions)
 
-	listed, err := e.s.listedTodos(ctx, false)
+	listed, err := listTodosForTest(ctx, e.s, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	proj := e.s.todoProjectionOf(ctx, listed, now).byID()
+	proj := projectTodosForTest(ctx, e.s, listed, now).ByID()
 	tree := e.s.directionTree(ctx, now)
 	treeTasks := map[string]treeTask{}
 	for _, tk := range tree.Directions[0].Tasks {

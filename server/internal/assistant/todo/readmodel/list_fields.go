@@ -1,4 +1,4 @@
-package assistant
+package readmodel
 
 import (
 	"strings"
@@ -13,10 +13,58 @@ import (
 
 const todoListPreviewRunes = 160
 
+// List is GET /api/v1/todos's answer: the rows, each with its view, the list's counts, optional todos_v2 shared
+// blockers and board projection, and the cursor for closed rows beyond the bounded default window.
+type List = list
+
+type list struct {
+	assistantwire.TodoReadMetadata
+	assistantwire.TodoBoardRead
+	assistantwire.TodoClosedWindow
+	Todos  []ListedTodo             `json:"todos"`
+	Counts assistantwire.TodoCounts `json:"counts"`
+	// TodoWriteSeq is the write high-water mark this list was read at; clients use it before calling a missing task gone.
+	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
+	// Partial: an extension's list left out a to-do it cannot be told about yet, which is not one that was deleted:
+	// read the list again later (#12216). Never on a device's list.
+	Partial bool `json:"partial,omitempty"`
+}
+
+// As is the answer with its rows in the representation fields asks for.
+func (l list) As(fields string) any {
+	switch fields {
+	case FieldsList:
+		return projectedTodosList{List: l, Todos: mapRows(l.Todos, (*listedTodo).listRow)}
+	case FieldsNotes:
+		return notesTodosList{List: l, Todos: mapRows(l.Todos, (*listedTodo).notesRow)}
+	}
+	return l
+}
+
+func mapRows[T any](rows []ListedTodo, as func(*listedTodo) T) []T {
+	out := make([]T, len(rows))
+	for i := range rows {
+		out[i] = as(&rows[i])
+	}
+	return out
+}
+
+// as is the row in the representation fields asks for.
+func (row *listedTodo) as(fields string) any {
+	switch fields {
+	case FieldsList:
+		return row.listRow()
+	case FieldsNotes:
+		return row.notesRow()
+	}
+	return *row
+}
+
+// The representations of a list's rows (?fields=).
 const (
-	todoFieldsFull  = ""
-	todoFieldsList  = "list"
-	todoFieldsNotes = assistantwire.TodoFieldsNotes
+	FieldsFull  = ""
+	FieldsList  = "list"
+	FieldsNotes = assistantwire.TodoFieldsNotes
 )
 
 // todoListRow is the opt-in wire row for fields=list (#22313). The explicit fields shadow the corresponding
@@ -31,7 +79,7 @@ type todoListRow struct {
 }
 
 type projectedTodosList struct {
-	todosList
+	List
 	Todos []todoListRow `json:"todos"`
 }
 
@@ -42,7 +90,7 @@ type todoNotesRow struct {
 }
 
 type notesTodosList struct {
-	todosList
+	List
 	Todos []todoNotesRow `json:"todos"`
 }
 
@@ -50,7 +98,10 @@ func (row *listedTodo) notesRow() todoNotesRow {
 	return todoNotesRow{ID: row.ID, Notes: row.Notes}
 }
 
+// ListBrief is a to-do's brief cut as fields=list cuts it.
 // Keep brief presence for task classification and request time and words for grouping and quoting requests.
+type ListBrief = todoListBrief
+
 type todoListBrief struct {
 	Request *todoListRequest `json:"request,omitempty"`
 }
@@ -59,6 +110,9 @@ type todoListRequest struct {
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
 }
+
+// ListSupervision is a to-do's supervision cut as fields=list cuts it.
+type ListSupervision = todoListSupervision
 
 type todoListSupervision struct {
 	Supervisor        string                            `json:"supervisor"` // task ownership and the supervising conversation link
@@ -150,6 +204,12 @@ func (row *listedTodo) listRow() todoListRow {
 		}
 	}
 	return out
+}
+
+// Short are the row's long parts cut as fields=list cuts them: its notes, brief and supervision.
+func (row *listedTodo) Short() (notes string, brief *ListBrief, supervision *ListSupervision) {
+	short := row.listRow()
+	return short.NotesPreview, short.Brief, short.Supervision
 }
 
 func listSupervision(v *todobook.Supervision) *todoListSupervision {

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -233,7 +234,7 @@ func TestTheHelloNamesTheCountsView(t *testing.T) {
 const todoCountsFixtures = "../../../spec/fixtures/todo-counts/todo_counts.json"
 
 // On every todo-counts case the view's todos_needs_you is the needs_you of the counts GET /api/v1/todos answers for
-// that list, the projection's Counts() (todoProjection.counts) of the list a read worked out: n, totals repeating it,
+// that list, the projection's Counts() (readmodel.TodoProjection.counts) of the list a read worked out: n, totals repeating it,
 // and no row listed, so all of n is more.
 func TestCountsViewCountsTheToDosAsTheListDoes(t *testing.T) {
 	b, err := os.ReadFile(todoCountsFixtures)
@@ -283,13 +284,13 @@ func TestCountsViewCountsTheToDosAsTheListDoes(t *testing.T) {
 				}
 				facts = append(facts, f)
 			}
-			p := todoProjection{facts: facts, views: projection.Views(facts, c.Input.Now)}
+			p := readmodel.TodoProjection{Facts: facts, Views: projection.Views(facts, c.Input.Now)}
 			want := c.Expected.Counts.NeedsYou
-			if listed := p.counts(); listed.NeedsYou != want {
+			if listed := p.Counts(); listed.NeedsYou != want {
 				t.Fatalf("the list's counts say needs_you %d, the case %d", listed.NeedsYou, want)
 			}
 			s := newFleetTestNoStore(t).s
-			s.todosCountedWith(s.viewBook.Gen(), s.revision.Writes(), p.counts(), p, nil, s.viewBook.Now())
+			s.todosCountedWith(s.viewBook.Gen(), s.revision.Writes(), p.Counts(), p, nil, s.viewBook.Now())
 			var r fleetlive.FleetRound
 			_, v := r.LinkAndCounts("en", nil, nil, nil, nil, s.fleet.live.counts.todos.tracker.Kept())
 			got := v.Counts.TodosNeedsYou

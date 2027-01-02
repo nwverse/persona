@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -203,7 +204,7 @@ func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	if len(f.pushed()) != pushes {
 		t.Fatalf("a parked task pushed: %+v", f.pushed()[pushes:])
 	}
-	if tr := triageTodo(listedTodo{Todo: cur}, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting {
+	if tr := placeForTest(readmodel.ListedTodo{Todo: cur}, noSessions, time.Now()); tr.Section == triageWaiting {
 		t.Fatalf("a parked task is filed as waiting on the owner: %+v", tr)
 	}
 	// Contact follow-up is actionable after three days. Routine stopped-work signals still stay suppressed.
@@ -527,7 +528,7 @@ func TestDigestListsATaskParkedForTheOwnersPriorityCall(t *testing.T) {
 		t.Fatalf("it asks the owner: %v", ask)
 	}
 	cur := todoNow(s, todo.ID)
-	if tr := triageTodo(listedTodo{Todo: cur}, noSessions, time.Now(), time.Time{}, time.UTC, false); tr.Section == triageWaiting {
+	if tr := placeForTest(readmodel.ListedTodo{Todo: cur}, noSessions, time.Now()); tr.Section == triageWaiting {
 		t.Fatalf("filed as waiting on the owner: %+v", tr)
 	}
 }

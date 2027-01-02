@@ -1317,7 +1317,7 @@ func mechanicalFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, proto.S
 	if todoRowsForTest(s) == nil {
 		replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	}
-	copy := copyTodoLocked(&todo)
+	copy := todobook.CopyTodo(&todo)
 	putTodoAt(s, todo.ID, copy)
 	setPR := func(pr map[string]any) {
 		f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
@@ -1421,7 +1421,7 @@ func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) t
 	waitFor(t, "task Agent", func() bool {
 		for _, td := range todoRowsForTest(s) {
 			if td.PlanID == plan.ID && len(td.Agents) == 1 {
-				todo = copyTodoLocked(td)
+				todo = todobook.CopyTodo(td)
 				return true
 			}
 		}

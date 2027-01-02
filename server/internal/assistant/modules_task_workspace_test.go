@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -145,7 +146,7 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 	}
 	const legacyPath = "/api/v1/todos?closed_limit=1"
 	legacy := e.must(http.MethodGet, legacyPath, "")
-	var oldList todosList
+	var oldList readmodel.List
 	if err := json.Unmarshal(legacy.Body.Bytes(), &oldList); err != nil || oldList.Board == nil {
 		t.Fatalf("legacy board: %s (%v)", legacy.Body, err)
 	}
@@ -350,12 +351,12 @@ func assertWorkspaceBoardBucketCounts(t *testing.T, board assistantwire.TodoBoar
 	}
 	c := board.Counts
 	want := assistantwire.TodoBoardCounts{
-		NeedsYou: totals[boardSectionNeedsYou], CanWait: totals[boardSectionCanWait],
-		InProgress: totals[boardSectionInProgress], PendingReview: totals[boardSectionPendingReview],
-		Waiting: totals[boardSectionWaiting], Todo: totals[boardSectionTodo], Someday: totals[boardSectionSomeday],
-		Done: totals[boardSectionDone], Cancelled: totals[boardSectionCancelled],
-		OpenTotal: totals[boardSectionNeedsYou] + totals[boardSectionCanWait] + totals[boardSectionInProgress] +
-			totals[boardSectionPendingReview] + totals[boardSectionWaiting] + totals[boardSectionTodo],
+		NeedsYou: totals[assistantwire.TodoBoardSectionKeyNeedsYou], CanWait: totals[assistantwire.TodoBoardSectionKeyCanWait],
+		InProgress: totals[assistantwire.TodoBoardSectionKeyInProgress], PendingReview: totals[assistantwire.TodoBoardSectionKeyPendingReview],
+		Waiting: totals[assistantwire.TodoBoardSectionKeyWaiting], Todo: totals[assistantwire.TodoBoardSectionKeyTodo], Someday: totals[assistantwire.TodoBoardSectionKeySomeday],
+		Done: totals[assistantwire.TodoBoardSectionKeyDone], Cancelled: totals[assistantwire.TodoBoardSectionKeyCancelled],
+		OpenTotal: totals[assistantwire.TodoBoardSectionKeyNeedsYou] + totals[assistantwire.TodoBoardSectionKeyCanWait] + totals[assistantwire.TodoBoardSectionKeyInProgress] +
+			totals[assistantwire.TodoBoardSectionKeyPendingReview] + totals[assistantwire.TodoBoardSectionKeyWaiting] + totals[assistantwire.TodoBoardSectionKeyTodo],
 	}
 	if c != want {
 		t.Errorf("counts = %+v, want status bucket totals %+v", c, want)
@@ -367,14 +368,14 @@ func TestTaskWorkspaceTerminalSectionUsesCorePhase(t *testing.T) {
 		phase        assistantwire.CoreTaskPhase
 		before, want assistantwire.TodoBoardSectionKey
 	}{
-		{assistantwire.CoreTaskPhaseDone, boardSectionNeedsYou, boardSectionDone},
-		{assistantwire.CoreTaskPhaseDone, boardSectionCanWait, boardSectionDone},
-		{assistantwire.CoreTaskPhaseCancelled, boardSectionNeedsYou, boardSectionCancelled},
-		{assistantwire.CoreTaskPhaseNeedsYou, boardSectionNeedsYou, boardSectionNeedsYou},
+		{assistantwire.CoreTaskPhaseDone, assistantwire.TodoBoardSectionKeyNeedsYou, assistantwire.TodoBoardSectionKeyDone},
+		{assistantwire.CoreTaskPhaseDone, assistantwire.TodoBoardSectionKeyCanWait, assistantwire.TodoBoardSectionKeyDone},
+		{assistantwire.CoreTaskPhaseCancelled, assistantwire.TodoBoardSectionKeyNeedsYou, assistantwire.TodoBoardSectionKeyCancelled},
+		{assistantwire.CoreTaskPhaseNeedsYou, assistantwire.TodoBoardSectionKeyNeedsYou, assistantwire.TodoBoardSectionKeyNeedsYou},
 	} {
-		row := listedTodo{stateSection: string(tc.before)}
+		row := readmodel.ListedTodo{StateSection: string(tc.before)}
 		applyWorkspaceTerminalSection(&row, tc.phase)
-		if section, _ := classifyBoardSection(row); section != tc.want {
+		if section, _ := row.BoardSection(); section != tc.want {
 			t.Errorf("Core %s and v2 %s: workspace section = %s, want %s", tc.phase, tc.before, section, tc.want)
 		}
 	}
@@ -424,8 +425,8 @@ func TestTaskWorkspaceBoardKeepsOpenChildrenPostgres(t *testing.T) {
 	e.s.viewBook.SetClockForTest(func() time.Time { return now }, nil)
 	const legacyPath = "/api/v1/todos"
 	legacy := e.must(http.MethodGet, legacyPath, "")
-	before := pureCoreJSON[todosList](t, legacy.Body.Bytes())
-	i := slices.IndexFunc(before.Todos, func(row listedTodo) bool { return row.ID == done })
+	before := pureCoreJSON[readmodel.List](t, legacy.Body.Bytes())
+	i := slices.IndexFunc(before.Todos, func(row readmodel.ListedTodo) bool { return row.ID == done })
 	if i == -1 || before.Todos[i].SeenAt != nil || before.Todos[i].View.Section != assistantwire.TodoListSectionJustFinished {
 		t.Fatal("the delivered task must still appear unread in the legacy to-do list")
 	}
@@ -452,25 +453,25 @@ func TestTaskWorkspaceBoardKeepsOpenChildrenPostgres(t *testing.T) {
 		return assistantwire.TodoBoardEntry{}
 	}
 	def := read("")
-	if item := entry(def, boardSectionInProgress, root); !slices.Contains(item.FoldedChildIds, active) || item.PartOf != "" {
+	if item := entry(def, assistantwire.TodoBoardSectionKeyInProgress, root); !slices.Contains(item.FoldedChildIds, active) || item.PartOf != "" {
 		t.Fatalf("default fold changed: %+v", item)
 	}
 	withTree := read("?include_open_children=true")
 	if c := withTree.Counts; c.OpenTotal != 4 || c.NeedsYou != 1 || c.CanWait != 0 || c.Done != 2 || c.Cancelled != 1 || c != def.Counts {
 		t.Fatalf("tree counts = %+v, default counts = %+v", c, def.Counts)
 	}
-	if got := entry(withTree, boardSectionInProgress, active); got.PartOf != root || got.FoldedCount != 2 ||
+	if got := entry(withTree, assistantwire.TodoBoardSectionKeyInProgress, active); got.PartOf != root || got.FoldedCount != 2 ||
 		!slices.Equal(got.FoldedChildIds, []wireids.TodoID{done, cancel}) ||
 		got.ChildSummary == nil || *got.ChildSummary != (assistantwire.TodoChildSummary{Total: 2, Open: 1, NeedsYou: 1, Done: 1}) {
 		t.Errorf("active child = %+v (summary %+v)", got, got.ChildSummary)
 	}
-	if got := entry(withTree, boardSectionNeedsYou, ask); got.PartOf != active {
+	if got := entry(withTree, assistantwire.TodoBoardSectionKeyNeedsYou, ask); got.PartOf != active {
 		t.Errorf("nested open task = %+v", got)
 	}
-	if got := entry(withTree, boardSectionTodo, survive); got.PartOf != "" {
+	if got := entry(withTree, assistantwire.TodoBoardSectionKeyTodo, survive); got.PartOf != "" {
 		t.Errorf("open task under a closed parent = %+v", got)
 	}
-	entry(withTree, boardSectionDone, cross)
+	entry(withTree, assistantwire.TodoBoardSectionKeyDone, cross)
 	if len(withTree.DirectionGroups) != 2 {
 		t.Fatalf("directions = %+v", withTree.DirectionGroups)
 	}
@@ -487,10 +488,10 @@ func TestTaskWorkspaceBoardKeepsOpenChildrenPostgres(t *testing.T) {
 	}
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2FoldChildren = new(false) })
 	unfolded := read("?include_open_children=true")
-	if got := entry(unfolded, boardSectionInProgress, active); got.PartOf != root || got.FoldedCount != 0 || unfolded.Counts != withTree.Counts {
+	if got := entry(unfolded, assistantwire.TodoBoardSectionKeyInProgress, active); got.PartOf != root || got.FoldedCount != 0 || unfolded.Counts != withTree.Counts {
 		t.Errorf("unfolded active child = %+v, counts = %+v", got, unfolded.Counts)
 	}
-	entry(unfolded, boardSectionDone, done)
+	entry(unfolded, assistantwire.TodoBoardSectionKeyDone, done)
 	setSettings(t, e.s, func(v *Settings) { v.TodosV2FoldChildren = new(true) })
 	if after := e.must(http.MethodGet, legacyPath, ""); !bytes.Equal(legacy.Body.Bytes(), after.Body.Bytes()) ||
 		legacy.Header().Get(assistantwire.TodoRevisionHeader) != after.Header().Get(assistantwire.TodoRevisionHeader) {

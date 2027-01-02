@@ -66,7 +66,7 @@ func TestTreeTodosCopyReviewHistoryOnce(t *testing.T) {
 		row.Supervision.Reviews[index].Checks = []todobook.ReviewCheck{{Criterion: "Check the result", Met: true}}
 	}
 	seedTodoMap(s, map[string]*todobook.Todo{row.ID: row})
-	snapshot := testing.AllocsPerRun(10, func() { copyTodoLocked(row) })
+	snapshot := testing.AllocsPerRun(10, func() { todobook.CopyTodo(row) })
 	tree := testing.AllocsPerRun(10, func() { s.treeTodos() })
 	t.Logf("review history: one snapshot %.0f allocs, direction tree %.0f allocs", snapshot, tree)
 	if tree > snapshot+12 {

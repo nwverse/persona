@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -113,11 +114,11 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		lists, reachedTasks := s.agentSessionLists(ctx, tasks)
 		reached = reachedTasks
 		loc := s.location(ctx)
-		listed := make([]listedTodo, len(tasks))
+		listed := make([]readmodel.ListedTodo, len(tasks))
 		sessions := fleetinventory.IndexReportSessions(lists)
 		wantCards := map[string]map[string]bool{}
 		for i, t := range tasks {
-			listed[i] = listedTodo{Todo: t}
+			listed[i] = readmodel.ListedTodo{Todo: t}
 			if a, ok := asks[t.ID]; ok {
 				listed[i].Ask = &a
 			}
@@ -138,12 +139,12 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		if err := s.listDecisionReviews(ctx, listed); err != nil {
 			s.logf("leader reports decision reviews: %v", err)
 		}
-		s.populateTodoActiveBlockers(ctx, listed)
+		s.todoReads().ActiveBlockers(ctx, listed, s.todoReadAudience(ctx))
 		cards := s.todoRunCards(wantCards)
-		facts := make([]projection.Facts, len(listed))
+		facts, prefs := make([]projection.Facts, len(listed)), todoRevisionPrefsOf(cfg)
 		for i := range listed {
-			f := projectionFacts(listed[i], sessions, loc)
-			applyTodoProjectionSettings(&f, cfg)
+			f := readmodel.Facts(listed[i], sessions, loc)
+			prefs.Apply(&f)
 			if listed[i].DoneAt == nil || listed[i].StartError != "" {
 				f.Unreached = !reached[listed[i].ID]
 				linked := todobook.HasParkInteractionLink(listed[i].Supervision)

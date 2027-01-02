@@ -21,9 +21,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/todopush"
@@ -569,7 +571,7 @@ func (s *Service) todoRoutes() {
 		limit, after, paged, err := todolist.ListPageQuery(query)
 		if err != nil {
 			code := "invalid_todo_limit"
-			if errors.Is(err, errTodoPageCursor) {
+			if errors.Is(err, todolist.ErrPageCursor) {
 				code = "invalid_todo_cursor"
 			}
 			apierr.WriteCode(w, http.StatusBadRequest, code, err)
@@ -595,7 +597,7 @@ func (s *Service) todoRoutes() {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
 		}
-		fields, err := todolist.ParseFields(query, todoFieldsFull, todoFieldsList, todoFieldsNotes)
+		fields, err := todolist.ParseFields(query, readmodel.FieldsFull, readmodel.FieldsList, readmodel.FieldsNotes)
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, assistantwire.CodeInvalidTodoFields, err)
 			return
@@ -634,7 +636,7 @@ func (s *Service) todoRoutes() {
 			list, p, cfg := snapshot.rows, snapshot.projection, snapshot.settings
 			var counts assistantwire.TodoCounts
 			if !paged {
-				counts = p.counts()
+				counts = p.Counts()
 			}
 			partial := false
 			if isExtension {
@@ -647,38 +649,38 @@ func (s *Service) todoRoutes() {
 			var board *assistantwire.TodoBoardProjection
 			var metadata assistantwire.TodoReadMetadata
 			var countRevision string
-			var prefs todoRevisionPrefs
+			var prefs readmodel.Prefs
 			var directions map[string]string
 			if !isExtension {
-				metadata = todoReadMetadataOf(cfg)
-				sharedBlockers = p.sharedBlockers()
 				prefs = todoRevisionPrefsOf(cfg)
+				metadata = prefs.Metadata()
+				sharedBlockers = p.SharedBlockers()
 				if prefs.V2 || !paged {
 					directions = snapshot.directions
 				}
 				if prefs.V2 {
-					populateTodoParentTitles(list)
+					readmodel.NameParents(list)
 					s.observeTodoDirectionAliases(ctx, list)
 					if !paged {
 						// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 						// client has to parse; it does not silently create a second, smaller set of board totals.
 						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
-						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.viewBook.Now(), cfg.Zone.Location())
-						if p.taskListErr == nil && revision.Rows() == s.revision.Writes() {
-							countRevision = s.todoCountRevision(revision.Rows(), cfg, board.Counts)
+						board.Due = duegroups.Board(p.Facts, func(i int) bool { section, _ := list[i].BoardSection(); return workspace.OpenSection(section) }, s.viewBook.Now(), cfg.Zone.Location())
+						if p.TaskListErr == nil && revision.Rows() == s.revision.Writes() {
+							countRevision = s.todoReads().CountRevision(revision.Rows(), prefs, board.Counts)
 						}
 					}
 				}
 			}
-			list = todolist.Filter(list, filterConvID, filterRelatedConvID, filterWaitingKind, taskConversationFields, func(t listedTodo) string { return t.WaitingKind })
+			list = todolist.Filter(list, filterConvID, filterRelatedConvID, filterWaitingKind, taskConversationFields, func(t readmodel.ListedTodo) string { return t.WaitingKind })
 			var closedNext string
 			var closedHasMore bool
 			if boundedClosed {
-				list, closedNext, closedHasMore = boundedTodoList(list, closedLimit)
+				list, closedNext, closedHasMore = readmodel.Bounded(list, closedLimit)
 			}
 			if key.closedWindow != 0 {
-				var boundary listedTodo
-				list, boundary, closedHasMore = todolist.Select(list, time.Unix(key.closedWindow, 0).UTC(), func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
+				var boundary readmodel.ListedTodo
+				list, boundary, closedHasMore = todolist.Select(list, time.Unix(key.closedWindow, 0).UTC(), func(row readmodel.ListedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 				if closedHasMore {
 					closedNext = todolist.ContinueAfter(boundary.CreatedAt, boundary.ID)
 				}
@@ -687,9 +689,9 @@ func (s *Service) todoRoutes() {
 				if !paged {
 					limit = 0
 				}
-				err = todolist.FillPage(ctx, list, limit, after, func(r listedTodo) (time.Time, string, bool) {
+				err = todolist.FillPage(ctx, list, limit, after, func(r readmodel.ListedTodo) (time.Time, string, bool) {
 					return r.CreatedAt, r.ID, r.Historical != nil || r.HistoryHeader
-				}, s.historyRows, fillHistoricalTodo)
+				}, s.historyRows, s.todoReads().FillHistorical)
 				if err != nil {
 					apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 					return
@@ -700,16 +702,17 @@ func (s *Service) todoRoutes() {
 				rejectTodoListCache(ctx)
 			}
 			if paged {
-				writeTodoPage(w, list, p, sharedBlockers, limit, after, fields)
+				apierr.WriteJSON(w, readmodel.PageOf(list, p, sharedBlockers, limit, after, fields))
 				return
 			}
-			if !isExtension && !filtered && categoriesRead && p.taskListErr == nil {
-				s.tagTodoRevision(w, revision, p, prefs, directions)
-				if w.Header().Get(assistantwire.TodoRevisionHeader) == "" {
+			if !isExtension && !filtered && categoriesRead && p.TaskListErr == nil {
+				if tag, ok := s.todoReads().RevisionOf(revision, p, prefs, directions); ok {
+					w.Header().Set(assistantwire.TodoRevisionHeader, tag)
+				} else {
 					rejectTodoListCache(ctx)
 				}
 			}
-			response := todosList{
+			response := readmodel.List{
 				TodoReadMetadata: metadata,
 				TodoBoardRead: assistantwire.TodoBoardRead{
 					CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
@@ -720,22 +723,7 @@ func (s *Service) todoRoutes() {
 				TodoWriteSeq:     revision.Rows(),
 				Partial:          partial,
 			}
-			switch fields {
-			case todoFieldsList:
-				rows := make([]todoListRow, len(list))
-				for i := range list {
-					rows[i] = list[i].listRow()
-				}
-				apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
-			case todoFieldsNotes:
-				rows := make([]todoNotesRow, len(list))
-				for i := range list {
-					rows[i] = list[i].notesRow()
-				}
-				apierr.WriteJSON(w, notesTodosList{todosList: response, Todos: rows})
-			default:
-				apierr.WriteJSON(w, response)
-			}
+			apierr.WriteJSON(w, response.As(fields))
 		})
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)
@@ -1661,8 +1649,6 @@ var (
 		apierr.WriteNotFoundOrConflict(w, err, db.ErrTodoNotFound, db.ErrTodoCompleted)
 	}
 )
-
-func copyTodoLocked(t *todobook.Todo) todobook.Todo { return todobook.CopyTodo(t) }
 
 // projectBookRows snapshots selected rows after one unlocked history read and projects the detached copies.
 func projectBookRows[R any](ctx context.Context, b *todobook.Book, ids map[string]bool, keep func(*todobook.Todo) bool, project func(todobook.Todo) R, tx ...records.TodoReader) ([]R, error) {

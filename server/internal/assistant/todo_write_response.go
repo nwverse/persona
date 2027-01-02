@@ -6,6 +6,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -56,30 +57,30 @@ func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, co
 	obs.ids = s.book().AroundIDs(heads)
 	rows, p, err := s.projectTodoWriteWindow(ctx, obs)
 	if err == nil && obs.writes == s.revision.Writes() {
-		obs.counts = todoWriteCounts(rows, p)
+		obs.counts = readmodel.WindowCounts(rows, p)
 		obs.valid = true
 	}
 	// The base revision names the full board at the observation clock, including clock-driven
 	// reclassifications outside the write window (issue #18901). Best-effort: if the full
 	// projection fails the reply omits the delta/revisions and the client refreshes.
-	if boardCounts, berr := s.todoBoardCountsAt(ctx, obs.now, cfg); berr == nil {
+	if boardCounts, berr := s.todoReads().BoardCounts(ctx, obs.now, s.todoReadRequest(ctx, cfg)); berr == nil {
 		obs.boardCounts = boardCounts
 		obs.boardOK = true
 	}
 	return obs
 }
 
-func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObservation) ([]listedTodo, todoProjection, error) {
-	rows, err := s.collectTodoRows(ctx, false, obs.ids, obs.cfg.Zone.Location())
+func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObservation) ([]readmodel.ListedTodo, readmodel.TodoProjection, error) {
+	rows, err := s.todoReads().Collect(ctx, false, true, obs.ids, obs.cfg.Zone.Location())
 	if err != nil {
-		return nil, todoProjection{}, err
+		return nil, readmodel.TodoProjection{}, err
 	}
-	p := s.projectTodoRows(ctx, rows, obs.now, s.todoSupersededFor(rows, obs.now), obs.cfg, true)
-	if p.taskListErr != nil {
-		return nil, todoProjection{}, p.taskListErr
+	p := s.todoReads().Project(ctx, rows, obs.now, s.todoReadRequest(ctx, obs.cfg), s.todoSupersededFor(rows, obs.now), true, true)
+	if p.TaskListErr != nil {
+		return nil, readmodel.TodoProjection{}, p.TaskListErr
 	}
-	applyTodoProjection(rows, p)
-	return rows, p, p.err
+	p.Apply(rows)
+	return rows, p, p.Err
 }
 
 func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteObservation, t *todobook.Todo) todoWriteResponse {
@@ -100,7 +101,7 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 	}
 	for _, row := range rows {
 		if row.ID == id && t != nil {
-			section, _ := classifyBoardSection(row)
+			section, _ := row.BoardSection()
 			row.View.Rank = 0
 			out.Summary = &assistantwire.TodoWriteSummary{TodoID: wireids.TodoID(id), Section: section, View: row.View, PrimaryWait: row.PrimaryWait}
 			break
@@ -110,37 +111,20 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 	cfg, _ := s.settingsLastGood(ctx)
 	if obs.valid && obs.boardOK && writes == obs.writes+1 && writes == s.revision.Writes() &&
 		todoRevisionPrefsOf(cfg) == todoRevisionPrefsOf(obs.cfg) {
-		delta := lifecycleapi.SubtractBoardCounts(todoWriteCounts(rows, p), obs.counts)
+		delta := lifecycleapi.SubtractBoardCounts(readmodel.WindowCounts(rows, p), obs.counts)
 		out.Counts = &delta
 		// The base revision names the full pre-write board at the observation clock (including clock-driven
 		// reclassifications outside the write window); the count revision names the full post-write board at the
 		// same clock. The delta itself remains the bounded window difference. If the post projection fails, omit
 		// the revisions so the client takes its refresh fallback rather than applying a delta to an unnamed base.
-		if postBoard, berr := s.todoBoardCountsAt(ctx, obs.now, cfg); berr == nil {
-			out.BaseCountRevision = s.todoCountRevision(obs.writes, cfg, obs.boardCounts)
-			out.CountRevision = s.todoCountRevision(writes, cfg, postBoard)
+		if postBoard, berr := s.todoReads().BoardCounts(ctx, obs.now, s.todoReadRequest(ctx, cfg)); berr == nil {
+			out.BaseCountRevision = s.todoReads().CountRevision(obs.writes, todoRevisionPrefsOf(cfg), obs.boardCounts)
+			out.CountRevision = s.todoReads().CountRevision(writes, todoRevisionPrefsOf(cfg), postBoard)
 		} else {
 			out.Counts = nil
 		}
 	}
 	return out
-}
-
-func todoWriteCounts(rows []listedTodo, p todoProjection) assistantwire.TodoBoardCounts {
-	sections := make(map[string]assistantwire.TodoBoardSectionKey, len(rows))
-	byID := make(map[string]listedTodo, len(rows))
-	for _, row := range rows {
-		sections[row.ID], _ = classifyBoardSection(row)
-		byID[row.ID] = row
-	}
-	counted := make(map[assistantwire.TodoBoardSectionKey]int, len(assistantwire.TodoBoardSectionKeys))
-	for _, row := range rows {
-		parent, has := byID[row.PartOf]
-		if !has || !todoBoardCarried(row, parent, sections[parent.ID]) {
-			counted[sections[row.ID]]++
-		}
-	}
-	return boardCountsFromSections(counted, p.counts())
 }
 
 func subtractBoardCounts(a, b assistantwire.TodoBoardCounts) assistantwire.TodoBoardCounts {

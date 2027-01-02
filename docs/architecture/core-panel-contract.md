@@ -223,7 +223,7 @@ same-time rows with a greater ID.
 This is keyset pagination, not an offset and not a frozen snapshot. A deleted anchor remains valid, and this cursor has
 no expiry check. Responses carry `todos`, whole-projection `counts`, optional `shared_blockers`, `next_cursor`,
 `has_more`, and optional `oversized`. A page is bounded by both its row limit and a 3 MiB row budget; one oversized row
-is returned whole with `oversized:true`. See `server/internal/assistant/todo_pagination.go`.
+is returned whole with `oversized:true`. See `server/internal/assistant/todo/readmodel/page.go`.
 
 Pages are never merged across managers. The caller selects one with `X-Persona-Manager` or `?manager=`, except when
 exactly one installed manager exists. Otherwise the hub returns `400 todos_pagination_manager_required`; an older

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 			e = dismissalEnv(t, st, at, ask)
 			w := e.must("GET", "/api/v1/todos", "")
 			var out struct {
-				Todos []listedTodo `json:"todos"`
+				Todos []readmodel.ListedTodo `json:"todos"`
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 				t.Fatal(err)
@@ -78,7 +79,7 @@ func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 			if w = e.do("POST", "/api/v1/todos/task/decision-dismiss", dismissalBody(at, "")); w.Code != 409 {
 				t.Fatal("old round dismissed new review")
 			}
-			list := []listedTodo{{Todo: todoNow(e.s, "task")}}
+			list := []readmodel.ListedTodo{{Todo: todoNow(e.s, "task")}}
 			if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview.DismissalID != "" {
 				t.Fatalf("new round did not recover: %+v %v", list, err)
 			}
@@ -216,7 +217,7 @@ func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
 // shown is task id's decision review as the to-do list reads it.
 func (e *todoEnv) shown(id string) projection.DecisionReview {
 	e.t.Helper()
-	list := []listedTodo{{Todo: todoNow(e.s, id)}}
+	list := []readmodel.ListedTodo{{Todo: todoNow(e.s, id)}}
 	if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview == nil {
 		e.t.Fatalf("decision review: %+v %v", list[0].DecisionReview, err)
 	}
@@ -325,7 +326,7 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 		if w := e.do("POST", "/api/v1/todos/task/decision-dismiss", body); w.Code != 409 {
 			t.Fatalf("not an open decision: %d", w.Code)
 		}
-		list := []listedTodo{{Todo: todoNow(e.s, "task")}}
+		list := []readmodel.ListedTodo{{Todo: todoNow(e.s, "task")}}
 		if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview != nil {
 			t.Fatal("ended decision exposed")
 		}
@@ -346,7 +347,7 @@ func TestTaskReviewDismissalSameEverywhere(t *testing.T) {
 	bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv"; t.UpdatedAt = time.Now() })
 	read := func() (todoTriage, string) {
 		t.Helper()
-		list := []listedTodo{{Todo: todoNow(e.s, "task")}}
+		list := []readmodel.ListedTodo{{Todo: todoNow(e.s, "task")}}
 		if err := e.s.listDecisionReviews(context.Background(), list); err != nil {
 			t.Fatal(err)
 		}
@@ -359,7 +360,7 @@ func TestTaskReviewDismissalSameEverywhere(t *testing.T) {
 				health = task.Health
 			}
 		}
-		return triageTodo(list[0], noSessions, time.Now(), time.Time{}, time.UTC, false), health
+		return placeForTest(list[0], noSessions, time.Now()), health
 	}
 	if tr, health := read(); tr.Rule != ruleOwnerDecides || health != "等你处理" {
 		t.Fatalf("before: %+v %q", tr, health)

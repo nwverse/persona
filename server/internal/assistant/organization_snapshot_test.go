@@ -19,6 +19,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -275,11 +276,11 @@ func TestOrganizationSnapshotStateMappingFixtures(t *testing.T) {
 			input := testCase.Input
 			session := &proto.Session{State: input.SessionState, Status: input.SessionStatus,
 				BackgroundWaiting: input.BackgroundWaiting, AwaitsReply: input.AwaitsReply}
-			var task *listedTodo
+			var task *readmodel.ListedTodo
 			if input.Planned || input.OwnerDecision || input.SupervisorWait {
-				task = &listedTodo{Todo: todobook.Todo{ID: "todo_state", Agents: []todobook.TodoAgent{}}}
+				task = &readmodel.ListedTodo{Todo: todobook.Todo{ID: "todo_state", Agents: []todobook.TodoAgent{}}}
 				if input.OwnerDecision {
-					task.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: "decide", AskedAt: time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)}}
+					task.Ask = &readmodel.TodoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: "decide", AskedAt: time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)}}
 				}
 				if input.SupervisorWait {
 					task.Supervision = &todobook.Supervision{Waits: &todobook.OwnerWait{}}

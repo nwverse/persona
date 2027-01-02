@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,7 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardDetailAndSnapshotPostgres(t *
 
 	// List + board projection: parent must appear in working / in_progress, never todo.
 	list := readTodoBoardForTest(t, e)
-	pi := slices.IndexFunc(list.Todos, func(row listedTodo) bool { return row.ID == parent.ID })
+	pi := slices.IndexFunc(list.Todos, func(row readmodel.ListedTodo) bool { return row.ID == parent.ID })
 	if pi < 0 {
 		t.Fatalf("parent missing from list: %+v", list.Todos)
 	}
@@ -53,17 +54,17 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardDetailAndSnapshotPostgres(t *
 	if list.Board == nil {
 		t.Fatal("expected board projection")
 	}
-	ipGroup := requireBoardStatusGroup(t, list.Board, boardSectionInProgress)
+	ipGroup := requireBoardStatusGroup(t, list.Board, assistantwire.TodoBoardSectionKeyInProgress)
 	if ipGroup.VisibleCount != 1 || ipGroup.Entries[0].TodoID.String() != parent.ID {
 		t.Fatalf("in_progress group = %+v, want parent %s", ipGroup, parent.ID)
 	}
-	todoGroup := requireBoardStatusGroup(t, list.Board, boardSectionTodo)
+	todoGroup := requireBoardStatusGroup(t, list.Board, assistantwire.TodoBoardSectionKeyTodo)
 	if todoGroup.VisibleCount != 0 {
 		t.Fatalf("todo group = %+v, want 0 visible rows", todoGroup)
 	}
 
 	// Detail endpoint agrees with list.
-	var detail struct{ Todo listedTodo }
+	var detail struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos/"+parent.ID, "").Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
@@ -191,14 +192,14 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardAndDetailInMemory(t *testing.
 		t.Fatalf("GET /api/v1/todos: %d %s", resp.Code, resp.Body.String())
 	}
 	var payload struct {
-		Todos  []listedTodo                       `json:"todos"`
+		Todos  []readmodel.ListedTodo             `json:"todos"`
 		Counts assistantwire.TodoCounts           `json:"counts"`
 		Board  *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	pi := slices.IndexFunc(payload.Todos, func(row listedTodo) bool { return row.ID == parent.ID })
+	pi := slices.IndexFunc(payload.Todos, func(row readmodel.ListedTodo) bool { return row.ID == parent.ID })
 	if pi < 0 {
 		t.Fatalf("parent missing from list")
 	}
@@ -208,11 +209,11 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardAndDetailInMemory(t *testing.
 	if payload.Counts.InProgress != 1 || payload.Counts.Sections.Of(assistantwire.TodoListSectionTodo) != 0 {
 		t.Fatalf("counts = %+v, want in_progress=1 todo=0", payload.Counts)
 	}
-	ipGroup := requireBoardStatusGroup(t, payload.Board, boardSectionInProgress)
+	ipGroup := requireBoardStatusGroup(t, payload.Board, assistantwire.TodoBoardSectionKeyInProgress)
 	if ipGroup.VisibleCount != 1 || ipGroup.Entries[0].TodoID.String() != parent.ID {
 		t.Fatalf("in_progress group = %+v, want parent %s", ipGroup, parent.ID)
 	}
-	todoGroup := requireBoardStatusGroup(t, payload.Board, boardSectionTodo)
+	todoGroup := requireBoardStatusGroup(t, payload.Board, assistantwire.TodoBoardSectionKeyTodo)
 	if todoGroup.VisibleCount != 0 {
 		t.Fatalf("todo group = %+v, want 0 visible", todoGroup)
 	}
@@ -221,7 +222,7 @@ func TestParentTodoWithRunningSubtaskRollsUpInBoardAndDetailInMemory(t *testing.
 	if detailResp.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/todos/{id}: %d %s", detailResp.Code, detailResp.Body.String())
 	}
-	var detail struct{ Todo listedTodo }
+	var detail struct{ Todo readmodel.ListedTodo }
 	if err := json.Unmarshal(detailResp.Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}

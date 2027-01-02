@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -15,7 +16,7 @@ type todoListQuery struct {
 	closedWindow        int64
 	paged               bool
 	fields              string
-	after               todoPageCursor
+	after               todolist.Cursor
 	conversation        string
 	relatedConversation string
 	waitingKind         string
@@ -28,8 +29,8 @@ func observeTodoListInput[Value any](ctx context.Context, observed Value, read f
 
 func rejectTodoListCache(ctx context.Context) { todolist.RejectInput(ctx) }
 
-func (s *Service) observeTodoDirectionAliases(ctx context.Context, rows []listedTodo) {
-	todolist.ObserveDirectionAliases(ctx, rows, func(row listedTodo) (string, bool) {
+func (s *Service) observeTodoDirectionAliases(ctx context.Context, rows []readmodel.ListedTodo) {
+	todolist.ObserveDirectionAliases(ctx, rows, func(row readmodel.ListedTodo) (string, bool) {
 		if row.DirectionStored || row.DirectionID != "" || row.Supervision == nil {
 			return "", false
 		}

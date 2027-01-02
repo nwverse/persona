@@ -11,6 +11,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todocategory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -139,7 +140,7 @@ func (s *Service) todoCategorySignals(ctx context.Context, t todobook.Todo) (tod
 	return newTodoCategorySignals(t.Title, t.Project, source, repositories, fromInbox), nil
 }
 
-func (s *Service) decorateTodoCategories(ctx context.Context, rows []listedTodo) bool {
+func (s *Service) decorateTodoCategories(ctx context.Context, rows []readmodel.ListedTodo) bool {
 	if s.todoCategories().NeverSaved() {
 		return true
 	}

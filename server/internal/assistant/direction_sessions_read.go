@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -73,7 +74,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 			ids[i] = all[i].ID
 		}
 		hidden := s.todosHidden(ctx, ids, nil)
-		all = slices.DeleteFunc(slices.Clone(all), func(t listedTodo) bool { return hidden[t.ID] })
+		all = slices.DeleteFunc(slices.Clone(all), func(t readmodel.ListedTodo) bool { return hidden[t.ID] })
 	}
 	tb := s.directionOwners(all)
 	dirs := tb.resolveEffectiveDirections(all, s.directionNames(ctx, cfg, titles, true))

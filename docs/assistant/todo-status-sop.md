@@ -385,7 +385,7 @@ Every client follows this document with its own copy of the rules, each with the
 | Web | `web/src/lib/todo-triage.ts` | `web/src/lib/todo-triage.test.ts`, `web/src/lib/todo-triage-fixture.test.ts` | Former To-dos page (`Todos.tsx`, removed in #27863) |
 | iOS / Mac | `apple/Shared/TodoTriage.swift` (`TodoTriageLogic`) | `apple/PersonaTests/TodoTriageTests.swift`, `apple/PersonaTests/TodoTriageFixtureTests.swift` | `apple/Persona/Views/Todos/TodosView.swift` |
 | Android | `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TodoTriage.kt` | `android/core/domain/src/test/kotlin/persona/core/domain/tasks/TodoTriageTest.kt`, `TodoTriageFixtureTest.kt` | `android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/PersonalTodosScreen.kt` (the legacy `TodosScreen.kt` page was removed in #34278 PR-4) |
-| Hub | `server/internal/assistant/todo_triage.go` | `server/internal/assistant/todo_triage_test.go` | none: it tells when a leader's task is stuck (#3483) |
+| Hub | none of its own: `server/internal/assistant/todo/projection`, whose answer `server/internal/assistant/todo_v2_projection_adapters.go` names in the SOP's words | `server/internal/assistant/todo_triage_test.go` | none: it tells when a leader's task is stuck (#3483) |
 
 The shared cases in `spec/fixtures/triage` are read by all four implementations: the web app, Apple and Android fixture
 suites, and the hub. A rule change adds or changes a case there first; copying its expected value into a client-only test
@@ -405,7 +405,7 @@ is not done yet.
 The manager works out each to-do's `view` (`schema/wire/todo-view.schema.json`: phase, section, reason, line 2,
 times, marks, asks, steps and rank) and the list's counts and places, by the redesign's decision table
 (`docs/design/proposals/todos-redesign.md` 6.3), in `server/internal/assistant/todo/projection`, fed by
-`server/internal/assistant/todo_projection.go`. The rules' source is the shared cases: `spec/fixtures/todo-view` and
+`server/internal/assistant/todo/readmodel`. The rules' source is the shared cases: `spec/fixtures/todo-view` and
 `spec/fixtures/todo-counts`, whose READMEs list every rule, field, line key (a stable key with string arguments, never
 words: "Line keys"), judgement call and the reasons not produced yet. It differs from the rules above where the
 redesign changes them:
@@ -453,7 +453,7 @@ redesign changes them:
   hello feature `todo_asks` says every manager takes it (`docs/assistant/todos.md` "Decisions the owner can answer").
 
 The list carries it: every row of `GET /api/v1/todos` has its `view` and the answer the list's `counts`, worked out
-once per read over the whole list (`server/internal/assistant/todo_view_routes.go`); `GET /api/v1/todos/{id}` answers
+once per read over the whole list (`server/internal/assistant/todo/readmodel`); `GET /api/v1/todos/{id}` answers
 one row the same way and `GET /api/v1/todos/places` the places (`docs/protocol/protocol.md`, the to-dos rows). Every
 time in a view is absolute, so the list's bytes, and its `ETag`, stay the same while neither the to-dos nor their runs
 change (a working run's latest line is in its row's view). Across managers the hub only adds the counts up and joins
@@ -462,8 +462,8 @@ and only while they are listed do the counts cover every manager. The manager al
 run's change or time alone changes what a row is filed under (`docs/assistant/todos.md` "Live WebSocket pushes").
 
 No client draws from `view` by default yet: the clients switch to it in stage 2, falling back to the rules above for a
-row without one. Until then every client, and the hub's own triage for the direction tree and leader reports
-(`todo_triage.go`), follows the rules above. The web's Developing Persona shadow compares the two on real data and
+row without one. Until then every client follows the rules above. The hub's direction tree and leader reports read
+`view`, named in the SOP's words (`todo_v2_projection_adapters.go`). The web's Developing Persona shadow compares the two on real data and
 records what the decided differences (the list above, Steps rolling up and Someday;
 `web/src/features/tasks/todo-view-legacy.ts` `BY_DESIGN`) do not explain (`docs/web/web.md` "Developing Persona").
 

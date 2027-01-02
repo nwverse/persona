@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -25,16 +26,16 @@ func TestCanWaitDecisionVisibleWithoutPushWithOrWithoutBriefing(t *testing.T) {
 		listed := todoNow(s, todo.ID)
 		// This fixture starts quiet research; validate the public owner-visible list.
 		listed.Quiet = false
-		list := []listedTodo{{Todo: listed, Ask: &ask}}
+		list := []readmodel.ListedTodo{{Todo: listed, Ask: &ask}}
 		for _, v2 := range []bool{false, true} {
 			cfg := s.settings(t.Context())
 			cfg.TodosV2 = new(v2)
-			p := s.projectTodoRows(t.Context(), list, time.Now(), nil, cfg, false)
-			if p.err != nil {
-				t.Fatal(p.err)
+			p := s.todoReads().Project(t.Context(), list, time.Now(), s.todoReadRequest(t.Context(), cfg), nil, false, true)
+			if p.Err != nil {
+				t.Fatal(p.Err)
 			}
-			if len(p.views) != 1 || p.views[0].Section != assistantwire.TodoListSectionNeedsYou || p.counts().NeedsYou != 0 || p.counts().Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
-				t.Fatalf("briefing=%v v2=%v: receipt promises visibility but view=%+v counts=%+v", briefing, v2, p.views, p.counts())
+			if len(p.Views) != 1 || p.Views[0].Section != assistantwire.TodoListSectionNeedsYou || p.Counts().NeedsYou != 0 || p.Counts().Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
+				t.Fatalf("briefing=%v v2=%v: receipt promises visibility but view=%+v counts=%+v", briefing, v2, p.Views, p.Counts())
 			}
 		}
 		if deadlinePushes(f, todo.ID) != 0 || len(cardsWith(posts(), rolloutReason)) != 0 {
@@ -44,14 +45,14 @@ func TestCanWaitDecisionVisibleWithoutPushWithOrWithoutBriefing(t *testing.T) {
 }
 
 func TestCanWaitDecisionBoardAgreesWithVisibleProjection(t *testing.T) {
-	row := listedTodo{stateSection: "can_wait", View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou, CanWait: true}}
-	section, _ := classifyBoardSection(row)
-	if section != boardSectionNeedsYou {
+	row := readmodel.ListedTodo{StateSection: "can_wait", View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou, CanWait: true}}
+	section, _ := row.BoardSection()
+	if section != assistantwire.TodoBoardSectionKeyNeedsYou {
 		t.Fatalf("canonical decision is buried in %s", section)
 	}
 	row.View.Section = assistantwire.TodoListSectionCanWait
-	section, _ = classifyBoardSection(row)
-	if section != boardSectionCanWait {
+	section, _ = row.BoardSection()
+	if section != assistantwire.TodoBoardSectionKeyCanWait {
 		t.Fatalf("non-decision deferred row moved into %s", section)
 	}
 }

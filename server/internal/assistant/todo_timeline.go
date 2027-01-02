@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -14,6 +13,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/rounds"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/history"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,13 +35,6 @@ import (
 // a to-do whose history may hold a private space's words, whose routes answer it 404 (todoScoped, todo_scope.go), and
 // no answered cards, whose records hold what the owner typed into a card's fields and do not say whose card it was (a
 // Just me card, a space run's).
-
-const (
-	// todoTimelineFeedCap is how many of a to-do's feed items a read takes, the newest: a to-do has a few hundred at
-	// most, and the cap keeps a runaway one's read bounded. A to-do past it serves the rounds that began within them
-	// (history.Window).
-	todoTimelineFeedCap = 1000
-)
 
 // The pager and its bounds live in internal/assistant/task/rounds; these aliases keep the root route tests' names.
 const todoTimelinePage, todoTimelineMaxPage = rounds.DefaultPage, rounds.MaxPage
@@ -70,7 +63,8 @@ func (s *Service) todoRoundsHandler(w http.ResponseWriter, r *http.Request) {
 	if f := s.todoItemCopyHook; f != nil {
 		f(id)
 	}
-	list, err := s.listedTodosOf(ctx, false, map[string]bool{id: true}) // loads the to-dos first
+	reads, loc := s.todoReads(), s.location(ctx)
+	list, err := reads.Collect(ctx, false, true, map[string]bool{id: true}, loc) // loads the to-dos first
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return
@@ -83,7 +77,7 @@ func (s *Service) todoRoundsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	sessions := s.todoFactsWithRuns(ctx, list, s.location(ctx), s.todoRunsForRows(ctx, list))[0].Sessions
+	sessions := reads.RunFacts(ctx, list, loc)[0].Sessions
 	list[0].Todo = s.withBrief(list[0].Todo) // as the item route lists it
 	raw, err := json.Marshal(list[0])
 	if err != nil {
@@ -173,7 +167,7 @@ func (s *Service) todoItemDetail(ctx context.Context, t todobook.Todo, raw json.
 
 // todoTimelineOf works out the timeline of the to-do whose row is raw, as GET /api/v1/todos/{id} lists it (with its
 // brief and lineage; its view, when there, is not read), with sessions its active runs' sessions as its view reads them
-// (todoFactsOf). For an extension (ext) it leaves out the answered cards; a to-do it is not shown never gets here
+// (readmodel.Reader.RunFacts). For an extension (ext) it leaves out the answered cards; a to-do it is not shown never gets here
 // (todoScoped). The row is read from its JSON, as the shared cases give it, so the timeline sees exactly what the apps
 // do: an open ask's id is formed from asked_at as listed, as the view forms it. An error when the feed's items about it
 // or its decisions cannot be read.
@@ -197,64 +191,33 @@ func (s *Service) readTodoHistory(ctx context.Context, raw json.RawMessage, sess
 			return timelinewire.Derived{}, nil, err
 		}
 	}
-	in.Decisions = todoTimelineDecisions(decisions)
 	in.Machines = s.todoMachineNames(ctx, in.Feed)
-	if len(in.Feed) < todoTimelineFeedCap {
-		return history.Derive(in), decisions, nil
-	}
-	return history.Window(in), decisions, nil
+	return readmodel.Timeline(in, decisions), decisions, nil
 }
 
 // todoFeed are the feed's items about to-do id of the kinds the timeline reads, in every conversation (the origin's,
-// a supervisor's, "" for a hand-written to-do's relays), the newest todoTimelineFeedCap of them, newest first: from
+// a supervisor's, "" for a hand-written to-do's relays), the newest readmodel.TimelineFeedCap of them, newest first: from
 // the store (FeedByRef), else from memory. For an extension (ext) without the answered cards.
 func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timelinewire.FeedItem, error) {
-	kinds := timelinewire.FeedKinds()
-	if ext {
-		kinds = slices.DeleteFunc(kinds, func(k string) bool { return k == feedAnswered })
-	}
+	kinds := readmodel.TimelineKinds(ext)
 	var items []assistantwire.FeedItem
 	if st := s.store(); st != nil {
-		rows, err := st.FeedByRef(ctx, id, kinds, todoTimelineFeedCap)
+		rows, err := st.FeedByRef(ctx, id, kinds, readmodel.TimelineFeedCap)
 		if err != nil {
 			return nil, err
 		}
 		items = feedwindow.FeedItemsOfRows(rows, id)
 	} else {
-		items = s.tasks.memory.Timeline(id, kinds, todoTimelineFeedCap)
+		items = s.tasks.memory.Timeline(id, kinds, readmodel.TimelineFeedCap)
 	}
-	out := make([]timelinewire.FeedItem, 0, len(items))
-	for _, it := range items {
-		if it.Kind != feedNotice && !feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body) {
-			out = append(out, timelinewire.FeedItem{ID: it.ID, At: it.At, Kind: it.Kind, Body: it.Body})
-		}
-	}
-	return out, nil
-}
-
-// todoTimelineDecisions adapts the stored decision history to the conversation rounds.
-func todoTimelineDecisions(rows []db.TodoDecisionRow) []timelinewire.Decision {
-	out := make([]timelinewire.Decision, len(rows))
-	for i, d := range rows {
-		out[i] = timelinewire.Decision{ID: d.ID, Question: d.Question, Choice: d.Choice, Reason: d.Reason, Source: d.Source, SourceMachine: d.SourceMachine, SourceSession: d.SourceSession, SourceMessage: d.SourceMessage, SupersededBy: d.SupersededBy, CreatedAt: d.CreatedAt}
-	}
-	return out
+	return readmodel.TimelineFeed(items), nil
 }
 
 // todoMachineNames are the computers' names by id, which a run's receipt written before #10465 names its computer by
 // (as the hub names it, finishTurn); nil when every turn's receipt in feed names its run, as the timeline reads it
 // (both ids), so only an older history needs them. From the fleet this process carries, else asked of the hub.
 func (s *Service) todoMachineNames(ctx context.Context, feed []timelinewire.FeedItem) map[string]string {
-	older := slices.ContainsFunc(feed, func(f timelinewire.FeedItem) bool {
-		var b struct {
-			State     string `json:"state"`
-			MachineID string `json:"machine_id"`
-			SessionID string `json:"session_id"`
-		}
-		return f.Kind == feedReceipt && json.Unmarshal(f.Body, &b) == nil && b.State != "failed" &&
-			(b.MachineID == "" || b.SessionID == "")
-	})
-	if !older {
+	if !readmodel.NamesItsMachines(feed) {
 		return nil
 	}
 	names := map[string]string{}

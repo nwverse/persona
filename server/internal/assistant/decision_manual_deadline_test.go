@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -118,7 +119,7 @@ func TestLegacyTerminalResumePressRefusedBeforeAnyWrite(t *testing.T) {
 			if e.f.sent() != 0 || e.f.callCount() != calls {
 				t.Fatal("a refused press reached a device")
 			}
-			list := []listedTodo{{Todo: todoNow(e.s, "task")}}
+			list := []readmodel.ListedTodo{{Todo: todoNow(e.s, "task")}}
 			if err := e.s.listDecisionReviews(t.Context(), list); err != nil || list[0].DecisionReview == nil ||
 				list[0].DecisionReview.DismissalID != dismissed.DismissalID {
 				t.Fatalf("a refused press undid Don't handle: %+v %v", list[0].DecisionReview, err)

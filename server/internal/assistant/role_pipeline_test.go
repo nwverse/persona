@@ -315,7 +315,7 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 		{Role: "@codeinsight", Prompt: "find"}, {Role: "@dev", Prompt: "fix"}, {Role: "@review", Prompt: "review"},
 	}}, time.Now())
 	require(t, err == nil, "%v", err)
-	list, err := s.listedTodos(t.Context(), false)
+	list, err := listTodosForTest(t.Context(), s, false)
 	require(t, !(err != nil || len(list) != 1 || list[0].RolePipeline == nil || list[0].RolePipeline.Total != 3), "summary on: %+v %v", list, err)
 	if raw, _ := json.Marshal(list[0].Todo); !strings.Contains(string(raw), `"role_pipeline"`) {
 		t.Fatal("role_pipeline was omitted while on")
@@ -327,7 +327,7 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 	if _, err := s.hotSwapRole(t.Context(), todo.ID, assistantwire.RolePipelineHotSwapRequest{Role: "@fast"}, time.Now()); !errors.Is(err, rolepipeline.ErrConflict) {
 		t.Fatalf("hot-swap without an available worker: %v", err)
 	}
-	list, _ = s.listedTodos(t.Context(), false)
+	list, _ = listTodosForTest(t.Context(), s, false)
 	if rp := list[0].RolePipeline; rp == nil || rp.Current != 1 || rp.LastSwap == nil || rp.LastSwap.ToRole != "@fast" || !rp.Stages[0].Done {
 		t.Fatalf("summary after advance and swap: %+v", rp)
 	}
@@ -337,13 +337,13 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"timer leak"}}, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	list, _ = s.listedTodos(t.Context(), false)
+	list, _ = listTodosForTest(t.Context(), s, false)
 	if rp := list[0].RolePipeline; rp == nil || rp.State != "rework" || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") || !rp.Stages[2].SentBack || rp.ReworkRounds != 1 {
 		t.Fatalf("summary rework: %+v", rp)
 	}
 	off := false
 	setSettings(t, s, func(v *Settings) { v.Features.Try("collaboration_roles", &off) })
-	list, _ = s.listedTodos(t.Context(), false)
+	list, _ = listTodosForTest(t.Context(), s, false)
 	require(t, !(list[0].RolePipeline != nil), "summary while off: %+v", list[0].RolePipeline)
 	if raw, _ := json.Marshal(list[0].Todo); strings.Contains(string(raw), `"role_pipeline"`) {
 		t.Fatal("role_pipeline was not omitted while off")
@@ -368,7 +368,7 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 		Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"timer leak"}}, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	list, err := s.listedTodos(t.Context(), false)
+	list, err := listTodosForTest(t.Context(), s, false)
 	require(t, !(err != nil || len(list) != 1 || list[0].RolePipeline == nil), "rework summary: %+v %v", list, err)
 	if rp := list[0].RolePipeline; rp.State != assistantwire.RolePipelineStateRework || !rp.Stages[1].SentBack || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") {
 		t.Fatalf("active rework should carry its sent-back stage and finding: %+v", rp)
@@ -380,7 +380,7 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 		Verdict: assistantwire.RoleVerdictPass, Summary: "passed"}, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	list, _ = s.listedTodos(t.Context(), false)
+	list, _ = listTodosForTest(t.Context(), s, false)
 	rp := list[0].RolePipeline
 	require(t, !(rp == nil || rp.State != assistantwire.RolePipelinePendingReview), "passed summary state: %+v", rp)
 	for i, stage := range rp.Stages {
@@ -619,7 +619,7 @@ func TestPlanStartCreatesAndProjectsRolePipeline(t *testing.T) {
 			}
 			loaded, err := s.loadPlan(ctx, plan.ID)
 			require(t, err == nil && len(loaded.Tasks) == 1 && loaded.Tasks[0].TodoID == task.ID, "started plan = %+v %v", loaded, err)
-			list, err := s.listedTodos(ctx, false)
+			list, err := listTodosForTest(ctx, s, false)
 			require(t, err == nil && len(list) == 1 && list[0].RolePipeline != nil, "missing pipeline: %v", err)
 			rp := list[0].RolePipeline
 			require(t, rp.State == assistantwire.RolePipelineRunning && len(rp.Stages) == cmp.Or(len(tc.spec.Stages), 3) && rp.Stages[0].Role == "@codeinsight", "pipeline = %+v", rp)

@@ -24,7 +24,7 @@ import (
 )
 
 // Facts is one to-do as the projection reads it. The JSON fields are the ones of a row of GET /api/v1/todos (the
-// manager's listedTodo) that the rules read, under the same names, so a listed row decodes straight into it; the
+// readmodel.ListedTodo) that the rules read, under the same names, so a listed row decodes straight into it; the
 // fields without JSON come from elsewhere.
 type Facts struct {
 	// Canonical is present once a writer has materialized the row's state axes.

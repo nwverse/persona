@@ -270,7 +270,7 @@ func todoRelatedKeys(t *Todo) []string {
 type todoEvidence struct {
 	conversations []string    // its origin and its supervisor
 	links         []TodoAgent // every run it ever had: released, dismissed and done included
-	open          bool        // its view reads its active runs (todoFactsOf): it is open, or its start failed
+	open          bool        // its view reads its active runs (readmodel): it is open, or its start failed
 }
 
 func evidenceOf(t *Todo) *todoEvidence {

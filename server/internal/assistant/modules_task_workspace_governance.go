@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -50,7 +51,7 @@ func (p workspaceGovernancePort) DecisionGroups(ctx context.Context) (modapi.Wor
 	pending, titles := s.pendingDecisionEntries(ctx, false)
 	ids := make([]string, 0, len(pending))
 	for _, entry := range pending {
-		if !workspaceHasTaskWork(entry.todo, false) {
+		if !readmodel.HasTaskWork(entry.todo, false) {
 			ids = append(ids, entry.todo.ID)
 		}
 	}
@@ -59,7 +60,7 @@ func (p workspaceGovernancePort) DecisionGroups(ctx context.Context) (modapi.Wor
 	asks := make(map[wireids.TodoID]assistantwire.TodoDecisionAsk, len(pending))
 	for _, entry := range pending {
 		id := entry.todo.ID
-		if !workspaceHasTaskWork(entry.todo, len(repos[id]) > 0) {
+		if !readmodel.HasTaskWork(entry.todo, len(repos[id]) > 0) {
 			continue
 		}
 		tasks = append(tasks, entry)
@@ -108,7 +109,7 @@ func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.W
 }
 
 func (p workspaceGovernancePort) workspaceDecisionStillPending(ctx context.Context, t todobook.Todo, _ *acceptance.Ask, _ batchDecisionItem) error {
-	if !workspaceHasTaskWork(t, false) && len(p.s.loadOpenTodoRepositories(ctx, []string{t.ID})[t.ID]) == 0 {
+	if !readmodel.HasTaskWork(t, false) && len(p.s.loadOpenTodoRepositories(ctx, []string{t.ID})[t.ID]) == 0 {
 		return db.ErrTodoNotFound
 	}
 	dismissed, err := p.s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t))

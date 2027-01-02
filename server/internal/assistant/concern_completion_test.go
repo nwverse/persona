@@ -19,7 +19,7 @@ func concernTodo(t *testing.T, s *Service, title, origin string) todobook.Todo {
 	td := createRequestAndPiece(t, s, origin, title, "", "", nil)
 	cur, _ := s.book().Resident(td.ID)
 	cur.Kind = db.KindConcern
-	out := copyTodoLocked(&cur)
+	out := todobook.CopyTodo(&cur)
 	seedTodoMap(s, map[string]*todobook.Todo{td.ID: &cur})
 	return out
 }

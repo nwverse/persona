@@ -532,7 +532,7 @@ func ApplyWireDetails(
 ) {
 	dst.ItemType = assistantwire.TrayItemType(itemType)
 	dst.Audience = audience
-	// listedTodo tags PrerequisiteBlockers with omitzero: Go's omitzero omits only nil slices, keeping non-nil empty []string{}.
+	// readmodel.ListedTodo tags PrerequisiteBlockers with omitzero: Go's omitzero omits only nil slices, keeping non-nil empty []string{}.
 	dst.PrerequisiteBlockers = slices.Clone(prereqBlockers)
 	if decisionLater != nil {
 		dst.DecisionLater = &assistantwire.TodoDecisionLater{

@@ -14,6 +14,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -23,7 +24,7 @@ import (
 func TestTodosV2DirectionVisibilityPrecedenceAndInheritance(t *testing.T) {
 	base := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
 	directions := map[string]string{"dir_a": "Alpha", "dir_b": "Beta", "dir_c": "Gamma"}
-	items := []listedTodo{
+	items := []readmodel.ListedTodo{
 		{Todo: todobook.Todo{ID: "explicit_wins", DirectionID: " dir_c ", Supervision: &todobook.Supervision{Supervisor: "dir_a"}, Origin: "dir_b", PartOf: "sup_parent", CreatedAt: base}},
 		{Todo: todobook.Todo{ID: "sup_wins", Supervision: &todobook.Supervision{Supervisor: "dir_a"}, Origin: "dir_b", PartOf: "origin_parent", CreatedAt: base}},
 		{Todo: todobook.Todo{ID: "origin_wins", Supervision: &todobook.Supervision{Supervisor: "conv_main"}, Origin: "dir_b", PartOf: "sup_parent", CreatedAt: base}},
@@ -76,10 +77,10 @@ func TestTodosV2DetailInheritsDirectionOnlyFromVisibleAncestors(t *testing.T) {
 	child := e.task("Child outside the private space", func(todo *todobook.Todo) { todo.PartOf, todo.DirectionStored = parent, false })
 	public := e.task("Visible parent", func(todo *todobook.Todo) { todo.DirectionID = "conv_lead_b" })
 	publicChild := e.task("Visible child", func(todo *todobook.Todo) { todo.PartOf, todo.DirectionStored = public, false })
-	read := func(role, id string) (int, listedTodo) {
+	read := func(role, id string) (int, readmodel.ListedTodo) {
 		t.Helper()
 		w := doTopologyHTTP(e.s, role, http.MethodGet, "/api/v1/todos/"+id, "")
-		var payload struct{ Todo listedTodo }
+		var payload struct{ Todo readmodel.ListedTodo }
 		requireSupervisionOK(t, json.Unmarshal(w.Body.Bytes(), &payload))
 		return w.Code, payload.Todo
 	}
@@ -129,18 +130,18 @@ func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 		umbrellaSiblingID: {"conv_lead_b", "Push relay"}, mixedParentID: {"", ""},
 		mixedChildAID: {"conv_lead_a", "Android parity"}, mixedChildBID: {"conv_lead_b", "Push relay"}, standaloneID: {"", ""},
 	}
-	checkDir := func(label, id string, row listedTodo) {
+	checkDir := func(label, id string, row readmodel.ListedTodo) {
 		if want, ok := wantByID[id]; ok && (row.EffectiveDirectionID != want.id || row.EffectiveDirectionName != want.name) {
 			t.Errorf("%s[%s]: got (%q, %q), want (%q, %q)", label, id, row.EffectiveDirectionID, row.EffectiveDirectionName, want.id, want.name)
 		}
 	}
 	var onList struct {
-		Todos []listedTodo                       `json:"todos"`
+		Todos []readmodel.ListedTodo             `json:"todos"`
 		Board *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	getJSON("/api/v1/todos", &onList)
 	failSupervisionIf(t, onList.Board == nil, "todos_v2=true expected board in GET /api/v1/todos")
-	byID, boardDirOf := make(map[string]listedTodo, len(onList.Todos)), map[string]string{}
+	byID, boardDirOf := make(map[string]readmodel.ListedTodo, len(onList.Todos)), map[string]string{}
 	for _, row := range onList.Todos {
 		byID[row.ID] = row
 	}
@@ -158,22 +159,22 @@ func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 		}
 	}
 	var onBounded struct {
-		Todos []listedTodo `json:"todos"`
+		Todos []readmodel.ListedTodo `json:"todos"`
 	}
 	getJSON("/api/v1/todos?closed_limit=1", &onBounded)
 	for _, row := range onBounded.Todos {
 		checkDir("bounded", row.ID, row)
 	}
-	seenPaged := map[string]listedTodo{}
+	seenPaged := map[string]readmodel.ListedTodo{}
 	for cursor, page := "", 0; page < 10; page++ {
 		path := "/api/v1/todos?limit=2"
 		if cursor != "" {
 			path += "&cursor=" + cursor
 		}
 		var pagePayload struct {
-			Todos      []listedTodo `json:"todos"`
-			NextCursor string       `json:"next_cursor"`
-			HasMore    bool         `json:"has_more"`
+			Todos      []readmodel.ListedTodo `json:"todos"`
+			NextCursor string                 `json:"next_cursor"`
+			HasMore    bool                   `json:"has_more"`
 		}
 		getJSON(path, &pagePayload)
 		for _, row := range pagePayload.Todos {
@@ -193,7 +194,7 @@ func TestTodosV2DirectionVisibilityHTTPListPaginatedAndSingle(t *testing.T) {
 	}
 	for _, id := range []string{inheritedChildID, umbrellaID, umbrellaSiblingID, mixedParentID, standaloneID} {
 		var single struct {
-			Todo listedTodo `json:"todo"`
+			Todo readmodel.ListedTodo `json:"todo"`
 		}
 		getJSON("/api/v1/todos/"+id, &single)
 		checkDir("GET /api/v1/todos", id, single.Todo)

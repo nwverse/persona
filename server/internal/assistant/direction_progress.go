@@ -9,6 +9,7 @@ import (
 
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -234,7 +235,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 				bl.Stuck++
 				// The stall clock is the same last-activity source taskStuck uses, without live
 				// session lookups: the compact line names the longest inactivity, not a reason.
-				if last := triageLastActivity(listedTodo{Todo: t}, triageLookup(nil), time.Time{}, false); !last.IsZero() &&
+				if last := triageLastActivity(readmodel.ListedTodo{Todo: t}, triageLookup(nil), time.Time{}, false); !last.IsZero() &&
 					(stuckOldest.IsZero() || last.Before(stuckOldest)) {
 					stuckOldest = last
 				}

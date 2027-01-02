@@ -54,18 +54,18 @@ func (p workspaceOrchestrationPort) Hierarchy(ctx context.Context, task modapi.W
 		return out, nil
 	}
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
+	rows, err := s.todoReads().Collect(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return modapi.WorkspaceHierarchy{}, p.readError(err)
 	}
 	// VisitReadRows clears Steps in visitOwn, so projecting the neighborhood gives projected.tasks
 	// the same per-task Core summaries as GET /api/v1/tasks.
-	projected := s.projectTodoReads(ctx, rows, s.viewBook.Now(), s.todoSupersededFor(rows, s.viewBook.Now()), cfg, true, false)
-	if projected.err != nil {
-		return modapi.WorkspaceHierarchy{}, p.readError(projected.err)
+	projected := s.todoReads().Project(ctx, rows, s.viewBook.Now(), s.todoReadRequest(ctx, cfg), s.todoSupersededFor(rows, s.viewBook.Now()), true, false)
+	if projected.Err != nil {
+		return modapi.WorkspaceHierarchy{}, p.readError(projected.Err)
 	}
 	for i, row := range rows {
-		summary := &projected.tasks[i].summary
+		summary := &projected.Tasks[i].Summary
 		if row.ID == parent && row.ID != id {
 			out.Parent = summary
 		}

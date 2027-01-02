@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 )
 
 func TestDraftPROwnershipReadsAuthenticatedAuthor(t *testing.T) {
@@ -107,7 +108,7 @@ func TestDraftPRFactsStayButSupervisorIsNotWoken(t *testing.T) {
 				t.Fatalf("own-draft noise notified the supervisor: %q", notices)
 			}
 			got := todoNow(s, task.ID)
-			if tc.draft && triageWaitingForMerge(listedTodo{Todo: got}, "unread", time.Now()) {
+			if tc.draft && placeForTest(readmodel.ListedTodo{Todo: got}, noSessions, time.Now()).Rule == rulePROpen {
 				t.Fatal("a draft entered Waiting for merge")
 			}
 			if tc.draft && got.PRStatus == nil {

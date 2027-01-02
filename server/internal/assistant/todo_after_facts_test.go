@@ -253,7 +253,7 @@ func TestTodoAfterReadinessHandlesInvalidPrerequisitesAndStoreErrors(t *testing.
 	cycC := createRequestAndPiece(t, s, "conv1", "Cycle C", "[contract:ready]\nunlock_stage: contract_ready", root.ID, []string{cycB.ID})
 	bookEditFull(s, cycA.ID, func(t *todobook.Todo) {
 		t.After = []string{cycC.ID}
-		cycA = copyTodoLocked(t)
+		cycA = todobook.CopyTodo(t)
 	})
 
 	if _, ready, err := s.checkTodoAfterReady(ctx, cycA); err != nil || ready {
@@ -264,7 +264,7 @@ func TestTodoAfterReadinessHandlesInvalidPrerequisitesAndStoreErrors(t *testing.
 	selfLoop := createRequestAndPiece(t, s, "conv1", "Self loop", "[contract:ready]\nunlock_stage: contract_ready", root.ID, nil)
 	bookEditFull(s, selfLoop.ID, func(t *todobook.Todo) {
 		t.After = []string{selfLoop.ID}
-		selfLoop = copyTodoLocked(t)
+		selfLoop = todobook.CopyTodo(t)
 	})
 
 	if _, ready, err := s.checkTodoAfterReady(ctx, selfLoop); err != nil || ready {

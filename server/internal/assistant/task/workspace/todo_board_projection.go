@@ -25,7 +25,7 @@ type Row interface {
 	ID() string
 	PartOf() string
 	// Section is the board section the to-do files under and its order within that section (the root's
-	// classifyBoardSection).
+	// readmodel.ListedTodo.BoardSection).
 	Section() (assistantwire.TodoBoardSectionKey, int)
 	// Stated reports whether the read stated the to-do's section instead of leaving it to the to-do's view.
 	Stated() bool

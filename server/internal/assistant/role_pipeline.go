@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -77,21 +78,13 @@ func (s *Service) dispatchRolePipelineForTodo(ctx context.Context, todoID string
 	}
 }
 
-func (s *Service) hydrateTodoRolePipelines(ctx context.Context, list []listedTodo) error {
-	if !s.rolePipelineOn(ctx) {
-		return nil
-	}
-	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.viewBook.Now())
-	return err
-}
-
-func (s *Service) projectionPipelines(ctx context.Context, list []listedTodo) (map[string]*assistantwire.RolePipeline, error) {
+func (s *Service) projectionPipelines(ctx context.Context, list []readmodel.ListedTodo) (map[string]*assistantwire.RolePipeline, error) {
 	if !s.rolePipelineOn(ctx) {
 		return nil, nil
 	}
 	gen := s.book().Generation()
 	host := rolePipelineStoreHost{s}
-	loaded, missing, pipeGen := s.rolePipelines.CachedManyWithGen(todoQueuedPlanIDs(list))
+	loaded, missing, pipeGen := s.rolePipelines.CachedManyWithGen(projection.MapIDs(list, func(row readmodel.ListedTodo) string { return row.ID }))
 	if len(missing) == 0 {
 		return loaded, ctx.Err()
 	}
@@ -119,7 +112,7 @@ func (s *Service) projectionPipelines(ctx context.Context, list []listedTodo) (m
 
 type taskFactsOnly struct{}
 
-func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, facts []projection.Facts, runs todoRunInputs, superseded map[string][2]string, now time.Time) error {
+func (s *Service) projectRolePipelines(ctx context.Context, list []readmodel.ListedTodo, facts []projection.Facts, runs readmodel.RunInputs, superseded map[string][2]string, now time.Time) error {
 	if ctx.Value(taskFactsOnly{}) == true {
 		return nil
 	}
@@ -150,7 +143,7 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 		}
 		tf := s.rolePipelineRowFacts(ctx, list[i], &facts[i])
 		tf.Superseded = isSuperseded
-		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.sessions, now)
+		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.Sessions, now)
 	}
 	return ctx.Err()
 }
@@ -488,28 +481,28 @@ func (s *Service) rolePipelineRoutes() {
 // from the caller's snapshot, so projection cannot reread or reconcile a different revision.
 func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assistantwire.RolePipeline, now time.Time) (rolepipeline.TaskFacts, *assistantwire.RolePipelineSummary) {
 	cfg, ok := s.settingsLastGood(ctx)
-	ids, _ := s.todoDetailNeighborhood(id, false)
+	ids, _ := s.todoReads().Neighborhood(id, false)
 	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
 	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
 	if _, readable, _ := s.accept.Read(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
-	list, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
+	list, err := s.todoReads().Collect(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return unavailable, nil
 	}
-	p := s.projectTodoReads(context.WithValue(ctx, taskFactsOnly{}, true), list, now, s.todoSupersededFor(list, now), cfg, true, legacy)
-	if p.err != nil || p.taskListErr != nil {
+	p := s.todoReads().Project(context.WithValue(ctx, taskFactsOnly{}, true), list, now, s.todoReadRequest(context.WithValue(ctx, taskFactsOnly{}, true), cfg), s.todoSupersededFor(list, now), true, legacy)
+	if p.Err != nil || p.TaskListErr != nil {
 		return unavailable, nil
 	}
 	for i, row := range list {
 		if row.ID == id {
-			view, wait := p.views[i], p.waits[i]
+			view, wait := p.Views[i], p.Waits[i]
 			if !legacy {
-				view, wait = p.tasks[i].view, p.tasks[i].wait
+				view, wait = p.Tasks[i].View, p.Tasks[i].Wait
 			}
-			return todolist.ProjectPipelineTask(doc, s.rolePipelineRowFacts(ctx, row, &p.facts[i]), &p.facts[i], view, wait, now)
+			return todolist.ProjectPipelineTask(doc, s.rolePipelineRowFacts(ctx, row, &p.Facts[i]), &p.Facts[i], view, wait, now)
 		}
 	}
 	return unavailable, nil
@@ -966,10 +959,10 @@ func (s *Service) rolePipelineTaskFacts(ctx context.Context, t todobook.Todo, no
 	return facts
 }
 
-func (s *Service) rolePipelineRowFacts(ctx context.Context, row listedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
+func (s *Service) rolePipelineRowFacts(ctx context.Context, row readmodel.ListedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
 	t := row.Todo
 	state := assistantwire.ReconcileReviewState(t.Supervision.StateOf(t))
-	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: todobook.OwnerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: todobook.SupervisorOf(t)})
+	task := todolist.PipelineFacts(facts, state, row.DecisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: todobook.OwnerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: todobook.SupervisorOf(t)})
 	return task
 }
 
@@ -982,6 +975,6 @@ func (h pipelineReviewHost) PendingOwnerQuestion(id string) bool {
 type pipelineVerdictHost struct{ s *Service }
 
 func (h pipelineVerdictHost) PipelineSuperseded(cur todobook.Todo, now time.Time) bool {
-	_, ok := h.s.todoSupersededFor([]listedTodo{{Todo: cur}}, now)[cur.ID]
+	_, ok := h.s.todoSupersededFor([]readmodel.ListedTodo{{Todo: cur}}, now)[cur.ID]
 	return ok
 }

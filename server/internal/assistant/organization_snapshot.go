@@ -8,6 +8,7 @@ import (
 
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
@@ -46,7 +47,7 @@ func orgMainNodeID(cfg Settings) string {
 	}
 	return "main:" + cfg.Main
 }
-func orgRuntimeState(session *proto.Session, sub *proto.Subagent, task *listedTodo, key [2]string, fresh orgAvailability, acceptLoaded bool) (*string, string, orgAvailability) {
+func orgRuntimeState(session *proto.Session, sub *proto.Subagent, task *readmodel.ListedTodo, key [2]string, fresh orgAvailability, acceptLoaded bool) (*string, string, orgAvailability) {
 	var input organization.Task
 	if task != nil {
 		input = orgTask{task}
@@ -94,7 +95,7 @@ func (a orgTaskAgent) Source() string      { return a.a.Source }
 func (a orgTaskAgent) Via() string         { return a.a.Via }
 func (a orgTaskAgent) Active() bool        { return a.a.Active() }
 
-type orgTask struct{ t *listedTodo }
+type orgTask struct{ t *readmodel.ListedTodo }
 
 func (t orgTask) ID() string           { return t.t.ID }
 func (t orgTask) Title() string        { return t.t.Title }

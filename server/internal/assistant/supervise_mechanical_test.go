@@ -23,7 +23,7 @@ import (
 )
 
 func setMechanicalTodo(s *Service, todo todobook.Todo) {
-	copy := copyTodoLocked(&todo)
+	copy := todobook.CopyTodo(&todo)
 	putTodoAt(s, todo.ID, copy)
 }
 

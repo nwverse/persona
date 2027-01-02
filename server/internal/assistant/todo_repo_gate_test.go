@@ -10,7 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -32,7 +34,7 @@ func TestRepoGateInputsUseExplicitDeliveryLinks(t *testing.T) {
 			{Kind: "pull_request", CanonicalURL: reference.URL, Role: repository.LinkRoleReference},
 		},
 	}}
-	want := []repoGatePR{{URL: delivery.URL, State: "merged"}}
+	want := []gates.RepoPR{{URL: delivery.URL, State: "merged"}}
 
 	for _, tc := range []struct {
 		name string
@@ -44,7 +46,7 @@ func TestRepoGateInputsUseExplicitDeliveryLinks(t *testing.T) {
 		{"same-repo reference", todobook.Todo{PRStatus: &delivery, OtherPRs: []stages.TodoPRStatus{reference}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inputs := buildRepoGateInputs(tc.todo, bound)
+			inputs := readmodel.RepoGateInputs(tc.todo, bound)
 			if len(inputs) != 1 || !inputs[0].IsTarget || !reflect.DeepEqual(inputs[0].PRs, want) {
 				t.Fatalf("repo gate inputs = %+v, want one target with PRs %+v", inputs, want)
 			}
@@ -73,8 +75,8 @@ func TestTodosV2RepoGateTracksDeliveryAcrossTargets(t *testing.T) {
 		blocking bool
 		ready    int
 	}{
-		{name: "binding only", want: repoGateMissingPR, ready: 1},
-		{name: "closed without merging", pr: &stages.TodoPRStatus{URL: webPR, State: "closed", Checks: "failure"}, want: repoGateMissingPR, ready: 1},
+		{name: "binding only", want: assistantwire.TodoRepoGateStateMissingPr, ready: 1},
+		{name: "closed without merging", pr: &stages.TodoPRStatus{URL: webPR, State: "closed", Checks: "failure"}, want: assistantwire.TodoRepoGateStateMissingPr, ready: 1},
 		{name: "checks running", pr: &stages.TodoPRStatus{URL: webPR, State: "open", Checks: "pending"}, want: repoGateChecksPending, blocking: true, ready: 1},
 		{name: "checks failed", pr: &stages.TodoPRStatus{URL: webPR, State: "open", Checks: "failure"}, want: repoGateBlockedCI, blocking: true, ready: 1},
 		{name: "review required", pr: &stages.TodoPRStatus{URL: webPR, State: "open", Review: "required", Checks: "success"}, want: repoGateAwaitingReview, blocking: true, ready: 1},
@@ -86,7 +88,7 @@ func TestTodosV2RepoGateTracksDeliveryAcrossTargets(t *testing.T) {
 				bindings[1].Links = []repository.TaskLink{{Kind: "pull_request", CanonicalURL: webPR, Role: repository.LinkRoleDelivery}}
 			}
 			todo := todobook.Todo{PRStatus: tc.pr, OtherPRs: []stages.TodoPRStatus{{URL: apiPR, State: "merged"}}}
-			gate := projectRepoGate(todo, bindings)
+			gate := readmodel.RepoGate(todo, bindings)
 			if gate == nil || gate.State != tc.want || gate.ReadyCount != tc.ready || gate.TargetCount != 2 {
 				t.Fatalf("repo gate = %+v, want %s with %d/2 targets ready", gate, tc.want, tc.ready)
 			}
@@ -94,7 +96,7 @@ func TestTodosV2RepoGateTracksDeliveryAcrossTargets(t *testing.T) {
 			if tc.blocking {
 				wantRepo, wantPR = "org/web", webPR
 			}
-			if gate.BlockingRepo != wantRepo || gate.BlockingPr != wantPR || (repoGateProjection(gate) != nil) != tc.blocking {
+			if gate.BlockingRepo != wantRepo || gate.BlockingPr != wantPR || (gates.RepoGateWait(gate) != nil) != tc.blocking {
 				t.Fatalf("repo gate = %+v, want blocker %q %q", gate, wantRepo, wantPR)
 			}
 		})
@@ -132,7 +134,7 @@ func TestTodosV2MergedPrerequisiteUsesTargetDeliveryBindings(t *testing.T) {
 	assert := func(wantGate assistantwire.TodoRepoGateState, wantMerged bool) {
 		t.Helper()
 		current := todoNow(s, pre.ID)
-		if gate := projectRepoGate(current, bound); gate == nil || gate.State != wantGate {
+		if gate := readmodel.RepoGate(current, bound); gate == nil || gate.State != wantGate {
 			t.Fatalf("repo gate = %+v, want %s", gate, wantGate)
 		}
 		for _, task := range []PlanTask{{}, {UnlockStage: "merged"}} {
@@ -146,7 +148,7 @@ func TestTodosV2MergedPrerequisiteUsesTargetDeliveryBindings(t *testing.T) {
 		}
 	}
 	observe(api, "merged")
-	assert(repoGateMissingPR, false)
+	assert(assistantwire.TodoRepoGateStateMissingPr, false)
 	if current := todoNow(s, pre.ID); current.Stage != "review" || current.Delivery == nil || current.Delivery.State != stages.DeliveryPR {
 		t.Fatalf("single PR advanced partial delivery: stage=%q, delivery=%+v", current.Stage, current.Delivery)
 	}
@@ -160,7 +162,7 @@ func TestTodosV2MergedPrerequisiteUsesTargetDeliveryBindings(t *testing.T) {
 	observe(web, "open")
 	assert(repoGateReady, false)
 	observe(web, "closed")
-	assert(repoGateMissingPR, false)
+	assert(assistantwire.TodoRepoGateStateMissingPr, false)
 	observe(web, "open")
 	observe(web, "merged")
 	assert(repoGateReady, true)

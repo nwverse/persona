@@ -2,15 +2,11 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/assistant/task/revision"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,29 +64,6 @@ func (s *Service) ViewRecheckBatch(machines map[string]bool, gen, writes uint64)
 	}
 }
 
-// todoViewsSeen holds the views of p, worked out from to-dos read while gen pushes had gone out, against what the
-// apps were told, and says whether one reads differently: the caller tells them again. ids are the to-dos p was
-// worked out for, whose next_change_at replace those kept (one p no longer has is dropped); nil: p is every to-do, and
-// its replace them all. A write can precede its settled push, so the commit checks both versions under the owner's
-// view and publication locks.
-func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[string]bool, moves ...uint64) bool {
-	// Compute expensive task fingerprints before taking the publication locks.
-	listed, next := taskview.ClassifyViews(p.facts, p.views, ids == nil, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
-		if i >= len(p.tasks) {
-			return assistantwire.TaskSummary{}, false, time.Time{}, nil
-		}
-		t := &p.tasks[i]
-		// A source check can lapse without changing the to-do's phase or section.
-		return t.summary, t.listed || t.own, t.nextChangeAt, &t.fingerprint
-	}, p.historical, func(c projection.Class, fp [32]byte, at time.Time) revision.ListedClass {
-		return revision.NewListedClass(c, fp, at)
-	})
-	if len(moves) > 0 {
-		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, ids, p.err != nil, p.taskListErr != nil, s.book().WindowEnabled())
-	}
-	return s.viewBook.CommitPartial(s, &s.revision, gen, writes, listed, next, ids, taskview.SkippedHistorical(p.facts, p.historical), p.err != nil, p.taskListErr != nil, s.book().WindowEnabled())
-}
-
 // ---- the runs ----
 
 func (s *Service) markTodoRunsChanged(machine string, refreshTree bool) {
@@ -146,7 +119,7 @@ func (s *Service) todoViewsCheck(gen, writes uint64, ids map[string]bool, now ti
 	if err != nil {
 		return err
 	}
-	if s.todoViewsSeen(gen, writes, p, ids) {
+	if s.todoReads().ViewsSeen(s, gen, writes, p, ids) {
 		s.todosPushSoon()
 	}
 	return nil
@@ -155,17 +128,15 @@ func (s *Service) todoViewsCheck(gen, writes uint64, ids map[string]bool, now ti
 // todoViewsOf are the views of the to-dos ids at now as a list read works them out; ids hold every to-do their views
 // read (todobook.AroundIDs). Only their rows and their runs' sessions are read. Legacy failed starts look up
 // related-work keys in the book so they read as the whole list has them.
-func (s *Service) todoViewsOf(ctx context.Context, ids map[string]bool, now time.Time) (todoProjection, error) {
+func (s *Service) todoViewsOf(ctx context.Context, ids map[string]bool, now time.Time) (readmodel.TodoProjection, error) {
 	cfg, _ := s.settingsLastGood(ctx)
-	list, err := s.collectTodoRows(ctx, false, ids, cfg.Zone.Location())
+	reads := s.todoReads()
+	list, err := reads.Collect(ctx, false, true, ids, cfg.Zone.Location())
 	if err != nil {
-		return todoProjection{}, err
+		return readmodel.TodoProjection{}, err
 	}
-	var superseded map[string][2]string
-	if slices.ContainsFunc(list, func(row listedTodo) bool { return row.StartError != "" }) {
-		superseded = s.todoSupersededFor(list, now)
-	}
+	superseded := s.todoSupersededFor(list, now)
 	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg)) // keep the shared task fingerprint equal to the Core list
-	p := s.projectTodoRows(ctx, list, now, superseded, cfg, true)
-	return p, p.err
+	p := reads.Project(ctx, list, now, s.todoReadRequest(ctx, cfg), superseded, true, true)
+	return p, p.Err
 }

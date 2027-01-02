@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -103,7 +104,7 @@ func testPureCoreDirection(t *testing.T) {
 	e := pureCoreEnv(t, st, nil)
 	for _, want := range []struct{ id, direction, label string }{{filed, outside, "Release"}, {legacy, leader, "Platform"}} {
 		w := e.must(http.MethodGet, "/api/v1/todos/"+want.id, "")
-		item := pureCoreJSON[struct{ Todo listedTodo }](t, w.Body.Bytes()).Todo
+		item := pureCoreJSON[struct{ Todo readmodel.ListedTodo }](t, w.Body.Bytes()).Todo
 		if item.ID != want.id || item.EffectiveDirectionID != want.direction || item.EffectiveDirectionName != want.label {
 			t.Fatalf("%s attribution = %q %q, want %q %q", want.id, item.EffectiveDirectionID, item.EffectiveDirectionName, want.direction, want.label)
 		}

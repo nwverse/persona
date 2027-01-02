@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -171,15 +172,15 @@ func TestCoreTaskListKeepsSharedLedgerHistoryPostgres(t *testing.T) {
 			}
 			const listPath, revisionPath, legacyPath = "/api/v1/tasks", "/api/v1/tasks/revision", "/api/v1/todos"
 			before := e.must(http.MethodGet, listPath, "")
-			oldBefore := decodeTaskReply[todosList](t, e.must(http.MethodGet, legacyPath, ""))
+			oldBefore := decodeTaskReply[readmodel.List](t, e.must(http.MethodGet, legacyPath, ""))
 			coreRows, _, _ := e.s.viewBook.TaskFingerprints(&e.s.revision, e.s.viewBook.Moves())
 			personal := personalRequest[personalItemResponse](t, e, http.MethodPost, personalItems, `{"title":"Buy milk"}`, http.StatusCreated).Item
 			personalPath := personalItems + "/" + string(personal.ID)
 			personalRequest[personalItemResponse](t, e, http.MethodPatch, personalPath, `{"title":"Buy oat milk"}`, http.StatusOK)
 
 			legacy := e.must(http.MethodGet, legacyPath, "")
-			oldList := decodeTaskReply[todosList](t, legacy)
-			idx := slices.IndexFunc(oldList.Todos, func(row listedTodo) bool { return row.ID == string(personal.ID) })
+			oldList := decodeTaskReply[readmodel.List](t, legacy)
+			idx := slices.IndexFunc(oldList.Todos, func(row readmodel.ListedTodo) bool { return row.ID == string(personal.ID) })
 			if idx < 0 || oldList.Todos[idx].Title != "Buy oat milk" || oldList.Counts.Open != oldBefore.Counts.Open+1 || oldList.Board == nil {
 				t.Fatalf("legacy personal row index = %d, open count = %d (was %d), has board = %t", idx, oldList.Counts.Open, oldBefore.Counts.Open, oldList.Board != nil)
 			}
