@@ -85,6 +85,7 @@ type modelRelayPeerKey struct{}
 type modelRelayHost struct {
 	mu           sync.Mutex
 	active       map[modelRelayKey]*modelRelaySession
+	pendingTails map[*modelRelaySession]struct{} // released sessions whose terminal mux frame is not yet queued
 	perMachine   map[*Machine]int
 	transports   map[modelRelayProxyKey]*http.Transport
 	idle         chan struct{} // created when len(active) transitions 0->1; closed and cleared on 1->0
@@ -158,6 +159,7 @@ type modelRelayProxyKey struct {
 }
 
 type modelRelaySession struct {
+	host     *modelRelayHost
 	machine  *Machine
 	streamID string
 	provider string
@@ -182,6 +184,11 @@ func (s *modelRelaySession) markTerminalQueued() {
 		return
 	}
 	s.terminalOnce.Do(func() {
+		if s.host != nil {
+			s.host.mu.Lock()
+			delete(s.host.pendingTails, s)
+			s.host.mu.Unlock()
+		}
 		if s.terminalQueued != nil {
 			close(s.terminalQueued)
 		}
@@ -233,6 +240,7 @@ func (s *modelRelaySession) beginShutdown(ctx context.Context) {
 func (h *modelRelayHost) initLocked() {
 	if h.active == nil {
 		h.active = map[modelRelayKey]*modelRelaySession{}
+		h.pendingTails = map[*modelRelaySession]struct{}{}
 		h.perMachine = map[*Machine]int{}
 		h.transports = map[modelRelayProxyKey]*http.Transport{}
 	}
@@ -293,6 +301,7 @@ func (h *modelRelayHost) reserve(m *Machine, streamID, provider string, mux *str
 		return nil, nodeproto.ModelRelayCodeLimit, m.name() + " already has the maximum number of active model relay streams."
 	}
 	sess := &modelRelaySession{
+		host:           h,
 		machine:        m,
 		streamID:       streamID,
 		provider:       provider,
@@ -323,6 +332,13 @@ func (h *modelRelayHost) release(sess *modelRelaySession) {
 			h.perMachine[sess.machine] = n
 		}
 		h.activeCount.Store(int64(len(h.active)))
+		if sess.terminalQueued != nil {
+			select {
+			case <-sess.terminalQueued:
+			default:
+				h.pendingTails[sess] = struct{}{}
+			}
+		}
 		if len(h.active) == 0 && h.idle != nil {
 			close(h.idle)
 			h.idle = nil
@@ -370,22 +386,39 @@ func (d *Devices) modelRelayShutdownDrainBudget() time.Duration {
 // connections close immediately and in-flight HTTP/SSE responses finish cleanly with Connection: close rather than
 // lingering on an idle keep-alive socket until the drain budget expires.
 //
-// Terminal frame delivery is synchronized per machine independently of global drain: as soon as every session on a
-// machine has enqueued its terminal mux frame (stream.eof or stream.close), that machine flushes its bulk note queue
-// so completed responses are written to the node even if another stream on another machine hits the drain deadline.
-// On drain deadline expiry, any machine that had at least one completed session also receives a bounded flush of
-// already-enqueued bulk notes before links.closeAll tears down the transport.
+// Terminal frame delivery is synchronized per machine independently of global drain, covering both sessions active
+// at the drain snapshot and sessions released just before the snapshot whose mux read pump has not yet enqueued its
+// terminal frame (pendingTails), as well as any machine that already has queued bulk stream notes in flight:
+// as soon as every session on a machine has enqueued its terminal mux frame (stream.eof or stream.close), that
+// machine flushes its bulk note queue so completed responses are written to the node even if another stream on
+// another machine hits the drain deadline. On drain deadline expiry, any machine that had at least one completed
+// session also receives a bounded flush of already-enqueued bulk notes before links.closeAll tears down the transport.
 func (d *Devices) modelRelayDrain(ctx context.Context) {
-	sessions := d.modelRelay.snapshotFor(nil)
-	if len(sessions) == 0 {
-		return
-	}
-	byMachine := make(map[*Machine][]*modelRelaySession)
-	for _, sess := range sessions {
+	active, pendingTails := d.modelRelay.snapshotDrain()
+	byMachine := make(map[*Machine][]*modelRelaySession, len(active)+len(pendingTails))
+	for _, sess := range active {
 		if sess.machine != nil {
 			byMachine[sess.machine] = append(byMachine[sess.machine], sess)
 		}
 		go sess.beginShutdown(ctx)
+	}
+	for _, sess := range pendingTails {
+		if sess.machine != nil {
+			byMachine[sess.machine] = append(byMachine[sess.machine], sess)
+		}
+	}
+	// Also flush any machine that already has queued bulk notes from a relay stream whose terminal frame was
+	// enqueued right before shutdown began (on a slow node link, writeNotes may still be draining bulkNotes).
+	// Machines with an empty bulkNotes queue are skipped so idle shutdown has zero extra work or delay.
+	d.mu.Lock()
+	for _, m := range d.entries {
+		if _, exists := byMachine[m]; !exists && m.hasBulkNotes() {
+			byMachine[m] = nil
+		}
+	}
+	d.mu.Unlock()
+	if len(byMachine) == 0 && len(active) == 0 {
+		return
 	}
 
 	const postDeadlineFlushCap = 100 * time.Millisecond
@@ -455,6 +488,24 @@ func (h *modelRelayHost) snapshotFor(m *Machine) []*modelRelaySession {
 		}
 	}
 	return out
+}
+
+func (h *modelRelayHost) snapshotDrain() (active, pendingTails []*modelRelaySession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.active) > 0 {
+		active = make([]*modelRelaySession, 0, len(h.active))
+		for _, s := range h.active {
+			active = append(active, s)
+		}
+	}
+	if len(h.pendingTails) > 0 {
+		pendingTails = make([]*modelRelaySession, 0, len(h.pendingTails))
+		for s := range h.pendingTails {
+			pendingTails = append(pendingTails, s)
+		}
+	}
+	return active, pendingTails
 }
 
 func (h *modelRelayHost) closeSession(sess *modelRelaySession, reason string) {

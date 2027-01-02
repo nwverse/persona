@@ -1803,9 +1803,109 @@ func TestModelRelayShutdownDrainFlushesCompletedStreamWhenAnotherStalls(t *testi
 	})
 }
 
+// Regression test (#53367): when a session is released right before modelRelayDrain snapshots active sessions
+// (between closeRelay -> release and the mux read pump enqueueing its final EventEOF onto bulkNotes), modelRelayDrain
+// must still wait for that pending tail's terminalQueued barrier and flush bulkNotes before returning.
+func TestModelRelayDrainFlushesReleasedPendingTailAndQueuedBulkNotes(t *testing.T) {
+	d := New(Options{Logf: func(string, ...any) {}})
+	m := newMachine(d, MachineConfig{ID: "slow-tail-node", Name: "Slow Tail Node", Kind: "link"})
+	d.mu.Lock()
+	d.entries = []*Machine{m}
+	d.mu.Unlock()
+
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess, code, msg := d.modelRelay.reserve(m, nodeproto.ModelStreamInitiatorPrefix+"tail-1", "gw", nil, cancel)
+	if code != "" {
+		t.Fatalf("reserve failed: %s %s", code, msg)
+	}
+
+	// Simulate closeRelay releasing the session before the mux reader enqueues the final EOF frame.
+	d.modelRelay.release(sess)
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after release = %d, want 0", got)
+	}
+
+	// Hold m.bulkNotes.idle open to simulate a slow link still writing queued bulk notes.
+	bulkIdle := make(chan struct{})
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = true
+	m.bulkNotes.idle = bulkIdle
+	m.bulkNotes.mu.Unlock()
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer dcancel()
+		d.modelRelayDrain(dctx)
+	}()
+
+	// Drain must stay blocked waiting for the released session's terminalQueued barrier.
+	select {
+	case <-drainDone:
+		t.Fatal("modelRelayDrain returned before released session enqueued its terminal frame")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Once terminalQueued is signaled, drain must still wait for m.bulkNotes to flush.
+	sess.markTerminalQueued()
+	select {
+	case <-drainDone:
+		t.Fatal("modelRelayDrain returned before bulkNotes finished flushing")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Completing the bulkNotes write unblocks modelRelayDrain immediately.
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = false
+	close(bulkIdle)
+	m.bulkNotes.idle = nil
+	m.bulkNotes.mu.Unlock()
+
+	select {
+	case <-drainDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modelRelayDrain did not return after bulkNotes flushed")
+	}
+
+	// Second case: session already marked terminalQueued before snapshot, but bulkNotes is still draining on a slow link.
+	bulkIdle2 := make(chan struct{})
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = true
+	m.bulkNotes.idle = bulkIdle2
+	m.bulkNotes.mu.Unlock()
+
+	drainDone2 := make(chan struct{})
+	go func() {
+		defer close(drainDone2)
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer dcancel()
+		d.modelRelayDrain(dctx)
+	}()
+
+	select {
+	case <-drainDone2:
+		t.Fatal("modelRelayDrain returned before pre-queued bulkNotes flushed")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = false
+	close(bulkIdle2)
+	m.bulkNotes.idle = nil
+	m.bulkNotes.mu.Unlock()
+
+	select {
+	case <-drainDone2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modelRelayDrain did not return after pre-queued bulkNotes flushed")
+	}
+}
+
 // Property test (#53367, REVIEW.md / server/REVIEW.md): verifies modelRelayHost reserve/release/closeSession/drain
 // and modelRelaySession beginShutdown/setShutdown/terminalQueued invariants across arbitrary interleavings of
-// concurrent dials, releases, shutdown handshakes, cuts, and drain timeouts/cancellations.
+// concurrent dials, releases, pending tail completions, shutdown handshakes, cuts, and drain timeouts/cancellations.
 func TestModelRelayDrainProtocolRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		var h modelRelayHost
@@ -1821,12 +1921,14 @@ func TestModelRelayDrainProtocolRapid(t *testing.T) {
 			shutdownRuns *atomic.Int32
 		}
 		var live []*tracked
+		var pending []*tracked
 		expectedPerMachine := make([]int, numMachines)
 		nextID := 0
 
 		checkInvariants := func() {
 			h.mu.Lock()
 			gotActive := len(h.active)
+			gotPending := len(h.pendingTails)
 			gotIdleNil := h.idle == nil
 			gotPerMachine := make(map[*Machine]int, len(h.perMachine))
 			for m, n := range h.perMachine {
@@ -1836,6 +1938,9 @@ func TestModelRelayDrainProtocolRapid(t *testing.T) {
 
 			if gotActive != len(live) {
 				rt.Fatalf("len(active) = %d, want %d", gotActive, len(live))
+			}
+			if gotPending != len(pending) {
+				rt.Fatalf("len(pendingTails) = %d, want %d", gotPending, len(pending))
 			}
 			if int(h.activeCount.Load()) != len(live) {
 				rt.Fatalf("activeCount = %d, want %d", h.activeCount.Load(), len(live))
@@ -1851,13 +1956,19 @@ func TestModelRelayDrainProtocolRapid(t *testing.T) {
 					rt.Fatalf("perMachine[%d] = %d, want %d", i, gotPerMachine[m], expectedPerMachine[i])
 				}
 			}
+			snapActive, snapPending := h.snapshotDrain()
+			if len(snapActive) != len(live) || len(snapPending) != len(pending) {
+				rt.Fatalf("snapshotDrain = (%d, %d), want (%d, %d)", len(snapActive), len(snapPending), len(live), len(pending))
+			}
 		}
 
 		steps := rapid.IntRange(5, 40).Draw(rt, "steps")
 		for step := range steps {
 			op := rapid.SampledFrom([]string{
 				"reserve",
-				"release",
+				"release_before_terminal",
+				"release_after_terminal",
+				"complete_pending_tail",
 				"close_session",
 				"shutdown_handshake",
 				"drain_now",
@@ -1886,19 +1997,41 @@ func TestModelRelayDrainProtocolRapid(t *testing.T) {
 				live = append(live, &tracked{sess: sess, machineIdx: mIdx, shutdownRuns: runs})
 				expectedPerMachine[mIdx]++
 
-			case "release":
+			case "release_before_terminal":
 				if len(live) == 0 {
 					continue
 				}
-				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("rel_%d", step))
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("rel_pre_%d", step))
 				tr := live[idx]
 				h.release(tr.sess)
 				// Idempotent double release must not corrupt counts or panic.
 				h.release(tr.sess)
-				tr.sess.markTerminalQueued()
-				tr.sess.markTerminalQueued()
 				live = append(live[:idx], live[idx+1:]...)
 				expectedPerMachine[tr.machineIdx]--
+				pending = append(pending, tr)
+
+			case "release_after_terminal":
+				if len(live) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("rel_post_%d", step))
+				tr := live[idx]
+				tr.sess.markTerminalQueued()
+				tr.sess.markTerminalQueued()
+				h.release(tr.sess)
+				h.release(tr.sess)
+				live = append(live[:idx], live[idx+1:]...)
+				expectedPerMachine[tr.machineIdx]--
+
+			case "complete_pending_tail":
+				if len(pending) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(pending)-1).Draw(rt, fmt.Sprintf("tail_%d", step))
+				tr := pending[idx]
+				tr.sess.markTerminalQueued()
+				tr.sess.markTerminalQueued()
+				pending = append(pending[:idx], pending[idx+1:]...)
 
 			case "close_session":
 				if len(live) == 0 {
@@ -2001,11 +2134,15 @@ func TestModelRelayDrainProtocolRapid(t *testing.T) {
 			checkInvariants()
 		}
 
-		// Clean up any remaining sessions at the end of the trace and verify idle drain returns nil.
+		// Clean up any remaining active sessions and pending tails at the end of the trace and verify idle drain returns nil.
 		for _, tr := range live {
 			h.closeSession(tr.sess, "end")
 		}
 		live = nil
+		for _, tr := range pending {
+			tr.sess.markTerminalQueued()
+		}
+		pending = nil
 		clear(expectedPerMachine)
 		checkInvariants()
 		if err := h.drain(context.Background()); err != nil {
