@@ -110,7 +110,7 @@ func (s *Component) receiptBackfillPairs(ctx context.Context, store any, machine
 		}
 	}
 	if st, ok := store.(LogicalConversationStore); ok {
-		if lc, err := s.host.LogicalConversation(ctx, st, machine, session); err == nil && lc != nil {
+		if lc, err := s.physicalLogicalConversation(ctx, st, machine, session); err == nil && lc != nil {
 			add(lc.MachineID, lc.SessionID)
 			for _, seg := range lc.Segments {
 				add(seg.MachineID, seg.SessionID)
