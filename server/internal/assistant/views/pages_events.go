@@ -232,5 +232,5 @@ func (c *Component) showPagesInSidebar(ctx context.Context, id string) error {
 	if id != "" {
 		keys = append(keys, pagesNavKey(id))
 	}
-	return c.host.ShowInSidebar(ctx, keys)
+	return c.showInSidebar(ctx, keys)
 }

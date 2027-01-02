@@ -8,6 +8,7 @@ import type { UIPlacementVisibility } from "../lib/ui-placements-wire";
 export const USAGE_POPOVER_REGION = "core/usage.popover" satisfies WebUIPlacementRegionID;
 
 export const USAGE_REFRESH = "core/usage.refresh" satisfies WebUIPlacementEntryID;
+export const USAGE_HIDE_ACCOUNTS = "core/usage.hide-accounts" satisfies WebUIPlacementEntryID;
 export const USAGE_VIEW_TOGGLE = "core/usage.view-toggle" satisfies WebUIPlacementEntryID;
 export const USAGE_SCALE_TOGGLE = "core/usage.scale-toggle" satisfies WebUIPlacementEntryID;
 export const USAGE_PINNED_BAR = "core/usage.pinned-bar" satisfies WebUIPlacementEntryID;
@@ -18,6 +19,7 @@ export const usagePopoverPlacementBinding = {
   region: USAGE_POPOVER_REGION,
   entries: {
     [USAGE_REFRESH]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [USAGE_HIDE_ACCOUNTS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [USAGE_VIEW_TOGGLE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [USAGE_SCALE_TOGGLE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [USAGE_PINNED_BAR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
@@ -29,11 +31,13 @@ export const usagePopoverPlacementBinding = {
 export type UsagePopoverEntryID = keyof typeof usagePopoverPlacementBinding.entries;
 export type UsageHeaderActionEntryID =
   | typeof USAGE_REFRESH
+  | typeof USAGE_HIDE_ACCOUNTS
   | typeof USAGE_SCALE_TOGGLE
   | typeof USAGE_VIEW_TOGGLE;
 
 const BUNDLED_HEADER_ORDER: readonly UsageHeaderActionEntryID[] = [
   USAGE_REFRESH,
+  USAGE_HIDE_ACCOUNTS,
   USAGE_SCALE_TOGGLE,
   USAGE_VIEW_TOGGLE,
 ];
@@ -41,6 +45,7 @@ const HEADER_IDS = new Set<string>(BUNDLED_HEADER_ORDER);
 
 export interface ProjectedUsagePopover {
   showRefresh: boolean;
+  showHideAccounts: boolean;
   showViewToggle: boolean;
   showScaleToggle: boolean;
   showPinnedBar: boolean;
@@ -50,14 +55,21 @@ export interface ProjectedUsagePopover {
   headerActionOrder: readonly UsageHeaderActionEntryID[];
 }
 
+const DEFAULT_HEADER_ORDER: readonly UsageHeaderActionEntryID[] = [
+  USAGE_REFRESH,
+  USAGE_SCALE_TOGGLE,
+  USAGE_VIEW_TOGGLE,
+];
+
 export const DEFAULT_USAGE_POPOVER: ProjectedUsagePopover = {
   showRefresh: true,
+  showHideAccounts: false,
   showViewToggle: true,
   showScaleToggle: true,
   showPinnedBar: true,
   showResetTimeline: true,
   showUnconnected: true,
-  headerActionOrder: BUNDLED_HEADER_ORDER,
+  headerActionOrder: DEFAULT_HEADER_ORDER,
 };
 
 export function projectUsagePopover(
@@ -96,7 +108,7 @@ export function projectUsagePopover(
       }
     } else if (!emitted.has(id)) {
       emitted.add(id);
-      headerActionOrder.push(id);
+      if (id !== USAGE_HIDE_ACCOUNTS) headerActionOrder.push(id);
     }
   }
   for (const nextId of presentHeader) {
@@ -108,6 +120,7 @@ export function projectUsagePopover(
 
   return {
     showRefresh: visById.get(USAGE_REFRESH) !== "hidden",
+    showHideAccounts: visById.get(USAGE_HIDE_ACCOUNTS) === "pinned",
     showViewToggle: visById.get(USAGE_VIEW_TOGGLE) !== "hidden",
     showScaleToggle: visById.get(USAGE_SCALE_TOGGLE) !== "hidden",
     showPinnedBar: visById.get(USAGE_PINNED_BAR) !== "hidden",

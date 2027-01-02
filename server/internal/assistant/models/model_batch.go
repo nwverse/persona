@@ -60,7 +60,7 @@ func (c *Component) StageProfiles(ctx context.Context, after map[string]ModelPro
 		state.recordBatchEdit(plan.Profiles, after, time.Now().UTC())
 		b.Put(ModelProfileStateKey, state)
 		if !b.Writing(ModelProfilesKey) {
-			b.AfterCommit(func(ctx context.Context) { c.host.ProfileChanged(ctx); c.ProfileEvent(ctx, state.Active) })
+			b.AfterCommit(func(ctx context.Context) { c.profileChanged(ctx); c.ProfileEvent(ctx, state.Active) })
 		}
 		b.Put(ModelProfilesKey, &plan.Profiles)
 		return nil

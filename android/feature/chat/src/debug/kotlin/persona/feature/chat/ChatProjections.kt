@@ -47,6 +47,12 @@ private val recentLinks = Recent<String> { a, b -> a == b }
 private val recentTitles = Recent<Interaction> { a, b -> a === b }
 private val recentReplies = Recent<Item> { a, b -> a === b }
 private val recentNotices = Recent<Item> { a, b -> a === b }
+private val recentSearch = Recent<Item> { a, b -> a === b }
+
+// Search can revisit the same published items for every keystroke. Never pass the query or snippet.
+internal fun observeChatSearch(item: Item, fields: List<Pair<String, String>>) {
+    if (recentSearch.admit(item)) ProjectionAdapters.chatSearch(item, fields)
+}
 
 // A forward's route, composer identity and photo handoffs are local. Build the wire view only on the worker.
 private fun ChatLinkContext.forwardBlock(origin: ForwardMessage.Origin?): ObservedForwardBlock {

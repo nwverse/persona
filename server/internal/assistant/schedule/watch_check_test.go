@@ -134,7 +134,7 @@ func TestCheckExternalWatch(t *testing.T) {
 				result:         tc.result,
 				err:            tc.err,
 			}
-			c := &Component{host: h}
+			c := New(h, WithSettingsQueries(h.SettingsMachineID, nil, nil, nil, nil))
 			watch := w.ExternalWatch{
 				ID: "watch_check_1",
 				ExternalWatchInput: w.ExternalWatchInput{

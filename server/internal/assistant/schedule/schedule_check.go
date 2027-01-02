@@ -88,7 +88,7 @@ func (c *Component) checkRoutine(ctx context.Context, t Task) (string, bool) {
 		machine = t.RunMachineID
 	}
 	if machine == "" {
-		machine = c.host.SettingsMachineID(ctx)
+		machine = c.settingsMachineID(ctx)
 		if t.SessionID != "" {
 			machine = t.MachineID
 		}
@@ -127,7 +127,7 @@ func (c *Component) CheckExternalWatch(ctx context.Context, watch w.ExternalWatc
 	}
 	machine := string(watch.MachineID)
 	if machine == "" {
-		machine = c.host.SettingsMachineID(ctx)
+		machine = c.settingsMachineID(ctx)
 	}
 	timeout := watch.RunIf.Timeout
 	if timeout < 1 {

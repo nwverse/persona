@@ -30,7 +30,6 @@ type overviewHost struct{ *fakeHub }
 func (h *overviewHost) ViewSettings(context.Context) SettingsView {
 	return NewSettingsView(true, false, "UTC")
 }
-func (h *overviewHost) SameMachine(a, b string) bool { return a == b }
 func (h *overviewHost) ShowInSidebar(context.Context, []string) error {
 	return nil
 }
@@ -75,6 +74,8 @@ func newOverviewFixture(t *testing.T) *overviewFixture {
 	c := New(overviewStore{overviewHost: h, store: repositorystore.New(database)},
 		WithAssistantID(func() string { return assistantwire.AssistantID }),
 		WithPageRoutines(func() PageRoutines { return overviewPageRoutines{} }),
+		WithViewSettings(h.ViewSettings),
+		WithSidebar(h.ShowInSidebar),
 	)
 	st, ok := c.PageStore()
 	if !ok {

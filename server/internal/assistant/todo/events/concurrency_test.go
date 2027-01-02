@@ -48,7 +48,7 @@ func TestBindStoreWhileHeldStateIsLoadedAndSaved(t *testing.T) {
 	const rounds = 300
 	ctx := context.Background()
 	first := &memSettings{}
-	o := New(nil, first, &testHost{after: func(time.Duration, func()) {}})
+	o := newTestOutbox(nil, first, &testHost{after: func(time.Duration, func()) {}})
 	o.loadHeldNotices(ctx) // recovery is over: a load below reads the store but must not restore what a save just wrote
 	o.holdForTest("d1")
 	stores := []Settings{first, nil, &memSettings{}}
@@ -87,7 +87,7 @@ func TestBindStoreWhileHeldStateIsLoadedAndSaved(t *testing.T) {
 func TestDrainWhileQueueAndReleaseHeldRun(t *testing.T) {
 	const workers, rounds = 4, 100
 	h := &testHost{}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Go(func() {
@@ -132,7 +132,7 @@ func TestDrainWhileQueueAndReleaseHeldRun(t *testing.T) {
 // Whoever sees that held events were released finds the worker that sends them: Drain cannot slip in between.
 func TestDrainSeesReleasedEventsAsSoonAsTheyLeaveHeld(t *testing.T) {
 	h := &testHost{}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	for i := range 500 {
 		id := fmt.Sprintf("d%d", i)
 		o.holdForTest(id)
@@ -157,7 +157,7 @@ func TestDrainSeesReleasedEventsAsSoonAsTheyLeaveHeld(t *testing.T) {
 func TestDrainStopsWithItsContextAndLeavesNothingBehind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &testHost{block: make(chan struct{})}
-		o := New(nil, nil, h)
+		o := newTestOutbox(nil, nil, h)
 		o.queue(decisionNotice("d1"))
 		synctest.Wait() // the worker is blocked in Publish
 		before := runtime.NumGoroutine()
@@ -192,7 +192,7 @@ func TestDrainStopsWithItsContextAndLeavesNothingBehind(t *testing.T) {
 func TestDrainWaitsForTheHeldEventToBeSaved(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := &gatedSettings{gate: make(chan struct{})}
-		o := New(nil, st, &testHost{untoldAll: true, after: func(time.Duration, func()) {}})
+		o := newTestOutbox(nil, st, &testHost{untoldAll: true, after: func(time.Duration, func()) {}})
 		o.queue(decisionNotice("d1"))
 		synctest.Wait() // the worker is blocked in PutSetting
 		requireDrainBusy(t, o)
@@ -217,7 +217,7 @@ func (s *gatedSettings) PutSetting(ctx context.Context, key string, value any) e
 
 func TestNilBookIsIgnored(t *testing.T) {
 	h := &testHost{}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	o.MarksBaseline(map[string]todobook.TodoMark{})
 	o.ChangedFlush()
 	o.Decision(decisionRow("todo_example"))

@@ -1081,29 +1081,12 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 
 type historyWire struct{ *Service }
 
-func (w historyWire) CachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem {
-
-	return w.tasks.memory.History(conversation, ids)
-
-}
-
 func (w historyWire) ConversationAvailable(ctx context.Context, machine string, id string) error {
 	return w.conversationAvailable(ctx, machine, id)
 }
 
-func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
-	return w.feedHiddenFromExtension(ctx, id)
-}
-
 func (w historyWire) HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return w.historyCall(ctx, machine, method, raw)
-}
-
-func (w historyWire) IsMain(ctx context.Context, machine string, sid string) bool {
-
-	cfg := w.settings(ctx)
-	return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
-
 }
 
 func (w historyWire) ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool) {
@@ -1116,31 +1099,11 @@ func (w historyWire) LogicalRewind(ctx context.Context, machine string, call dev
 
 }
 
-func (w historyWire) PresentFeed(ctx context.Context, items []assistantwire.FeedItem) {
-
-	for i, item := range items {
-		items[i] = w.presentFeedItem(ctx, item, nil)
-	}
-	w.settleCards(ctx, items)
-	w.fileCards(ctx, items)
-
-}
-
-func (w historyWire) RawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
-	return w.rawFeedAll(ctx, conversation, since)
-}
-
 func (w historyWire) ReadPhysical(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
 
 	return w.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
 
 }
-
-func (w historyWire) SupersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string) {
-	w.supersedeQuotes(ctx, conversation, truncatedIDs)
-}
-
-func (w historyWire) Supervises(ctx context.Context, id string) bool { return w.supervises(ctx, id) }
 
 func (w historyWire) DeviceLayer() ports.Devices {
 	return w.devs

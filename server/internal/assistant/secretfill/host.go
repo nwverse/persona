@@ -12,6 +12,8 @@ package secretfill
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -20,33 +22,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what a fill takes from the rest of the assistant: the platform's base (the hub's hello, a computer as the
-// hub lists it, the user's language and the log), and what it asks of the other parts in its own words
-// (docs/server/architecture.md "The assistant root package"). The root's secret_fill.go implements it.
+var errApprovalUnavailable = errors.New("secret fill approval card unavailable")
+
+// Host is what a fill takes from the rest of the assistant beyond its construction-time collaborators: the platform's
+// base (the hub's hello, a computer as the hub lists it, the user's language and the log)
+// (docs/server/architecture.md "The assistant root package"). The root Service satisfies it directly.
 type Host interface {
 	platform.Base
-
-	// PhysicalNodes is the devices' word on what each computer's node announced, asked of the physical devices (the
-	// logical ones do not pass it on); nil when they cannot say.
-	PhysicalNodes() Nodes
-	// KnowsMachine is whether this manager connects machine.
-	KnowsMachine(machine string) bool
-	// FillSecrets is what a fill asks of the provider extensions; nil when this manager has none.
-	FillSecrets() Secrets
-	// HandoffUserTurn is whether the last turn of conversation self on machine is one the user sent themselves.
-	HandoffUserTurn(ctx context.Context, machine, self string) bool
-	// AskSecretForm puts ix on the manager's own secret or form card and waits for its answer.
-	AskSecretForm(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
-	// TakeHandoffClaim takes the approval that claimed hand-off card id, and forgets it: the device the hub vouched
-	// for and whether the approval said Always; ok is false when no approval from such a device claimed it.
-	TakeHandoffClaim(id string) (deviceID string, always, ok bool)
-	// TakeHandoffPush takes the hub's answer to hand-off card id's push, and forgets it. expired is what the card's
-	// tool says when the card expired unanswered after waited: whether any device could have alerted the user.
-	TakeHandoffPush(id string) (expired func(waited time.Duration) string)
-	// OwnerCardMaxWait is how long a card only the owner can answer waits while nobody has seen it.
-	OwnerCardMaxWait() time.Duration
-	// HandoffCardWait is how long a hand-off card waits for its answer once seen.
-	HandoffCardWait() time.Duration
 }
 
 // Nodes is the devices' word on what a computer's node announced (the root's nodeAnnouncer).
@@ -64,10 +46,183 @@ type Secrets interface {
 
 var _ Secrets = (*extmgr.Manager)(nil)
 
+// Option configures construction-time collaborators on a Component.
+type Option func(*Component)
+
 // Component is the fill. It holds no state of its own, so the root makes one on each use.
 type Component struct {
 	host Host
+
+	physicalNodesFn    func() Nodes
+	knowsMachineFn     func(machine string) bool
+	fillSecretsFn      func() Secrets
+	handoffUserTurnFn  func(ctx context.Context, machine, self string) bool
+	askSecretFormFn    func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
+	takeHandoffClaimFn func(id string) (deviceID string, always, ok bool)
+	takeHandoffPushFn  func(id string) (expired func(waited time.Duration) string)
+	ownerCardMaxWaitFn func() time.Duration
+	handoffCardWaitFn  func() time.Duration
 }
 
-// New is the fill on h.
-func New(h Host) *Component { return &Component{host: h} }
+// New is the fill on h with optional construction-time collaborators. Any omitted or nil collaborator fails closed.
+func New(h Host, opts ...Option) *Component {
+	if isNilValue(h) {
+		h = nil
+	}
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// WithNodes wires the physical node capability lookup and machine-ownership check.
+// When omitted or nil, physicalNodes returns nil and knowsMachine returns false (refusing secret fill).
+func WithNodes(physicalNodes func() Nodes, knowsMachine func(machine string) bool) Option {
+	return func(c *Component) {
+		c.physicalNodesFn = physicalNodes
+		c.knowsMachineFn = knowsMachine
+	}
+}
+
+// WithSecrets wires the secret-provider collaborator lookup.
+// When omitted or nil (or returning nil / typed-nil), fillSecrets returns nil so Approve refuses as unavailable.
+func WithSecrets(fn func() Secrets) Option {
+	return func(c *Component) {
+		c.fillSecretsFn = fn
+	}
+}
+
+// WithApproval wires the hand-off approval collaborators:
+//   - handoffUserTurn: whether the last turn was sent by the user (nil fails closed to false, never bypassing cards);
+//   - askSecretForm: posts the secret fill card and waits for resolution (nil returns errApprovalUnavailable);
+//   - takeClaim: consumes the hub-vouched approval claim (nil returns "", false, false so unvouched replies are refused);
+//   - takePush: consumes the push outcome formatter (nil or returning nil falls back to a safe default expiry message).
+func WithApproval(
+	handoffUserTurn func(ctx context.Context, machine, self string) bool,
+	askSecretForm func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error),
+	takeClaim func(id string) (deviceID string, always, ok bool),
+	takePush func(id string) (expired func(waited time.Duration) string),
+) Option {
+	return func(c *Component) {
+		c.handoffUserTurnFn = handoffUserTurn
+		c.askSecretFormFn = askSecretForm
+		c.takeHandoffClaimFn = takeClaim
+		c.takeHandoffPushFn = takePush
+	}
+}
+
+// WithCardWaits wires lazy readers for the unseen-card cap and seen-card TTL.
+// Readers are evaluated on each Approve call so mutable package-level waits updated in tests take effect live.
+// When omitted, nil, or returning <= 0, each wait resolves to 0 (immediately expired / zero seen TTL).
+func WithCardWaits(ownerMaxWait, handoffWait func() time.Duration) Option {
+	return func(c *Component) {
+		c.ownerCardMaxWaitFn = ownerMaxWait
+		c.handoffCardWaitFn = handoffWait
+	}
+}
+
+func (c *Component) physicalNodes() Nodes {
+	if c == nil || c.physicalNodesFn == nil {
+		return nil
+	}
+	nodes := c.physicalNodesFn()
+	if isNilValue(nodes) {
+		return nil
+	}
+	return nodes
+}
+
+func (c *Component) knowsMachine(machine string) bool {
+	if c == nil || c.knowsMachineFn == nil {
+		return false
+	}
+	return c.knowsMachineFn(machine)
+}
+
+func (c *Component) fillSecrets() Secrets {
+	if c == nil || c.fillSecretsFn == nil {
+		return nil
+	}
+	s := c.fillSecretsFn()
+	if isNilValue(s) {
+		return nil
+	}
+	return s
+}
+
+func (c *Component) handoffUserTurn(ctx context.Context, machine, self string) bool {
+	if c == nil || c.handoffUserTurnFn == nil {
+		return false
+	}
+	return c.handoffUserTurnFn(ctx, machine, self)
+}
+
+func (c *Component) askSecretForm(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+	if c == nil || c.askSecretFormFn == nil {
+		return proto.Resolution{}, errApprovalUnavailable
+	}
+	return c.askSecretFormFn(ctx, ix)
+}
+
+func (c *Component) takeHandoffClaim(id string) (deviceID string, always, ok bool) {
+	if c == nil || c.takeHandoffClaimFn == nil {
+		return "", false, false
+	}
+	return c.takeHandoffClaimFn(id)
+}
+
+func (c *Component) takeHandoffPush(id string) func(waited time.Duration) string {
+	if c == nil || c.takeHandoffPushFn == nil {
+		return defaultExpiredMessage
+	}
+	if fn := c.takeHandoffPushFn(id); fn != nil {
+		return fn
+	}
+	return defaultExpiredMessage
+}
+
+func (c *Component) ownerCardMaxWait() time.Duration {
+	if c == nil || c.ownerCardMaxWaitFn == nil {
+		return 0
+	}
+	if d := c.ownerCardMaxWaitFn(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (c *Component) handoffCardWait() time.Duration {
+	if c == nil || c.handoffCardWaitFn == nil {
+		return 0
+	}
+	if d := c.handoffCardWaitFn(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func defaultExpiredMessage(time.Duration) string {
+	return "The hand-off card expired unanswered. The user did not respond on iPhone or the web before it expired."
+}
+
+func nodeAnnounced(nodes Nodes, id, capability string) bool {
+	if isNilValue(nodes) {
+		return false
+	}
+	return nodes.NodeAnnounced(id, capability)
+}
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}

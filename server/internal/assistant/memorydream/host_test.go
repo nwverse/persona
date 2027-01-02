@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
+	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
@@ -19,7 +22,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,34 +75,14 @@ func (h fakeHost) HistorySession(context.Context, string, string) (proto.Session
 	return proto.Session{}, false, false
 }
 
-func (fakeHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
-	return assistantwire.InboxConfig{}, errNoFake
-}
-
 func (h fakeHost) KBWriteFacts(context.Context, string, string) (bool, bool, bool, bool, string) {
 	return !h.allowKB, !h.allowKB, false, false, ""
 }
 
 func (fakeHost) ManagerID() string { return "manager" }
 
-func (fakeHost) OriginMachineRow(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
-	return proto.Session{}, false, false, "", false, nil
-}
-
-func (fakeHost) OriginRecord(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
-	return true, "", "", true, true, false
-}
-
 func (fakeHost) OriginSpace(context.Context, string, func(string) string) (string, string, string) {
 	return "", "", ""
-}
-
-func (fakeHost) OriginPolicy(context.Context, string) (bool, string, bool, error) {
-	return true, "", false, nil
-}
-
-func (fakeHost) ReadNotedSpaces(context.Context, []string) (map[string]string, error) {
-	return nil, errNoFake
 }
 
 func (h *fakeHost) rowSpaceOption() Option {
@@ -358,11 +344,51 @@ func TestRecoverSkipsInFlightApprovalAndUndo(t *testing.T) {
 	}
 }
 
+type testOriginHost struct {
+	store origins.Store
+}
+
+func (h testOriginHost) OriginStore() origins.Store { return h.store }
+func (testOriginHost) Logf(string, ...any)          {}
+func (testOriginHost) SameMachine(a, b string) bool { return a == b }
+func (testOriginHost) AssistantRow(proto.Session) bool {
+	return true
+}
+func (testOriginHost) SideStarting(string) bool                { return false }
+func (testOriginHost) MainConversation(context.Context) string { return "" }
+func (testOriginHost) TitledBy(string) string                  { return "" }
+func (testOriginHost) FirstMessage(context.Context, string, string) (string, bool, bool) {
+	return "", false, false
+}
+func (testOriginHost) Evidence(context.Context) origins.Evidence { return origins.Evidence{} }
+func (testOriginHost) Backfilled(context.Context, []origins.InboxConversation) {
+}
+
+type testCategoryStore struct {
+	platform.Store
+	rows map[string][]db.InfoCategory
+	err  error
+}
+
+func (s *testCategoryStore) AddInfoCategories(context.Context, string, string, []string, string, string) error {
+	return nil
+}
+func (s *testCategoryStore) RemoveInfoCategories(context.Context, string, string, []string) error {
+	return nil
+}
+func (s *testCategoryStore) InfoCategories(_ context.Context, _ string, _ []string) (map[string][]db.InfoCategory, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.rows, nil
+}
+
 // TestNilCollaboratorsFailClosed verifies that nil or zero collaborator getters never panic and always fail closed
 // (matching literal Service tests before full assembly).
 func TestNilCollaboratorsFailClosed(t *testing.T) {
 	ctx := t.Context()
 	base := platformtest.NewBase(t)
+	base.SetSessions("m1", proto.Session{SessionID: "s1", MachineID: "m1", Assistant: true, Status: proto.StatusDone})
 	h := fakeHost{FakeBase: base}
 	for _, tc := range []struct {
 		name string
@@ -370,6 +396,10 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 	}{
 		{"zero component", &Component{}},
 		{"no options", New(h)},
+		{"nil WithOriginCollaborators args", New(h,
+			WithCollaborators(nil, nil, nil, nil, nil, nil, nil),
+			WithOriginCollaborators(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil),
+		)},
 		{"getters returning nil", New(h, WithCollaborators(
 			func() *knowledge.Component { return nil },
 			func() *models.Component { return nil },
@@ -378,6 +408,17 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			func() *access.Access { return nil },
 			nil,
 			func() func() { return nil },
+		), WithOriginCollaborators(
+			func() *origins.Book { return nil },
+			func() *meetingsessionapp.Service { return nil },
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			func() *todobook.Book { return nil },
+			nil,
+			nil,
 		))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -421,6 +462,31 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			if !c.justMeNow("m1", "s1") {
 				t.Fatal("justMeNow must fail closed on nil collaborator")
 			}
+			if _, err := c.inboxConfig(ctx, true); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("inboxConfig(cache=true) err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			if _, err := c.inboxConfig(ctx, false); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("inboxConfig(cache=false) err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			if _, err := c.readNotedSpaces(ctx, []string{"s1"}); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("readNotedSpaces err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			guest, _, _, untrusted, waiting, _ := c.originRecord(ctx, "s1", nil)
+			if !guest || !untrusted || !waiting {
+				t.Fatalf("originRecord with nil meetingSession = guest:%v untrusted:%v waiting:%v, want all true", guest, untrusted, waiting)
+			}
+			_, _, _, _, _, delErr := c.originMachineRow(ctx, "m1", "s1")
+			if delErr == nil {
+				t.Fatal("originMachineRow must fail closed with error when collaborators are nil")
+			}
+			_, _, todosBlocked, polErr := c.originPolicy(ctx, "s1")
+			if polErr == nil && !todosBlocked {
+				t.Fatal("originPolicy must fail closed when collaborators are nil")
+			}
+			b := NewBinding("m1", "s1", true, nil).WithExecution(func(a, b string) bool { return a == b }, nil, nil)
+			if !c.originBlocked(ctx, b, "m1", "s1", nil, nil) {
+				t.Fatal("originBlocked must fail closed when collaborators are nil")
+			}
 			release := c.holdDeletes()
 			if release == nil {
 				t.Fatal("holdDeletes returned nil release func")
@@ -428,6 +494,180 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			release()
 		})
 	}
+
+	// Verify individual missing origin collaborators fail closed even when all other origin collaborators are wired.
+	t.Run("partial origin collaborators fail closed", func(t *testing.T) {
+		ms := meetingsessionapp.NewService(nil)
+		ob := origins.NewBook(testOriginHost{store: base.Store()})
+		if _, err := ob.Note(ctx, "s-user", origins.New("m1", conversationhistory.OriginUser, "")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ob.Note(ctx, "s-inbox", origins.New("m1", conversationhistory.OriginInbox, "item-1")); err != nil {
+			t.Fatal(err)
+		}
+		var waitingBook infotagwait.Book
+		var notedMu sync.Mutex
+		notedCache := map[string]string{"s-user": ""}
+		tb := todobook.New(todobook.NewConfig())
+		lh := logicalhistory.New(dreamLogicalHost{base: base})
+
+		// 1. Nil origins book -> untrusted=true.
+		cNoOrigins := New(h, WithOriginCollaborators(nil, func() *meetingsessionapp.Service { return ms }, &waitingBook, nil, nil, nil, nil, nil, nil, nil))
+		guest, _, _, untrusted, _, _ := cNoOrigins.originRecord(ctx, "s-user", nil)
+		if guest || !untrusted {
+			t.Fatalf("nil origins: guest=%v untrusted=%v, want false/true", guest, untrusted)
+		}
+
+		// 2. OriginInbox with ref and nil inboxAccess -> inboxExcluded=true.
+		cNoInbox := New(h, WithOriginCollaborators(
+			func() *origins.Book { return ob },
+			func() *meetingsessionapp.Service { return ms },
+			&waitingBook, nil, nil, nil, nil, nil, nil, nil,
+		))
+		guest, kind, ref, untrusted, waiting, excluded := cNoInbox.originRecord(ctx, "s-inbox", nil)
+		if guest || untrusted || waiting || kind != conversationhistory.OriginInbox || ref != "item-1" || !excluded {
+			t.Fatalf("nil inboxAccess on OriginInbox = guest:%v kind:%q ref:%q untrusted:%v waiting:%v excluded:%v",
+				guest, kind, ref, untrusted, waiting, excluded)
+		}
+
+		// 3. Nil infoTagWaiting -> waiting=true.
+		cNoWait := New(h, WithOriginCollaborators(
+			func() *origins.Book { return ob },
+			func() *meetingsessionapp.Service { return ms },
+			nil, nil, nil, nil, nil, nil, nil, nil,
+		))
+		guest, _, _, untrusted, waiting, excluded = cNoWait.originRecord(ctx, "s-user", nil)
+		if guest || untrusted || excluded || !waiting {
+			t.Fatalf("nil infoTagWaiting = guest:%v untrusted:%v waiting:%v excluded:%v, want waiting=true",
+				guest, untrusted, waiting, excluded)
+		}
+
+		// 4. infoTagWaiting marks session -> waiting=true; cleared -> waiting=false.
+		waitingBook.Set("s-user", true)
+		cWait := New(h, WithOriginCollaborators(
+			func() *origins.Book { return ob },
+			func() *meetingsessionapp.Service { return ms },
+			&waitingBook, &notedCache, &notedMu,
+			func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			func(context.Context) error { return nil },
+			func() *todobook.Book { return tb },
+			nil, nil,
+		))
+		if _, _, _, _, w, _ := cWait.originRecord(ctx, "s-user", nil); !w {
+			t.Fatal("originRecord with active infoTagWaiting must report waiting=true")
+		}
+		waitingBook.Set("s-user", false)
+		if g, _, _, u, w, ex := cWait.originRecord(ctx, "s-user", nil); g || u || w || ex {
+			t.Fatalf("originRecord after clearing wait = %v/%v/%v/%v, want all false", g, u, w, ex)
+		}
+
+		// 5. Partial notedSpaces (nil mu or nil cache) fails closed.
+		cNoMu := New(h, WithOriginCollaborators(nil, nil, nil, &notedCache, nil, nil, nil, nil, nil, nil))
+		if _, err := cNoMu.readNotedSpaces(ctx, []string{"s-user"}); !errors.Is(err, errCollaboratorUnavailable) {
+			t.Fatalf("readNotedSpaces with nil mu = %v, want %v", err, errCollaboratorUnavailable)
+		}
+		cNoCache := New(h, WithOriginCollaborators(nil, nil, nil, nil, &notedMu, nil, nil, nil, nil, nil))
+		if _, err := cNoCache.readNotedSpaces(ctx, []string{"s-user"}); !errors.Is(err, errCollaboratorUnavailable) {
+			t.Fatalf("readNotedSpaces with nil cache = %v, want %v", err, errCollaboratorUnavailable)
+		}
+
+		// 6. originMachineRow with logicalHistory wired but nil deletedSpaceFn fails closed.
+		cNoDel := New(h, WithCollaborators(nil, nil, nil, func() *logicalhistory.Component { return lh }, nil, nil, nil))
+		if _, _, _, _, _, err := cNoDel.originMachineRow(ctx, "m1", "s1"); !errors.Is(err, errCollaboratorUnavailable) {
+			t.Fatalf("originMachineRow with nil deletedSpaceFn err = %v, want %v", err, errCollaboratorUnavailable)
+		}
+
+		// 7. originMachineRow with nil logicalHistory on an existing personal row fails closed.
+		cNoLH := New(h, WithOriginCollaborators(
+			nil, nil, nil, nil, nil,
+			func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			nil, nil, nil, nil,
+		))
+		if _, _, offline, _, _, err := cNoLH.originMachineRow(ctx, "m1", "s1"); !offline || !errors.Is(err, errLogicalHistoryUnavailable) {
+			t.Fatalf("originMachineRow with nil logicalHistory = offline:%v err:%v, want true/%v", offline, err, errLogicalHistoryUnavailable)
+		}
+
+		// 8. originPolicy with CategoryStore error fails closed.
+		catErr := errors.New("category db down")
+		hCatErr := fakeHost{FakeBase: base, store: &testCategoryStore{Store: base.Store(), err: catErr}}
+		cCatErr := New(hCatErr, WithOriginCollaborators(
+			nil, nil, nil, nil, nil, nil,
+			func(context.Context) error { return nil },
+			func() *todobook.Book { return tb },
+			nil, nil,
+		))
+		if _, _, _, err := cCatErr.originPolicy(ctx, "s-user"); !errors.Is(err, catErr) {
+			t.Fatalf("originPolicy with CategoryStore error = %v, want %v", err, catErr)
+		}
+
+		// 9. originPolicy with sensitive category blocks before todo check.
+		hCatSens := fakeHost{FakeBase: base, store: &testCategoryStore{
+			Store: base.Store(),
+			rows:  map[string][]db.InfoCategory{"s-user": {{Category: "health"}}},
+		}}
+		cCatSens := New(hCatSens)
+		if catsBlocked, _, _, err := cCatSens.originPolicy(ctx, "s-user"); err != nil || !catsBlocked {
+			t.Fatalf("originPolicy with health category = blocked:%v err:%v, want true/nil", catsBlocked, err)
+		}
+
+		// 10. originPolicy with nil ensureTodosLoaded or nil todoBook fails closed.
+		cNoEnsure := New(h, WithOriginCollaborators(nil, nil, nil, nil, nil, nil, nil, func() *todobook.Book { return tb }, nil, nil))
+		if _, _, _, err := cNoEnsure.originPolicy(ctx, "s-user"); !errors.Is(err, errCollaboratorUnavailable) {
+			t.Fatalf("originPolicy with nil ensureTodosLoaded = %v, want %v", err, errCollaboratorUnavailable)
+		}
+		cNoBook := New(h, WithOriginCollaborators(nil, nil, nil, nil, nil, nil, func(context.Context) error { return nil }, nil, nil, nil))
+		if _, _, _, err := cNoBook.originPolicy(ctx, "s-user"); !errors.Is(err, errCollaboratorUnavailable) {
+			t.Fatalf("originPolicy with nil todoBook = %v, want %v", err, errCollaboratorUnavailable)
+		}
+
+		// 11. originPolicy with a related todo and nil inboxAccess fails closed (todosBlocked=true).
+		tbWithTodo := todobook.New(todobook.NewConfig())
+		if _, err := tbWithTodo.LoadInventory(ctx, todobook.NewInventoryDeps()); err != nil {
+			t.Fatal(err)
+		}
+		tbWithTodo.AddRow(ctx, db.TodoRow{ID: "todo_1", Origin: "s-user"})
+		cNoIAForTodo := New(h, WithOriginCollaborators(
+			nil, nil, nil, nil, nil, nil,
+			func(context.Context) error { return nil },
+			func() *todobook.Book { return tbWithTodo },
+			nil, nil,
+		))
+		if _, _, blocked, err := cNoIAForTodo.originPolicy(ctx, "s-user"); err != nil || !blocked {
+			t.Fatalf("originPolicy with related todo and nil inboxAccess = blocked:%v err:%v, want true/nil", blocked, err)
+		}
+
+		// 12. originPolicy with a related todo carrying a non-empty space returns that space before TodoBlocked.
+		tbWithSpaceTodo := todobook.New(todobook.NewConfig())
+		if _, err := tbWithSpaceTodo.LoadInventory(ctx, todobook.NewInventoryDeps()); err != nil {
+			t.Fatal(err)
+		}
+		tbWithSpaceTodo.AddRow(ctx, db.TodoRow{ID: "todo_2", Origin: "s-user"})
+		if _, err := tbWithSpaceTodo.AttachSpace(ctx, "todo_2", "m1", "health"); err != nil {
+			t.Fatal(err)
+		}
+		cSpaceTodo := New(h, WithOriginCollaborators(
+			nil, nil, nil, nil, nil, nil,
+			func(context.Context) error { return nil },
+			func() *todobook.Book { return tbWithSpaceTodo },
+			nil, nil,
+		))
+		if _, todoSpace, _, err := cSpaceTodo.originPolicy(ctx, "s-user"); err != nil || todoSpace != "health" {
+			t.Fatalf("originPolicy with spaced todo = space:%q err:%v, want health/nil", todoSpace, err)
+		}
+
+		// 13. originRecord with empty session fails closed without touching collaborators.
+		if g, _, _, u, w, _ := cWait.originRecord(ctx, "", nil); !g || !u || !w {
+			t.Fatalf("originRecord(\"\") = guest:%v untrusted:%v waiting:%v, want all true", g, u, w)
+		}
+
+		// 14. originRecord with extension/LarkAgent origin fails closed as untrusted.
+		if _, err := ob.Note(ctx, "s-ext", origins.New("m1", conversationhistory.OriginExtension, "")); err != nil {
+			t.Fatal(err)
+		}
+		if g, _, _, u, _, _ := cWait.originRecord(ctx, "s-ext", nil); g || !u {
+			t.Fatalf("originRecord(extension) = guest:%v untrusted:%v, want false/true", g, u)
+		}
+	})
 
 	// Verify meetingHooksOf returning a guarded Hooks (recording off) answers false without panicking.
 	offComp := New(h, WithCollaborators(nil, nil, nil, nil, nil, func() meetingbook.Hooks {

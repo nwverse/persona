@@ -165,7 +165,7 @@ func (c *Component) markRunWorking(ctx context.Context, run ScheduleRun, key str
 		c.host.Logf("save scheduled execution %s: %v", run.ID, err)
 	}
 	sc.Mu.Unlock()
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 	return true
 }

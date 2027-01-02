@@ -354,7 +354,7 @@ func (c *Component) registerInlineTurnRun(parent context.Context, r assistantwir
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
+	if c.conversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 		return
 	}
 	session, known := c.host.Session(ctx, r.MachineID, r.SessionID)
@@ -755,7 +755,7 @@ func (c *Component) RepairInlineViewPage(parent context.Context, p assistantwire
 
 func (c *Component) inlineViewRepairStore(ctx context.Context, r assistantwire.SessionRef) (InlineViewStore, bool, bool, bool) {
 	st, ok := c.host.Store().(InlineViewStore)
-	if !ok || c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
+	if !ok || c.conversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 		return nil, false, false, false
 	}
 	sess, known := c.host.Session(ctx, r.MachineID, r.SessionID)

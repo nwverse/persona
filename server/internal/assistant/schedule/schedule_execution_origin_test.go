@@ -116,7 +116,7 @@ func TestTaskExecutionOriginClearsHistoricalOverrides(t *testing.T) {
 		t.Fatalf("clear historical overrides: %d %s", r.Code, r.Body.String())
 	}
 	task, _ := taskByID(s, "job")
-	record, err := s.host.Models().ModelRecord(context.Background(), "task.job")
+	record, err := s.modelsComp().ModelRecord(context.Background(), "task.job")
 	if err != nil || task.SessionID != "origin" || task.Cwd != "" || task.ExecutionMachineID != "" || record.Binding != (assistantwire.ModelBinding{}) {
 		t.Fatalf("did not restore inheritance: %+v %+v %v", task, record, err)
 	}
@@ -181,7 +181,7 @@ func TestTaskExecutionEditPreservesFallbacks(t *testing.T) {
 	if r := request(s, "PUT", "/api/v1/assistant/tasks/job", body); r.Code != http.StatusOK {
 		t.Fatalf("PUT task execution: %d %s", r.Code, r.Body.String())
 	}
-	rec, err := s.host.Models().ModelRecord(ctx, "task.job")
+	rec, err := s.modelsComp().ModelRecord(ctx, "task.job")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,5 +1,21 @@
 # HarmonyOS client lessons
 
+## A recognized template is not proof of authorship (#53433)
+
+`isAgentInput` also guards draft restoration. Never promote an unmarked task header that the cold
+reader left as user text. Check app and peer markers before every cache lookup and admit only an
+exact legacy reply, not just a matching kind. Extension task links parse as To-do pages, but the
+widget and Live View writers have no shared page equivalent. Main-chat evidence decides one opening;
+live and owner vetoes for the entire round must still run on a hit.
+
+## Equal JSON objects need not produce equal video bytes (#53314)
+
+Start writes `display` in a different position on the two hosts. Compare every byte, including the
+length and type, and keep advancing frames off the replay queue. For tiers, a single missing point
+axis triggers different sizing rules. For archived sessions, reuse the identity decision only: a list
+row is not an unlisted history grant, a list failure is not an `/info` miss, and `/items` retry policy
+has no original lookup target. Return the current row and never widen a lookup from a replay.
+
 ## Check what the replay can actually decide (#53184)
 
 `triage` relates to-dos, not session switches or Inbox counts. Keep plan IDs out of the open-replacement join,

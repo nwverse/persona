@@ -14,15 +14,19 @@ import (
 	"context"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
+	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,21 +38,17 @@ type dreamLeaderTarget struct {
 }
 
 // Host is what memory dreaming asks of the root Service: platform.Base, platform.Routes, and the narrow root queries
-// implemented by kernel/assembly/workflows.go. Direct subpackage collaborators are wired via WithCollaborators.
+// implemented by kernel/assembly/workflows.go. Direct subpackage collaborators are wired via WithCollaborators and
+// WithOriginCollaborators.
 type Host interface {
 	platform.Base
 	platform.Routes
 
 	Binding(ctx context.Context) Binding
 	ConversationAvailable(ctx context.Context, machine, id string) (available error, shadowed bool)
-	OriginMachineRow(ctx context.Context, machine, session string) (row proto.Session, ok, offline bool, deletedSpace string, deleted bool, delErr error)
 	HistorySession(ctx context.Context, machine string, sid string) (row proto.Session, assistant, ok bool)
-	InboxConfig(ctx context.Context, cache bool) (assistantwire.InboxConfig, error)
 	KBWriteFacts(ctx context.Context, text string, session string) (deniesWrite, redacts, timedOut, waiting bool, space string)
-	OriginRecord(ctx context.Context, session string, vis *assistantwire.InboxVisibilityConfig) (guestBlocked bool, kind, ref string, untrusted, waiting, inboxExcluded bool)
 	OriginSpace(ctx context.Context, session string, direction func(session string) string) (selfSpace, cwd, dirMachine string)
-	OriginPolicy(ctx context.Context, session string) (categoriesBlocked bool, todoSpace string, todosBlocked bool, err error)
-	ReadNotedSpaces(ctx context.Context, ids []string) (map[string]string, error)
 }
 
 // Option configures direct subpackage collaborators on Component at construction time.
@@ -71,6 +71,35 @@ func WithCollaborators(
 	}
 }
 
+// WithOriginCollaborators wires the independent Core books and read-only lookups used by the origin and source
+// visibility gates directly onto Component without routing them through Host. Every argument may be nil (or a getter
+// may return nil); call sites fail closed.
+func WithOriginCollaborators(
+	originsOf func() *origins.Book,
+	meetingSessionOf func() *meetingsessionapp.Service,
+	infoTagWaiting *infotagwait.Book,
+	notedSpacesCache *map[string]string,
+	notedSpacesMu *sync.Mutex,
+	deletedSpace func(ctx context.Context, machine, session string) (space string, found bool, err error),
+	ensureTodosLoaded func(ctx context.Context) error,
+	todoBookOf func() *todobook.Book,
+	inboxConfigFresh func(ctx context.Context) (assistantwire.InboxConfig, error),
+	inboxConfigQuery func(ctx context.Context) (assistantwire.InboxConfig, error),
+) Option {
+	return func(c *Component) {
+		c.originsOf = originsOf
+		c.meetingSessionOf = meetingSessionOf
+		c.infoTagWaiting = infoTagWaiting
+		c.notedSpacesCache = notedSpacesCache
+		c.notedSpacesMu = notedSpacesMu
+		c.deletedSpaceFn = deletedSpace
+		c.ensureTodosLoadedFn = ensureTodosLoaded
+		c.todoBookOf = todoBookOf
+		c.inboxConfigFreshFn = inboxConfigFresh
+		c.inboxConfigQueryFn = inboxConfigQuery
+	}
+}
+
 // Component is the memory dreaming. Persistent state lives in the store, while activeRuns and activeUndos track
 // in-process operations so periodic recovery does not abort a live approval or double-execute an in-flight undo.
 type Component struct {
@@ -88,10 +117,23 @@ type Component struct {
 	meetingHooksOf func() meetingbook.Hooks
 	holdDeletesFn  func() func()
 
+	originsOf           func() *origins.Book
+	meetingSessionOf    func() *meetingsessionapp.Service
+	infoTagWaiting      *infotagwait.Book
+	notedSpacesCache    *map[string]string
+	notedSpacesMu       *sync.Mutex
+	deletedSpaceFn      func(context.Context, string, string) (string, bool, error)
+	ensureTodosLoadedFn func(context.Context) error
+	todoBookOf          func() *todobook.Book
+	inboxConfigFreshFn  func(context.Context) (assistantwire.InboxConfig, error)
+	inboxConfigQueryFn  func(context.Context) (assistantwire.InboxConfig, error)
+
 	// Package-internal test hooks; nil in production.
-	rowSpaceHook    func(context.Context, proto.Session) (string, bool)
-	hasBotInboxHook func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool
-	justMeHook      func(string, string) bool
+	rowSpaceHook     func(context.Context, proto.Session) (string, bool)
+	hasBotInboxHook  func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool
+	justMeHook       func(string, string) bool
+	originRecordHook func(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool)
+	originPolicyHook func(context.Context, string) (bool, string, bool, error)
 }
 
 // New is the memory dreaming on h. It starts no goroutine: review routes, history and provenance stay available

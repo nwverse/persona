@@ -8,8 +8,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,8 +19,8 @@ import (
 // relayedHost has the switched conversation a relayed message is for.
 type relayedHost struct{ segmentHost }
 
-func (h relayedHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return h.conv, nil
+func (h relayedHost) Store() platform.Store {
+	return logicalPickTestStore{Store: h.segmentHost.Store(), conv: h.conv}
 }
 
 // relayed relays a message to conversation "chat", which is switched to launcher; own is the launcher that was deleted. typed
@@ -30,7 +30,10 @@ func relayed(t *testing.T, launcher string, typed func(params map[string]any) er
 	c := afterRemoval{def: "claude"}.component(t)
 	h := c.host.(segmentHost)
 	h.conv = switchedLogicalConversation("server", "chat", launcher, "claude", "claude", launcher, "", "high")
-	c.host = relayedHost{h}
+	rh := relayedHost{h}
+	c.host = rh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return rh }
+	c.scheduleFn = func() ScheduleCollaborator { return rh }
 	params = map[string]any{"text": "continue"}
 	err = c.Relay(t.Context(), "server", "chat", "assistant", false, true, params,
 		func(_ context.Context, machine, sid string, p map[string]any, _ i18n.Lang, supervisor, follows bool) (bool, error) {
@@ -150,7 +153,10 @@ func relayedAfterRemoval(t *testing.T, tc afterRemoval) *Component {
 	c := tc.component(t)
 	h := c.host.(segmentHost)
 	h.conv = switchedLogicalConversation("server", "chat", "own", "claude", "claude", "own", "", "high")
-	c.host = relayedHost{h}
+	rh := relayedHost{h}
+	c.host = rh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return rh }
+	c.scheduleFn = func() ScheduleCollaborator { return rh }
 	return c
 }
 

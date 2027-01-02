@@ -2,54 +2,26 @@ package assistant
 
 import (
 	"context"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// todoEventPublisher is optional for in-process embedders. Production's BusHub publishes these two typed events; they
-// never enter the public ws.broadcast path.
-type todoEventPublisher interface {
-	TodoEvent(event string, params any) error
-}
-
 func (b *BusHub) TodoEvent(event string, params any) error { return b.notifyHub(event, params) }
 
 func (s *Service) todoEventsOn() bool {
-	_, ok := s.currentHub().(todoEventPublisher)
+	_, ok := s.currentHub().(todoevents.Publisher)
 	return ok
 }
 
 type todoEventsHost struct {
+	platform.Base
 	s *Service
 }
 
 var _ todoevents.Host = todoEventsHost{}
-
-func (h todoEventsHost) RunContext() context.Context { return h.s.runCtx() }
-
-func (h todoEventsHost) Logf(format string, args ...any) {
-	if h.s.logf != nil {
-		h.s.logf(format, args...)
-	}
-}
-
-func (h todoEventsHost) After(d time.Duration, f func()) { h.s.tposts.later(d, f) }
-
-func (h todoEventsHost) Enabled() bool {
-	_, ok := h.s.currentHub().(todoEventPublisher)
-	return ok
-}
-
-func (h todoEventsHost) Publish(event string, params any) error {
-	publisher, ok := h.s.currentHub().(todoEventPublisher)
-	if !ok {
-		return nil
-	}
-	return publisher.TodoEvent(event, params)
-}
 
 func (h todoEventsHost) EnsureLoaded(ctx context.Context) error { return h.s.ensureTodosLoaded(ctx) }
 
@@ -116,10 +88,6 @@ func (h todoEventsHost) LeaderVisibility(ctx context.Context, r assistantwire.Le
 }
 
 func (h todoEventsHost) Redact(params any) any { return h.s.toldEvent(params) }
-
-func (h todoEventsHost) TellDeleted(ctx context.Context, ids []string) error {
-	return h.s.book().TellDeleted(ctx, h.s.store(), ids)
-}
 
 // recoverHeldTodoWork restores held extension events and held outcome lines saved by the manager before this one
 // (#12216) and schedules their retries. Outcome recovery runs first and keeps its existing lock/order ownership.

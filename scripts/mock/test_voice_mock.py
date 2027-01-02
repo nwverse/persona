@@ -4,9 +4,11 @@ interrupt → clear; resend; the conversation turning working; the PCM frames it
 mock_hub.py's old script; on demand an unprompted handover, held back and sent anyway (#5904); a system call's surface
 and its hold frames (#9290)."""
 import base64
+import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -16,29 +18,183 @@ import time
 import unittest
 from unittest import mock
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-import mock_process
+from urllib.request import ProxyHandler, Request, build_opener
 
-HUB = Path(__file__).with_name("mock_hub.py")
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import mock_process  # noqa: E402
+
+HUB = HERE / "mock_hub.py"
+LOOPBACK = "127.0.0.1"
+# Loopback only, never through a proxy the shell names (docs/lessons/testing.md).
+OPENER = build_opener(ProxyHandler({}))
+# Contended CI runners can starve the mock hub process well past 10 s (#53420).
+STARTUP_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 30
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+STOP_TIMEOUT_SECONDS = 15
+WS_CONNECT_TIMEOUT_SECONDS = 30
+WS_FRAME_TIMEOUT_SECONDS = 15
+POLL_TIMEOUT_SECONDS = 15
+_LISTEN_RE = re.compile(r"^mock hub on 127\.0\.0\.1:(\d+)$", re.M)
 TARGET = {"machine_id": "macbook", "session_id": "a1f3c2d4-0000-4000-8000-000000000001"}
+
+
+def _read_log(log_path, tail=None):
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-tail:] if tail is not None else text
+
+
+def _parse_listen_port(output):
+    found = _LISTEN_RE.search(output)
+    return int(found.group(1)) if found else None
+
+
+def _request_json(url, *, timeout=REQUEST_TIMEOUT_SECONDS, opener=OPENER):
+    try:
+        with opener.open(Request(url), timeout=timeout) as response:
+            return json.load(response)
+    except HTTPError as err:
+        err.close()
+        raise
+
+
+def _request_status_json(url, *, timeout=REQUEST_TIMEOUT_SECONDS, opener=OPENER):
+    try:
+        with opener.open(Request(url), timeout=timeout) as response:
+            return response.status, json.load(response)
+    except HTTPError as err:
+        with err:
+            return err.code, json.load(err)
+
+
+def _request_post_bytes(url, obj, *, headers=None, timeout=REQUEST_TIMEOUT_SECONDS, opener=OPENER):
+    req = Request(url, data=json.dumps(obj).encode(), method="POST", headers=headers or {})
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            return response.status, response.headers, response.read()
+    except HTTPError as err:
+        with err:
+            return err.code, err.headers, err.read()
+
+
+def _wait_for_ready(process, log_path, *, timeout=STARTUP_TIMEOUT_SECONDS, opener=OPENER,
+                    monotonic=time.monotonic, sleep=time.sleep):
+    deadline = monotonic() + timeout
+    port = None
+    while True:
+        rc = process.poll()
+        if rc is not None:
+            raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+        if port is None:
+            port = _parse_listen_port(_read_log(log_path))
+        if port is not None:
+            base = f"http://{LOOPBACK}:{port}"
+            probe_timeout = min(HEALTH_PROBE_TIMEOUT_SECONDS, max(0.1, deadline - monotonic()))
+            try:
+                with opener.open(Request(base + "/api/v1/health"), timeout=probe_timeout):
+                    return port
+            except HTTPError as err:
+                err.close()
+            except (URLError, TimeoutError, OSError):
+                pass
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            rc = process.poll()
+            if rc is not None:
+                raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+            raise RuntimeError(f"mock hub startup timed out after {timeout} s: {_read_log(log_path, tail=2000)}")
+        sleep(min(0.1, remaining))
+
+
+class VoiceMockHub:
+    """Isolated loopback mock hub started with PORT=0 and guaranteed process/log cleanup."""
+
+    def __init__(self, *, env=None, hub_path=HUB, timeout=STARTUP_TIMEOUT_SECONDS, opener=OPENER):
+        self.process = None
+        self.log = None
+        self.log_path = None
+        self.port = None
+        self._stopped = False
+        # PORT=0 lets mock_hub.py bind a free loopback port itself instead of pre-binding here and racing other shard
+        # suites. delete=False lets _wait_for_ready read the log by path while the child writes it cross-platform (#32412).
+        child_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PORT": "0",
+            "MOCK_VOICE": "1",
+            "MOCK_VOICE_PACE": "0.1",
+            "MOCK_VOICE_VOICES_DELAY": "0.3",
+            "MOCK_VOICE_SPEAK_SLOW": "0.3",
+        }
+        if env:
+            child_env.update(env)
+            child_env["PORT"] = "0"
+        try:
+            self.log = tempfile.NamedTemporaryFile(prefix="voice-mock-", suffix=".log", delete=False)
+            self.log_path = self.log.name
+            # -u: -I implies -E (ignoring PYTHONUNBUFFERED), so unbuffered stdio ensures the listen line flushes promptly.
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", "-u", str(hub_path)],
+                env=child_env,
+                stdout=self.log,
+                stderr=self.log,
+            )
+            self.port = _wait_for_ready(self.process, self.log_path, timeout=timeout, opener=opener)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            if self.process is not None:
+                mock_process.stop(self.process, timeout=STOP_TIMEOUT_SECONDS)
+        finally:
+            if self.log is not None:
+                self.log.close()
+            if self.log_path is not None:
+                mock_process.remove_log(self.log_path)
 
 
 class Socket:
     """A minimal WebSocket client: masked text frames out, frames in."""
 
-    def __init__(self, port, path):
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                           "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer mock\r\n\r\n"
-                           % (path, key)).encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(1)
-            if not chunk:
-                raise ConnectionError("closed during the handshake")
-            head += chunk
-        self.status = int(head.split(b" ")[1])
+    def __init__(self, port, path, timeout=WS_CONNECT_TIMEOUT_SECONDS):
+        self.sock = socket.create_connection((LOOPBACK, port), timeout=timeout)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer mock\r\n\r\n"
+                               % (path, key)).encode())
+            head = b""
+            deadline = time.monotonic() + timeout
+            while b"\r\n\r\n" not in head:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out during the handshake")
+                self.sock.settimeout(remaining)
+                chunk = self.sock.recv(1)
+                if not chunk:
+                    raise ConnectionError("closed during the handshake")
+                head += chunk
+            self.sock.settimeout(timeout)
+            self.status = int(head.split(b" ")[1])
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
     def send(self, obj):
         self._send(0x81, json.dumps(obj).encode())
@@ -61,16 +217,23 @@ class Socket:
             out += chunk
         return out
 
-    def frame(self):
-        hd = self._read(2)
-        op, n = hd[0] & 0x0F, hd[1] & 0x7F
-        if n == 126:
-            n = struct.unpack(">H", self._read(2))[0]
-        elif n == 127:
-            n = struct.unpack(">Q", self._read(8))[0]
-        return op, self._read(n)
+    def frame(self, timeout=None):
+        previous_timeout = self.sock.gettimeout() if timeout is not None else None
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        try:
+            hd = self._read(2)
+            op, n = hd[0] & 0x0F, hd[1] & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            return op, self._read(n)
+        finally:
+            if timeout is not None:
+                self.sock.settimeout(previous_timeout)
 
-    def until(self, match, timeout=15):
+    def until(self, match, timeout=WS_FRAME_TIMEOUT_SECONDS):
         """Text frames up to and including the first that `match` takes (binary frames skipped)."""
         seen = []
         deadline = time.monotonic() + timeout
@@ -95,7 +258,7 @@ class Socket:
             self.sock.settimeout(previous_timeout)
         raise AssertionError("no matching frame in %s s; saw %s" % (timeout, [x.get("type") for x in seen]))
 
-    def until_binary(self, timeout=15):
+    def until_binary(self, timeout=WS_FRAME_TIMEOUT_SECONDS):
         """Wait for actual audio, not a caption emitted just before speak(True)."""
         deadline = time.monotonic() + timeout
         previous_timeout = self.sock.gettimeout()
@@ -116,38 +279,31 @@ class Socket:
         raise AssertionError("no audio frame in %s s" % timeout)
 
     def close(self):
-        self.sock.close()
+        sock = self.sock
+        if sock is not None:
+            self.sock = None
+            sock.close()
 
 
 class VoiceMockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            cls.port = sock.getsockname()[1]
-        cls.log = tempfile.TemporaryFile()
-        env = {"PATH": os.environ.get("PATH", ""), "PORT": str(cls.port), "MOCK_VOICE": "1", "MOCK_VOICE_PACE": "0.1",
-               "MOCK_VOICE_VOICES_DELAY": "0.3", "MOCK_VOICE_SPEAK_SLOW": "0.3"}
-        cls.process = subprocess.Popen([sys.executable, "-I", str(HUB)], env=env, stdout=cls.log, stderr=cls.log)
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if cls.process.poll() is not None:
-                raise RuntimeError("mock hub exited before startup")
-            try:
-                with urlopen("http://127.0.0.1:%d/api/v1/health" % cls.port, timeout=1):
-                    return
-            except (URLError, OSError):
-                time.sleep(0.1)
-        raise RuntimeError("mock hub startup timed out")
+        cls.hub = VoiceMockHub()
+        cls.port = cls.hub.port
 
     @classmethod
     def tearDownClass(cls):
-        mock_process.stop(cls.process)
-        cls.log.close()
+        hub = getattr(cls, "hub", None)
+        if hub is not None:
+            hub.close()
+
+    def open_socket(self, path):
+        ws = Socket(self.port, path)
+        self.addCleanup(ws.close)
+        return ws
 
     def get(self, path):
-        with urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=3) as r:
-            return json.load(r)
+        return _request_json(f"http://{LOOPBACK}:{self.port}{path}")
 
     def test_info_and_lists(self):
         for prefix in ("/api/v1/extensions", "/api/v1/plugins"):
@@ -166,11 +322,7 @@ class VoiceMockTests(unittest.TestCase):
 
     def status(self, path):
         """The status and JSON body of a GET that may fail."""
-        try:
-            with urlopen("http://127.0.0.1:%d%s" % (self.port, path), timeout=3) as r:
-                return r.status, json.load(r)
-        except HTTPError as e:
-            return e.code, json.load(e)
+        return _request_status_json(f"http://{LOOPBACK}:{self.port}{path}")
 
     def test_voices_fail_on_demand(self):
         # #2411: the pickers' failed, retry and stale states.
@@ -199,13 +351,11 @@ class VoiceMockTests(unittest.TestCase):
 
     def speak(self, prefix, obj):
         """POST …/voice/speak: the status, headers and body."""
-        req = Request("http://127.0.0.1:%d%s/voice/speak" % (self.port, prefix), data=json.dumps(obj).encode(), method="POST",
-                      headers={"Content-Type": "application/json", "Authorization": "Bearer mock"})
-        try:
-            with urlopen(req, timeout=10) as r:
-                return r.status, r.headers, r.read()
-        except HTTPError as e:
-            return e.code, e.headers, e.read()
+        return _request_post_bytes(
+            f"http://{LOOPBACK}:{self.port}{prefix}/voice/speak",
+            obj,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer mock"},
+        )
 
     def test_speak(self):
         # #5004: a text read aloud, as the built-in extension answers it: the tone at 24 kHz, streamed at about real time.
@@ -225,14 +375,18 @@ class VoiceMockTests(unittest.TestCase):
 
             # The first piece comes long before the last.
             self.get("/mock/voice2?speak_seconds=1.5")
-            req = Request("http://127.0.0.1:%d/api/v1/plugins/voice/speak" % self.port, data=b'{"text":"hi"}', method="POST",
-                          headers={"Content-Type": "application/json"})
+            req = Request(f"http://{LOOPBACK}:{self.port}/api/v1/plugins/voice/speak", data=b'{"text":"hi"}',
+                          method="POST", headers={"Content-Type": "application/json"})
             began = time.monotonic()
-            with urlopen(req, timeout=10) as r:
-                self.assertEqual(len(r.read(4800)), 4800)
-                first = time.monotonic() - began
-                rest = r.read()
-                self.assertEqual(4800 + len(rest), 36000 * 2)
+            try:
+                with OPENER.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as r:
+                    self.assertEqual(len(r.read(4800)), 4800)
+                    first = time.monotonic() - began
+                    rest = r.read()
+                    self.assertEqual(4800 + len(rest), 36000 * 2)
+            except HTTPError as err:
+                err.close()
+                raise
             self.assertLess(first, 0.6, "the first 100 ms came as it was made")
             self.assertGreaterEqual(time.monotonic() - began, 1.2)
 
@@ -257,8 +411,7 @@ class VoiceMockTests(unittest.TestCase):
                          [text["text"], "hi", "hi", "hi", " "], "every request, newest last (none while off)")
 
     def test_protocol_2_script(self):
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-        try:
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
             self.assertEqual(ws.status, 101)
             ws.send({"type": "start", "protocol": 2, "model": "voice-deep", "target": TARGET, "recent": [], "speech_gate": False,
                      "echo_cancellation": True})
@@ -293,34 +446,28 @@ class VoiceMockTests(unittest.TestCase):
             self.assertIs(log["starts"][-1]["speech_gate"], False)
             self.assertIs(log["starts"][-1]["echo_cancellation"], True)
             self.assertIsNone(log["starts"][-1]["surface"], "an in-app call says none")
-        finally:
-            ws.close()
 
     def test_hold_pauses_until_its_off(self):
         # #9290: a system call's surface is kept; hold on answers link paused, a repeat nothing, off link waking then
         # live; while held the script's own pause and wake (0.8 s and 1.1 s at this pace) send no link frame.
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-        try:
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
             ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call"})
             self.assertIn("hold", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
             before = len(self.get("/mock/voice2")["holds"])
             ws.send({"type": "hold", "on": True})
-            ws.until(lambda f: f["type"] == "link" and f["state"] == "paused", timeout=15)
+            ws.until(lambda f: f["type"] == "link" and f["state"] == "paused", timeout=WS_FRAME_TIMEOUT_SECONDS)
             time.sleep(1.5)
             ws.send({"type": "hold", "on": True})
             ws.send({"type": "hold", "on": False})
-            frames = ws.until(lambda f: f["type"] == "link" and f["state"] == "live", timeout=15)
+            frames = ws.until(lambda f: f["type"] == "link" and f["state"] == "live", timeout=WS_FRAME_TIMEOUT_SECONDS)
             self.assertEqual([f["state"] for f in frames if f["type"] == "link"], ["waking", "live"])
             log = self.get("/mock/voice2")
             self.assertEqual(log["holds"][before:], [True, True, False])
             self.assertEqual(log["starts"][-1]["surface"], "call")
-        finally:
-            ws.close()
 
     def test_unprompted_handover_is_held_back_and_sent_anyway(self):
         # #5904: on demand the voice hands over something nobody was heard asking for; Send Anyway (resend) sends it.
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-        try:
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
             ws.send({"type": "start", "protocol": 2, "target": TARGET})
             self.assertIn("speech_gate", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
             self.get("/mock/voice2?unprompted=1")
@@ -331,230 +478,258 @@ class VoiceMockTests(unittest.TestCase):
             log = self.get("/mock/voice2")
             self.assertEqual(log["resends"][-1], {"id": held["id"], "clear_draft": None})
             self.assertIn("unprompted", log["steps"])
-        finally:
-            ws.close()
 
     def test_interrupt_clears_while_speaking(self):
-        ws = Socket(self.port, "/api/v1/plugins/voice/ws")
-        try:
+        with self.open_socket("/api/v1/plugins/voice/ws") as ws:
             ws.send({"type": "start", "protocol": 2, "target": TARGET})
             ws.until(lambda f: f["type"] == "transcript" and f["id"] == "a1")
             # A caption is written immediately before speak(True). Wait for the
             # actual audio frame so interrupt cannot arrive in that gap.
-            ws.until_binary(timeout=5)
+            ws.until_binary(timeout=WS_FRAME_TIMEOUT_SECONDS)
             self.assertIsNone(self.get("/mock/voice2")["starts"][-1]["speech_gate"], "not said: the gate on")
             ws.send({"type": "interrupt"})
-            ws.until(lambda f: f["type"] == "clear", timeout=5)
+            ws.until(lambda f: f["type"] == "clear", timeout=WS_FRAME_TIMEOUT_SECONDS)
             ws.send({"type": "text", "text": "顺便看下 lint"})
-            ws.until(lambda f: f["type"] == "transcript" and f["text"] == "顺便看下 lint", timeout=5)
-        finally:
-            ws.close()
+            ws.until(lambda f: f["type"] == "transcript" and f["text"] == "顺便看下 lint", timeout=WS_FRAME_TIMEOUT_SECONDS)
 
     def test_avatar_is_offered_only_when_switched_on(self):
         # #29298: off by default (every other test sees the call as before); on, a start that offers H.264 and Opus gets
         # `avatar` in ready, its states, the voice as Opus frames, and pictures on the video socket once viewed.
         offer = {"video": ["h264"], "audio": ["opus"]}
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-        try:
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
             ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
             self.assertNotIn("avatar", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
-        finally:
-            ws.close()
         self.assertEqual(self.get("/mock/voice2")["starts"][-1]["avatar"], offer)
         try:
             self.assertEqual(self.get("/mock/voice2?avatar=on")["avatar_mode"], "on")
-            ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-            try:  # an app that does not offer it still gets none
+            with self.open_socket("/api/v1/extensions/voice/ws") as ws:
+                # an app that does not offer it still gets none
                 ws.send({"type": "start", "protocol": 2, "target": TARGET})
                 self.assertNotIn("avatar", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
-            finally:
-                ws.close()
             self.avatar_call(offer)
             # a session that failed before ready: off with its reason, the voice as PCM with its type byte
             self.get("/mock/voice2?avatar=failed&avatar_video=on")
-            ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-            try:
+            with self.open_socket("/api/v1/extensions/voice/ws") as ws:
                 ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
                 ready = ws.until(lambda f: f["type"] == "ready")[-1]
                 self.assertIn("avatar", ready["features"])
                 self.assertEqual((ready["avatar"]["state"], ready["avatar"]["reason"]), ("off", "create_failed"))
-                self.assertEqual(ws.until_binary(timeout=5)[0], 0x01)
-            finally:
-                ws.close()
+                self.assertEqual(ws.until_binary(timeout=WS_FRAME_TIMEOUT_SECONDS)[0], 0x01)
         finally:
             self.get("/mock/voice2?avatar=off&avatar_video=on&avatar_pause=500")
 
     def avatar_call(self, offer):
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
         video = None
-        try:
-            ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
-            ready = ws.until(lambda f: f["type"] == "ready")[-1]
-            self.assertIn("avatar", ready["features"])
-            self.assertEqual(ready["avatar"]["state"], "starting")
-            token = ready["avatar"]["token"]
-            self.assertRegex(token, r"^[0-9a-f]{32}$")
-            scripted = ws.until(lambda event: event["type"] == "run" and event["state"] == "done")
-            scripted.extend(ws.until(lambda event: event["type"] == "reply" and event["state"] == "end"))
-            if not any(event["type"] == "avatar" and event["state"] == "live" for event in scripted):
-                ws.until(lambda event: event["type"] == "avatar" and event["state"] == "live")
-            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?call=" + "0" * 32),
-                             (404, {"code": "avatar_not_found", "error": "no call with that avatar token"}))
-            # `token` is the hub's own auth, removed before an extension sees the query: never what the socket reads
-            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?token=" + token)[0], 404)
-            video = Socket(self.port, "/api/v1/extensions/voice/avatar/ws?call=" + token)
-            self.assertEqual(video.status, 101)
-            ws.send({"type": "avatar_view", "on": True})
-            op, first = video.frame()
-            self.assertEqual((op, first[0], first[1] & 1), (2, 0x11, 1))
-            self.assertEqual(struct.unpack(">I", first[2:6])[0], 0, "idle after the scripted replies")
-            self.assertEqual((first[14:18], first[18] & 0x1F), (b"\x00\x00\x00\x01", 7), "SPS first")
-            self.get("/mock/voice2?avatar_reply=on")
-            ws.until(lambda event: event["type"] == "reply" and event["state"] == "start", timeout=5)
-            opus = ws.until_binary(timeout=10)
-            self.assertEqual(opus[0], 0x02)
-            spoken, opus_pts = struct.unpack(">IQ", opus[1:13])
-            self.assertGreater(spoken, 0)
-            deadline, frame = time.monotonic() + 10, first
-            while struct.unpack(">I", frame[2:6])[0] != spoken:
-                self.assertLess(time.monotonic(), deadline, "no speech picture")
-                op, frame = video.frame()
-            self.assertEqual(frame[1] & 1, 1, "a reply's pictures start at a keyframe")
-            # one timeline: the reply's first voice comes after its leading silence (300 ms), its pictures from the start
-            self.assertLess(abs(opus_pts - struct.unpack(">Q", frame[6:14])[0] - 300_000), 100_000, "one timeline")
-            ws.send({"type": "interrupt"})
-            clear = ws.until(lambda f: f["type"] == "clear", timeout=10)[-1]
-            self.assertEqual(clear["gen"], spoken)
-            # what was already on its way, the cut reply's tail, then idle pictures again
-            gens, deadline = [], time.monotonic() + 5
-            while 0 not in gens and time.monotonic() < deadline:
-                op, frame = video.frame()
-                gens.append(struct.unpack(">I", frame[2:6])[0])
-            self.assertIn(0, gens, "idle pictures after the clear: %s" % gens)
-            self.assertEqual(frame[1] & 1, 1, "the idle pictures after the tail start at a keyframe")
-            # the tail lasts until the avatar answered the clear (200 ms here) and 300 ms after: a dozen pictures
-            self.assertGreaterEqual(gens.count(spoken), 8, "the cut reply's tail: %s" % gens)
-            ws.send({"type": "avatar_view", "on": False})
-            deadline = time.monotonic() + 5
-            log = self.get("/mock/voice2")
-            while log["avatar_views"][-2:] != [True, False] and time.monotonic() < deadline:
-                time.sleep(0.02)
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
+            try:
+                ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
+                ready = ws.until(lambda f: f["type"] == "ready")[-1]
+                self.assertIn("avatar", ready["features"])
+                self.assertEqual(ready["avatar"]["state"], "starting")
+                token = ready["avatar"]["token"]
+                self.assertRegex(token, r"^[0-9a-f]{32}$")
+                scripted = ws.until(lambda event: event["type"] == "run" and event["state"] == "done")
+                scripted.extend(ws.until(lambda event: event["type"] == "reply" and event["state"] == "end"))
+                if not any(event["type"] == "avatar" and event["state"] == "live" for event in scripted):
+                    ws.until(lambda event: event["type"] == "avatar" and event["state"] == "live")
+                self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?call=" + "0" * 32),
+                                 (404, {"code": "avatar_not_found", "error": "no call with that avatar token"}))
+                # `token` is the hub's own auth, removed before an extension sees the query: never what the socket reads
+                self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?token=" + token)[0], 404)
+                video = self.open_socket("/api/v1/extensions/voice/avatar/ws?call=" + token)
+                self.assertEqual(video.status, 101)
+                ws.send({"type": "avatar_view", "on": True})
+                op, first = video.frame(timeout=WS_FRAME_TIMEOUT_SECONDS)
+                self.assertEqual((op, first[0], first[1] & 1), (2, 0x11, 1))
+                self.assertEqual(struct.unpack(">I", first[2:6])[0], 0, "idle after the scripted replies")
+                self.assertEqual((first[14:18], first[18] & 0x1F), (b"\x00\x00\x00\x01", 7), "SPS first")
+                self.get("/mock/voice2?avatar_reply=on")
+                ws.until(lambda event: event["type"] == "reply" and event["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                opus = ws.until_binary(timeout=WS_FRAME_TIMEOUT_SECONDS)
+                self.assertEqual(opus[0], 0x02)
+                spoken, opus_pts = struct.unpack(">IQ", opus[1:13])
+                self.assertGreater(spoken, 0)
+                deadline, frame = time.monotonic() + POLL_TIMEOUT_SECONDS, first
+                while struct.unpack(">I", frame[2:6])[0] != spoken:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no speech picture")
+                    try:
+                        op, frame = video.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no speech picture")
+                self.assertEqual(frame[1] & 1, 1, "a reply's pictures start at a keyframe")
+                # one timeline: the reply's first voice comes after its leading silence (300 ms), its pictures from the start
+                self.assertLess(abs(opus_pts - struct.unpack(">Q", frame[6:14])[0] - 300_000), 100_000, "one timeline")
+                ws.send({"type": "interrupt"})
+                clear = ws.until(lambda f: f["type"] == "clear", timeout=WS_FRAME_TIMEOUT_SECONDS)[-1]
+                self.assertEqual(clear["gen"], spoken)
+                # what was already on its way, the cut reply's tail, then idle pictures again
+                gens, deadline = [], time.monotonic() + POLL_TIMEOUT_SECONDS
+                while 0 not in gens:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        op, frame = video.frame(timeout=remaining)
+                    except TimeoutError:
+                        break
+                    gens.append(struct.unpack(">I", frame[2:6])[0])
+                self.assertIn(0, gens, "idle pictures after the clear: %s" % gens)
+                self.assertEqual(frame[1] & 1, 1, "the idle pictures after the tail start at a keyframe")
+                # the tail lasts until the avatar answered the clear (200 ms here) and 300 ms after: a dozen pictures
+                self.assertGreaterEqual(gens.count(spoken), 8, "the cut reply's tail: %s" % gens)
+                ws.send({"type": "avatar_view", "on": False})
+                deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
                 log = self.get("/mock/voice2")
-            self.assertEqual(log["avatar_views"][-2:], [True, False])
-            self.assertGreaterEqual(log["avatar_sockets"], 1)
-            self.assertEqual(log["avatar_clears"][-1], spoken)
-            self.assertGreaterEqual(log["avatar_sent"]["stale"], 1)
-            # viewed again: a new run; a reply the avatar did not answer in time comes as PCM with its type byte, and
-            # idle pictures go on (gen 0)
-            ws.send({"type": "avatar_view", "on": True})
-            sent = self.get("/mock/voice2?avatar_reply=pcm")["avatar_sent"]
-            deadline = time.monotonic() + 5
-            while True:
-                kind, data = ws.frame()
-                if kind == 2 and data[0] == 0x01:
-                    break
-                self.assertLess(time.monotonic(), deadline, "no PCM reply")
-            self.assertEqual(len(data), 961)
-            self.assertEqual(struct.unpack(">I", video.frame()[1][2:6])[0], 0)
-            self.get("/mock/voice2?avatar_reply=off")
-            # a reply whose start went but whose avatar audio never comes: its pictures carry its gen and no Opus
-            # comes; then PCM inside that same reply (no second start), and the pictures go on with gen 0
-            self.get("/mock/voice2?avatar_reply=late")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
-            deadline, late = time.monotonic() + 5, 0
-            while late == 0:
-                late = struct.unpack(">I", video.frame()[1][2:6])[0]
-                self.assertLess(time.monotonic(), deadline, "no picture with the late reply's gen")
-            self.assertGreater(late, spoken)
-            deadline, starts = time.monotonic() + 5, 0
-            while True:
-                kind, data = ws.frame()
-                if kind == 1:
-                    edge = json.loads(data)
-                    starts += edge["type"] == "reply" and edge.get("state") == "start"
-                self.assertFalse(kind == 2 and data[0] == 0x02, "Opus of a reply the avatar does not answer")
-                if kind == 2 and data[0] == 0x01:
-                    break
-                self.assertLess(time.monotonic(), deadline, "no PCM inside the late reply")
-            self.assertEqual(starts, 0, "a second reply start")
-            deadline = time.monotonic() + 5
-            while struct.unpack(">I", video.frame()[1][2:6])[0] != 0:
-                self.assertLess(time.monotonic(), deadline, "the late reply's gen stayed on the pictures")
-            self.get("/mock/voice2?avatar_reply=off")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
-            self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["late"], 0)
-            # the clear's answer: a reply begun before it waits for it; with none in 2 s it comes as PCM, in reply
-            # frames of its own
-            self.get("/mock/voice2?avatar_answer=none&avatar_reply=on")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
-            ws.send({"type": "interrupt"})
-            ws.until(lambda f: f["type"] == "clear", timeout=5)
-            cut_at = time.monotonic()
-            self.get("/mock/voice2?avatar_reply=on")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
-            self.assertGreater(time.monotonic() - cut_at, 1.5, "the reply did not wait for the clear's answer")
-            self.assertEqual(ws.until_binary(timeout=5)[0], 0x01, "no answer: the waiting reply as PCM")
-            self.get("/mock/voice2?avatar_reply=off&avatar_answer=200")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
-            # a packet lost: the run ends, the next picture is a keyframe
-            self.get("/mock/voice2?avatar_loss=1")
-            kind, frame = video.frame()
-            while frame[1] & 1 == 0:  # what was on its way before the loss
-                kind, frame = video.frame()
-            self.assertEqual(frame[1] & 1, 1)
-            self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["pcm"], sent["pcm"])
-            # a pause between words (Opus DTX): no packets for 500 ms inside the reply, its times jumping by as much
-            self.get("/mock/voice2?avatar_reply=on")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
-            last, jump, deadline = None, 0, time.monotonic() + 5
-            while jump < 400_000:
-                self.assertLess(time.monotonic(), deadline, "no pause in the reply's voice")
-                kind, data = ws.frame()
-                if kind == 2 and data[0] == 0x02:
-                    pts = struct.unpack(">Q", data[5:13])[0]
-                    if last is not None:
-                        jump = pts - last
-                    last = pts
-            self.assertAlmostEqual(jump, 520_000, delta=40_000)
-            self.get("/mock/voice2?avatar_reply=off")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
-            # a longer pause on demand, and the hub says while the reply is in it
-            self.assertEqual(self.get("/mock/voice2?avatar_pause=1500&avatar_reply=on")["avatar_pause"], 1500)
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
-            deadline = time.monotonic() + 5
-            while not self.get("/mock/voice2")["avatar_pausing"]:
-                self.assertLess(time.monotonic(), deadline, "never in its pause")
-                time.sleep(0.05)
-            last, jump, deadline = None, 0, time.monotonic() + 5
-            while jump < 1_000_000:
-                self.assertLess(time.monotonic(), deadline, "no long pause in the reply's voice")
-                kind, data = ws.frame()
-                if kind == 2 and data[0] == 0x02:
-                    pts = struct.unpack(">Q", data[5:13])[0]
-                    if last is not None:
-                        jump = pts - last
-                    last = pts
-            self.assertAlmostEqual(jump, 1_520_000, delta=40_000)
-            self.assertFalse(self.get("/mock/voice2")["avatar_pausing"])
-            self.get("/mock/voice2?avatar_reply=off&avatar_pause=500")
-            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
-            # the avatar leaves: off (lost)
-            self.get("/mock/voice2?avatar_state=lost")
-            ws.until(lambda f: f["type"] == "avatar" and f["state"] == "off" and f.get("reason") == "lost")
-            # pictures stop on demand, the socket stays
-            self.assertEqual(self.get("/mock/voice2?avatar_video=stop")["avatar_video"], "stop")
-        finally:
-            if video is not None:
-                video.close()
-            ws.close()
+                while log["avatar_views"][-2:] != [True, False] and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    log = self.get("/mock/voice2")
+                self.assertEqual(log["avatar_views"][-2:], [True, False])
+                self.assertGreaterEqual(log["avatar_sockets"], 1)
+                self.assertEqual(log["avatar_clears"][-1], spoken)
+                self.assertGreaterEqual(log["avatar_sent"]["stale"], 1)
+                # viewed again: a new run; a reply the avatar did not answer in time comes as PCM with its type byte, and
+                # idle pictures go on (gen 0)
+                ws.send({"type": "avatar_view", "on": True})
+                sent = self.get("/mock/voice2?avatar_reply=pcm")["avatar_sent"]
+                deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
+                while True:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no PCM reply")
+                    try:
+                        kind, data = ws.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no PCM reply")
+                    if kind == 2 and data[0] == 0x01:
+                        break
+                self.assertEqual(len(data), 961)
+                self.assertEqual(struct.unpack(">I", video.frame(timeout=WS_FRAME_TIMEOUT_SECONDS)[1][2:6])[0], 0)
+                self.get("/mock/voice2?avatar_reply=off")
+                # a reply whose start went but whose avatar audio never comes: its pictures carry its gen and no Opus
+                # comes; then PCM inside that same reply (no second start), and the pictures go on with gen 0
+                self.get("/mock/voice2?avatar_reply=late")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                deadline, late = time.monotonic() + POLL_TIMEOUT_SECONDS, 0
+                while late == 0:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no picture with the late reply's gen")
+                    try:
+                        late = struct.unpack(">I", video.frame(timeout=remaining)[1][2:6])[0]
+                    except TimeoutError:
+                        self.fail("no picture with the late reply's gen")
+                self.assertGreater(late, spoken)
+                deadline, starts = time.monotonic() + POLL_TIMEOUT_SECONDS, 0
+                while True:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no PCM inside the late reply")
+                    try:
+                        kind, data = ws.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no PCM inside the late reply")
+                    if kind == 1:
+                        edge = json.loads(data)
+                        starts += edge["type"] == "reply" and edge.get("state") == "start"
+                    self.assertFalse(kind == 2 and data[0] == 0x02, "Opus of a reply the avatar does not answer")
+                    if kind == 2 and data[0] == 0x01:
+                        break
+                self.assertEqual(starts, 0, "a second reply start")
+                deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
+                while True:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "the late reply's gen stayed on the pictures")
+                    try:
+                        gen = struct.unpack(">I", video.frame(timeout=remaining)[1][2:6])[0]
+                    except TimeoutError:
+                        self.fail("the late reply's gen stayed on the pictures")
+                    if gen == 0:
+                        break
+                self.get("/mock/voice2?avatar_reply=off")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["late"], 0)
+                # the clear's answer: a reply begun before it waits for it; with none in 2 s it comes as PCM, in reply
+                # frames of its own
+                self.get("/mock/voice2?avatar_answer=none&avatar_reply=on")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                ws.send({"type": "interrupt"})
+                ws.until(lambda f: f["type"] == "clear", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                cut_at = time.monotonic()
+                self.get("/mock/voice2?avatar_reply=on")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                self.assertGreater(time.monotonic() - cut_at, 1.5, "the reply did not wait for the clear's answer")
+                self.assertEqual(ws.until_binary(timeout=WS_FRAME_TIMEOUT_SECONDS)[0], 0x01, "no answer: the waiting reply as PCM")
+                self.get("/mock/voice2?avatar_reply=off&avatar_answer=200")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                # a packet lost: the run ends, the next picture is a keyframe
+                self.get("/mock/voice2?avatar_loss=1")
+                deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
+                kind, frame = video.frame(timeout=POLL_TIMEOUT_SECONDS)
+                while frame[1] & 1 == 0:  # what was on its way before the loss
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no keyframe after packet loss")
+                    try:
+                        kind, frame = video.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no keyframe after packet loss")
+                self.assertEqual(frame[1] & 1, 1)
+                self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["pcm"], sent["pcm"])
+                # a pause between words (Opus DTX): no packets for 500 ms inside the reply, its times jumping by as much
+                self.get("/mock/voice2?avatar_reply=on")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                last, jump, deadline = None, 0, time.monotonic() + POLL_TIMEOUT_SECONDS
+                while jump < 400_000:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no pause in the reply's voice")
+                    try:
+                        kind, data = ws.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no pause in the reply's voice")
+                    if kind == 2 and data[0] == 0x02:
+                        pts = struct.unpack(">Q", data[5:13])[0]
+                        if last is not None:
+                            jump = pts - last
+                        last = pts
+                self.assertAlmostEqual(jump, 520_000, delta=40_000)
+                self.get("/mock/voice2?avatar_reply=off")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                # a longer pause on demand, and the hub says while the reply is in it
+                self.assertEqual(self.get("/mock/voice2?avatar_pause=1500&avatar_reply=on")["avatar_pause"], 1500)
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
+                while not self.get("/mock/voice2")["avatar_pausing"]:
+                    self.assertLess(time.monotonic(), deadline, "never in its pause")
+                    time.sleep(0.05)
+                last, jump, deadline = None, 0, time.monotonic() + POLL_TIMEOUT_SECONDS
+                while jump < 1_000_000:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "no long pause in the reply's voice")
+                    try:
+                        kind, data = ws.frame(timeout=remaining)
+                    except TimeoutError:
+                        self.fail("no long pause in the reply's voice")
+                    if kind == 2 and data[0] == 0x02:
+                        pts = struct.unpack(">Q", data[5:13])[0]
+                        if last is not None:
+                            jump = pts - last
+                        last = pts
+                self.assertAlmostEqual(jump, 1_520_000, delta=40_000)
+                self.assertFalse(self.get("/mock/voice2")["avatar_pausing"])
+                self.get("/mock/voice2?avatar_reply=off&avatar_pause=500")
+                ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=WS_FRAME_TIMEOUT_SECONDS)
+                # the avatar leaves: off (lost)
+                self.get("/mock/voice2?avatar_state=lost")
+                ws.until(lambda f: f["type"] == "avatar" and f["state"] == "off" and f.get("reason") == "lost")
+                # pictures stop on demand, the socket stays
+                self.assertEqual(self.get("/mock/voice2?avatar_video=stop")["avatar_video"], "stop")
+            finally:
+                if video is not None:
+                    video.close()
 
     def test_conversation_turns_working_and_frames_are_counted(self):
         idle = {"machine_id": "macbook", "session_id": "a1f3c2d4-0000-4000-8000-000000000006"}
         state = lambda: next(r["state"] for r in self.get("/api/v1/sessions")["sessions"]
                              if r["machine_id"] == idle["machine_id"] and r["session_id"] == idle["session_id"])
         self.assertEqual(state(), "idle")
-        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
-        try:
+        with self.open_socket("/api/v1/extensions/voice/ws") as ws:
             ws.send({"type": "start", "protocol": 2, "target": idle})
             ws.until(lambda f: f["type"] == "ready")
             before = self.get("/mock/voice2")
@@ -570,25 +745,20 @@ class VoiceMockTests(unittest.TestCase):
             self.assertGreaterEqual(log["audio_sizes"].get("640", 0), 4)
             self.assertEqual(log["audio_silent"] - before["audio_silent"], 3)
             self.assertEqual(log["pace"], 0.1)  # web/e2e/voice.mjs checks the uplink's rate over 40 s at pace 1
-        finally:
-            ws.close()
         # closed before its script was done: the conversation goes back to idle for the next call
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
         while state() != "idle" and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(state(), "idle")
 
     def test_protocol_1_start_gets_the_old_script(self):
-        ws = Socket(self.port, "/api/v1/plugins/voice/ws")
-        try:
+        with self.open_socket("/api/v1/plugins/voice/ws") as ws:
             ws.send({"type": "start", "model": "voice-fast"})
             ready = ws.until(lambda f: f["type"] == "ready")[-1]
             self.assertNotIn("protocol", ready)
             self.assertEqual(ready["model"], "voice-fast")
             caption = ws.until(lambda f: f["type"] == "transcript")[-1]
             self.assertEqual(caption["text"], "今天下午")
-        finally:
-            ws.close()
 
 
 class VoiceCallRegistrationTests(unittest.TestCase):
@@ -607,6 +777,257 @@ class VoiceCallRegistrationTests(unittest.TestCase):
         self.assertEqual(seen[0][0]["type"], "ready")
         self.assertEqual(seen[0][1], [call])
         self.assertEqual(voice_mock.CALLS, [])
+
+
+class VoiceHarnessTests(unittest.TestCase):
+    """Deterministic unit tests for the loopback startup harness (never races cold startup against tiny timeouts)."""
+
+    def test_parse_listen_port_and_read_log_guard(self):
+        self.assertEqual(_parse_listen_port("boot\nmock hub on 127.0.0.1:24680\n"), 24680)
+        self.assertIsNone(_parse_listen_port("mock hub on 127.0.0.1:abc\n"))
+        self.assertIsNone(_parse_listen_port("starting...\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.log"
+            self.assertEqual(_read_log(missing, tail=2000), "")
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("0123456789", encoding="utf-8")
+            self.assertEqual(_read_log(log_path, tail=4), "6789")
+
+    def test_wait_for_ready_reports_early_exit_timeout_and_probes_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+
+            # Early exit includes exit code and log tail.
+            log_path.write_text("mock hub failed to bind\n", encoding="utf-8")
+
+            class ExitedProcess:
+                def poll(self):
+                    return 2
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(ExitedProcess(), log_path, timeout=5, sleep=lambda _: None)
+            self.assertIn("code 2", str(err.exception))
+            self.assertIn("mock hub failed to bind", str(err.exception))
+
+            # Timeout reports diagnostic log tail using fake clock.
+            log_path.write_text("still initializing\n", encoding="utf-8")
+            now = [100.0]
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            def advance(seconds):
+                now[0] += seconds
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(RunningProcess(), log_path, timeout=2, monotonic=lambda: now[0], sleep=advance)
+            self.assertIn("timed out after 2 s", str(err.exception))
+            self.assertIn("still initializing", str(err.exception))
+
+            # Ready probe retries URLError and HTTPError (closing error response) before returning port.
+            log_path.write_text("", encoding="utf-8")
+            now[0] = 0.0
+            seen = []
+            err_body = io.BytesIO(b"starting")
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    seen.append((request.full_url, timeout))
+                    if len(seen) == 1:
+                        raise URLError("not listening yet")
+                    if len(seen) == 2:
+                        raise HTTPError(request.full_url, 503, "Service Unavailable", {}, err_body)
+                    return FakeResponse()
+
+            def write_listen_and_advance(seconds):
+                now[0] += seconds
+                if not log_path.read_text(encoding="utf-8"):
+                    log_path.write_text("mock hub on 127.0.0.1:24681\n", encoding="utf-8")
+
+            port = _wait_for_ready(
+                RunningProcess(),
+                log_path,
+                timeout=30,
+                opener=FakeOpener(),
+                monotonic=lambda: now[0],
+                sleep=write_listen_and_advance,
+            )
+            self.assertEqual(port, 24681)
+            self.assertTrue(err_body.closed)
+            self.assertEqual([url for url, _ in seen], [f"http://{LOOPBACK}:24681/api/v1/health"] * 3)
+
+    def test_voice_mock_hub_uses_ephemeral_port_unbuffered_stdio_and_cleans_up_on_failure(self):
+        captured = {}
+        stopped = []
+
+        class ExitedProcess:
+            def poll(self):
+                return 3
+
+        fake_process = ExitedProcess()
+
+        def fake_popen(cmd, env=None, stdout=None, stderr=None):
+            captured["cmd"] = cmd
+            captured["env"] = dict(env)
+            captured["log_path"] = stdout.name
+            stdout.write(b"fatal boot error\n")
+            stdout.flush()
+            return fake_process
+
+        with mock.patch.object(subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append((proc, timeout))):
+            with self.assertRaises(RuntimeError) as err:
+                VoiceMockHub(timeout=5)
+
+        self.assertIn("code 3", str(err.exception))
+        self.assertIn("fatal boot error", str(err.exception))
+        self.assertEqual(captured["cmd"][:3], [sys.executable, "-I", "-u"])
+        self.assertEqual(captured["env"].get("PORT"), "0")
+        self.assertEqual(stopped, [(fake_process, STOP_TIMEOUT_SECONDS)])
+        self.assertFalse(Path(captured["log_path"]).exists())
+
+    def test_voice_mock_hub_cleans_up_log_when_popen_raises(self):
+        created_logs = []
+        stopped = []
+        real_named_temp = tempfile.NamedTemporaryFile
+
+        def record_temp(*args, **kwargs):
+            handle = real_named_temp(*args, **kwargs)
+            created_logs.append(handle)
+            return handle
+
+        with mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=record_temp), \
+             mock.patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")), \
+             mock.patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append(proc)):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                VoiceMockHub()
+
+        self.assertEqual(len(created_logs), 1)
+        self.assertTrue(created_logs[0].closed)
+        self.assertFalse(Path(created_logs[0].name).exists())
+        self.assertEqual(stopped, [])
+
+    def test_opener_bypasses_proxy_and_http_helpers_close_http_error(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "NO_PROXY": "",
+                "no_proxy": "",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "http_proxy": "http://127.0.0.1:9",
+            },
+            clear=False,
+        ):
+            fresh_opener = build_opener(ProxyHandler({}))
+
+        for candidate in (OPENER, fresh_opener):
+            for handler in candidate.handlers:
+                if isinstance(handler, ProxyHandler):
+                    self.assertFalse(handler.proxies)
+            self.assertFalse(any(getattr(h, "proxies", None) for h in candidate.handlers))
+
+        calls = []
+
+        # _request_json closes HTTPError before re-raising.
+        get_body = io.BytesIO(b'{"error": "bad"}')
+        get_err = HTTPError(f"http://{LOOPBACK}:1/mock/voice2", 500, "Internal", {}, get_body)
+        with mock.patch.object(OPENER, "open", side_effect=lambda req, timeout=None: (calls.append((req.get_method(), req.full_url, timeout)), (_ for _ in ()).throw(get_err))):
+            with self.assertRaises(HTTPError):
+                _request_json(f"http://{LOOPBACK}:1/mock/voice2")
+        self.assertTrue(get_body.closed)
+
+        # _request_status_json closes HTTPError on both valid JSON and decode failure.
+        status_body = io.BytesIO(b'{"code": "avatar_not_found"}')
+        status_err = HTTPError(f"http://{LOOPBACK}:1/status", 404, "Not Found", {}, status_body)
+        with mock.patch.object(OPENER, "open", side_effect=lambda req, timeout=None: (calls.append((req.get_method(), req.full_url, timeout)), (_ for _ in ()).throw(status_err))):
+            code, payload = _request_status_json(f"http://{LOOPBACK}:1/status")
+        self.assertEqual((code, payload), (404, {"code": "avatar_not_found"}))
+        self.assertTrue(status_body.closed)
+
+        bad_json_body = io.BytesIO(b"not-json")
+        bad_json_err = HTTPError(f"http://{LOOPBACK}:1/bad", 502, "Bad Gateway", {}, bad_json_body)
+        with mock.patch.object(OPENER, "open", side_effect=bad_json_err):
+            with self.assertRaises(ValueError):
+                _request_status_json(f"http://{LOOPBACK}:1/bad")
+        self.assertTrue(bad_json_body.closed)
+
+        # _request_post_bytes closes HTTPError before returning status/headers/body.
+        post_body = io.BytesIO(b'{"code": "upstream_failed"}')
+        post_err = HTTPError(f"http://{LOOPBACK}:1/speak", 502, "Bad Gateway", {"X-Test": "1"}, post_body)
+        with mock.patch.object(OPENER, "open", side_effect=lambda req, timeout=None: (calls.append((req.get_method(), req.full_url, timeout)), (_ for _ in ()).throw(post_err))):
+            code, headers, raw = _request_post_bytes(f"http://{LOOPBACK}:1/speak", {"text": "hi"})
+        self.assertEqual((code, headers["X-Test"], raw), (502, "1", b'{"code": "upstream_failed"}'))
+        self.assertTrue(post_body.closed)
+
+        self.assertEqual(
+            calls,
+            [
+                ("GET", f"http://{LOOPBACK}:1/mock/voice2", REQUEST_TIMEOUT_SECONDS),
+                ("GET", f"http://{LOOPBACK}:1/status", REQUEST_TIMEOUT_SECONDS),
+                ("POST", f"http://{LOOPBACK}:1/speak", REQUEST_TIMEOUT_SECONDS),
+            ],
+        )
+
+    def test_socket_closes_on_handshake_failure_and_context_exit(self):
+        class FakeSocket:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.timeout = None
+                self.closed = False
+                self.sent = b""
+
+            def sendall(self, data):
+                self.sent += data
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def gettimeout(self):
+                return self.timeout
+
+            def recv(self, n):
+                if not self._chunks:
+                    return b""
+                item = self._chunks.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+
+        # Handshake timeout closes the socket before propagating.
+        failing = FakeSocket([TimeoutError("timed out")])
+        with mock.patch.object(socket, "create_connection", return_value=failing):
+            with self.assertRaises(TimeoutError):
+                Socket(12345, "/api/v1/extensions/voice/ws", timeout=5)
+        self.assertTrue(failing.closed)
+
+        # Premature EOF during handshake closes the socket before propagating.
+        eof_sock = FakeSocket([])
+        with mock.patch.object(socket, "create_connection", return_value=eof_sock):
+            with self.assertRaises(ConnectionError):
+                Socket(12345, "/api/v1/extensions/voice/ws", timeout=5)
+        self.assertTrue(eof_sock.closed)
+
+        # Context manager exit closes the socket and repeat close() is idempotent.
+        response = b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+        ok_sock = FakeSocket([bytes([b]) for b in response])
+        with mock.patch.object(socket, "create_connection", return_value=ok_sock):
+            with Socket(12345, "/api/v1/extensions/voice/ws", timeout=5) as ws:
+                self.assertEqual(ws.status, 101)
+                self.assertFalse(ok_sock.closed)
+        self.assertTrue(ok_sock.closed)
+        ws.close()
 
 
 if __name__ == "__main__":

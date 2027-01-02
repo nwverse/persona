@@ -42,8 +42,7 @@ enum HostPart {
 
 // Match net/url's distinct escape tables. A host may contain escaped non-ASCII
 // octets, even when they don't form UTF-8. Escaped zone bytes must be ASCII.
-fn hub_component(raw: &str, part: HostPart) -> Option<String> {
-    let mut decoded = Vec::with_capacity(raw.len());
+fn decode_component(raw: &str, part: HostPart, mut emit: impl FnMut(u8)) -> Option<()> {
     let mut bytes = raw.bytes();
     while let Some(b) = bytes.next() {
         let byte = if b == b'%' {
@@ -62,8 +61,20 @@ fn hub_component(raw: &str, part: HostPart) -> Option<String> {
         } else {
             return None;
         };
-        decoded.push(byte);
+        emit(byte);
     }
+    Some(())
+}
+
+// A push forwards the original link. Validate every host byte without building a lowercase name.
+#[cfg(feature = "snapshot-replay")]
+pub(super) fn check_host_name(raw: &str) -> Option<()> {
+    decode_component(raw, HostPart::Name, |_| {})
+}
+
+fn hub_component(raw: &str, part: HostPart) -> Option<String> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    decode_component(raw, part, |b| decoded.push(b))?;
     // strings.ToLower uses Unicode simple case mapping and substitutes one
     // replacement character per invalid byte. Never rewrite the draft URL.
     let mut result = String::with_capacity(decoded.len());

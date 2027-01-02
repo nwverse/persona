@@ -8,11 +8,12 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use crate::agent_view_wire::AgentPhase;
-use crate::projection_input::{Record, Time, finite_number, nullable, record};
+use crate::ids_wire::{MachineID, SessionID};
+use crate::projection_input::{Record, Time, encode_sized, finite_number, nullable, record};
 use crate::state::AgentState;
 use crate::turns::timestamp_text;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use session::{Row, Stamp};
 
 const INVALID: &str = "agent_highlights: invalid snapshot";
@@ -290,18 +291,49 @@ enum Tier {
     RecentQuiet,
 }
 
+// Field order matches the previously sorted JSON maps. Serialize each selected summary only once.
+#[derive(Serialize)]
+struct Highlight<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_opened_at: Option<String>,
+    machine_id: &'a MachineID,
+    pinned: bool,
+    reason_arg: &'a str,
+    reason_code: Signal,
+    score: f64,
+    session_id: &'a SessionID,
+    summary: Value,
+}
+
+#[derive(Serialize)]
+struct Group<'a> {
+    default_folded: bool,
+    id: Tier,
+    items: Vec<Highlight<'a>>,
+    kind: Tier,
+    title: &'static str,
+}
+
+#[derive(Serialize)]
+struct Highlights<'a> {
+    fallback_reason: &'static str,
+    generated_at: String,
+    groups: Vec<Group<'a>>,
+    mode: &'static str,
+}
+
 struct Ranked<'a> {
     row: &'a Signals,
     priority: bool,
     order: i64,
     recency: Option<Time>,
-    tie: String,
+    position: usize,
     score: f64,
     reason: Signal,
 }
 
 impl<'a> Ranked<'a> {
-    fn select(r: &'a Signals, now: Time) -> Option<(Tier, Self)> {
+    fn select(r: &'a Signals, now: Time, position: usize) -> Option<(Tier, Self)> {
         let s = &r.session;
         let times = Engagement::new(r, now);
         let (active, waits, rank) = r.classify();
@@ -315,7 +347,6 @@ impl<'a> Ranked<'a> {
             } else {
                 order
             };
-            let tie = format!("{}\0{}", s.session_id, s.machine_id);
             Some((
                 tier,
                 Self {
@@ -323,7 +354,7 @@ impl<'a> Ranked<'a> {
                     priority,
                     order,
                     recency,
-                    tie,
+                    position,
                     score,
                     reason,
                 },
@@ -374,22 +405,42 @@ impl<'a> Ranked<'a> {
         None
     }
 
-    fn item(&self) -> Value {
+    fn tie(&self) -> impl Iterator<Item = u8> {
+        let s = &self.row.session;
+        s.session_id
+            .as_str()
+            .bytes()
+            .chain([0])
+            .chain(s.machine_id.as_str().bytes())
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |r: &Self| (r.priority, r.order, Reverse(r.recency));
+        // Distinct IDs containing NUL can compare equal as session + NUL + machine.
+        // Retain arrival order in that case, including across the cap.
+        key(self)
+            .cmp(&key(other))
+            .then_with(|| self.tie().cmp(other.tie()))
+            .then_with(|| self.position.cmp(&other.position))
+    }
+
+    fn item(&self) -> Highlight<'a> {
         let r = self.row;
         let arg = match self.reason {
             Signal::Todo => r.todo_title.trim(),
             Signal::Direction => r.direction_title.trim(),
             _ => "",
         };
-        let mut item = json!({
-            "machine_id":r.session.machine_id, "session_id":r.session.session_id,
-            "score":self.score, "reason_code":self.reason, "reason_arg":arg,
-            "pinned":r.pin_session, "summary":r.session.summary(),
-        });
-        if let Some(stamp) = r.last_opened_at.as_ref().and_then(Stamp::utc) {
-            item["last_opened_at"] = stamp.into();
+        Highlight {
+            last_opened_at: r.last_opened_at.as_ref().and_then(Stamp::utc),
+            machine_id: &r.session.machine_id,
+            pinned: r.pin_session,
+            reason_arg: arg,
+            reason_code: self.reason,
+            score: self.score,
+            session_id: &r.session.session_id,
+            summary: r.session.summary(),
         }
-        item
     }
 }
 
@@ -401,11 +452,11 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
     let now = now.known().ok_or(INVALID)?;
     let mut seen = BTreeSet::new();
     let (mut needs, mut focused, mut recent) = (Vec::new(), Vec::new(), Vec::new());
-    for r in records.iter().flatten() {
+    for (position, r) in records.iter().flatten().enumerate() {
         if !r.eligible() || !seen.insert((&r.session.machine_id, &r.session.session_id)) {
             continue;
         }
-        if let Some((tier, ranked)) = Ranked::select(r, now) {
+        if let Some((tier, ranked)) = Ranked::select(r, now, position) {
             match tier {
                 Tier::NeedsYou => needs.push(ranked),
                 Tier::Focused => focused.push(ranked),
@@ -422,15 +473,25 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
         if list.is_empty() {
             continue;
         }
-        list.sort_by(|a, b| {
-            let key = |r: &Ranked| (r.priority, r.order, Reverse(r.recency));
-            key(a).cmp(&key(b)).then_with(|| a.tie.cmp(&b.tie))
+        if list.len() > cap {
+            list.select_nth_unstable_by(cap, Ranked::compare);
+            list.truncate(cap);
+        }
+        list.sort_unstable_by(Ranked::compare);
+        groups.push(Group {
+            default_folded: matches!(tier, Tier::RecentQuiet) && !groups.is_empty(),
+            id: tier,
+            items: list.iter().map(Ranked::item).collect(),
+            kind: tier,
+            title: "",
         });
-        let folded = matches!(tier, Tier::RecentQuiet) && !groups.is_empty();
-        let items: Vec<_> = list.iter().take(cap).map(Ranked::item).collect();
-        groups.push(json!({"id":tier, "kind":tier, "title":"", "default_folded":folded, "items":items}));
     }
-    let generated = timestamp_text(now.0).ok_or(INVALID)?;
-    serde_json::to_string(&json!({"mode":"rules", "fallback_reason":"", "generated_at":generated, "groups":groups}))
-        .map_err(|_| INVALID)
+    let count = groups.iter().map(|g| g.items.len()).sum::<usize>();
+    let result = Highlights {
+        fallback_reason: "",
+        generated_at: timestamp_text(now.0).ok_or(INVALID)?,
+        groups,
+        mode: "rules",
+    };
+    encode_sized(&result, 96 + 400 * count).ok_or(INVALID)
 }

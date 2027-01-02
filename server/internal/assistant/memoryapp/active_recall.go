@@ -146,13 +146,17 @@ func EntrySessions(entries []proto.AssistantEntry) (sessions, untagged []string)
 
 // RenderInboxContext renders selected memory-extension entries into the single
 // prompts.ExtensionContext block consumed by the Inbox helper.
+func inboxEntryLine(e proto.AssistantEntry) string {
+	return "- " + textfmt.OneLine(prompts.ContextBody(e.Text))
+}
+
 func RenderInboxContext(entries []proto.AssistantEntry, names []string) []prompts.ExtensionContext {
 	if len(entries) == 0 {
 		return nil
 	}
 	lines := make([]string, 0, len(entries))
 	for _, e := range entries {
-		lines = append(lines, "- "+textfmt.OneLine(prompts.ContextBody(e.Text)))
+		lines = append(lines, inboxEntryLine(e))
 	}
 	return []prompts.ExtensionContext{{
 		Name: textfmt.OneLine(strings.Join(names, ", ")),

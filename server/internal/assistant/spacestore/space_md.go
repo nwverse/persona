@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
@@ -44,10 +44,10 @@ func (s *Store) PutState(ctx context.Context, slug, text string) error {
 	return err
 }
 
-func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state *string) (db.SpaceDoc, string, error) {
+func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state *string) (spacedocstore.SpaceDoc, string, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		if dir := s.fleet.Directory(ctx, slug); dir == "" {
-			return db.SpaceDoc{}, w.SpaceMDMissing, nil
+			return spacedocstore.SpaceDoc{}, w.SpaceMDMissing, nil
 		}
 		v, err := s.db.SpaceDoc(ctx, slug)
 		var why string
@@ -78,13 +78,13 @@ func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state 
 		}
 		next.Content, next.Digest = edit.Content, edit.Digest
 		saved, err := s.db.ChangeSpaceDoc(ctx, v, next, actor, "")
-		if errors.Is(err, db.ErrSpaceDocChanged) {
+		if errors.Is(err, spacedocstore.ErrSpaceDocChanged) {
 			if state != nil {
 				continue
 			}
 			return saved, w.SpaceMDStale, nil
 		}
-		if errors.Is(err, db.ErrSpaceDocProvisional) {
+		if errors.Is(err, spacedocstore.ErrSpaceDocProvisional) {
 			return saved, w.SpaceMDProvisional, nil
 		}
 		if err == nil && saved.Revision != v.Revision {
@@ -92,17 +92,17 @@ func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state 
 		}
 		return saved, "", err
 	}
-	return db.SpaceDoc{}, w.SpaceMDStale, nil
+	return spacedocstore.SpaceDoc{}, w.SpaceMDStale, nil
 }
 
-func (s *Store) adopt(ctx context.Context, slug string) (db.SpaceDoc, string, error) {
+func (s *Store) adopt(ctx context.Context, slug string) (spacedocstore.SpaceDoc, string, error) {
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	var v db.SpaceDoc
+	var v spacedocstore.SpaceDoc
 	for attempt := 0; attempt < 2; attempt++ {
 		if s.fleet.Directory(ctx, slug) == "" {
-			return db.SpaceDoc{}, w.SpaceMDMissing, nil
+			return spacedocstore.SpaceDoc{}, w.SpaceMDMissing, nil
 		}
 		var err error
 		v, err = s.db.SpaceDoc(ctx, slug)
@@ -114,7 +114,7 @@ func (s *Store) adopt(ctx context.Context, slug string) (db.SpaceDoc, string, er
 		}
 		if v.Provisional {
 			v, err = s.db.ChangeSpaceDoc(ctx, v, v, "adopt", "")
-			if errors.Is(err, db.ErrSpaceDocChanged) {
+			if errors.Is(err, spacedocstore.ErrSpaceDocChanged) {
 				continue
 			}
 			if err == nil {
@@ -128,7 +128,7 @@ func (s *Store) adopt(ctx context.Context, slug string) (db.SpaceDoc, string, er
 
 func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	ctx, slug := r.Context(), r.PathValue("slug")
-	var v db.SpaceDoc
+	var v spacedocstore.SpaceDoc
 	var why string
 	var err error
 	if dir := s.fleet.Directory(ctx, slug); dir == "" {

@@ -225,3 +225,12 @@ The gate sits just below what was measured, so it passes today and fails on a re
 | delegate-holdout | wrong runs, silent / interrupt | 0 / 1 to 2 | 1 / 1 per run (3 / 3 over 3 runs) | one to spare |
 
 Two live runs of both files with `NOTIFY_EVAL_RUNS=3` passed these gates. The notify and escalate files keep the gates described above.
+
+## Consumer scope
+
+This evaluation suite is **server-only**. It measures the assistant's interruption, escalation, and delegation
+judgments; prompt rendering and tool-call parsing both live in the Go server. Clients do not implement or replay
+these evaluation sets.
+
+- Offline checks, prompt dump, and scorer (no model calls): `server/internal/assistant/notify_judgment_eval_test.go`
+- Opt-in live-model evaluation (build tag `eval`): `server/internal/assistant/notify_judgment_eval_live_test.go`

@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -72,17 +72,17 @@ func winningReceipt(ctx context.Context, st Store, lang i18n.Lang, id proto.Star
 	}
 	// A definite refusal before dispatch has no machine binding. Only a
 	// matching refusal may be replayed without one, never a success.
-	if op.TargetMachineID == "" && (op.State != db.AssistantStartOpFailed || candidate.disposition != dispositionFailed) {
+	if op.TargetMachineID == "" && (op.State != startopstore.AssistantStartOpFailed || candidate.disposition != dispositionFailed) {
 		return inDoubtOutcome(lang, assistantwire.CodeAssistantInDoubt)
 	}
 	switch op.State {
-	case db.AssistantStartOpDone:
+	case startopstore.AssistantStartOpDone:
 		return decodeStoredOutcome(lang, op.Result, dispositionDone)
-	case db.AssistantStartOpFailed:
+	case startopstore.AssistantStartOpFailed:
 		if refusal := decodeStoredOutcome(lang, op.Result, dispositionFailed); refusal.status >= 400 {
 			return refusal
 		}
-	case db.AssistantStartOpUnknown:
+	case startopstore.AssistantStartOpUnknown:
 		if candidate.disposition == dispositionUnknown {
 			return candidate
 		}

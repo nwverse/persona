@@ -79,7 +79,7 @@ func leaderNotice(todo, leader string) notice {
 
 func TestDecisionVerdictSameKeyOrder(t *testing.T) {
 	h := &testHost{}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	o.held = []notice{decisionNotice("d1")}
 
 	if got := o.decisionVerdict(decisionNotice("d1")); got != verdictUntold {
@@ -107,7 +107,7 @@ func TestDecisionVerdictSameKeyOrder(t *testing.T) {
 
 func TestDecisionVerdictLoadFailureHiddenPriority(t *testing.T) {
 	h := &testHost{ensureErr: errors.New("store unavailable")}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	if got := o.decisionVerdict(decisionNotice("d1")); got != verdictUntold {
 		t.Fatalf("load error = %v, want untold", got)
 	}
@@ -132,7 +132,7 @@ func TestRetryDelayBackoffAndReset(t *testing.T) {
 	}
 
 	h := &testHost{after: func(time.Duration, func()) {}}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	o.retries = 3
 	o.retried(false)
 	if o.retries != 0 {
@@ -163,7 +163,7 @@ func TestRetryStopsAfterContextCancel(t *testing.T) {
 			h := &testHost{runCtx: ctx, after: func(_ time.Duration, f func()) { timers = append(timers, f) }}
 			b := newTestBook(t)
 			addBookTodo(t, b, "todo_example", "old")
-			o := New(b, nil, h)
+			o := newTestOutbox(b, nil, h)
 			o.MarksBaseline(b.TodoMarks())
 			addBookTodo(t, b, "todo_example", "new")
 			o.retried(true)
@@ -191,7 +191,7 @@ func TestRetryStopsAfterContextCancel(t *testing.T) {
 			defer cancel()
 			var timers []func()
 			h := &testHost{runCtx: ctx, untoldAll: true, after: func(_ time.Duration, f func()) { timers = append(timers, f) }}
-			o := New(nil, nil, h)
+			o := newTestOutbox(nil, nil, h)
 			o.queue(decisionNotice("d1"))
 			drain(t, o)
 			if len(timers) != 1 || h.judgements() != 1 {
@@ -223,7 +223,7 @@ func TestFlushDropsOverLimitUntold(t *testing.T) {
 		id := fmt.Sprintf("todo_%04d", i)
 		addBookTodo(t, b, id, "old")
 	}
-	o := New(b, &memSettings{}, &testHost{untoldAll: true})
+	o := newTestOutbox(b, &memSettings{}, &testHost{untoldAll: true})
 	o.MarksBaseline(b.TodoMarks())
 	for i := range Limit + 1 {
 		id := fmt.Sprintf("todo_%04d", i)
@@ -240,7 +240,7 @@ func TestFlushDropsOverLimitUntold(t *testing.T) {
 
 func TestGoneSnapshotAndHoldGoneParent(t *testing.T) {
 	h := &testHost{after: func(time.Duration, func()) {}}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	o.mu.Lock()
 	o.marks = map[string]savedTodoMark{"child": {Title: "child"}}
 	o.mu.Unlock()
@@ -290,7 +290,7 @@ func TestMarksBaselineRestoresHeldChanged(t *testing.T) {
 	st.values = map[string]json.RawMessage{ChangedHeldKey: raw}
 	armed := false
 	h := &testHost{after: func(time.Duration, func()) { armed = true }}
-	o := New(b, st, h)
+	o := newTestOutbox(b, st, h)
 	o.MarksBaseline(b.TodoMarks())
 	if !o.changedRetryPending {
 		t.Fatal("changedRetryPending was not set")
@@ -309,7 +309,7 @@ func TestMarksBaselineRestoresHeldChanged(t *testing.T) {
 
 func TestHoldLimitDropsOldest(t *testing.T) {
 	h := &testHost{after: func(time.Duration, func()) {}}
-	o := New(nil, nil, h)
+	o := newTestOutbox(nil, nil, h)
 	for i := range Limit + 1 {
 		o.hold(decisionNotice(fmt.Sprintf("d%d", i)))
 	}
@@ -336,7 +336,7 @@ func TestLoadHeldNoticesFiltersCorruptRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.values = map[string]json.RawMessage{NoticesHeldKey: raw}
-	o := New(nil, st, &testHost{})
+	o := newTestOutbox(nil, st, &testHost{})
 	if !o.loadHeldNotices(context.Background()) {
 		t.Fatal("valid held notice was not loaded")
 	}
@@ -353,7 +353,7 @@ func TestLoadHeldNoticesFiltersCorruptRecords(t *testing.T) {
 }
 
 func TestNilStoreDoesNotSetLoadedOrSavedState(t *testing.T) {
-	o := New(nil, nil, &testHost{after: func(time.Duration, func()) {}})
+	o := newTestOutbox(nil, nil, &testHost{after: func(time.Duration, func()) {}})
 	o.saveHeldChanged([]savedChanged{{ID: "x"}})
 	if o.changedSaved {
 		t.Fatal("nil store marked changedSaved")
@@ -391,7 +391,7 @@ func TestNilStoreDoesNotSetLoadedOrSavedState(t *testing.T) {
 		t.Fatalf("saved notices after the first hold = %v, want %v", got, want)
 	}
 
-	late := New(nil, nil, &testHost{after: func(time.Duration, func()) {}})
+	late := newTestOutbox(nil, nil, &testHost{after: func(time.Duration, func()) {}})
 	late.RecoverNotices(ctx) // no store yet
 	late.BindStore(st)
 	late.RecoverNotices(ctx)

@@ -2,12 +2,24 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
+
+type todoRepositoryBatchReader interface {
+	ListTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error)
+}
+
+type todoRepositoryReader interface {
+	TodoRepositories(ctx context.Context, todoID string) (repository.TaskSet, error)
+}
 
 // MergeTrainTask is an open to-do with an observed PR, as the merge train reads it (the root's mergeTrainTodo answers
 // it).
@@ -17,20 +29,59 @@ type MergeTrainTask interface {
 	Entries(excluded map[string]bool) []mergetrain.Entry
 }
 
+func (c *Component) prExclusions(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
+	out := make(map[string]map[string]bool)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	store := c.store()
+	if batch, ok := store.(todoRepositoryBatchReader); ok && batch != nil {
+		bindings, err := batch.ListTodoRepositories(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, rows := range bindings {
+			out[id] = repository.ExcludedPRKeys(rows, nil, taskapp.NormalizePRURL)
+		}
+		return out, nil
+	}
+	if single, ok := store.(todoRepositoryReader); ok && single != nil {
+		for _, id := range ids {
+			set, err := single.TodoRepositories(ctx, id)
+			var problem repository.Problem
+			if errors.Is(err, db.ErrTodoNotFound) || errors.As(err, &problem) && problem == "not_found" {
+				out[id] = repository.ExcludedPRKeys(nil, nil, taskapp.NormalizePRURL)
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out[id] = repository.ExcludedPRKeys(set.Repositories, nil, taskapp.NormalizePRURL)
+		}
+	}
+	return out, nil
+}
+
 // ProjectMergeTrain is the merge train's queues over the open to-dos' open PRs, less those a to-do links in a role
 // other than delivery.
 func (c *Component) ProjectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
+	if c == nil || c.host == nil {
+		return mergetrain.Snapshot{}, c.unavailable()
+	}
 	if _, err := c.host.LoadTodoInventory(ctx); err != nil {
 		return mergetrain.Snapshot{}, err
 	}
 
-	todos := c.host.MergeTrainTasks()
+	var todos []MergeTrainTask
+	if c.mergeTrainTasks != nil {
+		todos = c.mergeTrainTasks()
+	}
 
 	ids := make([]string, 0, len(todos))
 	for _, todo := range todos {
 		ids = append(ids, todo.ID())
 	}
-	exclusions, err := c.host.PRExclusions(ctx, ids)
+	exclusions, err := c.prExclusions(ctx, ids)
 	if err != nil {
 		return mergetrain.Snapshot{}, err
 	}
@@ -121,6 +172,9 @@ func MergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string]bool
 
 // MergeTrainRoutes serves the legacy queue view using observed forge facts.
 func (c *Component) MergeTrainRoutes() {
+	if c == nil || c.host == nil {
+		return
+	}
 	c.host.Handle("GET /api/v1/todos/mergetrain", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		snap, err := c.ProjectMergeTrain(ctx)
@@ -131,7 +185,7 @@ func (c *Component) MergeTrainRoutes() {
 		var hidden map[string]bool
 		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
 			if err := c.host.EnsureTodosLoaded(ctx); err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
+				apierr.Write(w, http.StatusServiceUnavailable, c.unavailable())
 				return
 			}
 			var ids []string

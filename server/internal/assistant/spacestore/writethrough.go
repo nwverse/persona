@@ -5,18 +5,18 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
-func (s *Store) current(ctx context.Context, v db.SpaceDoc) error {
+func (s *Store) current(ctx context.Context, v spacedocstore.SpaceDoc) error {
 	latest, err := s.db.SpaceDoc(ctx, v.Slug)
 	if err != nil {
 		return err
 	}
 	if latest.Revision != v.Revision || latest.Epoch != v.Epoch || latest.Provisional != v.Provisional {
-		return db.ErrSpaceDocChanged
+		return spacedocstore.ErrSpaceDocChanged
 	}
 	return nil
 }
@@ -94,7 +94,7 @@ func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target, imp
 	return errors.New("stale after retry")
 }
 
-func (s *Store) write(ctx context.Context, l *lane, v db.SpaceDoc, id string, cur w.SpaceMD) (string, error) {
+func (s *Store) write(ctx context.Context, l *lane, v spacedocstore.SpaceDoc, id string, cur w.SpaceMD) (string, error) {
 	if cur.Digest == v.Digest {
 		return "", nil
 	}

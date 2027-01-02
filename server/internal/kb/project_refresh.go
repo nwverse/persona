@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -202,23 +203,38 @@ func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) 
 // (projectRefreshBefore).
 // Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
+	n, _ := e.RefreshProjectsWithError(ctx, max)
+	return n
+}
+
+// RefreshProjectsWithError also reports disk deferral and cancellation so the
+// maintenance lane keeps incomplete work due without charging a model failure.
+func (e *Engine) RefreshProjectsWithError(ctx context.Context, max int) (int, error) {
 	if e.Model == nil {
-		return 0
+		return 0, nil
+	}
+	projects, ids, scanErr := e.scanProjects(ctx, &e.projectScan)
+	if !usableCandidatePage(ctx, scanErr, len(projects)) {
+		return 0, scanErr
 	}
 	now := e.now()
 	pace := e.pacing()
 	var dirty []*Project
-	live := map[string]bool{}
-	for _, p := range e.Store.Projects() {
+	live := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		live[id] = true
+	}
+	for _, p := range projects {
 		if p.Dirty && p.Status != "ignored" && p.Live() && !p.referenceOnly() {
-			live[p.Slug] = true
 			if e.retries().projects.waits(p.Slug, "", now) || !pace.projectDue(p, now) {
 				continue
 			}
 			dirty = append(dirty, p)
+		} else {
+			e.retries().projects.clear(p.Slug)
 		}
 	}
-	e.retries().projects.keep(live) // done, merged or gone in the meantime
+	e.retries().projects.keep(live) // Preserve unread-page backoff; prune IDs absent from this cycle.
 	sort.Slice(dirty, func(i, j int) bool {
 		return projectRefreshBefore(dirty[i], dirty[j], now, pace.projectEvery)
 	})
@@ -237,6 +253,9 @@ func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 				e.logf("project %s: %v: skipped in-flight rewrite", p.Slug, err)
 				continue
 			}
+			if errors.Is(err, heavydisk.ErrPhase) || errors.Is(err, heavydisk.ErrBusy) || ctx.Err() != nil {
+				return n, err
+			}
 			if deferred(ctx, err) { // the connection is held, no model, or the run ended: the rest wait (still dirty)
 				break
 			}
@@ -249,7 +268,10 @@ func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 			n++
 		}
 	}
-	return n
+	if err := ctx.Err(); err != nil {
+		return n, err
+	}
+	return n, scanErr
 }
 
 func (e *Engine) refreshProject(ctx context.Context, p *Project) error {
@@ -290,12 +312,27 @@ func ProjectSummaryReadLimit(p *Project) int {
 
 // refreshProjectCall extracts project fields and optionally rewrites the summary. It reports whether it called the model.
 func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called bool, err error) {
-	e.Store.enterContextDefer()
-	e.Store.lockArchive()
-	_, settleErr := e.Store.settleLogLocked(p.Slug)
-	current, ok := e.Store.Project(p.Slug)
-	e.Store.unlockArchive()
-	e.Store.leaveContextDefer()
+	var current *Project
+	var ok bool
+	settleErr := func() (err error) {
+		defer e.Store.DeferContextCallbacks()()
+		e.Store.lockArchive()
+		defer e.Store.unlockArchive()
+		phase, end, err := heavydisk.BeginPhase(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if phaseErr := phase.Err(); phaseErr != nil {
+				err = errors.Join(heavydisk.ErrPhase, err, phaseErr)
+			}
+			end()
+		}()
+		if _, err = e.Store.settleLogLocked(p.Slug); err == nil {
+			current, ok = e.Store.Project(p.Slug)
+		}
+		return err
+	}()
 	if settleErr != nil {
 		return false, settleErr
 	}
@@ -313,7 +350,7 @@ func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called boo
 	in.systemPrompt = prompts.RenderKBProject(owner)
 	if canReuseProject(p, in) {
 		in.reuseSummary = true
-		return false, e.commitProject(p, in, projectDigest{})
+		return false, e.commitProjectContext(ctx, p, in, projectDigest{})
 	}
 	prepared := projectPromptView(in.KBProjectInput)
 	d := projectDigest{metadataOnly: owner.ProjectMetadataOnly}
@@ -322,7 +359,10 @@ func (e *Engine) refreshProjectCall(ctx context.Context, p *Project) (called boo
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.project"), in.systemPrompt, prompts.RenderKBProjectInput(prepared), 8000, &d); err != nil {
 		return true, err
 	}
-	return true, e.commitProject(p, in, d)
+	if err := cctx.Err(); err != nil {
+		return true, err
+	}
+	return true, e.commitProjectContext(ctx, p, in, d)
 }
 
 func (e *Engine) projectInput(p *Project) projectInput {

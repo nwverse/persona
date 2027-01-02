@@ -30,14 +30,14 @@ const localKind = "local"
 // Ready is why machine cannot take a browser fill now, nil when it can: the hub vouches for who approves hand-off
 // cards, this manager connects the computer, and its node announced browser_secret_fill (a resident one).
 func (c *Component) Ready(ctx context.Context, machine string) error {
-	if !c.host.Hello(ctx).SecretHandoffGate {
+	if c == nil || c.host == nil || !c.host.Hello(ctx).SecretHandoffGate {
 		return errors.New("the hub is older than secret hand-offs (it does not check who approves them): update the hub first")
 	}
-	nodes := c.host.PhysicalNodes()
-	if !c.host.KnowsMachine(machine) || nodes == nil {
+	nodes := c.physicalNodes()
+	if !c.knowsMachine(machine) || nodes == nil {
 		return fmt.Errorf("%s is not connected by this manager: secrets are filled only on its own computers", machine)
 	}
-	if !nodes.NodeAnnounced(machine, nodeproto.BrowserSecretFill) {
+	if !nodeAnnounced(nodes, machine, nodeproto.BrowserSecretFill) {
 		return c.NodeMissing(ctx, machine, nodes, "filled")
 	}
 	return nil
@@ -48,18 +48,22 @@ func (c *Component) Ready(ctx context.Context, machine string) error {
 // has not reached its resident node yet (nodeproto.ResidentPending: it moves there by itself); it has no resident node;
 // or that is older. done is what is not done there ("filled", "handed to an Agent"). For the model to relay.
 func (c *Component) NodeMissing(ctx context.Context, machine string, nodes Nodes, done string) error {
-	d, known := c.host.Device(ctx, machine)
+	var d assistantwire.Device
+	var known bool
+	if c != nil && c.host != nil {
+		d, known = c.host.Device(ctx, machine)
+	}
 	name := cmp.Or(d.Name, machine)
 	switch {
 	case !known || !d.Reachable:
 		return fmt.Errorf("%s is not connected right now, so no secret can be %s there: try again once it is back online", name, done)
 	case d.Kind == localKind:
 		return localNodeMissing(name, machine, nodes, done)
-	case nodes.NodeAnnounced(machine, nodeproto.ResidentPending):
+	case nodeAnnounced(nodes, machine, nodeproto.ResidentPending):
 		return fmt.Errorf("%s has a resident node (Persona Link's) the hub's connection has not reached yet, so no secret can be %s "+
 			"there now. Nothing needs installing: the connection moves to it by itself once it runs and nothing there is busy (on "+
 			"a Mac it runs once someone has signed in to the desktop since the Mac started). Try again in a minute", name, done)
-	case !nodes.NodeAnnounced(machine, nodeproto.NodeResume):
+	case !nodeAnnounced(nodes, machine, nodeproto.NodeResume):
 		return fmt.Errorf("%s has no resident node, so no secret can be %s there: the hub starts its node over ssh for each "+
 			"connection, and only a resident node (Persona Link's) keeps the values hidden after the call. To fix it, install "+
 			"Persona Link on %s (on a Mac the hub reaches over ssh, its resident node is enough: scripts/deploy/node-launchd.sh "+
@@ -71,12 +75,12 @@ func (c *Component) NodeMissing(ctx context.Context, machine string, nodes Nodes
 
 func localNodeMissing(name, machine string, nodes Nodes, done string) error {
 	switch {
-	case nodes.NodeAnnounced(machine, nodeproto.ResidentPending):
+	case nodeAnnounced(nodes, machine, nodeproto.ResidentPending):
 		return fmt.Errorf("%s has a resident node this manager's connection has not reached yet, so no secret can be %s there now. "+
 			"Nothing needs installing: the connection moves to it by itself once it runs and nothing there is busy. Try again in a "+
 			"minute; if this does not change, run `personad manager node status` on %s (with --builtin for the hub's built-in "+
 			"manager) to see whether it runs", name, done, name)
-	case !nodes.NodeAnnounced(machine, nodeproto.NodeResume):
+	case !nodeAnnounced(nodes, machine, nodeproto.NodeResume):
 		return fmt.Errorf("%s has no resident node, so no secret can be %s there: this manager starts a node of its own for each "+
 			"connection, and only a resident node keeps the values hidden after the call. To fix it, run `personad manager node "+
 			"install --builtin` on %s for the hub's built-in manager, or `personad manager node install --dir <the manager's "+
@@ -88,21 +92,21 @@ func localNodeMissing(name, machine string, nodes Nodes, done string) error {
 
 // Fact is machines_list's secret_fill for d: true, false with why (NodeMissing's cases), unknown offline.
 func (c *Component) Fact(d assistantwire.Device) placement.MachineFact {
-	nodes := c.host.PhysicalNodes()
+	nodes := c.physicalNodes()
 	switch {
 	case !d.Reachable:
 		return placement.UnknownFact("connection_not_available")
-	case nodes == nil || !c.host.KnowsMachine(d.ID):
+	case nodes == nil || !c.knowsMachine(d.ID):
 		return placement.ExplainedFact(false, "not_connected_by_this_manager")
-	case nodes.NodeAnnounced(d.ID, nodeproto.BrowserSecretFill):
+	case nodeAnnounced(nodes, d.ID, nodeproto.BrowserSecretFill):
 		return placement.KnownFact(true)
-	case nodes.NodeAnnounced(d.ID, nodeproto.ResidentPending):
+	case nodeAnnounced(nodes, d.ID, nodeproto.ResidentPending):
 		return placement.ExplainedFact(false, "resident_node_not_reached_yet")
-	case d.Kind == localKind && !nodes.NodeAnnounced(d.ID, nodeproto.NodeResume):
+	case d.Kind == localKind && !nodeAnnounced(nodes, d.ID, nodeproto.NodeResume):
 		return placement.ExplainedFact(false, "no_resident_node_install_local_node")
 	case d.Kind == localKind:
 		return placement.ExplainedFact(false, "resident_node_older_than_secret_fill")
-	case !nodes.NodeAnnounced(d.ID, nodeproto.NodeResume):
+	case !nodeAnnounced(nodes, d.ID, nodeproto.NodeResume):
 		return placement.ExplainedFact(false, "no_resident_node_install_persona_link")
 	}
 	return placement.ExplainedFact(false, "persona_link_older_than_secret_fill")
@@ -114,15 +118,18 @@ func (c *Component) Fact(d assistantwire.Device) placement.MachineFact {
 // convMachine. approvedBy is "rule" or "device:<id>"; "" when it was not approved, with the tool's answer saying why.
 func (c *Component) Approve(ctx context.Context, convMachine, session, machine, site string, items []string,
 	card proto.SecretHandoffInput) (approvedBy, answer string, err error) {
-	hs := c.host.FillSecrets()
+	hs := c.fillSecrets()
 	if hs == nil || len(items) == 0 || len(card.Variables) == 0 {
 		return "", "", errors.New("this manager has no secret providers")
 	}
-	if c.host.HandoffUserTurn(ctx, convMachine, session) && // a turn the user sent, and Always rules that cover every item
+	if c.handoffUserTurn(ctx, convMachine, session) && // a turn the user sent, and Always rules that cover every item
 		!slices.ContainsFunc(items, func(it string) bool { return !hs.FillRuleCovers(ctx, it, site, machine) }) {
 		return "rule", "", nil
 	}
-	l := c.host.Lang(ctx)
+	l := i18n.Default
+	if c.host != nil {
+		l = c.host.Lang(ctx)
+	}
 	// a page's card names its site's host; an app's (computer_run, site app://<bundle id>) the app's name
 	words := i18n.Args{"count": len(card.Variables), "site": strings.TrimPrefix(site, "https://"), "app": card.App, "machine": card.MachineName}
 	title, summary, always := "assistant-secret_fill.title", "assistant-secret_fill.summary", "assistant-secret_fill.always"
@@ -131,14 +138,14 @@ func (c *Component) Approve(ctx context.Context, convMachine, session, machine, 
 	}
 	raw, _ := json.Marshal(card)
 	now := time.Now().UTC()
-	expires := now.Add(c.host.OwnerCardMaxWait())
+	expires := now.Add(c.ownerCardMaxWait())
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: convMachine, SessionID: session, SessionTitle: "Persona",
 		Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, ToolInput: raw, ToolTitle: i18n.T(l, title),
 		Summary: i18n.T(l, summary, words), AlwaysLabel: i18n.T(l, always, words),
-		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(c.host.HandoffCardWait())}
-	r, err := c.host.AskSecretForm(ctx, ix)
-	approver, keepAlways, vouched := c.host.TakeHandoffClaim(ix.ID)
-	expired := c.host.TakeHandoffPush(ix.ID)
+		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(c.handoffCardWait())}
+	r, err := c.askSecretForm(ctx, ix)
+	approver, keepAlways, vouched := c.takeHandoffClaim(ix.ID)
+	expired := c.takeHandoffPush(ix.ID)
 	if err != nil {
 		return "", "", err
 	}
@@ -160,7 +167,7 @@ func (c *Component) Approve(ctx context.Context, convMachine, session, machine, 
 				rules = append(rules, extmgr.FillRules([]string{it}, site, machine, prov.Extension, approvedBy, now)...)
 			}
 		}
-		if err := hs.AddHandoffRules(context.WithoutCancel(ctx), rules); err != nil {
+		if err := hs.AddHandoffRules(context.WithoutCancel(ctx), rules); err != nil && c.host != nil {
 			c.host.Logf("assistant: fill card %s: its Always was not kept: %v", ix.ID, err)
 		}
 	}

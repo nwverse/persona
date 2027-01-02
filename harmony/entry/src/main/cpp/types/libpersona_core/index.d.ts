@@ -77,6 +77,12 @@ export interface PersonaCoreNative {
   coreProjectPeopleLookupBounds(input: string): string;
   coreProjectMainChatBackground(input: string): string;
   coreProjectOnboardPresets(input: string): string;
+  coreProjectPreviewHandoff(input: string): string;
+  coreProjectPlanContinuation(input: string): string;
+  coreProjectPersonaCards(input: string): string;
+  coreProjectPortHalfclose(input: string): string;
+  coreProjectHandoffTodoSync(input: string): string;
+  coreProjectPlanSnapshot(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

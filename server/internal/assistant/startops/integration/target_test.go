@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -99,7 +100,7 @@ func post(ctx context.Context, s *assistant.Service, id, device, body string) *h
 }
 
 func TestConcurrentStartTargetPostgres(t *testing.T) {
-	d := database(t)
+	d := startopstore.NewFromDB(database(t))
 	var sends atomic.Int32
 	h := peer{Node: grouptest.Inventory("first"), call: func(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 		if p.Method != assistantwire.DeviceAssistantSend {
@@ -130,14 +131,14 @@ func TestConcurrentStartTargetPostgres(t *testing.T) {
 		}
 	}
 	row, err := d.AssistantStartOp(t.Context(), op)
-	if err != nil || row == nil || row.State != db.AssistantStartOpDone || row.TargetMachineID != "second" || sends.Load() != 1 {
+	if err != nil || row == nil || row.State != startopstore.AssistantStartOpDone || row.TargetMachineID != "second" || sends.Load() != 1 {
 		t.Fatalf("receipt %+v, error %v, sends %d", row, err, sends.Load())
 	}
 }
 
 func TestStartTargetRecoveryPostgres(t *testing.T) {
 	ctx := t.Context()
-	d := database(t)
+	d := startopstore.NewFromDB(database(t))
 	conn, err := pgx.Connect(ctx, os.Getenv(dbtest.Env))
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +186,7 @@ func TestStartTargetRecoveryPostgres(t *testing.T) {
 			sends.Add(1)
 			// An independent read at the send boundary must see the committed binding.
 			row, err := d.AssistantStartOp(ctx, op)
-			if err != nil || row == nil || row.TargetMachineID != "first" || row.State != db.AssistantStartOpPending {
+			if err != nil || row == nil || row.TargetMachineID != "first" || row.State != startopstore.AssistantStartOpPending {
 				t.Errorf("receipt at send = %+v, %v", row, err)
 			}
 			return nil, rpc.ErrDropped
@@ -223,10 +224,10 @@ func TestStartTargetRecoveryPostgres(t *testing.T) {
 		t.Fatal("expected one dispatch")
 	}
 	row, err := d.AssistantStartOp(ctx, op)
-	if err != nil || row == nil || row.State != db.AssistantStartOpPending {
+	if err != nil || row == nil || row.State != startopstore.AssistantStartOpPending {
 		t.Fatalf("before restart: %+v, %v", row, err)
 	}
-	if _, claimed, err := d.BeginAssistantStartOp(ctx, db.AssistantStartOp{OpID: legacy, Caller: row.Caller, Digest: row.Digest}); err != nil || !claimed {
+	if _, claimed, err := d.BeginAssistantStartOp(ctx, startopstore.AssistantStartOp{OpID: legacy, Caller: row.Caller, Digest: row.Digest}); err != nil || !claimed {
 		t.Fatalf("legacy claim: %v, %v", claimed, err)
 	}
 
@@ -250,19 +251,19 @@ func TestStartTargetRecoveryPostgres(t *testing.T) {
 	if probes.Load() != 0 {
 		t.Fatal("queried an unbound start")
 	}
-	if old, err := d.AssistantStartOp(ctx, legacy); err != nil || old == nil || old.State != db.AssistantStartOpUnknown || old.TargetMachineID != "" {
+	if old, err := d.AssistantStartOp(ctx, legacy); err != nil || old == nil || old.State != startopstore.AssistantStartOpUnknown || old.TargetMachineID != "" {
 		t.Fatalf("legacy receipt: %+v, %v", old, err)
 	}
 	for range replies[:len(replies)-1] {
 		check(op, http.StatusBadGateway)
-		if row, err := d.AssistantStartOp(ctx, op); err != nil || row == nil || row.State != db.AssistantStartOpUnknown {
+		if row, err := d.AssistantStartOp(ctx, op); err != nil || row == nil || row.State != startopstore.AssistantStartOpUnknown {
 			t.Fatalf("unproven receipt: %+v, %v", row, err)
 		}
 	}
 	check(op, http.StatusOK)
 	check(op, http.StatusOK)
 	row, err = d.AssistantStartOp(ctx, op)
-	if err != nil || row == nil || row.State != db.AssistantStartOpDone || row.TargetMachineID != "first" || sends.Load() != 1 || int(probes.Load()) != len(replies) {
+	if err != nil || row == nil || row.State != startopstore.AssistantStartOpDone || row.TargetMachineID != "first" || sends.Load() != 1 || int(probes.Load()) != len(replies) {
 		t.Fatalf("receipt %+v, error %v, sends %d, probes %d", row, err, sends.Load(), probes.Load())
 	}
 }
@@ -303,7 +304,7 @@ func TestStartLateNodeReceipt(t *testing.T) {
 			t.Fatalf("late reply = %d %s", w.Code, w.Body)
 		}
 		row, err := st.AssistantStartOp(t.Context(), op)
-		if err != nil || row == nil || row.State != db.AssistantStartOpDone || row.TargetMachineID != "first" {
+		if err != nil || row == nil || row.State != startopstore.AssistantStartOpDone || row.TargetMachineID != "first" {
 			t.Fatalf("manager receipt before any retry = %+v, %v", row, err)
 		}
 		checked := probes.Load()

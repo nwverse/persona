@@ -1,5 +1,33 @@
 # Lessons: hub / node and networking
 
+## Disk admission must end before remote work (#52848)
+
+A whole maintenance lane can include inference, extension calls, settings reads, index mirrors and provider callbacks.
+A cooperative filesystem lock around that lane then reserves an idle disk while a network response is pending.
+Carry the lock capability separately from a held session. Reacquire only for disk scans and local publication, leave
+work due if a host job wins meanwhile, and validate the original snapshot before writing. A cancellation timer must
+never release a claim underneath an unfinished atomic write. Prove the boundary with a blocked synthetic model and
+an independent nonblocking flock descriptor before releasing the model; an elapsed-time assertion alone misses it.
+Also trace nested persistence helpers: a person-note writer can hide an index mirror inside a nominally local commit.
+Return the persisted snapshot, collect mirrors, and publish them after disk release with the caller context. Test both
+the person and chat callback while blocked; a project-only index test does not exercise compression.
+Group fixtures must opt into the normal selection rule and assert the ingested count and pending compression state
+before waiting for callbacks. Otherwise default-off selection silently creates no work and a timeout tests nothing.
+Releasing a flock is not the same as ending its context: end the phase timer too, then use the caller context for
+remote work. Queue committed index snapshots until after mutation locks release, and test ingestion during a blocked
+mirror. Preserve the disk-phase error marker through scans, test unlocked deadline fallback, and pace failed full
+scans with deduplicated diagnostics rather than silently keeping a tight retry loop.
+A phase deadline must not discard all prefix progress and restart forever: retain a bounded scan cursor and process
+completed candidates outside the claim. Finishing projects is a separate publication path and must reacquire disk
+admission too. Register mirrors as soon as a local side write succeeds, even if a later write can fail. New lock
+protocols need an executable state model with replayable seeds, host contention and cancellation interleavings.
+When publishing under the metadata mutex, do not call a timeline reader that reacquires that mutex to settle its
+zone. Settle under the existing metadata/day lock order and read the settled timeline directly. Bound completion
+tests and cover active, archived and rezoned recent activity so a deadlock repair cannot finish a busy project.
+Keep the scan scheduler's retry decision intact at every caller; a phase marker does not imply an immediate retry.
+A shared post-commit queue must capture context on each event, never borrow the final flusher's context. Test a
+canceled scan overlapping a foreground deletion and both flush orders, retaining cancellation only for its own event.
+
 ## Unknown manager capabilities are not disabled modules (#52862)
 
 A retained capability list protects reconnects only after a manager has reported once. On a fresh hub,
