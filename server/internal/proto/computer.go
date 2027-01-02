@@ -96,6 +96,12 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// DisplayBackend is the Linux display input backend: "wayland-portal", "x11", or "unavailable". Empty on
+	// platforms that do not report it. Additive and optional.
+	DisplayBackend string `json:"display_backend,omitempty"`
+	// Consent is the XDG Desktop Portal RemoteDesktop consent state: "required", "granted", "denied",
+	// "unavailable", or "not_required". Empty on platforms that do not report it. Additive and optional.
+	Consent string `json:"consent,omitempty"`
 	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
 	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
 	Grounding string `json:"grounding,omitempty"`

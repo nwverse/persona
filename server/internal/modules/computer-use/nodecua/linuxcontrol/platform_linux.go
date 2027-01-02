@@ -1,0 +1,1395 @@
+//go:build linux
+
+package linuxcontrol
+
+// platform_linux.go is the real Linux runtime: AT-SPI2 over D-Bus for semantic trees and screen snapshots,
+// org.freedesktop.ScreenSaver for lock detection, XDG Desktop Portal RemoteDesktop for Wayland input with consent,
+// and bounded shell-free xdotool execution for X11 input.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+const (
+	portalDest         = "org.freedesktop.portal.Desktop"
+	portalPath         = "/org/freedesktop/portal/desktop"
+	portalRemoteIface  = "org.freedesktop.portal.RemoteDesktop"
+	portalRequestIface = "org.freedesktop.portal.Request"
+	portalSessionIface = "org.freedesktop.portal.Session"
+
+	atspiRegistryDest = "org.a11y.atspi.Registry"
+	atspiRootPath     = "/org/a11y/atspi/accessible/root"
+
+	xdotoolTimeout = 2 * time.Second
+	atspiMaxDepth  = 64
+	atspiMaxVisits = 1200
+
+	atspiMaxScreenApps    = 64
+	atspiMaxScreenWindows = 128
+	atspiMaxAppChildren   = 512
+	x11MaxWindows         = 64
+)
+
+func newDefaultPlatform() platform {
+	backend, errMsg := detectLinuxBackend(os.Getenv)
+	consent := "unavailable"
+	switch backend {
+	case "wayland-portal":
+		consent = "required"
+	case "x11":
+		consent = "not_required"
+	}
+	return &linuxPlatform{backend: backend, backendErr: errMsg, consent: consent}
+}
+
+func detectLinuxBackend(getenv func(string) string) (string, string) {
+	wayland := strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != "" ||
+		strings.EqualFold(strings.TrimSpace(getenv("XDG_SESSION_TYPE")), "wayland")
+	display := strings.TrimSpace(getenv("DISPLAY"))
+	dbusAddr := strings.TrimSpace(getenv("DBUS_SESSION_BUS_ADDRESS"))
+	if wayland {
+		if dbusAddr == "" {
+			return "unavailable", "wayland session has no D-Bus session bus for the desktop portal"
+		}
+		return "wayland-portal", ""
+	}
+	if display != "" {
+		if _, err := exec.LookPath("xdotool"); err != nil {
+			return "x11", "xdotool is not installed"
+		}
+		return "x11", ""
+	}
+	return "unavailable", "no graphical session (DISPLAY and WAYLAND_DISPLAY are unset)"
+}
+
+type linuxPlatform struct {
+	mu         sync.Mutex
+	backend    string
+	backendErr string
+	consent    string
+	tokenSeq   atomic.Uint64
+}
+
+func (p *linuxPlatform) setConsent(consent string) {
+	p.mu.Lock()
+	p.consent = consent
+	p.mu.Unlock()
+}
+
+func (p *linuxPlatform) nextToken() string {
+	n := p.tokenSeq.Add(1)
+	return fmt.Sprintf("persona_%d_%d", os.Getpid(), n)
+}
+
+func (p *linuxPlatform) capabilities(ctx context.Context) capabilities {
+	p.mu.Lock()
+	backend, backendErr, consent := p.backend, p.backendErr, p.consent
+	p.mu.Unlock()
+	available := backend != "unavailable" && backendErr == ""
+	if backend == "wayland-portal" && (consent == "denied" || consent == "unavailable") {
+		available = false
+	}
+	accessibility := probeATSPIAccessibility(ctx)
+	if accessibility == "" {
+		accessibility = "unknown"
+	}
+	display := backend
+	if display == "" {
+		display = "unavailable"
+	}
+	lastErr := backendErr
+	if backend == "wayland-portal" && consent == "denied" {
+		lastErr = "desktop portal remote desktop consent was denied"
+	}
+	if backend == "wayland-portal" && consent == "unavailable" && lastErr == "" {
+		lastErr = "desktop portal remote desktop is unavailable"
+	}
+	return capabilities{
+		Available:      available,
+		DisplayBackend: display,
+		Accessibility:  accessibility,
+		Consent:        consent,
+		LastError:      lastErr,
+	}
+}
+
+func dialSessionBus(ctx context.Context) (*dbus.Conn, error) {
+	addr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+	if addr == "" {
+		return nil, errUnavailable
+	}
+	conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func probeATSPIAccessibility(ctx context.Context) string {
+	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) == "" {
+		return "missing"
+	}
+	probeCtx, cancel := context.WithTimeout(nonNilContext(ctx), 700*time.Millisecond)
+	defer cancel()
+	conn, err := dialSessionBus(probeCtx)
+	if err != nil {
+		return "unknown"
+	}
+	defer conn.Close()
+	var addr string
+	if err := conn.Object("org.a11y.Bus", "/org/a11y/bus").CallWithContext(probeCtx, "org.a11y.Bus.GetAddress", 0).Store(&addr); err != nil {
+		return "missing"
+	}
+	if strings.TrimSpace(addr) == "" {
+		return "missing"
+	}
+	return "granted"
+}
+
+func (p *linuxPlatform) Lock(ctx context.Context) (lockState, error) {
+	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) == "" {
+		return lockState{}, nil
+	}
+	conn, err := dialSessionBus(ctx)
+	if err != nil {
+		return lockState{}, nil
+	}
+	defer conn.Close()
+	services := []struct {
+		dest string
+		path string
+	}{
+		{"org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"},
+		{"org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"},
+	}
+	for _, svc := range services {
+		var active bool
+		call := conn.Object(svc.dest, dbus.ObjectPath(svc.path)).CallWithContext(ctx, svc.dest+".GetActive", 0)
+		if err := call.Store(&active); err == nil {
+			return lockState{Locked: active, Known: true}, nil
+		}
+	}
+	return lockState{}, nil
+}
+
+func (p *linuxPlatform) Input(ctx context.Context) (inputBackend, error) {
+	p.mu.Lock()
+	backend, backendErr := p.backend, p.backendErr
+	p.mu.Unlock()
+	switch backend {
+	case "wayland-portal":
+		return p.startPortalSession(ctx)
+	case "x11":
+		if backendErr != "" {
+			return nil, fmt.Errorf("%w: %s", errUnavailable, backendErr)
+		}
+		display := strings.TrimSpace(os.Getenv("DISPLAY"))
+		if display == "" {
+			return nil, fmt.Errorf("%w: DISPLAY is unset", errUnavailable)
+		}
+		return &xdotoolBackend{display: display}, nil
+	default:
+		if backendErr == "" {
+			backendErr = errUnavailable.Error()
+		}
+		return nil, fmt.Errorf("%w: %s", errUnavailable, backendErr)
+	}
+}
+
+func (p *linuxPlatform) Tree(ctx context.Context, target target) (treeSnapshot, error) {
+	conn, err := connectATSPI(ctx)
+	if err != nil {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree is unavailable: %v", errUnavailable, err)
+	}
+	defer conn.Close()
+	return readATSPITree(ctx, conn, target)
+}
+
+func (p *linuxPlatform) Screen(ctx context.Context) (screenSnapshot, error) {
+	p.mu.Lock()
+	backend := p.backend
+	p.mu.Unlock()
+	if backend == "x11" {
+		display := strings.TrimSpace(os.Getenv("DISPLAY"))
+		if display == "" {
+			return screenSnapshot{}, fmt.Errorf("%w: DISPLAY is unset", errUnavailable)
+		}
+		return readX11Screen(ctx, display)
+	}
+	conn, err := connectATSPI(ctx)
+	if err != nil {
+		return screenSnapshot{}, fmt.Errorf("%w: screen snapshot is unavailable: %v", errUnavailable, err)
+	}
+	defer conn.Close()
+	return readATSPIScreen(ctx, atspiDBusOps{conn: conn})
+}
+
+// ---- AT-SPI2 ----
+
+type dbusAccessibleRef struct {
+	Service string
+	Path    dbus.ObjectPath
+}
+
+func connectATSPI(ctx context.Context) (*dbus.Conn, error) {
+	session, err := dialSessionBus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var addr string
+	if err := session.Object("org.a11y.Bus", "/org/a11y/bus").CallWithContext(ctx, "org.a11y.Bus.GetAddress", 0).Store(&addr); err != nil {
+		_ = session.Close()
+		return nil, err
+	}
+	_ = session.Close()
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil, errors.New("no accessibility bus address")
+	}
+	a11y, err := dbus.Dial(addr, dbus.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if err := a11y.Auth(nil); err != nil {
+		_ = a11y.Close()
+		return nil, err
+	}
+	if err := a11y.Hello(); err != nil {
+		_ = a11y.Close()
+		return nil, err
+	}
+	return a11y, nil
+}
+
+func atspiObject(conn *dbus.Conn, ref dbusAccessibleRef) dbus.BusObject {
+	return conn.Object(ref.Service, ref.Path)
+}
+
+func atspiChildren(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) ([]dbusAccessibleRef, error) {
+	var children []dbusAccessibleRef
+	if err := atspiObject(conn, ref).CallWithContext(ctx, "org.a11y.atspi.Accessible.GetChildren", 0).Store(&children); err != nil {
+		return nil, err
+	}
+	return children, nil
+}
+
+func atspiStringProperty(obj dbus.BusObject, name string) (string, error) {
+	variant, err := obj.GetProperty(name)
+	if err != nil {
+		return "", err
+	}
+	var value string
+	if err := variant.Store(&value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func atspiRole(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) (string, error) {
+	obj := atspiObject(conn, ref)
+	var role string
+	roleErr := obj.CallWithContext(ctx, "org.a11y.atspi.Accessible.GetRoleName", 0).Store(&role)
+	if roleErr == nil && strings.TrimSpace(role) != "" {
+		return role, nil
+	}
+	variant, err := obj.GetProperty("Role")
+	if err != nil {
+		if roleErr != nil {
+			return "", roleErr
+		}
+		return "", err
+	}
+	var number uint32
+	if err := variant.Store(&number); err != nil {
+		return "", err
+	}
+	if name := atspiRoleName(number); name != "" {
+		return name, nil
+	}
+	return "", nil
+}
+
+func atspiRoleName(number uint32) string {
+	switch number {
+	case 7:
+		return "check box"
+	case 8:
+		return "check menu item"
+	case 11:
+		return "combo box"
+	case 15:
+		return "dialog"
+	case 22:
+		return "frame"
+	case 28:
+		return "label"
+	case 31:
+		return "list item"
+	case 32:
+		return "menu"
+	case 34:
+		return "menu item"
+	case 37:
+		return "page tab"
+	case 39:
+		return "panel"
+	case 40:
+		return "password text"
+	case 43:
+		return "push button"
+	case 44:
+		return "radio button"
+	case 45:
+		return "radio menu item"
+	case 48:
+		return "scroll bar"
+	case 51:
+		return "slider"
+	case 53:
+		return "spin button"
+	case 56:
+		return "table cell"
+	case 61:
+		return "text"
+	case 62:
+		return "toggle button"
+	case 69:
+		return "window"
+	case 75:
+		return "application"
+	case 78:
+		return "entry"
+	case 81:
+		return "heading"
+	case 86:
+		return "link"
+	case 89:
+		return "tree item"
+	default:
+		return ""
+	}
+}
+
+func atspiState(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) ([]uint32, error) {
+	var state []uint32
+	if err := atspiObject(conn, ref).CallWithContext(ctx, "org.a11y.atspi.Accessible.GetState", 0).Store(&state); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func atspiStateBit(state []uint32, bit int) bool {
+	if bit < 0 || bit/32 >= len(state) {
+		return false
+	}
+	return state[bit/32]&(1<<uint(bit%32)) != 0
+}
+
+func atspiExtents(ctx context.Context, obj dbus.BusObject) (x, y, width, height int, err error) {
+	var extents struct {
+		X      int32
+		Y      int32
+		Width  int32
+		Height int32
+	}
+	if err := obj.CallWithContext(ctx, "org.a11y.atspi.Component.GetExtents", 0, uint32(0)).Store(&extents); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return int(extents.X), int(extents.Y), int(extents.Width), int(extents.Height), nil
+}
+
+type atspiScreenOps interface {
+	children(ctx context.Context, ref dbusAccessibleRef) ([]dbusAccessibleRef, error)
+	role(ctx context.Context, ref dbusAccessibleRef) (string, error)
+	state(ctx context.Context, ref dbusAccessibleRef) ([]uint32, error)
+	name(ctx context.Context, ref dbusAccessibleRef) (string, error)
+	extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error)
+}
+
+type atspiDBusOps struct {
+	conn *dbus.Conn
+}
+
+func (o atspiDBusOps) children(ctx context.Context, ref dbusAccessibleRef) ([]dbusAccessibleRef, error) {
+	return atspiChildren(ctx, o.conn, ref)
+}
+
+func (o atspiDBusOps) role(ctx context.Context, ref dbusAccessibleRef) (string, error) {
+	return atspiRole(ctx, o.conn, ref)
+}
+
+func (o atspiDBusOps) state(ctx context.Context, ref dbusAccessibleRef) ([]uint32, error) {
+	return atspiState(ctx, o.conn, ref)
+}
+
+func (o atspiDBusOps) name(_ context.Context, ref dbusAccessibleRef) (string, error) {
+	return atspiStringProperty(atspiObject(o.conn, ref), "Name")
+}
+
+func (o atspiDBusOps) extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error) {
+	return atspiExtents(ctx, atspiObject(o.conn, ref))
+}
+
+var atspiInteractiveRoles = map[string]bool{
+	"push button":     true,
+	"toggle button":   true,
+	"check box":       true,
+	"radio button":    true,
+	"text":            true,
+	"entry":           true,
+	"password text":   true,
+	"combo box":       true,
+	"menu item":       true,
+	"check menu item": true,
+	"radio menu item": true,
+	"page tab":        true,
+	"link":            true,
+	"list item":       true,
+	"tree item":       true,
+	"slider":          true,
+	"spin button":     true,
+	"scroll bar":      true,
+	"table cell":      true,
+	"heading":         true,
+}
+
+func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSnapshot, error) {
+	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
+	apps, err := atspiChildren(ctx, conn, root)
+	if err != nil {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility applications: %v", errUnavailable, err)
+	}
+	if len(apps) == 0 {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree has no applications", errUnavailable)
+	}
+	want := strings.ToLower(strings.TrimSpace(target.App))
+	chosen := -1
+	chosenName := ""
+	for i, app := range apps {
+		name, err := atspiStringProperty(atspiObject(conn, app), "Name")
+		if err != nil {
+			return treeSnapshot{}, fmt.Errorf("%w: accessibility application name: %v", errUnavailable, err)
+		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if want == "" || lower == want || (lower != "" && (strings.Contains(lower, want) || strings.Contains(want, lower))) {
+			chosen = i
+			chosenName = name
+			break
+		}
+	}
+	if chosen < 0 {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree has no application for the target", errUnavailable)
+	}
+	appRef := apps[chosen]
+	appChildren, err := atspiChildren(ctx, conn, appRef)
+	if err != nil {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility application children: %v", errUnavailable, err)
+	}
+	budget := atspiMaxVisits
+	visited := make(map[string]bool)
+	var roots []rawNode
+	for _, child := range appChildren {
+		if budget <= 0 {
+			break
+		}
+		nodes, err := readATSPINode(ctx, conn, child, 1, false, &budget, visited)
+		if err != nil {
+			return treeSnapshot{}, fmt.Errorf("%w: accessibility tree: %v", errUnavailable, err)
+		}
+		roots = append(roots, nodes...)
+	}
+	if len(roots) == 0 {
+		return treeSnapshot{}, fmt.Errorf("%w: accessibility tree has no interactive elements for the target", errUnavailable)
+	}
+	x, y, width, height, _ := atspiExtents(ctx, atspiObject(conn, appRef))
+	snapshot := treeSnapshot{App: chosenName, PID: target.PID, WindowID: target.WindowID, Roots: roots}
+	if width > 0 && height > 0 {
+		snapshot.Window = &proto.PersonaControlWindow{
+			X:      float64(x),
+			Y:      float64(y),
+			Width:  float64(width),
+			Height: float64(height),
+			Scale:  1,
+		}
+	}
+	return snapshot, nil
+}
+
+func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, depth int, secureAncestor bool, budget *int, visited map[string]bool) ([]rawNode, error) {
+	if *budget <= 0 || depth > atspiMaxDepth {
+		return nil, nil
+	}
+	key := ref.Service + "\x1f" + string(ref.Path)
+	if visited[key] {
+		return nil, nil
+	}
+	visited[key] = true
+	*budget--
+
+	obj := atspiObject(conn, ref)
+	roleRaw, err := atspiRole(ctx, conn, ref)
+	if err != nil {
+		return nil, err
+	}
+	role := normalizeRole(roleRaw)
+	secureSelf := roleHasPassword(roleRaw)
+	secure := secureAncestor || secureSelf
+
+	state, err := atspiState(ctx, conn, ref)
+	if err != nil {
+		return nil, err
+	}
+	x, y, width, height, _ := atspiExtents(ctx, obj)
+
+	var name, description string
+	if !secure {
+		name, err = atspiStringProperty(obj, "Name")
+		if err != nil {
+			return nil, err
+		}
+		description, err = atspiStringProperty(obj, "Description")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	childRefs, err := atspiChildren(ctx, conn, ref)
+	if err != nil {
+		return nil, err
+	}
+	var children []rawNode
+	for _, child := range childRefs {
+		if *budget <= 0 {
+			break
+		}
+		nodes, err := readATSPINode(ctx, conn, child, depth+1, secure, budget, visited)
+		if err != nil {
+			return nil, err
+		}
+		children = append(children, nodes...)
+	}
+	if role == "" || !atspiInteractiveRoles[role] {
+		return children, nil
+	}
+	enabled := len(state) == 0 || atspiStateBit(state, 8)
+	node := rawNode{
+		Role:        roleRaw,
+		Name:        name,
+		Description: description,
+		Enabled:     enabled,
+		Focused:     atspiStateBit(state, 12),
+		Secure:      secure,
+		X:           x,
+		Y:           y,
+		Width:       width,
+		Height:      height,
+		Children:    children,
+	}
+	return []rawNode{node}, nil
+}
+
+func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, error) {
+	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
+	apps, err := ops.children(ctx, root)
+	if err != nil {
+		return screenSnapshot{}, fmt.Errorf("accessibility screen enumeration failed: %w", err)
+	}
+	if len(apps) == 0 {
+		return screenSnapshot{}, errors.New("accessibility screen snapshot has no applications")
+	}
+	if len(apps) > atspiMaxScreenApps {
+		return screenSnapshot{}, fmt.Errorf("accessibility screen snapshot truncated: %d applications", len(apps))
+	}
+	snapshot := screenSnapshot{}
+	windowID := 0
+	z := 0
+	for _, appRef := range apps {
+		appName, err := ops.name(ctx, appRef)
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("accessibility application name failed: %w", err)
+		}
+		if strings.TrimSpace(appName) == "" {
+			return screenSnapshot{}, errors.New("accessibility application has no name")
+		}
+		appState, err := ops.state(ctx, appRef)
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("accessibility application state failed: %w", err)
+		}
+		active := atspiStateBit(appState, 1) || atspiStateBit(appState, 12)
+		appIndex := len(snapshot.Apps)
+		snapshot.Apps = append(snapshot.Apps, proto.PersonaControlScreenApp{
+			Name:    appName,
+			Bundle:  appName,
+			Running: true,
+			Active:  active,
+		})
+		frames, err := ops.children(ctx, appRef)
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("accessibility application children failed: %w", err)
+		}
+		if len(frames) > atspiMaxAppChildren {
+			return screenSnapshot{}, fmt.Errorf("accessibility application children truncated: %d", len(frames))
+		}
+		for _, frame := range frames {
+			frameRole, err := ops.role(ctx, frame)
+			if err != nil {
+				return screenSnapshot{}, fmt.Errorf("accessibility window role failed: %w", err)
+			}
+			frameRole = strings.ToLower(strings.TrimSpace(frameRole))
+			if frameRole == "" {
+				return screenSnapshot{}, errors.New("accessibility window has no role")
+			}
+			switch frameRole {
+			case "frame", "window", "dialog", "alert", "file chooser":
+			default:
+				continue
+			}
+			if len(snapshot.Windows) >= atspiMaxScreenWindows {
+				return screenSnapshot{}, fmt.Errorf("accessibility screen snapshot truncated: more than %d windows", atspiMaxScreenWindows)
+			}
+			frameState, err := ops.state(ctx, frame)
+			if err != nil {
+				return screenSnapshot{}, fmt.Errorf("accessibility window state failed: %w", err)
+			}
+			title, err := ops.name(ctx, frame)
+			if err != nil {
+				return screenSnapshot{}, fmt.Errorf("accessibility window name failed: %w", err)
+			}
+			x, y, width, height, err := ops.extents(ctx, frame)
+			if err != nil {
+				return screenSnapshot{}, fmt.Errorf("accessibility window extents failed: %w", err)
+			}
+			onScreen := len(frameState) == 0 || atspiStateBit(frameState, 25) || atspiStateBit(frameState, 30)
+			windowID++
+			zIndex := z
+			z++
+			var bounds *proto.PersonaControlScreenRect
+			if width > 0 && height > 0 {
+				bounds = &proto.PersonaControlScreenRect{
+					X:      float64(x),
+					Y:      float64(y),
+					Width:  float64(width),
+					Height: float64(height),
+				}
+			}
+			snapshot.Windows = append(snapshot.Windows, proto.PersonaControlScreenWindow{
+				WindowID: windowID,
+				AppName:  appName,
+				Title:    title,
+				OnScreen: onScreen,
+				Bounds:   bounds,
+				Layer:    0,
+				ZIndex:   &zIndex,
+			})
+			if atspiStateBit(frameState, 1) || atspiStateBit(frameState, 12) {
+				snapshot.Apps[appIndex].Active = true
+			}
+		}
+	}
+	if len(snapshot.Apps) == 0 {
+		return screenSnapshot{}, errors.New("accessibility screen snapshot is empty")
+	}
+	return snapshot, nil
+}
+
+// ---- XDG Desktop Portal RemoteDesktop ----
+
+func (p *linuxPlatform) startPortalSession(ctx context.Context) (inputBackend, error) {
+	conn, err := dialSessionBus(ctx)
+	if err != nil {
+		p.setConsent("unavailable")
+		return nil, fmt.Errorf("%w: desktop portal session bus is unavailable: %v", errUnavailable, err)
+	}
+	session, err := portalCreateSession(ctx, conn, p.nextToken)
+	if err != nil {
+		_ = conn.Close()
+		p.setConsent(portalConsentForError(err))
+		return nil, err
+	}
+	if err := portalSelectDevices(ctx, conn, session, p.nextToken); err != nil {
+		_ = conn.Close()
+		p.setConsent(portalConsentForError(err))
+		return nil, err
+	}
+	if err := portalStart(ctx, conn, session, p.nextToken); err != nil {
+		_ = conn.Close()
+		p.setConsent(portalConsentForError(err))
+		return nil, err
+	}
+	p.setConsent("granted")
+	return &portalInput{platform: p, conn: conn, session: session}, nil
+}
+
+func portalConsentForError(err error) string {
+	if errors.Is(err, errConsentDenied) {
+		return "denied"
+	}
+	return "unavailable"
+}
+
+func portalCall(ctx context.Context, conn *dbus.Conn, method string, buildArgs func() []any) (map[string]dbus.Variant, error) {
+	signals := make(chan *dbus.Signal, 8)
+	conn.Signal(signals)
+	defer conn.RemoveSignal(signals)
+	matchOptions := []dbus.MatchOption{
+		dbus.WithMatchInterface(portalRequestIface),
+		dbus.WithMatchMember("Response"),
+	}
+	if err := conn.AddMatchSignal(matchOptions...); err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.RemoveMatchSignal(matchOptions...) }()
+
+	args := buildArgs()
+	call := conn.Object(portalDest, dbus.ObjectPath(portalPath)).CallWithContext(ctx, method, 0, args...)
+	if call.Err != nil {
+		return nil, call.Err
+	}
+	var requestPath dbus.ObjectPath
+	if len(call.Body) > 0 {
+		_ = dbus.Store(call.Body[:1], &requestPath)
+	}
+	for {
+		select {
+		case signal, ok := <-signals:
+			if !ok {
+				return nil, errors.New("portal signal channel closed")
+			}
+			if signal == nil || signal.Name != portalRequestIface+".Response" {
+				continue
+			}
+			if requestPath != "" && signal.Path != requestPath {
+				continue
+			}
+			if len(signal.Body) < 1 {
+				continue
+			}
+			var code uint32
+			if err := dbus.Store(signal.Body[:1], &code); err != nil {
+				continue
+			}
+			results := map[string]dbus.Variant{}
+			if len(signal.Body) >= 2 {
+				_ = dbus.Store(signal.Body[1:2], &results)
+			}
+			switch code {
+			case 0:
+				return results, nil
+			case 1:
+				return nil, fmt.Errorf("%w: portal request was cancelled", errConsentDenied)
+			default:
+				return nil, fmt.Errorf("%w: portal request was rejected", errConsentDenied)
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func portalCreateSession(ctx context.Context, conn *dbus.Conn, nextToken func() string) (dbus.ObjectPath, error) {
+	handleToken := nextToken()
+	sessionToken := nextToken()
+	options := map[string]dbus.Variant{
+		"handle_token":         dbus.MakeVariant(handleToken),
+		"session_handle_token": dbus.MakeVariant(sessionToken),
+	}
+	results, err := portalCall(ctx, conn, portalRemoteIface+".CreateSession", func() []any {
+		return []any{options}
+	})
+	if err != nil {
+		return "", err
+	}
+	session := ""
+	if variant, ok := results["session_handle"]; ok {
+		session = variantString(variant)
+	}
+	if session == "" {
+		return "", errors.New("portal did not return a session handle")
+	}
+	return dbus.ObjectPath(session), nil
+}
+
+func portalSelectDevices(ctx context.Context, conn *dbus.Conn, session dbus.ObjectPath, nextToken func() string) error {
+	options := map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(nextToken()),
+		"types":        dbus.MakeVariant(uint32(3)), // keyboard (1) and pointer (2)
+	}
+	_, err := portalCall(ctx, conn, portalRemoteIface+".SelectDevices", func() []any {
+		return []any{session, options}
+	})
+	return err
+}
+
+func portalStart(ctx context.Context, conn *dbus.Conn, session dbus.ObjectPath, nextToken func() string) error {
+	options := map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(nextToken()),
+	}
+	_, err := portalCall(ctx, conn, portalRemoteIface+".Start", func() []any {
+		return []any{session, "", options}
+	})
+	return err
+}
+
+func variantString(variant dbus.Variant) string {
+	switch value := variant.Value().(type) {
+	case string:
+		return value
+	case dbus.ObjectPath:
+		return string(value)
+	default:
+		return ""
+	}
+}
+
+type portalInput struct {
+	platform *linuxPlatform
+	mu       sync.Mutex
+	conn     *dbus.Conn
+	session  dbus.ObjectPath
+	closed   bool
+}
+
+func (b *portalInput) call(ctx context.Context, method string, args ...any) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.conn == nil {
+		return errUnavailable
+	}
+	call := b.conn.Object(portalDest, dbus.ObjectPath(portalPath)).CallWithContext(ctx, portalRemoteIface+"."+method, 0, args...)
+	if call.Err != nil {
+		return call.Err
+	}
+	return nil
+}
+
+func (b *portalInput) Key(ctx context.Context, key string, down bool) error {
+	keysym, ok := keyToKeysym(key)
+	if !ok {
+		return fmt.Errorf("unknown key %q", key)
+	}
+	state := uint32(0)
+	if down {
+		state = 1
+	} else {
+		relCtx, cancel := releaseContext(ctx)
+		defer cancel()
+		ctx = relCtx
+	}
+	return b.call(ctx, "NotifyKeyboardKeysym", b.session, map[string]dbus.Variant{}, keysym, state)
+}
+
+func (b *portalInput) TypeText(ctx context.Context, text string) error {
+	for _, r := range text {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var keysym uint32
+		switch r {
+		case '\r':
+			continue
+		case '\n':
+			keysym = 0xff0d
+		case '\t':
+			keysym = 0xff09
+		default:
+			if r >= 0x20 && r <= 0x7e {
+				keysym = uint32(r)
+			} else {
+				keysym = 0x01000000 | uint32(r)
+			}
+		}
+		if err := b.call(ctx, "NotifyKeyboardKeysym", b.session, map[string]dbus.Variant{}, keysym, uint32(1)); err != nil {
+			return err
+		}
+		if err := b.call(ctx, "NotifyKeyboardKeysym", b.session, map[string]dbus.Variant{}, keysym, uint32(0)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *portalInput) Move(ctx context.Context, x, y int) error {
+	return b.call(ctx, "NotifyPointerMotionAbsolute", b.session, map[string]dbus.Variant{}, uint32(0), float64(x), float64(y))
+}
+
+func (b *portalInput) Button(ctx context.Context, button string, down bool) error {
+	code, ok := portalButtonCode(button)
+	if !ok {
+		return fmt.Errorf("unknown button %q", button)
+	}
+	state := uint32(0)
+	if down {
+		state = 1
+	} else {
+		relCtx, cancel := releaseContext(ctx)
+		defer cancel()
+		ctx = relCtx
+	}
+	return b.call(ctx, "NotifyPointerButton", b.session, map[string]dbus.Variant{}, int32(code), state)
+}
+
+func (b *portalInput) Scroll(ctx context.Context, direction string, amount int) error {
+	axis := uint32(0)
+	steps := int32(amount)
+	switch direction {
+	case "up":
+		steps = -int32(amount)
+	case "down":
+	case "left":
+		axis = 1
+		steps = -int32(amount)
+	case "right":
+		axis = 1
+	default:
+		return fmt.Errorf("unknown scroll direction %q", direction)
+	}
+	return b.call(ctx, "NotifyPointerAxisDiscrete", b.session, map[string]dbus.Variant{}, axis, steps)
+}
+
+func (b *portalInput) Close(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	if b.conn != nil {
+		relCtx, cancel := releaseContext(ctx)
+		_ = b.conn.Object(portalDest, b.session).CallWithContext(relCtx, portalSessionIface+".Close", 0).Err
+		cancel()
+		_ = b.conn.Close()
+		b.conn = nil
+	}
+	if b.platform != nil {
+		b.platform.setConsent("required")
+	}
+	return nil
+}
+
+func portalButtonCode(button string) (uint32, bool) {
+	switch strings.ToLower(strings.TrimSpace(button)) {
+	case "", "left":
+		return 0x110, true
+	case "right":
+		return 0x111, true
+	case "middle":
+		return 0x112, true
+	default:
+		return 0, false
+	}
+}
+
+func keyToKeysym(name string) (uint32, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	switch key {
+	case "ctrl", "control":
+		return 0xffe3, true
+	case "shift":
+		return 0xffe1, true
+	case "alt", "option":
+		return 0xffe9, true
+	case "super", "meta", "cmd", "command", "win":
+		return 0xffeb, true
+	case "return", "enter":
+		return 0xff0d, true
+	case "tab":
+		return 0xff09, true
+	case "escape", "esc":
+		return 0xff1b, true
+	case "space":
+		return 0x20, true
+	case "backspace":
+		return 0xff08, true
+	case "delete", "del":
+		return 0xffff, true
+	case "left":
+		return 0xff51, true
+	case "up":
+		return 0xff52, true
+	case "right":
+		return 0xff53, true
+	case "down":
+		return 0xff54, true
+	case "home":
+		return 0xff50, true
+	case "end":
+		return 0xff57, true
+	case "pageup", "page_up":
+		return 0xff55, true
+	case "pagedown", "page_down":
+		return 0xff56, true
+	case "insert":
+		return 0xff63, true
+	case "capslock", "caps_lock":
+		return 0xffe5, true
+	}
+	runes := []rune(strings.TrimSpace(name))
+	if len(runes) == 1 {
+		r := runes[0]
+		if r < 0x80 {
+			return uint32(r), true
+		}
+		return 0x01000000 | uint32(r), true
+	}
+	return 0, false
+}
+
+// ---- X11 xdotool ----
+
+type xdotoolBackend struct {
+	display string
+}
+
+func runXdotool(ctx context.Context, display string, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(nonNilContext(ctx), xdotoolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "xdotool", args...)
+	cmd.Env = append(os.Environ(), "DISPLAY="+display)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	if len(out) > 64<<10 {
+		out = out[:64<<10]
+	}
+	return string(out), nil
+}
+
+func (b *xdotoolBackend) Key(ctx context.Context, key string, down bool) error {
+	name, ok := xdotoolKeyName(key)
+	if !ok {
+		return fmt.Errorf("unknown key %q", key)
+	}
+	action := "keyup"
+	if down {
+		action = "keydown"
+	} else {
+		relCtx, cancel := releaseContext(ctx)
+		defer cancel()
+		ctx = relCtx
+	}
+	_, err := runXdotool(ctx, b.display, action, name)
+	return err
+}
+
+func (b *xdotoolBackend) TypeText(ctx context.Context, text string) error {
+	runes := []rune(text)
+	for start := 0; start < len(runes); start += 512 {
+		end := start + 512
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if _, err := runXdotool(ctx, b.display, "type", "--delay", "0", "--", string(runes[start:end])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *xdotoolBackend) Move(ctx context.Context, x, y int) error {
+	_, err := runXdotool(ctx, b.display, "mousemove", strconv.Itoa(x), strconv.Itoa(y))
+	return err
+}
+
+func (b *xdotoolBackend) Button(ctx context.Context, button string, down bool) error {
+	number, ok := xdotoolButtonNumber(button)
+	if !ok {
+		return fmt.Errorf("unknown button %q", button)
+	}
+	action := "mouseup"
+	if down {
+		action = "mousedown"
+	} else {
+		relCtx, cancel := releaseContext(ctx)
+		defer cancel()
+		ctx = relCtx
+	}
+	_, err := runXdotool(ctx, b.display, action, number)
+	return err
+}
+
+func (b *xdotoolBackend) Scroll(ctx context.Context, direction string, amount int) error {
+	button := ""
+	switch direction {
+	case "up":
+		button = "4"
+	case "down":
+		button = "5"
+	case "left":
+		button = "6"
+	case "right":
+		button = "7"
+	default:
+		return fmt.Errorf("unknown scroll direction %q", direction)
+	}
+	_, err := runXdotool(ctx, b.display, "click", "--repeat", strconv.Itoa(amount), "--delay", "0", button)
+	return err
+}
+
+func (b *xdotoolBackend) Close(context.Context) error { return nil }
+
+func xdotoolKeyName(key string) (string, bool) {
+	trimmed := strings.TrimSpace(key)
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "ctrl", "control":
+		return "ctrl", true
+	case "shift":
+		return "shift", true
+	case "alt", "option":
+		return "alt", true
+	case "super", "meta", "cmd", "command", "win":
+		return "super", true
+	case "return", "enter":
+		return "Return", true
+	case "tab":
+		return "Tab", true
+	case "escape", "esc":
+		return "Escape", true
+	case "space":
+		return "space", true
+	case "backspace":
+		return "BackSpace", true
+	case "delete", "del":
+		return "Delete", true
+	case "left":
+		return "Left", true
+	case "up":
+		return "Up", true
+	case "right":
+		return "Right", true
+	case "down":
+		return "Down", true
+	case "home":
+		return "Home", true
+	case "end":
+		return "End", true
+	case "pageup", "page_up":
+		return "Prior", true
+	case "pagedown", "page_down":
+		return "Next", true
+	case "insert":
+		return "Insert", true
+	case "capslock", "caps_lock":
+		return "Caps_Lock", true
+	}
+	if len(lower) >= 2 && len(lower) <= 3 && lower[0] == 'f' {
+		if n, err := strconv.Atoi(lower[1:]); err == nil && n >= 1 && n <= 12 {
+			return "F" + strconv.Itoa(n), true
+		}
+	}
+	runes := []rune(trimmed)
+	if len(runes) == 1 && runes[0] >= 0x20 && runes[0] <= 0x7e {
+		return string(runes[0]), true
+	}
+	return "", false
+}
+
+func xdotoolButtonNumber(button string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(button)) {
+	case "", "left":
+		return "1", true
+	case "middle":
+		return "2", true
+	case "right":
+		return "3", true
+	default:
+		return "", false
+	}
+}
+
+func readX11Screen(ctx context.Context, display string) (screenSnapshot, error) {
+	out, err := runXdotool(ctx, display, "search", "--onlyvisible", "--name", ".*")
+	if err != nil {
+		return screenSnapshot{}, fmt.Errorf("x11 window enumeration failed: %w", err)
+	}
+	ids, err := parseWindowIDs(out, x11MaxWindows)
+	if err != nil {
+		return screenSnapshot{}, err
+	}
+	if len(ids) == 0 {
+		return screenSnapshot{}, nil
+	}
+	activeOut, err := runXdotool(ctx, display, "getactivewindow")
+	if err != nil {
+		return screenSnapshot{}, fmt.Errorf("x11 active window query failed: %w", err)
+	}
+	activeID, err := strconv.Atoi(strings.TrimSpace(activeOut))
+	if err != nil || activeID <= 0 {
+		return screenSnapshot{}, errors.New("x11 active window id is invalid")
+	}
+	snapshot := screenSnapshot{}
+	activeSeen := false
+	for i, id := range ids {
+		titleOut, err := runXdotool(ctx, display, "getwindowname", strconv.Itoa(id))
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("x11 window title query failed for window %d: %w", id, err)
+		}
+		title := strings.TrimSpace(titleOut)
+		pidOut, err := runXdotool(ctx, display, "getwindowpid", strconv.Itoa(id))
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("x11 window pid query failed for window %d: %w", id, err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(pidOut))
+		if err != nil || pid <= 0 {
+			return screenSnapshot{}, fmt.Errorf("x11 window %d has no valid pid", id)
+		}
+		geomOut, err := runXdotool(ctx, display, "getwindowgeometry", "--shell", strconv.Itoa(id))
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("x11 window geometry query failed for window %d: %w", id, err)
+		}
+		x, y, width, height, err := parseShellGeometry(geomOut)
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("x11 window %d geometry invalid: %w", id, err)
+		}
+		appName, err := processName(pid)
+		if err != nil {
+			return screenSnapshot{}, fmt.Errorf("x11 window %d process name failed: %w", id, err)
+		}
+		if id == activeID {
+			activeSeen = true
+		}
+		zIndex := len(ids) - i
+		bounds := &proto.PersonaControlScreenRect{
+			X:      float64(x),
+			Y:      float64(y),
+			Width:  float64(width),
+			Height: float64(height),
+		}
+		snapshot.Windows = append(snapshot.Windows, proto.PersonaControlScreenWindow{
+			WindowID: id,
+			AppName:  appName,
+			Title:    title,
+			PID:      pid,
+			OnScreen: true,
+			Bounds:   bounds,
+			Layer:    0,
+			ZIndex:   &zIndex,
+		})
+	}
+	if !activeSeen {
+		return screenSnapshot{}, errors.New("x11 active window is not in the visible window list")
+	}
+	seen := make(map[int]int, len(snapshot.Windows))
+	for _, window := range snapshot.Windows {
+		if index, ok := seen[window.PID]; ok {
+			if window.WindowID == activeID {
+				snapshot.Apps[index].Active = true
+			}
+			continue
+		}
+		name := strings.TrimSpace(window.AppName)
+		if name == "" {
+			name = strings.TrimSpace(window.Title)
+		}
+		if name == "" {
+			return screenSnapshot{}, fmt.Errorf("x11 window %d has no identifiable application", window.WindowID)
+		}
+		seen[window.PID] = len(snapshot.Apps)
+		snapshot.Apps = append(snapshot.Apps, proto.PersonaControlScreenApp{
+			Name:    name,
+			Bundle:  name,
+			PID:     window.PID,
+			Running: true,
+			Active:  window.WindowID == activeID,
+		})
+	}
+	return snapshot, nil
+}
+
+func parseWindowIDs(out string, limit int) ([]int, error) {
+	fields := strings.Fields(out)
+	if len(fields) > limit {
+		return nil, fmt.Errorf("x11 window list truncated: %d windows exceed limit %d", len(fields), limit)
+	}
+	ids := make([]int, 0, len(fields))
+	for _, field := range fields {
+		id, err := strconv.Atoi(field)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("x11 window id %q is invalid", field)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func parseShellGeometry(out string) (x, y, width, height int, err error) {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return 0, 0, 0, 0, fmt.Errorf("invalid geometry line %q", line)
+		}
+		key = strings.TrimSpace(key)
+		switch key {
+		case "X", "Y", "WIDTH", "HEIGHT":
+			n, convErr := strconv.Atoi(strings.TrimSpace(value))
+			if convErr != nil {
+				return 0, 0, 0, 0, fmt.Errorf("invalid geometry %s", key)
+			}
+			switch key {
+			case "X":
+				x = n
+			case "Y":
+				y = n
+			case "WIDTH":
+				width = n
+			case "HEIGHT":
+				height = n
+			}
+			seen[key] = true
+		}
+	}
+	for _, key := range []string{"X", "Y", "WIDTH", "HEIGHT"} {
+		if !seen[key] {
+			return 0, 0, 0, 0, fmt.Errorf("geometry is missing %s", key)
+		}
+	}
+	return x, y, width, height, nil
+}
+
+func processName(pid int) (string, error) {
+	if pid <= 0 {
+		return "", errors.New("pid is invalid")
+	}
+	file, err := os.Open(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 256))
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(string(raw))
+	if name == "" {
+		return "", errors.New("process name is empty")
+	}
+	return name, nil
+}
