@@ -120,6 +120,7 @@ class PairingCleanupTest {
 
     @Test fun aCleanupThatFailsIsNotMarkedEither() {
         seedUnversionedData()
+        assertTrue(File(app.filesDir, "notify-exits.log").delete())
         val undeletable = File(app.filesDir, "notify-exits.log/child").also(::write)
         assertThrows(IllegalStateException::class.java) { clearUnversionedPairingData(app) }
         assertFalse(cleanupMark.exists())
@@ -134,7 +135,7 @@ class PairingCleanupTest {
     private val startupStores = listOf("chat-cache-scope", "settings-readiness", "notify_recovery", "notification_actions")
     private val unversionedFiles = listOf(app.filesDir, app.cacheDir, app.noBackupFilesDir).flatMap { root ->
         listOf("chat-data", "inbox-downloads", "inbox-replies", "list-snapshots", "chat-images").map { File(root, "$it/old") }
-    } + File(app.filesDir, "datastore/agents_list.preferences_pb")
+    } + File(app.filesDir, "datastore/agents_list.preferences_pb") + File(app.filesDir, "notify-exits.log")
 
     private fun seedUnversionedData() {
         check(!cleanupMark.exists() || cleanupMark.delete())

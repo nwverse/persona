@@ -163,7 +163,8 @@ class ConnectionRuntimeStartupTest {
 
     /**
      * What a start clears away first takes four writes to disk, and none of them can be interrupted (#53157). Whichever of them is in flight,
-     * stop() ends the start with that one, within its limit. The next start does the whole cleanup, and the pairing is still there.
+     * stop() ends the start with that one, within its limit. The next start does the whole cleanup, and the pairing is still there. The log
+     * of earlier exits comes after the last write: a start that is stopped does not get there, or one that cannot be deleted would fail it.
      */
     @Test
     @Config(shadows = [ShadowHeldFileSync::class])
@@ -172,8 +173,10 @@ class ConnectionRuntimeStartupTest {
         val mark = File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2")
         val stores = listOf("chat-cache-scope", "settings-readiness", "notify_recovery", "notification_actions")
             .map { app.getSharedPreferences(it, Application.MODE_PRIVATE) }
-        for (inFlight in 1..stores.size) {
+        val exits = File(app.filesDir, "notify-exits.log")
+        for ((inFlight, undeletable) in (1..stores.size).map { it to false } + (stores.size to true)) {
             check(!mark.exists() || mark.delete())
+            if (undeletable) { check(File(exits, "child").mkdirs()) } else exits.writeText("earlier exits")
             stores.forEach { check(it.edit().putString("key", "value").commit()) }
             ShadowHeldFileSync.holdFrom(inFlight)
             val stopped = ConnectionRuntime(app)
@@ -189,6 +192,7 @@ class ConnectionRuntimeStartupTest {
                 assertTrue("the start is over when stop() returns, at write $inFlight", startup.isCompleted)
                 assertEquals("no write is begun after it", inFlight, ShadowHeldFileSync.begun())
                 assertFalse("an interrupted cleanup is not marked", mark.exists())
+                assertTrue("nor does it come to the exit log", exits.exists())
                 assertEquals(List(stores.size) { it < inFlight }, stores.map { it.all.isEmpty() })
                 assertNotEquals("to be stopped is not to fail", ConnectionState.Revoked, stopped.state.value)
             } finally {
@@ -196,11 +200,13 @@ class ConnectionRuntimeStartupTest {
                 stopped.dataStore.close()
             }
 
+            if (undeletable) { check(exits.deleteRecursively()) }
             val next = ConnectionRuntime(app)
             try {
                 next.start()
                 withTimeout(10_000) { next.settled() }
                 assertTrue("a whole cleanup is marked", mark.exists())
+                assertFalse(exits.exists())
                 assertTrue(stores.all { it.all.isEmpty() })
                 assertEquals("test-hub", next.activeCredentials()?.hubId)
             } finally {
@@ -211,27 +217,33 @@ class ConnectionRuntimeStartupTest {
         }
     }
 
-    /** A disconnect is never cut short (#53157): whoever asked for it may be gone, and its cleanup still comes to its end. */
+    /** A disconnect is never cut short (#53157), before or after the startup cleanup: whoever asked for it may be gone, and it still comes to its end. */
     @Test
     @Config(shadows = [ShadowHeldFileSync::class])
     fun aDisconnectGoesThroughThoughItsCallerIsCancelled() = runBlocking<Unit> {
         WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        val mark = File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2")
         val stores = listOf("notification_actions", "request-drafts-v1").map { app.getSharedPreferences(it, Application.MODE_PRIVATE) }
-        stores.forEach { check(it.edit().putString("key", "value").commit()) }
-        val runtime = ConnectionRuntime(app)
-        ShadowHeldFileSync.holdFrom(1)
-        val caller = CoroutineScope(Dispatchers.IO).launch { runtime.unpair() }
-        try {
-            assertTrue("its first write is in flight", ShadowHeldFileSync.reached())
-            caller.cancel()
-            ShadowHeldFileSync.letAllGo()
-            withTimeout(10_000) { caller.join() }
-            assertTrue(File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2").exists())
-            assertTrue("the first and the last of its stores are cleared", stores.all { it.all.isEmpty() })
-        } finally {
-            ShadowHeldFileSync.letAllGo()
-            PhoneControlAccessibilityRecovery.resetForTest(app)
-            runtime.dataStore.close()
+        for (cleaned in listOf(false, true)) {
+            if (cleaned) mark.writeText("done") else check(!mark.exists())
+            stores.forEach { check(it.edit().putString("key", "value").commit()) }
+            val exits = File(app.filesDir, "notify-exits.log").apply { writeText("earlier exits") }
+            val runtime = ConnectionRuntime(app)
+            ShadowHeldFileSync.holdFrom(1)
+            val caller = CoroutineScope(Dispatchers.IO).launch { runtime.unpair() }
+            try {
+                assertTrue("its first write is in flight", ShadowHeldFileSync.reached())
+                caller.cancel()
+                ShadowHeldFileSync.letAllGo()
+                withTimeout(10_000) { caller.join() }
+                assertTrue(mark.exists())
+                assertTrue("the first and the last of its stores are cleared", stores.all { it.all.isEmpty() })
+                assertFalse(exits.exists())
+            } finally {
+                ShadowHeldFileSync.letAllGo()
+                PhoneControlAccessibilityRecovery.resetForTest(app)
+                runtime.dataStore.close()
+            }
         }
     }
 
