@@ -113,6 +113,17 @@ func authorizedSpaceService(t *testing.T, spaces map[string]string, chats []stri
 }
 
 // AuthorizedTopicDestination verifies the exact binding against the live group/space status.
+func TestTopicBindingForSessionRootAliasMustShareBindingTime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	sessions := map[string]*assistantwire.ChatThread{
+		"oc_g/omt_a": personaThread("server", "space-1", now),
+		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
+	}
+	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
+		t.Fatal("a root key from a different binding time must not be treated as the canonical alias")
+	}
+}
+
 func TestAuthorizedTopicDestinationChecksLiveSpace(t *testing.T) {
 	s := authorizedSpaceService(t, map[string]string{"oc_g": "research"}, []string{"oc_g"})
 	ctx := t.Context()

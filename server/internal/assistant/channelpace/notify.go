@@ -130,16 +130,16 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	parent := ctx // each channel's send gets its own time from the fan-out parent
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// No plugin push channel: skip every session and privacy lookup on the hot path.
+	// No plugin channel with sync/pushes enabled: skip every session and privacy lookup on the hot path.
 	channels := p.TextChannels(ctx)
-	hasPushChannel := false
+	eligible := false
 	for _, v := range channels {
-		if v.Capabilities.Push {
-			hasPushChannel = true
+		if v.Capabilities.Push && (FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
+			eligible = true
 			break
 		}
 	}
-	if !hasPushChannel {
+	if !eligible {
 		return
 	}
 	main := p.IsMainOn(ctx, machine, session)
@@ -158,17 +158,6 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return
 	}
 	if sess.WokeByTask && !main {
-		return
-	}
-
-	eligible := false
-	for _, v := range channels {
-		if v.Capabilities.Push && (FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
-			eligible = true
-			break
-		}
-	}
-	if !eligible {
 		return
 	}
 

@@ -114,6 +114,11 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if !ready {
 		return
 	}
+	// Main and scheduled-task mirrors are gated by the global switches before any session/privacy lookup. Ordinary
+	// background turns are probed below for an explicit space-topic binding that itself authorizes delivery.
+	if (main || task != "") && !(main && f.Sync || task != "" && (f.Pushes || scheduledGroup)) {
+		return
+	}
 	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
 	// callers still suppress normal finishes of quiet routines without double-querying on the hot path.
 	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {

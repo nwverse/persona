@@ -56,7 +56,10 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 	if machine == "" || session == "" {
 		return "", "", false
 	}
-	type binding struct{ chat, thread string }
+	type binding struct {
+		chat, thread string
+		at           time.Time
+	}
 	byChat := map[string][]binding{}
 	for key, t := range sessions {
 		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
@@ -71,7 +74,7 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 			chat != strings.TrimSpace(chat) || thread != strings.TrimSpace(thread) {
 			continue
 		}
-		byChat[chat] = append(byChat[chat], binding{chat: chat, thread: thread})
+		byChat[chat] = append(byChat[chat], binding{chat: chat, thread: thread, at: t.At})
 	}
 	if len(byChat) != 1 {
 		return "", "", false // no binding, or the conversation is bound to more than one group chat
@@ -89,10 +92,13 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 		}
 	}
 	switch {
-	case len(canonical) == 1 && len(roots) <= 1:
-		return canonical[0].chat, canonical[0].thread, true // one real topic, at most its single root alias
+	case len(canonical) == 1 && len(roots) == 0:
+		return canonical[0].chat, canonical[0].thread, true // one real topic
+	case len(canonical) == 1 && len(roots) == 1 && roots[0].at.Equal(canonical[0].at):
+		// The root alias and the canonical topic are the same stored binding (the topic upgrade copies the entry).
+		return canonical[0].chat, canonical[0].thread, true
 	case len(canonical) == 1:
-		return "", "", false // several root messages alongside a canonical topic: ambiguous extra topics
+		return "", "", false // a root with no shared binding, or several roots: ambiguous extra topics
 	case len(canonical) > 1:
 		return "", "", false // several distinct topics in the same chat
 	case len(roots) == 1:
