@@ -739,7 +739,8 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			}
 			// An unquoted variable can add words; that matters only to a read that --dry-run or --help made one
 			// (a later --dry-run=false sends): a command's own risk and an api method are set by its literal words.
-			flagRead := FlagOn(args, "--dry-run") || FlagOn(args, "-h", "--help")
+			_, flags, _, _ := SplitLarkCLIArgs(args)
+			flagRead := FlagOn(flags, "--dry-run") || FlagOn(flags, "-h", "--help")
 			if dynamic && (!c.CliRead() || strings.Contains(c.Path, "$") || strings.Contains(strings.Join(args, " "), "`") || flagRead && SplitGateArguments(s.Text)) {
 				c.Unverified = true
 				v.Other, v.Unknown = true, true
