@@ -67,7 +67,7 @@ export interface CoreProjectionHooks {
   coreProjectInputClip?: (input: string) => string;
   /** Background decisions must agree with the original local readers. The hub still authorizes execution. */
   coreProjectRewindEdit?: (input: string) => string;
-  /** Optional off-thread replays. Only the minutes reader reuses the validated display line. */
+  /** Optional off-thread replays. Graph and minute readers reuse only verified results. */
   coreProjectGraphLayout?: (input: string) => string;
   coreProjectMinutesWait?: (input: string) => string;
   coreProjectPromptCache?: (input: string) => string;
@@ -377,8 +377,9 @@ export function projectRewindEditOrFallback<T>(input: string, decode: (json: str
   return replayOrFallback(reader(cache, activeHooks.coreProjectRewindEdit), input, decode, pureTS);
 }
 
-export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectGraphLayout, input, decode, pureTS);
+export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectGraphLayout), input, decode, pureTS);
 }
 
 export function projectMinutesWaitOrFallback<T>(input: string, decode: (json: string) => T | undefined,
@@ -411,12 +412,14 @@ export function projectPassedUpCardsOrFallback<T>(input: string, decode: (json: 
   return replayOrFallback(activeHooks.coreProjectPassedUpCards, input, decode, pureTS);
 }
 
-export function projectChatExportOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectChatExport, input, decode, pureTS);
+export function projectChatExportOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectChatExport), input, decode, pureTS);
 }
 
-export function projectDueGroupsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectDueGroups, input, decode, pureTS);
+export function projectDueGroupsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectDueGroups), input, decode, pureTS);
 }
 
 export function projectAttentionDecayOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

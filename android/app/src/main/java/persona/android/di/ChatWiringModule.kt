@@ -116,6 +116,7 @@ internal suspend fun createChatWiring(
     }
     val http = HttpChatActions(connection)
     val actions = if (ProjectionAdapters.enabled) ProjectionAdapters.sessionActions(http, connection) else http
+    val tasksApi = persona.core.hub.HttpTasksApi(connection)
     return ChatAppBindings(data.scope, data.coroutineScope, data.drafts, group,
         repositories.chats.trackActions(actions), repositories.chats.trackComposer(composer),
         PersistentChatRecoveryService(HttpChatRecoveryService(connection), data.operations, HubChatTransport(connection)),
@@ -139,7 +140,7 @@ internal suspend fun createChatWiring(
         // Recent targets of Forward live in the pairing's own preferences, erased with it (#3901).
         forwardMemory = PreferencesForwardMemory(data.listPreferences),
         tasks = persona.core.domain.tasks.TasksStore(
-            persona.core.hub.HttpTasksApi(connection),
+            if (ProjectionAdapters.enabled) ProjectionAdapters.dueTasks(tasksApi) else tasksApi,
             group,
             data.coroutineScope,
             repositories.snapshots.todoCache(),

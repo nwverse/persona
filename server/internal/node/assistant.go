@@ -28,7 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/turnend"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
-	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -469,14 +468,14 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	var recoveryTasksRevision uint64
 	if recovery != nil {
 		n.mu.Lock()
-		valid := n.processes.Recoveries().Of(id) == recovery
-		recoverySwitched = n.processes.Recoveries().Switched(id, recovery)
 		p := n.processes.Session(id)
+		valid, switched := n.processes.Recoveries().Holds(id, recovery)
 		n.mu.Unlock()
 		if !valid {
 			return "", errAssistantRecoveryCancelled
 		}
-		restart = restart || p.CacheWarmTripped()
+		recoverySwitched = switched
+		restart = p.RecoveryRestarts(restart)
 		if restart {
 			if p == nil {
 				return "", errAssistantRecoveryTasks
@@ -1312,7 +1311,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	// A follow-up may carry the next segment's settings while the current
 	// process is still answering or waiting for approval. Keep its controls
 	// and authorization unchanged; the manager keeps the next model pick.
-	keepSettings := p != nil && p.Alive() && (p.StartedWith().Agent == "claude" || p.StartedWith().Agent == "codex") && !restartForRecovery && n.conversationEditBlocked(id, p)
+	keepSettings := p.CanKeepSettings(restartForRecovery) && n.conversationEditBlocked(id, p)
 	askedMode, askedEffort := mode, effort // what this send asked for, if a role change restarts the process after all
 	if keepSettings {
 		mode, effort = "", ""
@@ -1331,8 +1330,8 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	// that goes in as before. A process a round started has fewer tools and is never idle-compacted, so once it settled
 	// it is replaced by a plain --resume with every tool, compacted when idle as any other process (assistant_round.go).
 	resumeToolsDisabled := turnresume.From(ctx) != nil
-	routineChanged := p != nil && p.StartedWith().Agent == "codex" && p.StartedWith().CodexRoutine != nodeassistant.CodexRoutineScope(execution.Execution, want)
-	otherTools := p != nil && (routineChanged || p.StartedWith().ToolSet != round.toolSet || p.WithoutResumeTools() != resumeToolsDisabled)
+	routineChanged := p.RoutineChanged(execution.Execution, want)
+	otherTools := routineChanged || p.ToolsChanged(round.toolSet, resumeToolsDisabled)
 	if otherTools && p.StartedWith().Round && nodeassistant.SuperviseRoundFrom(ctx) == nil && recovery == nil && !resumeToolsDisabled {
 		// A message that needs every tool, for a round's process at work: it waits for the turn to end (bounded), so it
 		// goes into a plain resume with every tool below rather than into the round's process (assistant_round.go).
@@ -1366,7 +1365,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if guest == nil && p != nil && !categoriesStale {
 		n.updateLiveCategories(p, cwd) // a relaxing change, such as a tag that came after an unknown one
 	}
-	noAskStale := p != nil && (p.NoAskStale() || p.StartedWith().Agent == "claude" && p.StartedWith().MCPRevision != n.processes.MCPRevision(cwd))
+	noAskStale := n.processes.NoAskStale(p, cwd)
 	if proto.IsExternalLauncher(launcher) && p != nil && p.Alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.NeedsRestartFor(want) && !noAskStale && !categoriesStale {
 		execution.Execution = p.PinnedExternal(launcher, execution.Execution)
 	}
@@ -1374,13 +1373,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if p != nil && (p.StartedWith().Agent == "claude" || p.StartedWith().Agent == "codex") {
 		launchPolicy, policyKnown, policyCurrent := n.writes().CurrentLaunch(ctx, execution.Execution)
 		timing.Mark("policy_checked", true) // the write policy, asked of the hub when the kept one is a minute old
-		if !policyKnown && launchPolicy.IsZero() || !policyCurrent && execpolicy.KeepSandbox(p.StartedWith().WritePolicy, launchPolicy) {
-			// No policy to go by (none fetched, or invalidated), or one that cannot be verified and would drop its OS
-			// sandbox: the process keeps the boundary it was started with, never restarted without it (a replacement
-			// started for another reason gets it through launchWritePolicy).
-			launchPolicy = p.StartedWith().WritePolicy
-		}
-		writePolicyStale = !p.StartedWith().WritePolicy.Equal(launchPolicy)
+		writePolicyStale = p.WritePolicyStale(launchPolicy, policyKnown, policyCurrent)
 	}
 	if !keepSettings && p != nil && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.NeedsRestartFor(want) && !noAskStale && !categoriesStale && !writePolicyStale && !n.toolSearchStale(p) {
 		p.SwitchLive(ctx, launcher, (execution).Execution, &n.managed, n.launcherConfig()) // L0: only the model or effort changed, into the running process
@@ -1396,19 +1389,15 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		return tui.EffortStale(p, savedEffort, rawEffort, execution.Execution)
 	}
 	executionChanged := p != nil && (p.StartedWith().Launcher != launcher || !p.MadeFor(n.executionFingerprint(launcher, execution)) || tuiEffortStale())
-	if p != nil && (!p.Alive() || executionChanged || p.NeedsRestartFor(want) || noAskStale || mcpSchemaStale || otherTools || n.toolSearchStale(p) || categoriesStale || writePolicyStale) {
-		// What makes it stale, read before anything below stops it: logged only if it is replaced.
-		var stale nodekit.RestartWhy
-		stale.When(!p.Alive(), "dead")
-		stale.When(executionChanged, "execution")
-		stale.When(p.NeedsRestartFor(want), "mode")
-		stale.When(mcpSchemaStale, "mcp_schema")
-		stale.When(noAskStale, "no_ask")
-		stale.When(otherTools, "tools")
-		stale.When(n.toolSearchStale(p), "tool_search")
-		stale.When(categoriesStale, "categories")
-		stale.When(writePolicyStale, "write_boundary")
-		stale.When(restartForRecovery, "recovery")
+	modeStale := p != nil && p.NeedsRestartFor(want)
+	toolSearchStale := p != nil && n.toolSearchStale(p)
+	if p != nil && (!p.Alive() || executionChanged || modeStale || noAskStale || mcpSchemaStale || otherTools || toolSearchStale || categoriesStale || writePolicyStale) {
+		ask := agentexec.ReplacementAsk{Launcher: launcher, Origin: origin, Want: want, Visitor: visitor, Router: router,
+			RoutineChanged: routineChanged, CategoriesStale: categoriesStale, WritePolicyStale: writePolicyStale, OtherTools: otherTools, Joins: joins,
+			ExecutionChanged: executionChanged, McpSchemaStale: mcpSchemaStale,
+			KeepSettings: keepSettings}
+		// What makes it stale, read before task sync or anything below stops it.
+		stale := nodeassistant.StaleReasons(ask, modeStale, noAskStale, toolSearchStale, p.Alive(), restartForRecovery)
 		if !restartForRecovery {
 			refreshCodexTasks(ctx, p, false, p.NativeCodex() != nil)
 		}
@@ -1419,17 +1408,17 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		// A settings edit still queued (not refused) also holds them: a restart would run without it (#39586).
 		queuedMode, queuedEffort, queuedFailed := n.assistantExec().PendingModes(id)
 		editHeldElsewhere := keepSettings && (n.conversationEditBlocked(id, nil) || !queuedFailed && queuedMode+queuedEffort != "")
-		ask := agentexec.ReplacementAsk{Launcher: launcher, Origin: origin, Want: want, Visitor: visitor, Router: router,
-			RoutineChanged: routineChanged, CategoriesStale: categoriesStale, WritePolicyStale: writePolicyStale, OtherTools: otherTools, Joins: joins,
-			ExecutionChanged: executionChanged, McpSchemaStale: mcpSchemaStale, RunningSubagent: runningSubagent, KeepSettings: keepSettings, EditHeldElsewhere: editHeldElsewhere}
-		need := p.ReplacementNeed(execution.Execution, ask)
+		ask.RunningSubagent = runningSubagent
+		ask.EditHeldElsewhere = editHeldElsewhere
+		plan := p.ReplacementPlan(execution.Execution, ask, restartForRecovery)
+		need := plan.Need()
 		keepSettings = need.KeepSettings
 		if need.SettingsAsked {
 			mode, effort = askedMode, askedEffort
 		}
 		active, roleChanged := need.Active, need.RoleChanged
 		styleWas, tasksRevision := need.StyleWas, need.TasksRevision
-		alive := p.Alive()
+		alive := plan.Alive()
 		// Only the tone card changed (style_instructions): wording, never a role, a model or a task's context, so it
 		// never refuses a send. The same execution with the process's card is the process's own fingerprint.
 		restyled := false
@@ -1438,8 +1427,10 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			same.StyleInstructions = styleWas
 			restyled = p.MadeFor(n.executionFingerprint(launcher, same))
 		}
-		if (otherTools || mcpSchemaStale) && !active && alive && !restartForRecovery && p.StartedWith().Agent != "codex" {
+		if plan.NeedsSettle() {
 			active = !n.seat().StopSettled(ctx, n.processes.Recoveries(), p, settleFor(), n.roundActivity) // once it settled: one that began to work meanwhile is not cut
+			plan.SetActive(active)
+			need = plan.Need()
 		}
 		// #20009: a done resident Claude can retain a stale non-empty task inventory when the
 		// empty background_tasks_changed that cleared its finished tasks was missed in a long-lived
@@ -1448,11 +1439,12 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		// Re-sync the authoritative inventory; an empty result makes the idle process replaceable so
 		// the restart below starts it with the new PERSONA_CATEGORIES. A still-listed task keeps the
 		// busy refusal (the #13246 work-protection guard).
-		if categoriesStale && active && !restartForRecovery && p.StartedWith().Agent == "claude" && nodeassistant.CategoriesIdleRecycleAllowed(ctx, p, n.hasRunningSubagent) {
+		if plan.CategoryResync() && nodeassistant.CategoriesIdleRecycleAllowed(ctx, p, n.hasRunningSubagent) {
 			active = false
+			plan.SetActive(active)
+			need = plan.Need()
 			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
 		}
-		need.Active = active
 		sentBy := nodeassistant.SentBy(recovery != nil, restartForRecovery, nodeassistant.SuperviseRoundFrom(ctx) != nil, isSupervision)
 		replaces, err := target.Replaces(ctx, sentBy, execution.Execution, ask, need)
 		if err != nil {
@@ -1487,9 +1479,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			if otherTools && alive {
 				n.logf("assistant %s: started with a supervision round's tools: restarted with every tool for this message", short(id)) // settled, or a recovery's restart
 			}
-			roleChangeCodex := roleChanged && p.Codex() != nil && alive
-			ordinaryCodex := p.NativeCodex() != nil && alive && !restartForRecovery && !roleChangeCodex
-			cleanCodex := !restartForRecovery && need.CleanCodexTasks && alive
+			roleChangeCodex, ordinaryCodex, cleanCodex := plan.Exit(roleChanged)
 			if cleanCodex {
 				n.logf("assistant %s: cleaning lingering Codex background terminals before restarting", short(id))
 			}
@@ -1554,7 +1544,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			n.logf("assistant %s: starts its process (%s)", short(id), why)
 		}
 		id = n.coldAssistantID(resume, agent, id)
-		wantResume = resume && !forceFreshRewind && (agent == "codex" || agent == traexAgent || hasResumeTranscript(agent))
+		wantResume = nodeassistant.ColdStartResume(agent, resume, forceFreshRewind, resume && hasResumeTranscript(agent))
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if perr := preDeliveryErr(); perr != nil {
 				return "", perr
@@ -1788,7 +1778,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			n.notifySessionsSoon() // the modes it kept, or went back to
 		}
 		timing.Mark("preparation_joined", controlErr == nil) // context may have fallen back; this marks the join, not snapshot success
-		if controlErr != nil && (!fresh || ctx.Err() != nil || !nodeassistant.ControlUnconfirmed(controlErr)) {
+		if nodeassistant.ControlErrorFatal(ctx, fresh, controlErr) {
 			return "", controlErr
 		}
 		if controlErr == nil && !hasInput {
@@ -1806,7 +1796,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			}
 			space := mcpcatalog.RequiresSpaceTools(identity.InSpace(p.StartedWith().Cwd), p.Origin() == originInbox, p.StartedWith().Guest || p.StartedWith().Visitor, execution.Source.Routine, p.StartedWith().ToolSet)
 			if err := p.ToolsReady(ctx, space); err != nil {
-				if fresh && errors.Is(err, io.EOF) && ctx.Err() == nil {
+				if nodeassistant.ToolsReadyIsUnconfirmedStart(ctx, fresh, err) {
 					controlErr = err
 				} else {
 					if ctx.Err() != nil {
@@ -1877,16 +1867,16 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		timing.Mark("start_attempt_failed", false)
 		n.seat().StopBound(p)
 		tuisubmit.ReleaseOwner(p.StartedWith().InputJournal, string(in.RecoverID)) // written again below, or refused
-		if round.rewind {
-			// Fail closed: never silently fall back to plain --resume <id>, which would expose truncated history (#18238).
-			n.logf("assistant %s: rewind resume at anchor %s failed (%v); refusing without fallback", short(id), round.anchor, werr)
-			return "", rewindError(rewindFailed, "Could not resume from the rewind point; your message was not sent.")
-		}
 		var resumable func() bool
 		if resume && !wantResume && !forceFreshRewind {
 			resumable = func() bool { return n.claudeResumeFallback(id, execution.ConfigDir, false) }
 		}
-		restart := target.RestartAfter(ctx, round.anchor != "", resumable)
+		restart := target.StartFailure(ctx, round.anchor != "", round.rewind, resumable)
+		if restart.Rewind() {
+			// Fail closed: never silently fall back to plain --resume <id>, which would expose truncated history (#18238).
+			n.logf("assistant %s: rewind resume at anchor %s failed (%v); refusing without fallback", short(id), round.anchor, werr)
+			return "", rewindError(rewindFailed, "Could not resume from the rewind point; your message was not sent.")
+		}
 		if restart.Unanchored() {
 			// The round's start was refused (Claude Code changed its undocumented --resume-session-at, or the anchor
 			// went meanwhile): the message goes in as before, once, and the next round tries again.
@@ -1900,7 +1890,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			if err := preDeliveryErr(); err != nil {
 				return "", err
 			}
-			wantResume = resume && hasResumeTranscript(p.StartedWith().Agent)
+			wantResume = restart.NextResume(resume, false, resume && hasResumeTranscript(p.StartedWith().Agent))
 			if p, err = n.spawnAssistant(id, cwd, launcher, wantResume, false, execution); err != nil {
 				return "", err
 			}
@@ -1913,12 +1903,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
 			}
-			if tries, unconfirmed := target.Unconfirmed(); unconfirmed {
-				return "", sessionexec.Refusal("assistant_control_failed", i18n.T(i18n.Default, "node-assistant-start.attempts_exhausted", i18n.Args{
-					"attempts": tries, "wait": time.Since(startAttemptsAt).Round(100 * time.Millisecond).String(), "reason": werr.Error(),
-				}), nil)
-			}
-			return "", p.StartRefusal(werr)
+			return "", target.ExhaustedStartError(p, startAttemptsAt, werr)
 		}
 		// Retry only before user input was written: a missing executable, an unconfirmed startup deadline or a refused
 		// --session-id.
@@ -1939,7 +1924,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		// Keep the original choices when retrying that transient startup failure.
 		n.noteModes(id, retryMode, retryEffort)
 		n.writeModes(id, cwd, retryMode, retryEffort, false, false)
-		wantResume = restart.Resumed() || resume && !forceFreshRewind && hasResumeTranscript(p.StartedWith().Agent)
+		wantResume = restart.NextResume(resume, forceFreshRewind, resume && hasResumeTranscript(p.StartedWith().Agent))
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)

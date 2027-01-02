@@ -18,6 +18,7 @@ import persona.core.contracts.generated.TaskSummary
 import persona.core.contracts.generated.TaskWaitKind
 import persona.core.contracts.generated.TodoBoardDueKey
 import persona.core.contracts.parseTime
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.Status
 import persona.core.designsystem.UiText
 import persona.core.designsystem.icons.PersonaIcons
@@ -361,6 +362,7 @@ object TasksKernelFormat {
                 count = if (narrowed) items.size else group.totalCount.coerceAtLeast(items.size),
             )
         }
+        if (ProjectionAdapters.enabled) observePersonalDue(due, visible, narrowed, sections)
         return sections
     }
 

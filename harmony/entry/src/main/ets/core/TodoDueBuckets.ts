@@ -5,6 +5,8 @@
  * Intentionally avoids redeclaring generated wire schema types from `TodoBoardWire.ets`.
  */
 
+import { projectedDueJoin, projectedDueFallback, projectedDueWait } from './DueGroupsProjection.ts';
+
 export const DUE_BOUNDARY_GRACE_MS: number = 1000;
 export const DUE_BOUNDARY_RETRY_MS: number = 60000;
 export const DUE_BOUNDARY_MAX_TRIES: number = 3;
@@ -70,6 +72,10 @@ export function computeDueBoundaryWaitMs(
   tried: number
 ): number | undefined {
   const boundaryMs = parseDueBoundaryMs(boundaryIso);
+  return projectedDueWait(boundaryMs, nowMs, tried, (): number | undefined => localDueWait(boundaryMs, nowMs, tried));
+}
+
+function localDueWait(boundaryMs: number | undefined, nowMs: number, tried: number): number | undefined {
   if (boundaryMs === undefined) return undefined;
   const left = boundaryMs - nowMs;
   if (left > DUE_BOUNDARY_MAX_STEP_MS) return DUE_BOUNDARY_MAX_STEP_MS;
@@ -90,6 +96,12 @@ export function projectDueBuckets(
   items: readonly DueBucketItemMeta[],
   narrowed: boolean
 ): DueBucketProjectionOutcome {
+  return projectedDueJoin(groups, knownKeys, items, narrowed,
+    (): DueBucketProjectionOutcome => localDueBuckets(groups, knownKeys, items, narrowed));
+}
+
+function localDueBuckets(groups: readonly DueBucketGroupInput[], knownKeys: readonly string[],
+  items: readonly DueBucketItemMeta[], narrowed: boolean): DueBucketProjectionOutcome {
   const known = new Set<string>(knownKeys);
   const byId = new Map<string, DueBucketItemMeta>();
   for (const item of items) {
@@ -156,6 +168,12 @@ export function projectFallbackDueBuckets(
     0
   ).getTime();
 
+  return projectedDueFallback(items, nowMs, tomorrowStart,
+    (): DueBucketProjectionOutcome => localFallbackDueBuckets(items, nowMs, tomorrowStart));
+}
+
+function localFallbackDueBuckets(items: readonly DueBucketItemMeta[], nowMs: number,
+  tomorrowStart: number): DueBucketProjectionOutcome {
   const overdue: DueBucketItemMeta[] = [];
   const dueToday: DueBucketItemMeta[] = [];
   const laterDated: DueBucketItemMeta[] = [];
