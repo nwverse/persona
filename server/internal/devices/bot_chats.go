@@ -80,9 +80,11 @@ type botChats struct {
 	asking, again bool
 	// rosters counts the bots' rosters that were asked for, and heard is the last of them that said something (asksRoster).
 	rosters, heard int
-	// rules are the patterns of the blocking rules that the computer goes by, as it has confirmed; nil while that is not known, as from the moment
-	// that it is told others, telling, until it has answered (tellsRules).
-	rules, telling *[]string
+	// rules are the patterns of the blocking rules that the computer goes by, keeps the sessions that it goes on listing whatever those say
+	// (tellsNode).
+	rules, keeps toldList
+	// early is what rosters said before what was kept could be read, in order (hears).
+	early []rosterWord
 }
 
 // put notes chat for session, and home as its bot's folder; one with neither anything new nor long unseen changes nothing. c.mu is held.
@@ -197,8 +199,8 @@ func (m *Machine) noteBotChats(list []proto.Session) {
 	}
 }
 
-// knownBotChats is the computer's book with what was kept of it. What a list has said since stands. A store that does not answer leaves
-// what the lists have said.
+// knownBotChats is the computer's book with what was kept of it. What a list or a roster has said since stands. A store that does not answer
+// leaves what those have said.
 func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	c := &m.botChats
 	c.mu.Lock()
@@ -218,6 +220,10 @@ func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	}
 	since := c.book
 	c.book, c.read = kept, true
+	for _, word := range c.early { // before the lists, which may have had a home after it
+		c.hears(word)
+	}
+	c.early = nil
 	for session, chat := range since.Chats {
 		c.put(session, chat, since.Homes[chat.Bot.ID])
 	}
@@ -227,11 +233,8 @@ func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	for session, at := range since.Orcas {
 		c.said(&c.book.Orcas, session, at)
 	}
-	for bot, rules := range since.Blocked {
-		if c.book.Blocked == nil {
-			c.book.Blocked = map[proto.BotID][]string{}
-		}
-		c.book.Blocked[bot] = rules
+	if c.changed {
+		go m.keepBotChats() // whoever changed it could not write it down while what was kept was not read
 	}
 	return c
 }

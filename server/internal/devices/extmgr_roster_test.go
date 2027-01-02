@@ -1,9 +1,11 @@
 package devices_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"slices"
@@ -23,15 +25,18 @@ import (
 // archiveNode is a computer with a bot, over a connection of its own: what it says of its bots and of whose chats sessions are, and what it
 // was asked. With lives set its roster is the one that a computer makes: its bot is blocked when one of the rules that it was told blocks that
 // folder, and the folder is said while the bot's Home Chat is listed (open). While it is not, one that lost the bot does not know where it
-// lives, and says neither that it is blocked nor which its Home Chat is. An older one never knows of a bot that it is blocked.
+// lives, and says neither that it is blocked nor which its Home Chat is. An older one never knows of a bot that it is blocked. With link set the
+// bot's folder is that link to lives, which the computer follows.
 type archiveNode struct {
 	mu      sync.Mutex
 	roster  proto.OrcaBotRoster
 	lives   string
+	link    string
 	open    bool
 	lost    bool
 	older   bool
 	rules   []string
+	told    int // how often it was told rules
 	listed  []proto.Session
 	away    bool
 	refuses bool // it does not give its roster
@@ -48,7 +53,7 @@ func (n *archiveNode) says() proto.OrcaBotRoster {
 	}
 	bot, lost := proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "orca-home"}, n.lost && !n.open
 	if n.open {
-		bot.Folder = n.lives
+		bot.Folder = cmp.Or(n.link, n.lives)
 	}
 	if n.older {
 		return proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{bot}}
@@ -82,6 +87,7 @@ func (n *archiveNode) dial(context.Context) (net.Conn, error) {
 			}
 			if json.Unmarshal(params, &told) == nil && told.Rules != nil {
 				n.rules = *told.Rules
+				n.told++
 			}
 			return map[string]any{}, nil
 		case "sessions.list":
@@ -144,9 +150,33 @@ func (n *archiveNode) questions() (string, int) {
 type archiveSettings struct {
 	mu   sync.Mutex
 	kept map[string]json.RawMessage
+	slow map[string]func() // what the next read of a key does first
+	read map[string]int    // how often a key was asked for
+}
+
+// holds has the next read of key wait for goOn. It says waits once it does.
+func (s *archiveSettings) holds(t *testing.T, key string) (waits <-chan struct{}, goOn func()) {
+	is, on := make(chan struct{}), make(chan struct{})
+	goOn = sync.OnceFunc(func() { close(on) })
+	t.Cleanup(goOn)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.slow = map[string]func(){key: func() { close(is); <-on }}
+	return is, goOn
 }
 
 func (s *archiveSettings) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	slow := s.slow[key]
+	delete(s.slow, key)
+	if s.read == nil {
+		s.read = map[string]int{}
+	}
+	s.read[key]++
+	s.mu.Unlock()
+	if slow != nil {
+		slow()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	raw, ok := s.kept[key]
@@ -479,6 +509,85 @@ func TestAManagerKeepsWhatItHeardOfABlockedBot(t *testing.T) {
 	until(t, "it moved in again", is(its))
 	rules()
 	until(t, "lifted", is(""))
+}
+
+// Two edits of the rules come close together, and the first is held up by a read on its way to the computer, so that its call goes out last. The
+// computer has the rules of now after that, and the bot's chats stay back. The bot is behind a link, and no rule names that folder: that it is
+// blocked is its computer's word alone, which an answer by the rules of the first edit would take back. Another computer is told nothing.
+func TestAnEditThatIsHeldUpLeavesTheRulesOfNow(t *testing.T) {
+	const old, private, other = "/home/example/.orca/bots/helper", "/home/example/private/*", "/srv/never-used"
+	for _, open := range []bool{false, true} { // whether its Home Chat is listed, and so where it lives, which is the link
+		t.Run(fmt.Sprint("open ", open), func(t *testing.T) {
+			store, listed := &archiveSettings{kept: map[string]json.RawMessage{}}, helpersChats(old)
+			nodes := map[string]*archiveNode{"machine-b": {lives: old, open: true, listed: listed}, "machine-c": {lives: old, open: true, listed: listed}}
+			folders := map[string]string{"home": old, "side": "/work/site", "plain": "/work/site"}
+			d, _ := archiveManager(t, store, nodes, folders)
+			b := nodes["machine-b"]
+			const its = "home side"
+			is := func(chats string) func() bool {
+				return func() bool { return keptBackOf(d, "machine-b", folders) == chats }
+			}
+			edit := func(folders ...string) {
+				t.Helper()
+				if _, err := d.EditHiddenAgentDirs(t.Context(), "machine-b", func([]proto.HiddenAgentDir) ([]proto.HiddenAgentDir, error) { return blocking(folders...), nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			told := func() int { b.mu.Lock(); defer b.mu.Unlock(); return b.told }
+			until(t, "the chats are known, and where the bot lives", func() bool {
+				return store.has("bot_chats/machine-b", old) && store.has("bot_chats/machine-b", "side") && told() > 0
+			})
+			edit(private, other)
+			until(t, "the computer has the rules", func() bool { return b.goesBy(private, other) })
+			b.set(func(n *archiveNode) {
+				n.lives, n.link, n.open, n.listed = "/home/example/private/helper", "/home/example/linked", open, nil
+			})
+			b.changes()
+			until(t, "the bot moved behind a link to a blocked folder", is(its))
+
+			before := told()
+			waits, goOn := store.holds(t, "botmux/machine-b")
+			edit(other)
+			<-waits
+			edit(private, other)
+			until(t, "the second edit is told", func() bool { return told() > before })
+			goOn()
+			until(t, "the first one is told", func() bool { return told() > before+1 })
+			if !b.goesBy(private, other) {
+				t.Error("the computer goes by the rules of the first edit")
+			}
+			for range 3 { // rosters that were asked for and heard after that
+				_, rosters := b.questions()
+				b.changes()
+				until(t, "its roster is read", func() bool { _, now := b.questions(); return now > rosters })
+				if !is(its)() || keptBackOf(d, "machine-c", folders) != "" {
+					t.Errorf("%q are kept back, and %q on the other computer", keptBackOf(d, "machine-b", folders), keptBackOf(d, "machine-c", folders))
+				}
+			}
+			edit(other)
+			until(t, "the rule on it is lifted", is(""))
+		})
+	}
+}
+
+// The rules are edited while the computer connects: what it is told for that was put together before, and the edit has to wait for it. The computer
+// has the rules of the edit in the end, and the server knows that it does, so what the computer says of its bot by those counts.
+func TestAnEditAsTheComputerConnectsCounts(t *testing.T) {
+	const old, private, other, key = "/home/example/.orca/bots/helper", "/home/example/private/*", "/srv/never-used", "botmux/machine-b"
+	raw, _ := json.Marshal(blocking(other))
+	store := &archiveSettings{kept: map[string]json.RawMessage{"agent_dirs_hidden/machine-b": raw}}
+	nodes := map[string]*archiveNode{"machine-b": {lives: "/home/example/private/helper", listed: helpersChats(old)}}
+	folders := map[string]string{"home": old, "side": "/work/site", "plain": "/work/site"}
+	waits, goOn := store.holds(t, key)
+	d, _ := archiveManager(t, store, nodes, folders)
+	<-waits
+	if _, err := d.EditHiddenAgentDirs(t.Context(), "machine-b", func([]proto.HiddenAgentDir) ([]proto.HiddenAgentDir, error) { return blocking(private, other), nil }); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the edit is ready to go", func() bool { store.mu.Lock(); defer store.mu.Unlock(); return store.read[key] > 1 })
+	goOn()
+	until(t, "the computer has the rules of the edit", func() bool { return nodes["machine-b"].goesBy(private, other) })
+	until(t, "the bot's chats are kept back", func() bool { return keptBackOf(d, "machine-b", folders) == "home side" })
 }
 
 // quietHub is a hub that has nothing to say.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
@@ -148,9 +149,9 @@ func (m *Machine) asksRoster(method string, params json.RawMessage) (answered fu
 	c := &m.botChats
 	c.mu.Lock()
 	c.rosters++
-	asked, rules := c.rosters, c.rules
+	asked, rules, keeps := c.rosters, c.rules.is, c.keeps.is
 	c.mu.Unlock()
-	return func(out json.RawMessage) { m.noteRoster(asked, rules, request.Bound, out) }
+	return func(out json.RawMessage) { m.noteRoster(asked, rules, keeps, request.Bound, out) }
 }
 
 // noteRoster takes from out, the computer's roster, whether a bot is blocked there, where the bots live now that a chat is known of, and which
@@ -159,10 +160,10 @@ func (m *Machine) asksRoster(method string, params json.RawMessage) (answered fu
 // back that did not work there. It says of no session whose it is. A computer whose Orca does not run says nothing, and a bot that the roster
 // does not have is what it was last known to be, as is where one lives that it has without a folder.
 //
-// asked is the how many-th roster it is, rules what the computer went by when it was asked for, and binds the chats that the question named. One
-// that comes after a later one says nothing any more. What it says of a block counts only for the rules of now, when the computer has gone by
-// them all the while: it is asked again once it has been told others.
-func (m *Machine) noteRoster(asked int, rules *[]string, binds []proto.OrcaRef, out json.RawMessage) {
+// asked is the how many-th roster it is, rules and keeps what the computer went by when it was asked for, and binds the chats that the question
+// named. One that comes after a later one says nothing any more. What it says of a block counts only for the rules of now, when the computer has
+// gone by them all the while: it is asked again once it has been told others. That a bot is free counts only when it cannot go by others either.
+func (m *Machine) noteRoster(asked int, rules, keeps *[]string, binds []proto.OrcaRef, out json.RawMessage) {
 	var roster proto.OrcaBotRoster
 	if json.Unmarshal(out, &roster) != nil || !roster.Running {
 		return
@@ -170,14 +171,13 @@ func (m *Machine) noteRoster(asked int, rules *[]string, binds []proto.OrcaRef, 
 	ctx := context.Background()
 	c, blocked, homes := m.knownBotChats(ctx), false, []string(nil)
 	now, err := m.blockingRules(ctx)
-	kept, _ := m.d.keptOn(m.cfg.ID)
-	seen := map[proto.BotID]bool{} // blocked by where the roster says that they live
+	word := rosterWord{rules: now}
 	for _, bot := range roster.Bots {
 		blocked = blocked || bot.Blocked
 		if bot.Folder != "" {
 			homes = append(homes, bot.Folder)
 		}
-		seen[proto.BotID(bot.BotID)] = bot.Folder != "" && m.folderMatches(bot.Folder, now)
+		word.bots = append(word.bots, botWord{id: proto.BotID(bot.BotID), home: bot.Folder, blocked: bot.Blocked, seen: bot.Folder != "" && m.folderMatches(bot.Folder, now)})
 	}
 	c.mu.Lock()
 	if asked < c.heard {
@@ -187,20 +187,12 @@ func (m *Machine) noteRoster(asked int, rules *[]string, binds []proto.OrcaRef, 
 	c.heard = asked
 	news := blocked != c.rest.blocked || !slices.Equal(homes, c.rest.homes)
 	c.rest.blocked, c.rest.homes = blocked, homes
-	known, changed := map[proto.BotID]bool{}, false
-	for _, chat := range c.book.Chats {
-		known[chat.Bot.ID] = true
+	word.sure = err == nil && rules != nil && rules == c.rules.is && slices.Equal(*rules, now)
+	rules, keeps = c.rules.only(rules), c.keeps.only(keeps)
+	for i, bot := range roster.Bots {
+		word.bots[i].free = rules != nil && freeBot(bot, roster.Bound, binds, keeps)
 	}
-	sure := err == nil && rules != nil && rules == c.rules && slices.Equal(*rules, now)
-	for _, bot := range roster.Bots { // each time: an answer from an older book may have come since the last one
-		id := proto.BotID(bot.BotID)
-		if known[id] && c.lives(id, bot.Folder) {
-			changed = true
-		}
-		if sure && id != "" && c.heardOf(id, bot.Blocked, seen[id], freeBot(bot, roster.Bound, binds, kept), now) {
-			changed = true
-		}
-	}
+	changed := c.hears(word) // each time: an answer from an older book may have come since the last one
 	c.mu.Unlock()
 	if changed {
 		m.keepBotChats()
@@ -211,6 +203,42 @@ func (m *Machine) noteRoster(asked int, rules *[]string, binds []proto.OrcaRef, 
 	if news {
 		m.askBotChats(false)
 	}
+}
+
+// rosterWord is what a roster said of the bots when it came. What it says of a block counts when it is sure, and for rules.
+type rosterWord struct {
+	bots  []botWord
+	rules []string
+	sure  bool
+}
+
+// botWord is that of a bot: home is "" when the roster does not say it, and the others are as heardOf has them.
+type botWord struct {
+	id                  proto.BotID
+	home                string
+	blocked, seen, free bool
+}
+
+// hears takes into the book what a roster said of the bots, and reports whether that is new. As long as what was kept is not read there, it is held
+// on to as well, and heard once more on top of that (knownBotChats): that a bot is free, or has moved, takes back what was kept of it, which is not
+// seen before. One that says the same as the last one is not held twice. c.mu is held.
+func (c *botChats) hears(word rosterWord) (changed bool) {
+	if !c.read && (len(c.early) == 0 || !reflect.DeepEqual(c.early[len(c.early)-1], word)) {
+		c.early = append(c.early, word)
+	}
+	known := map[proto.BotID]bool{}
+	for _, chat := range c.book.Chats {
+		known[chat.Bot.ID] = true
+	}
+	for _, bot := range word.bots {
+		if known[bot.id] && c.lives(bot.id, bot.home) {
+			changed = true
+		}
+		if word.sure && bot.id != "" && c.heardOf(bot.id, bot.blocked, bot.seen, bot.free, word.rules) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 // hasBlockedBot: a bot of the computer's is blocked, by its last roster or by where its bots are known to live.

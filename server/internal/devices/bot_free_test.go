@@ -98,11 +98,12 @@ func TestARosterThatDoesNotSayThatABotIsFree(t *testing.T) {
 // What frees a bot is a Home Chat that its computer names as it knows where that runs. One that is named whatever the rules say does with the
 // folder that it runs in, and one that the manager binds by its Persona session too.
 func TestWhatFreesABot(t *testing.T) {
-	binds, kept := []proto.OrcaRef{"bound"}, []string{"kept"}
+	binds, kept := []proto.OrcaRef{"bound"}, &[]string{"kept"}
 	for what, tc := range map[string]struct {
-		bot   proto.OrcaBot
-		older bool
-		want  bool
+		bot     proto.OrcaBot
+		older   bool
+		unknown bool // which are kept
+		want    bool
 	}{
 		"named":                           {bot: proto.OrcaBot{HomeSessionID: "home"}, want: true},
 		"listed":                          {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "chat"}, want: true},
@@ -110,6 +111,9 @@ func TestWhatFreesABot(t *testing.T) {
 		"bound and listed":                {bot: proto.OrcaBot{HomeSessionID: "bound", SessionID: "chat"}, want: true},
 		"kept, with its folder":           {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "kept", Folder: "/work"}, want: true},
 		"kept":                            {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "kept"}},
+		"listed, maybe as it is kept":     {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "chat"}, unknown: true},
+		"the same, with its folder":       {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "chat", Folder: "/work"}, unknown: true, want: true},
+		"named, and it has no session":    {bot: proto.OrcaBot{HomeSessionID: "home"}, unknown: true, want: true},
 		"bound, with its folder":          {bot: proto.OrcaBot{HomeSessionID: "bound", Folder: "/work"}, want: true},
 		"bound":                           {bot: proto.OrcaBot{HomeSessionID: "bound"}},
 		"withheld":                        {bot: proto.OrcaBot{HomeSessionID: proto.OrcaHomeWithheld}},
@@ -118,6 +122,10 @@ func TestWhatFreesABot(t *testing.T) {
 		"named by an older one":           {bot: proto.OrcaBot{HomeSessionID: "home"}, older: true},
 		"listed by an older one, as ever": {bot: proto.OrcaBot{HomeSessionID: "home", SessionID: "chat", Folder: "/work"}, older: true},
 	} {
+		kept := kept
+		if tc.unknown {
+			kept = nil
+		}
 		if got := freeBot(tc.bot, !tc.older, binds, kept); got != tc.want {
 			t.Errorf("%s: free %t", what, got)
 		}

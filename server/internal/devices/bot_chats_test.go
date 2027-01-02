@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -545,10 +546,11 @@ func TestARuleHoldsBeforeTheComputerSaysItsHome(t *testing.T) {
 type unreadStore struct {
 	*memStore
 	unread atomic.Bool
+	only   string // what begins so; all when it is ""
 }
 
 func (s *unreadStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if s.unread.Load() {
+	if s.unread.Load() && strings.HasPrefix(key, s.only) {
 		return false, errors.New("not read")
 	}
 	return s.memStore.Setting(ctx, key, out)

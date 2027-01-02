@@ -993,6 +993,12 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		m.configureMu.Lock()
 		defer m.configureMu.Unlock()
 		params = m.withClaudeDirs(ctx, params)
+		if fields, ok := params.(map[string]any); ok {
+			fields = m.withRulesOfNow(ctx, fields)
+			told := m.tellsNode(fields)
+			defer func() { told(resultErr) }()
+			params = fields
+		}
 	}
 	if snapshot != nil {
 		m.mu.Lock()

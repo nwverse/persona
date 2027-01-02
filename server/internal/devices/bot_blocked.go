@@ -2,11 +2,14 @@ package devices
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A bot whose folder a rule of its computer's blocks is handled in the app it runs in alone (#51007, docs/protocol/protocol.md "A
@@ -71,33 +74,95 @@ func (m *Machine) blockedBotChat(ctx context.Context, session string) bool {
 // same of a bot that it cannot find, as after a restart, and an older one does not know the field. But while it goes by a rule it names a Home
 // Chat only when it knows where that runs and no rule blocks it, and withholds it otherwise (orcahost.BlocksChats). That shows when it went by
 // the question (bound, proto.OrcaBotRoster.Bound). Two are named whatever the rules say: one that the manager binds (binds), of which the Persona
-// session is withheld all the same, and one that the computer goes on listing (kept). With the folder that it runs in those count as well.
-func freeBot(bot proto.OrcaBot, bound bool, binds []proto.OrcaRef, kept []string) bool {
+// session is withheld all the same, and one that the computer goes on listing (kept, nil while nobody knows which those are). With the folder that
+// it runs in those count as well.
+func freeBot(bot proto.OrcaBot, bound bool, binds []proto.OrcaRef, kept *[]string) bool {
 	switch {
 	case bot.Blocked, !bound, bot.HomeSessionID == "", bot.HomeSessionID == proto.OrcaHomeWithheld:
 		return false
 	case bot.Folder != "":
 		return true
 	case bot.SessionID != "":
-		return !slices.Contains(kept, bot.SessionID.String())
+		return kept != nil && !slices.Contains(*kept, bot.SessionID.String())
 	}
 	return !slices.Contains(binds, bot.HomeSessionID)
 }
 
-// tellsRules notes that the computer is about to be told rules, the patterns of the blocking ones, nil when they cannot be read: it keeps those
-// that it has then, and nobody knows which. The function answered takes how that went. Until then, and after a failure, nobody knows either.
-func (m *Machine) tellsRules(rules []string) (told func(err error)) {
-	c, telling := &m.botChats, &rules
+// toldList is a list that the computer goes by: is is the one that it has confirmed, nil while that is not known, as from the moment that it is
+// told another one, telling, until it has answered, and was the one before that. adrift are those that it was told in calls which were given up
+// on: it may still take one of them up, after a later one too, as nothing there keeps two calls in order. A new connection starts anew. The mutex
+// of botChats guards it.
+type toldList struct {
+	is, was, telling *[]string
+	adrift           [][]string
+}
+
+// tells notes that the computer is about to be told list, nil when that could not be read: it keeps the one that it has then, and nobody knows which.
+func (l *toldList) tells(list []string) (telling *[]string) {
+	l.is, l.was, l.telling = nil, l.is, &list
+	return l.telling
+}
+
+// told notes how it went to tell it telling, which says nothing any more once it has been told another one since.
+func (l *toldList) told(telling *[]string, err error) {
+	switch {
+	case l.telling != telling:
+	case errors.Is(err, rpc.ErrNotSent):
+		l.is = l.was
+	case *telling == nil:
+	case err == nil:
+		l.is = telling
+	default:
+		l.adrift = append(l.adrift, *telling)
+	}
+}
+
+// only is was, which the computer went by at some time, when it has gone by that ever since and cannot go by another one now; else nil.
+func (l *toldList) only(was *[]string) *[]string {
+	if was == nil || was != l.is || slices.ContainsFunc(l.adrift, func(list []string) bool { return !slices.Equal(list, *was) }) {
+		return nil
+	}
+	return was
+}
+
+// tellsNode notes what params, those of a node.configure that goes now, tell the computer of the rules that block and of the sessions that it goes
+// on listing. The function answered takes how that went. Those calls go one at a time (configureMu), and both are noted while this one does.
+func (m *Machine) tellsNode(params map[string]any) (told func(err error)) {
+	c := &m.botChats
 	c.mu.Lock()
-	c.rules, c.telling = nil, telling
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	telling := map[*toldList]*[]string{}
+	for field, list := range map[string]*toldList{"agent_dirs_blocked": &c.rules, "keep_sessions": &c.keeps} {
+		if what, tells := params[field]; tells {
+			sent, _ := what.([]string) // nobody here knows what another one says
+			telling[list] = list.tells(sent)
+		}
+	}
 	return func(err error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if err == nil && rules != nil && c.telling == telling {
-			c.rules = telling
+		for list, sent := range telling {
+			list.told(sent, err)
 		}
 	}
+}
+
+// withRulesOfNow is params, those of a node.configure, with the rules that block as they are now, when it tells them. It is asked for when the call
+// goes: what was put together for one edit may be sent after the call of a later edit, and would leave the computer with the earlier rules.
+func (m *Machine) withRulesOfNow(ctx context.Context, params map[string]any) map[string]any {
+	if _, tells := params["agent_dirs_blocked"]; !tells {
+		return params
+	}
+	params = maps.Clone(params)
+	params["agent_dirs_blocked"] = m.blockedAgentDirsParam(ctx)
+	return params
+}
+
+// connects: the computer may have come with other lists than those that it confirmed before.
+func (c *botChats) connects() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rules, c.keeps = toldList{}, toldList{}
 }
 
 // heardOf notes what the computer's roster says of bot when it went by rules: that it is blocked, in a folder that the roster has and they block
