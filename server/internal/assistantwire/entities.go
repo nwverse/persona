@@ -24,6 +24,12 @@ const (
 	MethodEntitySessionLinks = "entities.session_links"
 )
 
+// PoolPlacementConflict means a task's placement constraints excluded every pool member.
+// Only this failure permits retrying with a cloned workspace outside the original placement.
+type PoolPlacementConflict string
+
+func (e PoolPlacementConflict) Error() string { return string(e) }
+
 // ExecutionPoolReservationID is an opaque handle for an in-flight execution-pool concurrency reservation.
 type ExecutionPoolReservationID string
 

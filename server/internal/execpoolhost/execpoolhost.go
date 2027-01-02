@@ -101,6 +101,8 @@ type Host interface {
 	Sessions(ctx context.Context, machineID string) ([]proto.Session, error)
 	// HeadroomChecker captures the current usage accounts once and returns a scorer for (machine, launcher, model, now).
 	HeadroomChecker(ctx context.Context) func(machine, launcher, model string, now time.Time) (known bool, h float64, percent float64)
+	// DiskChecker captures the admission settings and clock for one resolution. It takes no claims.
+	DiskChecker(ctx context.Context) func(machine string) *i18n.Message
 	// GroupClaims returns the current in-flight admission claims for launcher group.
 	GroupClaims(group string) int
 	// TryClaimGroup atomically checks active plus in-flight claims for group against cap and, when capacity remains,

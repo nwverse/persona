@@ -276,10 +276,14 @@ func (d *poolScopeDevices) MachineResources(id string) (*proto.Machine, *proto.M
 	defer d.mu.Unlock()
 	m := d.machines[c]
 	s := d.samples[c]
-	if m == nil || s == nil {
+	if m == nil {
 		return nil, nil, nil
 	}
-	cpM, cpS := *m, *s
+	cpM := *m
+	if s == nil {
+		return &cpM, nil, nil
+	}
+	cpS := *s
 	cpS.Disks = slices.Clone(s.Disks)
 	return &cpM, &cpS, nil
 }

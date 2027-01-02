@@ -64,8 +64,9 @@ func (a purposePoolAdapter) ResolvePurposePool(ctx context.Context, poolID, mach
 	if a.s.execPools == nil {
 		return proto.ExecutionPoolResolveResult{}, errPoolsOff
 	}
-	req := proto.ExecutionPoolResolveRequest{Pool: poolID}
+	req := proto.ExecutionPoolResolveRequest{Pool: poolID, MachineSelection: proto.ExecutionPoolMachineSelectionAuto}
 	if m := strings.TrimSpace(machine); m != "" {
+		req.MachineSelection = proto.ExecutionPoolMachineSelectionPinned
 		req.StickyMachine, req.AllowedMachines = m, []string{m}
 	}
 	raw, err := json.Marshal(assistantwire.ExecutionPoolResolveParams{Request: req})
@@ -136,6 +137,9 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 		ctx, poolID, t.Project, t.Cwd, t.Machine, sticky, t.Model, t.Effort,
 	)
 	if err != nil {
+		if !errors.As(err, new(assistantwire.PoolPlacementConflict)) {
+			return err
+		}
 		// When the pool conflicts with the task's project/machine placement, prefer cloning the linked repository onto
 		// a pool machine that supports node-prepared workspaces; otherwise fail closed.
 		if clonedMachine, clonedCwd, clonedLauncher, clonedModel, clonedEffort, clonedSpeed, clonedPerm, ok := s.tryResolvePoolViaClone(ctx, t, poolID, sticky); ok {
@@ -316,6 +320,10 @@ func (h execPoolHost) HeadroomChecker(ctx context.Context) func(machine, launche
 		hr := h.s.models().CandidateHeadroomAt(ctx, accounts, machine, launcher, model, now)
 		return hr.Known, hr.H, hr.Percent
 	}
+}
+
+func (h execPoolHost) DiskChecker(ctx context.Context) func(string) *i18n.Message {
+	return admissionline.MachineDiskFloorChecker(h.s.admissionSettings(ctx), h.s.settings(ctx).MachineID, h.s.placementNow(), h.s.location(ctx), admissionSampleFresh, h.s.devs)
 }
 
 func (h execPoolHost) GroupClaims(group string) int { return h.s.groupClaims(group) }

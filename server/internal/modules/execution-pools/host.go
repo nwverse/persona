@@ -61,6 +61,7 @@ type Host interface {
 	MachineIDByName(ctx context.Context, name string) (string, bool)
 	Sessions(ctx context.Context, machineID string) ([]proto.Session, error)
 	HeadroomChecker(ctx context.Context) func(machine, launcher, model string, now time.Time) (known bool, h float64, percent float64)
+	DiskChecker(ctx context.Context) func(machine string) *i18n.Message
 	GroupClaims(group string) int
 	TryClaimGroup(group string, active, cap int) (release func(), inFlight int, ok bool)
 	PoolOwner(ctx context.Context) func(machineID, sessionID string) string
