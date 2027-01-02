@@ -859,6 +859,13 @@ lose every other unknown body. Vary the opaque bytes and supply them separately 
 For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
 Read the original token before that step and compare the result through the other client's real decoder.
 
+## Test overlapping measurement windows and unread samples (#53105)
+
+The shared tier fixtures cover a single keyframe's wake. Add two keyframes with a shorter second wake and a
+frame one microsecond beyond it: only the Web reader includes that frame in the 95th percentile. Accumulate
+257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
+Keep those distinctions separate from agreement on the original fixtures.
+
 ## Keep map source settings distinct from client hints (#52982)
 
 `max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.

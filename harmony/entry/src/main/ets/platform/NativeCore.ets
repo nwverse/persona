@@ -465,6 +465,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectScreenLink(input));
   hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
     (input: string): string => native.coreProjectScreenVideo(input));
+  hooks.coreProjectScreenTierLadder = displayReplay(() => typeof native.coreProjectScreenTierLadder === 'function',
+    (input: string): string => native.coreProjectScreenTierLadder(input));
+  hooks.coreProjectScreenTierSignals = displayReplay(() => typeof native.coreProjectScreenTierSignals === 'function',
+    (input: string): string => native.coreProjectScreenTierSignals(input));
+  hooks.coreProjectScreenTierPolicy = displayReplay(() => typeof native.coreProjectScreenTierPolicy === 'function',
+    (input: string): string => native.coreProjectScreenTierPolicy(input));
   hooks.coreProjectTodoWrites = displayReplay(() => typeof native.coreProjectTodoWrites === 'function',
     (input: string): string => native.coreProjectTodoWrites(input));
   hooks.coreProjectComments = displayReplay(() => typeof native.coreProjectComments === 'function',
@@ -690,6 +696,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectApprovalPolicy) names.push('coreProjectApprovalPolicy');
   if (hooks.coreProjectScreenLink) names.push('coreProjectScreenLink');
   if (hooks.coreProjectScreenVideo) names.push('coreProjectScreenVideo');
+  if (hooks.coreProjectScreenTierLadder) names.push('coreProjectScreenTierLadder');
+  if (hooks.coreProjectScreenTierSignals) names.push('coreProjectScreenTierSignals');
+  if (hooks.coreProjectScreenTierPolicy) names.push('coreProjectScreenTierPolicy');
   if (hooks.coreProjectTodoWrites) names.push('coreProjectTodoWrites');
   if (hooks.coreProjectComments) names.push('coreProjectComments');
   if (hooks.coreProjectMapTiles) names.push('coreProjectMapTiles');
