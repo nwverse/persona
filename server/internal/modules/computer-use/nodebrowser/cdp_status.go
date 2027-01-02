@@ -152,4 +152,4 @@ func cdpStatus(ctx context.Context) proto.Browser {
 	}
 }
 
-var errLinuxCDPLifecycle = errors.New("Linux nodes use a local loopback Chromium CDP browser configured via PERSONA_BROWSER_CDP_PORT, PERSONA_BROWSER_CDP_URL, or managed mode PERSONA_BROWSER_MANAGED=1, not ego lite installation")
+var errLinuxCDPLifecycle = errors.New("Linux nodes use a local loopback Chromium CDP browser configured via PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL, not ego lite installation")
