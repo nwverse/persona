@@ -1,6 +1,6 @@
 // Runtime gate-tool and skill/instruction restoration core. The node root owns
 // Lark configuration/credential leases, phone approval evaluation and the
-// skills mutex; this package runs the gate tool policy, script execution and
+// prepared directory leases; this package runs the gate tool policy, script execution and
 // instruction fallback behind narrow ports (RuntimeSkillDeps, GateCatalogDeps,
 // GateExecDeps).
 package assistant
@@ -99,14 +99,12 @@ type gateScriptDeps interface {
 }
 
 // RuntimeSkillDeps is the node state runtime skill syncing and instruction
-// fallback restoration need. WithSkills runs fn under the node-owned skills
-// mutex without exposing bare lock/unlock methods across the package boundary.
+// fallback restoration need. The directory owner serializes both operations.
 type RuntimeSkillDeps interface {
 	DirectoryPrepared(cwd string) bool
 	InstructionPrepared(cwd string) bool
 	SyncSkillDir(cwd, target string)
-	WithSkills(fn func())
-	Logf(format string, args ...any)
+	RestoreInstructions(cwd string)
 }
 
 // GateCatalogDeps is the node state gate-tool listing and first-turn runtime
@@ -167,7 +165,7 @@ func AssistantRuntimeSkillsForSend(d RuntimeSkillDeps, cwd string) {
 		return
 	}
 	if d.InstructionPrepared(cwd) {
-		restoreInstructionFallback(d, cwd)
+		d.RestoreInstructions(cwd)
 	}
 }
 
@@ -175,39 +173,37 @@ func AssistantRuntimeSkillsForSend(d RuntimeSkillDeps, cwd string) {
 // .agents/skills directory and restores the instruction fallback.
 func AssistantRuntimeSkills(d RuntimeSkillDeps, cwd string) {
 	d.SyncSkillDir(cwd, filepath.Join(cwd, ".agents", "skills"))
-	restoreInstructionFallback(d, cwd)
+	d.RestoreInstructions(cwd)
 }
 
-// restoreInstructionFallback restores the complete instruction files when the
+// RestoreInstructionFallback restores the complete instruction files when the
 // views mode was selected and its guide is no longer prepared.
-func restoreInstructionFallback(d RuntimeSkillDeps, cwd string) {
-	d.WithSkills(func() {
-		if assistantskills.ViewsGuideReady(cwd) {
-			return
-		}
-		mode, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionMode))
-		if err != nil || string(mode) != AssistantInstructionModeViews {
-			return // compact view instructions were never selected for this directory
-		}
-		full, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionFallback))
-		if err != nil {
-			d.Logf("assistant: restore complete instructions: %v", err)
-			return
-		}
-		nonClaude, err := os.ReadFile(filepath.Join(cwd, AssistantNonClaudeFallback))
-		if err != nil && !os.IsNotExist(err) {
-			d.Logf("assistant: restore complete non-Claude instructions: %v", err)
-			return
-		}
-		if err := WriteAssistantInstructionFiles(cwd, string(full), string(nonClaude)); err != nil {
-			d.Logf("assistant: restore complete instructions: %v", err)
-			return
-		}
-		// Stay on the complete form until a later prepare verifies the managed skill again.
-		if err := WriteIfChanged(filepath.Join(cwd, AssistantInstructionMode), []byte(AssistantInstructionModeFull)); err != nil {
-			d.Logf("assistant: record complete-instruction fallback: %v", err)
-		}
-	})
+func RestoreInstructionFallback(cwd string, logf func(string, ...any)) {
+	if assistantskills.ViewsGuideReady(cwd) {
+		return
+	}
+	mode, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionMode))
+	if err != nil || string(mode) != AssistantInstructionModeViews {
+		return // compact view instructions were never selected for this directory
+	}
+	full, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionFallback))
+	if err != nil {
+		logf("assistant: restore complete instructions: %v", err)
+		return
+	}
+	nonClaude, err := os.ReadFile(filepath.Join(cwd, AssistantNonClaudeFallback))
+	if err != nil && !os.IsNotExist(err) {
+		logf("assistant: restore complete non-Claude instructions: %v", err)
+		return
+	}
+	if err := WriteAssistantInstructionFiles(cwd, string(full), string(nonClaude)); err != nil {
+		logf("assistant: restore complete instructions: %v", err)
+		return
+	}
+	// Stay on the complete form until a later prepare verifies the managed skill again.
+	if err := WriteIfChanged(filepath.Join(cwd, AssistantInstructionMode), []byte(AssistantInstructionModeFull)); err != nil {
+		logf("assistant: record complete-instruction fallback: %v", err)
+	}
 }
 
 // GateTool finds the command gate offering the runtime tool name.

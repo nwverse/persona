@@ -92,9 +92,11 @@ func (e RetiredEvidence) Ref() string { return e.ref }
 // RetiredBuiltin pairs the frozen manifest with either backfill evidence
 // or an explicit request to run the existing importer after retirement.
 type RetiredBuiltin struct {
-	manifest     json.RawMessage
-	evidence     []RetiredEvidence
-	importLegacy bool
+	manifest            json.RawMessage
+	evidence            []RetiredEvidence
+	importLegacy        bool
+	moduleContributions []string
+	requireConsent      bool
 }
 
 // NewRetiredImport leaves the decision to persist a row to the slot's importer.
@@ -107,6 +109,30 @@ func NewRetiredBuiltin(manifest json.RawMessage, evidence ...RetiredEvidence) Re
 	return RetiredBuiltin{manifest: manifest, evidence: evidence}
 }
 
+// WithModuleContributions declares the contributions an official standalone replacement must provide to
+// claim the retired built-in module's catalog slot (composition root metadata).
+func (b RetiredBuiltin) WithModuleContributions(contributions ...string) RetiredBuiltin {
+	b.moduleContributions = slices.Clone(contributions)
+	return b
+}
+
+// WithConsentRequired declares that the official standalone replacement may take
+// the retired built-in's orphan slot only after the owner confirms it. The
+// default is false: existing retired entries keep their current unattended
+// takeover. It is a declaration for future retirements whose old installation
+// carried an explicit confirmation guard, so an orphan must never be silently
+// adopted by the automatic handoff.
+func (b RetiredBuiltin) WithConsentRequired() RetiredBuiltin {
+	b.requireConsent = true
+	return b
+}
+
+// RequiresConsent reports whether the entry's orphan takeover needs the owner's
+// explicit confirmation.
+func (b RetiredBuiltin) RequiresConsent() bool {
+	return b.requireConsent
+}
+
 // Manifest returns the frozen last manifest bytes.
 func (b RetiredBuiltin) Manifest() json.RawMessage {
 	return append(json.RawMessage(nil), b.manifest...)
@@ -115,6 +141,12 @@ func (b RetiredBuiltin) Manifest() json.RawMessage {
 // Evidence returns a copy of the entry's proofs.
 func (b RetiredBuiltin) Evidence() []RetiredEvidence {
 	return append([]RetiredEvidence(nil), b.evidence...)
+}
+
+// ModuleContributions returns a copy of the contributions required for an official package to supply
+// this retired built-in module.
+func (b RetiredBuiltin) ModuleContributions() []string {
+	return slices.Clone(b.moduleContributions)
 }
 
 // RetiredBuiltinBackfillStore is the persistence seam the registry uses before
@@ -144,6 +176,7 @@ func SetRetiredBuiltins(entries map[string]RetiredBuiltin, hasProgram func(strin
 	retiredBuiltins = make(map[string]RetiredBuiltin, len(entries))
 	for id, entry := range entries {
 		entry.manifest, entry.evidence = entry.Manifest(), entry.Evidence()
+		entry.moduleContributions = entry.ModuleContributions()
 		retiredBuiltins[id] = entry
 	}
 }
@@ -160,6 +193,22 @@ func RetiredBuiltinIDs() []string {
 	return ids
 }
 
+// RetiredBuiltinsSnapshotForTest returns the registered entries by value,
+// retaining every field (including importer and consent metadata that the
+// public accessors rebuild). Tests that replace the global list restore the
+// exact snapshot through SetRetiredBuiltins instead of reconstructing entries
+// from the accessors. It is a read-only test/composition seam, not a query
+// clients should depend on.
+func RetiredBuiltinsSnapshotForTest() map[string]RetiredBuiltin {
+	retiredBuiltinsMu.RLock()
+	defer retiredBuiltinsMu.RUnlock()
+	out := make(map[string]RetiredBuiltin, len(retiredBuiltins))
+	for id, entry := range retiredBuiltins {
+		out[id] = entry
+	}
+	return out
+}
+
 func retiredBuiltin(id string) (RetiredBuiltin, bool) {
 	retiredBuiltinsMu.RLock()
 	defer retiredBuiltinsMu.RUnlock()
@@ -171,6 +220,16 @@ func retiredBuiltin(id string) (RetiredBuiltin, bool) {
 func RetiredBuiltinManifest(id string) (json.RawMessage, bool) {
 	entry, ok := retiredBuiltin(id)
 	return entry.Manifest(), ok
+}
+
+// RetiredModuleContributions returns the required contributions declared by the composition root for a
+// retired built-in module that fuses onto its standalone official extension.
+func RetiredModuleContributions(id string) ([]string, bool) {
+	entry, ok := retiredBuiltin(id)
+	if !ok || len(entry.moduleContributions) == 0 {
+		return nil, false
+	}
+	return entry.ModuleContributions(), true
 }
 
 // A failed or held registration does not remove a program from the build.
@@ -193,6 +252,14 @@ func RetiredBuiltinNeedsStopShell(id string, keepData bool) bool {
 func RetiredBuiltinEvidence(id string) ([]RetiredEvidence, bool) {
 	entry, ok := retiredBuiltin(id)
 	return entry.Evidence(), ok
+}
+
+// RetiredBuiltinRequiresConsent reports whether the registered retired entry's
+// orphan takeover is reserved for explicit owner confirmation. It is false for
+// an unregistered id and for every entry that does not declare the marker.
+func RetiredBuiltinRequiresConsent(id string) bool {
+	entry, ok := retiredBuiltin(id)
+	return ok && entry.RequiresConsent()
 }
 
 func (r *Registry) builtinPresence(id string) (compiled, moduleOff bool) {

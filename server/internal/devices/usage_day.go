@@ -66,7 +66,7 @@ func (d *Devices) usageDayFor(ctx context.Context, cal time.Time, loc *time.Loca
 	start := usageDayStart(y, m, dd, loc)
 	end := usageDayStart(y, m, dd+1, loc)
 	if !end.After(start) {
-		_, stored := d.opts.Store.(usageProjectStore)
+		_, stored := d.usageProjectStore()
 		return devicewire.UsageDay{
 			Date:     cal.Format(time.DateOnly),
 			Zone:     loc.String(),
@@ -88,7 +88,7 @@ func (d *Devices) usageDayFor(ctx context.Context, cal time.Time, loc *time.Loca
 		}
 		t := dirSpanTokens(s)
 		addTokens(&out.Total, t)
-		machines.add(s.Machine, t)
+		machines.add(string(s.Machine), t)
 		models.add(s.Model, t)
 	}
 	out.Machines = machines.sorted(func(id string) string {

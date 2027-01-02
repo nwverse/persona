@@ -119,7 +119,7 @@ func requireRefreshNotOwnerFacing(t *testing.T, s *Service, id string) {
 }
 
 // recheckPendingDecision creates a complete decision and ages it into its one recheck hand-back with the sweep's clock. It returns the old round and the recheck time; no wall-clock waiting is involved.
-func recheckPendingDecision(t *testing.T, s *Service, f *fakeHub, todo Todo, args map[string]any) (acceptance.Ask, time.Time) {
+func recheckPendingDecision(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, args map[string]any) (acceptance.Ask, time.Time) {
 	t.Helper()
 	waitsForReview(t, s, f, todo.ID, "The prepared work is ready for the owner's decision.")
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
@@ -183,7 +183,7 @@ func TestDecisionRefreshRecheckCannotBeAnswered(t *testing.T) {
 		{"alternative option", map[string]string{"option": "先留着"}},
 		{"you decide", map[string]string{"response": respondDecideYourself}},
 		{"not what I asked", map[string]string{"response": respondNotAsked}},
-		{"explain first", map[string]string{"response": respondExplainFirst}},
+		{"explain first", map[string]string{"response": todobook.RespondExplainFirst}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
@@ -344,7 +344,7 @@ func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
 		d.machines["laptop"].away = true
 		c.box(d.machines["box"])
 		d.mu.Unlock()
-		now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "laptop", SessionID: "s0"}, {MachineID: "box", SessionID: "s1"}}}
+		now, task := time.Now(), todobook.Todo{ID: "todo_1", Agents: []todobook.TodoAgent{{MachineID: "laptop", SessionID: "s0"}, {MachineID: "box", SessionID: "s1"}}}
 		got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now)
 		if asked := len(d.callsTo("box", devicewire.MethodSessionsExists)); got != c.want || asked != c.asked {
 			t.Errorf("%s: comes back %v, want %v; its computer was asked %d times, want %d", c.name, got, c.want, asked, c.asked)
@@ -461,9 +461,9 @@ func TestDecisionRefreshUndecidableLeavesOwnerQueues(t *testing.T) {
 			ctx := context.Background()
 			waitsForReview(t, s, f, todo.ID, "The work is ready, but there is no owner-only decision.")
 			old := time.Now().Add(-92 * time.Hour).UTC()
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewNeedsUser
-				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
+				v.Reviews = append(v.Reviews, todobook.TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -502,7 +502,7 @@ func TestDecisionRefreshUndecidableCannotUseFixedResponse(t *testing.T) {
 	legacyDecision(t, s, todo.ID, "A legacy note with no decision the owner can answer")
 	old := time.Now().Add(-92 * time.Hour).UTC()
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.Reviews[len(v.Reviews)-1].At = old
 		return true
 	}); err != nil {
@@ -512,7 +512,7 @@ func TestDecisionRefreshUndecidableCannotUseFixedResponse(t *testing.T) {
 	s.superviseWatch(ctx, time.Now())
 	waitFor(t, "the undecidable message", func() bool { return len(f.notices()) > before })
 	round := *askOf(s, todo.ID)
-	if rec := answerAsk(s, todo.ID, map[string]string{"response": respondExplainFirst}); rec.Code != http.StatusConflict {
+	if rec := answerAsk(s, todo.ID, map[string]string{"response": todobook.RespondExplainFirst}); rec.Code != http.StatusConflict {
 		t.Errorf("answering the handed-back legacy round: %d %s, want 409", rec.Code, rec.Body.String())
 	}
 	a := askOf(s, todo.ID)
@@ -532,15 +532,15 @@ func TestDecisionRefreshFixedResponseRoundStaysAnswerable(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
 		t.Fatal(err)
 	}
-	if rec := answerAsk(s, todo.ID, map[string]string{"response": respondExplainFirst}); rec.Code != http.StatusOK {
+	if rec := answerAsk(s, todo.ID, map[string]string{"response": todobook.RespondExplainFirst}); rec.Code != http.StatusOK {
 		t.Fatalf("explain_first: %d %s", rec.Code, rec.Body.String())
 	}
 	v := todoNow(s, todo.ID).Supervision
-	if r := v.Reviews[len(v.Reviews)-1]; r.RestateAt.IsZero() || r.OwnerResponse != respondExplainFirst {
+	if r := v.Reviews[len(v.Reviews)-1]; r.RestateAt.IsZero() || r.OwnerResponse != todobook.RespondExplainFirst {
 		t.Fatalf("the fixture did not record the fixed response: %+v", r)
 	}
 	requireRefreshOwnerFacing(t, s, todo.ID)
-	if ask := listedAsk(t, s, todo.ID); ask == nil || ask["response"] != respondExplainFirst {
+	if ask := listedAsk(t, s, todo.ID); ask == nil || ask["response"] != todobook.RespondExplainFirst {
 		t.Fatalf("the fixed-response round lost its existing projection: %v", ask)
 	}
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {

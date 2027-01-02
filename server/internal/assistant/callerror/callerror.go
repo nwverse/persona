@@ -1,11 +1,8 @@
 // Package callerror is what an error from a call to one of the user's machines, or to an app the hub runs, says about
-// what happened on the other side: whether the node marked the write as delivered, whether a node refused a profile
-// only Claude Code takes, and whether an app answered that it has no such method. Each reads the error alone, so the
-// root package and the components that ask the same question read them here instead of declaring a method for each
-// (#24453).
-//
-// The root's sendUnknown is not here: it reads two of the root's own error types, which the root's node-write path
-// constructs, so it stays the schedule's Host method until that path moves.
+// what happened on the other side: whether the node marked the write as delivered, whether a write or start outcome is
+// unknown (SendUnknown, StartResultUnknown), whether a node refused a profile only Claude Code takes, and whether an
+// app answered that it has no such method. Each reads the error alone, so the root package and the components that ask
+// the same question read them here instead of declaring a method for each (#24453).
 //
 // It computes from the error it is handed, so it is a library: it does nothing of its own for an application layer to
 // show (docs/server/architecture.md "Layers").
@@ -154,4 +151,10 @@ func Unsupported(err error) bool {
 		}
 	}
 	return false
+}
+
+// MayHaveTaken counts only a delivery the node itself marked as possible or confirmed.
+func MayHaveTaken(err error) bool {
+	d := Delivered(err)
+	return d == "unknown" || d == "yes"
 }

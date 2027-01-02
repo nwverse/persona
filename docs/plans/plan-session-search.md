@@ -35,7 +35,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
   claudes' `CLAUDE_CONFIG_DIR`, the hub's list), minus blocked directories and folders (`ClaudeDirs.Blocked`,
   `ClaudeDirs.CwdBlocked` in `server/internal/node/machineops/claude_dirs.go`).
 - **Codex and compatible CLIs**: `<home>/sessions/YYYY/MM/DD/rollout-*.jsonl` and `<home>/archived_sessions/`
-  (`codexPath` in `server/internal/node/codex.go`).
+  (`Identity.Path` in `server/internal/node/agentexec/codex/codexstart/codexterminal/paths.go`).
 - **Codex App**: the App deletes rollouts once a chat's history moves into its SQLite database (#3305). The node reads
   that database with the system `sqlite3`, read-only (`codexAppThreads`, `server/internal/node/codex_appdb.go`), and
   writes the history back as rollout lines in its own state directory (`codexAppHistoryPath`,
@@ -45,14 +45,14 @@ It also rules out writing a second indexer inside Persona. This plan answers how
   version (see "Coverage" below).
 - **One parser**: `transcript.File` (`server/internal/transcript/file.go`) reads a transcript incrementally, line by
   line. An item's `seq` is its line number (`ParseLine(seq, line, meta)` in `server/internal/transcript/transcript.go`),
-  and `History` changes when a file is replaced or rewritten. `n.file(id)` (`server/internal/node/transcript_files.go`)
+  and `History` changes when a file is replaced or rewritten. `n.file(id)` (`server/internal/node/transcriptindex/stream/files.go`)
   finds a transcript by id in the directories the node reads, not only among listed sessions, so an old session opens
   by `(machine, session_id)`.
 - **The list is a window**: offline Claude transcripts are listed for 7 days (`offlineWindow`,
-  `server/internal/node/sessions_offline.go`), Codex rollouts for 14 (`codexWindow`). Content search has to reach
+  `server/internal/node/offline_sources.go`), Codex rollouts for 14 (`codexWindow`). Content search has to reach
   further back than the list does.
 - **Incremental signals that exist**: `transcript.File.Changed` and `RefreshSpan`, `sessions.revs` (`revsChanged` in
-  `server/internal/node/sessions.go`), `session.watch`. A scan with no index needs none of them; mnemo keeps its own
+  `server/internal/node/resident/sessionlist/merge.go`), `session.watch`. A scan with no index needs none of them; mnemo keeps its own
   index current by syncing before each search (below).
 
 ### How a call reaches every computer
@@ -112,7 +112,7 @@ width and Chinese word boundaries do not matter (the rule `assistant_search` alr
 Never thinking, injected prompts or images.
 
 **Which sessions**: Agent sessions only, the ones the node would list as the user's, by one predicate shared with the
-listing so the two cannot drift (PR 2 lifts it out of `server/internal/node/sessions_offline.go` and the Codex
+listing so the two cannot drift (PR 2 lifts it out of `server/internal/node/offline_sources.go` and the Codex
 registry). Left out, by the rules the listing already uses:
 
 - assistant conversations, the health space and meeting rooms: `ownPersona.assistantProject` (this node's assistant
@@ -139,7 +139,7 @@ redacted or clipped, so a word past the cut is found and a credential that cross
 fails (the line changed since the page was read), the item gives no hit.
 
 **A continued Codex thread is one session.** A thread continued into a new rollout keeps its older segments as
-separate files (`rolloutSegments`, `server/internal/node/codex.go`; the list follows the newest). The scan takes a
+separate files (`rolloutSegments`, `server/internal/node/agentexec/codex/codexstart/codexterminal/paths.go`; the list follows the newest). The scan takes a
 thread's segments together, newest first, and the thread counts toward `limit` only once every segment has been
 searched; one the budget cut short is returned with what was found and `partial: true` on its row. `session.items`
 opens a thread at its newest file, so a hit in an older segment cannot land on its item today: it is returned with

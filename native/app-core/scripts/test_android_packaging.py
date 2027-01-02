@@ -28,12 +28,21 @@ class AndroidPackageReportTests(unittest.TestCase):
         # Match the packaged library and notices, not the dev/test feature union.
         for target in ('aarch64-linux-android', 'x86_64-linux-android'):
             command = ['cargo', 'tree', '--locked', '--offline', '-p', 'persona-core-ffi',
-                       '--target', target, '-e', 'normal,build', '--prefix', 'none',
+                       '--target', target, '-e', 'normal,build', '--prefix', 'none', '--format', '{p}|{f}',
                        '--no-default-features', '--features', 'release-android']
             tree = subprocess.check_output(command, cwd=ROOT / 'native/app-core', text=True, timeout=60)
             packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
             self.assertIn('persona-core', packages)
             self.assertNotIn('idna', packages, target)
+            self.assertNotIn('unicode-normalization', packages, target)
+            # Even a reader without new dependencies can add exception tables after its exports are removed.
+            for line in tree.splitlines():
+                if line.startswith('persona-core '):
+                    features = line.rsplit('|', 1)[1].removesuffix(' (*)').split(',')
+                    self.assertNotIn('meeting-echo', features, target)
+                    self.assertNotIn('status-replay', features, target)
+                    self.assertNotIn('snapshot-replay', features, target)
+                    self.assertNotIn('lookup-background-presets', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -125,7 +134,48 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectLookColors', 'persona_core_project_look_colors',
                                'Java_persona_core_rustcore_NativeBridge_projectNavigation', 'persona_core_project_navigation',
                                'Java_persona_core_rustcore_NativeBridge_projectUsageWindows', 'persona_core_project_usage_windows',
-                               'Java_persona_core_rustcore_NativeBridge_projectAgentNames', 'persona_core_project_agent_names'):
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentNames', 'persona_core_project_agent_names',
+                               'Java_persona_core_rustcore_NativeBridge_projectForward', 'persona_core_project_forward',
+                               'Java_persona_core_rustcore_NativeBridge_projectTimeRule', 'persona_core_project_time_rule',
+                               'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip',
+                               'Java_persona_core_rustcore_NativeBridge_projectRewindEdit', 'persona_core_project_rewind_edit',
+                               'Java_persona_core_rustcore_NativeBridge_projectGraphLayout', 'persona_core_project_graph_layout',
+                               'Java_persona_core_rustcore_NativeBridge_projectMinutesWait', 'persona_core_project_minutes_wait',
+                               'Java_persona_core_rustcore_NativeBridge_projectPromptCache', 'persona_core_project_prompt_cache',
+                               'Java_persona_core_rustcore_NativeBridge_projectSessionInfo', 'persona_core_project_session_info',
+                               'Java_persona_core_rustcore_NativeBridge_projectProviderImportLink', 'persona_core_project_provider_import_link',
+                               'Java_persona_core_rustcore_NativeBridge_projectInboxSources', 'persona_core_project_inbox_sources',
+                               'Java_persona_core_rustcore_NativeBridge_projectBotSessions', 'persona_core_project_bot_sessions',
+                               'Java_persona_core_rustcore_NativeBridge_projectPassedUpCards', 'persona_core_project_passed_up_cards',
+                               'Java_persona_core_rustcore_NativeBridge_projectChatExport', 'persona_core_project_chat_export',
+                               'Java_persona_core_rustcore_NativeBridge_projectDueGroups', 'persona_core_project_due_groups',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttentionDecay', 'persona_core_project_attention_decay',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenInput', 'persona_core_project_screen_input',
+                               'Java_persona_core_rustcore_NativeBridge_projectApprovalPolicy', 'persona_core_project_approval_policy',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenLink', 'persona_core_project_screen_link',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenVideo', 'persona_core_project_screen_video',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierLadder', 'persona_core_project_screen_tier_ladder',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierSignals', 'persona_core_project_screen_tier_signals',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierPolicy', 'persona_core_project_screen_tier_policy',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoWrites', 'persona_core_project_todo_writes',
+                               'Java_persona_core_rustcore_NativeBridge_projectComments', 'persona_core_project_comments',
+                               'Java_persona_core_rustcore_NativeBridge_projectMapTiles', 'persona_core_project_map_tiles',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho', 'persona_core_project_meeting_echo',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems',
+                               'persona_core_project_meeting_transcription_problems',
+                               'Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix', 'persona_core_project_capability_matrix',
+                               'Java_persona_core_rustcore_NativeBridge_projectSpeakersAlign', 'persona_core_project_speakers_align',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentHighlights', 'persona_core_project_agent_highlights',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoPush', 'persona_core_project_todo_push',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectPeopleLookupBounds', 'persona_core_project_people_lookup_bounds',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectMainChatBackground', 'persona_core_project_main_chat_background',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectOnboardPresets', 'persona_core_project_onboard_presets',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
+                               'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertEqual(result.returncode, 1, (lib.parent.name, symbol, result.stderr))

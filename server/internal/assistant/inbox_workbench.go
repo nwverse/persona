@@ -5,15 +5,38 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	inboxworkbench "github.com/nwverse/persona/server/internal/assistant/inbox/workbench"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// The Inbox as the Lark workbench reads it (the lark module's workbench.go): the open list and one item a card's button names.
+// workbenchHost supplies fresh visibility and the task projections to inbox/workbench.
+type workbenchHost struct {
+	platform.Base
+	s *Service
+}
 
-// workbenchInbox returns the open non-noise Inbox in workbench order and, when projectLimit != 0,
-// single-batch projects read-time task status lines for the first projectLimit eligible items (<0: all).
+func (h workbenchHost) FreshConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.inboxConfigFresh(ctx)
+}
+func (h workbenchHost) Providers(cfg *assistantwire.InboxVisibilityConfig) map[string]bool {
+	return h.s.inboxAccess().Providers(cfg)
+}
+func (h workbenchHost) Language(ctx context.Context) i18n.Lang { return h.s.botLang(ctx) }
+func (h workbenchHost) TodoLinkReader() func(context.Context, []string) ([]db.InboxTodoLink, error) {
+	return h.s.inboxTodoLinkReader()
+}
+func (h workbenchHost) TodoSummaries(ctx context.Context, ids, backlinks map[string]bool) (inboxview.TaskBatch, error) {
+	return h.s.inboxTodoSummaries(ctx, ids, backlinks)
+}
+
+var _ inboxworkbench.Host = workbenchHost{}
+
+// workbenchInbox returns the open non-noise Inbox in workbench order and, when projectLimit != 0, single-batch projects
+// read-time task status lines for the first projectLimit eligible items (<0: all).
 func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
 	if !s.inbox.Loaded() && s.inboxDB() != nil {
 		if err := s.inboxReady(ctx); err != nil {
@@ -21,45 +44,7 @@ func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLim
 			return nil
 		}
 	}
-	var out []assistantwire.WorkbenchItem
-	for _, it := range s.inboxList(true) {
-		if it.DoneAt == nil && it.Tier != TierNoise {
-			out = append(out, workbenchItemOf(it))
-		}
-	}
-	inboxview.SortWorkbenchItems(out)
-	limit := inboxview.WorkbenchProjectLimit(len(out), projectLimit)
-	if limit == 0 {
-		return out
-	}
-	fullCfg, err := s.inboxConfigFresh(ctx)
-	if err != nil {
-		s.logf("inbox: workbench visibility settings: %v", err)
-		return out
-	}
-	visCfg := fullCfg.Visibility
-	providerAllowed := s.inboxAccess().Providers(visCfg)
-	var ids []string
-	var hints inboxview.Hints
-	for i := range limit {
-		ids = append(ids, out[i].ID)
-	}
-	readable := s.inbox.ReadableCopies(ids, visCfg, providerAllowed)
-	ids = ids[:0]
-	for i := range readable {
-		ids = append(ids, readable[i].ID)
-		hints.Capture(readable[i].ID, readable[i].Viewed())
-	}
-	if len(ids) == 0 {
-		return out
-	}
-	if lang == "" {
-		lang = s.botLang(ctx)
-	}
-	if err := inboxview.ProjectWorkbenchStatusLines(ctx, lang, out[:limit], ids, hints, s.inboxTodoLinkReader(), inboxview.BindingsReader(s.store()), s.inboxTodoSummaries); err != nil {
-		s.logf("inbox: workbench task status projection: %v", err)
-	}
-	return out
+	return inboxworkbench.New(s.inbox.Book, workbenchHost{Base: s, s: s}).Project(ctx, lang, projectLimit, s.inboxList(true))
 }
 
 // workbenchItem is the item a card's button names, as listed, while it is open or done within ledger.KeepDone (the list
@@ -77,18 +62,6 @@ func (s *Service) draftWorkbenchReply(ctx context.Context, id, instruction strin
 		hook()
 	}
 	live, liveOK := s.workbenchItem(id)
-	if publishedVersion > 0 && err == nil {
-		// Render only the exact text/version pair created by this generation. A replacement installed before this
-		// reload must never lend its newer version to the older generated text.
-		g := record.CurrentSuggestion(&live)
-		if !liveOK || g == nil || g.Kind != record.SuggestReply || g.Version != publishedVersion || g.Text != text {
-			err = record.ErrSuggestionStale
-		}
-	}
-	cardItem := workbenchItemOf(live)
-	if liveOK && publishedVersion == 0 && err == nil {
-		// A transient result has no publication version and must not borrow a mirror installed while it generated.
-		cardItem.ReplyVersion = 0
-	}
+	cardItem, err := inboxworkbench.DraftCard(live, liveOK, text, publishedVersion, err)
 	return cardItem, text, err
 }

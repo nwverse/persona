@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 func CheckBatching(t *testing.T, fixture Fixture, messages <-chan []byte) {
@@ -243,7 +243,7 @@ func CheckEcho(t *testing.T, fixture Fixture, labelsFor func(string) map[string]
 	}
 }
 
-func CheckByteBudget(t *testing.T, fixture Fixture, snapshot db.ReviewSnapshot, comment db.ReviewComment) {
+func CheckByteBudget(t *testing.T, fixture Fixture, snapshot reviewstore.ReviewSnapshot, comment reviewstore.ReviewComment) {
 	mem := fixture.Store
 
 	// Long multibyte comments + title that would exceed notifyPayloadMost if only clipped by runes.
@@ -266,7 +266,7 @@ func CheckByteBudget(t *testing.T, fixture Fixture, snapshot db.ReviewSnapshot, 
 			t.Fatal(err)
 		}
 	}
-	if _, err := mem.CreateReviewComment(context.Background(), db.ReviewComment{
+	if _, err := mem.CreateReviewComment(context.Background(), reviewstore.ReviewComment{
 		ID:         "ok-c-1",
 		SnapshotID: s2,
 		SectionKey: "sec-1",
@@ -314,7 +314,7 @@ func CheckByteBudget(t *testing.T, fixture Fixture, snapshot db.ReviewSnapshot, 
 		"markdown":  "# Intro",
 		"confirmed": true,
 	})
-	if _, err := mem.CreateReviewComment(context.Background(), db.ReviewComment{
+	if _, err := mem.CreateReviewComment(context.Background(), reviewstore.ReviewComment{
 		ID:         "bad-c",
 		SnapshotID: longBadID,
 		SectionKey: "sec-1",
@@ -326,7 +326,7 @@ func CheckByteBudget(t *testing.T, fixture Fixture, snapshot db.ReviewSnapshot, 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mem.CreateReviewComment(context.Background(), db.ReviewComment{
+	if _, err := mem.CreateReviewComment(context.Background(), reviewstore.ReviewComment{
 		ID:         "good-c",
 		SnapshotID: sGood,
 		SectionKey: "sec-1",

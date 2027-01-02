@@ -16,6 +16,8 @@ android {
 dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:designsystem"))
     implementation(platform(libs.compose.bom))
     implementation(project(":core:navigation"))

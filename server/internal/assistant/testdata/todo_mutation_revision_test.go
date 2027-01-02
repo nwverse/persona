@@ -45,7 +45,7 @@ func TestTodoMutationStateRevisionStoreless(t *testing.T) {
 	t.Run("restoreTodo advances StateRevision and preserves UpdatedAt", func(t *testing.T) {
 		e := newTodoEnv(t, nil)
 		created := e.create("Restore revision task")
-		before, ok := e.s.todoNow(created.ID)
+		before, ok := e.s.book().Now(created.ID)
 		if !ok {
 			t.Fatal("todo missing")
 		}
@@ -131,7 +131,7 @@ func TestTodoMutationStateRevisionStoreless(t *testing.T) {
 		if row.StateRevision != rev0+1 {
 			t.Fatalf("reviewDoneTodoLocked StateRevision = %d, want %d", row.StateRevision, rev0+1)
 		}
-		cur, ok := e.s.todoNow(created.ID)
+		cur, ok := e.s.book().Now(created.ID)
 		if !ok || cur.StateRevision != rev0+1 {
 			t.Fatalf("in-memory StateRevision = %d, want %d (ok=%v)", cur.StateRevision, rev0+1, ok)
 		}
@@ -142,7 +142,7 @@ func TestTodoMutationStateRevisionStoreless(t *testing.T) {
 	t.Run("storeless task_review accepted advances StateRevision and rejects stale CAS", func(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
 		waitsForReview(t, s, f, todo.ID, "finished the task")
-		before, ok := s.todoNow(todo.ID)
+		before, ok := s.book().Now(todo.ID)
 		if !ok {
 			t.Fatal("todo missing")
 		}
@@ -152,7 +152,7 @@ func TestTodoMutationStateRevisionStoreless(t *testing.T) {
 			"verdict": todobook.ReviewAccepted,
 			"reason":  "All checks passed",
 		})
-		after, ok := s.todoNow(todo.ID)
+		after, ok := s.book().Now(todo.ID)
 		if !ok || after.DoneAt == nil {
 			t.Fatalf("todo not closed after accepted review: %+v", after)
 		}
@@ -313,13 +313,13 @@ func TestTodoMutationStateRevisionRapid(t *testing.T) {
 					rt.Fatalf("step %d reviewDoneTodoLocked rev=%d, want %d", step, row.StateRevision, modelRev)
 				}
 			case 7: // check snapshot consistency
-				cur, ok := e.s.todoNow(id)
+				cur, ok := e.s.book().Now(id)
 				if !ok || cur.StateRevision != modelRev {
 					rt.Fatalf("step %d snapshot rev=%d, want %d (ok=%v)", step, cur.StateRevision, modelRev, ok)
 				}
 			}
 			// Verify JSON wire field carries the exact revision.
-			cur, ok := e.s.todoNow(id)
+			cur, ok := e.s.book().Now(id)
 			if !ok {
 				rt.Fatalf("step %d todo disappeared", step)
 			}

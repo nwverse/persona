@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +54,7 @@ func TestCompactLivenessUnlistedClaudeWithItsBox(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "s1.jsonl")
 		st := statFile(t, p, "")
 		n.localTranscripts.Paths().SetNow("s1", p)
-		n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{p: {mtime: st.ModTime(), claudeTurn: true, turnClosed: true}})
+		n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{p: metadata.FromTail(transcripttail.QuickMeta{Mtime: st.ModTime(), ClaudeTurn: true, TurnClosed: true})})
 		deleteLiveAgent(n, "s1")
 		if got := compactliveness.NewTracker(1).Observe(n.compactLivenessObservation(t.Context(), "s1", "w1:p1", false)); got != gone {
 			t.Errorf("gone on %q = %t, want %t", screen, got, gone)
@@ -150,7 +152,7 @@ func TestSendAfterTurnReleasesInputDuringRetryWait(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "s1.jsonl")
 		st := statFile(t, p, "")
 		n.localTranscripts.Paths().SetNow("s1", p)
-		n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{p: {mtime: st.ModTime(), contextTokens: 99000, contextWindow: 100000}})
+		n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{p: metadata.FromTail(transcripttail.QuickMeta{Mtime: st.ModTime(), ContextTokens: 99000, ContextWindow: 100000})})
 		done := make(chan time.Time, 1)
 		go func() { n.sendAfterTurn("s1", "held", nil, inputwire.SendOptions{}); done <- time.Now() }()
 		synctest.Wait() // The attempt owns input while waiting for the composer.

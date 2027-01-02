@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"maps"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -201,7 +204,10 @@ func (s *Service) stopReporting(ctx context.Context, sid, by string) (stopResult
 		}
 		res.Conversation = true
 	}
-	tasks := s.todosOf(ctx, sid)
+	var tasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		tasks = s.book().ConversationHistory(ctx, sid)
+	}
 	if n := s.dropSupervisionFor(tasks); n > 0 {
 		s.publish(ctx)
 	}
@@ -240,7 +246,7 @@ func (s *Service) stopReporting(ctx context.Context, sid, by string) (stopResult
 // dropSupervisionFor removes gathered and queued supervision of tasks whose reporting conversation was stopped.
 // Other tasks in a mixed queued digest are gathered again, so silencing one reporter cannot drop their notices (#5732).
 // The persisted relay queue is inspected too: supervise.queued is memory only and does not survive a restart.
-func (s *Service) dropSupervisionFor(tasks []Todo) int {
+func (s *Service) dropSupervisionFor(tasks []todobook.Todo) int {
 	ids := map[string]bool{}
 	for _, t := range tasks {
 		ids[t.ID] = true
@@ -248,7 +254,10 @@ func (s *Service) dropSupervisionFor(tasks []Todo) int {
 	if len(ids) == 0 {
 		return 0
 	}
-	known := s.todosOf(context.Background(), "*")
+	var known []todobook.Todo
+	if s.ensureTodosLoaded(context.Background()) == nil {
+		known = s.book().ConversationHistory(context.Background(), "*")
+	}
 	b := &s.supervise
 	dropped := 0
 	var regather []supervisequeue.Signal
@@ -299,7 +308,7 @@ func (s *Service) dropSupervisionFor(tasks []Todo) int {
 // their signals for a caller that needs to replay them elsewhere. Structured signals preserve the exact rest of a mixed
 // digest. For an older message, other todo ids found in its text are turned into fresh unjudged signals rather than
 // silently losing their notification.
-func (s *Service) dropQueuedSupervisionTasks(conversation string, ids map[string]bool, known []Todo) (int, []supervisequeue.Signal) {
+func (s *Service) dropQueuedSupervisionTasks(conversation string, ids map[string]bool, known []todobook.Todo) (int, []supervisequeue.Signal) {
 	n, taken, regather := s.relays.DropTaskSignals(context.Background(), conversation, ids, todoIDsOf(known))
 	if n == 0 && len(taken) == 0 {
 		return n, taken
@@ -312,7 +321,7 @@ func (s *Service) dropQueuedSupervisionTasks(conversation string, ids map[string
 	return n, taken
 }
 
-func todoIDsOf(list []Todo) []string {
+func todoIDsOf(list []todobook.Todo) []string {
 	ids := make([]string, len(list))
 	for i, t := range list {
 		ids[i] = t.ID

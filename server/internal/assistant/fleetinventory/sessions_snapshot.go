@@ -48,6 +48,18 @@ func FleetSessionsVersion(devs SessionListSource) uint64 {
 	return 0
 }
 
+// MachineSessionsVersion follows the same explicit opt-in as FleetSessionsVersion.
+// Fleet-only sources still invalidate conservatively on any change.
+func MachineSessionsVersion(devs SessionListSource, machine string) uint64 {
+	if real, ok := devs.(*devices.Devices); ok {
+		return real.MachineSessionsVersion(machine)
+	}
+	if v, ok := devs.(interface{ AtomicMachineSessionsVersion(string) uint64 }); ok {
+		return v.AtomicMachineSessionsVersion(machine)
+	}
+	return FleetSessionsVersion(devs)
+}
+
 // DeviceSessionsComplete reports whether machine exists in devs and its current
 // session list snapshot is complete enough to prune absent state marks, without
 // cloning machine's session slice when devs is a concrete *devices.Devices.

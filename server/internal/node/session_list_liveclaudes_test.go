@@ -42,7 +42,7 @@ func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 	t.Cleanup(func() { processArgv = oldArgv })
 
 	before := n.liveClaudeScans.Load()
-	rows := n.sessionList(context.Background(), false)
+	rows := n.listing().List(context.Background(), false)
 	scans := n.liveClaudeScans.Load() - before
 	if scans != 1 {
 		t.Fatalf("liveClaudes scanned %d times in one sessionList pass, want 1", scans)

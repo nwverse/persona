@@ -1,16 +1,16 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -21,10 +21,10 @@ var codexNativeQueueCache codexcache.NativeCache
 
 // codexNativeQueueItemsIn is what waits in the queue of home for each thread, its texts and our message ids, cached by the
 // DB and WAL stamps.
-func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]string, clientIDs map[string][]string, internal map[string]int, hasDB bool, err error) {
+func codexNativeQueueItemsIn(home string, pass *sessionlist.Files) (texts map[string][]string, clientIDs map[string][]string, internal map[string]int, hasDB bool, err error) {
 	var db string
 	if pass != nil {
-		if names, err := pass.dirNames(home); err == nil {
+		if names, err := pass.DirNames(home); err == nil {
 			db = codexcache.PickLatestCodexQueueDB(home, names)
 		}
 	} else {
@@ -48,7 +48,7 @@ func (n *Node) markCodexQueuedConsumed(sessionID, clientID string) {
 	now := time.Now()
 	n.codexWithdrawals.MarkConsumed(sessionID, clientID, now)
 	if rec, changed, matchedLine := n.echoes.MarkQueuedStatus(sessionID, clientID, true, now); changed && !matchedLine {
-		n.notifyEcho(rec)
+		n.messages().Notify(rec)
 		n.notifySessionsSoon()
 	}
 }
@@ -76,7 +76,7 @@ func (n *Node) markCodexQueuedWithdrawn(sessionID, clientID string, commit func(
 		return false
 	}
 	if marked {
-		n.notifyEcho(rec)
+		n.messages().Notify(rec)
 	}
 	changed := commit != nil || n.codexWithdrawals.MarkWithdrawn(sessionID, clientID, now) || marked
 	if changed {
@@ -110,11 +110,11 @@ func (n *Node) codexQueuedInTranscript(sessionID, clientID string) (inTranscript
 	if seen, withdrawn := noted(); seen || withdrawn {
 		return seen, withdrawn, true
 	}
-	f, err := n.file(sessionID)
-	if err != nil || n.refresh(sessionID, f) != nil {
+	f, err := n.files().Open(sessionID)
+	if err != nil || n.output().Refresh(sessionID, f) != nil {
 		return false, false, false
 	}
-	n.echoed(sessionID, f, nil)
+	n.messages().Tag(sessionID, f, nil)
 	if seen, withdrawn := noted(); seen || withdrawn {
 		return seen, withdrawn, true
 	}

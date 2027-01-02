@@ -30,7 +30,7 @@ type rulebookReadArgs struct {
 }
 
 func (s *Component) ToolRead(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (string, error) {
-	if !s.host.OwnerReader(ctx, machine, session) {
+	if !s.ownerReader(ctx, machine, session) {
 		return "", errors.New("rulebooks are only available in the owner's assistant conversations")
 	}
 	var a rulebookReadArgs
@@ -40,8 +40,14 @@ func (s *Component) ToolRead(ctx context.Context, machine, session string, args 
 	if !slices.Contains([]string{"", "markdown", "entries"}, a.Format) {
 		return "", errors.New("format is markdown or entries")
 	}
-	personal := machine != "" && machine == s.host.OwnMachine(ctx)
-	books := s.LoadRulebooks(ctx)
+	snap := s.host.Settings(ctx)
+	personal := machine != "" && machine == snap.ownMachine
+	var books []assistantwire.RulebookConfig
+	if s.storeInstalled() {
+		books = filterValidRulebooks(snap.rulebooks)
+	} else {
+		books = []assistantwire.RulebookConfig{}
+	}
 	if a.EntryID != "" {
 		return s.rulebookEntryRead(ctx, books, strings.TrimSpace(a.EntryID), personal)
 	}

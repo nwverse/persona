@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -21,15 +23,15 @@ func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
 	now := time.Now()
 	writeRollout(t, n.home, remoteRaw, "/project", now, now.Add(-time.Hour))
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home) // the default home, as the node spells it
-	original := rolloutPath(home, remoteRaw)
+	original := codexhistory.RolloutPath(home, remoteRaw)
 	old, err := os.ReadFile(original)
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := strings.TrimSuffix(original, ".jsonl") + "_" + continuationSegment + ".jsonl"
 	body := continuationFixture(t, path, remoteRaw, "")
-	expireRollouts(home, true)
-	if got := rollouts(home); len(got) != 1 || got[0].id != remoteRaw || got[0].path != path {
+	codexhistory.Expire(home, true)
+	if got := codexhistory.Rollouts(home); len(got) != 1 || got[0].ID != remoteRaw || got[0].Path != path {
 		t.Fatalf("continuation inventory: %+v", got)
 	}
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
@@ -103,23 +105,23 @@ func TestCodexContinuationWaitsForHeaderAndKeepsRealSubagents(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := rollouts(home); len(got) != 0 {
+	if got := codexhistory.Rollouts(home); len(got) != 0 {
 		t.Fatalf("incomplete continuation advertised: %+v", got)
 	}
 	continuationFixture(t, path, remoteRaw, "")
-	expireRollouts(home, false)
-	if got := rollouts(home); len(got) != 1 || got[0].id != remoteRaw {
+	codexhistory.Expire(home, false)
+	if got := codexhistory.Rollouts(home); len(got) != 1 || got[0].ID != remoteRaw {
 		t.Fatalf("completed metadata was not retried: %+v", got)
 	}
 	child := filepath.Join(dir, "rollout-child-"+remoteRaw+"_"+remoteOther+".jsonl")
 	continuationFixture(t, child, remoteOther, remoteRaw)
-	expireRollouts(home, false)
-	got := rollouts(home)
+	codexhistory.Expire(home, false)
+	got := codexhistory.Rollouts(home)
 	if len(got) != 2 {
 		t.Fatalf("real subagent collapsed: %+v", got)
 	}
 	for _, r := range got {
-		if r.id == remoteOther && (!r.sub || r.root != remoteRaw) {
+		if r.ID == remoteOther && (!r.Sub || r.Root != remoteRaw) {
 			t.Fatalf("subagent metadata lost: %+v", r)
 		}
 	}
@@ -132,7 +134,7 @@ func TestOldCodexContinuationLookup(t *testing.T) {
 		old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 		writeRollout(t, base, remoteRaw, "/project", old, old)
 		home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home) // as the node spells it
-		original := rolloutPath(home, remoteRaw)
+		original := codexhistory.RolloutPath(home, remoteRaw)
 		path := strings.TrimSuffix(original, ".jsonl") + "_" + continuationSegment + ".jsonl"
 		if archived {
 			path = filepath.Join(home, "archived_sessions", filepath.Base(path))
@@ -148,13 +150,13 @@ func TestOldCodexContinuationLookup(t *testing.T) {
 			active := filepath.Join(filepath.Dir(original), "rollout-active-"+remoteRaw+"_"+remoteOther+".jsonl")
 			continuationFixture(t, active, remoteOther, remoteRaw)
 		}
-		expireRollouts(home, true)
+		codexhistory.Expire(home, true)
 		n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 		id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
 		if got := n.oldCodexTranscriptIn(id, nil); got != path {
 			t.Fatalf("old continuation lookup: %q, want %q", got, path)
 		}
-		if got := rolloutPath(home, remoteRaw); got != path {
+		if got := codexhistory.RolloutPath(home, remoteRaw); got != path {
 			t.Fatalf("raw continuation lookup: %q, want %q", got, path)
 		}
 	}

@@ -88,7 +88,7 @@ func (n *Node) checkRetireRuntimeIdle(ctx context.Context, id string) error {
 	if err := n.stops().CheckAutomaticStop(ctx, id); err != nil {
 		return err
 	}
-	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if n.sessionLaunch.Starting(id) {
 		return sessionexec.Refusal(termflow.NotRetirable, "still starting", nil)
 	}
 	if n.flow.Asks().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) {

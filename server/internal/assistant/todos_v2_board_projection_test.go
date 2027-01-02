@@ -48,19 +48,19 @@ func requireBoardStatusGroup(t *testing.T, board *assistantwire.TodoBoardProject
 func TestTodosV2BoardProjectionSeparatesStatusFromAttention(t *testing.T) {
 	at := time.Now()
 	items := []listedTodo{
-		{Todo: Todo{ID: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
-		{Todo: Todo{ID: "step", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
-		{Todo: Todo{ID: "todo_od_independent", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
-		{Todo: Todo{ID: "quiet", Quiet: true}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
-		{Todo: Todo{ID: "deferred"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionCanWait, CanWait: true}},
-		{Todo: Todo{ID: "plain", PartOf: "cancelled"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo}},
-		{Todo: Todo{ID: "someday"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseSomeday, Section: assistantwire.TodoListSectionSomeday}},
-		{Todo: Todo{ID: "cancelled", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone, Reason: assistantwire.TodoReasonCanceled}},
-		{Todo: Todo{ID: "fresh-cancellation", DoneAt: &at, CancelledAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished, Reason: assistantwire.TodoReasonClosedUnseen}},
-		{Todo: Todo{ID: "done", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone}},
-		{Todo: Todo{ID: "review", Supervision: &Supervision{State: todobook.ReviewPending}}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking, Section: assistantwire.TodoListSectionWorking}},
-		{Todo: Todo{ID: "working"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking, Section: assistantwire.TodoListSectionWorking}},
-		{Todo: Todo{ID: "waiting"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWaiting, Section: assistantwire.TodoListSectionWaiting}},
+		{Todo: todobook.Todo{ID: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: todobook.Todo{ID: "step", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: todobook.Todo{ID: "todo_od_independent", PartOf: "parent"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: todobook.Todo{ID: "quiet", Quiet: true}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou}},
+		{Todo: todobook.Todo{ID: "deferred"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionCanWait, CanWait: true}},
+		{Todo: todobook.Todo{ID: "plain", PartOf: "cancelled"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo}},
+		{Todo: todobook.Todo{ID: "someday"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseSomeday, Section: assistantwire.TodoListSectionSomeday}},
+		{Todo: todobook.Todo{ID: "cancelled", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone, Reason: assistantwire.TodoReasonCanceled}},
+		{Todo: todobook.Todo{ID: "fresh-cancellation", DoneAt: &at, CancelledAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished, Reason: assistantwire.TodoReasonClosedUnseen}},
+		{Todo: todobook.Todo{ID: "done", DoneAt: &at}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone}},
+		{Todo: todobook.Todo{ID: "review", Supervision: &todobook.Supervision{State: todobook.ReviewPending}}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking, Section: assistantwire.TodoListSectionWorking}},
+		{Todo: todobook.Todo{ID: "working"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking, Section: assistantwire.TodoListSectionWorking}},
+		{Todo: todobook.Todo{ID: "waiting"}, View: &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWaiting, Section: assistantwire.TodoListSectionWaiting}},
 	}
 	board := buildTodoBoardProjection(items, nil)
 	wantCounts := assistantwire.TodoBoardCounts{NeedsYou: 2, CanWait: 1, InProgress: 1, PendingReview: 1, Waiting: 1, Todo: 1, Someday: 1, Done: 1, Cancelled: 2, OpenTotal: 8}
@@ -129,9 +129,7 @@ func TestTodosV2BoardProjectionHTTPWithSavedOptOut(t *testing.T) {
 		}
 
 		// Mark childBlocked with a failed start so it surfaces to Needs you.
-		s.todos.mu.Lock()
-		s.todos.todos[childBlocked.ID].StartError = "agent failed to launch"
-		s.todos.mu.Unlock()
+		bookEditRow(s, childBlocked.ID, func(t *todobook.Todo) { t.StartError = "agent failed to launch" })
 
 		onResp := doTodoHTTP(s, http.MethodGet, "/api/v1/todos", "")
 		if onResp.Code != http.StatusOK {
@@ -157,7 +155,7 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	base := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	list := []listedTodo{
 		{
-			Todo: Todo{ID: "open_pr_repo", Title: "Bound open PR", CreatedAt: base},
+			Todo: todobook.Todo{ID: "open_pr_repo", Title: "Bound open PR", CreatedAt: base},
 			RepoGate: &assistantwire.RepoGate{
 				State: repoGateBlockedConflict, TargetCount: 1, BlockingRepo: "org/app",
 				BlockingPr: "https://github.com/org/app/pull/12",
@@ -165,7 +163,7 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 			},
 		},
 		{
-			Todo: Todo{ID: "draft_pr_repo", Title: "Bound draft PR", CreatedAt: base},
+			Todo: todobook.Todo{ID: "draft_pr_repo", Title: "Bound draft PR", CreatedAt: base},
 			RepoGate: &assistantwire.RepoGate{
 				State: repoGateAwaitingReview, TargetCount: 1, BlockingRepo: "org/app",
 				BlockingPr: "https://github.com/org/app/pull/13",
@@ -173,13 +171,13 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 			},
 		},
 		{
-			Todo: Todo{ID: "ref_only_repo", Title: "Reference repo", CreatedAt: base},
+			Todo: todobook.Todo{ID: "ref_only_repo", Title: "Reference repo", CreatedAt: base},
 			RepoGate: &assistantwire.RepoGate{
 				State: repoGateReferenceOnly, ReferenceCount: 1, Reason: "reference_only",
 			},
 		},
 		{
-			Todo:     Todo{ID: "bound_placeholder", Title: "Future phase", CreatedAt: base},
+			Todo:     todobook.Todo{ID: "bound_placeholder", Title: "Future phase", CreatedAt: base},
 			RepoGate: &assistantwire.RepoGate{State: repoGateMissingPR, TargetCount: 1, Reason: "missing_pr"},
 		},
 	}
@@ -252,7 +250,7 @@ func TestTodosV2BoardFilesUnseenDeliveriesUnderDone(t *testing.T) {
 	views := make([]assistantwire.TodoSummary, len(facts))
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		views[i] = v
-		items[i] = listedTodo{Todo: Todo{ID: facts[i].ID, CreatedAt: facts[i].CreatedAt}, View: &views[i], stateSection: section}
+		items[i] = listedTodo{Todo: todobook.Todo{ID: facts[i].ID, CreatedAt: facts[i].CreatedAt}, View: &views[i], stateSection: section}
 	})
 	if views[0].Section != assistantwire.TodoListSectionJustFinished || views[1].Section != assistantwire.TodoListSectionDone {
 		t.Fatalf("deliveries = %+v / %+v, want just_finished in the first day, then done", views[0], views[1])
@@ -273,9 +271,9 @@ func TestTodoProjectionGateAndBlockersGolden(t *testing.T) {
 	gate := &assistantwire.RepoGate{State: repoGateBlockedCI, TargetCount: 1, BlockingRepo: "example/app", BlockingPr: url}
 	blocker := assistantwire.TodoActiveBlocker{TargetRef: "todo_base", TargetTitle: "Prerequisite", TargetStatus: assistantwire.TodoBlockerTargetStatusOpen}
 	rows := []listedTodo{
-		{Todo: Todo{ID: "todo_b", CreatedAt: now}, RepoGate: gate, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
-		{Todo: Todo{ID: "todo_a", CreatedAt: now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
-		{Todo: Todo{ID: "todo_closed", CreatedAt: now, DoneAt: &now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+		{Todo: todobook.Todo{ID: "todo_b", CreatedAt: now}, RepoGate: gate, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+		{Todo: todobook.Todo{ID: "todo_a", CreatedAt: now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+		{Todo: todobook.Todo{ID: "todo_closed", CreatedAt: now, DoneAt: &now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
 	}
 	facts := make([]projection.Facts, len(rows))
 	for index, row := range rows {
@@ -299,7 +297,7 @@ func TestTodoProjectionGateAndBlockersGolden(t *testing.T) {
 func TestTodoProjectionExternalActivityGolden(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	created := now.Add(-time.Hour)
-	row := listedTodo{Todo: Todo{ID: "todo_work", CreatedAt: created, UpdatedAt: created, Quiet: true,
+	row := listedTodo{Todo: todobook.Todo{ID: "todo_work", CreatedAt: created, UpdatedAt: created, Quiet: true,
 		ExternalRun: &assistantwire.TodoExternalRun{Source: "workflow", RunID: "run-1", Status: assistantwire.TodoExternalRunStatusWaiting, UpdatedAt: now}}}
 	facts := projectionFacts(row, nil, time.UTC)
 	applyTodoProjectionSettings(&facts, Settings{TodosV2: new(false)})
@@ -324,12 +322,12 @@ func TestTodoProjectionExternalActivityGolden(t *testing.T) {
 func TestTodoProjectionReviewVerdictGolden(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	accepted := now.Add(-time.Hour)
-	ledger := &Supervision{State: todobook.ReviewAccepted, Reviews: []TaskReview{{At: accepted, Verdict: todobook.ReviewAccepted}}}
-	row := Todo{ID: "todo_reopened", CreatedAt: accepted, UpdatedAt: now, ReopenedAt: &now, Supervision: ledger}
+	ledger := &todobook.Supervision{State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{{At: accepted, Verdict: todobook.ReviewAccepted}}}
+	row := todobook.Todo{ID: "todo_reopened", CreatedAt: accepted, UpdatedAt: now, ReopenedAt: &now, Supervision: ledger}
 	if got := snapshotDoneRule(row, nil, nil, nil, now, time.UTC); got != ruleAccepted {
 		t.Fatalf("reopened acceptance: %s", got)
 	}
-	ledger.Reviews = append(ledger.Reviews, TaskReview{At: now, Verdict: todobook.ReviewRework})
+	ledger.Reviews = append(ledger.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewRework})
 	if got := snapshotDoneRule(row, nil, nil, nil, now, time.UTC); got != ruleRest {
 		t.Fatalf("newer rework verdict: %s", got)
 	}

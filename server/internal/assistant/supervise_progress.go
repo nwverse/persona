@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -75,7 +76,7 @@ func (s *Service) observeProgress(c proto.Session, now time.Time) {
 // observeProgressForTask binds the task's post-PR context before observing its session's new activity. The
 // supervision prepare pass must use this, not observeProgress, when the same session may be shared by more than one
 // task.
-func (s *Service) observeProgressForTask(t Todo, c proto.Session, now time.Time) {
+func (s *Service) observeProgressForTask(t todobook.Todo, c proto.Session, now time.Time) {
 	if c.SessionID == "" || c.Assistant {
 		return
 	}
@@ -152,7 +153,7 @@ func noProgressKey(session string, since time.Time) string {
 }
 
 // noProgressSignal: c, an agent of supervised task t, works but has only waited since its last progress.
-func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supervisequeue.Signal, bool) {
+func (s *Service) noProgressSignal(t todobook.Todo, c proto.Session, now time.Time) (supervisequeue.Signal, bool) {
 	if t.Supervision == nil || c.Assistant || c.State != proto.StateWorking {
 		return supervisequeue.Signal{}, false
 	}
@@ -180,7 +181,7 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 }
 
 // openDeliveryPR reports whether t has a delivery PR whose current state is open or not yet known.
-func openDeliveryPR(t Todo) bool {
+func openDeliveryPR(t todobook.Todo) bool {
 	if t.PRURL == "" {
 		return false
 	}

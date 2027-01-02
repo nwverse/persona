@@ -2,7 +2,7 @@
 
 Whether the apps offer **Translate** under a reply (#21695). The node reads the language a reply is written in off its
 words (`server/internal/textlang` `Of`) and sets it as the item's `text_lang` on every path to the hub, which forwards
-it to the apps (`server/internal/node/text_lang.go`); the apps only compare it with their interface language (the web's
+it to the apps (`server/internal/node/transcriptindex/stream/language.go`); the apps only compare it with their interface language (the web's
 `web/src/lib/reply-translation.ts` `offersTranslation`, the iPhone's `ReplyLanguage.offersTranslation`). All of them read
 these cases. All data is made up.
 

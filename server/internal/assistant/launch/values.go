@@ -796,7 +796,7 @@ type Capability struct{ capability uint8 }
 // CapabilityReadonly permits reading files, searching, networked reads, and reporting to parent.
 func CapabilityReadonly() Capability { return Capability{capability: 1} }
 
-// CapabilityWorkspace permits readonly operations plus writing and running commands inside the workspace.
+// CapabilityWorkspace permits readonly operations plus editing files inside the workspace; other commands still ask.
 func CapabilityWorkspace() Capability { return Capability{capability: 2} }
 
 // CapabilityFull permits all actions without prompting.

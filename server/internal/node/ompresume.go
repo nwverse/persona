@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"os"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -68,27 +70,11 @@ func (n *Node) ompResumeSession(id string) (light.DiskSession, bool) {
 	return s, true
 }
 
-// ompResumeSendKey carries what a session.start resuming a session brought besides its prompt (node.go): the images and
-// the client_msg_id, so the message a resumed omp gets is the one the client sent, deduplicated like any send.
-type ompResumeSendKey struct{}
-
-type ompResumeSend struct {
-	images      []proto.Image
-	clientMsgID string
-}
-
-func withOmpResumeSend(ctx context.Context, images []proto.Image, clientMsgID string) context.Context {
-	if len(images) == 0 && clientMsgID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, ompResumeSendKey{}, ompResumeSend{images: images, clientMsgID: clientMsgID})
-}
-
 // ompResumeParams is the session.send a session.start resuming id makes of its prompt: nil when it brought nothing to
 // send (the session is started to be watched).
 func ompResumeParams(ctx context.Context, id, prompt string) json.RawMessage {
-	extra, _ := ctx.Value(ompResumeSendKey{}).(ompResumeSend)
-	return light.BuildResumeParams(id, prompt, light.ResumeSend{Images: extra.images, ClientMsgID: extra.clientMsgID})
+	images, clientID := startflow.ResumeInput(ctx)
+	return light.BuildResumeParams(id, prompt, light.ResumeSend{Images: images, ClientMsgID: clientID})
 }
 
 // resumeOmp resumes a stopped omp in herdr and sends the phone's message there. Without a usable session file nothing

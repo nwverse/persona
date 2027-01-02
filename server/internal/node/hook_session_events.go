@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,7 +81,7 @@ func (n *Node) Recovery(ctx context.Context, req sockRequest, in hookwire.Input)
 }
 func (n *Node) Probe() []proto.Session {
 	rows, at := n.inventory.Probe()
-	if time.Since(at) > sessionProbeInventoryMaxAge {
+	if time.Since(at) > sessionexec.SessionProbeInventoryMaxAge {
 		return nil
 	}
 	return rows

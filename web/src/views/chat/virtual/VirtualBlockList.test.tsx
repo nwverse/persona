@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, Profiler, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetBlockHeights } from "./block-cache";
 import { VirtualBlockList, type VirtualBlock } from "./VirtualBlockList";
 
@@ -29,6 +29,7 @@ afterEach(async () => {
   scroller.remove();
   document.body.innerHTML = "";
   window.getSelection()?.removeAllRanges();
+  vi.restoreAllMocks();
 });
 
 const settle = () => act(async () => {
@@ -172,5 +173,34 @@ describe("oversized reply block virtualization", () => {
     } finally {
       (globalThis as { ResizeObserver: unknown }).ResizeObserver = OrigRO;
     }
+  });
+
+  it("does not re-render when a native scroll gesture settles at an unchanged offset", async () => {
+    let scrollListener: ((event: Event) => void) | undefined;
+    const add = scroller.addEventListener.bind(scroller);
+    vi.spyOn(scroller, "addEventListener").mockImplementation((type, listener, options) => {
+      if (type === "scroll" && typeof listener === "function") scrollListener = listener as (event: Event) => void;
+      return add(type, listener as EventListenerOrEventListenerObject, options);
+    });
+    let commits = 0;
+    const list = blocks();
+    await act(async () => root.render(
+      <Profiler id="blocks" onRender={() => { commits += 1; }}>
+        <VirtualBlockList sessionKey="mac/s1" segmentIdentity="seg1" blocks={list} renderBlock={(index) => <p data-block-text>block {index}</p>} />
+      </Profiler>,
+    ));
+    await settle();
+    expect(scrollListener).toBeTruthy();
+    const before = commits;
+
+    scroller.scrollTop = 800;
+    await act(async () => { scrollListener!({ isTrusted: true } as unknown as Event); });
+    await settle();
+    expect(commits).toBeGreaterThan(before);
+    const afterScroll = commits;
+
+    // Past SCROLL_SETTLE_MS: the settle report carries the same offset and must not commit again.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)); });
+    expect(commits).toBe(afterScroll);
   });
 });

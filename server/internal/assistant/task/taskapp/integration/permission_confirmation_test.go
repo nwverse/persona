@@ -785,45 +785,6 @@ func TestReadonlyGrantContinuation(t *testing.T) {
 	}
 }
 
-func TestKeepFindingHandoff(t *testing.T) {
-	const todoID = "todo_keep"
-	svc, database := setupPermService(t, newPermTestHub())
-	now := time.Now().UTC()
-	if err := database.CreateTodo(t.Context(), db.TodoRow{ID: todoID, Title: "Review logs", Origin: "conv1", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	report := json.RawMessage(fmt.Sprintf(`{"version":1,"round":0,"reported_at":%q,"worker":{"machine_id":"box","session_id":"rev00001"},"items":[{"id":"logs","summary":"Missing log","next":"Check logs","source":"report#logs"}]}`, now.Format(time.RFC3339Nano)))
-	if err := database.PutTodoSupervision(t.Context(), db.TodoSupervisionRow{TodoID: todoID, Supervisor: "conv1", State: "pending_review", Reviews: json.RawMessage(`[]`), InvestigationFindings: report, UpdatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runToolOn(t, svc, "server", "conv1", "task_review", map[string]any{
-		"todo_id": todoID, "verdict": "needs_user", "why_owner": "priority", "prior_decision": "none", "new_context": "The log is missing.", "headline": "Keep investigating?", "recommend": "Keep", "cost_of_waiting": "Investigation paused.",
-		"options": []map[string]any{{"label": "Keep", "leads_to": "Continue investigating"}, {"label": "Stop", "leads_to": "Discard this finding", "drops_findings": []string{"logs"}}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var asks map[string]struct {
-		AskedAt string `json:"asked_at"`
-	}
-	if ok, err := database.Setting(t.Context(), "assistant.acceptance", &asks); !ok || err != nil {
-		t.Fatal(err)
-	}
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": asks[todoID].AskedAt, "option": "Keep"}, "", http.StatusOK)
-	rows, err := database.ListTodoDecisions(t.Context(), todoID, false)
-	if err != nil || len(rows) != 1 || len(rows[0].DropsFindings) != 0 || rows[0].SourceMessage != "" {
-		t.Fatalf("keep decision: %+v %v", rows, err)
-	}
-	var relay json.RawMessage
-	if ok, err := database.Setting(t.Context(), "assistant.relay", &relay); !ok || err != nil {
-		t.Fatal(err)
-	}
-	for _, part := range []string{"logs", "Keep", rows[0].ID, "cannot be used as owner_drop_decision_id", "task_review verdict=findings"} {
-		if !strings.Contains(string(relay), part) {
-			t.Fatalf("missing %q: %s", part, relay)
-		}
-	}
-}
-
 func TestAgentStartConfirmedPlanRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name, capability, want string

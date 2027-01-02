@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
@@ -71,7 +72,7 @@ func setVerifiedMode(t *testing.T, s *Service, todoID string) {
 	}
 }
 
-func newExtDeployService(t *testing.T, ext *fakeGitHubExt, hubCommit string, listPaths ...string) (*Service, Todo) {
+func newExtDeployService(t *testing.T, ext *fakeGitHubExt, hubCommit string, listPaths ...string) (*Service, todobook.Todo) {
 	t.Helper()
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("GH_TOKEN", "")
@@ -87,7 +88,7 @@ func newExtDeployService(t *testing.T, ext *fakeGitHubExt, hubCommit string, lis
 
 // End-to-end delivery gate verification through s.ext (standalone GitHub extension), without local gh CLI or env tokens.
 func TestDeliveryGateLiveUsesStandaloneGitHubExtension(t *testing.T) {
-	newService := func(t *testing.T, ext *fakeGitHubExt, hubCommit string) (*Service, Todo) {
+	newService := func(t *testing.T, ext *fakeGitHubExt, hubCommit string) (*Service, todobook.Todo) {
 		t.Helper()
 		s, todo := newExtDeployService(t, ext, hubCommit)
 		s.setTaskStage(t.Context(), todo.ID, "review", "https://github.com/o/r/pull/9")

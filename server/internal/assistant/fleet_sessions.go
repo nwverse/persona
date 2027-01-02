@@ -3,13 +3,14 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
@@ -46,11 +47,7 @@ import (
 
 // ---- the session lists ----
 
-// convattention.ScanPages bounds the pages of the main conversation's tail read by the silent-round scan; the
-// owner-result history check reads the same bound.
-
-// conversationAttention gets the main conversation's unread cache on first use, including for a zero-value Service
-// built by a test.
+// convattention.ScanPages bounds the silent-round tail scan; conversationAttention gets the unread cache on first use.
 type approvalEndHandledKey struct{}
 
 func (s *Service) conversationAttention() *convattention.Component {
@@ -175,13 +172,9 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		// Register inline persona-view blocks when an assistant session advances without a normal turn-end settle:   - stopped -> stopped (for example an unexported runtime turn flushing final persisted item ids), or   - working -> working / stopped -> working (continuous queued turns or wakes keeping StatusWorking).
 		isAsst := sess.Assistant || (hasMachine && fleetIsAssistant(fm, sess))
 		if hasInlineStore && isAsst {
-			if (prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText) {
+			if was.RestingRowAdvanced(&sess) {
 				inlineUpdates = append(inlineUpdates, SessionRef{MachineID: machine, SessionID: sess.SessionID})
-			} else if sess.Status == proto.StatusWorking &&
-				(wasWorking || prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText || (sess.Rev == 0 && !sess.UpdatedAt.Equal(wasUpdatedAt)) || (sess.WokeByTask && !wasWokeByTask)) {
+			} else if was.WorkingRowAdvanced(&sess) {
 				workingInlineUpdates = append(workingInlineUpdates, views.WorkingInlineUpdate{
 					Ref:          SessionRef{MachineID: machine, SessionID: sess.SessionID},
 					Agy:          views.IsAntigravityInlineSession(sess.SessionID, sess),
@@ -222,7 +215,9 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	s.fleet.cards.RecheckIdle(o, &s.fleet.list)
 	cfg := s.settings(context.Background())
 	mainSession, mainMachine := cfg.Main, cfg.mainRouteMachine()
+	bgMatch, startedMatch := s.backgroundMatchOf(context.Background(), machine, cfg.BackgroundSupervisor, cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID), cfg.Main), s.startedAssistantMatcher(context.Background(), fm)
 	for _, sess := range list {
+		sess.Assistant = sess.Assistant || hasMachine && (fleetIsAssistant(fm, sess) || startedMatch.Matches(&sess)) || bgMatch.matches(&sess)
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (before.Len() == 0 || reconnected) {
@@ -250,6 +245,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	for _, sess := range standalone {
 		go s.reconnectedTurnEnd(endCtx, machine, sess, now)
 	}
+	s.turnResumeComponent().SettleStoppedRows(s.runCtx(), machine, o.StopsPastTurnEnd(list, func(row *proto.Session) bool { return hasMachine && fleetIsAssistant(fm, *row) }))
 	for todo, group := range byTask {
 		go s.reconnectedTaskEnd(endCtx, machine, todo, connected, group, now)
 	}
@@ -303,7 +299,7 @@ func (s *Service) reconnectedTurnEnd(ctx context.Context, machine string, sess p
 	items, read := s.lastTurnItems(ctx, machine, sess.SessionID)
 	_, closed := turnEndForSession(sess, items)
 	if !read || !closed || taskapp.TurnEndInterrupted(items) {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(sess.SessionID))
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, sess)
 		return
 	}
 	if taskapp.ProvenStoppedRow(sess) || sess.Status == proto.StatusUnknown {
@@ -333,7 +329,7 @@ func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, 
 	}
 	rep, _, ok := s.verifyReconnectRows(ctx, machine, todo, conn, group, true)
 	if !ok {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(group[0].SessionID))
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, group...)
 		return
 	}
 	prev, present := s.fleet.list.Previous(machine).Lookup(rep.SessionID)
@@ -359,8 +355,11 @@ func (s *Service) recheckReconnectedTaskTurns(machine string, unsure []proto.Ses
 		handled[u.SessionID] = true
 	}
 	ctx := context.Background()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return
+	}
 	lists := machineSessions{}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision != nil }) {
+	for _, t := range s.book().OpenSupervised(ctx) {
 		hasOnMachine, hasHandled := false, false
 		for _, a := range t.Agents {
 			if a.Active() && a.MachineID == machine {
@@ -383,7 +382,7 @@ func (s *Service) sessionsChanged(machine string) {
 	if _, ok := s.fleetMachineByID(machine, false); !ok {
 		return
 	}
-	if !s.fleet.list.TryPublish(machine, s.archives().Mark(), s.todos.gen.Load(), s.store(), s.runCtx(),
+	if !s.fleet.list.TryPublish(machine, s.archives().Mark(), s.book().Generation(), s.store(), s.runCtx(),
 		func() { s.sessionsChanged(machine) }) {
 		return
 	}
@@ -437,7 +436,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	defer f.dirty.RestoreIf(machine, pendingBatch, &admitted)
 	ixHash := fleetinventory.HashPendingInteractions(f.cards.ViewsOn(machine))
 	heldHash := s.fleet.list.HeldDigest(machine)
-	repRev, seenRev, todosGen := f.rep.rev.Load(), s.fleet.list.ActivityRevision(), s.todos.gen.Load()
+	repRev, seenRev, todosGen := f.rep.rev.Load(), s.fleet.list.ActivityRevision(), s.book().Generation()
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	segments := make(logicalhistory.SegmentGenerations)
 	list, known, complete, sourceListed, sourceComplete := logicalhistory.ReadSnapshotState(s.devs, machine, nil, true, segments)
@@ -739,8 +738,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			fleetstate.ApplyStaleTurnSuppression(cutoff, &list[i], settledAt)
 		}
 		archiveread.Settle(&list[i])
-		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine && list[i].UnseenResult ||
-			convattention.Candidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions) {
+		if list[i].UnseenResult && (list[i].Assistant || list[i].SessionID == mainSession && list[i].MachineID == mainMachine) || convattention.Candidate(list[i].Assistant, list[i].Status, list[i].State, list[i].Starting, list[i].PendingInteractions) {
 			s.conversationAttention().Apply(&list[i], mainSession, mainMachine)
 		}
 		suggestnext.Decorate(&list[i], suggested, func(t string) bool { return risky(t) })
@@ -945,7 +943,7 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 
 // decorateConversationWork runs after folding, so Hierarchy.Children and Fold.TodoLinked are the single source for child sessions (cross-machine, multi-level and archive/hide filtered).
 func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
-	s.todos.decorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, s.fleet.foldBook.TodoLinked(mid))
+	s.book().DecorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, s.fleet.foldBook.TodoLinked(mid))
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {
@@ -997,6 +995,11 @@ type cardWaits struct{ s *Service }
 
 func (w cardWaits) WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool) {
 	return w.s.fleet.cards.WaitingOf(machine, session, &w.s.fleet.list)
+}
+
+// PermissionWaiting delegates to the card book; only a session's own pending permission card counts.
+func (w cardWaits) PermissionWaiting(_, session string) bool {
+	return w.s.fleet.cards.PermissionWaiting(session)
 }
 
 func (w cardWaits) ManagerCardsOf(machine, id string) (int, bool) {

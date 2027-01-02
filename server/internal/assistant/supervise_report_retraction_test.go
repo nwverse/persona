@@ -10,13 +10,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func newRetractionTestTask(t *testing.T) (*Service, *fakeHub, Todo, TodoAgent) {
+func newRetractionTestTask(t *testing.T) (*Service, *fakeHub, todobook.Todo, todobook.TodoAgent) {
 	t.Helper()
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f := newQuietServiceOn(t, st)
@@ -67,7 +68,7 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 			}
 			reportSlot := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Machine: a.MachineID, Session: a.SessionID}.ID()
 			if got := storedSupervisePending(t, s)[reportSlot]; got.Todo != todo.ID {
-				t.Fatalf("expected pending sigReport before agent_send, got %+v", storedSupervisePending(t, s))
+				t.Fatalf("expected pending supervisequeue.SigReport before agent_send, got %+v", storedSupervisePending(t, s))
 			}
 
 			if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{
@@ -86,7 +87,7 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 			s.sendDigest(ctx)
 			if notices := f.noticesTo("conv1"); len(notices) != 0 {
-				t.Fatalf("late sigIdle after sigReport+agent_send (%s) woke supervisor: %q", sendMode, notices)
+				t.Fatalf("late supervisequeue.SigIdle after supervisequeue.SigReport+agent_send (%s) woke supervisor: %q", sendMode, notices)
 			}
 		})
 	}
@@ -120,7 +121,7 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 		s.superviseJudged(ctx, todoNow(s, todo.ID), workStart, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "stopped on question"}, nil)
 		s.sendDigest(ctx)
 		if notices := f.noticesTo("conv1"); len(notices) != 1 {
-			t.Fatalf("late sigIdle after delivered sigReport+agent_send re-woke supervisor: %q", notices)
+			t.Fatalf("late supervisequeue.SigIdle after delivered supervisequeue.SigReport+agent_send re-woke supervisor: %q", notices)
 		}
 	})
 
@@ -147,7 +148,7 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 		s.superviseJudged(ctx, todoNow(s, todo.ID), workStart, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "blocked on credentials"}, nil)
 		s.sendDigest(ctx)
 		if notices := f.noticesTo("conv1"); len(notices) != 1 {
-			t.Fatalf("late sigIdle for already-handled report turn re-woke supervisor: %q", notices)
+			t.Fatalf("late supervisequeue.SigIdle for already-handled report turn re-woke supervisor: %q", notices)
 		}
 	})
 }
@@ -186,7 +187,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 				t.Fatalf("agent_send (%s): %v", sendMode, err)
 			}
 			if got := storedSupervisePending(t, s); len(got) != 0 {
-				t.Fatalf("agent_send (%s) left sigIdle pending: %+v", sendMode, got)
+				t.Fatalf("agent_send (%s) left supervisequeue.SigIdle pending: %+v", sendMode, got)
 			}
 
 			// Late supervisequeue.SigReport from the same turn (reported before directive) arrives after agent_send.
@@ -205,7 +206,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 			s.sendDigest(ctx)
 			if notices := f.noticesTo("conv1"); len(notices) != 0 {
-				t.Fatalf("late sigReport after sigIdle+agent_send (%s) woke supervisor: %q", sendMode, notices)
+				t.Fatalf("late supervisequeue.SigReport after supervisequeue.SigIdle+agent_send (%s) woke supervisor: %q", sendMode, notices)
 			}
 		})
 	}
@@ -241,7 +242,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 		}
 		s.sendDigest(ctx)
 		if notices := f.noticesTo("conv1"); len(notices) != 1 {
-			t.Fatalf("late sigReport after delivered sigIdle+agent_send re-woke supervisor: %q", notices)
+			t.Fatalf("late supervisequeue.SigReport after delivered supervisequeue.SigIdle+agent_send re-woke supervisor: %q", notices)
 		}
 	})
 
@@ -271,7 +272,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 		}
 		s.sendDigest(ctx)
 		if notices := f.noticesTo("conv1"); len(notices) != 1 {
-			t.Fatalf("late sigReport for already-handled idle turn re-woke supervisor: %q", notices)
+			t.Fatalf("late supervisequeue.SigReport for already-handled idle turn re-woke supervisor: %q", notices)
 		}
 	})
 }
@@ -349,7 +350,7 @@ func TestSuperviseNewReportAfterAgentSendDeliveredNextTurn(t *testing.T) {
 
 		s.sendDigest(ctx)
 		notices := f.noticesTo("conv1")
-		failSupervisionIf(t, len(notices) != 2 || !strings.Contains(notices[1], "Integration suite passed"), "expected turn 2 sigReport to deliver after agent_send + delayed supervisedWorking, got %q", notices)
+		failSupervisionIf(t, len(notices) != 2 || !strings.Contains(notices[1], "Integration suite passed"), "expected turn 2 supervisequeue.SigReport to deliver after agent_send + delayed supervisedWorking, got %q", notices)
 	})
 }
 
@@ -392,7 +393,7 @@ func TestSuperviseWorkingRetractsPendingAndQueuedReportsPreservingSpecialBlocks(
 	simulateSupervisionRestart(t, s)
 
 	for _, msg := range queuedRelays(s, "conv1") {
-		failSupervisionIf(t, strings.Contains(msg.Text, queuedQuestion.Detail), "working left old queued sigReport behind: %+v", msg)
+		failSupervisionIf(t, strings.Contains(msg.Text, queuedQuestion.Detail), "working left old queued supervisequeue.SigReport behind: %+v", msg)
 	}
 	pending := storedSupervisePending(t, s)
 	if _, hasOld := pending[oldReport.ID()]; hasOld {
@@ -414,7 +415,7 @@ func TestSuperviseWorkingRetractsPendingAndQueuedReportsPreservingSpecialBlocks(
 	s.sendDigest(ctx)
 
 	got := strings.Join(f.noticesTo("conv1"), "\n")
-	failSupervisionIf(t, strings.Contains(got, oldReport.Detail) || strings.Contains(got, queuedQuestion.Detail), "delivered retracted sigReport after working: %s", got)
+	failSupervisionIf(t, strings.Contains(got, oldReport.Detail) || strings.Contains(got, queuedQuestion.Detail), "delivered retracted supervisequeue.SigReport after working: %s", got)
 	failSupervisionIf(t, !strings.Contains(got, association.Detail) || !strings.Contains(got, other.Detail), "missing preserved association/control signal after working: %s", got)
 }
 

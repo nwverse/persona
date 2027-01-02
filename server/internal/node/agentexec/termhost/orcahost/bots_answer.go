@@ -157,7 +157,7 @@ func (b *Bridge) noteNoComment() {
 // item, a turn later or never; the owner has done their part, so the bot's row asks it no more (BotRoster).
 func (b *Bridge) itemAnswered(key string, a *orcaItemAsk) {
 	b.changeItem(key, a, func() { a.answer, a.done, a.reached = nil, true, true })
-	b.local.BotsChanged(nil)
+	b.runtime.BotsChanged(nil)
 }
 
 // settleItem ends a without an answer that reached the bot: handed back or expired (failed ""), its question is not
@@ -216,14 +216,14 @@ func (b *Bridge) keepItemsLocked() {
 	}
 	b.bots.mu.Unlock()
 	slices.SortFunc(kept, func(x, y orcawire.BotQuestion) int { return strings.Compare(x.Key, y.Key) })
-	b.local.KeepBotQuestions(kept)
+	b.book.KeepBotQuestions(kept)
 }
 
 // knownItems takes over, once, what the bridge before this one kept (keepItems). An answer that had no chat yet may
 // have reached Orca as the owner's comment: its question comes back and says so.
 func (b *Bridge) knownItems() {
 	b.bots.known.Do(func() {
-		kept := b.local.BotQuestions()
+		kept := b.book.BotQuestions()
 		b.bots.mu.Lock()
 		defer b.bots.mu.Unlock()
 		if b.bots.asks == nil {

@@ -658,6 +658,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   - A command lark-cli does not have runs without a card, so lark-cli itself answers "unknown subcommand" (#10845). lark-cli prints the parent group's help for it: no `Risk:` line, a `Usage:` naming exactly the command without its last word, and an `Available Commands:` list without that word; all three must hold. That answer is cached like a risk level. A command that exists but prints no `Risk:` line, and a lark-cli that cannot run or fails, still get the card (not cached).
   - Output-only allowed directly: `--help`, `--version`, `--dry-run`, `schema`, `skills`, `whoami`, `doctor`, `auth status / check / scopes / list`, `event list / schema / status`;
     `lark-cli api` uses HTTP methods: GET / HEAD allowed, other methods follow the permission mode and action classification (method, path, `--data` on a confirmation card).
+    A call whose flags leave its command in doubt (an unknown short flag, or flags before the command that lark-cli pairs with other words) is refused in every mode (#53177).
   - For a gated message send or reply, the approval summary shows the conversation name (id when unavailable), the original sender and a short excerpt for a reply, topic status, and the outgoing text, rather than internal JSON fields such as `clientId` or `expectedSenderId`. `larkgate/larkgate_card_context.go` reads that metadata with read-only Lark CLI calls (1.5 s per call); if it cannot be read, the old method / path / body summary is kept, and no gate decision changes (#5776).
   - `auth qrcode <url>` only draws the URL as a QR code on the machine (lark-cli's own skills ask for one beside an authorization URL; #23263): `--ascii` runs directly, and so does `--output` when every output is a `.png` directly in `/tmp` (a new file or one of this user's) or in a private directory there, or a path `allow_local_download_paths` admits; any other output, an unknown flag, more than one URL or a remote runtime gets the card.
   - The gate still refuses login, logout and other authorization changes, the `config`, `profile` and `update` subcommands, and access to `~/.lark-cli/`. Selecting a profile with `--profile` leaves the command's read or write classification intact.
@@ -1992,7 +1993,7 @@ actions. To verify the Web flow, run the mock hub with `MOCK_SKIP_OCCURRENCE=1` 
 
 **Last run** (#10182): the scheduler saves a run's `last_run` before the run starts (a restart in between loses the run rather than repeating it), while `last_status` / `last_error` change only when the run is recorded (sent, failed to start, skipped, its turn failed). The task also stores when the run that outcome is of started (`status_run`: the recorded run's own start, an automatic retry's being the retry's, so a Run now that ended without starting its conversation never lends its time to another run's outcome; a task saved before it has none, which means `last_run`). Every view shows the outcome with that time: the live snapshot's daily tasks, `list_followups`, and `GET /api/v1/assistant/tasks`, which sends it as `last_run` and never sends `status_run`. So a run that is still starting shows the previous run with its own time and outcome, not its own start with the previous outcome: a morning briefing read "last run today 08:45 failed" about the day before's failure while it was starting, and told the owner its run had been recorded as failed. A run lost to a restart leaves the previous run shown until the next one; nothing marks a run as running. Recording an outcome makes the next message take a new live snapshot.
 
-**Tasks it hands out** (#8045): a round's `task_plan` follows the plan rules ([unified-entry.md](unified-entry.md) "Plans"), and `user_requested` counts for nothing in it. A writable task waits on its card unless the owner let this scheduled task start its kind, on the card of one of its own rounds: the task's `start_grant`, shown with Remove on its page and dropped when the task changes. A task with a grant runs each round in a new conversation without the live snapshot, and a round that reads anything from outside (mail, Inbox, web pages, a shell) keeps the card; a task given facts, the report or a state note never offers a grant ([unified-entry.md](unified-entry.md) "A scheduled task's own start grant").
+**Tasks it hands out**: a round's `task_plan` follows the plan rules ([unified-entry.md](unified-entry.md) "Plans"), and `user_requested` counts for nothing in it. An owner-subscribed schedule's own clean run round starts its writable tasks without an extra card; a round that reads outside content (mail, Inbox, web pages, a shell, relayed messages), a source-conversation or non-owner task, or an ended round keeps the card ([unified-entry.md](unified-entry.md) "A scheduled task's own trusted round").
 
 **Wait for main-chat setup** (#4253, `assistant/schedule/ready_gate.go`, design `docs/assistant/onboarding.md` 4.4): due runs check readiness without probing / tokens; if a required step (computer, Claude Code, model) is blocked, skip with "Computer or model not connected yet; skipped", no push / retry. Check only what's needed: follow-ups to another computer don't await assistant computer; tasks using another launcher don't await main-chat Claude / model. "Run now" isn't blocked (user must see actual errors), nor one-shot tasks (reminders, assistant follow-ups): they disable on due, so skipping loses them; send normally, push failures, retry once. If a user-action setup step (no computer, not logged in, invalid key…) causes a skip, store `routines_waiting` in `assistant.readiness` (not sleeping / offline computers; wakeup isn't news), clear before the first full-ready run (`mode: full`), and add a main-chat activity `notice`. Default morning briefing stays enabled.
 
@@ -2239,11 +2240,17 @@ Push says whether a run reaches the phone; `inbox` says whether it leaves a row 
 `null`, non-string, unknown values return 400. `schedule_routine` / `schedule_followup` accept optional `push` (`every` / `asked`) and `POST /api/v1/assistant/tasks` accepts optional `push` (`""` / `"asked"`); omission defaults new recurring tasks (`daily`, `interval`, `cron`) to `"asked"`, defaults new one-shot follow-ups to every run (`""`), and preserves existing values (including stored tasks with no `push` field, which keep every-run push). `schedule_routine` with `id` / `push` can change only this field on any task. Web, iOS / Mac, Android editors include the switch (#2570, #2676: shown with hub `task_push` or an already-asked task; "Only when it notifies" hides "Continue original chat", list marks "Push only on notification"; tasks without prior `push` omit it on save for old hubs).
 
 `schedule_routine` with `push: "every"` also lets the routine's own briefing through low-distraction mode (its notice grant,
-`ScheduledBriefingAllowed` in `assistant/schedule/schedule_grant.go`; an edit that changes what the grant was given under drops it).
+`ScheduledBriefingAllowed` in `assistant/schedule/schedule_rounds.go`;
 When the owner asked for that change in this turn (`user_requested: true` on a verified owner turn via `VerifiedOwnerTurn`),
 the grant is recorded with no card. Otherwise (the model's own idea, a scheduled run, an unverified turn) a phone card
 asks first, and a denial changes nothing. Recurring schedule creates, edits, and promotions themselves require no
 recurring-task approval card (pre-run `run_if` shell commands still require `ApproveRoutineCheck`).
+
+After upgrading, schedules created or edited before the owner-trust fingerprint existed keep waiting for the owner's
+Start on writable plans until the owner saves the task's definition from their own signed-in device (or a verified clean
+owner turn changes the prompt or run location). Other credentials may edit a task but never confirm it. The old per-kind StartGrant list is no longer read; its stored JSON is ignored. This is
+intentional: the new fingerprint attests the prompt and run location, while the whole-conversation external-content
+check still decides whether a round is clean.
 
 Each task can separately set **launcher (model), permission mode, effort** (empty = assistant default, unchanged), editable only in the App, not assistant tools
 (no self-escalation). `bypassPermissions` requires startup `--permission-mode` (control requests can't switch): node doesn't use a spare on new startup,
@@ -2425,10 +2432,11 @@ Many main-chat rounds are not started by the user: another Persona conversation 
 They used to fill the main chat and push the user's own exchanges out of sight. Since #4314 the apps fold the first two
 the way quiet supervision rounds already were (#1988, `docs/assistant/unified-entry.md` "Supervision"). #6595 applies the
 same folding to the leader conversations (`AssistantInfo.leaders`, "Leader conversations" in
-`docs/assistant/unified-entry.md`): a leader's patrol, supervision and relayed (`conversation`) rounds use the same
-folding and visibility rule as the main chat. The owner's messages and the answers to them stay open.
-It is the same `assistant.main_background_folded` switch (on unless turned off); an ordinary side conversation is
-unchanged. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
+`docs/assistant/unified-entry.md`), and on Web #53150 extends that same folding rule to all assistant conversations
+(since non-leader side conversations also supervise their own dispatched tasks). The owner's messages, formal replies
+(#38608), failures, and pending user actions stay open.
+It is the same `assistant.main_background_folded` switch (on unless turned off); coding Agent sessions are unchanged.
+Native clients still scope folding to main and leader conversations until updated separately. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
 `<persona-context kind="context" title="插话">`) is model instructions and never renders as a quote in the owner's
 bubble on any client. It stays in the model's input.
 
@@ -2437,15 +2445,17 @@ pages and live item updates. The transcript keeps the original words and the ite
 completion with only a placeholder or no written reply adds no finished push. Substantive replies and
 explicit user-facing actions still follow the usual visibility rules.
 
-- **Which rounds**: in the main conversation, a round whose first input has the message source (`Item.source.kind`, else
+- **Which rounds**: in assistant conversations that fold background rounds (all assistant conversations on Web since
+  #53150; main and leader conversations on native clients), a round whose first input has the message source
+  (`Item.source.kind`, else
   the `persona-context kind="message-source"` metadata or the hub's `injected` mark, read by each client's `sourceOf`)
   `conversation`, `followup` or `patrol`. Web also folds `notice` rounds such as delivery PR follow-ups under the same
   setting. A `followup` counts only as a scheduled follow-up (the hub gives those the
   task's title): Persona continuing the user's own work after a usage limit reset (`injected.state: limit_continue`) or on a backup launcher (`limit_fallback`),
   waking the chat for what it waits on (`wake`) or an untitled follow-up is not a background round, so the answer to
   the user's question never folds away. Like a supervision round it lasts until the next genuine input; a queued user
-  message never joins it, and recaps or compactions inside it stay inside. Other conversations and Agent sessions are not
-  affected: a conversation another one opened shows its first message as before.
+  message never joins it, and recaps or compactions inside it stay inside. Coding Agent sessions are not affected, and a
+  formal reply (#38608) in a conversation another one opened still stays visible.
 - **Folded**: one muted line names the source and shows the round's recorded outcome when available. Only a
   collaboration role uses an `@` label. The row can be opened and closed at any time to see the full transcript,
   history included (super rule 2.4). A source marked `owner_subscribed` or `owner_quoted` stays in the main transcript,
@@ -2983,7 +2993,7 @@ manager that connects the computer holds it and sends it once the computer is ba
 
 Starting a new Agent (`POST /api/v1/sessions`, without `resume_session_id`) on a paired computer that is offline
 follows the same durable-hold model in `held_operations` (`kind = "start"`, `session_id = ""`,
-`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/start_op.go`):
+`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/sessionexec/startflow/start_op.go`):
 
 - **Held after validation.** When a person's full device declaring `agent_start_hold` (`client_hello` or
   `X-Persona-Features`) sends `POST /api/v1/sessions` with a UUID `X-Persona-Op-Id` targeting a trusted, paired

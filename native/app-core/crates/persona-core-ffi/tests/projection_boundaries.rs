@@ -37,6 +37,32 @@ fn project(projection: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreByte
     serde_json::from_slice(&output).expect("the C ABI returned non-JSON bytes")
 }
 
+#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
+#[test]
+fn c_abi_empty_agent_lists_are_not_refusals() {
+    use persona_core::{persona_core_project_agent_bots as bots, persona_core_project_attention as attention};
+    use serde_json::json;
+    assert_eq!(
+        project(bots, &json!({"operation":"order","rows":[],"pins":[]})),
+        json!({"order":[],"needsYou":0})
+    );
+    assert_eq!(
+        project(
+            attention,
+            &json!({"sessions":[],"interactions":[],"mutes":{"sessions":[],"spaces":[]}})
+        ),
+        json!({"needs_you":0,"more":0,"items":[]})
+    );
+    assert!(call(bots, br#"{"operation":"chats","machineId":"m","node":{"bot_id":"b","chats":[]},"mayCreate":false,"mayCreate":true}"#).is_none());
+    assert!(
+        call(
+            attention,
+            br#"{"sessions":[],"interactions":[],"mutes":{"sessions":[],"spaces":[]},"cap":1,"cap":0}"#
+        )
+        .is_none()
+    );
+}
+
 #[cfg(not(feature = "release-android"))]
 #[test]
 fn c_abi_entries_distinguishes_empty_lists_from_an_invalid_snapshot() {
@@ -393,6 +419,139 @@ fn c_abi_sidebar_and_usage_readers_keep_empty_results_distinct_from_failure() {
         assert_eq!((empty.length, empty.capacity), (0, 0));
         unsafe { persona_core_bytes_free(empty) };
     }
+}
+
+#[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_replays_distinguish_owned_empty_results_from_rejection() {
+    use persona_core::{
+        persona_core_project_bot_sessions as bots, persona_core_project_chat_export as export,
+        persona_core_project_passed_up_cards as cards,
+    };
+    use serde_json::json;
+
+    let data: Value =
+        serde_json::from_str(include_str!("../../../../../spec/fixtures/chat-export/cases.json")).unwrap();
+    let document = json!({"items":[], "meta":{"title":"Notes", "agent":""}, "words":data["words"],
+        "time":"utc", "work":false, "partial":false});
+    let empty = json!({"sessions":[],"interactions":[],"main":"m","lead":"l","manager":"assistant"});
+    for replay in [bots, cards, export] {
+        for bad in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(
+        project(bots, &json!({"row":{"status":"idle"},"seen_at":""})),
+        json!({"state":"idle","bot":null,"awaits_reply":false,"unseen_result":false,"asks":""})
+    );
+    assert_eq!(project(cards, &empty), json!({"main":[], "lead":[]}));
+    assert_eq!(project(export, &document), "# Notes\n");
+}
+
+#[cfg(all(feature = "snapshot-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_snapshots_distinguish_empty_success_and_preserve_legacy_decision_bytes() {
+    use persona_core::{
+        persona_core_project_agent_highlights as highlights, persona_core_project_speakers_align as align,
+        persona_core_project_todo_push as push,
+    };
+    use serde_json::json;
+
+    for replay in [align, highlights, push] {
+        for bad in [
+            b"".as_slice(),
+            b"\xff",
+            b"null",
+            b"[",
+            b"[]",
+            b"{}{}",
+            br#"{"expected":{}}"#,
+        ] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(
+        project(align, &json!({"operation":"number","input":{"raw_turns":[]}})),
+        json!({"next":1,"turns":[],"people":[]})
+    );
+    let empty = json!({"now":"2026-01-01T08:00:00+08:00","records":[]});
+    assert_eq!(
+        project(highlights, &empty),
+        json!({"mode":"rules","fallback_reason":"","groups":[],"generated_at":"2026-01-01T00:00:00Z"})
+    );
+    let raw = br#"{"owner":"m","todo":{"id":"t","asked_at":"2026-01-02T00:00:00Z","recommend":"a&b","options":["c"],"ask":"hidden"}}"#;
+    let expected = br#"{"category":"TODO_DECIDE","mutable_content":false,"todo":{"asked_at":"2026-01-02T00:00:00Z","id":"t","manager":"m","recommend":"a\u0026b"}}"#;
+    assert_eq!(call(push, raw).unwrap(), expected);
+}
+
+#[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {
+    use persona_core::{
+        persona_core_project_approval_policy as policy, persona_core_project_screen_link as link,
+        persona_core_project_screen_video as video,
+    };
+    use serde_json::json;
+
+    for replay in [policy, link, video] {
+        for bad in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    let watch = json!({"profile":"ios_current","entry":"watch","kind":"plan","locked":true});
+    let result = project(policy, &watch);
+    let first = &result["actions"][0];
+    assert_eq!(first.get("available_now"), Some(&Value::Null));
+    assert_eq!(first.get("requires_unlock"), Some(&Value::Null));
+    for (codec, hex, message) in [
+        (
+            link as unsafe extern "C" fn(*const u8, usize) -> PersonaCoreBytes,
+            "0000000906ffffffffffffffff",
+            json!({"type":"ping","value":u64::MAX}),
+        ),
+        (
+            video,
+            "0000000e0300000000ffffffffffffffff01",
+            json!({"type":"frame","number":0,"capture_micros":u64::MAX,"flags":1,"sample_hex":""}),
+        ),
+    ] {
+        let input = json!({"frame_hex":hex});
+        assert_eq!(project(codec, &input), message);
+        assert_eq!(project(codec, &json!({"encode":message})), input);
+    }
+}
+
+#[cfg(all(feature = "screen-tiers", not(feature = "release-android")))]
+#[test]
+fn c_abi_tier_timelines_distinguish_no_measurements_from_an_invalid_request() {
+    use persona_core::{
+        persona_core_project_screen_tier_ladder as ladder, persona_core_project_screen_tier_policy as policy,
+        persona_core_project_screen_tier_signals as signals,
+    };
+    use serde_json::json;
+
+    let too_long = vec![b' '; persona_core_domain::REPLAY_LIMIT + 1];
+    for replay in [ladder, signals, policy] {
+        for bad in [too_long.as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(project(signals, &json!({"steps":[]})), json!([]));
+    let empty = project(signals, &json!({"steps":[{"take":{"now":0}}]}));
+    assert_eq!(empty[0].get("queueP95Ms"), Some(&Value::Null));
+    let display = json!({"points":[1,1],"pixels":[1,1],"maxSize":0});
+    let mut input = json!({"bias":"auto","capKbps":200,"maxFps":1});
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(display.as_object().unwrap().clone());
+    let tiers = project(ladder, &input);
+    let request = json!({"init":{"display":display,"bias":"auto","capKbps":200,"maxFps":1,"link":null,"now":0},
+        "steps":[{"helper":{"kbps":0}},{"setBias":{"bias":"auto","now":1}}]});
+    let result = project(policy, &request);
+    assert_eq!(result["changes"], json!([null]));
+    assert_eq!(result["start"]["minKbps"], tiers[0]["minKbps"]);
+    assert_eq!(result["start"]["width"], 2);
 }
 
 #[test]

@@ -170,10 +170,10 @@ func TestHandoffParkHearsItsDeliveryPRMerged(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, waitingPark()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		r := &v.Reviews[len(v.Reviews)-1]
 		r.WaitingOn, r.Evidence = parkTodoHandoff, nil
-		r.Handoff = &taskHandoff{ID: "handoff-1", Machine: "box", Session: "s2"}
+		r.Handoff = &todobook.TaskHandoff{ID: "handoff-1", Machine: "box", Session: "s2"}
 		return true
 	}); err != nil {
 		t.Fatal(err)

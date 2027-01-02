@@ -12,9 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// ErrFindingsRequireOptIn is returned when a non-empty findings list is sent on an ordinary writable task.
-var ErrFindingsRequireOptIn = errors.New(`report_to_supervisor findings require a task started with multi_issue_report: true (or a read-only task); omit "findings" on ordinary writable tasks and put those details in "text" and "evidence" (example: {"kind":"done","text":"...","evidence":["..."]})`)
-
 // DecodeWorkerReport keeps the hub admission entry point while the contract-level decoder is
 // shared with the node's local report preflight.
 func DecodeWorkerReport(raw []byte) (assistantwire.WorkerReportArgs, error) {
@@ -33,20 +30,6 @@ func ValidateReportKind(kind string) error {
 // ValidateReportText trims the report body and returns an actionable error when empty.
 func ValidateReportText(raw string) (string, error) {
 	return assistantwire.ValidateReportText(raw)
-}
-
-// AdmitReportFindings checks findings after the caller has resolved the effective report kind.
-func AdmitReportFindings(a *assistantwire.WorkerReportArgs) error {
-	return assistantwire.AdmitReportFindings(a)
-}
-
-// AdmitInvestigationOptIn validates non-empty findings against stage readonly status and investigation opt-in.
-// Readonly stages auto-initialize Supervision.Investigation during recordInvestigationFindings.
-func AdmitInvestigationOptIn(a assistantwire.WorkerReportArgs, readonly, hasInvestigation bool) error {
-	if a.Findings != nil && len(*a.Findings) > 0 && !readonly && !hasInvestigation {
-		return ErrFindingsRequireOptIn
-	}
-	return nil
 }
 
 // ErrInvalidReport marks a correctable refusal, distinct from an unconfirmed delivery.

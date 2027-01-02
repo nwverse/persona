@@ -30,9 +30,8 @@ export async function previewPlanPermissions(plan: Pick<TaskPlan, "id" | "conver
   });
 }
 
-/** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
- *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
-export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false, options?: PlanStartOptions): Promise<TaskPlan | undefined> {
+/** Starts an open plan. */
+export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], options?: PlanStartOptions): Promise<TaskPlan | undefined> {
   const owner = credentialOwner(), alive = () => owner === credentialOwner();
   if (getFeedState().busy[plan.id]) return;
   setFeedActionBusy(plan.id, true);
@@ -40,7 +39,6 @@ export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Parti
     const json = {
       ...planTaskSelection(edits, options),
       remember,
-      ...(scheduleGrant ? { schedule_grant: true } : {}),
       ...(options?.permissions ? { permissions: options.permissions } : {}),
       ...(options?.startReadyOnly ? { start_ready_only: true } : {}),
       ...(options?.confirmUnverified?.length ? { confirm_unverified: options.confirmUnverified } : {}),
@@ -149,10 +147,7 @@ export async function retryTask(todo: Todo, on?: { launcher: string; model?: str
 export async function removeTask(todo: Todo, ask: (message: string) => boolean | Promise<boolean> = askRemoveTask): Promise<boolean> {
   const ran = (todo.agents ?? []).length > 0;
   if (!(await ask(t(ran ? "lib-feed.remove_confirm" : "lib-feed.remove_confirm_unstarted", { title: todo.title })))) return false;
-  if ((todo.close_guard ?? todo.view?.close_guard)?.code === "investigation_handoff_open") {
-    const { cancelFollowUp } = await import("./owner-cancel");
-    if (!await cancelFollowUp(todo, "DELETE")) return false;
-  } else await deleteTodo(todo.id);
+  await deleteTodo(todo.id);
   clearTaskRoutes(todo.id);
   const panel = getPanel();
   if (panel?.kind === "task" && panel.todo === todo.id) closePanel();

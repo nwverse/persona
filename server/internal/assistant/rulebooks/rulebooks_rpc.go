@@ -61,11 +61,18 @@ func (c *Component) Request(ctx context.Context, method string, params json.RawM
 			return nil, true, err
 		}
 		if id := assistantwire.EntriesReader(ctx); id != "" {
-			if allowed, _ := c.host.EntriesReadAccess(id); !allowed {
+			if allowed, _ := c.entriesReadAccess(id); !allowed {
 				return nil, true, rulebookDenied(method, extwire.ScopeAssistantEntriesRead)
 			}
 		}
-		return assistantwire.RulebooksListResult{Rulebooks: c.LoadRulebooks(ctx), Factbooks: c.loadFactbooks(ctx)}, true, nil
+		if !c.storeInstalled() {
+			return assistantwire.RulebooksListResult{Rulebooks: []assistantwire.RulebookConfig{}, Factbooks: []assistantwire.FactbookConfig{}}, true, nil
+		}
+		snap := c.host.Settings(ctx)
+		return assistantwire.RulebooksListResult{
+			Rulebooks: filterValidRulebooks(snap.rulebooks),
+			Factbooks: filterValidFactbooks(snap.factbooks),
+		}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
 		// The entry bytes are decoded apart from the envelope: the outer
 		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
@@ -145,7 +152,7 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 	if session == "" {
 		return false
 	}
-	main := c.host.MainConversation(ctx)
+	main := c.host.Settings(ctx).main
 	leader := c.host.IsLeader(ctx, session)
 	for _, role := range cfg.Writers.Roles {
 		switch {
@@ -162,7 +169,7 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 			if want == session {
 				return true
 			}
-			if p, _ := c.host.DirectionProject(ctx, session); p != "" && p == want {
+			if p, _ := c.directionProject(ctx, session); p != "" && p == want {
 				return true
 			}
 		}
@@ -489,7 +496,7 @@ func managedRecordID(family, kind, extension, key string) string {
 // rulebookChanged tells subscribed extensions that entry id changed (record is the appended entry).
 func (c *Component) rulebookChanged(id, record, status, rulebook string, personal bool) {
 	c.rulebookViewChanged(rulebook) // its copy on a computer follows, debounced (rulebook_materialize.go)
-	if err := c.host.EntriesChanged(assistantwire.AssistantEntriesChanged{ID: id, RecordID: record, Status: status, Rulebook: rulebook, Personal: personal}); err != nil {
+	if err := c.emitEntriesChanged(assistantwire.AssistantEntriesChanged{ID: id, RecordID: record, Status: status, Rulebook: rulebook, Personal: personal}); err != nil {
 		c.host.Logf("entries: change notification could not be delivered")
 	}
 }
@@ -782,7 +789,7 @@ func (c *Component) restoreRulebookSnapshot(ctx context.Context, cfg assistantwi
 		if err != nil {
 			return "", err
 		}
-		if err := c.host.EntriesChanged(assistantwire.AssistantEntriesChanged{
+		if err := c.emitEntriesChanged(assistantwire.AssistantEntriesChanged{
 			ID: string(cur.ID), RecordID: string(out.Entry.ID), Status: "superseded", Rulebook: cfg.Slug, Personal: out.Entry.Scope.Personal,
 		}); err != nil {
 			c.host.Logf("entries: change notification could not be delivered")
@@ -803,7 +810,7 @@ func (c *Component) restoreRulebookSnapshot(ctx context.Context, cfg assistantwi
 		if err != nil {
 			return "", err
 		}
-		if err := c.host.EntriesChanged(assistantwire.AssistantEntriesChanged{
+		if err := c.emitEntriesChanged(assistantwire.AssistantEntriesChanged{
 			ID: string(out.Entry.ID), RecordID: string(out.Entry.ID), Status: "active", Rulebook: cfg.Slug, Personal: out.Entry.Scope.Personal,
 		}); err != nil {
 			c.host.Logf("entries: change notification could not be delivered")
@@ -876,7 +883,7 @@ func (h factbookHost) Store() factbooks.Store {
 }
 
 func (h factbookHost) EmitChange(_ context.Context, ev assistantwire.AssistantEntriesChanged) {
-	if err := h.s.host.EntriesChanged(ev); err != nil {
+	if err := h.s.emitEntriesChanged(ev); err != nil {
 		h.s.host.Logf("entries: change notification could not be delivered")
 	}
 }

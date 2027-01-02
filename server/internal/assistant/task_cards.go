@@ -16,12 +16,6 @@ import (
 
 type TaskCard = assistantwire.TaskCard
 
-func (b *todoBook) cardTodos(todoRefs, planRefs map[string]bool) map[string]Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CardTodos(b.todos, todoRefs, planRefs)
-}
-
 // taskCards projects only task-related feed events. A since page may not contain
 // the original plan, so resolve its durable todo binding in one batch rather than
 // giving a later receipt another identity. Failed reads leave the projection null
@@ -52,7 +46,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 		return nil, err
 	}
 	eventPlans := maps.Clone(planRefs)
-	todos := s.todos.cardTodos(todoRefs, planRefs)
+	todos := s.book().CardTodos(todoRefs, planRefs)
 	for _, t := range todos {
 		if t.PlanID != "" {
 			planRefs[t.PlanID] = true
@@ -79,7 +73,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 	// contain hundreds of events from the same computer.
 	machines := map[string]map[string]proto.Session{}
 	var machineErr error
-	agentsFor := func(t Todo) []proto.Session {
+	agentsFor := func(t todobook.Todo) []proto.Session {
 		var agents []proto.Session
 		for _, a := range t.Agents {
 			if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -170,8 +164,8 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 	return feed.ProjectCards(items, cards), nil
 }
 
-func taskCardState(card *TaskCard, t Todo, agents []proto.Session) {
-	card.State, card.Audience, card.OwnerRequested = taskState(t, agents), assistantwire.ParseTaskAudience(t.Audience), t.OwnerRequested
+func taskCardState(card *TaskCard, t todobook.Todo, agents []proto.Session) {
+	card.State, card.Audience, card.OwnerRequested = t.TaskState(agents), assistantwire.ParseTaskAudience(t.Audience), t.OwnerRequested
 	if t.DoneAt != nil && t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted && !t.Cancelled() {
 		card.State = "accepted"
 	}

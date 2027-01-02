@@ -98,7 +98,7 @@ func TestParkWatchHealthyRenewal(t *testing.T) {
 			t.Fatalf("healthy watch got a capped reminder: %s", out)
 		}
 	}
-	if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
 		v.Parking().WatchStopped = true
 		return true
 	}); err != nil {

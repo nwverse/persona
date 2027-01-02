@@ -45,7 +45,7 @@ func newTimelineRecoveryFixture(t *testing.T, d *db.DB, total int, marked map[in
 	}
 	f.h.history = "agy:branch::rewrite:wake:0"
 	f.job.wantHistory = f.h.history
-	f.c = New(h)
+	f.c = h.newComponent()
 	f.put()
 	f.seed()
 	return f

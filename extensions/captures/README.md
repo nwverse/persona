@@ -6,7 +6,7 @@ Save a note or link at once, without starting a conversation. Captures are kept 
 
 - Saves from its page and from the **Save a quick note** shortcut. A save is acknowledged only after it is stored, and
   sending the same operation again returns the first capture.
-- Sorts each new capture with one model call: a short title, what to do with it, and which kinds of personal information
+- By default, sorts each new capture with one model call: a short title, what to do with it, and which kinds of personal information
   it carries. A call that fails is tried again on a later round, five times at most; then the capture is left for the
   owner as "Needs review". A model that is paused or not set up does not count as a try.
 - Files each sorted capture as one knowledge base document: the sorted title, the note and link as they were saved, a
@@ -18,6 +18,28 @@ Save a note or link at once, without starting a conversation. Captures are kept 
 
 A capture that carries a kind of personal information, or that has not been sorted yet, is only ever counted outside the
 owner's own list and documents: notifications and briefings never contain its title, text, link or track.
+
+## Optional inbox action values
+
+Callers of the inbox `save` action can supply these string values alongside `note`, `link` and `space`.
+
+- `project` links one existing knowledge base project at filing. Use 1 to 120 bytes: letters and numbers of any
+  Unicode script are allowed, with dots, underscores, hyphens, at signs or plus signs inside, and a letter or number at
+  both ends. Whitespace, control characters, slashes and dot-dot sequences are rejected. Omit the value or send an
+  empty string for no link. The knowledge base checks existence at write time. A save receipt confirms only the
+  capture record.
+- `tags` is a JSON array encoded as a string, for example `["design","draft"]`. Use up to 32 nonempty tags
+  of up to 64 characters each, without control characters or surrounding whitespace. Exact duplicates are removed in
+  first-seen order. An empty array and an omitted array both mean no document tags. These tags are separate from
+  sensitive information categories.
+- `auto_tag` defaults to `true`. The string `false` skips model sorting and its notice. The capture enters the
+  sorted queue immediately and stays unclassified and sensitive, even when tags are supplied. The knowledge
+  base still protects filed documents from background retagging.
+
+Pass the same `project` to `history` to filter by the original value across pages, including filed rows. Omit it or
+pass an empty string for all projects. A filtered history shows the project in its title and keeps it on navigation and
+detail actions. The default active page does not carry a project reference. The owner detail shows the project
+reference. The text shortcut keeps its existing input and defaults.
 
 ## Filing
 

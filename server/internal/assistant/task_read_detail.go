@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -45,15 +46,15 @@ type taskDetailRow struct {
 	RetryWith      []string                         `json:"retry_with,omitempty"`
 	PlannedRun     *assistantwire.TaskPlannedRun    `json:"planned_run,omitempty"`
 	Quiet          bool                             `json:"quiet"` // always present: strict detail decoders require the key, even when false
-	Agents         []TodoAgent                      `json:"agents"`
-	Images         []TodoImage                      `json:"images,omitempty"`
+	Agents         []todobook.TodoAgent             `json:"agents"`
+	Images         []todobook.TodoImage             `json:"images,omitempty"`
 	Brief          *briefs.TaskBrief                `json:"brief,omitempty"`
-	Supervision    *Supervision                     `json:"supervision,omitempty"`
+	Supervision    *todobook.Supervision            `json:"supervision,omitempty"`
 	Ask            *todoAsk                         `json:"ask,omitempty"`
 	DecisionReview *projection.DecisionReview       `json:"decision_review,omitempty"`
 	DecisionLater  *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
 	Delivery       *stages.TodoDelivery             `json:"delivery,omitempty"`
-	Check          *TodoCheck                       `json:"check,omitempty"`
+	Check          *todobook.TodoCheck              `json:"check,omitempty"`
 	ResultReport   *assistantwire.TaskResultReport  `json:"result_report,omitempty"`
 	Stage          string                           `json:"stage,omitempty"`
 	StageKind      string                           `json:"stage_kind,omitempty"`
@@ -84,7 +85,7 @@ func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRo
 }
 
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
-func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure.Failure, []string) {
+func (s *Service) taskStartFailureOf(ctx context.Context, t todobook.Todo) (*startfailure.Failure, []string) {
 	if t.StartError == "" {
 		return nil, nil
 	}
@@ -97,8 +98,8 @@ func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure
 }
 
 // taskPlannedRun is who t's started plan names for it while no Agent has worked on it (TaskPlannedRun), or nil.
-func (s *Service) taskPlannedRun(ctx context.Context, t Todo) *assistantwire.TaskPlannedRun {
-	worked := func(a TodoAgent) bool { return a.StartError == "" && a.DismissedAt == nil }
+func (s *Service) taskPlannedRun(ctx context.Context, t todobook.Todo) *assistantwire.TaskPlannedRun {
+	worked := func(a todobook.TodoAgent) bool { return a.StartError == "" && a.DismissedAt == nil }
 	if t.Cancelled() || t.DoneAt != nil && t.StartError == "" || slices.ContainsFunc(t.Agents, worked) {
 		return nil
 	}
@@ -113,7 +114,7 @@ func writeTaskNotFound(w http.ResponseWriter) {
 	apierr.WriteCode(w, http.StatusNotFound, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
 }
 
-func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, task Todo, sessions []proto.Session) bool {
+func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, task todobook.Todo, sessions []proto.Session) bool {
 	if r.Header.Get(RoleHeader) != roleExtension {
 		return true
 	}
@@ -170,7 +171,7 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, result)
 }
 
-func taskCriteria(t Todo) []briefs.BriefCriterion {
+func taskCriteria(t todobook.Todo) []briefs.BriefCriterion {
 	switch {
 	case t.Brief != nil:
 		return nonNilSlice(briefCriteriaFrom(t, *t.Brief))
@@ -246,7 +247,7 @@ func (s *Service) readTaskBlocks(ctx context.Context, id string) []assistantwire
 		s.logf("task %s: what waits for it: %v", id, err)
 	}
 	return taskview.Dependents(len(rows), func(i int) (string, string) { return rows[i].TodoID, rows[i].Kind }, func(id string) (string, bool) {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return t.Title, ok && t.DoneAt == nil
 	})
 }

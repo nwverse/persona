@@ -3,12 +3,13 @@
 package assistant
 
 import (
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"testing"
 )
 
 func TestLogicalOfflinePlaceholderSurvivesDecorationAndTools(t *testing.T) {

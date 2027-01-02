@@ -69,6 +69,8 @@
   "err_share": "“电脑”只能是 all、selected 或 none",
   "err_delivery": "delivery 只能是 on_demand 或 push",
   "err_own_service_value": "own_service 只能是 skip 或 use",
+  "err_hub_relay": "hub_relay 只能是 off、all 或 selected",
+  "err_hub_relay_empty": "请至少选择一台通过 Hub 中继的电脑",
   "err_scope_empty": "请至少给这个供应商选一台电脑",
   "err_scope_unknown_machine": "{machine} 不是你的电脑",
   "err_via_kind": "只有直接 API 接入才能通过电脑发送",

@@ -15,9 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 const (
@@ -27,7 +27,7 @@ const (
 )
 
 type DigestStore interface {
-	PendingReviewCommentDigests(ctx context.Context, createdBefore time.Time, limit int) ([]db.ReviewCommentDigestBatch, error)
+	PendingReviewCommentDigests(ctx context.Context, createdBefore time.Time, limit int) ([]reviewstore.ReviewCommentDigestBatch, error)
 	MarkReviewCommentsDigested(ctx context.Context, commentIDs []string, at time.Time) error
 }
 
@@ -72,7 +72,7 @@ func (owner Owner) FlushDigest(w http.ResponseWriter, r *http.Request) {
 	owner.digests.mu.Lock()
 	defer owner.digests.mu.Unlock()
 	snap, _, comments, err := owner.store.ReviewSnapshotByID(r.Context(), id)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -179,7 +179,7 @@ func (digests *Digests) Flush(ctx context.Context, store DigestStore, host Deliv
 	return digested, firstErr
 }
 
-func deliverAndMark(ctx context.Context, store DigestStore, host Delivery, batch db.ReviewCommentDigestBatch, now time.Time) (string, bool, error) {
+func deliverAndMark(ctx context.Context, store DigestStore, host Delivery, batch reviewstore.ReviewCommentDigestBatch, now time.Time) (string, bool, error) {
 	batch.Comments = reviewsections.Enrich(batch.Comments, batch.Snapshot.Markdown)
 	title, body := formatReviewDigest(batch)
 	notifyID := "review-digest-" + batch.Snapshot.ID
@@ -211,14 +211,14 @@ func deliverAndMark(ctx context.Context, store DigestStore, host Delivery, batch
 	return summary, sent, nil
 }
 
-func sectionName(comment db.ReviewComment) string {
+func sectionName(comment reviewstore.ReviewComment) string {
 	if label := strings.TrimSpace(comment.SectionLabel); label != "" {
 		return label
 	}
 	return comment.SectionKey
 }
 
-func reviewDigestExcerpts(batch db.ReviewCommentDigestBatch, limit int) string {
+func reviewDigestExcerpts(batch reviewstore.ReviewCommentDigestBatch, limit int) string {
 	start := 0
 	if len(batch.Comments) > limit {
 		start = len(batch.Comments) - limit
@@ -241,11 +241,11 @@ func reviewDigestExcerpts(batch db.ReviewCommentDigestBatch, limit int) string {
 	return strings.Join(lines, "\n")
 }
 
-func formatReviewDigest(batch db.ReviewCommentDigestBatch) (title, body string) {
+func formatReviewDigest(batch reviewstore.ReviewCommentDigestBatch) (title, body string) {
 	n := len(batch.Comments)
 	title = truncateRunes("Review: "+batch.Snapshot.Title, extwire.NotifyTitleMost)
 
-	authors := uniqueOrderedLabels(batch.Comments, func(c db.ReviewComment) string { return c.AuthorName }, 3)
+	authors := uniqueOrderedLabels(batch.Comments, func(c reviewstore.ReviewComment) string { return c.AuthorName }, 3)
 	sections := uniqueOrderedLabels(batch.Comments, sectionName, 3)
 
 	countLabel := fmt.Sprintf("%d new comments", n)
@@ -272,7 +272,7 @@ func formatReviewDigest(batch db.ReviewCommentDigestBatch) (title, body string) 
 
 // echoReviewDigest persists an external review comment summary into the Assistant Inbox
 // and (best-effort) as a quiet non-waking bookkeeping note in an originating assistant conversation.
-func echoReviewDigest(ctx context.Context, host Delivery, batch db.ReviewCommentDigestBatch, reviewLink string) {
+func echoReviewDigest(ctx context.Context, host Delivery, batch reviewstore.ReviewCommentDigestBatch, reviewLink string) {
 	if len(batch.Comments) == 0 {
 		return
 	}
@@ -281,7 +281,7 @@ func echoReviewDigest(ctx context.Context, host Delivery, batch db.ReviewComment
 		return
 	}
 	latest := batch.Comments[len(batch.Comments)-1]
-	authors := uniqueOrderedLabels(batch.Comments, func(c db.ReviewComment) string { return c.AuthorName }, 3)
+	authors := uniqueOrderedLabels(batch.Comments, func(c reviewstore.ReviewComment) string { return c.AuthorName }, 3)
 	excerpts := reviewDigestExcerpts(batch, 5)
 	previewLine := fmt.Sprintf("%s (%s): %s",
 		strings.TrimSpace(latest.AuthorName),
@@ -334,7 +334,7 @@ func echoReviewDigest(ctx context.Context, host Delivery, batch db.ReviewComment
 	}
 }
 
-func uniqueOrderedLabels(comments []db.ReviewComment, pick func(db.ReviewComment) string, limit int) string {
+func uniqueOrderedLabels(comments []reviewstore.ReviewComment, pick func(reviewstore.ReviewComment) string, limit int) string {
 	seen := make(map[string]bool, len(comments))
 	var kept []string
 	extra := 0

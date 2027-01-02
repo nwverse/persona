@@ -47,9 +47,7 @@ func assertWorkspaceOwner(t *testing.T, e *todoEnv, st todoStore, owner string) 
 			t.Errorf("GET task %s has %d workspace links, want %d", td.ID, count, want)
 		}
 	}
-	e.s.todos.mu.RLock()
-	indexed := e.s.todos.spacesByKey["machine/work"]
-	e.s.todos.mu.RUnlock()
+	indexed := e.s.book().SpaceHolder("machine/work")
 	rows, err := st.ListAllTodoSpaces(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -322,10 +320,25 @@ func TestTodoWorkspacePendingAutomaticWrite(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("automatic transaction did not finish")
 			}
-			// Joining writing waits for any still-finishing automatic transaction; no guessed sleep.
-			e.s.todos.writing.Lock()
-			e.s.todos.writing.Unlock()
 			owner := map[string]string{"move": "task_b", "unlink": "", "rename": "task_a"}[action]
+			// The explicit request and AutoLinkUnlinkedTodoAgent both publish under the book's write boundary, which
+			// the completed request has left. Wait for the real durable and in-memory agent state instead of taking
+			// that private lock or guessing with a sleep.
+			waitFor(t, "automatic workspace link to settle", func() bool {
+				if got := e.todoOf("machine", "discovered"); got != owner {
+					return false
+				}
+				rows, err := st.ListAllTodoAgents(context.Background())
+				if err != nil {
+					return false
+				}
+				for _, row := range rows {
+					if row.ReleasedAt == nil && (row.TodoID != owner || action == "rename" && row.Via != "machine/renamed") {
+						return false
+					}
+				}
+				return true
+			})
 			if got := e.todoOf("machine", "discovered"); got != owner {
 				t.Errorf("live agent owner=%q, want %q", got, owner)
 			}

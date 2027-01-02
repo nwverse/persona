@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // ultraSwitches acts on the ultracode switches of this connection's sessions.
@@ -24,14 +25,14 @@ type ultracodePort struct {
 func (p ultracodePort) IsAssistant(id string) bool { return p.n.isAssistantSessionIn(id, p.pass) }
 
 func (p ultracodePort) Evidence(id string) ultracode.Evidence {
-	var m quickMeta
+	var m metadata.Meta
 	path := p.n.transcriptPathIn(id, p.pass)
 	if path != "" {
-		if st, err := p.pass.files().stat(path); err == nil {
-			m = p.n.meta(path, st)
+		if st, err := p.pass.files().Stat(path); err == nil {
+			m = p.n.metadata().Read(path, st)
 		}
 	}
-	return ultracode.NewEvidence(path, m.ultracode, m.ultracodeAt, m.version, m.versionAt, p.n.shownModel(id, m.model), m.bgWait)
+	return ultracode.NewEvidence(path, m.Tail().Ultracode, m.Tail().UltracodeAt, m.Tail().Version, m.Tail().VersionAt, p.n.shownModel(id, m.Tail().Model), m.Pending())
 }
 
 func (p ultracodePort) Agent(id string) (host.Agent, bool) { return p.n.agent(id) }
@@ -45,7 +46,7 @@ func (p ultracodePort) IsGuest(ctx context.Context, id string) (bool, error) {
 }
 
 func (p ultracodePort) InputTurn(ctx context.Context, id string) (func(), error) {
-	return p.n.execution().InputTurn(ctx, id, &p.n.starts, p.n.books().Switches())
+	return p.n.execution().InputTurn(ctx, id, &p.n.sessionLaunch, p.n.books().Switches())
 }
 
 func (p ultracodePort) Pane(ctx context.Context, id string) (string, error) {
@@ -61,8 +62,8 @@ func (p ultracodePort) Notify(asked bool) {
 		p.n.notifySessions()
 		return
 	}
-	list, incomplete := p.n.sessionListWithCompleteness(context.Background(), false)
-	p.n.publish(list, incomplete)
+	list, incomplete := p.n.listing().Snapshot(context.Background(), false)
+	p.n.publisher().Publish(list, incomplete)
 }
 
 func (p ultracodePort) DrivesScreen(pane string) bool { return p.n.paneIO().TypesInto(pane) }
@@ -91,8 +92,7 @@ func (p ultracodePort) StartsIn(ctx context.Context) (version string, onScreen b
 }
 
 func (p ultracodePort) TakeBigRead() (done func()) {
-	bgSlot <- struct{}{}
-	return func() { <-bgSlot }
+	return metadata.TakeSlot()
 }
 
 // checkUltracodeStart asks the CLI a new session runs whether it can start with ultracode on.

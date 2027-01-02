@@ -23,7 +23,7 @@ type agentPair struct {
 	session string
 }
 
-func activeAgentPairs(t Todo) []agentPair {
+func activeAgentPairs(t todobook.Todo) []agentPair {
 	var pairs []agentPair
 	for _, a := range t.Agents {
 		if a.Active() && a.MachineID != "" && a.SessionID != "" {
@@ -93,7 +93,7 @@ func splitAnswerSends(f *fakeHub, sentBefore int, answer string, replacement age
 }
 
 // handoffDecisionTask raises a decision and performs a real continues handoff, returning the replacement pair.
-func handoffDecisionTask(t *testing.T) (st *db.DB, s *Service, f *fakeHub, todo Todo, asked acceptance.Ask, replacement agentPair, oldPairs []agentPair, sentBefore int) {
+func handoffDecisionTask(t *testing.T) (st *db.DB, s *Service, f *fakeHub, todo todobook.Todo, asked acceptance.Ask, replacement agentPair, oldPairs []agentPair, sentBefore int) {
 	t.Helper()
 	st = todoTestDB(t)
 	s, f, todos := newBatchDecisionEnvForStore(t, st)
@@ -209,9 +209,9 @@ func TestStaleDecisionAcceptReturnsConflictWithRow(t *testing.T) {
 	todo := todos[0]
 	raiseDecision(t, s, f, todo, todos, releaseDecision())
 	asked, _ := s.accept.Ask(todo.ID)
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewRework
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "new work"})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "new work"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -280,7 +280,7 @@ func answerDecisionOption(s *Service, id string, askedAt time.Time, option strin
 
 // replacementAgent reports the single active new member of a handoff to-do once every predecessor in old has become
 // inactive. It is the shared predicate of the wait and the old-snapshot assertion.
-func replacementAgent(td Todo, old map[[2]string]struct{}) (machine, session string, ready bool) {
+func replacementAgent(td todobook.Todo, old map[[2]string]struct{}) (machine, session string, ready bool) {
 	active := 0
 	for _, a := range td.Agents {
 		if !a.Active() {
@@ -316,7 +316,7 @@ func waitReplacementAgent(t *testing.T, s *Service, id string, old map[[2]string
 }
 
 // newBatchDecisionEnvForStore starts one supervised task on the caller's database.
-func newBatchDecisionEnvForStore(t *testing.T, st *db.DB) (*Service, *fakeHub, []Todo) {
+func newBatchDecisionEnvForStore(t *testing.T, st *db.DB) (*Service, *fakeHub, []todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -333,9 +333,7 @@ func newBatchDecisionEnvForStore(t *testing.T, st *db.DB) (*Service, *fakeHub, [
 	}
 	var id string
 	waitFor(t, "the first agent link", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for todoID, td := range s.todos.todos {
+		for todoID, td := range todoRowsForTest(s) {
 			if len(td.Agents) == 1 {
 				id = todoID
 				return true
@@ -343,5 +341,5 @@ func newBatchDecisionEnvForStore(t *testing.T, st *db.DB) (*Service, *fakeHub, [
 		}
 		return false
 	})
-	return s, f, []Todo{todoNow(s, id)}
+	return s, f, []todobook.Todo{todoNow(s, id)}
 }

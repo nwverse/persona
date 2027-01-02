@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -998,12 +999,9 @@ func (h *Manager) report() extwire.Report {
 			x.Computer, _ = json.Marshal(c)
 			x.ScreenPort = x.ScreenPort || c.Enabled
 		}
-		if b := h.browserOf(m); b != nil {
+		if b := h.browserOf(m); b != nil && devicecontrol.ProjectBrowserInMachineExtras(m.browserOS()) {
 			x.Browser, _ = json.Marshal(b)
-			m.mu.Lock()
-			isDarwin := m.info.OS == "darwin"
-			m.mu.Unlock()
-			if isDarwin && b.Backend != CDPBrowserBackend {
+			if m.browserOS() == "darwin" && b.Backend != CDPBrowserBackend {
 				x.ScreenPort = x.ScreenPort || b.Enabled
 			}
 		}

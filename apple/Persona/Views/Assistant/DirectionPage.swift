@@ -250,6 +250,8 @@ struct DirectionPage: View {
     @State private var openAgents: Set<String> = []
     #if os(iOS)
     @State private var okrStore = DirectionOKRStore()
+    /// OKR task titles/phases indexed once per direction-tree revision (P4); read O(1) from the list body.
+    @State private var okrTaskInfo: [String: DirectionOKRTaskInfo] = [:]
     @State private var selectedTodoID: String?
     #endif
 
@@ -305,6 +307,16 @@ struct DirectionPage: View {
         }
         // On open and on every hello (a reconnect); after this device's moves through `DirectionFilings.page`.
         .task(id: model.hubHellos) { page.open(hello: model.hubHellos, api: model.api) }
+        #if os(iOS)
+        // Rebuild the OKR task index once per direction-tree revision and page identity, never per body. The id
+        // guards split-view reuse when SwiftUI swaps this page's direction while the tree revision is unchanged.
+        .task(id: OKRTaskInfoKey(
+            directionID: id,
+            revision: model.assistantDomain.directionTreeRevision
+        )) {
+            okrTaskInfo = Self.okrTaskInfo(direction?.tasks ?? [])
+        }
+        #endif
         // Unpinned while open (the tree push drops it) or pinned again: one read says which.
         .onChange(of: direction == nil) { page.refresh(model.api) }
     }
@@ -322,7 +334,11 @@ struct DirectionPage: View {
                 }
             }
             #if os(iOS)
-            DirectionOKRPageSection(store: okrStore)
+            DirectionOKRPageSection(
+                store: okrStore,
+                taskInfo: okrTaskInfo,
+                onOpenTask: openLinkedTask
+            )
             #endif
             if !tasks.isEmpty {
                 Section {
@@ -354,6 +370,36 @@ struct DirectionPage: View {
         .modifier(DirectionOKRPageHost(directionID: id, store: okrStore))
         #endif
     }
+
+    #if os(iOS)
+    /// Identity for the cached OKR task index: both the page direction and the tree projection revision.
+    private struct OKRTaskInfoKey: Equatable {
+        let directionID: String
+        let revision: Int
+    }
+
+    /// Builds the OKR task index once per tree revision (see the revision `.task` in `body`), not during list body.
+    private static func okrTaskInfo(_ tasks: [DirectionTree.TaskNode]) -> [String: DirectionOKRTaskInfo] {
+        Dictionary(
+            tasks.map { task in
+                (task.id, DirectionOKRTaskInfo(
+                    id: task.id,
+                    title: task.displayTitle,
+                    status: task.state.text
+                ))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func openLinkedTask(_ id: String) {
+        if horizontalSizeClass == .regular {
+            selectedTodoID = id
+        } else {
+            shownTodo = TodoDetailRoute(id: id)
+        }
+    }
+    #endif
 
     @ViewBuilder
     private func directionTaskRows(_ task: DirectionTree.TaskNode, regular: Bool) -> some View {

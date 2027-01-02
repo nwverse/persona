@@ -315,6 +315,9 @@ var inboxLedgerAllowedPackages = []string{
 	"internal/assistant/inbox/sending",
 	"internal/assistant/inbox/assist",
 	"internal/assistant/inbox/source",
+	"internal/assistant/inbox/replyflow",
+	"internal/assistant/inbox/suggestion",
+	"internal/assistant/inbox/workbench",
 	"internal/assistant/task/inboxlink",
 }
 

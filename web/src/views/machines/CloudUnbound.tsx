@@ -4,7 +4,7 @@
 // with "Link…", which asks which computer runs on it (the computers not linked yet) and binds that one.
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { bindingOf, bindMachineCloud, bindRequest, cloudFailure, fetchCloudHosts, hostKey, hostName, patchBinding, reloadCloud, unboundHosts, useCloudStore, type CloudFailure } from "../../lib/cloud-hosts";
+import { bindingOf, bindMachineCloud, bindRequest, cloudFailure, fetchCloudHosts, hostKey, hostName, nothingSetUp, patchBinding, reloadCloud, unboundHosts, useCloudStore, type CloudFailure } from "../../lib/cloud-hosts";
 import type { CloudHost, CloudHosts } from "../../lib/extension-wire";
 import { credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { onDefaultManager, onManagerChoice, shownManager } from "../../lib/manager-choice";
@@ -168,6 +168,7 @@ export function CloudUnbound({ machines }: { machines: readonly Pick<Machine, "i
             loading={!hosts}
             failure={readFailure}
             empty={t("machines-cloud.link_empty")}
+            firstRun={!!hosts && nothingSetUp(hosts, store.providers)}
             action={(h) => <LinkTo host={h} busy={busy === hostKey(h)} disabled={!!busy} onPick={(anchor) => setPicking({ host: h, anchor })} />}
           />
         </Dialog>

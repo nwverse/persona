@@ -18,6 +18,7 @@ vi.hoisted(() => {
   HTMLElement.prototype.scrollIntoView ??= () => {};
 });
 
+const { integrationHref } = await import("../../lib/settings-href");
 const { CloudSection, CLOUD_POLL_MS } = await import("./CloudSection");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -137,6 +138,47 @@ describe("unbound", () => {
     expect($("[data-testid=cloud-action-start]")).not.toBeNull();
   });
 
+  it("with nothing set up says what to do first, and leads to the settings", async () => {
+    const unset = (provider: string, name: string) => ({ extension: "example-cloud", provider, provider_name: name, code: "not_configured", error: `${name} is not set up yet.` });
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [{ ...PROVIDER, id: "x" }, { ...PROVIDER, id: "y" }] });
+    routes["GET /api/v1/extensions/-/cloud/instances"] = () => json({ hosts: [], problems: [unset("x", "One Cloud"), unset("y", "Two Cloud")] });
+    await render();
+    await click($("[data-testid=cloud-link-open]"));
+    expect($("[data-testid=cloud-first-run]")?.textContent).toContain(t("machines-cloud.first_step_settings"));
+    expect($("[data-testid=cloud-problems]"), "not set up is not a failure").toBeNull();
+    await click($("[data-testid=cloud-settings]"));
+    expect(location.pathname + location.search).toBe(integrationHref({ kind: "extension", id: "example-cloud" }));
+    history.replaceState(null, "", "/");
+  });
+
+  it("is not first use when a provider is set up and has no server left to link", async () => {
+    const unset = { extension: "example-cloud", provider: "y", provider_name: "Two Cloud", code: "not_configured", error: "Two Cloud is not set up yet." };
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [PROVIDER, { ...PROVIDER, id: "y" }] });
+    for (const answer of [{ hosts: [], problems: [unset] }, { hosts: [hostOf()], problems: [unset] }, { hosts: [], problems: [unset], partial: true }]) {
+      routes["GET /api/v1/extensions/-/cloud/instances"] = () => json(answer);
+      await render();
+      await click($("[data-testid=cloud-link-open]"));
+      expect($("[data-testid=cloud-first-run]")).toBeNull();
+      expect($("[data-testid=cloud-host-list-empty]")?.textContent).toBe(t("machines-cloud.link_empty"));
+      expect($("[data-testid=cloud-problems]")?.textContent ?? "").toBe(answer.partial ? t("machines-cloud.partial") : "");
+      act(() => root.unmount());
+      root = createRoot(host);
+      resetCloudStore();
+    }
+  });
+
+  it("names the providers that failed with their reason, and only counts the ones nobody set up", async () => {
+    routes["GET /api/v1/extensions/-/cloud/instances"] = () => json({ hosts: [], problems: [
+      { extension: "example-cloud", provider: "x", provider_name: "One Cloud", code: "not_signed_in", error: "One Cloud is not signed in (The key was refused.)" },
+      { extension: "example-cloud", provider: "y", provider_name: "Two Cloud", code: "not_configured", error: "Two Cloud is not set up yet." },
+    ] });
+    await render();
+    await click($("[data-testid=cloud-link-open]"));
+    expect($("[data-testid=cloud-first-run]")).toBeNull();
+    expect($("[data-testid=cloud-problems]")?.textContent).toBe("One Cloud is not signed in (The key was refused.)");
+    expect($("[data-testid=cloud-unset]")?.textContent).toBe(t("machines-cloud.unset_line", { count: 1, names: "Two Cloud" }));
+  });
+
   it("says why a link was refused", async () => {
     await render();
     routes["GET /api/v1/extensions/-/cloud/instances"] = () => json({ hosts: [{ ...hostOf(), machine_id: undefined }], problems: [] });
@@ -155,7 +197,10 @@ describe("bound", () => {
     expect($("[data-cloud-state]")?.textContent).toBe(t("machines-cloud.state_running"));
     expect($("[data-cloud-vendor]")?.textContent).toBe("examplecloud");
     expect($("[data-testid=cloud-address]")?.textContent).toBe("203.0.113.7");
-    expect($("[data-testid=cloud-facts]")?.textContent).toBe("region-a-1 · 4 vCPU · 16 GB · 100 GB");
+    const fact = (key: string) => $(`[data-testid=cloud-facts] [data-fact=${key}] dd`)?.textContent;
+    expect(fact("place")).toBe("region-a-1");
+    expect(fact("size")).toBe("4 vCPU · 16 GB · 100 GB");
+    expect(fact("system"), "not known: no empty line").toBeUndefined();
     expect([...document.querySelectorAll("[data-testid=cloud-row-actions] button")].map((b) => b.textContent)).toEqual([t("machines-cloud.action_stop"), t("machines-cloud.action_reboot")]);
     await click(document.querySelector(`button[aria-label="${t("machines-cloud.more")}"]`));
     expect(menuLabels()).toEqual([t("machines-cloud.action_force_stop"), t("machines-cloud.action_sync_ip"), t("machines-cloud.action_console"), t("machines-cloud.unlink")]);
@@ -227,6 +272,30 @@ describe("bound", () => {
     expect($("[data-testid=cloud-outcome]")?.textContent).toBe("Renewed until March.");
   });
 
+  it("says so when Persona can only look at the server, and keeps the console at hand", async () => {
+    bound({ host: hostOf({ console_url: "https://console.example.com/x" }, [a("sync_ip", "read"), a("console", "read")]) });
+    await render();
+    expect($("[data-testid=cloud-watch-only]")?.textContent).toContain(t("machines-cloud.watch_only_console"));
+    const open = vi.fn(() => null);
+    vi.stubGlobal("open", open);
+    routes["POST /api/v1/machines/build/cloud/actions"] = () => json({ status: "done", url: "https://console.example.com/x" });
+    await click($("[data-testid=cloud-watch-console]"));
+    expect(open).toHaveBeenCalledWith("https://console.example.com/x", "_blank", "noopener,noreferrer");
+  });
+
+  it("does not call a server that is on its way, or one with power actions, view only", async () => {
+    bound({ host: hostOf({ state: "stopping" }, [a("sync_ip", "read")]) });
+    await render();
+    expect($("[data-testid=cloud-watch-only]")).toBeNull();
+  });
+
+  it("leads to the settings when the provider's key no longer works", async () => {
+    bound({ host: undefined, problem: { extension: "example-cloud", provider: MAIN, provider_name: "Example Cloud", code: "not_signed_in", error: "Example Cloud is not signed in (The key expired.)" } });
+    await render();
+    expect($("[data-testid=cloud-problem]")?.textContent).toBe("Example Cloud is not signed in (The key expired.)");
+    expect($("[data-testid=cloud-settings]")).not.toBeNull();
+  });
+
   it("lists snapshots and takes one with a name", async () => {
     bound({ host: hostOf({}, [a("snapshot_list", "read"), a("snapshot_create")]) });
     routes["GET /api/v1/machines/build/cloud/snapshots"] = () => json({ snapshots: [{ id: "snap-1", name: "before upgrade", state: "ready" }] });
@@ -241,6 +310,9 @@ describe("bound", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await click($("[data-testid=cloud-snapshot-take]"));
+    expect(posts(), "storing one may cost money: it asks first").toHaveLength(0);
+    expect($("[data-testid=cloud-confirm-dialog]")?.textContent).toContain(t("machines-cloud.confirm_snapshot_create", { machine: "Build server", instance: "build box" }));
+    await click($("[data-testid=cloud-confirm]"));
     expect(posts()[0]?.body).toEqual({ action: "snapshot_create", confirm: true, name: "nightly" });
   });
 
@@ -380,6 +452,12 @@ describe("bound", () => {
     act(() => {
       takeBtn.click();
       takeBtn.click();
+    });
+    expect(createCount, "a double press only asks").toBe(0);
+    const confirmBtn = $("[data-testid=cloud-confirm]")!;
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
     });
     expect(createCount).toBe(1);
     act(() => resolveCreate(json({ status: "accepted" }, 202)));

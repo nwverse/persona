@@ -14,6 +14,7 @@ import {
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
   waitingCardRows,
+  withLinkedAgents,
 } from "./todo-domain-wire";
 import { splitTodoPatchByDomain } from "./todo-patch-split";
 import { failedToStart, todoStatus } from "./todos";
@@ -446,5 +447,66 @@ describe("multi-manager same-ID isolation", () => {
       personalItemToTodo({ id: "p-only", title: "Personal only", created_at: "2026-12-30T09:00:00Z", updated_at: "2026-12-30T09:00:00Z" }),
     ]);
     expect(merged.map((r) => `${r.manager ?? ""}:${r.id}`)).toEqual(["mgr-a:dup", "mgr-b:dup", ":p-only"]);
+  });
+});
+
+describe("taskSummaryToTodo with planning", () => {
+  it("flattens planning fields and preserves non-empty planning agents", () => {
+    const row = taskSummaryToTodo(summary({
+      planning: {
+        notes: "Your words: Ship cleanly",
+        after: ["todo_prev" as TaskSummary["id"]],
+        prerequisite_blockers: ["todo_prev" as never],
+        require_accepted_after: true,
+        dependencies_complete: true,
+        start_error: "launcher timeout",
+        due_date: "2026-12-31",
+        agents: [{
+          machine_id: "mac" as never,
+          session_id: "s1" as never,
+          title: "Prior agent",
+          cwd: "/repo",
+          linked_at: "2026-12-01T00:00:00Z",
+          released_at: "2026-12-01T01:00:00Z",
+        }],
+      },
+    }));
+    expect(row).toMatchObject({
+      notes: "Your words: Ship cleanly",
+      after: ["todo_prev"],
+      prerequisite_blockers: ["todo_prev"],
+      require_accepted_after: true,
+      start_error: "launcher timeout",
+      due_date: "2026-12-31",
+    });
+    expect(row.agents).toHaveLength(1);
+    expect(row.agents?.[0].released_at).toBe("2026-12-01T01:00:00Z");
+  });
+
+  it("leaves agents undefined when planning.agents is empty so withLinkedAgents attaches live sessions", () => {
+    const row = taskSummaryToTodo(summary({
+      id: "todo_live" as TaskSummary["id"],
+      planning: {
+        notes: "",
+        after: [],
+        prerequisite_blockers: [],
+        require_accepted_after: false,
+        dependencies_complete: true,
+        agents: [],
+      },
+    }));
+    expect(row.agents).toBeUndefined();
+    const linked = withLinkedAgents([row], [{
+      machine_id: "mac",
+      session_id: "s_live",
+      manager: "m1",
+      todo: { id: "todo_live", title: "Live" },
+      started_at: "2026-12-01T00:00:00Z",
+      title: "Live worker",
+      cwd: "/repo",
+      agent: "claude",
+    }]);
+    expect(linked[0].agents).toHaveLength(1);
+    expect(linked[0].agents?.[0].session_id).toBe("s_live");
   });
 });

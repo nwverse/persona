@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"pgregory.net/rapid"
 )
 
@@ -34,31 +34,33 @@ type rapidMemStore struct {
 	updates int
 }
 
-func (m *rapidMemStore) A2ACreate(context.Context, db.A2ARow) (*db.A2ARow, error) {
+func (m *rapidMemStore) A2ACreate(context.Context, assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (m *rapidMemStore) A2ARequest(context.Context, string, string) (*db.A2ARow, error) {
+func (m *rapidMemStore) A2ARequest(context.Context, string, string) (*assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (m *rapidMemStore) A2AGet(context.Context, string) (*db.A2ARow, error) {
+func (m *rapidMemStore) A2AGet(context.Context, string) (*assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (m *rapidMemStore) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error) {
+func (m *rapidMemStore) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 func (m *rapidMemStore) A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error) {
 	return 0, nil
 }
-func (m *rapidMemStore) A2AUpdate(context.Context, *db.A2ARow, time.Time, *time.Time) (bool, error) {
+func (m *rapidMemStore) A2AUpdate(context.Context, *assistantwire.A2ARow, time.Time, *time.Time) (bool, error) {
 	m.updates++
 	return true, nil
 }
-func (m *rapidMemStore) A2AClaim(context.Context, int) ([]db.A2ARow, error) { return nil, nil }
-func (m *rapidMemStore) A2AReady(context.Context, string, string) error     { return nil }
-func (m *rapidMemStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error) {
+func (m *rapidMemStore) A2AClaim(context.Context, int) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (m *rapidMemStore) A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error) {
+func (m *rapidMemStore) A2AReady(context.Context, string, string) error { return nil }
+func (m *rapidMemStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]assistantwire.A2ARow, error) {
+	return nil, nil
+}
+func (m *rapidMemStore) A2ALaunchesForTargets(context.Context, string, []string) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 
@@ -96,7 +98,7 @@ func TestRapidFailTransitions(t *testing.T) {
 		}
 		withLaunch := rapid.Bool().Draw(t, "launch")
 		task := &a2aTask{
-			A2ARow:   db.A2ARow{ID: "rapid-fail", State: Working},
+			A2ARow:   assistantwire.A2ARow{ID: "rapid-fail", State: Working},
 			TaskBody: a2aBody{Events: events},
 		}
 		if withLaunch {
@@ -141,7 +143,7 @@ func TestRapidFailTransitions(t *testing.T) {
 // conflicting-content duplicate error, and the history cap.
 func TestRapidAppendOnceDedupeAndCap(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		task := &a2aTask{A2ARow: db.A2ARow{ID: "rapid-append", State: Working}}
+		task := &a2aTask{A2ARow: assistantwire.A2ARow{ID: "rapid-append", State: Working}}
 		ev := a2aEvent{ID: "same-id", Kind: "message", Text: "hello", Seq: 1}
 
 		added, err := AppendOnce(task, ev)
@@ -170,7 +172,7 @@ func TestRapidAppendOnceDedupeAndCap(t *testing.T) {
 
 	// The hard history cap rejects new events once the non-terminal limit is met.
 	capped := &a2aTask{
-		A2ARow:   db.A2ARow{ID: "rapid-cap", State: Working},
+		A2ARow:   assistantwire.A2ARow{ID: "rapid-cap", State: Working},
 		TaskBody: a2aBody{Events: make([]a2aEvent, a2aMaxEvents-2)},
 	}
 	if added, err := AppendOnce(capped, a2aEvent{ID: "overflow", Kind: "message"}); err == nil || added {
@@ -233,7 +235,7 @@ func TestRapidConfirmationWindow(t *testing.T) {
 		st := &rapidMemStore{}
 		eng := New(nil, &a2aWakeBook{}, nil)
 		task := &a2aTask{
-			A2ARow: db.A2ARow{ID: "rapid-window", State: Working},
+			A2ARow: assistantwire.A2ARow{ID: "rapid-window", State: Working},
 			TaskBody: a2aBody{Events: []a2aEvent{{
 				ID:           "m1",
 				Kind:         "message",

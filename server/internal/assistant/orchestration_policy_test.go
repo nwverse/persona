@@ -132,7 +132,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 	})
 
 	t.Run("B8_rework_two_round_stalled_cap", func(t *testing.T) {
-		v := &Supervision{Round: 2, StalledReworkRounds: 2}
+		v := &todobook.Supervision{Round: 2, StalledReworkRounds: 2}
 		if blocked, safety, _ := v.ReworkBlockedForPolicy("", false); !blocked || safety {
 			t.Fatalf("guided should hit 2-round stalled cap: blocked=%v safety=%v", blocked, safety)
 		}
@@ -145,10 +145,12 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			v.Permissions, v.MaxReworkRounds = savedtest.Autonomous(v.Permissions), new(2)
 		})
 		f.setSessions(todo.Agents[0].MachineID, proto.Session{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID, Status: proto.StatusIdle})
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Round = 2
-		s.todos.todos[todo.ID].Supervision.StalledReworkRounds = 2
-		s.todos.mu.Unlock()
+		ledger162 := seedSupervisionCopy(t, s, todo.ID)
+		ledger162.Round = 2
+		ledger162.StalledReworkRounds = 2
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger162); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 		args, _ := json.Marshal(map[string]any{
 			"todo_id": todo.ID,
 			"verdict": todobook.ReviewRework,
@@ -263,7 +265,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 
 	t.Run("B11_decision_repark_scope_resume_otherwork", func(t *testing.T) {
 		// readDecisionForPolicy: omitted cost_of_waiting/leads_to/recommend.
-		opts := []DecisionOption{{Label: "Approve"}, {Label: "Reject"}}
+		opts := []todobook.DecisionOption{{Label: "Approve"}, {Label: "Reject"}}
 		if _, err := readDecisionForPolicy(whyIrreversible, "Delete old backups?", "", "", opts, false); err == nil {
 			t.Fatal("guided should refuse missing cost_of_waiting/leads_to/recommend")
 		}
@@ -284,16 +286,18 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			s, _, todo := newSupervisedService(t)
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
 			until := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Supervision.State = todobook.ReviewParked
-			s.todos.todos[todo.ID].Supervision.Reviews = []TaskReview{{
+			ledger315 := seedSupervisionCopy(t, s, todo.ID)
+			ledger315.State = todobook.ReviewParked
+			ledger315.Reviews = []todobook.TaskReview{{
 				At:        time.Now().UTC(),
 				Verdict:   todobook.ReviewParked,
 				WaitingOn: parkDate,
 				Until:     time.Now().Add(time.Hour).UTC(),
 				Parks:     maxReparks + 1,
 			}}
-			s.todos.mu.Unlock()
+			if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger315); seedErr != nil {
+				t.Fatal(seedErr)
+			}
 			parkArgs, _ := json.Marshal(map[string]any{
 				"todo_id":    todo.ID,
 				"verdict":    todobook.ReviewParked,
@@ -305,7 +309,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 					"url":        "https://example.com/releases/window",
 					"target":     until,
 					"wake":       "scheduled deploy window opens",
-					"next_actor": nextActorExternal,
+					"next_actor": todobook.NextActorExternal,
 				},
 			})
 			res, err := s.toolTaskReview(ctx, "conv1", parkArgs)
@@ -466,7 +470,7 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 				Capabilities: &proto.SessionCapabilities{StopCause: cause},
 			}
 			f.setSessions(ag.MachineID, sess)
-			err := s.resumeAllowed(ctx, "conv1", am, sess, "continued by supervisor", nil, resumeReview{})
+			err := s.resumeAllowed(ctx, "conv1", am, sess, "continued by supervisor", nil, todobook.NewResumeReview())
 			if err == nil || !strings.Contains(err.Error(), "cannot be resumed by the assistant") {
 				t.Fatalf("A5 violated: stop cause %s was resumable in model_led: %v", cause, err)
 			}
@@ -487,7 +491,6 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		s.schedule().NoteRound("server", "sched-chat", "sched_1", "Nightly check", time.Now())
-		s.schedule().NoteCleanRound("sched-chat", "sched_1")
 		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title":          "Scheduled check action",
 			"prompt":         "Modify production config",
@@ -507,9 +510,11 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 	t.Run("A7_state_consistency_open_wait_and_active_agent", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Waits = &OwnerWait{At: time.Now().UTC(), Reason: "Waiting for owner"}
-		s.todos.mu.Unlock()
+		ledger555 := seedSupervisionCopy(t, s, todo.ID)
+		ledger555.Waits = &todobook.OwnerWait{At: time.Now().UTC(), Reason: "Waiting for owner"}
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger555); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 		args, _ := json.Marshal(map[string]any{
 			"todo_id": todo.ID,
 			"verdict": todobook.ReviewAccepted,
@@ -532,7 +537,7 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 			t.Fatalf("A8 violated: >8 tasks not refused: %v", err)
 		}
 		// Global 10-round rework safety valve MUST still block in model_led!
-		v := &Supervision{Round: todobook.MaxTotalReworkRounds, StalledReworkRounds: 0}
+		v := &todobook.Supervision{Round: todobook.MaxTotalReworkRounds, StalledReworkRounds: 0}
 		if blocked, safety, count := v.ReworkBlockedForPolicy(reworkSubstantiveNew, true); !blocked || !safety || count != todobook.MaxTotalReworkRounds {
 			t.Fatalf("A8 violated: global safety cap failed: blocked=%v safety=%v count=%d", blocked, safety, count)
 		}
@@ -540,16 +545,18 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 		s2, _, todo := newSupervisedService(t)
 		setSettings(t, s2, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		until := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
-		s2.todos.mu.Lock()
-		s2.todos.todos[todo.ID].Supervision.State = todobook.ReviewParked
-		s2.todos.todos[todo.ID].Supervision.Reviews = []TaskReview{{
+		ledger591 := seedSupervisionCopy(t, s2, todo.ID)
+		ledger591.State = todobook.ReviewParked
+		ledger591.Reviews = []todobook.TaskReview{{
 			At:        time.Now().UTC(),
 			Verdict:   todobook.ReviewParked,
 			WaitingOn: parkDate,
 			Until:     time.Now().Add(time.Hour).UTC(),
 			Parks:     1 + maxReparksModelLed,
 		}}
-		s2.todos.mu.Unlock()
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s2, todo.ID, ledger591); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 		parkArgs, _ := json.Marshal(map[string]any{
 			"todo_id":    todo.ID,
 			"verdict":    todobook.ReviewParked,
@@ -561,7 +568,7 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 				"url":        "https://example.com/releases/window",
 				"target":     until,
 				"wake":       "scheduled deploy window opens",
-				"next_actor": nextActorExternal,
+				"next_actor": todobook.NextActorExternal,
 			},
 		})
 		if _, err := s2.toolTaskReview(ctx, "conv1", parkArgs); err == nil {
@@ -596,8 +603,8 @@ func TestOrchestrationPolicyC1BacklogHintOnCloseout(t *testing.T) {
 		t.Helper()
 		now := time.Now().UTC()
 		future := now.Add(48 * time.Hour)
-		add := func(id, title, origin, prio string, createdOffset time.Duration, mutate func(*Todo)) {
-			td := &Todo{
+		add := func(id, title, origin, prio string, createdOffset time.Duration, mutate func(*todobook.Todo)) {
+			td := &todobook.Todo{
 				ID:        id,
 				Title:     title,
 				Origin:    origin,
@@ -608,9 +615,7 @@ func TestOrchestrationPolicyC1BacklogHintOnCloseout(t *testing.T) {
 			if mutate != nil {
 				mutate(td)
 			}
-			s.todos.mu.Lock()
-			s.todos.todos[id] = td
-			s.todos.mu.Unlock()
+			putTodo(s, *td)
 		}
 		// 6 ready unstarted todos (1 high, 4 normal, 1 low) -> top 5 shown + (+1 more ready)
 		add("todo_r_low", "Low priority tidy", "conv1", "low", -60*time.Minute, nil)
@@ -621,16 +626,16 @@ func TestOrchestrationPolicyC1BacklogHintOnCloseout(t *testing.T) {
 		add("todo_r_high", "Urgent hotfix", "conv1", "high", -10*time.Minute, nil)
 
 		// Excluded items:
-		add("todo_ex_active", "Already running", "conv1", "high", -70*time.Minute, func(td *Todo) {
-			td.Agents = []TodoAgent{{MachineID: "box", SessionID: "running-1"}}
+		add("todo_ex_active", "Already running", "conv1", "high", -70*time.Minute, func(td *todobook.Todo) {
+			td.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "running-1"}}
 		})
-		add("todo_ex_err", "Start failed", "conv1", "high", -70*time.Minute, func(td *Todo) {
+		add("todo_ex_err", "Start failed", "conv1", "high", -70*time.Minute, func(td *todobook.Todo) {
 			td.StartError = "machine offline"
 		})
-		add("todo_ex_someday", "Deferred to someday", "conv1", "high", -70*time.Minute, func(td *Todo) {
+		add("todo_ex_someday", "Deferred to someday", "conv1", "high", -70*time.Minute, func(td *todobook.Todo) {
 			td.SomedayUntil = &future
 		})
-		add("todo_ex_blocked", "Blocked by running", "conv1", "high", -70*time.Minute, func(td *Todo) {
+		add("todo_ex_blocked", "Blocked by running", "conv1", "high", -70*time.Minute, func(td *todobook.Todo) {
 			td.After = []string{"todo_ex_active"}
 		})
 		add("todo_ex_other", "Other supervisor item", "lead-other", "high", -70*time.Minute, nil)
@@ -709,15 +714,13 @@ func TestOrchestrationPolicyC2ScheduledWorkQueueInjection(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Seed active task, workspace-queued plan, and shared_resources definition + mirror.
-	s.todos.mu.Lock()
-	s.todos.todos["todo_act_1"] = &Todo{
+	putTodo(s, todobook.Todo{
 		ID:        "todo_act_1",
 		Title:     "Build Android release APK",
 		Origin:    "conv1",
 		CreatedAt: now.Add(-15 * time.Minute),
-		Agents:    []TodoAgent{{MachineID: "box", SessionID: "s-act-1"}},
-	}
-	s.todos.mu.Unlock()
+		Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "s-act-1"}},
+	})
 
 	tasksRaw, err := json.Marshal([]PlanTask{{
 		Title:   "Run integration suite",
@@ -758,24 +761,23 @@ func TestOrchestrationPolicyC2ScheduledWorkQueueInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Register both a cleanRound session and a RunSessionID scheduled task.
-	s.schedule().NoteCleanRound("clean-sched", "sched_clean")
+	// Register a RunSessionID scheduled task.
 	s.schedule().SchedState().Mu.Lock()
 	s.schedule().SchedState().Loaded = true
 	s.schedule().SchedState().Tasks = []schedule.Task{{ID: "sched_run", Title: "Nightly check", RunSessionID: "iso-sched"}}
 	s.schedule().SchedState().Mu.Unlock()
 
-	// Guided: neither cleanRound nor isolated RunSessionID gets <persona-work-queue>.
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	// Guided: the isolated RunSessionID gets no <persona-work-queue>.
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		if strings.Contains(res.Text, "<persona-work-queue>") {
 			t.Fatalf("guided injected work queue into %s:\n%s", sid, res.Text)
 		}
 	}
 
-	// Model-led: BOTH cleanRound and isolated RunSessionID receive bounded <persona-work-queue>.
+	// Model-led: the isolated RunSessionID receives a bounded <persona-work-queue>.
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		if !strings.Contains(res.Text, "<persona-work-queue>") || !strings.Contains(res.Text, "</persona-work-queue>") {
 			t.Fatalf("model_led missing <persona-work-queue> for %s:\n%s", sid, res.Text)
@@ -796,15 +798,13 @@ func TestOrchestrationPolicyC2ScheduledWorkQueueInjection(t *testing.T) {
 	// Hard truncation stress test: many long titles still stay within the bound with balanced tags.
 	for i := 0; i < 20; i++ {
 		id := "todo_stress_" + string(rune('a'+i))
-		s.todos.mu.Lock()
-		s.todos.todos[id] = &Todo{
+		putTodo(s, todobook.Todo{
 			ID:        id,
 			Title:     strings.Repeat("VeryLongTaskTitleSegment", 6),
 			Origin:    "conv1",
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
-			Agents:    []TodoAgent{{MachineID: "box", SessionID: "s-stress-" + id}},
-		}
-		s.todos.mu.Unlock()
+			Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "s-stress-" + id}},
+		})
 	}
 	block := s.scheduledWorkQueueBlock(ctx, "clean-sched")
 	if !strings.HasPrefix(block, "<persona-work-queue>\n") || !strings.HasSuffix(block, "\n</persona-work-queue>") {
@@ -833,7 +833,7 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 				"url":        "https://example.com/releases/window",
 				"target":     until,
 				"wake":       "scheduled deploy window opens",
-				"next_actor": nextActorExternal,
+				"next_actor": todobook.NextActorExternal,
 			},
 		})
 		return b
@@ -844,7 +844,7 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 
 		// Direct helper check at Count == 4 (3rd consecutive re-park -> 7 remain under limit 10).
-		directAns := parkedAnswerForPolicy(todo.ID, Parked{
+		directAns := parkedAnswerForPolicy(todo.ID, todobook.Parked{
 			Reason:    "Waiting for scheduled deploy window",
 			Until:     untilTime,
 			WaitingOn: parkDate,
@@ -859,16 +859,18 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 		}
 
 		// End-to-end toolTaskReview moving Parks 3 -> 4 under model_led.
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.State = todobook.ReviewParked
-		s.todos.todos[todo.ID].Supervision.Reviews = []TaskReview{{
+		ledger907 := seedSupervisionCopy(t, s, todo.ID)
+		ledger907.State = todobook.ReviewParked
+		ledger907.Reviews = []todobook.TaskReview{{
 			At:        now,
 			Verdict:   todobook.ReviewParked,
 			WaitingOn: parkDate,
 			Until:     now.Add(time.Hour),
 			Parks:     maxReparks, // 3 -> next park has Count == 4
 		}}
-		s.todos.mu.Unlock()
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger907); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 
 		res, err := s.toolTaskReview(ctx, "conv1", makeParkArgs(todo.ID))
 		if err != nil {
@@ -896,7 +898,7 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 
 		// Direct helper check at Count == 1 + maxReparksModelLed (11).
 		finalCount := 1 + maxReparksModelLed
-		directAns := parkedAnswerForPolicy(todo.ID, Parked{
+		directAns := parkedAnswerForPolicy(todo.ID, todobook.Parked{
 			Reason:    "Waiting for scheduled deploy window",
 			Until:     untilTime,
 			WaitingOn: parkDate,
@@ -907,16 +909,18 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 		}
 
 		// End-to-end toolTaskReview moving Parks 10 -> 11 (10th re-park, final allowed).
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.State = todobook.ReviewParked
-		s.todos.todos[todo.ID].Supervision.Reviews = []TaskReview{{
+		ledger958 := seedSupervisionCopy(t, s, todo.ID)
+		ledger958.State = todobook.ReviewParked
+		ledger958.Reviews = []todobook.TaskReview{{
 			At:        now,
 			Verdict:   todobook.ReviewParked,
 			WaitingOn: parkDate,
 			Until:     now.Add(time.Hour),
 			Parks:     maxReparksModelLed, // 10 -> next park has Count == 11
 		}}
-		s.todos.mu.Unlock()
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger958); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 
 		res, err := s.toolTaskReview(ctx, "conv1", makeParkArgs(todo.ID))
 		if err != nil {
@@ -944,16 +948,18 @@ func TestOrchestrationPolicyReparkRemainingBudget(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Guided(v.Permissions) })
 
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.State = todobook.ReviewParked
-		s.todos.todos[todo.ID].Supervision.Reviews = []TaskReview{{
+		ledger998 := seedSupervisionCopy(t, s, todo.ID)
+		ledger998.State = todobook.ReviewParked
+		ledger998.Reviews = []todobook.TaskReview{{
 			At:        now,
 			Verdict:   todobook.ReviewParked,
 			WaitingOn: parkDate,
 			Until:     now.Add(time.Hour),
 			Parks:     maxReparks, // 3 -> next park has Count == 4
 		}}
-		s.todos.mu.Unlock()
+		if _, _, seedErr := seedSupervisionValue(context.Background(), s, todo.ID, ledger998); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 
 		res, err := s.toolTaskReview(ctx, "conv1", makeParkArgs(todo.ID))
 		if err != nil {
@@ -998,13 +1004,13 @@ func patrolFixture(t *testing.T, now time.Time) (*Service, *fakeHub) {
 	})
 	old := func(i int) time.Time { return now.Add(-time.Duration(30-i) * 24 * time.Hour) }
 	for i := range 5 {
-		putTestTodo(s, &Todo{ID: fmt.Sprintf("own%d", i), Title: fmt.Sprintf("Ownerless %d", i), Origin: "gone-conv", CreatedAt: old(i)})
-		putTestTodo(s, &Todo{ID: fmt.Sprintf("ready%d", i), Title: fmt.Sprintf("Ready %d", i), DirectionID: patrolLeads[i], CreatedAt: now.Add(-2 * time.Hour)})
-		putTestTodo(s, &Todo{ID: fmt.Sprintf("half%d", i), Title: fmt.Sprintf("Half-moved %d", i), DirectionID: "lead1", Supervision: &Supervision{Supervisor: "main1"}, CreatedAt: old(i)})
-		putTestTodo(s, &Todo{ID: fmt.Sprintf("wait%d", i), Title: fmt.Sprintf("Waiting %d", i), Origin: "lead2", WaitingOn: "the vendor's reply", CreatedAt: old(i), UpdatedAt: now.Add(-8 * 24 * time.Hour)})
+		putTestTodo(s, &todobook.Todo{ID: fmt.Sprintf("own%d", i), Title: fmt.Sprintf("Ownerless %d", i), Origin: "gone-conv", CreatedAt: old(i)})
+		putTestTodo(s, &todobook.Todo{ID: fmt.Sprintf("ready%d", i), Title: fmt.Sprintf("Ready %d", i), DirectionID: patrolLeads[i], CreatedAt: now.Add(-2 * time.Hour)})
+		putTestTodo(s, &todobook.Todo{ID: fmt.Sprintf("half%d", i), Title: fmt.Sprintf("Half-moved %d", i), DirectionID: "lead1", Supervision: &todobook.Supervision{Supervisor: "main1"}, CreatedAt: old(i)})
+		putTestTodo(s, &todobook.Todo{ID: fmt.Sprintf("wait%d", i), Title: fmt.Sprintf("Waiting %d", i), Origin: "lead2", WaitingOn: "the vendor's reply", CreatedAt: old(i), UpdatedAt: now.Add(-8 * 24 * time.Hour)})
 	}
 	done, later := now.Add(-time.Hour), now.Add(24*time.Hour)
-	for _, todo := range []*Todo{
+	for _, todo := range []*todobook.Todo{
 		{ID: "x_personal", Title: "Left out: the owner's errand"},
 		{ID: "x_marked", Title: "Left out: marked personal", Origin: "gone-conv", ItemType: db.ItemTypePersonal},
 		{ID: "x_concern", Title: "Left out: a concern", Origin: "gone-conv", Kind: db.KindConcern},
@@ -1014,10 +1020,10 @@ func patrolFixture(t *testing.T, now time.Time) (*Service, *fakeHub) {
 		{ID: "x_someday", Title: "Left out: someday", Origin: "gone-conv", SomedayUntil: &later},
 		{ID: "x_main", Title: "Left out: the main conversation's", Origin: "main1"},
 		{ID: "x_lead", Title: "Left out: a lead's own", Origin: "lead3", WaitingKind: "external"},
-		{ID: "x_supervised", Title: "Left out: supervised", Origin: "gone-conv", Supervision: &Supervision{Supervisor: "elsewhere"}},
-		{ID: "x_whole", Title: "Left out: moved whole", DirectionID: "lead1", Supervision: &Supervision{Supervisor: "lead1"}},
-		{ID: "x_working", Title: "Left out: an Agent is on it", DirectionID: "lead1", Supervision: &Supervision{Supervisor: "main1"}, Agents: []TodoAgent{{MachineID: "server", SessionID: "worker9"}}},
-		{ID: "x_outside", Title: "Left out: filed outside", DirectionID: "dir_outside", Supervision: &Supervision{Supervisor: "main1"}},
+		{ID: "x_supervised", Title: "Left out: supervised", Origin: "gone-conv", Supervision: &todobook.Supervision{Supervisor: "elsewhere"}},
+		{ID: "x_whole", Title: "Left out: moved whole", DirectionID: "lead1", Supervision: &todobook.Supervision{Supervisor: "lead1"}},
+		{ID: "x_working", Title: "Left out: an Agent is on it", DirectionID: "lead1", Supervision: &todobook.Supervision{Supervisor: "main1"}, Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "worker9"}}},
+		{ID: "x_outside", Title: "Left out: filed outside", DirectionID: "dir_outside", Supervision: &todobook.Supervision{Supervisor: "main1"}},
 		{ID: "x_recent", Title: "Left out: touched this week", Origin: "lead2", WaitingKind: "external", UpdatedAt: now.Add(-6 * 24 * time.Hour)},
 		{ID: "x_errand", Title: "Left out: the owner waits", WaitingOn: "a parcel", UpdatedAt: now.Add(-30 * 24 * time.Hour)},
 	} {
@@ -1091,7 +1097,7 @@ func TestWorkQueuePatrolNeverWokenDirectionCountsFromTheFirstSweep(t *testing.T)
 		t.Fatalf("2h after first sweep: %q", got)
 	}
 	s.autopull.RecordWake("lead2", now.Add(-30*time.Minute))
-	putTestTodo(s, &Todo{ID: "ready2", Title: "Ready 2", DirectionID: "lead3", CreatedAt: now.Add(-20 * time.Minute)})
+	putTestTodo(s, &todobook.Todo{ID: "ready2", Title: "Ready 2", DirectionID: "lead3", CreatedAt: now.Add(-20 * time.Minute)})
 	if got := s.patrolWorkQueueLines(ctx, now)[1]; !strings.HasPrefix(got, "Starving directions (3): ") || strings.Contains(got, "lead2") || strings.Contains(got, "lead3") {
 		t.Fatalf("after wake and fresh todo: %q", got)
 	}
@@ -1105,21 +1111,20 @@ func TestWorkQueuePatrolLinesReachScheduledRounds(t *testing.T) {
 	ctx, now := context.Background(), time.Now().UTC()
 	s, _ := patrolFixture(t, now)
 	s.autopull.RecordGlobalSweep(now.Add(-2*time.Hour), append([]string{}, patrolLeads...), assistantwire.SelfCheckAutopullLeaderBusy)
-	s.schedule().NoteCleanRound("clean-sched", "sched_clean")
 	s.schedule().SchedState().Mu.Lock()
 	s.schedule().SchedState().Loaded = true
 	s.schedule().SchedState().Tasks = []schedule.Task{{ID: "sched_run", Title: "Hourly patrol", RunSessionID: "iso-sched"}}
 	s.schedule().SchedState().Mu.Unlock()
 
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Guided(v.Permissions) })
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		if res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid}); strings.Contains(res.Text, "<persona-work-queue>") || strings.Contains(res.Text, "Ownerless to-dos") {
 			t.Fatalf("guided gave %s a work queue:\n%s", sid, res.Text)
 		}
 	}
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 	const openTag, closeTag = "<persona-work-queue>", "</persona-work-queue>"
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		start, end := strings.Index(res.Text, openTag), strings.Index(res.Text, closeTag)
 		if start < 0 || end < start {
@@ -1134,8 +1139,8 @@ func TestWorkQueuePatrolLinesReachScheduledRounds(t *testing.T) {
 	want := s.patrolWorkQueueLines(ctx, time.Now())
 	for i := range 20 {
 		id := fmt.Sprintf("stress%02d", i)
-		putTestTodo(s, &Todo{ID: id, Title: strings.Repeat("VeryLongTaskTitleSegment", 6), Origin: "main1", CreatedAt: now.Add(time.Duration(i) * time.Second),
-			Supervision: &Supervision{Supervisor: "main1"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "s-" + id}}})
+		putTestTodo(s, &todobook.Todo{ID: id, Title: strings.Repeat("VeryLongTaskTitleSegment", 6), Origin: "main1", CreatedAt: now.Add(time.Duration(i) * time.Second),
+			Supervision: &todobook.Supervision{Supervisor: "main1"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s-" + id}}})
 	}
 	block := s.scheduledWorkQueueBlock(ctx, "clean-sched")
 	if !strings.HasPrefix(block, openTag+"\n") || !strings.HasSuffix(block, "\n"+closeTag) || utf8.RuneCountInString(block) > scheduledWorkQueueMaxRunes {

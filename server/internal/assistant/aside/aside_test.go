@@ -10,11 +10,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,29 +29,117 @@ const (
 	promotePattern = "POST /api/v1/assistant/conversations/{id}/aside/promote"
 )
 
-// fakeHost is the side chats' Host on a platformtest.FakeBase: the origin book is a map of origins and refs, and the
-// rest answers as the test sets it.
+type toggleOriginsStore struct {
+	mu      sync.Mutex
+	inner   *platformtest.MemStore
+	readErr error
+	saveErr error
+}
+
+func (s *toggleOriginsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	err := s.readErr
+	s.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return s.inner.Setting(ctx, key, out)
+}
+
+func (s *toggleOriginsStore) PutSetting(ctx context.Context, key string, value any) error {
+	s.mu.Lock()
+	err := s.saveErr
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.inner.PutSetting(ctx, key, value)
+}
+
+type fakeOriginsHost struct {
+	store origins.Store
+	same  func(a, b string) bool
+}
+
+func (h fakeOriginsHost) OriginStore() origins.Store              { return h.store }
+func (h fakeOriginsHost) Logf(string, ...any)                     {}
+func (h fakeOriginsHost) SameMachine(a, b string) bool            { return h.same(a, b) }
+func (h fakeOriginsHost) AssistantRow(proto.Session) bool         { return true }
+func (h fakeOriginsHost) SideStarting(string) bool                { return false }
+func (h fakeOriginsHost) MainConversation(context.Context) string { return "" }
+func (h fakeOriginsHost) TitledBy(string) string                  { return "" }
+func (h fakeOriginsHost) FirstMessage(context.Context, string, string) (string, bool, bool) {
+	return "", false, false
+}
+func (h fakeOriginsHost) Evidence(context.Context) origins.Evidence { return origins.Evidence{} }
+func (h fakeOriginsHost) Backfilled(context.Context, []origins.InboxConversation) {
+}
+
+type fakeNodeAnnouncer struct {
+	mu        sync.Mutex
+	announced bool
+}
+
+func (a *fakeNodeAnnouncer) NodeAnnounced(_, capability string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.announced && capability == nodeproto.AssistantAside
+}
+
+func (a *fakeNodeAnnouncer) set(v bool) {
+	a.mu.Lock()
+	a.announced = v
+	a.mu.Unlock()
+}
+
+// fakeHost is the side chats' Host on a platformtest.FakeBase, paired with real meetingbook.Port, origins.Book, and a
+// fake NodeAnnouncer wired through WithCollaborators.
 type fakeHost struct {
 	*platformtest.FakeBase
 
-	mu         sync.Mutex
-	origins    map[string]string // conversation id -> origin
-	refs       map[string]string // conversation id -> origin_ref
-	unreadable bool              // the origins cannot be read
-	announced  bool
-	guests     map[string]bool
-	visitors   map[string]bool // in a private-chat visitor's tree, or whose cannot be told
-	machine    string          // DirectionMachine's answer
-	started    []assistantwire.StartParams
-	promoted   []string
-	promoteErr error
+	mu           sync.Mutex
+	originStore  *toggleOriginsStore
+	originsBook  *origins.Book
+	guestPort    *meetingbook.Port
+	announcer    *fakeNodeAnnouncer
+	publishSoons int
+	guests       map[string]bool
+	visitors     map[string]bool // in a private-chat visitor's tree, or whose cannot be told
+	machine      string          // DirectionMachine's answer
+	started      []assistantwire.StartParams
 }
 
 var _ Host = (*fakeHost)(nil)
 
 func newFakeHost(t *testing.T) *fakeHost {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t), origins: map[string]string{}, refs: map[string]string{},
-		guests: map[string]bool{}, visitors: map[string]bool{"visitor": true, "unsure": true}, machine: "box", announced: true}
+	t.Helper()
+	base := platformtest.NewBase(t)
+	base.SetHello(assistantwire.Hello{Locale: "en"})
+	same := func(a, b string) bool { return a != "" && a == b }
+
+	originStore := &toggleOriginsStore{inner: &platformtest.MemStore{}}
+	book := origins.NewBook(fakeOriginsHost{store: originStore, same: same})
+	ctx := t.Context()
+	_, _ = book.Note(ctx, "inbox1", origins.New("box", conversationhistory.OriginInbox, ""))
+	_, _ = book.Note(ctx, "task1", origins.New("box", conversationhistory.OriginTask, ""))
+	_, _ = book.Note(ctx, "side1", origins.New("box", conversationhistory.OriginAside, "main1"))
+
+	guestSvc := meetingbook.New(meetingbook.NewDeps(&platformtest.MemStore{}, time.Now, func(m string) string { return m }, same, func(error) {}))
+	gp := meetingbook.NewPort(func() *meetingsessionapp.Service { return guestSvc }, func() []string { return []string{"meeting_tool"} })
+	if err := gp.GuestSetRoom(ctx, "box", "room", "rec-1"); err != nil {
+		t.Fatalf("seed room: %v", err)
+	}
+
+	h := &fakeHost{
+		FakeBase:    base,
+		originStore: originStore,
+		originsBook: book,
+		guestPort:   &gp,
+		announcer:   &fakeNodeAnnouncer{announced: true},
+		guests:      map[string]bool{"guest": true},
+		visitors:    map[string]bool{"visitor": true, "unsure": true},
+		machine:     "box",
+	}
 	h.SetSessions("box",
 		proto.Session{SessionID: "main1", Assistant: true, Title: " Main chat ", Space: "health"},
 		proto.Session{SessionID: "plain", Title: "an Agent"},
@@ -59,32 +152,60 @@ func newFakeHost(t *testing.T) *fakeHost {
 		proto.Session{SessionID: "inbox1", Assistant: true},
 		proto.Session{SessionID: "task1", Assistant: true},
 		proto.Session{SessionID: "side1", Assistant: true})
-	h.guests["guest"] = true
-	h.origins["inbox1"] = conversationhistory.OriginInbox
-	h.origins["task1"] = conversationhistory.OriginTask
-	h.origins["side1"], h.refs["side1"] = conversationhistory.OriginAside, "main1"
 	return h
 }
 
-func (h *fakeHost) AppLang(_ context.Context, lang string) i18n.Lang {
-	if lang == "" {
-		return "en"
-	}
-	return i18n.Lang(lang)
+func (h *fakeHost) newComponent() *Component {
+	return New(h, WithCollaborators(
+		func() *meetingbook.Port { return h.guestPort },
+		func() *origins.Book {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.originsBook
+		},
+		func(a, b string) bool { return a != "" && a == b },
+		func() {
+			h.mu.Lock()
+			h.publishSoons++
+			h.mu.Unlock()
+		},
+		func() NodeAnnouncer { return h.announcer },
+	))
 }
 
-func (h *fakeHost) AsideParent(_ context.Context, _, id string) (string, bool, bool, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	switch o, ok := h.origins[id]; {
-	case h.unreadable:
-		return "", false, false, false
-	case !ok:
-		return "", false, true, false
-	case o != conversationhistory.OriginAside:
-		return "", false, true, true
+func (h *fakeHost) setUnreadable(unreadable bool) {
+	h.originStore.mu.Lock()
+	if unreadable {
+		h.originStore.readErr = errors.New("origins store unreadable")
+	} else {
+		h.originStore.readErr = nil
 	}
-	return h.refs[id], true, true, true
+	h.originStore.mu.Unlock()
+	// Reset the in-memory book so the next read exercises the store.
+	h.mu.Lock()
+	h.originsBook = origins.NewBook(fakeOriginsHost{
+		store: h.originStore,
+		same:  func(a, b string) bool { return a != "" && a == b },
+	})
+	h.mu.Unlock()
+}
+
+func (h *fakeHost) setPromoteErr(err error) {
+	h.originStore.mu.Lock()
+	h.originStore.saveErr = err
+	h.originStore.mu.Unlock()
+}
+
+func (h *fakeHost) originCount(t *testing.T) int {
+	t.Helper()
+	h.mu.Lock()
+	book := h.originsBook
+	h.mu.Unlock()
+	all, ok := book.All(t.Context())
+	if !ok {
+		t.Fatal("origins unreadable when counting")
+	}
+	return len(all)
 }
 
 func (h *fakeHost) DirectionMachine(context.Context, string) string { return h.machine }
@@ -96,33 +217,6 @@ func (h *fakeHost) GuestOrVisitor(_ context.Context, _, id string) (bool, error)
 }
 
 func (h *fakeHost) IsBackground(_ context.Context, id string) bool { return id == "background" }
-
-func (h *fakeHost) IsRoom(session string) bool { return session == "room" }
-
-func (h *fakeHost) OriginSet(_ context.Context, _, id, origin, ref, _ string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.origins[id], h.refs[id] = origin, ref
-}
-
-func (h *fakeHost) OriginOf(_ context.Context, id string) (string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.origins[id], !h.unreadable
-}
-
-func (h *fakeHost) PromoteAsideOrigin(_ context.Context, _, id string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.promoteErr != nil {
-		return h.promoteErr
-	}
-	h.promoted = append(h.promoted, id)
-	h.origins[id], h.refs[id] = conversationhistory.OriginUser, ""
-	return nil
-}
-
-func (h *fakeHost) NodeAnnounced(string) bool { return h.announced }
 
 func (h *fakeHost) Start(_ context.Context, p assistantwire.StartParams) (proto.Session, error) {
 	h.mu.Lock()
@@ -170,7 +264,7 @@ func TestAsideTitleSkipsQuotedContext(t *testing.T) {
 func TestRoutesRefuseAScopedDevice(t *testing.T) {
 	h := newFakeHost(t)
 	calls := answerNode(h, func(string, map[string]any) (any, error) { return nil, nil })
-	New(h).Routes()
+	h.newComponent().Routes()
 	if got := h.Patterns(); !slices.Equal(got, []string{promotePattern, openPattern}) {
 		t.Fatalf("routes %v", got)
 	}
@@ -185,8 +279,8 @@ func TestRoutesRefuseAScopedDevice(t *testing.T) {
 			t.Fatalf("%s for a scoped device: %d %s", pattern, w.Code, w.Body.String())
 		}
 	}
-	if len(calls()) != 0 || len(h.origins) != 3 {
-		t.Fatalf("a refused request reached the node (%v) or the origins (%v)", calls(), h.origins)
+	if len(calls()) != 0 || h.originCount(t) != 3 {
+		t.Fatalf("a refused request reached the node (%v) or the origins (%d)", calls(), h.originCount(t))
 	}
 }
 
@@ -198,7 +292,7 @@ func TestOpenRefusals(t *testing.T) {
 	calls := answerNode(h, func(string, map[string]any) (any, error) {
 		return nil, &rpc.Error{Code: "aside_unsupported", Message: "no side chats here"}
 	})
-	c := New(h)
+	c := h.newComponent()
 	refused := func(id, text string, status int, code string) {
 		t.Helper()
 		_, err := c.openAside(ctx, "box", id, asideRequest{Text: text}, "en")
@@ -211,16 +305,17 @@ func TestOpenRefusals(t *testing.T) {
 	for _, id := range []string{"", "nope", "plain", "old", "background", "room", "guest", "visitor", "unsure", "inbox1", "task1", "side1"} {
 		refused(id, "hi", http.StatusConflict, "aside_unsupported")
 	}
-	h.unreadable = true
+	h.setUnreadable(true)
 	if _, err := c.openAside(ctx, "box", "main1", asideRequest{Text: "hi"}, "en"); err == nil || !strings.Contains(err.Error(), "origins") {
 		t.Fatalf("unreadable origins: %v", err)
 	} else if status, _ := SideChatRefusal(err); status != 0 {
 		t.Fatalf("unreadable origins went out as a refusal: %d", status)
 	}
-	h.unreadable, h.announced = false, false
+	h.setUnreadable(false)
+	h.announcer.set(false)
 	refused("main1", "hi", http.StatusConflict, "aside_unsupported")
-	if got := calls(); len(got) != 0 || len(h.origins) != 3 {
-		t.Fatalf("a refusal asked the node (%v) or noted an origin (%v)", got, h.origins)
+	if got := calls(); len(got) != 0 || h.originCount(t) != 3 {
+		t.Fatalf("a refusal asked the node (%v) or noted an origin (%d)", got, h.originCount(t))
 	}
 	c.AnnounceSideChats(func(machine string) bool { return machine == "box" })
 	refused("main1", "hi", http.StatusConflict, "aside_unsupported") // the node's own refusal
@@ -233,17 +328,18 @@ func TestOpenRefusals(t *testing.T) {
 // the side chat's note. The conversation's own machine is the one its direction names.
 func TestOpenACopy(t *testing.T) {
 	h := newFakeHost(t)
+	c := h.newComponent()
 	var notedFirst bool
 	calls := answerNode(h, func(method string, p map[string]any) (any, error) {
 		if method != DeviceAssistantAside {
 			return nil, nil
 		}
 		id, _ := p["new_session_id"].(string)
-		parent, side, _, _ := h.AsideParent(context.Background(), "box", id)
+		parent, side, _, _ := c.asideParent(context.Background(), "box", id)
 		notedFirst = side && parent == "main1"
 		return map[string]any{"session_id": id, "mid_turn": true}, nil
 	})
-	New(h).Routes()
+	c.Routes()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/main1/aside",
 		strings.NewReader(`{"text":"> quoted\n\nWhat did the release Agent say?","client_msg_id":"c1"}`))
 	r.SetPathValue("id", "main1")
@@ -256,6 +352,12 @@ func TestOpenACopy(t *testing.T) {
 	got := calls()
 	if len(got) != 2 || !notedFirst {
 		t.Fatalf("calls %v, origin noted first %v", got, notedFirst)
+	}
+	h.mu.Lock()
+	publishSoons := h.publishSoons
+	h.mu.Unlock()
+	if publishSoons != 1 {
+		t.Fatalf("publishSoons = %d, want 1", publishSoons)
 	}
 	ask, send := got[0], got[1]
 	if ask.machine != "box" || ask.params["session_id"] != "main1" || ask.params["new_session_id"] != res.SessionID ||
@@ -273,17 +375,18 @@ func TestOpenACopy(t *testing.T) {
 // A copy whose first message is not delivered still opens: the error goes back beside the side chat.
 func TestOpenACopyWhoseSendFails(t *testing.T) {
 	h := newFakeHost(t)
+	c := h.newComponent()
 	answerNode(h, func(method string, p map[string]any) (any, error) {
 		if method == DeviceAssistantAside {
 			return map[string]any{"session_id": "picked"}, nil // a node that picked its own id
 		}
 		return nil, errors.New("the node went away")
 	})
-	res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Text: "hi"}, "en")
+	res, err := c.openAside(t.Context(), "box", "main1", asideRequest{Text: "hi"}, "en")
 	if err != nil || res.SessionID != "picked" || !strings.Contains(res.SendError, "went away") {
 		t.Fatalf("open: %+v %v", res, err)
 	}
-	if parent, side, _, _ := h.AsideParent(t.Context(), "box", "picked"); !side || parent != "main1" {
+	if parent, side, _, _ := c.asideParent(t.Context(), "box", "picked"); !side || parent != "main1" {
 		t.Fatalf("the node's own id was not noted as a side chat of main1: %q %v", parent, side)
 	}
 }
@@ -299,7 +402,7 @@ func TestOpenWithoutACopy(t *testing.T) {
 		}
 		return nil, nil
 	})
-	res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Text: "hi", ClientMsgID: "c2"}, "ja")
+	res, err := h.newComponent().openAside(t.Context(), "box", "main1", asideRequest{Text: "hi", ClientMsgID: "c2"}, "ja")
 	if err != nil || res.SessionID != "new1" {
 		t.Fatalf("open: %+v %v", res, err)
 	}
@@ -327,7 +430,7 @@ func TestOpenWithoutACopyForwardsSourceIDForSwitchedParent(t *testing.T) {
 		}
 		return nil, nil
 	})
-	res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Text: "hi"}, "en")
+	res, err := h.newComponent().openAside(t.Context(), "box", "main1", asideRequest{Text: "hi"}, "en")
 	if err != nil || res.SessionID != "new1" {
 		t.Fatalf("open: %+v %v", res, err)
 	}
@@ -369,7 +472,7 @@ func TestOpenWithFirstTurnImages(t *testing.T) {
 					}
 					return nil, nil
 				})
-				New(h).Routes()
+				h.newComponent().Routes()
 				r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/main1/aside", strings.NewReader(tc.body))
 				r.SetPathValue("id", "main1")
 				w := httptest.NewRecorder()
@@ -413,7 +516,7 @@ func TestOpenWithFirstTurnImages(t *testing.T) {
 			}
 			return nil, nil
 		})
-		res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Images: []proto.Image{img}, ClientMsgID: "c-rec"}, "en")
+		res, err := h.newComponent().openAside(t.Context(), "box", "main1", asideRequest{Images: []proto.Image{img}, ClientMsgID: "c-rec"}, "en")
 		if err != nil || res.SessionID != "new1" {
 			t.Fatalf("open: %+v %v", res, err)
 		}
@@ -433,7 +536,7 @@ func TestOpenWithFirstTurnImages(t *testing.T) {
 			}
 			return nil, nil
 		})
-		New(h).Routes()
+		h.newComponent().Routes()
 
 		// >1 MiB image payload succeeds under proto.MessageBodyLimit (32 MiB).
 		largeBody, _ := json.Marshal(asideRequest{
@@ -467,14 +570,15 @@ func TestOpenWithFirstTurnImages(t *testing.T) {
 }
 
 // Promotion: only a side question the book knows reaches the node; the node must answer for the same conversation;
-// the book is changed only after the node promoted it.
+// the book is changed only after the node promoted it, and Publish runs once the save succeeds.
 func TestPromote(t *testing.T) {
 	h := newFakeHost(t)
+	c := h.newComponent()
 	answer := "side1"
 	calls := answerNode(h, func(_ string, p map[string]any) (any, error) {
 		return map[string]string{"session_id": answer}, nil
 	})
-	New(h).Routes()
+	c.Routes()
 	promote := func() *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/side1/aside/promote", nil)
 		r.SetPathValue("id", "side1")
@@ -482,33 +586,42 @@ func TestPromote(t *testing.T) {
 		h.Route(promotePattern)(w, r)
 		return w
 	}
-	h.unreadable = true
+	h.setUnreadable(true)
 	if w := promote(); w.Code != http.StatusConflict || len(calls()) != 0 {
 		t.Fatalf("unreadable origins: %d %s, %d node calls", w.Code, w.Body.String(), len(calls()))
 	}
-	h.unreadable, answer = false, "other"
-	if w := promote(); w.Code != http.StatusConflict || len(h.promoted) != 0 {
-		t.Fatalf("another conversation promoted: %d %s %v", w.Code, w.Body.String(), h.promoted)
+	h.setUnreadable(false)
+	answer = "other"
+	if w := promote(); w.Code != http.StatusConflict || h.Publishes() != 0 {
+		t.Fatalf("another conversation promoted: %d %s publishes=%d", w.Code, w.Body.String(), h.Publishes())
 	}
 	h.mu.Lock()
 	h.visitors["side1"], answer = true, "side1" // a side chat of a visitor's conversation, or of one whose tree cannot be told
 	h.mu.Unlock()
-	if w := promote(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "aside_unsupported") || len(h.promoted) != 0 {
-		t.Fatalf("a visitor's side chat promoted: %d %s %v", w.Code, w.Body.String(), h.promoted)
+	if w := promote(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "aside_unsupported") || h.Publishes() != 0 {
+		t.Fatalf("a visitor's side chat promoted: %d %s publishes=%d", w.Code, w.Body.String(), h.Publishes())
 	}
 	h.mu.Lock()
 	delete(h.visitors, "side1")
 	h.mu.Unlock()
-	h.promoteErr = errors.New("the origins could not be saved")
-	if w := promote(); w.Code == http.StatusOK {
-		t.Fatalf("a failed save was acknowledged: %s", w.Body.String())
+	h.setPromoteErr(errors.New("the origins could not be saved"))
+	if w := promote(); w.Code == http.StatusOK || h.Publishes() != 0 {
+		t.Fatalf("a failed save was acknowledged: %s publishes=%d", w.Body.String(), h.Publishes())
 	}
-	h.promoteErr = nil
+	if kind, ok := c.originOf(t.Context(), "side1"); !ok || kind != conversationhistory.OriginAside {
+		t.Fatalf("failed promote mutated origin: %q %v", kind, ok)
+	}
+	h.setPromoteErr(nil)
 	w := promote()
 	var out map[string]string
-	if err := json.Unmarshal(w.Body.Bytes(), &out); w.Code != http.StatusOK || err != nil || out["session_id"] != "side1" ||
-		!slices.Equal(h.promoted, []string{"side1"}) {
-		t.Fatalf("promotion: %d %s, promoted %v", w.Code, w.Body.String(), h.promoted)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); w.Code != http.StatusOK || err != nil || out["session_id"] != "side1" {
+		t.Fatalf("promotion: %d %s", w.Code, w.Body.String())
+	}
+	if kind, ok := c.originOf(t.Context(), "side1"); !ok || kind != conversationhistory.OriginUser {
+		t.Fatalf("promoted origin = %q %v, want %q true", kind, ok, conversationhistory.OriginUser)
+	}
+	if h.Publishes() != 1 {
+		t.Fatalf("publishes = %d, want 1", h.Publishes())
 	}
 	if got := calls(); got[len(got)-1].method != "assistant.aside_promote" || got[len(got)-1].params["session_id"] != "side1" {
 		t.Fatalf("node calls %v", got)

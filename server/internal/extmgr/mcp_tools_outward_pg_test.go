@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -84,9 +85,9 @@ func installOutwardPG(t *testing.T) (*Manager, *db.DB, string) {
 	return h, database, filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
 }
 
-func outwardPGRows(t *testing.T, database *db.DB) []db.SentAsUser {
+func outwardPGRows(t *testing.T, database *db.DB) []connectorwire.SentAsUser {
 	t.Helper()
-	rows, _, err := database.SentAsUsers(t.Context(), 0, 10, "")
+	rows, _, err := sentstore.NewFromDB(database).SentAsUsers(t.Context(), 0, 10, "")
 	if err != nil {
 		t.Fatalf("SentAsUsers: %v", err)
 	}
@@ -193,7 +194,7 @@ func TestOutwardWriteRefusesAFieldSpelledOtherwise(t *testing.T) {
 		res, _ := h.CallTool(t.Context(), "server", "sess-spelling", tool, json.RawMessage(args), true)
 		_, lintText := h.OutwardWrite(tool, card.ToolInput)
 		rows := outwardPGRows(t, database)
-		if res.IsError || lintText != hard || len(rows) != before+1 || !slices.ContainsFunc(rows, func(r db.SentAsUser) bool { return r.Text == hard }) {
+		if res.IsError || lintText != hard || len(rows) != before+1 || !slices.ContainsFunc(rows, func(r connectorwire.SentAsUser) bool { return r.Text == hard }) {
 			t.Fatalf("%s = %q, lint text %q, rows %+v, want the text linted and recorded", tool, mcpToolResultText(res), lintText, rows)
 		}
 	}

@@ -16,7 +16,7 @@ import (
 
 func sessionRow(t *testing.T, n *Node, id string) proto.Session {
 	t.Helper()
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == id {
 			return s
 		}

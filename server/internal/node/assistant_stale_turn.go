@@ -13,7 +13,7 @@ import (
 )
 
 // A turn whose end the node never saw (#14351). A conversation's row says working while its process works
-// (assistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
+// (AssistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
 // conversation reads that row: the manager holds the messages other conversations send it until the row stops saying
 // working (assistant/conversations.go drainRelays), and a deployment waits for the main conversation to be idle. The
 // stream's lines are what clear it (AssistantLine: the turn's result; commandLifecycle), and a line that never comes or
@@ -172,7 +172,7 @@ func (n *Node) recycleQuietCodexTurnWith(p *nodeassistant.Process, turn agentexe
 		return
 	}
 	p.Stop()
-	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, nil)
+	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, p, true)
 	n.clearTasks(p.ID())
 	n.logf("assistant codex %s: thread/read timed out after %s of inactivity; recycled process with empty background inventory",
 		short(p.ID()), p.Quiet().Round(time.Second))

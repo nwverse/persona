@@ -508,9 +508,23 @@ func (h *HTTP) Items(ctx context.Context, machine, session string, q ItemsQuery)
 	return p.Items, err
 }
 
+// itemsPagedCacheKey names one items read, bound to the session's update time when the caller observed it.
+func itemsPagedCacheKey(ctx context.Context, ref string, q ItemsQuery) string {
+	key := fmt.Sprintf("agent.items:%s:%+v", ref, q)
+	if updated, ok := ctx.Value(itemsUpdatedKey{}).(time.Time); ok && !updated.IsZero() {
+		key += ":" + updated.UTC().Format(time.RFC3339Nano)
+	}
+	return key
+}
+
 // ItemsPaged reads a session's items and reports whether pagination hit the page cap while more items remained.
 func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQuery) (ItemsPage, error) {
 	ref := machine + "/" + session
+	key := itemsPagedCacheKey(ctx, ref, q)
+	var cached ItemsPage
+	if kbsrc.LoadSourceCheckpoint(ctx, key, &cached) {
+		return cached, nil
+	}
 	origin, _ := ctx.Value(itemsOriginKey{}).(ItemsOrigin)
 	before, err := h.ItemsBackoff.check(ref, origin)
 	if err != nil {
@@ -537,6 +551,9 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(machine) + "/" + url.PathEscape(session) + "/items"
 	p, err := h.items(ctx, path, v, q)
+	if err == nil && len(p.Items) > 0 && !p.Truncated {
+		kbsrc.SaveSourceCheckpoint(ctx, key, p)
+	}
 	return p, h.ItemsBackoff.record(ref, origin, before, err)
 }
 

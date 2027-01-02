@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -102,10 +103,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			if space, known := s.conversationSpace(ctx, tc.Source); !known || space != tc.Space {
 				t.Fatalf("unexpected source space %q known=%t", space, known)
 			}
-			s.todos.mu.Lock()
-			td := s.todos.todos[task.ID]
-			td.Origin, td.Project, td.InboxItem = tc.Source, tc.Project, tc.Inbox
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) { td.Origin, td.Project, td.InboxItem = tc.Source, tc.Project, tc.Inbox })
 			c := ctx
 			if tc.Outward {
 				c = withOutwardReader(c)
@@ -126,9 +124,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			if tc.Change == "direction" {
 				bind("other")
 			}
-			s.todos.mu.Lock()
-			td.Origin, td.Project = tc.AfterPreparation()
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) { td.Origin, td.Project = tc.AfterPreparation() })
 			return d
 		})
 		reader.CheckWorkerAccess(t, s.knowledge, func(tc kbtoolstest.WorkerAccess) (string, string) {
@@ -136,12 +132,12 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			storeOrigin(t, s, "worker", map[string]any{"machine_id": "mac", "origin": conversationhistory.OriginUser, "visitor": tc.Guest})
 			storeOrigin(t, s, task.Origin, map[string]any{"machine_id": "mac", "origin": tc.Origin, "visitor": tc.Visitor})
 			devs.setSessions("mac", []proto.Session{{SessionID: "worker", Space: tc.Space, Cwd: "/code"}, {SessionID: task.Origin, Assistant: true, Cwd: "/assistant"}})
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Project = tc.Project
-			if tc.Closed {
-				s.todos.todos[task.ID].DoneAt = new(time.Now())
-			}
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) {
+				td.Project = tc.Project
+				if tc.Closed {
+					td.DoneAt = new(time.Now())
+				}
+			})
 			var opening string
 			if tc.Allow {
 				opening = memoryapp.RenderEntries(s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.Project}, "mac").Entries, answerLanguage(s.hello(ctx).Locale))

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -93,16 +94,17 @@ func TestGitHubLegacyMarketUpgradePostgres(t *testing.T) {
 	// Both kinds of write can survive the switch from the old market package.
 	comment, review := githubRowOf("github_comment", chatIssue12), githubRowOf("github_review", chatReview)
 	comment.MessageRef, review.MessageRef = "71", "72"
-	commentID, err := store.RecordSentAsUser(ctx, comment)
+	ss := sentstore.NewFromDB(store)
+	commentID, err := ss.RecordSentAsUser(ctx, comment)
 	must(err)
-	reviewID, err := store.RecordSentAsUser(ctx, review)
+	reviewID, err := ss.RecordSentAsUser(ctx, review)
 	must(err)
 	must(h.extensions.reg.SetConfig(ctx, id, []byte(`{"inbox":{"repos":["Example/*"]},"triage_rules":"Flag reviews"}`), "owner"))
 	must(h.secretsFor(id).Save(ctx, []byte(`{"token":"synthetic-grant","account":{"login":"tester","epoch":7}}`)))
 	must(store.PutSetting(ctx, githubAuthKey, githubAuth{Source: "device"}))
 	must(store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Options: map[string]json.RawMessage{id: json.RawMessage(`{"ci":"off"}`)}}))
 	now := time.Now().UTC().Truncate(time.Second)
-	subs := subscriptions.NewDBStore(store)
+	subs := subscriptions.NewDBStoreOf(store)
 	var recipe subscriptions.Recipe
 	must(json.Unmarshal([]byte(`{"mode":"items","tool":"search","args":{"query":"repo:example/repo"},"fields":{"id":"$.id","title":"$.title","sender":"$.author","time":"$.time","body":"$.body","link":"$.link"},"kind":"sub_update","group_by":"thread"}`), &recipe))
 	must(subs.CreateSubscription(ctx, subscriptions.Subscription{

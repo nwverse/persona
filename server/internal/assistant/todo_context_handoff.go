@@ -107,7 +107,7 @@ func (s *Service) todoHandoffRoutes() {
 		if !s.todosReadable(r.Context(), w) {
 			return
 		}
-		if _, ok := s.todoNow(id); !ok {
+		if _, ok := s.book().Now(id); !ok {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
 		}

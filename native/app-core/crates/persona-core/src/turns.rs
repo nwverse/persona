@@ -121,13 +121,9 @@ pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     let mut depth: isize = 1;
     let mut best_depth: isize = isize::MAX;
     let mut best_close: Option<(usize, usize)> = None;
-    let bytes = text.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+    while let Some(next) = text[i..].find('<') {
+        i += next;
         let slice = &text[i..];
         let mut matched_close: Option<usize> = None;
         for tag in CONTEXT_TAGS {
@@ -690,7 +686,7 @@ pub(crate) fn timestamp_text(nanoseconds: i128) -> Option<String> {
 }
 
 // Howard Hinnant's inverse civil calendar calculation, with 1970-01-01 as day zero.
-fn civil_from_days(days: i128) -> (i128, i128, i128) {
+pub(crate) fn civil_from_days(days: i128) -> (i128, i128, i128) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days - era * 146_097;

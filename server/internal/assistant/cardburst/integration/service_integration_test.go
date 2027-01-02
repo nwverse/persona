@@ -283,20 +283,24 @@ func TestServiceCardBurstCoalesceCircuitBreakerAndReset(t *testing.T) {
 	}
 	hub.waitPushCount(t, 2)
 
-	// Cards 6..12: fail-closed circuit breaker immediately denies without registering pending cards,
-	// pushing, or executing op.Apply.
+	// Cards 6..12 stay registered and pending, merged with the repeat note; the threshold card notifies the
+	// supervisor, and no Apply runs until the owner answers.
+	lateChs := map[string]chan cardOutcome{}
 	for i := 6; i <= 12; i++ {
 		id := fmt.Sprintf("curl-%d", i)
-		out, err := svc.AskPreparedCard(ctx, makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/file-%d.bin -o /tmp/file-%d.bin", i, i)), newOp())
-		if err != nil {
-			t.Fatalf("card %s unexpected error: %v", id, err)
-		}
-		if !strings.Contains(out.Text, "Burst circuit breaker active") {
-			t.Fatalf("card %s expected breaker message, got %q", id, out.Text)
+		ch := make(chan cardOutcome, 1)
+		lateChs[id] = ch
+		go func(id string, ch chan cardOutcome) {
+			out, err := svc.AskPreparedCard(ctx, makeBashCard(id, "sess-storm", fmt.Sprintf("curl -sL https://example.com/file-%d.bin -o /tmp/file-%d.bin", i, i)), newOp())
+			ch <- cardOutcome{out: out, err: err}
+		}(id, ch)
+		shown := hub.waitCard(t, id)
+		if !strings.Contains(shown.Reason, fmt.Sprintf("repeated %dx", i)) {
+			t.Fatalf("card %s expected merged repeat note, got %q", id, shown.Reason)
 		}
 	}
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: breaker-denied cards must never run Apply, got %d executions", appliedCount.Load())
+		t.Fatalf("pending burst cards must never run Apply, got %d executions", appliedCount.Load())
 	}
 
 	// Distinct higher-risk command on the same session and same command on another session stay unaffected.
@@ -333,6 +337,11 @@ func TestServiceCardBurstCoalesceCircuitBreakerAndReset(t *testing.T) {
 	// Cleanly resolve remaining open cards so goroutines exit without leaking.
 	for _, id := range []string{"curl-2", "curl-3", "curl-4", "curl-5", "curl-delete", "other-sess", "curl-after-reset"} {
 		answerCard(t, svc, id, false)
+	}
+	for i := 6; i <= 12; i++ {
+		id := fmt.Sprintf("curl-%d", i)
+		answerCard(t, svc, id, false)
+		<-lateChs[id]
 	}
 	<-delCh
 	<-otherCh
@@ -385,16 +394,23 @@ func TestServiceSequentialDeniedRetriesStillTripFailClosedBreaker(t *testing.T) 
 		}
 	}
 
-	// Card 6 trips the circuit breaker immediately without waiting for manual denial or calling Apply.
-	out6, err := svc.AskPreparedCard(ctx, makeBashCard("deny-6", "sess-deny", "curl -s https://blocked.example.com/6"), newOp())
-	if err != nil {
-		t.Fatalf("card deny-6 unexpected error: %v", err)
-	}
-	if !strings.Contains(out6.Text, "Burst circuit breaker active") {
-		t.Fatalf("card deny-6 expected breaker message, got %q", out6.Text)
-	}
+	// Card 6 is merged and stays pending instead of being auto-denied; the owner's denial is what ends it.
+	ch6 := make(chan denyResult, 1)
+	go func() {
+		out, err := svc.AskPreparedCard(ctx, makeBashCard("deny-6", "sess-deny", "curl -s https://blocked.example.com/6"), newOp())
+		ch6 <- denyResult{out: out, err: err}
+	}()
+	hub.waitCard(t, "deny-6")
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: denied/breaker cards must never run Apply, got %d", appliedCount.Load())
+		t.Fatalf("the merged card must not run Apply before an answer, got %d", appliedCount.Load())
+	}
+	answerCard(t, svc, "deny-6", false)
+	res6 := <-ch6
+	if res6.err != nil {
+		t.Fatalf("card deny-6 unexpected error: %v", res6.err)
+	}
+	if res6.out.Text != "denied" {
+		t.Fatalf("card deny-6 expected the manual denial outcome, got %q", res6.out.Text)
 	}
 }
 
@@ -460,7 +476,7 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 			Card string `json:"card"`
 		} `json:"queue"`
 	}
-	ok, err := store.Setting(context.Background(), "assistant.relays", &relayState)
+	ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
 	if err != nil {
 		t.Fatalf("read assistant.relays: %v", err)
 	}
@@ -472,27 +488,86 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 		}
 	}
 
-	// Cards 6..10 trip the fail-closed circuit breaker immediately without waking the supervisor or calling Apply.
+	// Card 6 crosses the threshold: it is merged but wakes the supervisor once. Cards 7..10 stay folded and
+	// pending; none runs Apply.
 	for i := 6; i <= 10; i++ {
 		id := fmt.Sprintf("sup-%d", i)
-		out, err := svc.AskPreparedCard(ctx, makeInternalCard(id, fmt.Sprintf("curl -sL https://example.com/res/%d -o /tmp/res-%d", i, i)), newOp())
-		if err != nil {
-			t.Fatalf("card %s unexpected error: %v", id, err)
+		ch := make(chan cardOutcome, 1)
+		doneChs = append(doneChs, ch)
+		go func(id string, ch chan cardOutcome) {
+			out, err := svc.AskPreparedCard(ctx, makeInternalCard(id, fmt.Sprintf("curl -sL https://example.com/res/%d -o /tmp/res-%d", i, i)), newOp())
+			ch <- cardOutcome{out: out, err: err}
+		}(id, ch)
+		hub.waitCard(t, id)
+	}
+
+	// The supervisor relay queue gains exactly one threshold wake (sup-6); 7..10 stay folded.
+	if !waitForCondition(5*time.Second, func() bool {
+		return relayQueueHasCard(store, "conv-main", "sup-6")
+	}) {
+		t.Fatalf("threshold card sup-6 must notify the supervisor once")
+	}
+	ok, err = store.Setting(context.Background(), "assistant.relay", &relayState)
+	if err != nil {
+		t.Fatalf("read assistant.relay: %v", err)
+	}
+	if ok {
+		queued := map[string]bool{}
+		for _, item := range relayState.Queue["conv-main"] {
+			queued[item.Card] = true
 		}
-		if !strings.Contains(out.Text, "Burst circuit breaker active") {
-			t.Fatalf("card %s expected breaker message, got %q", id, out.Text)
+		for _, id := range []string{"sup-7", "sup-8", "sup-9", "sup-10"} {
+			if queued[id] {
+				t.Fatalf("folded card %s must not queue a supervisor wake", id)
+			}
 		}
 	}
 	if appliedCount.Load() != 0 {
-		t.Fatalf("SECURITY VIOLATION: supervisor-routed breaker cards must never run Apply, got %d", appliedCount.Load())
+		t.Fatalf("pending supervisor-routed cards must never run Apply, got %d", appliedCount.Load())
 	}
 
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 10; i++ {
 		answerCard(t, svc, fmt.Sprintf("sup-%d", i), false)
 	}
 	for _, ch := range doneChs {
 		<-ch
 	}
+}
+
+// waitForCondition polls with a ticker instead of a fixed sleep (the sleep ratchet only allows sleeps to fall).
+func waitForCondition(timeout time.Duration, cond func() bool) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if cond() {
+			return true
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
+func relayQueueHasCard(store *platformtest.MemStore, target, cardID string) bool {
+	var state struct {
+		Queue map[string][]struct {
+			Card string `json:"card"`
+		} `json:"queue"`
+	}
+	ok, err := store.Setting(context.Background(), "assistant.relay", &state)
+	if err != nil || !ok {
+		return false
+	}
+	for _, item := range state.Queue[target] {
+		if item.Card == cardID {
+			return true
+		}
+	}
+	return false
 }
 
 func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *testing.T) {
@@ -553,12 +628,14 @@ func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *te
 		if !ok {
 			t.Fatalf("hook-wait interaction.create returned %T, want proto.Resolution", anyRes)
 		}
-		if res.Allow == nil || *res.Allow {
-			t.Fatalf("SECURITY VIOLATION: tripped hook-wait card must fail closed with Allow=false, got %+v", res.Allow)
+		// The storm threshold no longer denies: the hook-wait card stays pending for the owner.
+		if res.Allow != nil || res.Approve != nil {
+			t.Fatalf("burst card must not be auto-answered, got %+v", res)
 		}
-		if !strings.Contains(res.Message, "Burst circuit breaker active") {
-			t.Fatalf("hook-wait card expected inline fail-closed breaker denial, got %q", res.Message)
+		if strings.Contains(res.Message, "circuit breaker") {
+			t.Fatalf("burst card must not be rejected with the breaker message, got %q", res.Message)
 		}
+		hub.waitCard(t, "hook-after-codex-trip")
 	})
 
 	t.Run("supervisor_routed_codex_storm", func(t *testing.T) {
@@ -599,17 +676,27 @@ func TestServiceCodexAnnounceOnlyPermissionStormStaysSuppressedWhenTripped(t *te
 				Card string `json:"card"`
 			} `json:"queue"`
 		}
-		ok, err := store.Setting(context.Background(), "assistant.relays", &relayState)
+		ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
 		if err != nil {
 			t.Fatalf("read assistant.relays: %v", err)
 		}
 		if ok {
+			queued := map[string]bool{}
 			for _, item := range relayState.Queue["conv-main"] {
-				for i := 3; i <= 10; i++ {
-					if item.Card == fmt.Sprintf("codex-sup-%d", i) {
-						t.Fatalf("coalesced/tripped Codex card %s must not queue duplicate supervisor wake relay", item.Card)
-					}
+				queued[item.Card] = true
+			}
+			for i := 3; i <= 5; i++ {
+				if queued[fmt.Sprintf("codex-sup-%d", i)] {
+					t.Fatalf("coalesced Codex card %d must not queue a supervisor wake", i)
 				}
+			}
+			for i := 7; i <= 10; i++ {
+				if queued[fmt.Sprintf("codex-sup-%d", i)] {
+					t.Fatalf("folded Codex card %d must not queue a duplicate supervisor wake", i)
+				}
+			}
+			if !queued["codex-sup-6"] {
+				t.Fatal("threshold Codex card codex-sup-6 must notify the supervisor once")
 			}
 		}
 	})
@@ -776,19 +863,25 @@ func TestServiceUnattendedInboxBurstDoesNotDeadlockOnCoalesce(t *testing.T) {
 			}
 		}
 
-		// Card 6 must still trip the fail-closed circuit breaker immediately without queuing a relay or calling Apply.
-		out6, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-read-6", "sess-inbox-twin", "/workspace/other/doc-6.md"), newOp())
-		if err != nil {
-			t.Fatalf("card inbox-read-6 unexpected error: %v", err)
-		}
-		if !strings.Contains(out6.Text, "Burst circuit breaker active") {
-			t.Fatalf("card inbox-read-6 expected breaker denial, got %q", out6.Text)
-		}
-		if hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6") {
-			t.Fatal("tripped card inbox-read-6 must not dispatch a supervisor relay")
+		// Card 6 crosses the threshold: it stays pending and is relayed to the background reviewer once.
+		ch6 := make(chan cardOutcome, 1)
+		go func() {
+			out, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-read-6", "sess-inbox-twin", "/workspace/other/doc-6.md"), newOp())
+			ch6 <- cardOutcome{out: out, err: err}
+		}()
+		hub.waitCard(t, "inbox-read-6")
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6")
+		}) {
+			t.Fatal("threshold card inbox-read-6 must notify the reviewer")
 		}
 		if appliedCount.Load() != 0 {
-			t.Fatalf("SECURITY VIOLATION: breaker-denied card must not run Apply, got %d", appliedCount.Load())
+			t.Fatalf("pending card must not run Apply, got %d", appliedCount.Load())
+		}
+		answerCard(t, svc, "inbox-read-6", false)
+		res6 := <-ch6
+		if res6.err != nil || res6.out.Text != "denied" {
+			t.Fatalf("card 6 expected manual denial, got %+v err=%v", res6.out, res6.err)
 		}
 
 		// Approving all 5 cards completes cleanly with zero deadlock.
@@ -854,16 +947,25 @@ func TestServiceUnattendedInboxBurstDoesNotDeadlockOnCoalesce(t *testing.T) {
 			}
 		}
 
-		// Card 6 still trips fail-closed immediately.
-		out6, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-seq-deny-6", "sess-inbox-deny", "/workspace/other/secret-6.md"), newOp())
-		if err != nil {
-			t.Fatalf("card 6 unexpected error: %v", err)
-		}
-		if !strings.Contains(out6.Text, "Burst circuit breaker active") {
-			t.Fatalf("card 6 expected breaker denial, got %q", out6.Text)
+		// Card 6 is merged and stays pending; the reviewer relay is dispatched and the manual denial ends it.
+		ch6 := make(chan denyOutcome, 1)
+		go func() {
+			out, err := svc.AskPreparedCard(ctx, makeReadCard("inbox-seq-deny-6", "sess-inbox-deny", "/workspace/other/secret-6.md"), newOp())
+			ch6 <- denyOutcome{out: out, err: err}
+		}()
+		hub.waitCard(t, "inbox-seq-deny-6")
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6")
+		}) {
+			t.Fatal("threshold card 6 must reach the reviewer")
 		}
 		if appliedCount.Load() != 0 {
-			t.Fatalf("SECURITY VIOLATION: denied/breaker cards must never run Apply, got %d", appliedCount.Load())
+			t.Fatalf("pending card must not run Apply, got %d", appliedCount.Load())
+		}
+		answerCard(t, svc, "inbox-seq-deny-6", false)
+		res6 := <-ch6
+		if res6.err != nil || res6.out.Text != "denied" {
+			t.Fatalf("card 6 expected manual denial, got %+v err=%v", res6.out, res6.err)
 		}
 	})
 }

@@ -37,7 +37,8 @@ func staleManagerEpochError(err error) bool {
 }
 
 func handshakeInterrupted(err error) bool {
-	return restartingError(err) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, io.EOF)
+	return restartingError(err) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, io.EOF) ||
+		errors.Is(err, errLinkStreamOpen)
 }
 
 // residentRestartBarrier is an optional state.load flag, so older managers still answer a harmless read.
@@ -51,22 +52,22 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 	if !prepare {
 		peer.ResumeCalls()
 		m.reloadUntil = time.Time{}
+		m.d.bumpSessionsSeq(m.cfg.ID)
 		m.mu.Unlock()
-		m.d.bumpSessionsSeq()
 		return map[string]bool{"restart_ready": false}, nil
 	}
 	m.reloadUntil = time.Now().Add(m.reconnectGrace)
 	peer.SuspendCalls()
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	if err := peer.WaitPending(ctx); err != nil {
 		m.mu.Lock()
 		if m.peer == peer {
 			m.reloadUntil = time.Time{}
 			peer.ResumeCalls()
 		}
+		m.d.bumpSessionsSeq(m.cfg.ID)
 		m.mu.Unlock()
-		m.d.bumpSessionsSeq()
 		// Name what kept the barrier from draining: the calls whose replies never arrived before
 		// the announcement gave up and closed the connection.
 		if m.d != nil && m.d.logf != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,7 +19,7 @@ func TestModelRetryUsesDurableScheduler(t *testing.T) {
 	n := &Node{}
 	p := testProc(agentexec.ProcessStart{ID: "retry-session", Launcher: "claude"})
 	for _, text := range []string{"503 unavailable", "429 throttled", "connection lost", "408 timeout", "401 upstream 503", "403 timeout", "model_not_found"} {
-		if n.recoverAssistantResult(p, true, text) {
+		if n.recoverAssistantResult(p, nil, true, text) {
 			t.Fatalf("node started an immediate recovery for %q", text)
 		}
 	}
@@ -27,10 +28,10 @@ func TestModelRetryUsesDurableScheduler(t *testing.T) {
 func TestModelRetryRestoredReceipt(t *testing.T) {
 	n := &Node{}
 	id, msg := "session", "model-retry:session:1:1"
-	n.restoreEchoes([]transcriptindex.EchoRecord{{SessionID: id, ClientMsgID: msg, Line: "user-1", SentAt: time.Now(), In: transcriptindex.EchoInTranscript}})
+	n.messages().Restore([]transcriptindex.EchoRecord{{SessionID: id, ClientMsgID: msg, Line: "user-1", SentAt: time.Now(), In: transcriptindex.EchoInTranscript}})
 	sent := 0
 	for i := 0; i < 3; i++ {
-		if err := n.sendEchoed(id, msg, "Continue", 0, echoAfter{}, func() error { sent++; return nil }); err != nil {
+		if err := n.messages().Send(id, msg, "Continue", 0, stream.Position{}, func() error { sent++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}

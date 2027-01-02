@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -66,12 +67,8 @@ func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error
 		return nil, err
 	}
 	dialog := screen.ParseDialog(text)
-	if dialog != nil && strings.Contains(text, "• Queued follow-up inputs") && screen.ReadCodex(text).View == screen.CodexAsyncPane {
-		editor := dialog.Options[len(dialog.Options)-1]
-		if editor.Label != "Other" || editor.Detail != "" {
-			draft := strings.TrimSpace(editor.Label + "\n" + editor.Detail)
-			return nil, sessionexec.Refusal(screen.InputDraft, termflow.DraftMessage(draft), nil)
-		}
+	if draft, present := codexdialog.QuestionDraft(text, dialog); present {
+		return nil, sessionexec.Refusal(screen.InputDraft, termflow.DraftMessage(draft), nil)
 	}
 	return dialog, nil
 }
@@ -242,7 +239,7 @@ func codexPaneReady(n *Node, ctx context.Context, pane string) error {
 	if host.ParsePane(pane).Kind == host.Botmux {
 		return nil
 	}
-	return n.codexReady(ctx, pane, false)
+	return n.composer().Ready(ctx, pane, false)
 }
 
 func (c codexCLI) PaneReady(ctx context.Context, pane string, _ inputwire.SendOptions) error {

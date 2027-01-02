@@ -8,18 +8,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -130,11 +131,11 @@ func (n *Node) contextUse(id string) (tokens, window int) {
 	if err != nil {
 		return 0, 0
 	}
-	m := n.metaNow(path, st)
-	if m.contextTokens <= 0 {
+	m := n.metadata().Fresh(path, st)
+	if m.Tail().ContextTokens <= 0 {
 		return 0, 0
 	}
-	return m.contextTokens, n.sessionContextWindow(id, "", nil, m)
+	return m.Tail().ContextTokens, n.sessionContextWindow(id, "", nil, m)
 }
 
 // A task can move to a terminal after advertising idle compaction. Direct pane
@@ -159,7 +160,7 @@ func (n *Node) sendCompacting(ctx context.Context, id, text string, images []pro
 		n.enqueueSendAfterTurn(id, text, images, opts)
 		return nil
 	case compactliveness.PlanThenSend:
-		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -250,7 +251,7 @@ func (n *Node) sendAfterTurnLocked(id, text string, images []proto.Image, opts i
 	err := compactliveness.RunHeldSend(ctx, func(wctx context.Context) error {
 		return n.waitTurnEnd(wctx, id)
 	}, func(actx context.Context) error {
-		unlock, err := n.execution().InputTurn(actx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(actx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -340,16 +341,16 @@ func (n *Node) transcriptSize(id string) (string, int64) {
 	return path, -1
 }
 
-func (n *Node) compactMeta(id string, bg bool) (string, quickMeta, bool) {
+func (n *Node) compactMeta(id string, bg bool) (string, metadata.Meta, bool) {
 	path := n.TranscriptPath(id)
 	st, err := os.Stat(path)
 	if path == "" || err != nil {
-		return "", quickMeta{}, false
+		return "", metadata.Meta{}, false
 	}
 	if bg {
-		return path, n.metaNow(path, st), true
+		return path, n.metadata().Fresh(path, st), true
 	}
-	return path, n.metaQuick(path, st), true
+	return path, n.metadata().Quick(path, st), true
 }
 
 // paneCompactor is a CLI that Persona compacts with a command typed in its terminal, and what its screen and its
@@ -376,7 +377,7 @@ func (n *Node) compactorOf(id string) paneCompactor {
 		if c, ok := n.cli(a.Agent).(paneCompactor); ok {
 			return c
 		}
-	} else if _, m, ok := n.compactMeta(id, false); ok && !m.codex {
+	} else if _, m, ok := n.compactMeta(id, false); ok && !m.Tail().Codex {
 		return claudeCLI{plainCLI{n}}
 	}
 	return rollout
@@ -386,12 +387,12 @@ func (claudeCLI) composerReady(context.Context, string) error { return nil }
 
 func (c claudeCLI) compactedItself(id string, heldOff int64) bool {
 	path, m, ok := c.n.compactMeta(id, true)
-	return ok && compactliveness.ClaudeRecentlyCompacted(path, heldOff, m.contextCompacted, m.lastCompactAt, time.Now(), compactliveness.ClaudeRecentCompactWindow)
+	return ok && compactliveness.ClaudeRecentlyCompacted(path, heldOff, m.Tail().ContextCompacted, m.Tail().LastCompactAt, time.Now(), compactliveness.ClaudeRecentCompactWindow)
 }
 
 func (c claudeCLI) turnFresh(id string) bool {
 	_, m, ok := c.n.compactMeta(id, false)
-	return ok && compactliveness.ClaudeRolloutFresh(m.claudeTurn, m.turnClosed, m.contentAt, time.Now(), hooks.ClaudeFresh)
+	return ok && compactliveness.ClaudeRolloutFresh(m.Tail().ClaudeTurn, m.Tail().TurnClosed, m.Tail().ContentAt, time.Now(), hooks.ClaudeFresh)
 }
 
 func (c claudeCLI) compactCollides(ctx context.Context, id, pane string, busy bool) bool {
@@ -427,13 +428,13 @@ func (codexCLI) compactedItself(string, int64) bool { return false }
 // turnFresh reports whether id's rollout tail has an open turn with activity inside codexFreshWorking.
 func (c codexCLI) turnFresh(id string) bool {
 	_, m, ok := c.n.compactMeta(id, false)
-	return ok && compactliveness.FreshOpenTurn(m.turnOpen, m.turnActivityAt, time.Now(), codexFreshWorking)
+	return ok && compactliveness.FreshOpenTurn(m.Tail().TurnOpen, m.Tail().TurnActivityAt, time.Now(), codexFreshWorking)
 }
 
 func (c codexCLI) compactCollides(ctx context.Context, id, pane string, busy bool) bool {
 	working := false
 	if pane != "" {
-		sc, err := c.n.codexScreen(ctx, pane)
+		sc, err := c.n.composer().Screen(ctx, pane)
 		working = err == nil && sc.Working && !sc.Compacting
 	}
 	return compactliveness.NewTurnFacts(busy, c.turnFresh(id), working).Collision()
@@ -441,7 +442,7 @@ func (c codexCLI) compactCollides(ctx context.Context, id, pane string, busy boo
 
 func (c codexCLI) compactSigns(ctx context.Context, id, pane string) (terminal, evidence bool) {
 	if pane != "" {
-		if sc, err := c.n.codexScreen(ctx, pane); err != nil {
+		if sc, err := c.n.composer().Screen(ctx, pane); err != nil {
 			terminal = isTerminalPaneError(err)
 		} else {
 			evidence, terminal = compactliveness.ScreenEvidence(sc.View, sc.Working, sc.Compacting, false)
@@ -496,14 +497,14 @@ func (c codexCLI) composerReady(ctx context.Context, id string) error {
 		return nil
 	}
 	return compactliveness.WaitCodexComposerReady(
-		ctx, compactPoll, codexComposerWait, codexDialogPause, compactliveness.GoneTicks,
+		ctx, compactPoll, codexComposerWait, codexdialog.DialogPause, compactliveness.GoneTicks,
 		func() bool { _, live := n.agent(id); return live },
 		func(w context.Context) compactliveness.Observation {
 			return n.compactLivenessObservation(w, id, a.PaneID, false)
 		},
 		func(w context.Context) (string, error) { return n.readPane(w, a.PaneID, "visible", screen.DialogLines) },
 		func(w context.Context, keys ...string) error { return n.paneIO().SendKeys(w, a.PaneID, keys...) },
-		func(w context.Context) (screen.CodexScreen, error) { return n.codexScreen(w, a.PaneID) },
+		func(w context.Context) (screen.CodexScreen, error) { return n.composer().Screen(w, a.PaneID) },
 		func(c context.Context) error {
 			return n.agentExited(c, a.PaneID, "after it was resumed, before it showed its input box")
 		},
@@ -518,7 +519,7 @@ func (c codexCLI) composerReady(ctx context.Context, id string) error {
 // is skipped (Esc) when it shows within codexStartupLook; anything else is left for the next send's checks.
 func (n *Node) settleCodexStartup(ctx context.Context, pane string) {
 	compactliveness.SettleCodexStartup(
-		ctx, codexStartupLook, codexStep,
+		ctx, codexStartupLook, codexdialog.Step,
 		func(l context.Context) (string, error) { return n.readPane(l, pane, "visible", screen.DialogLines) },
 		func(l context.Context, keys ...string) error { return n.paneIO().SendKeys(l, pane, keys...) },
 		func() { n.logf("pane %s: skipped Codex's update offer after its start", pane) },

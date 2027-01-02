@@ -456,6 +456,11 @@ struct TaskWorkspaceBoardView: View {
     @State private var grouping: TaskWorkspaceBoardGrouping = .direction
     @State private var selectedDirection: ConversationID? = nil
     @State private var okrStore = DirectionOKRStore()
+    @State private var overviewStore = DirectionOKROverviewStore()
+    /// Task-ID → OKR info index rebuilt only when the underlying task projection changes (P4).
+    @State private var okrTaskInfo: [String: DirectionOKRTaskInfo] = [:]
+    /// Bumped on explicit board refresh and when the overview card reappears after leaving a direction.
+    @State private var overviewRefreshToken = 0
     @State private var movingCard: TaskWorkspaceBoardCardModel? = nil
     @State private var dismissedReorgError = false
 
@@ -478,6 +483,39 @@ struct TaskWorkspaceBoardView: View {
         return lookup
     }
 
+    /// Cheap identity for the merged task projection; the OKR index is rebuilt only when it changes.
+    /// The session revision already covers every `coreStore.list` mutation, including in-place updates with no
+    /// Hub revision header, so no row count/cursor/filter fields are needed here.
+    private var okrTaskInfoToken: OKRTaskInfoToken {
+        OKRTaskInfoToken(
+            manager: store.manager,
+            workspaceRevision: session.workspaceTaskRevision,
+            coreListRevision: session.coreListRevision
+        )
+    }
+
+    private struct OKRTaskInfoToken: Equatable {
+        let manager: TaskManagerID
+        let workspaceRevision: Int
+        let coreListRevision: Int
+    }
+
+    /// The cross-direction overview is shown only for "all directions" (`nil`); the unassigned filter uses an
+    /// empty `ConversationID` and must show neither the overview nor a direction card.
+    static func shouldShowOverview(for selectedDirection: ConversationID?) -> Bool {
+        selectedDirection == nil
+    }
+
+    private static func makeOKRTaskInfo(_ lookup: [TaskID: TaskSummary]) -> [String: DirectionOKRTaskInfo] {
+        lookup.reduce(into: [String: DirectionOKRTaskInfo]()) { result, pair in
+            result[pair.key.rawValue] = DirectionOKRTaskInfo(
+                id: pair.key.rawValue,
+                title: pair.value.title.rawValue,
+                status: TasksKernelFormat.phaseTitle(pair.value.phase)
+            )
+        }
+    }
+
     var body: some View {
         content
             .task(id: store.manager) {
@@ -486,6 +524,13 @@ struct TaskWorkspaceBoardView: View {
                 } else if let board = store.board.value {
                     await session.hydrateWorkspaceTasksIfNeeded(for: board, manager: store.manager)
                 }
+            }
+            .task(id: okrTaskInfoToken) {
+                okrTaskInfo = Self.makeOKRTaskInfo(taskLookup)
+            }
+            .onChange(of: selectedDirection) { _, direction in
+                // Returning to the all-directions overview card must reload it even though its scope is unchanged.
+                if direction == nil { overviewRefreshToken &+= 1 }
             }
             .onChange(of: store.manager) { _, _ in
                 selectedDirection = nil
@@ -548,7 +593,7 @@ struct TaskWorkspaceBoardView: View {
                     title: String(localized: "Couldn't Load Board [Tasks Kernel]"),
                     message: TasksKernelFormat.errorMessage(error),
                     action: (title: String(localized: "Retry [Tasks Kernel]"), run: {
-                        Task { await refreshBoard() }
+                        Task { await refreshBoardAndOverview() }
                     }),
                     tint: Theme.caution
                 )
@@ -557,7 +602,7 @@ struct TaskWorkspaceBoardView: View {
             .frame(maxWidth: .infinity)
         }
         .themedGroupedPage()
-        .refreshable { await refreshBoard() }
+        .refreshable { await refreshBoardAndOverview() }
         .accessibilityIdentifier("tasksKernel.workspace.board.error")
     }
 
@@ -620,7 +665,7 @@ struct TaskWorkspaceBoardView: View {
                         ) {
                             Button(String(localized: "Retry [Tasks Kernel]")) {
                                 Haptics.tap()
-                                Task { await refreshBoard() }
+                                Task { await refreshBoardAndOverview() }
                             }
                             .accessibilityIdentifier("tasksKernel.workspace.board.refreshRetry")
                         }
@@ -647,7 +692,25 @@ struct TaskWorkspaceBoardView: View {
                     }
 
                     if let selectedDirection, !selectedDirection.rawValue.isEmpty {
-                        DirectionOKRWorkspaceCard(store: okrStore)
+                        DirectionOKRWorkspaceCard(
+                            store: okrStore,
+                            taskInfo: okrTaskInfo,
+                            onOpenTask: { taskID in
+                                if let task = lookup[TaskID(rawValue: taskID)] {
+                                    openDetail(TaskAddress(task))
+                                } else if okrStore.linkedTasks[taskID] != nil {
+                                    // The KR detail was fetched on demand for a task outside the board window.
+                                    openDetail(TaskAddress(
+                                        manager: store.manager,
+                                        id: TaskID(rawValue: taskID)
+                                    ))
+                                }
+                            }
+                        )
+                    } else if Self.shouldShowOverview(for: selectedDirection) {
+                        DirectionOKROverviewCard(store: overviewStore) { directionID in
+                            selectedDirection = directionID
+                        }
                     }
 
                     if columns.isEmpty {
@@ -675,9 +738,15 @@ struct TaskWorkspaceBoardView: View {
                 .padding(.bottom, Theme.Space.xl)
             }
             .themedGroupedPage()
-            .refreshable { await refreshBoard() }
+            .refreshable { await refreshBoardAndOverview() }
             .modifier(DirectionOKRWorkspaceHost(
                 directionID: selectedDirection, manager: store.manager, session: session, store: okrStore
+            ))
+            .modifier(DirectionOKROverviewHost(
+                manager: store.manager,
+                session: session,
+                store: overviewStore,
+                refreshToken: overviewRefreshToken
             ))
         }
     }
@@ -752,6 +821,12 @@ struct TaskWorkspaceBoardView: View {
         if let board = store.board.value {
             await session.hydrateWorkspaceTasksIfNeeded(for: board, manager: store.manager)
         }
+    }
+
+    /// User-initiated board refresh: the all-directions OKR overview has no scope change to trigger its own load.
+    private func refreshBoardAndOverview() async {
+        await refreshBoard()
+        overviewRefreshToken &+= 1
     }
 
     private func moveTask(_ card: TaskWorkspaceBoardCardModel, to destination: ConversationID, includeChildren: Bool) async {

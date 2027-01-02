@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -44,7 +45,7 @@ func TestTaskWorkspaceTracePostgres(t *testing.T) {
 		t.Helper()
 		return workspaceConfigJSON[assistantwire.TaskTimeline](t, e, http.MethodGet, "/api/v1/tasks/"+id.String()+"/timeline", "")
 	}
-	for _, row := range []Todo{root, middle, first} {
+	for _, row := range []todobook.Todo{root, middle, first} {
 		id := assistantwire.TaskID(row.ID)
 		want[id] = readTimeline(id)
 	}

@@ -26,15 +26,15 @@ func (o ownerLineNode) Echoed(session string, items []proto.Item) []proto.Item {
 		return items
 	}
 	if _, waiting := n.echoes.WaitingFrom(session, transcriptindex.EchoInTranscript); waiting {
-		if f, err := n.file(session); err == nil && n.refresh(session, f) == nil {
-			n.echoed(session, f, nil)
+		if f, err := n.files().Open(session); err == nil && n.output().Refresh(session, f) == nil {
+			n.messages().Tag(session, f, nil)
 		}
 	}
 	return n.echoes.Tag(session, transcriptindex.EchoInTranscript, items)
 }
 
 func (o ownerLineNode) TranscriptDirs() (projects, codexHomes []string) {
-	return o.n.projectDirs(), []string{o.n.codexHome(), o.n.legacyCodexHome()}
+	return o.n.projectDirs(), []string{o.n.codexHome(), o.n.identityReader().LegacyHome()}
 }
 
 // ownerLinePoll answers what the report asks of the sessions one list pass found.
@@ -48,7 +48,7 @@ func (p ownerLinePoll) Visible(list []proto.Session) map[string]bool {
 		return nil
 	}
 	visible := map[string]bool{}
-	for _, s := range p.n.visibleSessions(list) {
+	for _, s := range p.n.publisher().Visible(list) {
 		visible[s.SessionID] = true
 	}
 	return visible

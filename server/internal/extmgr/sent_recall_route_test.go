@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -210,7 +210,7 @@ func TestRecallRouteAnswersByCode(t *testing.T) {
 		{"a row that is not there", func(e *recallEnv) int64 { return 99 }, 404, RecallNotFound},
 		{"a ledger that is not there", func(e *recallEnv) int64 { e.h.store = newKeepStore(); return 1 }, 503, RecallNoDatabase},
 		{"a kind of message it cannot take back", func(e *recallEnv) int64 {
-			return e.put(db.SentAsUser{Connector: "example", Action: "example_note", MessageRef: "5"})
+			return e.put(connectorwire.SentAsUser{Connector: "example", Action: "example_note", MessageRef: "5"})
 		}, 409, RecallNotRecallable},
 		{"a write that gave no ref", func(e *recallEnv) int64 { e.c.ref = ""; return e.send(0) }, 409, RecallNotRecallable},
 		{"a connector that found it could not", func(e *recallEnv) int64 {
@@ -627,7 +627,7 @@ func (e *recallEnv) readRows(t *testing.T) map[int64]map[string]any {
 // at puts a row of its own in the ledger, sent age before the clock.
 func (e *recallEnv) at(age time.Duration, action string) int64 {
 	e.t.Helper()
-	id, err := e.st.RecordSentAsUser(context.Background(), db.SentAsUser{At: e.now.Add(-age), Connector: "example", Action: action, MessageRef: "41"})
+	id, err := e.st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: e.now.Add(-age), Connector: "example", Action: action, MessageRef: "41"})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -650,11 +650,11 @@ func TestSentLedgerRowsSayWhetherTheyCanBeTakenBack(t *testing.T) {
 	if ok, err := e.st.MarkSentAsUserRecalled(context.Background(), done, e.now.Add(-h)); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	noRef, err := e.st.RecordSentAsUser(context.Background(), db.SentAsUser{At: e.now.Add(-h), Connector: "example", Action: "example_send"})
+	noRef, err := e.st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: e.now.Add(-h), Connector: "example", Action: "example_send"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	gone, err := e.st.RecordSentAsUser(context.Background(), db.SentAsUser{At: e.now.Add(-h), Connector: "nobody", Action: "nobody_send", MessageRef: "7"})
+	gone, err := e.st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: e.now.Add(-h), Connector: "nobody", Action: "nobody_send", MessageRef: "7"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +864,7 @@ func TestRecallRouteFailureAnswersDoNotCarryTheText(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newRecallEnv(t)
 			e.c.recall = func(context.Context, connector.SentMessage) error { return tc.err }
-			id := e.put(db.SentAsUser{Connector: "example", Action: "example_send", MessageRef: "41", Text: secret, Summary: secret})
+			id := e.put(connectorwire.SentAsUser{Connector: "example", Action: "example_send", MessageRef: "41", Text: secret, Summary: secret})
 			code, out := call(t, e.h.routes(), "POST", recallPath(id), deviceToken("dev_phone", roleFull), `{"confirm":true}`)
 			if code != tc.status || strings.Contains(fmt.Sprint(out), secret) {
 				t.Fatalf("%d %v", code, out)
@@ -886,7 +886,7 @@ func TestRecallRouteFailureAnswersDoNotCarryTheText(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newRecallEnv(t)
-			id := e.put(db.SentAsUser{Connector: "example", Action: "example_send", MessageRef: "41", Text: secret, Summary: secret})
+			id := e.put(connectorwire.SentAsUser{Connector: "example", Action: "example_send", MessageRef: "41", Text: secret, Summary: secret})
 			tc.setup(e, id)
 			code, out := call(t, e.h.routes(), "POST", recallPath(id), deviceToken("dev_phone", roleFull), tc.body)
 			if code != tc.status || strings.Contains(fmt.Sprint(out), secret) {

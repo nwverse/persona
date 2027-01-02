@@ -17,11 +17,11 @@ import (
 // (switchflow.Flow.Pick, Apply): carried out with the next message, it quits the agent and resumes it there with
 // Persona's command, after which it is on its launcher again.
 
-// offLauncher: session id was started by Persona on a launcher (its record names one), and the live claude running it,
+// OffLauncher: session id was started by Persona on a launcher (its record names one), and the live claude running it,
 // as the scan of running claudes last saw it, was not started with Persona's --mcp-config. False when the scan saw no
 // live claude of it (stopped, gone since, two claudes on it, a system whose command lines the scan does not read), and
 // for an assistant conversation, which runs with an MCP config of its own.
-func (n *Node) offLauncher(id string) bool {
+func (n *Node) OffLauncher(id string) bool {
 	if st, ok := n.state.Get(id); !ok || st.Launcher() == "" {
 		return false
 	}

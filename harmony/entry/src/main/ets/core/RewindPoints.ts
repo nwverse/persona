@@ -4,7 +4,8 @@
 // Zero ArkUI/kit imports so Node host tests can import this module directly.
 
 import type { TranscriptItem } from './Domain';
-import { evaluateRewindEligibility } from './RewindEdit.ts';
+import { localRewindEligibility } from './RewindEdit.ts';
+import { projectedRewindPoint } from './RewindEditProjection.ts';
 import type {
   RewindBlockReason,
   RewindEligibilityItem,
@@ -128,8 +129,13 @@ export function evaluateRewindPoint(
   item: RewindEligibilityItem,
   canFork: boolean = false,
 ): RewindPointEligibility {
+  return projectedRewindPoint(viewerRole, session, item, canFork, localRewindPoint);
+}
+
+function localRewindPoint(viewerRole: ViewerRole, session: RewindEligibilitySession,
+  item: RewindEligibilityItem, canFork: boolean): RewindPointEligibility {
   const caps = session.capabilities ?? null;
-  const own = evaluateRewindEligibility(viewerRole, session, item);
+  const own = localRewindEligibility(viewerRole, session, item);
   const mine = own.blockReason !== 'non_user_item';
   const branch: RewindPointAlternative | null = canFork ? 'branch' : null;
   if (caps === null || caps.rewindAnyPoint !== true) {

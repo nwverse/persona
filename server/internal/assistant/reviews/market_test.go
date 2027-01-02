@@ -122,7 +122,12 @@ func weeklyMarketServer(test *testing.T, database *db.DB, bundle string, negativ
 	checkWeekly(test, err)
 	payload, archive := stage("official", manifest)
 	if negatives {
-		registry := loadWeekly(test, database)
+		// Use the same-source manifest as the manager-backed builtin so this
+		// registry's Load does not rewrite the row's version or grant digest.
+		registry := weeklyRegistryWithManifest(test, database, weeklyTestProgramManifest)
+		if err := registry.Load(test.Context()); err != nil {
+			test.Fatal(err)
+		}
 		if _, err := registry.AddDevContext(test.Context(), bundle, nil, nil); !errors.Is(err, extension.ErrIdentity) {
 			test.Errorf("same-ID development package: %v", err)
 		}
@@ -194,5 +199,25 @@ func (client *weeklyClient) handoff(test *testing.T) {
 	if preview.MorePermissions || preview.Manifest.ID != WeeklyID || !preview.Manifest.Runtime.HTTP {
 		test.Fatal("same-source package changed permissions or runtime shape")
 	}
-	client.admin(test, "POST", weeklyAdmin+"upgrade", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, preview.ID, preview.Digest), 200)
+	body := map[string]any{
+		"permissions_digest": preview.Digest,
+	}
+	if offer := preview.Reconnect; offer != nil {
+		// Reinstallation after a retain offers the kept generation or a fresh
+		// empty space. Choose the empty space so the retained generation stays
+		// isolated for the purge assertions; the host still validates the id.
+		// The confirmation owns the preview id; the top-level field must be absent.
+		if offer.EmptyRequestID == "" {
+			test.Fatal("storage choice offer omitted the empty request")
+		}
+		body["storage_confirmation"] = map[string]any{
+			"preview_id": preview.ID,
+			"choices":    map[string]string{preview.ID: string(offer.EmptyRequestID)},
+		}
+	} else {
+		body["preview_id"] = preview.ID
+	}
+	raw, err := json.Marshal(body)
+	checkWeekly(test, err)
+	client.admin(test, "POST", weeklyAdmin+"upgrade", string(raw), 200)
 }

@@ -48,7 +48,7 @@ func (s *Component) routes() {
 		if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
 			return nil, nil
 		}
-		h := &grantHider{e: e, grant: s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))}
+		h := &grantHider{e: e, grant: s.extensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))}
 		return h.entryHidden, h.hidden
 	}
 	denyHidden := func(w http.ResponseWriter, r *http.Request, e *kb.Engine, kind, id string) (func(string, string) bool, bool) {
@@ -332,7 +332,7 @@ func (s *Component) routes() {
 		if errors.As(err, &existsErr) {
 			if e.ArchiveHidden(kb.KindProject, existsErr.Slug()) ||
 				((!s.full(r) || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != "") &&
-					kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindProject, existsErr.Slug())) {
+					kbEntityHiddenForGrant(e, s.extensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindProject, existsErr.Slug())) {
 				apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 				return
 			}
@@ -549,7 +549,7 @@ func (s *Component) routes() {
 		var searchGrant DocGrant
 		var skipPath func(rel string) bool
 		if isExt {
-			searchGrant = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
+			searchGrant = s.extensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
 			skipPath = kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 				return kbDocHiddenForGrant(searchGrant, sensitive, category)
 			})

@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/titleguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -47,9 +47,9 @@ func (s *Service) taskTitle(ctx context.Context, given, prompt string) (title st
 
 // nameTodoLater has the model name a task's todo, off the caller's path; from is the title it was made with.
 func (s *Service) nameTodoLater(ctx context.Context, id, from, prompt string) {
-	s.todos.titling.Add(1)
+	s.tasks.titling.Add(1)
 	go func() {
-		defer s.todos.titling.Done()
+		defer s.tasks.titling.Done()
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		to := s.todoTitleWithin(ctx, prompt, func(ctx context.Context) (*ai.Client, time.Time, error) {
@@ -151,43 +151,26 @@ func (s *Service) todoTitleWithin(ctx context.Context, prompt string, pick func(
 
 // retitleTodo gives todo id the title to while its title is still from; false (no error) when it is not any more or
 // the todo is gone.
-func (s *Service) retitleTodo(ctx context.Context, id, from, to string) (Todo, bool, error) {
+func (s *Service) retitleTodo(ctx context.Context, id, from, to string) (todobook.Todo, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
-	if err := s.todos.warm(ctx, id); err != nil {
-		return Todo{}, false, err
+	if err := s.book().Warm(ctx, id); err != nil {
+		return todobook.Todo{}, false, err
 	}
-	still := func(t *Todo) bool { return t.Title == from }
-	s.todos.writing.Lock() // memory takes the rows in the order the store committed them (todoBook.writing)
-	now := time.Now().UTC()
-	var row db.TodoRow
-	if st := s.todoDB(); st != nil {
-		r, ok, err := st.RetitleTodo(ctx, id, from, to, now)
-		if err != nil || !ok {
-			s.todos.writing.Unlock()
-			return Todo{}, false, err
-		}
-		row = *r
-	} else {
-		cur, ok := s.todoNow(id)
-		if !ok || cur.Title != from {
-			s.todos.writing.Unlock()
-			return Todo{}, false, nil
-		}
-		row = db.TodoRow{ID: cur.ID, Title: to, Notes: cur.Notes, DoneAt: cur.DoneAt, CreatedAt: cur.CreatedAt, UpdatedAt: now,
-			Origin: cur.Origin, PlanID: cur.PlanID, StartError: cur.StartError, DoneBy: cur.DoneBy, DoneReason: cur.DoneReason,
-			ReopenedAt: cur.ReopenedAt, Quiet: cur.Quiet, ExternalRun: cloneExternalRun(cur.ExternalRun)}
-		cur.KeepPlan(&row)
-		row.StateRevision++
+	effects, ok, err := s.book().Retitle(ctx, id, from, to)
+	if err != nil {
+		return todobook.Todo{}, false, err
 	}
-	t, doneKeys, ok := s.setTodoRow(id, row, still)
-	s.todos.writing.Unlock()
-	if ok {
-		s.categoryAfterTodoWrite(ctx, id)
-		s.todoRowSet(ctx, doneKeys)
+	if !ok {
+		return todobook.Todo{}, false, nil
 	}
-	return t, ok, nil
+	t := formatOwnedTodo(effects.Out())
+	effects.SetOut(t)
+	s.runTodoRowEffects(effects)
+	s.categoryAfterTodoWrite(ctx, id)
+	s.todoRowSet(ctx, effects.DoneKeys())
+	return t, true, nil
 }
 
 func (s *Service) retitleTodos(ctx context.Context, dryRun bool) (assistantwire.WorkspaceRetitleResult, error) {
@@ -195,12 +178,12 @@ func (s *Service) retitleTodos(ctx context.Context, dryRun bool) (assistantwire.
 		return assistantwire.WorkspaceRetitleResult{}, errTodosUnavailable
 	}
 	max := todoTitleMax(s.hello(ctx).Locale)
-	todo, err := s.todos.read(ctx, nil, func(t *Todo) bool { return t.Origin != "" })
+	todo, err := s.book().ListedRows(ctx, nil, func(t todobook.Todo) bool { return t.Origin != "" })
 	if err != nil {
 		return assistantwire.WorkspaceRetitleResult{}, err
 	}
-	todo = slices.DeleteFunc(todo, func(t Todo) bool { return !titleguard.Retitleable(t.Title, t.Notes, max) })
-	sort.Slice(todo, func(i, j int) bool { return todo[i].CreatedAt.After(todo[j].CreatedAt) })
+	todo = slices.DeleteFunc(todo, func(t todobook.ListedTodo) bool { return !titleguard.Retitleable(t.Todo().Title, t.Todo().Notes, max) })
+	sort.Slice(todo, func(i, j int) bool { return todo[i].Todo().CreatedAt.After(todo[j].Todo().CreatedAt) })
 
 	// The model, a few at a time, with the cleaned title as a fallback.
 	names := make([]string, len(todo))
@@ -210,15 +193,16 @@ func (s *Service) retitleTodos(ctx context.Context, dryRun bool) (assistantwire.
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if names[i] = s.todoTitleFromModel(ctx, t.Notes); names[i] == "" {
-				names[i] = cleanTodoTitle(t.Notes, max)
+			if names[i] = s.todoTitleFromModel(ctx, t.Todo().Notes); names[i] == "" {
+				names[i] = cleanTodoTitle(t.Todo().Notes, max)
 			}
 		})
 	}
 	wg.Wait()
 
 	out := assistantwire.WorkspaceRetitleResult{DryRun: dryRun, Todos: make([]assistantwire.WorkspaceRetitledTask, 0, len(todo))}
-	for i, t := range todo {
+	for i, listed := range todo {
+		t := listed.Todo()
 		if names[i] == "" || names[i] == t.Title {
 			continue
 		}

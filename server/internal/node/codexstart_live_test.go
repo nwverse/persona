@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
@@ -125,7 +126,7 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	}
 	took := time.Since(began)
 	t.Logf("LIVE start-%s round %d: answered %s in %s", variant, r, s.SessionID, took.Round(100*time.Millisecond))
-	if took > codexStartWait {
+	if took > codexterminal.StartWait {
 		return fmt.Errorf("answered after %s", took)
 	}
 	// Codex asked whether to trust the folder and the start said yes: Codex saved the answer.
@@ -134,12 +135,12 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	}
 	lc := &liveCodex{t: t, n: n, c: c, pane: s.PaneID, dir: dir, id: s.SessionID}
 	// The thread is the one the message began, byte for byte.
-	path := n.codexPath(s.SessionID)
-	if _, first := codexThreadStart(path); first != prompt {
+	path := n.identityReader().Path(s.SessionID)
+	if _, first := codexterminal.ThreadStart(path); first != prompt {
 		return fmt.Errorf("the first message arrived as %q", first[:min(len(first), 300)])
 	}
 	// One session for the pane, this one, and none left starting.
-	list := n.sessionList(bg, true)
+	list := n.listing().List(bg, true)
 	count := 0
 	for _, x := range list {
 		if x.PaneID == s.PaneID || x.SessionID == s.SessionID {

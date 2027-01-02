@@ -102,6 +102,118 @@ export function hostReplyLanguage(input) {
   return project(12, 'reply_language', input);
 }
 
+export function hostForward(input) {
+  return project(12, 'forward', input);
+}
+
+export function hostTimeRule(input) {
+  return project(12, 'time_rule', input);
+}
+
+export function hostInputClip(input) {
+  return project(12, 'input_clip', input);
+}
+
+export function hostRewindEdit(input) {
+  return project(12, 'rewind_edit', input);
+}
+
+export function hostGraphLayout(input) {
+  return project(12, 'graph_layout', input);
+}
+
+export function hostMinutesWait(input) {
+  return project(12, 'minutes_wait', input);
+}
+
+export function hostPromptCache(input) {
+  return project(12, 'prompt_cache', input);
+}
+
+export function hostSessionInfo(input) {
+  return project(12, 'session_info', input);
+}
+
+export function hostProviderImportLink(input) {
+  return project(12, 'provider_import_link', input);
+}
+
+export function hostInboxSources(input) {
+  return project(12, 'inbox_sources', input);
+}
+
+export function hostBotSessions(input) {
+  return project(12, 'bot_sessions', input);
+}
+
+export function hostPassedUpCards(input) {
+  return project(12, 'passed_up_cards', input);
+}
+
+export function hostChatExport(input) {
+  return project(12, 'chat_export', input);
+}
+
+export function hostDueGroups(input) {
+  return project(12, 'due_groups', input);
+}
+
+export function hostAttentionDecay(input) {
+  return project(12, 'attention_decay', input);
+}
+
+export function hostScreenInput(input) {
+  return project(12, 'screen_input', input);
+}
+
+export function hostTodoWrites(input) {
+  return project(12, 'todo_writes', input);
+}
+
+export function hostComments(input) {
+  return project(12, 'comments', input);
+}
+
+export function hostMapTiles(input) {
+  return project(12, 'map_tiles', input);
+}
+
+export function hostMeetingEcho(input) {
+  return project(12, 'meeting_echo', input);
+}
+
+export function hostMeetingTranscriptionProblems(input) {
+  return project(12, 'meeting_transcription_problems', input);
+}
+
+export function hostCapabilityMatrix(input) {
+  return project(12, 'capability_matrix', input);
+}
+
+export function hostSpeakersAlign(input) {
+  return project(12, 'speakers_align', input);
+}
+
+export function hostAgentHighlights(input) {
+  return project(12, 'agent_highlights', input);
+}
+
+export function hostTodoPush(input) {
+  return project(12, 'todo_push', input);
+}
+
+export function hostPeopleLookupBounds(input) {
+  return project(12, 'people_lookup_bounds', input);
+}
+
+export function hostMainChatBackground(input) {
+  return project(12, 'main_chat_background', input);
+}
+
+export function hostOnboardPresets(input) {
+  return project(12, 'onboard_presets', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -111,12 +223,53 @@ export function hostNavigation(input) {
   return project(12, 'navigation', input);
 }
 
+export function hostApprovalPolicy(input) {
+  return project(12, 'approval_policy', input);
+}
+
+export function hostScreenLink(input) {
+  return project(12, 'screen_link', input);
+}
+
+export function hostScreenVideo(input) {
+  return project(12, 'screen_video', input);
+}
+
+export function hostScreenTierLadder(input) {
+  return project(12, 'screen_tier_ladder_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierSignals(input) {
+  return project(12, 'screen_tier_signals_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierPolicy(input) {
+  return project(12, 'screen_tier_policy_raw', JSON.stringify(input));
+}
+
 export function hostUsageWindows(input) {
   return project(12, 'usage_windows', input);
 }
 
 export function hostAgentNames(input) {
   return project(12, 'agent_names', input);
+}
+
+export function hostTodoCounts(input) {
+  return project(12, 'todo_counts', input);
+}
+
+export function hostPrefScope(input) {
+  return project(12, 'pref_scope', input);
+}
+
+export function hostFileTypesExt(input) {
+  return project(12, 'file_types_ext', input);
+}
+
+export function hostFileTypes(head) {
+  if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
+  return send(16, head);
 }
 
 function project(command, kind, input) {
@@ -137,4 +290,12 @@ function send(command, payload) {
   const body = result.stdout.subarray(5, 4 + size).toString('utf8');
   if (size < 1 || result.stdout[4] !== 1) throw new Error('core rejected the input: ' + body);
   return body;
+}
+
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
 }

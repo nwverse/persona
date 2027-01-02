@@ -16,15 +16,19 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -58,26 +62,14 @@ type Host interface {
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
 	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
 	DefaultPermissionMode(ctx context.Context) string
-	// EnsureFanoutLoaded is Service.ensureFanoutLoaded (1 uses).
-	EnsureFanoutLoaded(ctx context.Context)
 	// ExitRedact is Service.exitRedact (4 uses).
 	ExitRedact(ctx context.Context, text string, sid string, space string) bool
-	// HandedOver is Service.handedOver (1 uses).
-	HandedOver(id string) bool
-	// HumanSentFirst is Service.humanSentFirst (1 uses).
-	HumanSentFirst(session string, text string, line string) bool
-	// HumanSentHas is Service.humanSentHas (2 uses).
-	HumanSentHas(session string, id string, text string, picture bool, line string) bool
-	// IsGuest is Service.isGuest (2 uses).
-	IsGuest(ctx context.Context, machine string, session string) bool
 	// IsInboxAgent is Service.isInboxAgent (1 uses).
 	IsInboxAgent(sessionID string) bool
 	// IsInboxModelCall is Service.isInboxModelCall (1 uses).
 	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
 	// IsInternalScheduleCaller is the notify gate's IsInternalScheduleCaller (notifygate.Component) (2 uses).
 	IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool
-	// KeepNoticeLater is Service.keepNoticeLater (2 uses).
-	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
 	// KeepWorkoutReceipt must succeed before deletion or pruning can remove the upload's deduplication key.
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
 	// KnownMain is Service.knownMain (4 uses).
@@ -96,9 +88,6 @@ type Host interface {
 	Muted(machineID string, sessionID string) bool
 	// NodeCall calls machine's node directly when a device layer is present, else falls back to Call.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
-	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
-	ObserveStoreWriteErr(err error)
-	OwnerHold(now time.Time) func(Task, time.Time) time.Duration
 	// PrepareSpace is Service.prepareSpace (3 uses).
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
 	// PrepareWorkoutRun assembles the report and selects the training chat for its local start day.
@@ -112,16 +101,12 @@ type Host interface {
 	RetargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun)
 	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
 	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
-	// ScheduledWake is Service.scheduledWake (2 uses).
-	ScheduledWake(id string, now time.Time)
 	// SelfSpace is Service.selfSpace (2 uses).
 	SelfSpace(ctx context.Context, self string) (string, bool)
 	// SendModel is Service.sendModel (1 uses).
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
 	// SettingsMachineID is Service.settingsMachineID (6 uses).
 	SettingsMachineID(ctx context.Context) string
-	// SkillCatalogFor is Service.skillCatalogFor (1 uses).
-	SkillCatalogFor(ctx context.Context, machine string, sid string, params map[string]any) (assistantskills.Catalog, error)
 	// SnapshotOld is Service.snapshotOld (5 uses).
 	SnapshotOld()
 	// SpaceCwd is Service.spaceCwd (4 uses).
@@ -130,19 +115,11 @@ type Host interface {
 	CheckSpaceTaskCwd(ctx context.Context, machine string, space string, cwd string) error
 	// StartTaskConversation is Service.startTaskConversation (1 uses).
 	StartTaskConversation(ctx context.Context, t Task, text string, ex TaskExecution, newSessionID string) (proto.Session, error)
-	// StoreInstalled is Service.storeInstalled (1 uses).
-	StoreInstalled() bool
 	TaskKnowledge(ctx context.Context) (dir string, enabled bool)
 	// TransientTriageOn is Service.transientTriageOn (1 uses).
 	TransientTriageOn(ctx context.Context) bool
-	// ValidateTaskSelections is Service.validateTaskSelections (2 uses).
-	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
-	// SendUnknown: err leaves unknown whether a send went out (tools.go).
-	SendUnknown(err error) bool
-	// WithTaskViewMemo is ctx with a memo of the task views (devices_list_cache.go).
-	WithTaskViewMemo(ctx context.Context) context.Context
 }
 
 // ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
@@ -249,13 +226,26 @@ type Component struct {
 	fanoutWoken   *keptwatch.Woken
 	titles        *titlebook.Book
 	originsOf     func() *origins.Book
+	relaysOf      func() *relay.Ledger
+	humanSent     *sharedelegation.HumanSends
+	guests        *meetingbook.Port
+	writerLease   *writerlease.Watch
+	inventory     func() tooltelemetry.Inventory
+	storeFn       *atomic.Pointer[func() platform.Store]
 	stopping      *atomic.Bool
 	skillOwnerID  string
 	// Test-only overrides (nil / zero in production).
-	nextFanoutSlot func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
-	lastTurnFn     func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
-	userOpenedFn   func(ctx context.Context, id string) bool
-	taskOriginFn   func(ctx context.Context, t Task) bool
+	nextFanoutSlot           func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
+	lastTurnFn               func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
+	userOpenedFn             func(ctx context.Context, id string) bool
+	taskOriginFn             func(ctx context.Context, t Task) bool
+	sendUnknownFn            func(error) bool
+	keepNoticeFn             func(to, src, title, text string) (int, bool)
+	handedOverFn             func(string) bool
+	humanSentHasFn           func(session, id, text string, picture bool, line string) bool
+	humanSentFirstFn         func(session, text, line string) bool
+	isGuestFn                func(ctx context.Context, machine, session string) bool
+	validateTaskSelectionsFn func(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -387,12 +377,20 @@ func WithCollaborators(
 	fanoutWoken *keptwatch.Woken,
 	titles *titlebook.Book,
 	originsOf func() *origins.Book,
+	relaysOf func() *relay.Ledger,
+	humanSent *sharedelegation.HumanSends,
+	guests meetingbook.Port,
+	writerLease *writerlease.Watch,
+	inventory func() tooltelemetry.Inventory,
+	storeFn *atomic.Pointer[func() platform.Store],
 	stopping *atomic.Bool,
 	skillOwnerID string,
 ) Option {
 	return func(c *Component) {
 		c.doneAlerts, c.originDevices, c.fanoutWoken = done, originDevices, fanoutWoken
-		c.titles, c.originsOf, c.stopping, c.skillOwnerID = titles, originsOf, stopping, skillOwnerID
+		c.titles, c.originsOf, c.relaysOf, c.humanSent = titles, originsOf, relaysOf, humanSent
+		c.guests, c.writerLease, c.inventory, c.storeFn = &guests, writerLease, inventory, storeFn
+		c.stopping, c.skillOwnerID = stopping, skillOwnerID
 	}
 }
 

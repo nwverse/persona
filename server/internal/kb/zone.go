@@ -60,6 +60,8 @@ func (s *Store) Rezone(to *time.Location) (int, error) {
 			s.syncIndexIfExists()
 		}
 	}()
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	defer s.unlockArchive()
 	if err := s.recoverIngestsLocked(); err != nil {
@@ -385,6 +387,8 @@ func (s *Store) writeLogLocked(slug string, lines []string) error {
 
 // WriteLog replaces a project's timeline (merging two projects): lines in the archive's zone.
 func (s *Store) WriteLog(slug string, lines []string) (err error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.metaMu.Lock()
 	if err := s.checkProjectDetailWrite(slug, "log"); err != nil {
 		s.metaMu.Unlock()

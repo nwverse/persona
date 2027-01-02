@@ -18,11 +18,12 @@ func TestDoneAgentFollowupAfterUserCheckAndSendTask(t *testing.T) {
 	// The shared verification fixture uses a short synthetic ID; normalize it to
 	// a realistic canonical ID before exercising public Agent tools.
 	const sid = "original-done-session"
-	s.todos.mu.Lock()
-	delete(s.todos.activeBySession, [2]string{todo.Agents[0].MachineID, todo.Agents[0].SessionID})
-	s.todos.todos[todo.ID].Agents[0].SessionID = sid
-	s.todos.activeBySession[[2]string{todo.Agents[0].MachineID, sid}] = todo.ID
-	s.todos.mu.Unlock()
+	editInventoryForTest(s, func(rows map[string]*todobook.Todo, active map[[2]string]string) {
+		a := &rows[todo.ID].Agents[0]
+		delete(active, [2]string{a.MachineID, a.SessionID})
+		a.SessionID = sid
+		active[[2]string{a.MachineID, sid}] = todo.ID
+	})
 	todo = todoNow(s, todo.ID)
 	f.mu.Lock()
 	c := f.sessions["box"][0]

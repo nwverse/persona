@@ -80,6 +80,7 @@ struct HubOutcomeTests {
 
     @Test func theProbeSaysWhoAnswered() async {
         URLProtocol.registerClass(OutcomeHealthProtocol.self)
+        HubRoute.registerProbeProtocolForTests(OutcomeHealthProtocol.self)
         #expect(await HubRoute.healthCheck(candidate("https://here.invalid")) == .answers)
         #expect(await HubRoute.healthCheck(candidate("https://other.invalid")) == .notYourHub)
         // No hub_id: it can't be told apart from another server, but it says nothing about another hub either.
@@ -288,6 +289,7 @@ struct HubOutcomeTests {
     /// address is among those tried, not your hub when only private ones are.
     @MainActor @Test func theRaceAndTheRecheckSettleAnotherHubOnAPrivateAddress() async {
         URLProtocol.registerClass(OutcomeHealthProtocol.self)
+        HubRoute.registerProbeProtocolForTests(OutcomeHealthProtocol.self)
         let lan = candidate("https://\(OutcomeHealthProtocol.lan)"), pub = candidate("https://other.invalid", address: 2)
         #expect(await HubRoute.healthCheck(lan) == .notYourHub) // what the LAN host itself answers
         let mixed = await HubRoute.answeringTried([lan, pub])

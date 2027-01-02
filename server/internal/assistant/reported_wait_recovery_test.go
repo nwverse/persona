@@ -30,11 +30,11 @@ func TestReportedWaitSurvivesMissedStartSettlement(t *testing.T) {
 				agent := task.Agents[0]
 				start := time.Now().Add(-time.Minute).UTC()
 				if prior != "none" {
-					if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+					if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 						v.State = todobook.ReviewPending
 						if prior == "older park" {
 							v.State = todobook.ReviewParked
-							v.Reviews = append(v.Reviews, TaskReview{At: start.Add(-time.Minute), Verdict: todobook.ReviewParked,
+							v.Reviews = append(v.Reviews, todobook.TaskReview{At: start.Add(-time.Minute), Verdict: todobook.ReviewParked,
 								Reason: "Previous round's wait", WaitingOn: parkDate, Until: start.Add(time.Hour)})
 						}
 						return true

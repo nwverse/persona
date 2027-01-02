@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
@@ -72,8 +74,8 @@ type claudeCarrier struct {
 // ThroughClaude has the request's message go to the Claude Code it is bound to, for execution. chain is the recovery
 // that sends it, nil for none; urgent: it goes ahead of the messages that wait, which
 // journal keeps until their outcome is known.
-func (t *Target) ThroughClaude(effects ClaudeEffects, trace string, execution modelswitch.Execution, chain *Recovery, fromRecovery bool, in agentexec.ProcessInput, urgent bool, journal string, tries StartTries) {
-	t.in.carrier = &claudeCarrier{effects: effects, trace: trace, execution: execution, chain: chain, fromRecovery: fromRecovery, in: in, urgent: urgent, journal: journal, tries: tries.orUsual()}
+func (t *Target) ThroughClaude(effects ClaudeEffects, trace string, execution modelswitch.Execution, chain *Recovery, fromRecovery bool, in agentexec.ProcessInput, urgent bool, journal string) {
+	t.in.carrier = &claudeCarrier{effects: effects, trace: trace, execution: execution, chain: chain, fromRecovery: fromRecovery, in: in, urgent: urgent, journal: journal, tries: t.in.tries.orUsual()}
 }
 
 // Tries is the next try of the message. fresh: the process the request goes on with was started for it. unset is why the
@@ -150,8 +152,8 @@ func (c *claudeCarrier) controlTimedOut() bool {
 // Restart is how a message goes on after the process started for it did not come up. The zero Restart is that it does not:
 // the failure is the message's answer.
 type Restart struct {
-	unanchored, resumed, again bool
-	wait                       time.Duration
+	unanchored, resumed, again, rewind bool
+	wait                               time.Duration
 }
 
 // Unanchored: once more without the anchor the round started from, which this Claude Code refused.
@@ -236,4 +238,43 @@ func (p *Process) BackgroundForeground() {
 			on.AssistantLog("assistant %s: a message came while it answered: foreground work moved to the background", shortID(p.ID()))
 		}
 	}()
+}
+
+// ControlErrorFatal says a settings-control error must end the send instead of allowing another start attempt.
+func ControlErrorFatal(ctx context.Context, fresh bool, err error) bool {
+	return err != nil && (!fresh || ctx.Err() != nil || !ControlUnconfirmed(err))
+}
+
+// ToolsReadyIsUnconfirmedStart keeps a fresh EOF from tool readiness as the control error the retry budget handles.
+func ToolsReadyIsUnconfirmedStart(ctx context.Context, fresh bool, err error) bool {
+	return fresh && errors.Is(err, io.EOF) && ctx.Err() == nil
+}
+
+// StartFailure owns the first classification of a failed fresh Claude start, including the fail-closed rewind case.
+func (t Target) StartFailure(ctx context.Context, anchored, rewind bool, resumable func() bool) Restart {
+	if rewind {
+		return Restart{rewind: true}
+	}
+	return t.RestartAfter(ctx, anchored, resumable)
+}
+
+// Rewind reports that a rewind anchor failed and plain resume must not be tried.
+func (r Restart) Rewind() bool { return r.rewind }
+
+// NextResume reports whether the next attempt resumes, including a resumed session-id collision.
+func (r Restart) NextResume(resume, forceFreshRewind, hasTranscript bool) bool {
+	return r.resumed || resume && !forceFreshRewind && hasTranscript
+}
+
+// ExhaustedStartError chooses the confirmed-control exhaustion error or the process start failure.
+func (t Target) ExhaustedStartError(p *Process, startedAt time.Time, cause error) error {
+	if tries, unconfirmed := t.Unconfirmed(); unconfirmed {
+		return sessionexec.Refusal("assistant_control_failed", i18n.T(i18n.Default,
+			"node-assistant-start.attempts_exhausted", i18n.Args{
+				"attempts": tries,
+				"wait":     time.Since(startedAt).Round(100 * time.Millisecond).String(),
+				"reason":   cause.Error(),
+			}), nil)
+	}
+	return p.StartRefusal(cause)
 }

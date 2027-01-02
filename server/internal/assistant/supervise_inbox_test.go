@@ -114,19 +114,19 @@ func TestInboxSignalsLeftOut(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct {
 		name string
-		set  func(t *testing.T, s *Service, todo *Todo, it *record.InboxItem)
+		set  func(t *testing.T, s *Service, todo *todobook.Todo, it *record.InboxItem)
 	}{
-		{"switch off", func(t *testing.T, s *Service, _ *Todo, _ *record.InboxItem) {
+		{"switch off", func(t *testing.T, s *Service, _ *todobook.Todo, _ *record.InboxItem) {
 			setSettings(t, s, func(v *Settings) { v.InboxSignals = nil })
 		}},
-		{"unsupervised task", func(t *testing.T, s *Service, todo *Todo, it *record.InboxItem) {
+		{"unsupervised task", func(t *testing.T, s *Service, todo *todobook.Todo, it *record.InboxItem) {
 			plain, err := s.createTodo(ctx, "写周报", "写周报", "conv1", "")
 			mustDo(t, err)
 			*todo, it.Agent.TodoID = plain, plain.ID
 		}},
-		{"Persona's own send", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Agent.SentOf = it.Last }},
-		{"bot chat", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Kind = KindBot }},
-		{"linked to no task", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Agent.TodoID = "" }},
+		{"Persona's own send", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Agent.SentOf = it.Last }},
+		{"bot chat", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Kind = KindBot }},
+		{"linked to no task", func(_ *testing.T, _ *Service, _ *todobook.Todo, it *record.InboxItem) { it.Agent.TodoID = "" }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -167,7 +167,7 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal("told after the switch went off")
 	}
 	turnInboxSignalsOn(t, s)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
@@ -185,7 +185,7 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal("hidden content entered the prompt")
 	}
 	// The needs-user external-info wake rechecks the same item: a read error is returned; hiding stops it.
-	fresh, ok := s.todoNow(todo.ID)
+	fresh, ok := s.book().Now(todo.ID)
 	if !ok {
 		t.Fatal("task gone")
 	}

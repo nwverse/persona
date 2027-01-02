@@ -16,6 +16,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -24,8 +25,7 @@ import (
 // T4/T7: open encrypted account rows through the standard program. Reopen
 // after renumbering just one rule folder, then retry an unpublished page.
 func TestMailIMAPFolderCheckpointAcrossRestart(t *testing.T) {
-	db := storagePostgres(t)
-	dir := t.TempDir()
+	db, dir := accountstore.NewFromDB(storagePostgres(t)), t.TempDir()
 	key := filepath.Join(dir, "secret.key")
 	secrets := secretkey.New(key)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

@@ -4,16 +4,12 @@
 /.github/CODEOWNERS @chyroc @szupzj18
 /.github/workflows/ui-governance.yml @chyroc @szupzj18
 /android/module-guard-baseline.txt @chyroc @szupzj18
-/android/core/contracts/ @chyroc @szupzj18
-/android/core/data/ @chyroc @szupzj18
-/android/core/domain/ @chyroc @szupzj18
-/android/core/hub/ @chyroc @szupzj18
-/android/core/inbox/ @chyroc @szupzj18
-/android/core/moduleapi/ @chyroc @szupzj18
-/android/core/rustcore/ @chyroc @szupzj18
-/android/core/rustcore-android/ @chyroc @szupzj18
-/android/core/terminal-vt/ @chyroc @szupzj18
-/android/core/terminal-vt-android/ @chyroc @szupzj18
+/android/core/ @chyroc @szupzj18
+/android/core/chatlist/
+/android/core/demo/
+/android/core/designsystem/
+/android/core/navigation/
+/android/core/terminal/
 /apple/modules-core-only.yml @chyroc @szupzj18
 /apple/modules.yml @chyroc @szupzj18
 /apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
@@ -22,6 +18,7 @@
 /apple/Packages/PersonaChat/ @chyroc @szupzj18
 /apple/Packages/PersonaClientInfo/ @chyroc @szupzj18
 /apple/Packages/PersonaCore/ @chyroc @szupzj18
+/apple/Packages/PersonaDesign/ @chyroc @szupzj18
 /apple/Packages/PersonaKit/ @chyroc @szupzj18
 /apple/Packages/PersonaModuleAPI/ @chyroc @szupzj18
 /apple/Packages/PersonaNavigationSchedules/ @chyroc @szupzj18
@@ -30,8 +27,10 @@
 /apple/Packages/PersonaWire/ @chyroc @szupzj18
 /apple/Packages/TasksKernel/Sources/TasksKernel/ @chyroc @szupzj18
 /apple/Persona/App/Modules.swift @chyroc @szupzj18
-/native/app-core/ @chyroc @szupzj18
-/native/terminal-vt/ @chyroc @szupzj18
+/native/ @chyroc @szupzj18
+/native/iphone-bridge/
+/native/persona-screen/
+/native/pico-spatial-cockpit/
 /schema/core-paths.txt @chyroc @szupzj18
 /schema/module-classification.txt @chyroc @szupzj18
 /schema/module.schema.json @chyroc @szupzj18

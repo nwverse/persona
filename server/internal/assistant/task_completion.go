@@ -2,11 +2,12 @@ package assistant
 
 import (
 	"context"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -19,7 +20,7 @@ import (
 // taskStartIDPrefix starts the client message id of a task's first prompt (startTaskAgent).
 const taskStartIDPrefix = "task-start:"
 
-func taskTurnSource(t Todo, items []proto.Item) (from, source string) {
+func taskTurnSource(t todobook.Todo, items []proto.Item) (from, source string) {
 	sup := ""
 	if t.Supervision != nil {
 		sup = t.Supervision.Supervisor
@@ -29,7 +30,7 @@ func taskTurnSource(t Todo, items []proto.Item) (from, source string) {
 	})
 }
 
-func freshTaskDoneReport(t Todo, items []proto.Item, since time.Time) (text string, evidence []string, ok bool) {
+func freshTaskDoneReport(t todobook.Todo, items []proto.Item, since time.Time) (text string, evidence []string, ok bool) {
 	if t.Supervision == nil || t.Supervision.Progress == nil {
 		return "", nil, false
 	}
@@ -40,7 +41,7 @@ func freshTaskDoneReport(t Todo, items []proto.Item, since time.Time) (text stri
 
 // History rows are addresses for proveStoppedRound. A missing or unreadable
 // transcript cannot satisfy the existing native turn-end requirement.
-func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Session, gone map[[2]string]bool) []proto.Session {
+func (s *Service) stoppedHistory(ctx context.Context, t todobook.Todo, listed []proto.Session, gone map[[2]string]bool) []proto.Session {
 	if t.Supervision == nil || t.Supervision.Parking() != nil || len(listed) >= len(t.Agents) {
 		return listed
 	}
@@ -58,21 +59,21 @@ func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Ses
 // Every linked agent must be observed. A missing session or disconnected node is
 // not evidence that its work ended; raw runtime status also outranks a stale UI state.
 // A link another agent took over from (supersededAgents) is no longer the task's agent and is not waited for.
-func taskAgentsSettled(t Todo, agents []proto.Session) bool {
+func taskAgentsSettled(t todobook.Todo, agents []proto.Session) bool {
 	return ((*Service)(nil)).taskAgentsSettledCurrent(t, agents, todobook.SupersededAgents(t, agents))
 }
 
 // taskAgentsSettledCurrent uses the supersession decision made from the actual
 // live inventory. A caller may add independently proven archived rows afterwards;
 // those rows must not make an older live worker look superseded.
-func (s *Service) taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone map[[2]string]bool) bool {
+func (s *Service) taskAgentsSettledCurrent(t todobook.Todo, agents []proto.Session, gone map[[2]string]bool) bool {
 	return taskapp.TaskAgentsSettledCurrent(len(t.Agents), func(i int) (string, string, bool) {
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.Active()
 	}, agents, gone, func(cur []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, cur, c) })
 }
 
-func (s *Service) taskAgentSettledIn(t Todo, agents []proto.Session, c proto.Session) bool {
+func (s *Service) taskAgentSettledIn(t todobook.Todo, agents []proto.Session, c proto.Session) bool {
 	return (s == nil || s.relays.QueueCount(c.SessionID) == 0) && todobook.TaskAgentSettledIn(t, agents, c)
 }
 
@@ -93,13 +94,13 @@ func (s *Service) withPersonWait(agents []proto.Session) []proto.Session {
 	})
 }
 
-func todoAgentAt(t Todo) func(int) (string, string, bool, bool, time.Time) {
+func todoAgentAt(t todobook.Todo) func(int) (string, string, bool, bool, time.Time) {
 	return func(i int) (string, string, bool, bool, time.Time) {
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.Active(), a.Source == sourceSpawned, a.LinkedAt
 	}
 }
-func settledRoundAgents(ctx context.Context, s *Service, t Todo, raw []proto.Session, reached bool) ([]proto.Session, []proto.Session, roundbind.RoundProofs, map[[2]string]bool, bool) {
+func settledRoundAgents(ctx context.Context, s *Service, t todobook.Todo, raw []proto.Session, reached bool) ([]proto.Session, []proto.Session, roundbind.RoundProofs, map[[2]string]bool, bool) {
 	return roundbind.SettledRoundAgents(len(t.Agents), todoAgentAt(t), raw, reached, s.machineFresh,
 		func(cur []proto.Session, gone map[[2]string]bool) []proto.Session {
 			return s.stoppedHistory(ctx, t, cur, gone)
@@ -108,15 +109,15 @@ func settledRoundAgents(ctx context.Context, s *Service, t Todo, raw []proto.Ses
 			return s.proveStoppedRound(ctx, t, cur)
 		})
 }
-func releaseReplacedRoundAgents(ctx context.Context, s *Service, t Todo, last proto.Session, gone map[[2]string]bool, proofs roundbind.RoundProofs, since time.Time) Todo {
+func releaseReplacedRoundAgents(ctx context.Context, s *Service, t todobook.Todo, last proto.Session, gone map[[2]string]bool, proofs roundbind.RoundProofs, since time.Time) todobook.Todo {
 	if t.Supervision == nil || s.tasks.judging.Stopped() {
 		return t
 	}
-	if replaced := roundbind.CollectReplacedAgents(t.Agents, func(a TodoAgent) (string, string, bool, bool, time.Time) {
+	if replaced := roundbind.CollectReplacedAgents(t.Agents, func(a todobook.TodoAgent) (string, string, bool, bool, time.Time) {
 		return a.MachineID, a.SessionID, a.Active(), a.Source == sourceSpawned, a.LinkedAt
 	}, last, gone, proofs.InterruptedKey); len(replaced) > 0 {
 		_ = s.releaseStoppedAgents(ctx, t.ID, replaced, func() bool { return s.taskWorkCurrent(t.ID, since) })
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			return cur
 		}
 	}
@@ -146,18 +147,18 @@ func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
 
 // Model calls and transcript reads can outlive a turn. Check both the observed
 // turn and fresh runtime state before applying their result, including review state.
-func (s *Service) taskCompletionCurrent(ctx context.Context, t Todo, work time.Time) bool {
-	current, ok := s.todoNow(t.ID)
+func (s *Service) taskCompletionCurrent(ctx context.Context, t todobook.Todo, work time.Time) bool {
+	current, ok := s.book().Now(t.ID)
 	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || s.autoDoneSkipForWork(ctx, current, work, true) != "" || !s.taskWorkCurrent(t.ID, work) {
 		return false
 	}
-	if (current.Supervision == nil) != (t.Supervision == nil) || current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At })) {
+	if (current.Supervision == nil) != (t.Supervision == nil) || current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r todobook.TaskReview) time.Time { return r.At })) {
 		return false
 	}
 	return s.taskRuntimeSettled(ctx, current) && s.taskWorkCurrent(t.ID, work)
 }
 
-func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
+func (s *Service) taskRuntimeSettled(ctx context.Context, t todobook.Todo) bool {
 	raw, reached := s.taskAgentsReached(ctx, t)
 	_, agents, _, gone, ok := settledRoundAgents(ctx, s, t, raw, reached)
 	if ok {
@@ -166,13 +167,13 @@ func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
 	return ok && s.taskAgentsSettledCurrent(t, agents, gone)
 }
 
-func activeUnsupersededAgents(t Todo, gone map[[2]string]bool) []TodoAgent {
-	return slices.DeleteFunc(slices.Clone(t.Agents), func(a TodoAgent) bool {
+func activeUnsupersededAgents(t todobook.Todo, gone map[[2]string]bool) []todobook.TodoAgent {
+	return slices.DeleteFunc(slices.Clone(t.Agents), func(a todobook.TodoAgent) bool {
 		return !a.Active() || gone[[2]string{a.MachineID, a.SessionID}]
 	})
 }
 
-func taskSettleHolders(t Todo, agents []proto.Session, proven map[[2]string]bool, unreachable map[string]bool) string {
+func taskSettleHolders(t todobook.Todo, agents []proto.Session, proven map[[2]string]bool, unreachable map[string]bool) string {
 	gone := todobook.SupersededAgents(t, agents)
 	active, cur := activeUnsupersededAgents(t, gone), todobook.CurrentTaskAgents(agents, gone)
 	return taskapp.FormatTaskSettleHolders(len(active), func(i int) (string, string, string) {
@@ -183,8 +184,8 @@ func taskSettleHolders(t Todo, agents []proto.Session, proven map[[2]string]bool
 // Review may answer a stranded round only while the same links and work
 // edge are current. Collect evidence outside completionMu, then check again
 // inside it. ApplySupervisedWorking stores the edge at microsecond precision.
-func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func() bool, blocked bool) {
-	if cur, ok := s.todoNow(t.ID); ok {
+func (s *Service) resumedReview(ctx context.Context, t todobook.Todo) (stillStopped func() bool, blocked bool) {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t = cur
 	}
 	if t.Supervision == nil || t.DoneAt != nil || t.Supervision.ResumedAt == nil {
@@ -214,8 +215,8 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 	return current, !current()
 }
 
-func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []TodoAgent, mark uint64, strict bool) bool {
-	cur, ok := s.todoNow(id)
+func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []todobook.TodoAgent, mark uint64, strict bool) bool {
+	cur, ok := s.book().Now(id)
 	if !ok || cur.Supervision == nil {
 		return false
 	}
@@ -231,19 +232,19 @@ func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []Tod
 	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archives().Mark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
-func (s *Service) resumedRoundStop(ctx context.Context, t Todo, at time.Time) taskapp.RoundStop {
+func (s *Service) resumedRoundStop(ctx context.Context, t todobook.Todo, at time.Time) taskapp.RoundStop {
 	return resumedRoundStopRead(ctx, s, t, at, s.lastTurnItems)
 }
 
-func resumedRoundStopRead(ctx context.Context, s *Service, t Todo, at time.Time, read func(context.Context, string, string) ([]proto.Item, bool)) taskapp.RoundStop {
+func resumedRoundStopRead(ctx context.Context, s *Service, t todobook.Todo, at time.Time, read func(context.Context, string, string) ([]proto.Item, bool)) taskapp.RoundStop {
 	e, known, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	progKind, progAt, _ := supervisionTimes(t.Supervision)
-	return taskapp.ResumedRoundStop(ctx, roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), slices.DeleteFunc(slices.Clone(t.Agents), func(a TodoAgent) bool { return a.Source == todobook.SourceReview }),
-		func(a TodoAgent) (string, string, *time.Time) { return a.MachineID, a.SessionID, a.ReleasedAt }, read, s.readNodeSession, at)
+	return taskapp.ResumedRoundStop(ctx, roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), slices.DeleteFunc(slices.Clone(t.Agents), func(a todobook.TodoAgent) bool { return a.Source == todobook.SourceReview }),
+		func(a todobook.TodoAgent) (string, string, *time.Time) { return a.MachineID, a.SessionID, a.ReleasedAt }, read, s.readNodeSession, at)
 }
 
-func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {
-	if cur, ok := s.todoNow(t.ID); ok {
+func (s *Service) resumedAcceptError(ctx context.Context, t todobook.Todo) error {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t = cur
 	}
 	if t.Supervision == nil || t.Supervision.ResumedAt == nil {

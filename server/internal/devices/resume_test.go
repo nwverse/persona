@@ -38,9 +38,17 @@ type residentNode struct {
 	release   chan struct{} // what a "slow" call waits for
 	slowSeen  chan struct{} // closed when one came
 	slowOnce  sync.Once
+	downUntil time.Time                   // dials fail until then
+	configure func(json.RawMessage) error // takes each node.configure, when set
 }
 
 func (n *residentNode) dial(context.Context) (net.Conn, error) {
+	n.mu.Lock()
+	down := time.Now().Before(n.downUntil)
+	n.mu.Unlock()
+	if down {
+		return nil, errors.New("the link is down")
+	}
 	var a, b net.Conn
 	if n.link == (netshape.Config{}) {
 		a, b = net.Pipe()
@@ -100,6 +108,15 @@ func (n *residentNode) dial(context.Context) (net.Conn, error) {
 					}}, nil
 				}
 				return map[string]any{"sessions": []proto.Session{}}, nil
+			case nodeproto.MethodConfigure:
+				n.mu.Lock()
+				configure := n.configure
+				n.mu.Unlock()
+				if configure != nil {
+					if err := configure(params); err != nil {
+						return nil, err
+					}
+				}
 			case "slow":
 				n.slowOnce.Do(func() { close(n.slowSeen) })
 				select {
@@ -177,6 +194,16 @@ func (n *residentNode) cut() {
 	}
 }
 
+// stop ends the node's connection, which it otherwise keeps for a resume.
+func (n *residentNode) stop() {
+	n.mu.Lock()
+	p := n.peer
+	n.mu.Unlock()
+	if p != nil {
+		p.Close(net.ErrClosed)
+	}
+}
+
 func (n *residentNode) counts() (transports, fresh int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -197,6 +224,7 @@ func resumingMachine(t *testing.T) (*Machine, *residentNode, *benchLog) {
 	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
 	m.dialNode = n.dial
 	d.addEntry(m)
+	t.Cleanup(n.stop)
 	runMachine(t, m)
 	eventually(t, 10*time.Second, "box connected, resumable", func() bool { return logs.count("lanes=on resume=on") > 0 })
 	return m, n, logs

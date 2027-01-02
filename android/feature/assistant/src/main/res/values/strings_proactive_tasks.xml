@@ -99,11 +99,6 @@
     <string name="assistant_proactive_cron_checking">Checking…</string>
     <string name="assistant_proactive_cron_next">Next runs (%1$s)</string>
     <string name="assistant_proactive_cron_note_named">Uses %1$s time from assistant settings. When both day of month and day of week are set, a day matching either runs.</string>
-    <string name="assistant_proactive_start_grant_title">Starts without asking</string>
-    <string name="assistant_proactive_start_grant_readonly">Read-only</string>
-    <string name="assistant_proactive_start_grant_edit">Can edit files</string>
-    <string name="assistant_proactive_start_grant_remove">Remove</string>
-    <string name="assistant_proactive_start_grant_note">Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list.</string>
     <string name="assistant_proactive_execution_title">Execution</string>
     <string name="assistant_proactive_execution_options">Advanced options</string>
     <string name="assistant_proactive_execution_inheritance">Empty choices follow main chat. Choosing another launcher uses that launcher’s model and thinking defaults. These choices apply only to this task.</string>

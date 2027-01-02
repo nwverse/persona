@@ -5,16 +5,17 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"maps"
-	"slices"
-	"strings"
-	"time"
 )
 
 // A node names a subagent "<session>@<agent>" (proto.Subagent.SessionID). In a logical conversation the session is a
@@ -143,7 +144,7 @@ func (s *Component) unbindSubagent(m *map[[2]string]subagentBinding, key [2]stri
 // subagentRoot is the conversation a public subagent id names on machine: nil for an ordinary session's subagent, a
 // private_segment refusal for an id that names a physical segment.
 func (s *Component) subagentRoot(ctx context.Context, st LogicalConversationStore, machine, parent string) (*db.LogicalConversation, error) {
-	c, err := s.host.LogicalConversation(ctx, st, machine, parent)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, parent)
 	if err != nil || c == nil {
 		return nil, err
 	}
@@ -287,7 +288,7 @@ func (d *logicalDevices) followSubagent(ctx context.Context, st LogicalConversat
 func (s *Component) subagentEvent(st LogicalConversationStore, machine, event string, raw json.RawMessage, parent, agent string, p map[string]json.RawMessage) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c, err := s.host.LogicalConversation(ctx, st, machine, parent)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, parent)
 	if err != nil {
 		return false
 	}
@@ -319,7 +320,9 @@ func (s *Component) subagentEvent(st LogicalConversationStore, machine, event st
 		return false
 	}
 	if s.devices.NodeEvent(c.MachineID, event, projected) {
-		s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+		if h := s.hub(); h != nil {
+			h.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
+		}
 	}
 	return false
 }

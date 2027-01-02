@@ -23,7 +23,12 @@ type timelineBatchRecorder struct {
 	change   bool
 }
 
-func (h *timelineBatchRecorder) TimelineModels() TimelineModels { return h }
+func (h *timelineBatchRecorder) newComponent() *Component {
+	return New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+	)
+}
 
 func (h *timelineBatchRecorder) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(ctx context.Context, r ai.Request) (ai.Reply, error) {
@@ -60,7 +65,7 @@ func TestTimelineMixedBatchInputPG(t *testing.T) {
 				t.Helper()
 				job.missingIDs = ids
 				h.requests = nil
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				if len(h.requests) == 0 {
 					return nil
 				}

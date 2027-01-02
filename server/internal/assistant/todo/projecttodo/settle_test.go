@@ -5,26 +5,109 @@ package projecttodo
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// cancelInside serves next with a request that is cancelled right after the write it makes was committed and put into
-// memory, before that is registered.
-func cancelInside(h *fakeHost, next http.Handler) *http.ServeMux {
+// The projection gate is a test-only BEFORE UPDATE trigger on the registry. It takes an advisory lock the test keeps,
+// so the real AdvanceProjection statement blocks at a point after the write committed and the Book published its row.
+// The key is fixed: every test gets its own database, and advisory locks are database-scoped.
+const projectionGateKey = "7319420651"
+
+const projectionGateSQL = `
+CREATE OR REPLACE FUNCTION pt_test_projection_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	PERFORM pg_advisory_xact_lock(` + projectionGateKey + `);
+	RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS pt_test_projection_gate ON project_todo_projections;
+CREATE TRIGGER pt_test_projection_gate BEFORE UPDATE ON project_todo_projections
+	FOR EACH ROW EXECUTE FUNCTION pt_test_projection_gate()`
+
+func installProjectionGate(t *testing.T, d *db.DB) {
+	t.Helper()
+	execSQL(t, d, projectionGateSQL)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS pt_test_projection_gate ON project_todo_projections;
+				DROP FUNCTION IF EXISTS pt_test_projection_gate()`)
+			return err
+		})
+	})
+}
+
+// holdProjectionGate keeps the gate's advisory lock until release. The CREATE and the INSERT of a projection row do
+// not fire the UPDATE trigger, so the committed write itself is not held up.
+func holdProjectionGate(t *testing.T, d *db.DB) func() {
+	t.Helper()
+	release := holdRows(t, d, `SELECT pg_advisory_xact_lock(`+projectionGateKey+`)`)
+	var once sync.Once
+	out := func() { once.Do(release) }
+	t.Cleanup(out)
+	return out
+}
+
+// waitForProjectionGate waits until a projection UPDATE is blocked on the gate's advisory lock.
+func waitForProjectionGate(ctx context.Context, d *db.DB) error {
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := d.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'
+				AND query LIKE 'UPDATE project_todo_projections%')`).Scan(&waiting); err != nil {
+			return err
+		}
+		if waiting {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// cancelInside serves next with a request cancelled while its committed projection registration waits at the gate.
+// The registration itself runs on a context detached from the request and must still finish after the gate opens.
+func cancelInside(t *testing.T, d *db.DB, next http.Handler) *http.ServeMux {
+	t.Helper()
+	installProjectionGate(t, d)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		h.arm(cancel)
+		release := holdProjectionGate(t, d)
+		watchCtx, stopWatch := context.WithTimeout(context.Background(), 40*time.Second)
+		defer stopWatch()
+		reached := make(chan error, 1)
+		go func() {
+			err := waitForProjectionGate(watchCtx, d)
+			if err == nil {
+				cancel() // the write is committed and its row is in the Book; registration has not completed yet
+			}
+			release()
+			reached <- err
+		}()
 		next.ServeHTTP(w, r.WithContext(ctx))
+		stopWatch()
+		if err := <-reached; err != nil {
+			t.Fatalf("cancel after commit: projection registration did not reach the gate: %v", err)
+		}
 	})
 	return mux
 }
@@ -53,7 +136,7 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		e := ptSetup(t)
 		cut := e
-		cut.mux = cancelInside(e.h, e.mux)
+		cut.mux = cancelInside(t, e.d, e.mux)
 		cut.do(t, &e.writer, "POST", "/todos", create(e))
 		e.listed(t, 1)
 	})
@@ -62,7 +145,7 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 			e := ptSetup(t)
 			id, inst := e.r2(t, op, "91", "ninety-one")
 			cut := e
-			cut.mux = cancelInside(e.h, e.mux)
+			cut.mux = cancelInside(t, e.d, e.mux)
 			cut.do(t, &e.writer, "PATCH", "/todos/"+id, map[string]any{"op_id": "00000000-0000-4000-8000-000000000202", "generation": e.scope.Generation,
 				"source_key": "ledger-issue:91", "instance_id": inst, "base_version": 1, "set": set})
 			e.listed(t, 1)
@@ -73,17 +156,17 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 	}
 	t.Run("operation query", func(t *testing.T) {
 		e := ptSetupOn(t, openCopy(t, true))
-		breakRegistration(t, e.h, e.d)
+		breakRegistration(t, e.d)
 		e.do(t, &e.writer, "POST", "/todos", create(e))
 		repairRegistration(t, e.d)
 		cut := e
-		cut.mux = cancelInside(e.h, e.mux)
+		cut.mux = cancelInside(t, e.d, e.mux)
 		cut.do(t, &e.writer, "GET", "/ops/"+op+"?identity="+e.identity(t, op), nil)
 		e.listed(t, 1)
 	})
 	t.Run("adopt", func(t *testing.T) {
 		a := adoptSetup(t)
-		a.adopt(t, cancelInside(a.h, a.mux))
+		a.adopt(t, cancelInside(t, a.d, a.mux))
 		if code, out := a.do(t, &a.reader, "GET", "/preview", nil); code != 200 {
 			t.Fatalf("preview: %d %v", code, dig(out, "error", "code"))
 		}
@@ -97,7 +180,7 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 func TestProjectTodoRegistrationFails(t *testing.T) {
 	const op = "00000000-0000-4000-8000-000000000211"
 	e := ptSetupOn(t, openCopy(t, true))
-	breakRegistration(t, e.h, e.d)
+	breakRegistration(t, e.d)
 	id, _ := e.r2(t, op, "92", "ninety-two")
 	repairRegistration(t, e.d)
 	e.pending(t, id)
@@ -110,7 +193,7 @@ func TestProjectTodoRegistrationFails(t *testing.T) {
 // An adopt has no operation to ask for and its rerun is a plain replay: only the next start completes it.
 func TestProjectTodoAdoptRegistrationFails(t *testing.T) {
 	a := adoptSetupOn(t, openCopy(t, true))
-	breakRegistration(t, a.h, a.d)
+	breakRegistration(t, a.d)
 	id := a.adopt(t, a.mux)
 	repairRegistration(t, a.d)
 	if !slices.ContainsFunc(a.h.logs, func(l string) bool {
@@ -124,11 +207,15 @@ func TestProjectTodoAdoptRegistrationFails(t *testing.T) {
 	if code, out := a.do(t, &a.reader, "GET", "/preview", nil); code != 503 || dig(out, "error", "code") != "projection_pending" {
 		t.Fatalf("preview before the restart: %d %v", code, out)
 	}
-	restarted := &fakeHost{d: a.d, rows: map[string]db.TodoRow{}}
-	for _, r := range a.h.rows {
-		restarted.rows[r.ID] = r
+	restarted := &fakeHost{d: a.d}
+	restartedBook := ptTestBook(a.d)
+	// Carry the adopted row into the restarted process memory as the old host copy did.
+	if row, err := a.d.GetTodo(context.Background(), id); err == nil {
+		restartedBook.AddRow(context.Background(), *row)
+	} else {
+		t.Fatal(err)
 	}
-	Recover(context.Background(), restarted)
+	Recover(context.Background(), restartedBook, restarted)
 	a.enable(t)
 	a.listed(t, 1)
 }
@@ -140,8 +227,8 @@ func TestProjectTodoRegistrationIsBounded(t *testing.T) {
 	e := ptSetup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	var release func()
-	e.h.arm(func() { release = holdRows(t, e.d, `SELECT 1 FROM project_todo_projections FOR UPDATE`) })
+	installProjectionGate(t, e.d)
+	release := holdProjectionGate(t, e.d)
 	timed := e
 	timed.mux = http.NewServeMux()
 	timed.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { e.mux.ServeHTTP(w, r.WithContext(ctx)) })
@@ -176,14 +263,16 @@ func TestProjectTodoSlowStepsLeaveTheRegistrationItsTime(t *testing.T) {
 	t.Run("memory of a create", func(t *testing.T) {
 		t.Parallel()
 		e := ptSetup(t)
-		e.h.arm(func() { wait(pastLimit) })
+		release := holdBookMemory(t, e.book)
+		time.AfterFunc(pastLimit, release)
 		e.r2(t, op, "94", "ninety-four")
 		e.listed(t, 1)
 	})
 	t.Run("memory of an adopt", func(t *testing.T) {
 		t.Parallel()
 		a := adoptSetup(t)
-		a.h.arm(func() { wait(pastLimit) })
+		release := holdBookMemory(t, a.book)
+		time.AfterFunc(pastLimit, release)
 		a.adopt(t, a.mux)
 		if code, out := a.do(t, &a.reader, "GET", "/preview", nil); code != 200 {
 			t.Fatalf("preview: %d %v", code, dig(out, "error", "code"))
@@ -207,14 +296,12 @@ func TestProjectTodoSlowStepsLeaveTheRegistrationItsTime(t *testing.T) {
 	t.Run("read of a recovery", func(t *testing.T) { // the row is read late, and then registered late
 		t.Parallel()
 		e := ptSetupOn(t, openCopy(t, true))
-		breakRegistration(t, e.h, e.d)
+		breakRegistration(t, e.d)
 		id, _ := e.r2(t, op, "94", "ninety-four")
 		repairRegistration(t, e.d)
 		release := holdRows(t, e.d, `SELECT 1 FROM todos WHERE id = '`+id+`' FOR UPDATE`)
 		time.AfterFunc(pastLimit*3/5, release)
-		e.h.arm(func() {
-			time.AfterFunc(pastLimit*3/5, holdRows(t, e.d, `SELECT 1 FROM project_todo_projections FOR UPDATE`))
-		})
+		slowRegistration(t, e.d, pastLimit*3/5)
 		e.do(t, &e.writer, "GET", "/ops/"+op+"?identity="+e.identity(t, op), nil)
 		e.listed(t, 1)
 	})
@@ -224,10 +311,10 @@ func TestProjectTodoSlowStepsLeaveTheRegistrationItsTime(t *testing.T) {
 func TestProjectTodoRecoverGoesOnPastOneThatHangs(t *testing.T) {
 	const op = "00000000-0000-4000-8000-000000000241"
 	e := ptSetupOn(t, openCopy(t, true))
-	breakRegistration(t, e.h, e.d)
+	breakRegistration(t, e.d)
 	first, _ := e.r2(t, op, "95", "ninety-five")
 	repairRegistration(t, e.d)
-	breakRegistration(t, e.h, e.d)
+	breakRegistration(t, e.d)
 	second, _ := e.r2(t, "00000000-0000-4000-8000-000000000242", "96", "ninety-six")
 	repairRegistration(t, e.d)
 	state := func(id string) (s string) {
@@ -238,7 +325,7 @@ func TestProjectTodoRecoverGoesOnPastOneThatHangs(t *testing.T) {
 		return s
 	}
 	release := holdRows(t, e.d, `SELECT 1 FROM todos WHERE id = '`+first+`' FOR UPDATE`)
-	Recover(context.Background(), e.h)
+	Recover(context.Background(), ptTestBook(e.d), e.h)
 	got := state(first) + ", " + state(second)
 	release()
 	if got != "pending, refresh_scheduled" {
@@ -254,7 +341,7 @@ func TestProjectTodoOperationQueryRecoversACompletion(t *testing.T) {
 	const op = "00000000-0000-4000-8000-000000000252"
 	e := ptSetup(t)
 	id, inst := e.r2(t, "00000000-0000-4000-8000-000000000251", "97", "ninety-seven")
-	open, _ := e.h.row(id)
+	open := e.bookRow(t, id)
 	marks := func() (s string) {
 		t.Helper()
 		if err := e.d.QueryRow(context.Background(), `SELECT string_agg(kind || '=' || state, ' ' ORDER BY kind) FROM project_todo_followups`).Scan(&s); err != nil {
@@ -273,19 +360,42 @@ func TestProjectTodoOperationQueryRecoversACompletion(t *testing.T) {
 	// Back to the moment after the commit.
 	execSQL(t, e.d, `UPDATE project_todo_followups SET state = 'pending'`)
 	execSQL(t, e.d, `UPDATE project_todo_projections SET state = 'pending' WHERE op_key LIKE '%`+op+`'`)
-	e.h.mu.Lock()
-	e.h.rows[id] = open
-	e.h.mu.Unlock()
+	e.publishBookRow(t, open)
 	if code, out := e.do(t, &e.writer, "GET", "/ops/"+op+"?identity="+e.identity(t, op), nil); code != 200 {
 		t.Fatalf("op query: %d %v", code, out)
 	}
-	if r, _ := e.h.row(id); r.DoneAt == nil {
+	if r := e.bookRow(t, id); r.DoneAt == nil {
 		t.Fatal("the completion is not in memory")
 	}
 	if got := marks(); got != want {
 		t.Fatalf("follow-ups after the query: %s, want %s", got, want)
 	}
 	e.listed(t, 1)
+}
+
+// holdBookMemory holds the Book's read lock inside a real tracked-header selection. AddRow and PublishRow take the
+// write lock, so a committed create/adopt blocks in its memory step before registration. The synthetic row is not a
+// project mapping and never appears in the project list.
+func holdBookMemory(t *testing.T, b *todobook.Book) (release func()) {
+	t.Helper()
+	b.AddRow(context.Background(), db.TodoRow{ID: "todo_test_memory_gate", Origin: "synthetic-session"})
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	go func() {
+		b.TrackedHeaders(func(todobook.Todo) bool {
+			once.Do(func() { close(entered); <-unblock })
+			return true
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("book memory gate did not enter the selection")
+	}
+	var releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
+	return release
 }
 
 // holdRows keeps the rows query locks in a transaction of its own until release.
@@ -331,16 +441,38 @@ func (e ptEnv) identity(t *testing.T, op string) (identity string) {
 	return identity
 }
 
-// breakRegistration makes the database refuse to register the next committed write; repairRegistration undoes it. The
-// test takes a fresh database (openCopy).
-func breakRegistration(t *testing.T, h *fakeHost, d *db.DB) {
+// breakRegistration makes the database refuse the registration UPDATE. The trigger is BEFORE UPDATE, so the write's
+// INSERT into the registry still commits with the rest of the operation. repairRegistration removes it.
+func breakRegistration(t *testing.T, d *db.DB) {
 	t.Helper()
-	h.arm(func() { execSQL(t, d, `ALTER TABLE project_todo_projections RENAME TO project_todo_projections_away`) })
+	execSQL(t, d, `CREATE OR REPLACE FUNCTION pt_test_refuse_projection_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'synthetic projection registration failure'; END $$`)
+	execSQL(t, d, `DROP TRIGGER IF EXISTS pt_test_refuse_projection_update ON project_todo_projections`)
+	execSQL(t, d, `CREATE TRIGGER pt_test_refuse_projection_update BEFORE UPDATE ON project_todo_projections
+		FOR EACH ROW EXECUTE FUNCTION pt_test_refuse_projection_update()`)
+	t.Cleanup(func() { repairRegistration(t, d) })
 }
 
 func repairRegistration(t *testing.T, d *db.DB) {
 	t.Helper()
-	execSQL(t, d, `ALTER TABLE project_todo_projections_away RENAME TO project_todo_projections`)
+	execSQL(t, d, `DROP TRIGGER IF EXISTS pt_test_refuse_projection_update ON project_todo_projections`)
+	execSQL(t, d, `DROP FUNCTION IF EXISTS pt_test_refuse_projection_update()`)
+}
+
+// slowRegistration makes the pending -> projected registration sleep for delay, still inside its own settle limit.
+// Only that transition is delayed; the later projected -> refresh_scheduled update is not.
+func slowRegistration(t *testing.T, d *db.DB, delay time.Duration) {
+	t.Helper()
+	ms := delay.Milliseconds()
+	execSQL(t, d, fmt.Sprintf(`CREATE OR REPLACE FUNCTION pt_test_slow_projection_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(%d.0 / 1000.0); RETURN NEW; END $$`, ms))
+	execSQL(t, d, `DROP TRIGGER IF EXISTS pt_test_slow_projection_update ON project_todo_projections`)
+	execSQL(t, d, `CREATE TRIGGER pt_test_slow_projection_update BEFORE UPDATE ON project_todo_projections
+		FOR EACH ROW WHEN (NEW.state = 'projected') EXECUTE FUNCTION pt_test_slow_projection_update()`)
+	t.Cleanup(func() {
+		execSQL(t, d, `DROP TRIGGER IF EXISTS pt_test_slow_projection_update ON project_todo_projections`)
+		execSQL(t, d, `DROP FUNCTION IF EXISTS pt_test_slow_projection_update()`)
+	})
 }
 
 func execSQL(t *testing.T, d *db.DB, q string) {
@@ -365,7 +497,7 @@ func adoptSetup(t *testing.T) *adoptEnv {
 func adoptSetupOn(t *testing.T, d *db.DB) *adoptEnv {
 	t.Helper()
 	ctx := context.Background()
-	h, mux := adminEnvOn(t, d)
+	h, mux, b := adminEnvOn(t, d)
 	sc, err := d.CreateProjectTodoScope(ctx, "proj-synth", "ns-synth", ptTestManager, "owner-synth")
 	if err != nil {
 		t.Fatal(err)
@@ -383,7 +515,7 @@ func adoptSetupOn(t *testing.T, d *db.DB) *adoptEnv {
 	if _, err := d.FreezeProjectTodoScope(ctx, sc.ID, f, db.ScopeSplitDigest(f.A, f.X, f.O), "owner-synth"); err != nil {
 		t.Fatal(err)
 	}
-	return &adoptEnv{ptEnv: ptEnv{h: h, mux: mux, d: d, scope: sc, reader: reader}, freeze: f}
+	return &adoptEnv{ptEnv: ptEnv{h: h, book: b, mux: mux, d: d, scope: sc, reader: reader}, freeze: f}
 }
 
 func (a *adoptEnv) adopt(t *testing.T, mux *http.ServeMux) string {

@@ -830,8 +830,9 @@ func LarkLoopCLIRead(call *syntax.CallExpr, risk LarkRisk) bool {
 		return false
 	}
 	c, deny, ok := ParseLarkCLI(words[at+1:], risk, false)
+	_, flags, _, _ := SplitLarkCLIArgs(words[at+1:])
 	return ok && deny == "" && c.CliRead() && LarkRead(c) && LarkBypassSafe(c) &&
-		!FlagOn(words[at+1:], "--dry-run", "-h", "--help")
+		!FlagOn(flags, "--dry-run", "-h", "--help")
 }
 
 // LarkDuration is timeout's duration.

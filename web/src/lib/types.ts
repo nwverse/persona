@@ -6,6 +6,7 @@ import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { VoiceLintReport } from "./voice-lint-wire";
+import type { PermissionMigrationView, PermissionPolicyProjection } from "./permission-policy";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
 
 /** Frozen Session.state and the host-state filters on older paging endpoints. */
@@ -39,6 +40,8 @@ export interface Machine {
   session_image_preview?: boolean;
   /** The node's in-app remote URL browser (preview_url_v1). Older hubs omit it. */
   preview_url?: boolean;
+  /** The node manages cookies for the remote URL browser profiles (remote_browser_cookies_v1). Older hubs omit it. */
+  remote_browser_cookies?: boolean;
   /** The node's preview WebRTC media path (preview_webrtc_v1). Older hubs omit the field. */
   preview_webrtc?: boolean;
   /** Clear Context support on this computer. Older hubs omit the field. */
@@ -1427,6 +1430,11 @@ export interface GatedCommandSummary {
   local_files?: boolean;
 }
 
+/** Closed set of server-authenticated outward review states (proto.OutboundReviewState). Every non-message state
+ *  stays fail-closed: `message` needs a canonical preview or editable draft, `external_operation_complete` needs a
+ *  non-blank summary, and the remaining states never allow. */
+export type OutboundReviewState = "message" | "external_operation_complete" | "external_operation_incomplete" | "opaque_agent_proxy" | "unknown";
+
 export interface Interaction {
   bot?: SessionBot;
   native_question_indices?: number[];
@@ -1479,6 +1487,9 @@ export interface Interaction {
   outward_write?: boolean;
   /** The decision class from a trusted server-produced card. Older servers can omit it. */
   decision_class?: string;
+  /** Server-authenticated outward review state (proto.OutboundReviewState); absent on older hubs. Explicit null and
+   *  unrecognized values decode to `unknown` and fail closed. */
+  outbound_review_state?: OutboundReviewState | string | null;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
   editable_text?: string;
   /** Manager-prepared sender choices for an outbound approval card, and the initial default matching the owner's configured channel identity (never auto-promoted from bot to user or to another connector's personal option). */
@@ -1916,6 +1927,16 @@ export interface AssistantInfo extends TodoReadMetadata {
   permission_tier_explicit?: boolean;
   /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
   permission_tiers?: string[];
+  /** Canonical 3 + 1 permission policy projected by the server (omitted by older managers). */
+  permission_policy?: PermissionPolicyProjection;
+  /** Migration projection beside the canonical policy (omitted by older managers). */
+  permission_migration?: PermissionMigrationView;
+  /** Derived legacy fields the server keeps consistent beside the canonical policy. */
+  default_permission_mode?: string;
+  orchestration_policy?: string;
+  permission_tier_migration_hint?: string;
+  legacy_mixed?: boolean;
+  reconciliation_required?: boolean;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   sidebar_keep_place?: UILabChoice;

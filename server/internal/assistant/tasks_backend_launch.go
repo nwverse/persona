@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -121,18 +122,18 @@ func (s *Service) resolveContainerTask(ctx context.Context, t *PlanTask) error {
 	return nil
 }
 
-func (s *Service) createTaskTodoWithRepositories(ctx context.Context, id, title, notes, origin, planID, project, inboxItem string, repoIDs []string) (Todo, error) {
+func (s *Service) createTaskTodoWithRepositories(ctx context.Context, id, title, notes, origin, planID, project, inboxItem string, repoIDs []string) (todobook.Todo, error) {
 	row := s.newTaskTodoRow(ctx, id, title, notes, origin, planID, project, inboxItem, "", "")
 	return s.insertTaskTodoWithRepositories(ctx, row, repoIDs, todoBlockerBindings{})
 }
 
-func (s *Service) insertTaskTodoWithRepositories(ctx context.Context, row db.TodoRow, repoIDs []string, blockers todoBlockerBindings) (Todo, error) {
+func (s *Service) insertTaskTodoWithRepositories(ctx context.Context, row db.TodoRow, repoIDs []string, blockers todoBlockerBindings) (todobook.Todo, error) {
 	inputs, _ := managedworkspace.MergeContainerInputs(nil, repoIDs)
 	var lastErr error
 	for range 3 {
 		doc, err := s.repositoryDocument(ctx)
 		if err != nil {
-			return Todo{}, err
+			return todobook.Todo{}, err
 		}
 		rev := doc.Revision
 		bindings := &repository.CreateBindings{CatalogRevision: &rev, Repositories: inputs}
@@ -142,10 +143,10 @@ func (s *Service) insertTaskTodoWithRepositories(ctx context.Context, row db.Tod
 		}
 		lastErr = err
 		if !errors.Is(err, repository.Problem("catalog_conflict")) {
-			return Todo{}, err
+			return todobook.Todo{}, err
 		}
 	}
-	return Todo{}, lastErr
+	return todobook.Todo{}, lastErr
 }
 
 func (s *Service) ensureContainerTodoRepositories(ctx context.Context, todoID string, selected []string) error {

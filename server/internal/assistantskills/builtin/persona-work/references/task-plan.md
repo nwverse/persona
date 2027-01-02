@@ -4,6 +4,10 @@ Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and
 
 When the matter is unclear or a differently titled follow-up may reuse a recently accepted idle worker in the same workspace, call `task_plan` with the proposed tasks and `preview_parents: true` (even when `part_of` is already chosen). The receipt lists possible matter roots (`parent_candidates`) and advisory eligible idle workers (`recent_workers`) separately, with no side effects. Check scope before dispatch. Use `continues` and `continues_why` for the original delivery, `part_of` for a new separately accepted delivery under the same matter, and `after` only for a prerequisite. To place a separately accepted follow-up on a listed `recent_workers` session while keeping the prior acceptance closed, call `agent_send` (or `agent_send_advanced` where `agent_send` omits `task`) with its `machine`, `session_id`, `text` and `task` (`title`, `done_when`, `create_only: true`, optional `part_of`). Keep independent reviews, parallel work and incompatible contexts fresh. For independent work, leave `part_of` unset. Shared links or similar titles are only hints in the receipt: dispatch the separate work; do not invent a separation declaration. Dispatch with a second call that omits `preview_parents`.
 
+An optional `launch_hint` checks only the requested computer and channel or launcher against the last catalog. Silence does not guarantee a start. For a mismatch or unknown result, check `machines_list(detail="launch", machine_id=…)` for that computer. Keep the requested role, model, permissions and boundaries. Never silently switch targets.
+
+Reuse an eligible idle worker only for a compatible follow-up. Keep an independent review separate from the author. If a start fails, correct the cause and use `task_retry` on the original to-do. Check its status before retrying an uncertain start so you do not dispatch twice.
+
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.
@@ -35,7 +39,6 @@ For a new worker, set `read_scopes` on its task only when needed. For example, u
 - `role`: `worker`, or `leader` when its Agent starts and reviews direct workers. A leader can plan and review its direct workers.
 - `ultracode`: large tasks only (Claude Code 2.1.284+ multi-agent); false for small ones; never mention it in the prompt or title.
 - `agy_mode`: Antigravity (`agy`) execution mode (`""`, `boost`, `goal`, `teamwork`), injected as a byte-0 slash command (`/boost `, `/goal `, `/teamwork `) on the first prompt for `agy` starts only; pass `""` to opt out of a `start_defaults` rule. Never applies to non-`agy` engines, `origin:inbox` or guest sessions; `start_defaults` never auto-enables `teamwork` on read-only or lightweight tasks.
-- `multi_issue_report`: only for a report investigating several issues; the task needs a findings list before it can be parked or closed.
 {{if .TaskWorkspace}}For direction goals, boundaries and progress, see [Direction OKR and metrics](okr.md); OKR is optional context, not an approval gate.{{end}}
 
 ## Read-only and edits

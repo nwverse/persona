@@ -16,15 +16,17 @@ describe("foldsBackgroundRounds", () => {
     expect(foldsBackgroundRounds("lead-2", info)).toBe(true);
   });
 
-  it("never folds an ordinary side conversation", () => {
+  it("folds any assistant conversation regardless of leader membership while folding is on (#53150)", () => {
     const info = assistant({ main: "main", leaders: ["lead-1"], main_background_folded: true });
-    expect(foldsBackgroundRounds("side", info)).toBe(false);
+    expect(foldsBackgroundRounds("side", info)).toBe(true);
+    expect(foldsBackgroundRounds("", info)).toBe(false);
   });
 
-  it("the switch off disables folding in the main and the leaders", () => {
+  it("the switch off disables folding across main, leaders, and other assistant conversations", () => {
     const info = assistant({ main: "main", leaders: ["lead-1"], main_background_folded: false });
     expect(foldsBackgroundRounds("main", info)).toBe(false);
     expect(foldsBackgroundRounds("lead-1", info)).toBe(false);
+    expect(foldsBackgroundRounds("side", info)).toBe(false);
   });
 
   it("a hub that omits the switch means on, and one that sends no assistant means off", () => {
@@ -43,7 +45,9 @@ describe("foldsBackgroundRounds", () => {
     expect(foldsBackgroundRounds("main", expandedInfo, true)).toBe(true);
     expect(foldsBackgroundRounds("lead-1", foldedInfo, false)).toBe(false);
     expect(foldsBackgroundRounds("main", foldedInfo, false)).toBe(false);
-    expect(foldsBackgroundRounds("side", foldedInfo, true)).toBe(false);
+    expect(foldsBackgroundRounds("side", foldedInfo, true)).toBe(true);
+    expect(foldsBackgroundRounds("side", foldedInfo, false)).toBe(false);
+    expect(foldsBackgroundRounds("side", expandedInfo, true)).toBe(true);
     expect(foldsBackgroundRounds("main", expandedInfo, undefined)).toBe(false);
     expect(foldsBackgroundRounds("main", foldedInfo, undefined)).toBe(true);
   });

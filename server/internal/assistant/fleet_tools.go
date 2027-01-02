@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -24,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
@@ -520,7 +522,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return res
 		}
 	}
-	if !assistant && isAgentTool(name) {
+	if !assistant && slices.Contains(agentToolNames, name) {
 		return s.agentTool(ctx, machine, session, name, args)
 	}
 	if !assistant && name == "task_spawn" {
@@ -734,31 +736,39 @@ func (s *Service) toolLanguage(ctx context.Context) string {
 // externalSources constructs the stateless externalsources component (#7891).
 func (s *Service) externalSources() *externalsources.Component {
 	return assembly.NewExternalSources(s, s, assembly.ExternalSourcesPorts{
-		AuditFleetAutonomy: s.auditFleetAutonomy,
-		CardWait:           func() time.Duration { return settingCardWait },
-		Direction: func(ctx context.Context, id string) (name string, exists, loaded bool) {
-			d, exists, loaded := s.directions().Snapshot(ctx, id)
-			return d.Name, exists, loaded
-		},
+		AuditFleetAutonomy:            s.auditFleetAutonomy,
 		DispatchScheduleGuard:         s.dispatchScheduleGuard,
 		EnsureTodosLoaded:             s.ensureTodosLoaded,
 		InternalFleetAutonomyCallerOK: s.internalFleetAutonomyCallerOK,
-		IsGuest:                       s.isGuest,
-		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
 		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
-		SavedLeaders:                  s.externalSourceLeaders,
-		MainOn:                        s.externalSourceMainOn,
-		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
-			return s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
-		},
-		TodoTitle:        s.externalSourceTodoTitle,
-		TodosChanged:     s.todosChanged,
-		ToolsNamed:       s.externalSourceToolsNamed,
-		TrackTitle:       s.externalSourceTrackTitle,
-		WaitPreparedCard: preparedFor(s).Wait,
-		WatchesChanged:   s.broadcastWatchesChanged,
-	}).WithSendFactNotifier(s.Durable().NotifySentRow).
+	},
+		externalsources.WithCardWait(func() time.Duration { return settingCardWait }),
+		externalsources.WithDirections(func() externalsources.DirectionSnapshotter { return s.directions() }),
+		externalsources.WithOwnerTurns(func() externalsources.OwnerTurnVerifier { return s.schedule() }),
+		externalsources.WithGuests(func() *meetingbook.Port { p := s.guestBook(); return &p }),
+		externalsources.WithPageRoutine(func() externalsources.PageRoutineChecker { return s.pageRoutine() }),
+		externalsources.WithPreparedCard(func() externalsources.PreparedCardWaiter { return preparedFor(s) }),
+		externalsources.WithTodoBook(s.book),
+		externalsources.WithTrackTitle(func(ctx context.Context, slug string) (string, bool) {
+			e, ok := s.trackEntryOf(ctx, slug)
+			return e.Title, ok
+		}),
+		externalsources.WithMainOn(func(ctx context.Context, machine, session string) bool {
+			saved, ok := s.savedSettings(ctx)
+			return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
+		}),
+		externalsources.WithSavedLeaders(func(ctx context.Context) ([]string, bool) {
+			saved, ok := s.savedSettings(ctx)
+			if !ok {
+				return nil, false
+			}
+			_, leaders := saved.hasTaskWorkspaceSettings()
+			return leaders, true
+		}),
+		externalsources.WithTodosChanged(s.todosChanged),
+		externalsources.WithWatchesChanged(s.broadcastWatchesChanged),
+	).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
 
@@ -806,40 +816,6 @@ func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.
 // broadcastWatchesChanged tells the apps that the watch rules changed.
 func (s *Service) broadcastWatchesChanged(ctx context.Context) {
 	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
-}
-
-// externalSourceLeaders are the saved settings' Leaders, read through the task-workspace projection that already
-// counts them.
-func (s *Service) externalSourceLeaders(ctx context.Context) ([]string, bool) {
-	saved, ok := s.savedSettings(ctx)
-	if !ok {
-		return nil, false
-	}
-	_, leaders := saved.hasTaskWorkspaceSettings()
-	return leaders, true
-}
-
-// externalSourceMainOn compares with the saved settings' Main and the machine their route runs it on.
-func (s *Service) externalSourceMainOn(ctx context.Context, machine string, session string) bool {
-	saved, ok := s.savedSettings(ctx)
-	return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
-}
-
-// externalSourceTodoTitle is the title of the to-do as it is now (Service.todoNow).
-func (s *Service) externalSourceTodoTitle(id string) (string, bool) {
-	t, ok := s.todoNow(id)
-	return t.Title, ok
-}
-
-// externalSourceToolsNamed are the tools as prompts/mcp has them (toolsNamed), localized in the tool language.
-func (s *Service) externalSourceToolsNamed(ctx context.Context, names ...string) []proto.Tool {
-	return localizedMCPTools(toolsNamed(names), s.toolLanguage(ctx))
-}
-
-// externalSourceTrackTitle is the registered track's title (Service.trackEntryOf).
-func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (string, bool) {
-	entry, ok := s.trackEntryOf(ctx, slug)
-	return entry.Title, ok
 }
 
 func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *proto.BoundaryConstraints {

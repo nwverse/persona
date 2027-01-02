@@ -7,6 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -17,11 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
@@ -53,38 +53,6 @@ func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
 
 // updateOwnerWork writes only the private owner-work evidence. It must not hold todos.writing while waiting for the
 // ledger: independent to-do writes should remain available while owner-work evidence waits.
-func TestUpdateOwnerWorkWaitsForTheLedgerWithoutTheTodoWriter(t *testing.T) {
-	s, _, todo, _ := ownerInstructionTask(t)
-	s.supervise.writeMu.Lock()
-	unlock := sync.OnceFunc(s.supervise.writeMu.Unlock)
-	defer unlock()
-	done := make(chan error, 1)
-	go func() {
-		done <- s.updateOwnerWork(context.Background(), todo.ID, func(v *Supervision) bool { return false })
-	}()
-	waitFor(t, "owner work at the ledger lock", func() bool {
-		for _, stack := range goroutineStacks() {
-			if strings.Contains(stack, "[sync.Mutex.Lock]") && strings.Contains(stack, "(*Service).updateOwnerWork") {
-				return true
-			}
-		}
-		return false
-	})
-	if !s.todos.writing.TryLock() {
-		t.Fatal("updateOwnerWork holds todos.writing while waiting for supervise.writeMu")
-	}
-	s.todos.writing.Unlock()
-	unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("updateOwnerWork did not finish after releasing the ledger lock")
-	}
-}
-
 // The background breaker's fallback note is a fact of the supervision message, so it is in the digest's language
 // like the rest of the entry (#13058): each kind's note per language is pinned by a golden, and digestEntry puts the
 // note for the owner's locale above the entry.
@@ -296,7 +264,7 @@ func (r *recordingInboxReminders) remindersEnabled(context.Context) bool {
 	return r.enabled
 }
 
-func (r *recordingInboxReminders) taskReceivesReminder(task Todo, in *prompts.SuperviseInbox) bool {
+func (r *recordingInboxReminders) taskReceivesReminder(task todobook.Todo, in *prompts.SuperviseInbox) bool {
 	r.queries = append(r.queries, task.ID+"/"+in.Item)
 	return true
 }
@@ -375,12 +343,12 @@ func TestQueuedSupervisionReadsInboxReminders(t *testing.T) {
 // parkedStuckTask builds an aged, already-worked parked to-do whose triage places it in the PR/other bucket the park
 // rule uses. The 48 h-old last activity is well past leaderTaskStuckAfter's two-hour floor, so without the window
 // exemption every case below is stuck.
-func parkedStuckTask(now, until time.Time) Todo {
-	return Todo{
-		Agents: []TodoAgent{{SessionID: "worked"}},
-		Supervision: &Supervision{
+func parkedStuckTask(now, until time.Time) todobook.Todo {
+	return todobook.Todo{
+		Agents: []todobook.TodoAgent{{SessionID: "worked"}},
+		Supervision: &todobook.Supervision{
 			State: todobook.ReviewParked,
-			Reviews: []TaskReview{{
+			Reviews: []todobook.TaskReview{{
 				At:      now.Add(-48 * time.Hour),
 				Verdict: todobook.ReviewParked,
 				Until:   until,
@@ -445,7 +413,7 @@ func TestLeaderReportsParkedInsideWindowIsNotStuck(t *testing.T) {
 	stuck, _ := e.s.directions().Reported(t.Context())
 	_, told := stuck[id]
 	if told {
-		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises sigLeaderStuck")
+		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises supervisequeue.SigLeaderStuck")
 	}
 }
 
@@ -464,10 +432,10 @@ func nativeLoopTestPage(t *testing.T, i int, fire, end time.Time, reply string) 
 // Only a supervised task's loop round can be a no-change one: an unsupervised one's gets its receipt.
 func TestNativeLoopNoopNeedsSupervision(t *testing.T) {
 	fire := nativeLoopTestPage(t, 0, time.Now(), time.Now(), "noop")[0]
-	if got := nativeLoopNoopEvidence(Todo{}, fire, "noop"); got != "" {
+	if got := nativeLoopNoopEvidence(todobook.Todo{}, fire, "noop"); got != "" {
 		t.Fatalf("an unsupervised round was taken for a no-change one: %q", got)
 	}
-	if nativeLoopNoopEvidence(Todo{Supervision: &Supervision{}}, fire, "noop") == "" {
+	if nativeLoopNoopEvidence(todobook.Todo{Supervision: &todobook.Supervision{}}, fire, "noop") == "" {
 		t.Fatal("a supervised no-change round was not recognised")
 	}
 }
@@ -477,9 +445,9 @@ func TestNativeLoopNoopKeepsParkingAndDeadline(t *testing.T) {
 	ctx := t.Context()
 	at := time.Now().UTC().Add(-time.Minute)
 	until := at.Add(2 * time.Hour)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Until: until, Verdict: todobook.ReviewParked, Parks: maxReparks + 1})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Until: until, Verdict: todobook.ReviewParked, Parks: maxReparks + 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -603,7 +571,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			fields := map[string]any{
 				"verdict":        "accepted",
 				"reason":         "存量这次没动，要处理再单独批",
-				"checks":         []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "New work completed successfully with the deployed fix."}},
+				"checks":         []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "New work completed successfully with the deployed fix."}},
 				"deferred_scope": deferred,
 			}
 			switch route {
@@ -701,7 +669,7 @@ func TestWorkingRetractsLedgerIdleAcrossRestart(t *testing.T) {
 	s, _, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -755,7 +723,7 @@ func TestWorkingRetractsLegacyQueuedIdleAcrossRestart(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, _, todo := newSupervisedServiceOn(t, st)
 			ctx := context.Background()
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {

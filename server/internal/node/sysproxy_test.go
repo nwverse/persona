@@ -138,7 +138,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 	t.Run("injects system proxy when launchd env has no proxy", func(t *testing.T) {
 		detectSystemProxy = func(context.Context) systemProxy { return detected }
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin"})
 		m := envMap(got)
 		if m["PERSONA_RUNTIME_SOCKET"] != "/tmp/persona-runtime.sock" {
 			t.Fatalf("PERSONA_RUNTIME_SOCKET = %q", m["PERSONA_RUNTIME_SOCKET"])
@@ -158,7 +158,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 	t.Run("adds single-label gateway host to NO_PROXY when ExcludeSimpleHostnames is on", func(t *testing.T) {
 		detectSystemProxy = func(context.Context) systemProxy { return detected }
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "GOOGLE_GEMINI_BASE_URL=http://gateway"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "GOOGLE_GEMINI_BASE_URL=http://gateway"})
 		m := envMap(got)
 		wantNoProxy := "localhost,127.0.0.1,::1,192.0.2.0/24,.local,gateway"
 		if m["NO_PROXY"] != wantNoProxy || m["no_proxy"] != wantNoProxy {
@@ -169,7 +169,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 	t.Run("merges existing NO_PROXY with loopback and system exceptions", func(t *testing.T) {
 		detectSystemProxy = func(context.Context) systemProxy { return detected }
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "NO_PROXY=gateway.example.com"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "NO_PROXY=gateway.example.com"})
 		m := envMap(got)
 		wantNoProxy := "gateway.example.com,localhost,127.0.0.1,::1,192.0.2.0/24,.local"
 		if m["NO_PROXY"] != wantNoProxy || m["no_proxy"] != wantNoProxy {
@@ -184,7 +184,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 			return detected
 		}
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "HTTPS_PROXY=http://proxy.example.com:3128"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "HTTPS_PROXY=http://proxy.example.com:3128"})
 		if called {
 			t.Fatal("detectSystemProxy should not be called when base explicitly sets HTTPS_PROXY")
 		}
@@ -204,7 +204,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 			return detected
 		}
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "HTTP_PROXY="})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "HTTP_PROXY="})
 		if called {
 			t.Fatal("detectSystemProxy should not be called when base explicitly clears HTTP_PROXY")
 		}
@@ -224,7 +224,7 @@ func TestAgyBridgeEnvSystemProxyIntegration(t *testing.T) {
 			return detected
 		}
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "HTTPS_PROXY="})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "HTTPS_PROXY="})
 		if called {
 			t.Fatal("detectSystemProxy should not be called when process env explicitly sets HTTPS_PROXY=")
 		}
@@ -280,7 +280,7 @@ func TestAgyBridgeCommandInjectsSystemProxyEnv(t *testing.T) {
 		unsetEnv(t, allProxyAndBypass...)
 
 		rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-		cmd, err := agyBridgeCommand(context.Background(), rh, "/opt/bin/agy", "builtin-test")
+		cmd, err := testProgram(rh).Command(context.Background(), companionLocal{rh}.CompanionRun(), "/opt/bin/agy", "builtin-test")
 		if err != nil {
 			t.Fatalf("agyBridgeCommand: %v", err)
 		}
@@ -313,7 +313,7 @@ func TestAgyBridgeCommandInjectsSystemProxyEnv(t *testing.T) {
 		t.Setenv("HTTPS_PROXY", "")
 
 		rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-		cmd, err := agyBridgeCommand(context.Background(), rh, "/opt/bin/agy", "builtin-test")
+		cmd, err := testProgram(rh).Command(context.Background(), companionLocal{rh}.CompanionRun(), "/opt/bin/agy", "builtin-test")
 		if err != nil {
 			t.Fatalf("agyBridgeCommand: %v", err)
 		}
@@ -339,7 +339,7 @@ func TestAgyBridgeCommandInjectsSystemProxyEnv(t *testing.T) {
 		t.Setenv("HTTPS_PROXY", "http://proxy.example.com:8888")
 
 		rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-		cmd, err := agyBridgeCommand(context.Background(), rh, "/opt/bin/agy", "builtin-test")
+		cmd, err := testProgram(rh).Command(context.Background(), companionLocal{rh}.CompanionRun(), "/opt/bin/agy", "builtin-test")
 		if err != nil {
 			t.Fatalf("agyBridgeCommand: %v", err)
 		}
@@ -423,7 +423,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 		detectShellProxy = func(context.Context) shellProxy { shellCalled = true; return shProxy }
 
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "HTTPS_PROXY=http://explicit.example.com:3128"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "HTTPS_PROXY=http://explicit.example.com:3128"})
 		if sysCalled || shellCalled {
 			t.Fatalf("unexpected fallback probe: sys=%v shell=%v", sysCalled, shellCalled)
 		}
@@ -442,7 +442,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 		detectShellProxy = func(context.Context) shellProxy { shellCalled = true; return shProxy }
 
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "HTTPS_PROXY="})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "HTTPS_PROXY="})
 		if sysCalled || shellCalled {
 			t.Fatalf("unexpected fallback probe: sys=%v shell=%v", sysCalled, shellCalled)
 		}
@@ -459,7 +459,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 			detectShellProxy = func(context.Context) shellProxy { shellCalled = true; return shProxy }
 
 			rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-			got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", kv})
+			got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", kv})
 			if sysCalled || shellCalled {
 				t.Fatalf("base %q triggered fallback probe: sys=%v shell=%v", kv, sysCalled, shellCalled)
 			}
@@ -480,7 +480,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 		detectShellProxy = func(context.Context) shellProxy { shellCalled = true; return shProxy }
 
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin"})
 		if !sysCalled {
 			t.Fatal("detectSystemProxy was not called")
 		}
@@ -502,7 +502,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 		detectShellProxy = func(context.Context) shellProxy { shellCalled = true; return shProxy }
 
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin", "NO_PROXY=gateway.example.com"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin", "NO_PROXY=gateway.example.com"})
 		if !sysCalled || !shellCalled {
 			t.Fatalf("expected both probes in order: sys=%v shell=%v", sysCalled, shellCalled)
 		}
@@ -530,7 +530,7 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 		detectShellProxy = func(context.Context) shellProxy { return shellProxy{} }
 
 		rh := testRuntimeHost(t, "test", "/tmp/persona-runtime.sock")
-		got := agyBridgeEnv(context.Background(), rh, []string{"PATH=/usr/bin"})
+		got := testProgram(rh).Environment(context.Background(), companionLocal{rh}.CompanionRun(), []string{"PATH=/usr/bin"})
 		m := envMap(got)
 		for _, k := range append(slices.Clone(netdiag.ProxyVars), "NO_PROXY", "no_proxy") {
 			if _, ok := m[k]; ok {
@@ -573,7 +573,7 @@ func TestAgyBridgeCommandFallsBackToShellProxyEnv(t *testing.T) {
 
 	unsetEnv(t, append(slices.Clone(netdiag.ProxyVars), "NO_PROXY", "no_proxy")...)
 	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-	cmd, err := agyBridgeCommand(context.Background(), rh, "/opt/bin/agy", "builtin-test")
+	cmd, err := testProgram(rh).Command(context.Background(), companionLocal{rh}.CompanionRun(), "/opt/bin/agy", "builtin-test")
 	if err != nil {
 		t.Fatalf("agyBridgeCommand: %v", err)
 	}

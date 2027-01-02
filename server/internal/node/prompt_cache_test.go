@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +29,7 @@ func TestQuickMetaPromptCache(t *testing.T) {
 		_, _ = f.WriteString(line + "\n")
 		f.Close()
 	}
-	cache := func(m quickMeta) *proto.PromptCache {
+	cache := func(m metadata.Meta) *proto.PromptCache {
 		var s proto.Session
 		setContext(&s, m)
 		return s.PromptCache()
@@ -42,33 +43,33 @@ func TestQuickMetaPromptCache(t *testing.T) {
 	add(user)
 	add(reply("m1", "2026-01-01T00:00:01.000Z", `"cache_read_input_tokens":0,"cache_creation_input_tokens":90000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":90000}`))
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
+	m := metadata.Read(path, st)
 	if c := cache(m); c != nil {
 		t.Fatalf("under the minimum: %+v", c)
 	}
 	add(reply("m2", "2026-01-01T00:10:00.000Z", `"cache_read_input_tokens":90000,"cache_creation_input_tokens":30000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":30000}`))
 	st, _ = os.Stat(path)
-	m = readQuickMetaSince(path, st, m)
+	m = metadata.ReadSince(path, st, m)
 	want("an hour's write", cache(m), "2026-01-01T01:10:00Z", proto.PromptCacheTTLOneHour, 120_002)
 
-	add(`{"type":"system","subtype":"x","content":"` + strings.Repeat("a", quickTail+10) + `"}`)
+	add(`{"type":"system","subtype":"x","content":"` + strings.Repeat("a", metadata.QuickTail+10) + `"}`)
 	st, _ = os.Stat(path)
-	m = readQuickMetaSince(path, st, m)
+	m = metadata.ReadSince(path, st, m)
 	want("a tail with no reply", cache(m), "2026-01-01T01:10:00Z", proto.PromptCacheTTLOneHour, 120_002)
 
 	add(reply("m3", "2026-01-01T00:20:00.000Z", `"cache_read_input_tokens":121000,"cache_creation_input_tokens":0`))
 	st, _ = os.Stat(path)
-	m = readQuickMetaSince(path, st, m)
+	m = metadata.ReadSince(path, st, m)
 	want("a reply that only read the cache", cache(m), "2026-01-01T01:20:00Z", proto.PromptCacheTTLOneHour, 121_002)
 
 	add(reply("m4", "2026-01-01T00:30:00.000Z", `"cache_read_input_tokens":121000,"cache_creation_input_tokens":4000,"cache_creation":{"ephemeral_5m_input_tokens":4000,"ephemeral_1h_input_tokens":0}`))
 	st, _ = os.Stat(path)
-	m = readQuickMetaSince(path, st, m)
+	m = metadata.ReadSince(path, st, m)
 	want("a five-minute write", cache(m), "2026-01-01T00:35:00Z", proto.PromptCacheTTLFiveMinutes, 125_002)
 
 	add(`{"type":"system","subtype":"compact_boundary","timestamp":"2026-01-01T00:40:00.000Z","compactMetadata":{"trigger":"manual","preTokens":125002,"postTokens":9000}}`)
 	st, _ = os.Stat(path)
-	m = readQuickMetaSince(path, st, m)
+	m = metadata.ReadSince(path, st, m)
 	if c := cache(m); c != nil {
 		t.Fatalf("after a compaction: %+v", c)
 	}
@@ -90,9 +91,9 @@ func TestQuickMetaPromptCacheCodex(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
+	m := metadata.Read(path, st)
 	var s proto.Session
-	if setContext(&s, m); m.contextTokens != 300_000 || s.PromptCache() != nil {
-		t.Fatalf("codex: context %d, prompt cache %+v", m.contextTokens, s.PromptCache())
+	if setContext(&s, m); m.Tail().ContextTokens != 300_000 || s.PromptCache() != nil {
+		t.Fatalf("codex: context %d, prompt cache %+v", m.Tail().ContextTokens, s.PromptCache())
 	}
 }

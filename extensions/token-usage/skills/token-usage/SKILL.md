@@ -104,6 +104,23 @@ Check the returned dates and time zone. If `recorded_days` is zero, say that
 no matching records were found. If the tool cannot report that date, explain
 the limitation. Never substitute the leader for the whole period.
 
+## Busiest hour on one date
+
+For “When did usage peak that day?”, call `usage_summary` with
+`{"range":"date","date":"2026-11-11","group_by":"hour"}` using the requested date
+and filters. For today or yesterday, use that range and omit `date`.
+Compare `token_count` or the requested measure across all `by_hour` rows.
+Give all tied peaks in `time_zone`. Use the offset in `start` to distinguish
+repeated hours. Today's figures can still change.
+
+If any row has `compacted: true`, describe the peak as the largest saved hourly
+total. Explain that a time zone change may shift the displayed hour. Avoid
+claiming an exact local peak for compacted records.
+
+An empty list means no matching records. A missing hour cannot prove inactivity.
+If all recorded counts for the measure are zero, say so without naming a peak.
+If the command cannot give hours, explain that limitation.
+
 ## Between two dates
 
 For “Which model used the most tokens from March 7 through March 9?”, call
@@ -151,9 +168,17 @@ tool cannot report changes for that date, explain the limitation without substit
 ## Other usage questions
 
 - Use `usage_summary` with `today`, `7d` or `30d` for today, the last seven days or the last
-  30 days. Compare `total` with `before` for the preceding equal number of days.
-  For example, `{"range":"7d"}` includes all breakdowns. Add `group_by` to request
-  just `model`, `machine`, `launcher` or `day`.
+  30 days. To compare `total` with `before`, add `include_coverage`, for example
+  `{"range":"7d","include_coverage":true}`. Keep any requested filters. Add
+  `group_by` to request just `model`, `machine`, `launcher` or `day`.
+  State how many days had matching records in `coverage.current` and `coverage.previous`.
+  Flag gaps before drawing conclusions. If either period has no records, skip
+  the comparison. If both have records and the previous count was zero,
+  report only the absolute change. Today is still in progress.
+- For questions about missing dates in any summary, use `include_coverage` and
+  report `dates_without_records` in `coverage.time_zone`. A recorded day can have
+  zero tokens. Never infer inactivity or complete sync from these dates. If the
+  command lacks this option, explain that date coverage is unavailable.
 - For a ranking, use `usage_top`, for example `{"range":"30d","dim":"model","n":5}`.
   Choose `model`, `machine` or `launcher` for `dim`.
 - Use the model and computer names. An empty launcher means the session started directly in a terminal.

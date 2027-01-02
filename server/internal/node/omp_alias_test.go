@@ -95,7 +95,7 @@ func TestOmpFallbackRowAliasesTheSession(t *testing.T) {
 
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_ = listSessions(t, n) // the pane is gone
-	if got := n.resolveAlias(fallback); got != fallback {
+	if got := n.ResolveAlias(fallback); got != fallback {
 		t.Fatalf("alias of a closed pane still points at %s", got)
 	}
 }

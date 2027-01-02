@@ -95,7 +95,7 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 					t.Fatalf("a running view-only chat lost its status: %q", row.Status)
 				}
 				if path != "" {
-					if _, err := n.file(id); err != nil {
+					if _, err := n.files().Open(id); err != nil {
 						t.Fatalf("the original history is unreadable: %v", err)
 					}
 				}

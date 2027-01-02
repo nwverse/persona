@@ -1,5 +1,6 @@
 package persona.android
 
+import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertFalse
@@ -7,9 +8,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import persona.core.domain.answer.KotlinAnswerAdapter
 
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class AnswerReleaseSelectionTest {
     @Test fun releaseAlwaysChoosesKotlinAndHasNoDebugObserver() {
         val context = ApplicationProvider.getApplicationContext<Context>()

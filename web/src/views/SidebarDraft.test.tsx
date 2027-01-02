@@ -9,9 +9,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { preloadSidebarTree } from "./SidebarTreeLazy";
 
-beforeAll(async () => {
-  await preloadSidebarTree();
-});
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   // a mouse: rows open their hover card (SidebarRowHover); a phone's drawer and every other query stay off
@@ -56,8 +53,16 @@ const answers: Record<string, unknown> = {
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  // the sidebar's lazy parts first: the hover card opens under fake timers, which wait for no load
+  await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
+
+// The sidebar's lazy parts, so that no case starts with their first load.
+beforeAll(() => Promise.all([
+  preloadSidebarTree(), import("./SidebarSpaces"), import("./ConversationRowMenu"), import("./SidebarRowHoverCard"), import("./UsageBars"), import("./pending-work-source"),
+  import("./agents/HerdrNotices"), import("./agents/HubNoticeBody"), import("../ui/coding-agent-avatar-parts"), import("../lib/payload-images-idb"),
+]), 60_000);
 
 beforeEach(() => {
   localStorage.clear();
