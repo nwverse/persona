@@ -10,7 +10,7 @@ import {
   reset,
 } from "./store";
 import { refreshScopedTodoBoard } from "../features/tasks/board-reads";
-import { chooseManager, resetManagerChoice } from "./manager-choice";
+import { chooseManager, clearConfirmedDefault, resetManagerChoice, setRosterDefault } from "./manager-choice";
 import type { Machine } from "./types";
 import { runtimeSessions } from "./runtime-list";
 import { setTodoSeen } from "./todo-seen";
@@ -777,18 +777,11 @@ describe("readTodosByDomains conditional If-None-Match and 304 handling", () => 
 });
 
 describe("the Task Workspace board is read once per list read (#53191)", () => {
+  const boards: Array<string | null> = [];
   beforeEach(() => {
     reset();
+    boards.length = 0;
     vi.stubGlobal("localStorage", { getItem: () => "mock-token", setItem: () => {}, removeItem: () => {} });
-  });
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    resetManagerChoice();
-    reset();
-  });
-
-  it("takes the default manager's scoped board from the list read, and still reads another manager's", async () => {
-    const boards: Array<string | null> = [];
     vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
       const parsed = new URL(url, "http://hub");
       if (parsed.pathname === "/api/v1/tasks") {
@@ -802,7 +795,16 @@ describe("the Task Workspace board is read once per list read (#53191)", () => {
       return Promise.resolve(Response.json({ items: [] }));
     }));
     getState().features = [TASK_CONTRACTS_FEATURE, TASK_WORKSPACE_MODULE_FEATURE];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearConfirmedDefault();
+    resetManagerChoice();
+    reset();
+  });
 
+  it("takes the confirmed default manager's scoped board from the list read, and still reads another manager's", async () => {
+    setRosterDefault("assistant");
     await refreshTodos();
     const merged = getState().todoBoard!;
     expect(boards).toEqual([null]);
@@ -818,5 +820,14 @@ describe("the Task Workspace board is read once per list read (#53191)", () => {
     // a later list read keeps the other manager's scoped board on screen until its own read replaces it
     await refreshTodos();
     expect(getState().scopedTodoBoard?.manager).toBe("mgr-b");
+  });
+
+  it("does not label the board with a default the roster has not confirmed: the scoped board is still read", async () => {
+    await refreshTodos();
+    const merged = getState().todoBoard!;
+    expect(getState().scopedTodoBoard).toBeUndefined();
+    await refreshScopedTodoBoard("assistant", merged);
+    expect(boards).toEqual([null, "assistant"]);
+    expect(getState().scopedTodoBoard?.manager).toBe("assistant");
   });
 });

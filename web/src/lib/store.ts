@@ -8,7 +8,7 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
-import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
+import { chosenManager, confirmedDefaultManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
@@ -3234,8 +3234,10 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
   const keptBoard = keptDomain?.[3];
   let boardEtag = "", boardNotMod = false;
-  // the manager the board read goes to: the one api() stamps on it, else the default
-  const boardManager = managerHeaderFor("/modules/task-workspace/board") ?? defaultManager();
+  // the manager the board read goes to: the one api() stamps on it, else the default a live roster answer confirmed.
+  // Without one (the roster not read yet, or its read failed) defaultManager() is a placeholder while the hub serves its
+  // real default: the owner is unknown, and the scoped board is read on its own as before.
+  const boardManager = managerHeaderFor("/modules/task-workspace/board") ?? confirmedDefaultManager();
   const boardPromise: Promise<TodoBoardProjection | undefined> = moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)
     ? api<TodoBoardProjection>("/modules/task-workspace/board", {
         dedupe,
@@ -3271,7 +3273,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const read: TodosRead = {
     answer, owner, etag: tasksEtag, revision: tasksRevision, writeSeq: 0, notModified: false, boardReady,
     complete: activeComplete && !cursor && !(counts && activeTasks.length < counts.open),
-    ...(board && { boardManager }),
+    ...(board && boardManager && { boardManager }),
   };
   pendingDomainCaches.set(read, [cacheEpoch, [
     owner,
