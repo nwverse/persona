@@ -476,10 +476,13 @@ func TestALaterTurnKeepsUntrustedReadingInPlan(t *testing.T) {
 		start   func(*readingEnv, *testing.T, map[string]any) string
 		refusal string
 		trusted string // the mode of the owner's start on claude
+		writes  bool   // no reading asked for
 	}{
-		{"task_plan", readTask, (*readingEnv).plan, "needs the user's Start", proto.ModeBypass},
-		{"agent_start", map[string]any{"capability": "readonly", "tier": "look"}, (*readingEnv).direct, "omp 没有计划模式", proto.ModePlan}, // i18n-ignore
-		{"agent_start review", stagesTask(review("look")), (*readingEnv).direct, "omp 没有计划模式", proto.ModeBypass},                      // i18n-ignore
+		{"task_plan", readTask, (*readingEnv).plan, "needs the user's Start", proto.ModeBypass, false},
+		{"agent_start", map[string]any{"capability": "readonly", "tier": "look"}, (*readingEnv).direct, "omp 没有计划模式", proto.ModePlan, false}, // i18n-ignore
+		{"agent_start review", stagesTask(review("look")), (*readingEnv).direct, "omp 没有计划模式", proto.ModeBypass, false},                      // i18n-ignore
+		{"agent_start without a word about reading", nil, (*readingEnv).direct, "stays in plan mode until the user taps Start", proto.ModeBypass, true},
+		{"agent_start that may write", map[string]any{"capability": "full", "tier": "any"}, (*readingEnv).direct, "stays in plan mode until the user taps Start", proto.ModeBypass, true},
 	}
 	for _, from := range []readingSource{untrustedSources()[0], trustedSources()[0]} {
 		for _, next := range again {
@@ -493,10 +496,10 @@ func TestALaterTurnKeepsUntrustedReadingInPlan(t *testing.T) {
 					e.finishTodo(t, "the Agent did not start")
 					setReader(t, e.todos, agent)
 					e.from.turn = ownerTurn
-					args := maps.Clone(next.args)
-					args["todo_id"] = e.todoID(t)
+					args := map[string]any{"todo_id": e.todoID(t)}
+					maps.Copy(args, next.args)
 					said := next.start(e, t, args)
-					if outside && agent == "omp" {
+					if outside && (agent == "omp" || next.writes) {
 						if n := e.hub.startCount(); n != 1 || !strings.Contains(said, next.refusal) {
 							t.Errorf("%d started: %s", n, said)
 						}

@@ -45,15 +45,20 @@ func (s *Service) trustsTaskReviews(ctx context.Context, t *PlanTask) bool {
 	return !t.PlanOnly && s.trustsReviews(ctx, firstNonEmpty(todo.Origin, t.Origin, t.Supervisor), firstNonEmpty(todo.InboxItem, t.InboxItem), rolepipeline.Starting(ctx))
 }
 
+// planOnlyTodo reports whether to-do id still waits in plan for the owner's Start (PlanOnly).
+func (s *Service) planOnlyTodo(ctx context.Context, id string) bool {
+	todo, ok := s.book().Now(id)
+	if !ok {
+		return false
+	}
+	p, i, err := s.findPlanAssignment(ctx, todo, nil)
+	return err != nil && !errors.Is(err, errTaskNotInPlan) || err == nil && p != nil && i >= 0 && p.Tasks[i].PlanOnly && !p.Tasks[i].ownerApproved()
+}
+
 // trustsPlan is trustsTaskReviews for t as conversation starts it. A to-do that is there keeps its plan's PlanOnly.
 func (s *Service) trustsPlan(ctx context.Context, conversation string, t *PlanTask) bool {
 	ctx = rolepipeline.WithStart(s.withVisitorOrigin(ctx, conversation))
-	if todo, ok := s.book().Now(firstNonEmpty(t.TodoID, t.ReuseTodo)); ok {
-		if p, i, err := s.findPlanAssignment(ctx, todo, nil); err != nil && !errors.Is(err, errTaskNotInPlan) || err == nil && p != nil && i >= 0 && p.Tasks[i].PlanOnly && !p.Tasks[i].ownerApproved() {
-			return false
-		}
-	}
-	return s.trustsReviews(ctx, conversation, t.InboxItem, true) && s.trustsTaskReviews(ctx, t)
+	return !s.planOnlyTodo(ctx, firstNonEmpty(t.TodoID, t.ReuseTodo)) && s.trustsReviews(ctx, conversation, t.InboxItem, true) && s.trustsTaskReviews(ctx, t)
 }
 
 // needsOwnerToRead reports whether t reads for an untrusted source on an Agent, a stage's or its own, that may not start in plan.
