@@ -799,10 +799,12 @@ export_replay!(
     Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho,
     meeting_echo
 );
+#[cfg(feature = "status-replay")]
 export_replay!(
     Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems,
     meeting_transcription_problems
 );
+#[cfg(feature = "status-replay")]
 export_replay!(
     Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix,
     capability_matrix

@@ -873,6 +873,10 @@ letter and digit filter misses a newer compatibility character that NFKC already
 Check both standalone scalars and a base followed by a newer mark and an accent: an unassigned scalar must
 still break composition. Include the 30-nonstarter boundary when comparing with Go's stream-safe normalizer.
 
+Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
+Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
+wrappers, kept the shipped libraries unchanged.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

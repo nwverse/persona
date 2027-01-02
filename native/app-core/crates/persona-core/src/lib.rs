@@ -35,6 +35,7 @@ pub mod background_fold;
 pub mod bot_sessions;
 pub mod cache_format;
 pub mod cache_window;
+#[cfg(feature = "status-replay")]
 pub mod capability_matrix;
 pub mod card_actions;
 #[rustfmt::skip]
@@ -70,6 +71,7 @@ pub mod map_tiles;
 pub mod markdown;
 #[cfg(feature = "meeting-echo")]
 pub mod meeting_echo;
+#[cfg(feature = "status-replay")]
 pub mod meeting_transcription_problems;
 pub mod minutes_wait;
 pub mod model_names;

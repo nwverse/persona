@@ -1264,14 +1264,18 @@ register optional hooks; the app does not bind them. The recording extension and
   One span must both overlap within 0.5 seconds and contain at least 60% of the line's distinct scalar pairs.
   Compare NFKC lowercase letters and decimal digits, not bytes or words. A single scalar must occur in the span;
   an empty normalized line cannot match text. A missing or empty span text uses half the line duration without a
-  margin. Zero-length and reversed lines use the start instant. The default `meeting-echo` feature opts into the
-  existing normalizer independently of `tool-names`; Android Release enables neither feature nor any of these exports.
+  margin. Zero-length and reversed lines use the start instant. The `meeting-echo` feature opts into the existing
+  normalizer independently of `tool-names`.
 - `meeting_transcription_problems`: `{extension_code}` maps job failures to `{problem, kind}`. `{problem}` instead
   classifies a hub code without changing it. An unknown job code becomes `upstream_failed`; an unknown hub problem
   keeps a JSON `null` kind. Never pass the upstream message or the expected kind into the reader.
 - `capability_matrix`: supply all six booleans (`model_configured`, `launcher_installed`, `hub_online`, `push_enabled`,
   `channel_connected`, `work_queued`). The version 1 answer keeps the five rows in order and the most severe state.
   Only an offline hub with pending work carries `queued: true`.
+
+The `status-replay` feature enables problem classification and capability snapshots without normalization.
+The default host build and the OHOS adapter include both replay features. Android Release enables neither:
+excluding just the C and JNI symbols can still leave exception tables for the unused decoders in the library.
 
 The [optional differential](tests/meeting_capabilities_differential.mjs) runs the recording extension's `echo.IsEcho`
 and `capturelive.problemOf` and the server's `capabilitymatrix.Build` through test overlays. It checks the original

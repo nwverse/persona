@@ -28,13 +28,19 @@ class AndroidPackageReportTests(unittest.TestCase):
         # Match the packaged library and notices, not the dev/test feature union.
         for target in ('aarch64-linux-android', 'x86_64-linux-android'):
             command = ['cargo', 'tree', '--locked', '--offline', '-p', 'persona-core-ffi',
-                       '--target', target, '-e', 'normal,build', '--prefix', 'none',
+                       '--target', target, '-e', 'normal,build', '--prefix', 'none', '--format', '{p}|{f}',
                        '--no-default-features', '--features', 'release-android']
             tree = subprocess.check_output(command, cwd=ROOT / 'native/app-core', text=True, timeout=60)
             packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
             self.assertIn('persona-core', packages)
             self.assertNotIn('idna', packages, target)
             self.assertNotIn('unicode-normalization', packages, target)
+            # Even a reader without new dependencies can add exception tables after its exports are removed.
+            for line in tree.splitlines():
+                if line.startswith('persona-core '):
+                    features = line.rsplit('|', 1)[1].removesuffix(' (*)').split(',')
+                    self.assertNotIn('meeting-echo', features, target)
+                    self.assertNotIn('status-replay', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:

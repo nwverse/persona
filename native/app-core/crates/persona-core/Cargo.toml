@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "meeting-echo"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "meeting-echo", "status-replay"]
 meeting-echo = ["dep:unicode-normalization"]
+status-replay = []
 frame-replay = []
 chat-replay = ["dep:regex-lite"]
 chat-search = ["dep:regex-lite"]

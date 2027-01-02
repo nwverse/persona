@@ -1,8 +1,12 @@
 //! Only inputs cross the projection boundary. The three hosts pin the same ordered names.
 
+#![cfg(any(feature = "meeting-echo", feature = "status-replay"))]
+
 use std::collections::BTreeSet;
 
-use persona_core::{REPLAY_LIMIT, capability_matrix, meeting_transcription_problems};
+use persona_core::REPLAY_LIMIT;
+#[cfg(feature = "status-replay")]
+use persona_core::{capability_matrix, meeting_transcription_problems};
 use serde_json::{Value, json};
 
 type Reader = fn(&str) -> Result<String, &'static str>;
@@ -152,6 +156,7 @@ mod echo {
     }
 }
 
+#[cfg(feature = "status-replay")]
 #[test]
 fn shared_problems_from_job_or_hub() {
     let project = meeting_transcription_problems::project_json;
@@ -200,6 +205,7 @@ fn shared_problems_from_job_or_hub() {
     }
 }
 
+#[cfg(feature = "status-replay")]
 #[test]
 fn shared_capabilities_and_every_snapshot() {
     let project = capability_matrix::project_json;
