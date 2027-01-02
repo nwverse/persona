@@ -16,7 +16,7 @@ import { setTransport } from "./api";
 import { installMockFollower, mockLogs, mockMetrics, mockOverview } from "./mock-metrics";
 import type { CatalogItem, Market } from "../lib/extension-market";
 import type { UsageSource, UsageSources, AdminMachine, AdminManager, AdminExtension, AdminState, AdminSessionRow, AdminOwnerShare, Device, DeviceOwnerBinding, DiscoveredHub, MeshView, MetricsWindow, NetworkView, Overview, OwnerSubject, OwnershipInspection, Peer, PermissionLine, ExtensionPreview } from "./types";
-import { deviceIneligibleReason, isOrdinaryOwnerCredential } from "./logic";
+import { deviceIneligibleReason, isOrdinaryOwnerCredential, validProxy } from "./logic";
 import { t } from "../i18n";
 
 const SELF = "0d9e8f7a-6b5c-4d3e-8f2a-1b0c9d8e7f6a";
@@ -524,7 +524,7 @@ export function installMock(scenario: string) {
         }
         const link = String(body.pair_link ?? "");
         if (!/^persona:\/\/connector/.test(link)) return fail(502, "pair_failed", "这不是连接器的配对链接（persona://connector?…）");
-        if (body.proxy && !/^socks5h?:\/\//.test(body.proxy)) return fail(400, "invalid_proxy", "proxy 要写成 socks5://主机:端口");
+        if (body.proxy && !validProxy(String(body.proxy))) return fail(400, "invalid_proxy", "proxy 要写成 http://主机:端口 或 socks5://主机:端口");
         await wait(1400);
         const addr = body.address || new URLSearchParams(link.split("?")[1] ?? "").get("addr") || "";
         if (link.includes("fail")) return fail(502, "pair_failed", `连不上那台电脑的连接器：${addr}：dial tcp ${addr}: connect: connection refused`);
