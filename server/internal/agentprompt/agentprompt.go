@@ -14,15 +14,16 @@ const (
 	AgyModeBoost    = "boost"
 	AgyModeGoal     = "goal"
 	AgyModeTeamwork = "teamwork"
+	AgyModeSwarm    = "swarm"
 )
 
 // AgyModes lists the non-empty Antigravity execution modes accepted on start_defaults and task_plan.
-var AgyModes = []string{AgyModeBoost, AgyModeGoal, AgyModeTeamwork}
+var AgyModes = []string{AgyModeBoost, AgyModeGoal, AgyModeTeamwork, AgyModeSwarm}
 
-// ValidAgyMode reports whether mode is one of "", "boost", "goal", or "teamwork".
+// ValidAgyMode reports whether mode is one of "", "boost", "goal", "teamwork", or "swarm".
 func ValidAgyMode(mode string) bool {
 	switch mode {
-	case AgyModeNone, AgyModeBoost, AgyModeGoal, AgyModeTeamwork:
+	case AgyModeNone, AgyModeBoost, AgyModeGoal, AgyModeTeamwork, AgyModeSwarm:
 		return true
 	default:
 		return false
@@ -77,7 +78,7 @@ func WithContext(agent, text, context string) string {
 }
 
 // ApplyAgyMode prepends "/<mode> " at byte 0 of prompt for Antigravity starts when mode is one of
-// boost, goal, or teamwork. Non-Antigravity agents, empty or invalid modes, empty/whitespace-only
+// boost, goal, teamwork, or swarm. Non-Antigravity agents, empty or invalid modes, empty/whitespace-only
 // prompts, and prompts that already begin with a slash command are returned without adding a prefix.
 func ApplyAgyMode(agent, mode, prompt string) string {
 	if agent != Antigravity || mode == AgyModeNone || !ValidAgyMode(mode) {

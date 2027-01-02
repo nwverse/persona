@@ -70,13 +70,13 @@ func postAgyPreview(t *testing.T, s *Service, body string) (int, map[string]any)
 	return rec.Code, out
 }
 
-// start_defaults validates agy_mode strictly (only boost/goal/teamwork), rejects empty-then rules,
+// start_defaults validates agy_mode strictly (only boost/goal/teamwork/swarm), rejects empty-then rules,
 // round-trips through GET/PUT and nested settings writes, and applies first-matching-rule merge.
 func TestStartDefaultsAgyModeRouteValidationAndMerge(t *testing.T) {
 	s, f := agyDefaultsHub(t)
 	ctx := context.Background()
 
-	for _, bad := range []string{"none", "swarm", "BOOST", "/boost", " boost ", "plan", "ultracode"} {
+	for _, bad := range []string{"none", "bogus", "BOOST", "SWARM", "/boost", "/swarm", " boost ", "plan", "ultracode"} {
 		body := `{"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"` + bad + `"}}]}}`
 		if code, resp := putStartDefaults(t, s, roleFull, "", body); code != http.StatusBadRequest {
 			t.Fatalf("invalid agy_mode %q accepted: %d %s", bad, code, resp)
@@ -127,13 +127,11 @@ func TestStartDefaultsAgyModeRouteValidationAndMerge(t *testing.T) {
 	ro := agyDefaultsTask()
 	ro.Readonly = true
 	ro.DoneWhen = nil
-	if _, _, err := s.startTaskAgent(ctx, &ro, false); err == nil {
-		t.Fatal("read-only agy task started; want readonly_unsupported")
-	} else {
-		assertReadonlyUnsupported(t, err)
+	if _, _, err := s.startTaskAgent(ctx, &ro, false); err != nil {
+		t.Fatalf("read-only agy boost task failed: %v", err)
 	}
-	if starts := startsOf(f); len(starts) != 1 {
-		t.Fatalf("refused read-only agy added a start: %v", starts)
+	if got, _ := startsOf(f)[1]["prompt"].(string); !strings.HasPrefix(got, "/boost ") || ro.AgyMode == nil || *ro.AgyMode != "boost" {
+		t.Fatalf("read-only agy boost rule did not apply: prompt=%q agy_mode=%v", got, ro.AgyMode)
 	}
 }
 
@@ -168,21 +166,22 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		}
 	}
 
-	// Engine isolation & guardrail ignore reasons. The read-only/plan-on-agy cases now fail closed at the
-	// unified resolve and are asserted with the readonly_unsupported payload in
-	// TestStartDefaultsPreviewReadonlyAgyFailsClosed; this table keeps the non-readonly guardrails.
+	// Engine isolation & guardrail ignore reasons.
 	for _, tc := range []struct {
 		name       string
 		body       string
 		wantReason string
 	}{
 		{name: "non-agy claude launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"claude"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredNonAgy},
-		{name: "non-agy codex launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredNonAgy},
+		{name: "non-agy codex launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredNonAgy},
 		{name: "origin:inbox blocked for teamwork", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredOriginInbox},
+		{name: "origin:inbox blocked for swarm", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredOriginInbox},
 		{name: "origin:inbox blocked for boost", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy","agy_mode":"goal"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredOriginInbox},
-		{name: "guest session blocked", body: `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredGuestSession},
+		{name: "guest session blocked", body: `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredGuestSession},
 		{name: "research work_mode blocks teamwork", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
+		{name: "research work_mode blocks swarm", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
 		{name: "lightweight workload blocks teamwork", body: `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredLightweight},
+		{name: "lightweight workload blocks swarm", body: `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmLightweight},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -201,11 +200,10 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		})
 	}
 
-	for _, tc := range []struct {
-		name, body, want string
-	}{
+	for _, tc := range []struct{ name, body, want string }{
 		{name: "research allows goal", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"goal"}}]}}`, want: "goal"},
 		{name: "heavy writable allows teamwork", body: `{"task":{"machine":"box","workload":"heavy"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, want: "teamwork"},
+		{name: "heavy writable allows swarm", body: `{"task":{"machine":"box","workload":"heavy"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, want: "swarm"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -217,7 +215,7 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 
 	// Invalid preview fields return 400.
 	for _, body := range []string{
-		`{"task":{"machine":"box"},"caller":{"agy_mode":"swarm"}}`,
+		`{"task":{"machine":"box"},"caller":{"agy_mode":"bogus"}}`,
 		`{"task":{"machine":"box","workload":"tiny"}}`,
 		`{"task":{"machine":"box","origin":"alien"}}`,
 		`{"task":{"machine":"box","permission":"root"}}`,
@@ -231,27 +229,26 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 
 func TestStartDefaultsPreviewReadonlyAgyFailsClosed(t *testing.T) {
 	s, _ := agyDefaultsHub(t)
-	for _, tc := range []struct{ name, body string }{
-		{name: "readonly flag with explicit agy and teamwork rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
-		{name: "permission plan with explicit agy", body: `{"task":{"machine":"box","permission":"plan"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
-		{name: "caller tier agy-plan", body: `{"task":{"machine":"box"},"caller":{"tier":"agy-plan"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`},
-		{name: "rule candidate agy-plan", body: `{"task":{"machine":"box"},"start_defaults":{"rules":[{"when":{},"then":{"candidates":[{"name":"agy-plan"}],"agy_mode":"teamwork"}}]}}`},
-		{name: "readonly flag with boost rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`},
+	for _, tc := range []struct{ name, body, wantMode, wantReason string }{
+		{name: "readonly flag with explicit agy and swarm rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
+		{name: "permission plan with explicit agy", body: `{"task":{"machine":"box","permission":"plan"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
+		{name: "caller tier agy-plan", body: `{"task":{"machine":"box"},"caller":{"tier":"agy-plan"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
+		{name: "rule candidate agy-plan", body: `{"task":{"machine":"box"},"start_defaults":{"rules":[{"when":{},"then":{"candidates":[{"name":"agy-plan"}],"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
+		{name: "readonly flag with boost rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantMode: "boost"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
-			if code != http.StatusBadRequest || out["code"] != "readonly_unsupported" {
-				t.Fatalf("preview = status %d body %v, want 400 readonly_unsupported", code, out)
+			if code != http.StatusOK {
+				t.Fatalf("preview = status %d body %v, want 200", code, out)
 			}
-			if out["launcher"] != "agy" || out["delivered"] != "none" {
-				t.Fatalf("readonly refusal payload = %v, want launcher=agy delivered=none", out)
+			if tc.wantMode != "" {
+				if out["agy_mode"] != tc.wantMode || out["agy_mode_ignored_reason"] != nil {
+					t.Fatalf("preview = %v, want agy_mode=%q", out, tc.wantMode)
+				}
+				return
 			}
-			launchers, _ := out["launchers"].(string)
-			if !strings.Contains(launchers, "claude") {
-				t.Fatalf("readonly refusal alternatives = %q, want a strong-readonly claude choice", launchers)
-			}
-			if _, hasMode := out["agy_mode"]; hasMode {
-				t.Fatalf("refused preview must not advertise agy_mode: %v", out)
+			if _, hasMode := out["agy_mode"]; hasMode || out["agy_mode_ignored_reason"] != tc.wantReason {
+				t.Fatalf("preview = %v, want agy_mode omitted and agy_mode_ignored_reason=%q", out, tc.wantReason)
 			}
 		})
 	}
@@ -335,56 +332,43 @@ func TestTaskPlanAgyModeCardSnapshotAndEdits(t *testing.T) {
 	}
 
 	t.Run("assistant choice kept", func(t *testing.T) {
-		prompt, stored := runPlan(t, strp("boost"), "", `{}`)
-		if !strings.HasPrefix(prompt, "/boost Split sync layer\n\n```go\nvar x = 1\n```") {
-			t.Fatalf("prompt = %q", prompt)
-		}
-		if stored == nil || *stored != "boost" {
-			t.Fatalf("stored agy_mode = %v, want boost", stored)
+		for _, mode := range []string{"boost", "swarm"} {
+			prompt, stored := runPlan(t, strp(mode), "", `{}`)
+			if !strings.HasPrefix(prompt, "/"+mode+" Split sync layer\n\n```go\nvar x = 1\n```") || stored == nil || *stored != mode {
+				t.Fatalf("mode %s: prompt=%q stored=%v", mode, prompt, stored)
+			}
 		}
 	})
-
 	t.Run("legacy client omitting agy_mode keeps assistant choice", func(t *testing.T) {
 		prompt, stored := runPlan(t, strp("boost"), "", `{"tasks":[{"machine":"box"}]}`)
-		if !strings.HasPrefix(prompt, "/boost Split sync layer") {
-			t.Fatalf("prompt = %q", prompt)
-		}
-		if stored == nil || *stored != "boost" {
-			t.Fatalf("stored agy_mode = %v, want boost", stored)
+		if !strings.HasPrefix(prompt, "/boost Split sync layer") || stored == nil || *stored != "boost" {
+			t.Fatalf("prompt=%q stored=%v", prompt, stored)
 		}
 	})
-
-	t.Run("user card edit overrides to goal", func(t *testing.T) {
-		prompt, stored := runPlan(t, strp("boost"), "teamwork", `{"tasks":[{"agy_mode":"goal"}]}`)
-		if !strings.HasPrefix(prompt, "/goal Split sync layer") {
-			t.Fatalf("prompt = %q", prompt)
-		}
-		if stored == nil || *stored != "goal" {
-			t.Fatalf("stored agy_mode = %v, want goal", stored)
+	t.Run("user card edit overrides to goal and swarm", func(t *testing.T) {
+		for _, next := range []string{"goal", "swarm"} {
+			prompt, stored := runPlan(t, strp("boost"), "teamwork", `{"tasks":[{"agy_mode":"`+next+`"}]}`)
+			if !strings.HasPrefix(prompt, "/"+next+" Split sync layer") || stored == nil || *stored != next {
+				t.Fatalf("override %s: prompt=%q stored=%v", next, prompt, stored)
+			}
 		}
 	})
-
 	t.Run("user card edit clears to empty and opts out of start_defaults", func(t *testing.T) {
-		prompt, stored := runPlan(t, strp("boost"), "teamwork", `{"tasks":[{"agy_mode":""}]}`)
-		if strings.HasPrefix(prompt, "/boost") || strings.HasPrefix(prompt, "/teamwork") || !strings.HasPrefix(prompt, "Split sync layer") {
-			t.Fatalf("opt-out still injected prefix: %q", prompt)
-		}
-		if stored == nil || *stored != "" {
-			t.Fatalf("stored opt-out lost: %v", stored)
+		prompt, stored := runPlan(t, strp("swarm"), "swarm", `{"tasks":[{"agy_mode":""}]}`)
+		if strings.HasPrefix(prompt, "/swarm") || strings.HasPrefix(prompt, "/teamwork") || !strings.HasPrefix(prompt, "Split sync layer") || stored == nil || *stored != "" {
+			t.Fatalf("opt-out failed: prompt=%q stored=%v", prompt, stored)
 		}
 	})
-
 	t.Run("invalid agy_mode rejected in task_plan and card edit", func(t *testing.T) {
 		s, _ := agyDefaultsHub(t)
 		badArgs, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
 			"title": "Bad", "prompt": "do work", "machine": "box", "cwd": "/Users/me/code/app",
 			"launcher": "agy", "readonly": false, "permission": "bypassPermissions", "why": "box",
-			"done_when": []string{"done"}, "agy_mode": "swarm",
+			"done_when": []string{"done"}, "agy_mode": "bogus",
 		}}})
 		if _, err := s.toolTaskPlan(ctx, "conv1", badArgs); err == nil {
 			t.Fatal("task_plan accepted invalid agy_mode")
 		}
-
 		goodArgs, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
 			"title": "Good", "prompt": "do work", "machine": "box", "cwd": "/Users/me/code/app",
 			"launcher": "agy", "readonly": false, "permission": "bypassPermissions", "why": "box",
@@ -395,13 +379,10 @@ func TestTaskPlanAgyModeCardSnapshotAndEdits(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := planID(t, res)
-		if _, err := s.startPlan(ctx, id, []PlanTask{{AgyMode: strp("swarm")}}, false); err == nil {
+		if _, err := s.startPlan(ctx, id, []PlanTask{{AgyMode: strp("bogus")}}, false); err == nil {
 			t.Fatal("startPlan accepted invalid agy_mode edit")
-		} else {
-			var inv planInvalid
-			if !errors.As(err, &inv) {
-				t.Fatalf("expected planInvalid, got %T: %v", err, err)
-			}
+		} else if varInv := new(planInvalid); !errors.As(err, varInv) {
+			t.Fatalf("expected planInvalid, got %T: %v", err, err)
 		}
 	})
 }
@@ -422,10 +403,12 @@ func TestAgyModeByteZeroInjectionMultilineDedupAndAgentStart(t *testing.T) {
 	}{
 		{name: "multiline boost preserves exact body at byte 0", mode: "boost", prompt: multiline, wantPrefix: "/boost " + multiline},
 		{name: "multiline teamwork preserves exact body at byte 0", mode: "teamwork", prompt: multiline, wantPrefix: "/teamwork " + multiline},
+		{name: "multiline swarm preserves exact body at byte 0", mode: "swarm", prompt: multiline, wantPrefix: "/swarm " + multiline},
+		{name: "already starts with /swarm no duplicate", mode: "swarm", prompt: "/swarm existing workers\nline 2", wantPrefix: "/swarm existing workers\nline 2", forbid: []string{"/swarm /swarm"}},
 		{name: "already starts with /boost no duplicate", mode: "boost", prompt: "/boost existing instructions\nline 2", wantPrefix: "/boost existing instructions\nline 2", forbid: []string{"/boost /boost"}},
 		{name: "already starts with leading spaces + /goal no duplicate by teamwork", mode: "teamwork", prompt: "  \t/goal keep going\nline 2", wantPrefix: "/goal keep going\nline 2", forbid: []string{"/teamwork /goal", "/teamwork  "}},
-		{name: "already starts with another slash command /plan no duplicate", mode: "boost", prompt: "/plan outline first\nline 2", wantPrefix: "/plan outline first\nline 2", forbid: []string{"/boost /plan"}},
-		{name: "empty prompt never builds bare /boost", mode: "boost", prompt: "   \n\t ", wantPrefix: "", forbid: []string{"/boost"}},
+		{name: "already starts with another slash command /plan no duplicate", mode: "swarm", prompt: "/plan outline first\nline 2", wantPrefix: "/plan outline first\nline 2", forbid: []string{"/swarm /plan"}},
+		{name: "empty prompt never builds bare /swarm", mode: "swarm", prompt: "   \n\t ", wantPrefix: "", forbid: []string{"/swarm"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := agyDefaultsHub(t)
@@ -474,39 +457,31 @@ func TestAgyModeByteZeroInjectionMultilineDedupAndAgentStart(t *testing.T) {
 	// agent_start injects on agy, omits on claude, and rejects invalid agy_mode.
 	t.Run("agent_start agy vs claude", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
-		args, _ := json.Marshal(map[string]any{
-			"machine": "box", "cwd": "/Users/me/code/app", "launcher": "agy",
-			"prompt": multiline, "agy_mode": "goal",
-		})
-		if _, err := s.runTool(ctx, "server", "conv9", "agent_start", args); err != nil {
-			t.Fatal(err)
+		for _, mode := range []string{"goal", "swarm"} {
+			before := len(startsOf(f))
+			args, _ := json.Marshal(map[string]any{"machine": "box", "cwd": "/Users/me/code/app", "launcher": "agy", "prompt": multiline, "agy_mode": mode})
+			if _, err := s.runTool(ctx, "server", "conv9", "agent_start", args); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := startsOf(f)[before]["prompt"].(string); !strings.HasPrefix(got, "/"+mode+" "+multiline) {
+				t.Fatalf("agent_start agy %s prompt = %q", mode, got)
+			}
+			argsClaude, _ := json.Marshal(map[string]any{"machine": "box", "cwd": "/Users/me/code/app", "launcher": "claude", "prompt": multiline, "agy_mode": mode})
+			if _, err := s.runTool(ctx, "server", "conv9", "agent_start", argsClaude); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := startsOf(f)[before+1]["prompt"].(string); strings.HasPrefix(got, "/"+mode) || !strings.Contains(got, multiline) {
+				t.Fatalf("agent_start claude %s prompt = %q", mode, got)
+			}
 		}
-		if got, _ := startsOf(f)[0]["prompt"].(string); !strings.HasPrefix(got, "/goal "+multiline) {
-			t.Fatalf("agent_start agy prompt = %q", got)
-		}
-
-		argsClaude, _ := json.Marshal(map[string]any{
-			"machine": "box", "cwd": "/Users/me/code/app", "launcher": "claude",
-			"prompt": multiline, "agy_mode": "goal",
-		})
-		if _, err := s.runTool(ctx, "server", "conv9", "agent_start", argsClaude); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := startsOf(f)[1]["prompt"].(string); strings.HasPrefix(got, "/goal") || !strings.Contains(got, multiline) {
-			t.Fatalf("agent_start claude prompt = %q", got)
-		}
-
-		argsBad, _ := json.Marshal(map[string]any{
-			"machine": "box", "cwd": "/Users/me/code/app", "launcher": "agy",
-			"prompt": "hi", "agy_mode": "invalid",
-		})
+		argsBad, _ := json.Marshal(map[string]any{"machine": "box", "cwd": "/Users/me/code/app", "launcher": "agy", "prompt": "hi", "agy_mode": "invalid"})
 		if _, err := s.runTool(ctx, "server", "conv9", "agent_start", argsBad); err == nil {
 			t.Fatal("agent_start accepted invalid agy_mode")
 		}
 	})
 }
 
-// Engine isolation: claude, codex, and cursor launchers never receive /boost, /goal, or /teamwork
+// Engine isolation: claude, codex, and cursor launchers never receive /boost, /goal, /teamwork, or /swarm
 // from either start_defaults or an explicit task agy_mode.
 func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 	ctx := context.Background()
@@ -514,7 +489,7 @@ func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 		t.Run("via start_defaults/"+launcher, func(t *testing.T) {
 			s, f := agyDefaultsHub(t)
 			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
-				return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+				return models.StartDefaults{AgyMode: "swarm", By: "Policy"}, true
 			})
 			task := defaultsTask()
 			task.Launcher = launcher
@@ -522,7 +497,7 @@ func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _ := startsOf(f)[0]["prompt"].(string)
-			for _, prefix := range []string{"/boost", "/goal", "/teamwork"} {
+			for _, prefix := range []string{"/boost", "/goal", "/teamwork", "/swarm"} {
 				if strings.HasPrefix(got, prefix) {
 					t.Fatalf("non-agy launcher %s injected %s: %q", launcher, prefix, got)
 				}
@@ -535,12 +510,12 @@ func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 			s, f := agyDefaultsHub(t)
 			task := defaultsTask()
 			task.Launcher = launcher
-			task.AgyMode = strp("boost")
+			task.AgyMode = strp("swarm")
 			if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 				t.Fatal(err)
 			}
 			got, _ := startsOf(f)[0]["prompt"].(string)
-			for _, prefix := range []string{"/boost", "/goal", "/teamwork"} {
+			for _, prefix := range []string{"/boost", "/goal", "/teamwork", "/swarm"} {
 				if strings.HasPrefix(got, prefix) {
 					t.Fatalf("non-agy launcher %s injected explicit %s: %q", launcher, prefix, got)
 				}
@@ -595,7 +570,7 @@ func TestStartDefaultsAgyModeNotStoredAndRetryBehavior(t *testing.T) {
 		t.Fatalf("expired policy still applied on retry: %q", got)
 	}
 
-	// Caller explicit "" opt-out survives a retry even when a policy asks for teamwork.
+	// Caller explicit "" opt-out survives a retry even when a policy asks for swarm or boost.
 	policy = true
 	optOut := agyDefaultsTask()
 	optOut.AgyMode = strp("")
@@ -617,7 +592,7 @@ func TestStartDefaultsAgyModeNotStoredAndRetryBehavior(t *testing.T) {
 // 1. origin:inbox conversations NEVER get agy_mode (neither via start_defaults nor explicit task_plan/startPlan/startTaskAgent/agent_start/sendParamsOwn).
 // 2. Guest conversations NEVER get agy_mode.
 // 3. Unreadable origins/guests store fails closed and blocks agy_mode.
-// 4. Read-only (readonly:true, permission:plan, work_mode:research) and lightweight (workload:light) tasks NEVER auto-enable /teamwork via start_defaults.
+// 4. Read-only (readonly:true, permission:plan, work_mode:research) and lightweight (workload:light) tasks NEVER auto-enable /teamwork or /swarm via start_defaults.
 func TestAgyModeSecurityGuardrails(t *testing.T) {
 	ctx := context.Background()
 
@@ -628,14 +603,16 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 
-		// 1. task_plan rejects explicit agy_mode in origin:inbox conversation.
-		planArgs, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
-			"title": "Triage", "prompt": "investigate message", "machine": "box", "cwd": "/Users/me/code/app",
-			"launcher": "agy", "readonly": false, "permission": "bypassPermissions", "why": "box",
-			"done_when": []string{"done"}, "agy_mode": "boost",
-		}}})
-		if _, err := s.toolTaskPlan(ctx, "inbox-conv", planArgs); err == nil || !strings.Contains(err.Error(), "origin:inbox") {
-			t.Fatalf("task_plan in origin:inbox must refuse agy_mode, got: %v", err)
+		// 1. task_plan rejects explicit agy_mode (including swarm) in origin:inbox conversation.
+		for _, mode := range []string{"boost", "swarm"} {
+			planArgs, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
+				"title": "Triage", "prompt": "investigate message", "machine": "box", "cwd": "/Users/me/code/app",
+				"launcher": "agy", "readonly": false, "permission": "bypassPermissions", "why": "box",
+				"done_when": []string{"done"}, "agy_mode": mode,
+			}}})
+			if _, err := s.toolTaskPlan(ctx, "inbox-conv", planArgs); err == nil || !strings.Contains(err.Error(), "origin:inbox") {
+				t.Fatalf("task_plan in origin:inbox must refuse agy_mode %q, got: %v", mode, err)
+			}
 		}
 
 		// 2. startPlan rejects card edit adding agy_mode to an origin:inbox plan.
@@ -658,7 +635,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "inbox plan start", func() bool { return len(startsOf(f)) == 1 })
-		if got, _ := startsOf(f)[0]["prompt"].(string); strings.HasPrefix(got, "/teamwork") || strings.HasPrefix(got, "/boost") || strings.HasPrefix(got, "/goal") {
+		if got, _ := startsOf(f)[0]["prompt"].(string); strings.HasPrefix(got, "/teamwork") || strings.HasPrefix(got, "/boost") || strings.HasPrefix(got, "/goal") || strings.HasPrefix(got, "/swarm") {
 			t.Fatalf("origin:inbox plan received agy_mode prefix: %q", got)
 		}
 
@@ -666,12 +643,12 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		putTodo(s, todobook.Todo{ID: "todo_inbox_1", Origin: "inbox-conv", Title: "Inbox"})
 		direct := agyDefaultsTask()
 		direct.TodoID = "todo_inbox_1"
-		direct.AgyMode = strp("teamwork")
+		direct.AgyMode = strp("swarm")
 		if _, _, err := s.startTaskAgent(ctx, &direct, false); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := startsOf(f)[1]["prompt"].(string); strings.HasPrefix(got, "/teamwork") {
-			t.Fatalf("direct startTaskAgent injected /teamwork for origin:inbox todo: %q", got)
+		if got, _ := startsOf(f)[1]["prompt"].(string); strings.HasPrefix(got, "/swarm") || strings.HasPrefix(got, "/teamwork") {
+			t.Fatalf("direct startTaskAgent injected agy_mode for origin:inbox todo: %q", got)
 		}
 
 		// 5. Inbox item agent session (even without origin book entry) and literal "inbox" are blocked.
@@ -732,7 +709,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 		// 2. start_defaults and explicit PlanTask.AgyMode blocked for guest todo.
 		putTodo(s, todobook.Todo{ID: "todo_guest_1", Origin: "guest-conv", Title: "Guest"})
-		for _, explicit := range []*string{nil, strp("teamwork"), strp("boost")} {
+		for _, explicit := range []*string{nil, strp("teamwork"), strp("swarm"), strp("boost")} {
 			task := agyDefaultsTask()
 			task.TodoID = "todo_guest_1"
 			task.AgyMode = explicit
@@ -741,7 +718,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _ := startsOf(f)[before]["prompt"].(string)
-			for _, prefix := range []string{"/boost", "/goal", "/teamwork"} {
+			for _, prefix := range []string{"/boost", "/goal", "/teamwork", "/swarm"} {
 				if strings.HasPrefix(got, prefix) {
 					t.Fatalf("guest todo (explicit=%v) received %s: %q", explicit, prefix, got)
 				}
@@ -751,7 +728,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		// 3. agent_start refuses agy_mode in guest conversation.
 		startArgs, _ := json.Marshal(map[string]any{
 			"machine": "box", "cwd": "/Users/me/code/app", "launcher": "agy",
-			"prompt": "check", "agy_mode": "teamwork",
+			"prompt": "check", "agy_mode": "swarm",
 		})
 		if _, err := s.runTool(ctx, "server", "guest-conv", "agent_start", startArgs); err == nil || !strings.Contains(err.Error(), "guest") {
 			t.Fatalf("agent_start in guest conversation must refuse agy_mode, got: %v", err)
@@ -760,7 +737,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		// 4. sendParamsOwn strips agy_mode for guest sessions.
 		params, _, err := s.sendParamsOwn(ctx, SendParams{
 			MachineID: "server", SessionID: "guest-conv",
-			Params: map[string]any{"text": "hi", "agy_mode": "teamwork"},
+			Params: map[string]any{"text": "hi", "agy_mode": "swarm"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -806,9 +783,9 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 	t.Run("unreadable planID fails closed and blocks agy_mode", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
 		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
-			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+			return models.StartDefaults{AgyMode: "swarm", By: "Policy"}, true
 		})
-		for _, explicit := range []*string{nil, strp("boost")} {
+		for _, explicit := range []*string{nil, strp("swarm")} {
 			task := agyDefaultsTask()
 			task.planID = "plan_missing_unreadable"
 			task.AgyMode = explicit
@@ -817,7 +794,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _ := startsOf(f)[before]["prompt"].(string)
-			for _, prefix := range []string{"/boost", "/goal", "/teamwork"} {
+			for _, prefix := range []string{"/boost", "/goal", "/teamwork", "/swarm"} {
 				if strings.HasPrefix(got, prefix) {
 					t.Fatalf("unreadable planID (explicit=%v) did not fail closed: %q", explicit, got)
 				}
@@ -858,60 +835,44 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}
 	})
 
-	t.Run("start_defaults blocks teamwork on readonly and lightweight tasks", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			edit        func(*PlanTask)
-			wantRefused bool // readonly intent on agy is refused before agy_mode injection
-		}{
-			{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }, wantRefused: true},
-			{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }, wantRefused: true},
-			{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
-			{name: "workload=light", edit: func(p *PlanTask) { p.PlacementConstraints = &assistantwire.PlacementConstraints{Workload: "light"} }},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				s, f := agyDefaultsHub(t)
-				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
-					return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
-				})
-				task := agyDefaultsTask()
-				tc.edit(&task)
-				if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
-					if !tc.wantRefused {
+	t.Run("start_defaults blocks teamwork and swarm on readonly and lightweight tasks", func(t *testing.T) {
+		for _, mode := range []string{"teamwork", "swarm"} {
+			for _, tc := range []struct {
+				name string
+				edit func(*PlanTask)
+			}{
+				{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }},
+				{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }},
+				{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
+				{name: "workload=light", edit: func(p *PlanTask) { p.PlacementConstraints = &assistantwire.PlacementConstraints{Workload: "light"} }},
+			} {
+				t.Run(mode+"/"+tc.name, func(t *testing.T) {
+					s, f := agyDefaultsHub(t)
+					stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+						return models.StartDefaults{AgyMode: mode, By: "Policy"}, true
+					})
+					task := agyDefaultsTask()
+					tc.edit(&task)
+					if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 						t.Fatal(err)
 					}
-					assertReadonlyUnsupported(t, err)
-					if n := len(startsOf(f)); n != 0 {
-						t.Fatalf("%s read-only refusal started %d agent(s): %v", tc.name, n, startsOf(f))
+					if got, _ := startsOf(f)[0]["prompt"].(string); strings.HasPrefix(got, "/"+mode) || task.AgyMode != nil {
+						t.Fatalf("%s/%s auto-enabled /%s: prompt=%q task.AgyMode=%v", mode, tc.name, mode, got, task.AgyMode)
 					}
-					return
-				}
-				if tc.wantRefused {
-					t.Fatalf("%s read-only agy task started; want readonly_unsupported", tc.name)
-				}
-				if got, _ := startsOf(f)[0]["prompt"].(string); strings.HasPrefix(got, "/teamwork") {
-					t.Fatalf("%s auto-enabled /teamwork: %q", tc.name, got)
-				}
-				if task.AgyMode != nil {
-					t.Fatalf("%s set task.AgyMode=%q", tc.name, *task.AgyMode)
-				}
-			})
+				})
+			}
 		}
-
 		s, f := agyDefaultsHub(t)
 		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 			return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
 		})
 		ro := agyDefaultsTask()
-		ro.Readonly = true
-		ro.DoneWhen = nil
-		if _, _, err := s.startTaskAgent(ctx, &ro, false); err == nil {
-			t.Fatal("read-only agy boost task started; want readonly_unsupported")
-		} else {
-			assertReadonlyUnsupported(t, err)
+		ro.Readonly, ro.DoneWhen = true, nil
+		if _, _, err := s.startTaskAgent(ctx, &ro, false); err != nil {
+			t.Fatalf("read-only agy boost task failed: %v", err)
 		}
-		if starts := startsOf(f); len(starts) != 0 {
-			t.Fatalf("refused read-only agy boost added a start: %v", starts)
+		if got, _ := startsOf(f)[0]["prompt"].(string); !strings.HasPrefix(got, "/boost ") || ro.AgyMode == nil || *ro.AgyMode != "boost" {
+			t.Fatalf("read-only agy boost did not apply: prompt=%q agy_mode=%v", got, ro.AgyMode)
 		}
 	})
 }

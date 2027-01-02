@@ -375,7 +375,8 @@
               "enum": [
                 "boost",
                 "goal",
-                "teamwork"
+                "teamwork",
+                "swarm"
               ]
             },
             "multi_issue_report": {

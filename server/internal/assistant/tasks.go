@@ -198,7 +198,7 @@ type PlanTask struct {
 	// Ultracode: the agent starts with Claude Code's ultracode on (#12). A pointer so that an edit from the card can
 	// turn it off, and one from a client that does not know it keeps the assistant's choice.
 	Ultracode *bool `json:"ultracode,omitempty"`
-	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", or "" to opt out). A pointer so that
+	// AgyMode: optional Antigravity execution mode ("boost", "goal", "teamwork", "swarm", or "" to opt out). A pointer so that
 	// an edit from the card can clear it, and a client that omits the field keeps the assistant's choice.
 	AgyMode               *string `json:"agy_mode,omitempty"`
 	Readonly              bool    `json:"readonly,omitempty"`

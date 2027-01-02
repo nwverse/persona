@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func TestValidMatcherIDAndValidateMatcherIDs(t *testing.T) {
@@ -78,9 +80,11 @@ func TestValidMatcherIDAndValidateMatcherIDs(t *testing.T) {
 func TestValidateRuleFieldsPresetAndExpiry(t *testing.T) {
 	allowedSup := []string{"main", "leader"}
 	allowedRoles := []string{"worker", "leader"}
-	if err := startdefaults.ValidateRuleFields("rules[0]", true, []string{"leader"}, allowedSup, "worker", allowedRoles,
-		[]string{"lead-arch"}, []string{"core-arch", "社群运营"}, nil, "max", "boost", startdefaults.GoalFromDoneWhen, 2); err != nil {
-		t.Fatalf("valid rule rejected: %v", err)
+	for _, mode := range agentprompt.AgyModes {
+		if err := startdefaults.ValidateRuleFields("rules[0]", true, []string{"leader"}, allowedSup, "worker", allowedRoles,
+			[]string{"lead-arch"}, []string{"core-arch", "社群运营"}, nil, "max", mode, startdefaults.GoalFromDoneWhen, 2); err != nil {
+			t.Fatalf("valid rule with agy_mode %q rejected: %v", mode, err)
+		}
 	}
 	for _, tc := range []struct {
 		name string
@@ -95,7 +99,7 @@ func TestValidateRuleFieldsPresetAndExpiry(t *testing.T) {
 		{"bad task type", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, []string{"development", "deploy"}, "max", "", "", 0)},
 		{"duplicate task type", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, []string{"review", "review"}, "max", "", "", 0)},
 		{"bad effort", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, nil, "banana", "", "", 0)},
-		{"bad agy_mode", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, nil, "", "swarm", "", 0)},
+		{"bad agy_mode", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, nil, "", "bogus", "", 0)},
 		{"bad goal", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, nil, "", "", "on", 0)},
 		{"too many presets", startdefaults.ValidateRuleFields("r", true, nil, allowedSup, "", allowedRoles, nil, nil, nil, "", "", "", startdefaults.MaxPresets+1)},
 		{"empty preset name", startdefaults.ValidatePreset("r", 0, "   ", 1, 0)},
@@ -361,6 +365,79 @@ func TestResolveAgyMode(t *testing.T) {
 	if eff, reason := startdefaults.ResolveAgyMode("teamwork", false, "", "inbox", "agy", false, "", "execute", "heavy"); eff != "teamwork" || reason != "" {
 		t.Fatalf("allowed teamwork: %q %q", eff, reason)
 	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", true, "", "inbox", "agy", false, "", "", ""); eff != "" || reason != startdefaults.AgyModeIgnoredGuestSession {
+		t.Fatalf("guest swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "inbox", "inbox", "agy", false, "", "", ""); eff != "" || reason != startdefaults.AgyModeIgnoredOriginInbox {
+		t.Fatalf("inbox swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "claude", false, "", "", ""); eff != "" || reason != startdefaults.AgyModeIgnoredNonAgy {
+		t.Fatalf("non-agy swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "agy", true, "", "", ""); eff != "" || reason != startdefaults.AgyModeIgnoredSwarmReadonly {
+		t.Fatalf("readonly swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "agy", false, "plan", "", ""); eff != "" || reason != startdefaults.AgyModeIgnoredSwarmReadonly {
+		t.Fatalf("plan swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "agy", false, "", "research", ""); eff != "" || reason != startdefaults.AgyModeIgnoredSwarmReadonly {
+		t.Fatalf("research swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "agy", false, "", "", " Light "); eff != "" || reason != startdefaults.AgyModeIgnoredSwarmLightweight {
+		t.Fatalf("light swarm: %q %q", eff, reason)
+	}
+	if eff, reason := startdefaults.ResolveAgyMode("swarm", false, "", "inbox", "agy", false, "", "execute", "heavy"); eff != "swarm" || reason != "" {
+		t.Fatalf("allowed swarm: %q %q", eff, reason)
+	}
+}
+
+func TestResolveAgyModeProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		mode := rapid.SampledFrom([]string{"", "boost", "goal", "teamwork", "swarm", "bogus", "SWARM"}).Draw(t, "mode")
+		guest := rapid.Bool().Draw(t, "guest")
+		origin := rapid.SampledFrom([]string{"", "inbox", "ordinary"}).Draw(t, "origin")
+		agent := rapid.SampledFrom([]string{"agy", "claude", "codex", "cursor", ""}).Draw(t, "agent")
+		readonly := rapid.Bool().Draw(t, "readonly")
+		permission := rapid.SampledFrom([]string{"", "default", "acceptEdits", "plan", " plan ", "bypassPermissions"}).Draw(t, "permission")
+		workMode := rapid.SampledFrom([]string{"", "execute", "research", " research ", "coordinate"}).Draw(t, "workMode")
+		workload := rapid.SampledFrom([]string{"", "light", "Light", " light ", "standard", "heavy"}).Draw(t, "workload")
+
+		eff, reason := startdefaults.ResolveAgyMode(mode, guest, origin, "inbox", agent, readonly, permission, workMode, workload)
+		if eff != "" && reason != "" {
+			t.Fatalf("both effective %q and ignoredReason %q set", eff, reason)
+		}
+		if mode == "" {
+			if eff != "" || reason != "" {
+				t.Fatalf("empty mode yielded %q, %q", eff, reason)
+			}
+			return
+		}
+		if !agentprompt.ValidAgyMode(mode) {
+			if eff != "" || reason != startdefaults.AgyModeIgnoredInvalid {
+				t.Fatalf("invalid mode %q yielded %q, %q", mode, eff, reason)
+			}
+			return
+		}
+		if guest || origin == "inbox" || agent != agentprompt.Antigravity {
+			if eff != "" || reason == "" {
+				t.Fatalf("restricted context (guest=%v origin=%q agent=%q) allowed %q", guest, origin, agent, eff)
+			}
+			return
+		}
+		isReadonly := readonly || strings.TrimSpace(permission) == "plan" || strings.TrimSpace(workMode) == "research"
+		isLight := strings.EqualFold(strings.TrimSpace(workload), "light")
+		if mode == agentprompt.AgyModeTeamwork || mode == agentprompt.AgyModeSwarm {
+			if isReadonly || isLight {
+				if eff != "" || reason == "" {
+					t.Fatalf("heavy mode %q allowed under readonly=%v light=%v", mode, isReadonly, isLight)
+				}
+				return
+			}
+		}
+		if eff != mode || reason != "" {
+			t.Fatalf("expected allowed mode %q, got eff=%q reason=%q", mode, eff, reason)
+		}
+	})
 }
 
 type failingEntropy struct{}

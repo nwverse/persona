@@ -3826,16 +3826,19 @@ a real start and writes nothing — a draft policy in the body is only validated
   Claude Code and Codex. A caller's own
   effort, ultracode choice, `agy_mode` choice (including explicit `""` to opt out), tier, model or launcher is never
   replaced, and an effort the caller's tier gives wins over the policy's.
-- **Antigravity execution mode (`agy_mode`)**: `""`, `boost`, `goal`, or `teamwork`, available both in `start_defaults`
-  rules (`then.agy_mode`) and per task on `task_plan` / Plan card edits / `agent_start`. Effective only when the
-  resolved agent is `agy`: the first prompt receives `/boost `, `/goal `, or `/teamwork ` at byte 0 while preserving
-  multiline content, indentation, and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting
-  with a slash command receive no prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed:
-  `origin:inbox` and guest conversations never allow `agy_mode` (neither via `start_defaults` nor via explicit task
-  parameters), and `start_defaults` rules never auto-enable `teamwork` on read-only tasks (`readonly: true`,
-  `permission: "plan"`, `work_mode: "research"`) or lightweight tasks (`workload: "light"`). Explicit caller choices on
-  non-inbox, non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only
-  research tasks outside `origin:inbox` and guest sessions.
+- **Antigravity execution mode (`agy_mode`)**: `""`, `boost`, `goal`, `teamwork`, or `swarm`, available both in
+  `start_defaults` rules (`then.agy_mode`) and per task on `task_plan` / Plan card edits / `agent_start`. Use `swarm`
+  for Antigravity's native shared-board multi-worker collaboration (workers inherit the coordinator model) and
+  `teamwork` for its structured interview pipeline. Effective only when the resolved agent is `agy`: the first prompt
+  receives `/boost `, `/goal `, `/teamwork `, or `/swarm ` at byte 0 while preserving multiline content, indentation,
+  and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting with a slash command receive no
+  prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed: `origin:inbox` and guest conversations never
+  allow `agy_mode` (neither via `start_defaults` nor via explicit task parameters), and `start_defaults` rules never
+  auto-enable `teamwork` or `swarm` on read-only tasks (`readonly: true`, `permission: "plan"`, `work_mode: "research"`,
+  reporting `teamwork_readonly_forbidden` / `swarm_readonly_forbidden`) or lightweight tasks (`workload: "light"`,
+  reporting `teamwork_lightweight_forbidden` / `swarm_lightweight_forbidden`). Explicit caller choices on non-inbox,
+  non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only research tasks
+  outside `origin:inbox` and guest sessions.
 - **The goal** is the task's `done_when` as one checkable sentence (`prompts/assistant/task_goal.md`), set by the node
   after the first message is in the transcript, as Claude Code's `/goal` or Codex's own `/goal`
   ([agent-goal.md](../integrations/agent-goal.md), "A goal set at the start"). When Codex's `/goal` cannot be set

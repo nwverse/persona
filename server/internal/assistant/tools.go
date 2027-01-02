@@ -1233,7 +1233,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("invalid permission_mode %q; no agent was started", a.PermissionMode)
 		}
 		if a.AgyMode = strings.TrimSpace(a.AgyMode); !agentprompt.ValidAgyMode(a.AgyMode) {
-			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork, agentprompt.AgyModeSwarm)
 		}
 		if a.AgyMode != "" {
 			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == conversationhistory.OriginInbox {

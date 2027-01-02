@@ -20,7 +20,7 @@ type StartDefaults struct {
 	Effort string
 	// Ultracode: applied only to a Claude Code start whose caller did not say.
 	Ultracode *bool
-	// AgyMode: Antigravity execution mode ("boost", "goal", or "teamwork"), applied only to an Antigravity (agy)
+	// AgyMode: Antigravity execution mode ("boost", "goal", "teamwork", or "swarm"), applied only to an Antigravity (agy)
 	// start whose caller did not specify agy_mode, subject to safety guardrails (origin:inbox, guest, read-only/light).
 	AgyMode string
 	// Goal asks for the goal from done_when after the first message; GoalOff asks for none, not even the Codex

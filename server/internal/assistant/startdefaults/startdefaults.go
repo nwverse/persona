@@ -40,12 +40,14 @@ const (
 	GoalFromDoneWhen = "done_when"
 	GoalOff          = "off"
 
-	AgyModeIgnoredInvalid      = "invalid_agy_mode"
-	AgyModeIgnoredNonAgy       = "non_agy_agent"
-	AgyModeIgnoredOriginInbox  = "origin_inbox_forbidden"
-	AgyModeIgnoredGuestSession = "guest_session_forbidden"
-	AgyModeIgnoredReadonly     = "teamwork_readonly_forbidden"
-	AgyModeIgnoredLightweight  = "teamwork_lightweight_forbidden"
+	AgyModeIgnoredInvalid          = "invalid_agy_mode"
+	AgyModeIgnoredNonAgy           = "non_agy_agent"
+	AgyModeIgnoredOriginInbox      = "origin_inbox_forbidden"
+	AgyModeIgnoredGuestSession     = "guest_session_forbidden"
+	AgyModeIgnoredReadonly         = "teamwork_readonly_forbidden"
+	AgyModeIgnoredLightweight      = "teamwork_lightweight_forbidden"
+	AgyModeIgnoredSwarmReadonly    = "swarm_readonly_forbidden"
+	AgyModeIgnoredSwarmLightweight = "swarm_lightweight_forbidden"
 )
 
 var taskTypes = [...]string{"architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"}
@@ -352,12 +354,22 @@ func ResolveAgyMode(mode string, guest bool, origin, originInbox, agent string, 
 	if agent != agentprompt.Antigravity {
 		return "", AgyModeIgnoredNonAgy
 	}
-	if mode == agentprompt.AgyModeTeamwork {
-		if readonly || strings.TrimSpace(permission) == "plan" || strings.TrimSpace(workMode) == "research" {
+	isReadonly := readonly || strings.TrimSpace(permission) == "plan" || strings.TrimSpace(workMode) == "research"
+	isLight := strings.EqualFold(strings.TrimSpace(workload), "light")
+	switch mode {
+	case agentprompt.AgyModeTeamwork:
+		if isReadonly {
 			return "", AgyModeIgnoredReadonly
 		}
-		if strings.EqualFold(strings.TrimSpace(workload), "light") {
+		if isLight {
 			return "", AgyModeIgnoredLightweight
+		}
+	case agentprompt.AgyModeSwarm:
+		if isReadonly {
+			return "", AgyModeIgnoredSwarmReadonly
+		}
+		if isLight {
+			return "", AgyModeIgnoredSwarmLightweight
 		}
 	}
 	return mode, ""

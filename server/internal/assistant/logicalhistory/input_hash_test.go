@@ -41,6 +41,7 @@ func TestCanonicalizeLogicalInputParams(t *testing.T) {
 		{"orchestrator": map[string]any{"planner": "second", "executor": "first"}},
 		{"agy_mode": "boost"},
 		{"agy_mode": "teamwork"},
+		{"agy_mode": "swarm"},
 		{"lang": "ja"},
 		{models.NamedModelParam: true},
 		{models.NamedModelParam: false},

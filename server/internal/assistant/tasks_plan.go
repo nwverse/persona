@@ -317,7 +317,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if t.AgyMode != nil {
 			v := strings.TrimSpace(*t.AgyMode)
 			if !agentprompt.ValidAgyMode(v) {
-				return "", fmt.Errorf("task %d: agy_mode %q must be empty, %q, %q or %q", i+1, *t.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+				return "", fmt.Errorf("task %d: agy_mode %q must be empty, %q, %q, %q or %q", i+1, *t.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork, agentprompt.AgyModeSwarm)
 			}
 			if v != "" {
 				var extra []string

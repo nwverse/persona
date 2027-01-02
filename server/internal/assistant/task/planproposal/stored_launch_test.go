@@ -15,7 +15,7 @@ import (
 // separately drives the next start.
 func TestStoredLaunchIsTheTasksOwn(t *testing.T) {
 	on := true
-	boost, none := "boost", ""
+	boost, swarm, none := "boost", "swarm", ""
 	emptyPermission, explicitPermission := "", "acceptEdits"
 	for _, c := range []struct {
 		name       string
@@ -65,12 +65,17 @@ func TestStoredLaunchIsTheTasksOwn(t *testing.T) {
 			models.StartPick{}},
 		{"a policy's agy_mode", models.StartPick{Launcher: "agy", AgyMode: &boost}, &models.StartPick{}, models.StartFill{AgyMode: true}, models.StartNamed{}, nil,
 			models.StartPick{}},
+		{"a policy's swarm agy_mode", models.StartPick{Launcher: "agy", AgyMode: &swarm}, &models.StartPick{}, models.StartFill{AgyMode: true}, models.StartNamed{}, nil,
+			models.StartPick{}},
 		{"a caller's explicit agy_mode opt-out", models.StartPick{Launcher: "agy", AgyMode: &none},
 			&models.StartPick{AgyMode: &none}, models.StartFill{}, models.StartNamed{}, nil,
 			models.StartPick{AgyMode: &none}},
 		{"a caller's own agy_mode", models.StartPick{Launcher: "agy", AgyMode: &boost},
 			&models.StartPick{AgyMode: &boost}, models.StartFill{}, models.StartNamed{}, nil,
 			models.StartPick{AgyMode: &boost}},
+		{"a caller's own swarm agy_mode", models.StartPick{Launcher: "agy", AgyMode: &swarm},
+			&models.StartPick{AgyMode: &swarm}, models.StartFill{}, models.StartNamed{}, nil,
+			models.StartPick{AgyMode: &swarm}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := planproposal.StoredLaunch(c.ran, c.caller, c.filled.Preset, c.filled.Effort, c.filled.Ultracode, c.filled.AgyMode, c.named, c.callerPerm)

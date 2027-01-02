@@ -1,6 +1,11 @@
 package agentprompt
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"pgregory.net/rapid"
+)
 
 func TestWorkflowCommand(t *testing.T) {
 	for _, text := range []string{
@@ -59,12 +64,12 @@ func TestWithContextKeepsOnlyAntigravityCommandsFirst(t *testing.T) {
 }
 
 func TestValidAgyMode(t *testing.T) {
-	for _, valid := range []string{"", "boost", "goal", "teamwork"} {
+	for _, valid := range []string{"", "boost", "goal", "teamwork", "swarm"} {
 		if !ValidAgyMode(valid) {
 			t.Errorf("ValidAgyMode(%q) = false, want true", valid)
 		}
 	}
-	for _, invalid := range []string{"none", "swarm", "plan", "BOOST", "/boost", " boost", "boost ", "ultracode"} {
+	for _, invalid := range []string{"none", "bogus", "plan", "BOOST", "SWARM", "/boost", "/swarm", " boost", "swarm ", "ultracode"} {
 		if ValidAgyMode(invalid) {
 			t.Errorf("ValidAgyMode(%q) = true, want false", invalid)
 		}
@@ -102,9 +107,23 @@ func TestApplyAgyMode(t *testing.T) {
 			want:   "/teamwork Split and refactor\n\n- step 1\n  - nested",
 		},
 		{
+			name:   "swarm multiline with code block and indentation",
+			agent:  Antigravity,
+			mode:   AgyModeSwarm,
+			prompt: multiline,
+			want:   "/swarm " + multiline,
+		},
+		{
 			name:   "non-agy claude untouched",
 			agent:  "claude",
 			mode:   AgyModeBoost,
+			prompt: "Fix the race",
+			want:   "Fix the race",
+		},
+		{
+			name:   "non-agy claude swarm untouched",
+			agent:  "claude",
+			mode:   AgyModeSwarm,
 			prompt: "Fix the race",
 			want:   "Fix the race",
 		},
@@ -132,7 +151,7 @@ func TestApplyAgyMode(t *testing.T) {
 		{
 			name:   "invalid mode fail-closed",
 			agent:  Antigravity,
-			mode:   "swarm",
+			mode:   "bogus",
 			prompt: "Fix the race",
 			want:   "Fix the race",
 		},
@@ -142,6 +161,13 @@ func TestApplyAgyMode(t *testing.T) {
 			mode:   AgyModeBoost,
 			prompt: "",
 			want:   "",
+		},
+		{
+			name:   "whitespace-only prompt never emits bare swarm",
+			agent:  Antigravity,
+			mode:   AgyModeSwarm,
+			prompt: "  \t\n  ",
+			want:   "  \t\n  ",
 		},
 		{
 			name:   "whitespace-only prompt never emits bare command",
@@ -163,6 +189,27 @@ func TestApplyAgyMode(t *testing.T) {
 			mode:   AgyModeBoost,
 			prompt: "/boost already boosted\nline 2",
 			want:   "/boost already boosted\nline 2",
+		},
+		{
+			name:   "existing swarm not duplicated",
+			agent:  Antigravity,
+			mode:   AgyModeSwarm,
+			prompt: " \t/swarm already swarming\nline 2",
+			want:   "/swarm already swarming\nline 2",
+		},
+		{
+			name:   "existing swarm not duplicated by teamwork",
+			agent:  Antigravity,
+			mode:   AgyModeTeamwork,
+			prompt: "/swarm keep native swarm\nline 2",
+			want:   "/swarm keep native swarm\nline 2",
+		},
+		{
+			name:   "existing goal not duplicated by swarm",
+			agent:  Antigravity,
+			mode:   AgyModeSwarm,
+			prompt: " \t/goal ship it\nline 2",
+			want:   "/goal ship it\nline 2",
 		},
 		{
 			name:   "existing goal not duplicated by teamwork",
@@ -220,4 +267,31 @@ func TestApplyAgyMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyAgyModeProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		agent := rapid.SampledFrom([]string{Antigravity, "claude", "codex", "cursor", ""}).Draw(t, "agent")
+		mode := rapid.SampledFrom([]string{AgyModeNone, AgyModeBoost, AgyModeGoal, AgyModeTeamwork, AgyModeSwarm, "bogus", "SWARM"}).Draw(t, "mode")
+		prompt := rapid.OneOf(
+			rapid.SampledFrom([]string{"", "   \t\n", "/swarm already", "  /plan first", "/Users/example/repo", "/tmp/a.md"}),
+			rapid.StringOfN(rapid.RuneFrom([]rune("abcXYZ0123 /\t\n_-.")), 0, 40, -1),
+		).Draw(t, "prompt")
+
+		got := ApplyAgyMode(agent, mode, prompt)
+		if agent != Antigravity || mode == AgyModeNone || !ValidAgyMode(mode) || strings.TrimSpace(prompt) == "" {
+			if got != prompt {
+				t.Fatalf("unexpected mutation for agent=%q mode=%q prompt=%q: got=%q", agent, mode, prompt, got)
+			}
+			return
+		}
+		// Idempotent: applying any valid mode a second time never double-prefixes.
+		second := ApplyAgyMode(agent, AgyModeSwarm, got)
+		if second != got {
+			t.Fatalf("ApplyAgyMode not idempotent: first=%q second=%q", got, second)
+		}
+		if strings.HasPrefix(got, "/"+mode+" /") && hasLeadingSlashCommand(strings.TrimPrefix(got, "/"+mode+" ")) {
+			t.Fatalf("double-prefixed slash command: %q", got)
+		}
+	})
 }
