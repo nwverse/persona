@@ -532,6 +532,15 @@ var movedClusters = []struct {
 		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
 		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
 	}},
+	// Mail account persistence (global and installation-scoped) (#34788, #53160): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/mailwire from internal/db.
+	{"db", "connector/accountstore", []string{"mail_accounts.go", "mail_accounts_scoped.go"}, []string{
+		"MailAccountRow",
+		"MailAccounts", "ReplaceMailAccounts",
+		"MailAccountsScoped", "ReplaceMailAccountsScoped",
+		"MailClientSettingScoped", "PutMailClientSettingScoped",
+		"ForInstallation",
+	}},
 	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
 	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
 	// db.VerifyWriterLease helpers.

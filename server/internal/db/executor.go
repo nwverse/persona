@@ -60,6 +60,12 @@ func NewExecutor(d *DB) SQLHandle {
 	return SQLHandle{db: d}
 }
 
+// Attached reports whether h is backed by an attached *DB pool. A zero SQLHandle
+// or one created from a nil or detached *DB reports false.
+func (h SQLHandle) Attached() bool {
+	return h.db != nil && h.db.pool != nil
+}
+
 // Exec runs one statement on the guarded pool selected by ctx's PoolRole.
 func (h SQLHandle) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if h.db == nil || h.db.pool == nil {

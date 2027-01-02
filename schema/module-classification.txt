@@ -796,6 +796,7 @@ go server/internal/compatprobe core
 go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
+go server/internal/connector/accountstore core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
