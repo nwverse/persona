@@ -24,6 +24,11 @@ func LarkGateRules() larkgateport.Gate { return larkgateport.Get(NodeModules()) 
 // `{"method":"CLI","path":"im/+messages-send","action":"allow"}`).
 func LarkDecision(cfg proto.AssistantLark, c LarkCall) string {
 	if c.CLI {
+		// The bare gate has no Auth: no proxy reads the body later, so one this gate cannot read fails closed here (#25899).
+		route := larkgateport.ForRoute(c.Method, c.Path, cfg.Rules)
+		if c.OpaqueBody && route.HasBodyRule(nil) || HasAmbiguousOrOpaqueRuleBody(proto.CommandGate{Rules: cfg.Rules}, c) {
+			return route.Decide(LarkRead(c), false, nil)
+		}
 		if action, ok := MatchLark(cfg.Rules, c); ok {
 			return action
 		}

@@ -381,15 +381,21 @@ func SafeUniqArgs(args []string) bool {
 // unrecognized flag encountered before the first command word, where the command identity itself cannot be trusted;
 // callers fail closed instead of classifying a possibly wrong route.
 func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags []string, leadingUnknown bool) {
+	words, flags, rest, leadingUnknown := SplitTerminatedCLIArgs(args, boolFlags, valueFlags)
+	return words, append(flags, rest...), leadingUnknown
+}
+
+// SplitTerminatedCLIArgs is SplitCLIArgs with the "--" that ends the flags, and what follows it, apart in rest. A "--"
+// that is a flag's value ends nothing and stays in flags.
+func SplitTerminatedCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags, rest []string, leadingUnknown bool) {
 	seenWord := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
-			// Everything after "--" is a positional argument to the resolved command, not a command word; keep it in
-			// flags so the dynamic-expansion scan still sees a "$" there.
-			flags = append(flags, args[i:]...)
-			return words, flags, leadingUnknown
+			// Everything after "--" is a positional argument to the resolved command, not a command word; SplitCLIArgs
+			// keeps it in flags so the dynamic-expansion scan still sees a "$" there.
+			return words, flags, args[i:], leadingUnknown
 		case a == "-" || !strings.HasPrefix(a, "-"):
 			words = append(words, a)
 			seenWord = true
@@ -431,7 +437,7 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 			}
 		}
 	}
-	return words, flags, leadingUnknown
+	return words, flags, nil, leadingUnknown
 }
 
 // The generated inventory spans multiple commands. Fetch takes a keyword value

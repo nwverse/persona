@@ -145,6 +145,11 @@ func parseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 	case words[0] == "event" && len(words) > 1 && LarkCLIEventRead[words[1]]:
 		c.Risk = "read"
 	case words[0] == "api":
+		// `api` takes its method and path after a "--" too, where nothing is a flag any more.
+		_, options, rest, _ := larkgateport.SplitTerminatedCLIArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags)
+		if len(rest) > 0 {
+			words = slices.Concat(words, rest[1:])
+		}
 		if len(words) < 3 {
 			return c, "", false
 		}
@@ -154,8 +159,10 @@ func parseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 			return c, "", false
 		}
 		c.Path = path.Clean(endpoint.Path)
-		c.Query, c.Body = endpoint.RawQuery, flagValue(flags, "--data")
-		if params := flagValue(flags, "--params"); params != "" {
+		c.Query, c.Body = endpoint.RawQuery, flagValue(options, "--data", "--json") // --json is a switch of `api`
+		// lark-cli refuses an argument after the path, so the gate vouches for no body there.
+		c.OpaqueBody = len(words) > 3 || c.Body == "" && slices.ContainsFunc(options, func(f string) bool { return f == "--data" || strings.HasPrefix(f, "--data=") })
+		if params := flagValue(options, "--params", "--json"); params != "" {
 			c.Query = params
 		}
 	default:
@@ -734,8 +741,9 @@ func LarkCLIDynamicFlagsUnsafe(flags []string) bool {
 }
 
 // flagValue follows pflag's last-value semantics, including --name=value. A value flag consumes
-// its next argument even when that argument starts with a dash; -- ends flag parsing.
-func flagValue(flags []string, name string) string {
+// its next argument even when that argument starts with a dash; -- ends flag parsing. switches are flags that take
+// no value in the command at hand, though some other lark-cli command gives them one.
+func flagValue(flags []string, name string, switches ...string) string {
 	value := ""
 	for i := 0; i < len(flags); i++ {
 		f := flags[i]
@@ -747,8 +755,11 @@ func flagValue(flags []string, name string) string {
 		}
 		key, val, inline := strings.Cut(f, "=")
 		if !inline {
-			if LarkCLIUnambiguousBoolFlag(key) {
+			if LarkCLIUnambiguousBoolFlag(key) || slices.Contains(switches, key) {
 				continue
+			}
+			if len(f) > 2 && f[1] != '-' && LarkCLIUnambiguousValueFlag(f[:2]) {
+				continue // a known short value flag with its value attached (-q.); an unknown one may still take the next token
 			}
 			if key != name {
 				if i+1 >= len(flags) {
