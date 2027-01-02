@@ -4794,8 +4794,90 @@ static void check_meeting_capabilities(const char *fixtures, const char *manifes
     jfree(manifest);
 }
 
+static void check_snapshot_limits(Projection project, const char *kind, const JValue *request) {
+    check_display_errors(project, kind);
+    PersonaCoreBytes bad = project(NULL, 1);
+    if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted a null pointer");
+    persona_core_bytes_free(bad);
+    const size_t limit = 512 * 1024;
+    Buffer input = {0};
+    write_json(&input, request, 0);
+    while (!input.failed && input.length <= limit) buf_str(&input, "                ");
+    if (input.failed) {
+        fail(kind, "limit", "cannot build padded request");
+    } else {
+        PersonaCoreBytes ok = project((const uint8_t *)input.data, limit);
+        if (!ok.data || !ok.length || ok.capacity < ok.length) fail(kind, "limit", "refused at limit");
+        persona_core_bytes_free(ok);
+        bad = project((const uint8_t *)input.data, limit + 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "limit", "accepted over limit");
+        persona_core_bytes_free(bad);
+    }
+    buf_free(&input);
+}
+
+static void check_alignment_highlights_push(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"speakers_align", "speakers-align/cases.json", 23, persona_core_project_speakers_align},
+        {"agent_highlights", "agent-highlights/ranking.json", 4, persona_core_project_agent_highlights},
+        {"todo_push", "todo-push/todo_decide_push.json", 8, persona_core_project_todo_push},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3 || !jget(manifest, "speakers_align") ||
+        !jget(manifest, "agent_highlights") || !jget(manifest, "todo_push")) {
+        fail("alignment_highlights_push", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *rows = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail(kind, "manifest", "wrong version or reordered cases");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", rows, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = NULL;
+            if (project == persona_core_project_speakers_align) {
+                request = jnew(J_OBJECT);
+                if (!jset(request, "operation", jclone(jget(row, "kind"))) || !jset(request, "input", jclone(input)))
+                    fail(kind, name, "cannot construct tagged request");
+                input = request;
+            }
+            if (!i) check_snapshot_limits(project, kind, input);
+            JValue *actual = project_case(project, input);
+            if (!projection_close(actual, want)) fail(kind, name, "complete result differs");
+            else ++matched;
+            JValue *wrong = jclone(want);
+            if (!jset(wrong, "unexpected", jbool_value(1)) || projection_close(actual, wrong))
+                fail(kind, name, "changed expectation not detected");
+            jfree(wrong);
+            jfree(actual);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail(kind, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; verified input limits and manifest order\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 32) {
+    if (argc != 33) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4807,7 +4889,8 @@ int main(int argc, char **argv) {
                         "<session, provider and Inbox sources manifest> <chat projections manifest> "
                         "<due, decay and scroll manifest> <approval and frame manifest> "
                         "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
-                        "<meeting and capability manifest>\n");
+                        "<meeting and capability manifest> "
+                        "<alignment, highlights and push manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4844,6 +4927,7 @@ int main(int argc, char **argv) {
         "approval/ios_current.json", "approval/unified.json", "screen-link/messages.json", "screen-video/messages.json",
         "todo-writes/outcomes.json", "comments/cases.json", "map-tiles/descriptors.json", "map-tiles/gcj02.json",
         "meeting-echo/cases.json", "meeting-transcription-problems/cases.json", "capability-matrix/cases.json",
+        "speakers-align/cases.json", "agent-highlights/ranking.json", "todo-push/todo_decide_push.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -4894,6 +4978,7 @@ int main(int argc, char **argv) {
     check_todo_comments_map(argv[29]);
     check_screen_tiers(argv[1], argv[30]);
     check_meeting_capabilities(argv[1], argv[31]);
+    check_alignment_highlights_push(argv[1], argv[32]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

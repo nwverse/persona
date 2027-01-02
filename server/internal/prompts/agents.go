@@ -540,11 +540,10 @@ func RenderTaskHandoff(h TaskHandoff) string { return render("agents/task_handof
 
 type SlimTaskHandoff struct {
 	TaskHandoff
-	HasTodo       bool
-	UnderLeader   bool
-	Continues     string
-	Investigation bool
-	PlanFirst     bool
+	HasTodo     bool
+	UnderLeader bool
+	Continues   string
+	PlanFirst   bool
 	// DeliveryPRHint enables the delivery_pr sentence for implementation work. It is false for
 	// read-only, research/coordinate and acceptance/review assignments, which must not name a PR
 	// under test or reference as their delivery. The sentence itself limits the URL to this task's

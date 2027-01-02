@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
-	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -198,9 +197,6 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		}
 		a.ForBriefing = w.ask.ForBriefing
 		a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
-		if hasFindingDropOption(a.Options) {
-			a.Options, a.Question = decisionformat.NoteFindingDrops(l, a.Options, a.Question)
-		}
 		if w.ask.Answer == nil {
 			a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
 				task, _ := s.book().Now(w.todo)
@@ -214,7 +210,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
+		takes := !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
 		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", w.ask.Blocked())
 	}
 	a.Risk = askRisk(&w.ask, agents)
@@ -226,7 +222,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 // CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptance.Ask, agents []todobook.TodoAgent) string {
-	if a.IsFindingDrop() || manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || a.HasFollowUps() || a.VisualEvidence.HasAny() {
+	if manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || a.HasFollowUps() || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe

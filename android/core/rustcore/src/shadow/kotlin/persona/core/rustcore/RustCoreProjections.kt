@@ -33,4 +33,7 @@ object RustCoreProjections {
     fun approvalPolicy(input: String): String = NativeBridge.projectApprovalPolicy(input)
     fun todoWrites(input: String): String = NativeBridge.projectTodoWrites(input)
     fun tokenCount(input: String): String = NativeBridge.projectTokenCount(input)
+    fun speakersAlign(input: String): String = NativeBridge.projectSpeakersAlign(input)
+    fun agentHighlights(input: String): String = NativeBridge.projectAgentHighlights(input)
+    fun todoPush(input: String): String = NativeBridge.projectTodoPush(input)
 }

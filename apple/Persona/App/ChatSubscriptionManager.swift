@@ -520,9 +520,9 @@ final class ChatSubscriptionManager {
               model.sessionLists.lists[key.group]?.paged == true,
               subscribers[key] != nil,
               let api = model.api(key.group),
-              model.socket(key.group)?.state == .connected,
-              ChildSessions.needsRead(parent: model.session(key), known: model.everyFoldedChild(key)) else { return }
+              model.socket(key.group)?.state == .connected else { return }
         if let hint, childIndex.checkpoint(key) == hint { return }
+        guard ChildSessions.needsRead(parent: model.session(key), known: model.everyFoldedChild(key)) else { return }
         await runChildRefresh(key, api: api, hint: hint, force: false, in: model)
     }
 
@@ -639,6 +639,7 @@ final class ChatSubscriptionManager {
         let first = subscribers[key, default: []].isEmpty
         subscribers[key, default: []].insert(owner)
         guard first else { return }
+        model.sessionLists.hurry(key.group) // its row may be one that a list read still waits for
         let store = chat(key, in: model)
         #if os(iOS)
         if UIDevice.current.userInterfaceIdiom == .phone { model.pendingSpeechBacklog.insert(key) }

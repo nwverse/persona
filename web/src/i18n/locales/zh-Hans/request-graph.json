@@ -5,6 +5,7 @@
   "state_planned": "待开始",
   "list_sep": "、",
   "waits_for": "等待 {names}",
+  "hidden_blocker": "另一项前置任务",
   "waits_start": "等待你点击「开始」",
   "no_agent": "暂未分配 Agent",
   "root_words": "你的原话",

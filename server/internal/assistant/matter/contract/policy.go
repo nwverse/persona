@@ -29,14 +29,6 @@ func (s InvariantState) CanAccept(c Continuation) bool {
 	return next == InvariantStateClosed() || next == InvariantStateOk()
 }
 
-// CanClose requires an explicit report and a disposition for every finding.
-func (f Findings) CanClose() bool {
-	if f.findings == 0 {
-		defect.Raise("contract.Findings.CanClose", "unknown report")
-	}
-	return f == FindingsOrdinary() || f == FindingsClean() || f == FindingsResolved()
-}
-
 // Allows checks a single wait. Only a date evidenced by the owner can extend it.
 func (w Wait) Allows(now, until instant.Instant) bool {
 	if w.wait == 0 {

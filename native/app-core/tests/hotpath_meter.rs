@@ -108,6 +108,7 @@ pub(super) fn bench(name: &str, n: usize, mut sample: impl FnMut(usize, &mut Met
     assert_eq!(meter.ns.len(), n);
     if std::env::var_os("PERSONA_BENCH_RAW").is_some() {
         println!("raw_ns,{name},{:?}", meter.ns);
+        println!("alloc,{name},{n},{},{}", meter.calls, meter.bytes);
     }
     meter.ns.sort_unstable();
     let mean = meter.ns.iter().sum::<u64>() as f64 / n as f64 / 1_000.0;

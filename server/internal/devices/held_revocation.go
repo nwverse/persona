@@ -3,7 +3,7 @@ package devices
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 )
 
 // heldCredentialRevoked records the event before doing store work so a concurrent delivery can see it.
@@ -31,10 +31,10 @@ func (d *Devices) heldFailRevoked(ctx context.Context) {
 		h.mu.Unlock()
 		return
 	}
-	var rows []db.HeldOperation
+	var rows []heldstore.HeldOperation
 	for _, machineRows := range h.rows {
 		for _, r := range machineRows {
-			if r.CredentialID != "" && h.revoked[r.CredentialID] && !r.taken() && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut {
+			if r.CredentialID != "" && h.revoked[r.CredentialID] && !r.taken() && !r.stale && r.State != heldstore.HeldSending && r.Failure != heldstore.HeldSignedOut {
 				r.busy = true
 				rows = append(rows, r.HeldOperation)
 			}
@@ -50,7 +50,7 @@ func (d *Devices) heldFailRevoked(ctx context.Context) {
 	st := d.heldStore()
 	changed := make(map[string]bool)
 	for _, row := range rows {
-		ok, err := st.SettleHeldOperation(sctx, row.Seq, row.State, db.HeldFailed, db.HeldSignedOut, "")
+		ok, err := st.SettleHeldOperation(sctx, row.Seq, row.State, heldstore.HeldFailed, heldstore.HeldSignedOut, "")
 		if err != nil {
 			d.logf("fail held message from a signed-out device: %v", err)
 		} else if !ok {
@@ -60,7 +60,7 @@ func (d *Devices) heldFailRevoked(ctx context.Context) {
 		if r := h.rowLocked(row.MachineID, row.Seq); r != nil {
 			r.busy = false
 			if ok {
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldSignedOut, ""
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldSignedOut, ""
 			}
 		}
 		h.mu.Unlock()

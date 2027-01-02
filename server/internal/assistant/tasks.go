@@ -204,7 +204,8 @@ type PlanTask struct {
 	Readonly              bool    `json:"readonly,omitempty"`
 	ReadonlyScopeChange   bool    `json:"readonly_scope_change,omitempty"` // Hub-owned owner approval gate for an explicit writable continuation.
 	ReadonlyOwnerApproved bool    `json:"-"`                               // Current owner decision or owner Start satisfies the gate; never tool input.
-	MultiIssueReport      bool    `json:"multi_issue_report,omitempty"`
+	// MultiIssueReport is a retired investigation gate parameter. Strict decoding still accepts the old key; it is ignored.
+	MultiIssueReport bool `json:"multi_issue_report,omitempty"`
 	// UserRequested: the user asked for this very task in the turn that planned it (#2559); with
 	// assistant.start_requested_tasks on it starts without the card's "Start".
 	UserRequested          bool `json:"user_requested,omitempty"`
@@ -1496,9 +1497,6 @@ func (s *Service) taskRoutes() {
 		if !fullRole(r) {
 			writeTypedNothing(w, http.StatusForbidden, "", errors.New("read-only role cannot send"))
 			return
-		}
-		if ownerFindingDropRequest(r) {
-			r = r.WithContext(withOwnerFindingDrop(r.Context()))
 		}
 		taskapp.RouteConversation(w, r, s.startEventWrite, s.routeVerificationFeedback, s.routeDecisionAnswer, s.routeToTask,
 			writeTypedNothing, writeRouteError, routeInDoubtKeys, answerInDoubtKeys, acceptance.ErrRoundOver, s.writeAskStale)

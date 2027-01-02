@@ -21,7 +21,8 @@ mod visible_text;
 
 #[cfg(feature = "agent-bots")]
 pub mod agent_bots;
-
+#[cfg(feature = "snapshot-replay")]
+pub mod agent_highlights;
 pub mod agent_names;
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
@@ -99,6 +100,8 @@ pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+#[cfg(feature = "snapshot-replay")]
+pub mod speakers_align;
 pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;
@@ -107,6 +110,8 @@ pub mod sync;
 pub mod task_index;
 pub mod time_rule;
 pub mod todo_counts;
+#[cfg(feature = "snapshot-replay")]
+pub mod todo_push;
 pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]

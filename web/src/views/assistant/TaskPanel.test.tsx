@@ -361,30 +361,6 @@ it("shows a can-wait decision whole in the side panel while a delivery waits on 
   expect(host.querySelector("aside [data-waiting-task]")).toBeNull();
 });
 
-it("displays finding drop scope on decision options with drops_findings in the side panel", async () => {
-  const decisionTask: Todo = {
-    ...task([]),
-    supervision: { state: "needs_user", supervisor: "example-conversation" },
-    ask: {
-      asked_at: at, outcome: "decide", verdict: "Choose scope", question: "Which findings should be resolved?",
-      recommend: "Fix all", options: [
-        { label: "Fix all", leads_to: "Keeps every finding in scope" },
-        {
-          label: "Ship now",
-          leads_to: "Proceeds without the remaining items",
-          drops_findings: ["finding-auth-gap", "finding-retry-leak"],
-        },
-      ],
-    },
-  };
-  await open({ kind: "task", todo: decisionTask.id }, decisionTask, []);
-  await expect.poll(() => host.querySelector("aside [data-finding-drop-scope]")?.textContent, { timeout: 5_000 }).toContain("finding-auth-gap");
-  const scope = host.querySelector("aside [data-finding-drop-scope]")!;
-  expect(scope.textContent).toContain(t("assistant-decisionrow.findings_to_drop"));
-  expect(scope.textContent).toContain("finding-auth-gap");
-  expect(scope.textContent).toContain("finding-retry-leak");
-});
-
 it("keeps TodoAskLine for non-decision asks in the side panel", async () => {
   const doneAskTask: Todo = {
     ...task([]),
@@ -966,9 +942,6 @@ describe("collaboration-role pipeline upgrade (Labs)", () => {
 describe("close guard in task panel details footer", () => {
   it.each([
     ["outside_decision_pending", "assistant-taskpanel.close_guard_outside_decision"],
-    ["investigation_review_required", "assistant-taskpanel.close_guard_investigation_review"],
-    ["investigation_findings_open", "assistant-taskpanel.close_guard_investigation_findings"],
-    ["investigation_handoff_open", "assistant-taskpanel.close_guard_investigation_handoff"],
     ["future_server_guard", "assistant-taskpanel.close_guard_generic"],
   ] as const)("hides the Done button and renders the blocker reason for %s", async (code, key) => {
     const todo: Todo = {
@@ -983,6 +956,22 @@ describe("close guard in task panel details footer", () => {
     expect(buttons).not.toContain(t("todos.complete"));
     expect(details()?.querySelector(`a[href="${href({ name: "todos", id: todo.id, manager: todo.manager })}"]`)?.textContent?.trim()).toBe(t("assistant-taskpanel.open_todo"));
   });
+
+  it.each(["investigation_review_required", "investigation_findings_open", "investigation_handoff_open"])(
+    "ignores the removed investigation guard code %s sent by an older hub",
+    async (code) => {
+      const todo: Todo = {
+        ...task([]),
+        view: { phase: "todo", section: "todo", reason: "rest", rank: 0, close_guard: { code } },
+      };
+      await open({ kind: "task", todo: todo.id }, todo, []);
+      const details = () => host.querySelector('[data-testid="task-panel-details"]');
+      await expect.poll(() => details(), { timeout: 5_000 }).not.toBeNull();
+      expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')).toBeNull();
+      const done = [...details()!.querySelectorAll("button")].find((button) => button.textContent?.trim() === t("todos.complete"));
+      expect(done).toBeDefined();
+    },
+  );
 
   it("keeps the Done button when close_guard is absent (including N-1 hubs)", async () => {
     const todo: Todo = {
@@ -1007,7 +996,7 @@ describe("close guard in task panel details footer", () => {
       phase: "todo",
       updated_at: at,
       created_at: at,
-      close_guard: { code: "investigation_handoff_open" as const },
+      close_guard: { code: "outside_decision_pending" as const },
     };
     const coreListHeaders = {
       "Content-Type": "application/json",
@@ -1042,8 +1031,8 @@ describe("close guard in task panel details footer", () => {
     });
     const details = () => host.querySelector('[data-testid="task-panel-details"]');
     await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.textContent, { timeout: 5_000 })
-      .toContain(t("assistant-taskpanel.close_guard_investigation_handoff"));
-    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("investigation_handoff_open");
+      .toContain(t("assistant-taskpanel.close_guard_outside_decision"));
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("outside_decision_pending");
     const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
     expect(buttons).not.toContain(t("todos.complete"));
   });
@@ -1060,7 +1049,7 @@ describe("close guard in task panel details footer", () => {
       phase: "todo",
       updated_at: at,
       created_at: at,
-      ...(guarded ? { close_guard: { code: "investigation_handoff_open" as const } } : {}),
+      ...(guarded ? { close_guard: { code: "outside_decision_pending" as const } } : {}),
     });
     const coreListHeaders = {
       "Content-Type": "application/json",
@@ -1097,7 +1086,7 @@ describe("close guard in task panel details footer", () => {
     });
     const details = () => host.querySelector('[data-testid="task-panel-details"]');
     await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code"), { timeout: 5_000 })
-      .toBe("investigation_handoff_open");
+      .toBe("outside_decision_pending");
 
     // Parent reassigns the handoff: receiver updated_at is unchanged, authoritative list omits close_guard, detail refresh fails.
     guarded = false;
@@ -1123,7 +1112,7 @@ describe("close guard in task panel details footer", () => {
       updated_at: at,
       created_at: at,
     };
-    const detailTask = { ...oldHubSummary, close_guard: { code: "investigation_handoff_open" as const } };
+    const detailTask = { ...oldHubSummary, close_guard: { code: "outside_decision_pending" as const } };
     const oldHubHeaders = {
       "Content-Type": "application/json",
       "X-Persona-Tasks-Owner-Rows": "1",
@@ -1158,13 +1147,13 @@ describe("close guard in task panel details footer", () => {
     });
     const details = () => host.querySelector('[data-testid="task-panel-details"]');
     await expect.poll(() => details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code"), { timeout: 5_000 })
-      .toBe("investigation_handoff_open");
+      .toBe("outside_decision_pending");
 
     failDetail = true;
     await act(async () => { await refreshTodos(); });
     for (let i = 0; i < 4; i++) await settle();
 
-    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("investigation_handoff_open");
+    expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("outside_decision_pending");
     const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
     expect(buttons).not.toContain(t("todos.complete"));
   });

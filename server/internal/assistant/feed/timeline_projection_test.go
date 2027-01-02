@@ -197,9 +197,9 @@ func TestTimelineEvidenceKinds(t *testing.T) {
 			wantClass: timelinewire.TimelineEntryClassInboxAutoForward, wantElig: timelinewire.TimelineEligibilityMovable,
 		},
 		{
-			name: "confirmed forward without card fails closed", item: card("forward", feedRouted, "todo", at,
+			name: "confirmed forward without card stays movable", item: card("forward", feedRouted, "todo", at,
 				map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "forwarded"}),
-			wantClass: timelinewire.TimelineEntryClassInboxAutoForward, wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnknown,
+			wantClass: timelinewire.TimelineEntryClassInboxAutoForward, wantElig: timelinewire.TimelineEligibilityMovable,
 		},
 		{
 			name: "failed forward", item: card("forward", feedRouted, "todo", at,
@@ -420,6 +420,108 @@ func TestTimelineAssistantRoutedSupervisionClassification(t *testing.T) {
 			if got.ClassID != tc.wantClass || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
 				t.Fatalf("got %q/%q/%q, want %q/%q/%q",
 					got.ClassID, got.Eligibility, got.LockReason, tc.wantClass, tc.wantElig, tc.wantLock)
+			}
+		})
+	}
+}
+
+func TestTimelineInboxAutoForwardClassification(t *testing.T) {
+	at := time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)
+	noPlans := map[string]timelineTestPlan{}
+	activeOwnerCard := []assistantwire.TaskCard{{TodoID: "todo-1", State: "working", Audience: assistantwire.TaskAudienceHuman, OwnerRequested: true}}
+
+	tests := []struct {
+		name     string
+		item     assistantwire.FeedItem
+		cards    []assistantwire.TaskCard
+		wantElig timelinewire.TimelineEligibility
+		wantLock timelinewire.TimelineLockReason
+	}{
+		{
+			name:     "forwarded on active owner-requested human task is movable",
+			item:     card("fwd-ok", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-1", "todo_forward_status": "forwarded", "text": "Inbox auto-forward (forwarded): PR #1 from Alice (in-1)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "queued on active owner-requested human task is movable",
+			item:     card("fwd-q", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-2", "todo_forward_status": "queued", "text": "Inbox auto-forward (queued): PR #1 from Alice (in-2)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "resumed on active owner-requested human task is movable",
+			item:     card("fwd-r", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-3", "todo_forward_status": "resumed", "text": "Inbox auto-forward (resumed): PR #1 from Alice (in-3)"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "legacy text-only queued forward is movable",
+			item:     card("fwd-legacy-text", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "text": "Inbox auto-forward (queued): PR #1 from Alice"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityMovable,
+		},
+		{
+			name:     "failed stays locked failure_or_alert",
+			item:     card("fwd-fail", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-4", "todo_forward_status": "failed"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonFailureOrAlert,
+		},
+		{
+			name:     "fallback stays locked unconfirmed",
+			item:     card("fwd-fb", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-5", "todo_forward_status": "fallback"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "uncertain stays locked unconfirmed",
+			item:     card("fwd-unc", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-6", "todo_forward_status": "uncertain"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "empty status with inbox_item stays locked unconfirmed",
+			item:     card("fwd-empty", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-7", "todo_forward_status": ""}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnconfirmed,
+		},
+		{
+			name:     "unknown status stays locked unknown",
+			item:     card("fwd-unk", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-8", "todo_forward_status": "future_state"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonUnknown,
+		},
+		{
+			name:     "confirmed forward with owner_quoted body stays locked owner_content",
+			item:     card("fwd-owner", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-9", "todo_forward_status": "forwarded", "owner_quoted": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+		{
+			name:     "confirmed forward with interrupted body stays locked failure_or_alert",
+			item:     card("fwd-int", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-10", "todo_forward_status": "forwarded", "interrupted": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonFailureOrAlert,
+		},
+		{
+			name:     "confirmed forward with still_running body stays locked pending",
+			item:     card("fwd-run", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-11", "todo_forward_status": "queued", "still_running": true}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonPending,
+		},
+		{
+			name:     "confirmed forward with relay answer stays locked owner_content",
+			item:     card("fwd-relay-ans", feedRouted, "todo-1", at, map[string]any{"from": "assistant", "inbox_item": "in-12", "todo_forward_status": "forwarded", "relay": "answer"}),
+			cards:    activeOwnerCard,
+			wantElig: timelinewire.TimelineEligibilityLockedOutside, wantLock: timelinewire.TimelineLockReasonOwnerContent,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := timelineProject(t, tc.item, noPlans, tc.cards)
+			if got.ClassID != timelinewire.TimelineEntryClassInboxAutoForward || got.Eligibility != tc.wantElig || got.LockReason != tc.wantLock {
+				t.Fatalf("got %q/%q/%q, want %q/%q/%q",
+					got.ClassID, got.Eligibility, got.LockReason, timelinewire.TimelineEntryClassInboxAutoForward, tc.wantElig, tc.wantLock)
 			}
 		})
 	}

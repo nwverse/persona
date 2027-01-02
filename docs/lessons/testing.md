@@ -866,6 +866,14 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Exercise the generated Node-API callbacks without changing device registration (#53152)
+
+A host helper checks computation but not the addon's argument conversion. In a Linux link of the OHOS binding,
+the constructor passes a registration descriptor and name that live only until it returns. Node can use them
+later, crashing before it reaches any projection. In the isolated Linux test link, retain both until exit and
+forward the original descriptor's callback to Node's registration API. Never ship the host wrapper or count
+this pass as a device run. See `native/app-core/tests/snapshot_napi.sh`.
+
 ## Keep map source settings distinct from client hints (#52982)
 
 `max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
