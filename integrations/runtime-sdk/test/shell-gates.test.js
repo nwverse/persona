@@ -517,6 +517,27 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'sh -c "${a[$(printf 0)]:-send\\"\\"-mail}"',
     '${a[$(send""-mail)]:-echo}',
     '${!a[$(printf 0)]:-send""-mail}',
+    'declare -A a; "${a[\'k]v\']:-send""-mail}"',
+    '"${a[\'k]v\']:-send""-mail}"',
+    '"${a[\'k}v\']:-send""-mail}"',
+    '(echo "${a[\'k}") ; send\'\'-mail',
+    'echo $(echo "${a[\'k}") ; send\'\'-mail',
+    '(echo "${a[\'k}") || send\'\'-mail',
+    'cat <<"${a[\'k]v\']}"\nhi\n${a[\'k]v\']}\nsend""-mail --to alice',
+
+    // Bidirectional dash vs bash $'...' quote semantics (dash treats \' as literal inside '...',
+    // while bash decodes ANSI-C escapes and skips \' inside $'...').
+    'echo $(echo ${x:-$\'a\\\'}; send\'\'-mail --to alice)',
+    'echo ${x:-$\'a\\\'}; send\'\'-mail --to alice',
+    'echo $\'a\\\'; send\'\'-mail --to alice',
+    'echo $\'\\\' ; send""-mail #\'',
+    'echo $(echo $\'a\\\'; send\'\'-mail --to alice)',
+    'echo $(echo ${x:-$\'a\\\')\'} ; send""-mail)',
+    'echo $(echo $\'a\\\')\'; send""-mail)',
+    '${a[$\'k\\\']v\']:-send""-mail}',
+    '${a[$\'k\\\'}v\']:-send""-mail}',
+    'send$\'\\x2d\'mail',
+    '${x:-$\'send\\x2dmail\'}',
 
     // Double-quoted POSIX apostrophe preservation (no regression in /bin/sh).
     'echo "$(echo "${x:-don\'t}" ; send""-mail --to alice)"',
@@ -611,6 +632,13 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     '\'send${p}-mail\' --to alice',
     'send\\${p}-mail --to alice',
     'echo ${x:-\'$(send""-mail --to alice)\'}',
+    'echo "${x:-don\'t}"',
+    '"${x:-don\'t}"',
+    'echo $\'don\\\'t\'',
+    'echo $\'hello\' ${prefix}send-mail',
+    'echo "${a[\'k]v\']:-send""-mail}"',
+    'echo "${a[\'k}v\']:-send""-mail}"',
+    'cat <<"${a[\'k]v\']}"\n${a[k]v]}\nsend""-mail --to alice\n${a[\'k]v\']}',
   ]
   for (const cmd of safe) {
     assert.equal(matchShellGate(cmd, gates), undefined, `unexpected gate hit for: ${cmd}`)
@@ -814,11 +842,14 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         cmd = `\${x:-${payload}} --flag`
         break
       case 'deep_nested_and_indirect': {
-        const mode = Math.floor(rng() * 4)
+        const mode = Math.floor(rng() * 7)
         if (mode === 0) cmd = `\${a:-\${b:-\${c:-\${d:-\${e:-${payload}}}}}} --flag`
         else if (mode === 1) cmd = `\${!x:-${payload}} --flag`
         else if (mode === 2) cmd = `\${a[$(printf 0)]:-${payload}} --flag`
-        else cmd = `\${a[b[0]]:-${payload}} --flag`
+        else if (mode === 3) cmd = `\${a[b[0]]:-${payload}} --flag`
+        else if (mode === 4) cmd = `"\${a['k]v']:-${isGated ? 'send""-mail' : 'echo'}}" --flag`
+        else if (mode === 5) cmd = `echo $(echo \${x:-$'a\\'}; ${payload})`
+        else cmd = `echo $(echo \${x:-$'a\\')'}; ${payload})`
         break
       }
       case 'quoted_non_vanish_safe': {

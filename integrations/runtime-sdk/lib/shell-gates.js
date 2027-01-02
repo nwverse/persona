@@ -300,15 +300,17 @@ function readCommandSub(command, start, delimMode = 'posix', delimState = null) 
     if (ch === '$') {
       const next = skipLineCont(command, i + 1)
       if (command[next] === "'") {
+        if (delimMode === 'posix') {
+          if (delimState) delimState.ambiguous = true
+          hasWord = true
+          appendWord('$')
+          i = next
+          continue
+        }
         hasWord = true
         wordQuoted = true
         const ansi = readAnsiC(command, next + 1)
-        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
-        const rawSq = command.slice(next + 1, rawEnd)
-        word += ansi.text
-        wordUnq += `$${rawSq}`
-        wordBash += ansi.text
-        wordBashUnq += ansi.text
+        appendWord(ansi.text)
         i = ansi.end
         continue
       }
@@ -473,25 +475,37 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
       i += 2
       continue
     }
-    if (!inDoubleQuotes && ch === "'") {
-      text += "'"
-      bashText += "'"
-      i++
-      let sq = ''
-      while (i < n && command[i] !== "'") sq += command[i++]
-      text += sq
-      unquotedText += sq
-      bashText += sq
-      bashUnqText += sq
-      if (i < n) {
+    if (ch === "'") {
+      if (inDoubleQuotes && bracketDepth > 0 && delimMode === 'posix') {
+        if (delimState) delimState.ambiguous = true
+      } else if (!inDoubleQuotes || (bracketDepth > 0 && delimMode === 'bash')) {
         text += "'"
         bashText += "'"
+        if (inDoubleQuotes) {
+          unquotedText += "'"
+          bashUnqText += "'"
+        }
         i++
+        let sq = ''
+        while (i < n && command[i] !== "'") sq += command[i++]
+        text += sq
+        unquotedText += sq
+        bashText += sq
+        bashUnqText += sq
+        if (i < n) {
+          text += "'"
+          bashText += "'"
+          if (inDoubleQuotes) {
+            unquotedText += "'"
+            bashUnqText += "'"
+          }
+          i++
+        }
+        if (opActive) opExp.addText(sq, true)
+        else if (bracketDepth > 0) header += 'x'
+        else headerDead = true
+        continue
       }
-      if (opActive) opExp.addText(sq, true)
-      else if (bracketDepth > 0) header += 'x'
-      else headerDead = true
-      continue
     }
     if (ch === '"') {
       const dq = readDoubleQuoted(command, i + 1, embedded, delimMode, delimState)
@@ -554,11 +568,21 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         continue
       }
       if (!inDoubleQuotes && command[next] === "'") {
+        if (delimMode === 'posix') {
+          if (delimState) delimState.ambiguous = true
+          text += '$'
+          unquotedText += '$'
+          bashText += '$'
+          bashUnqText += '$'
+          if (opActive) opExp.addText('$', true)
+          else if (bracketDepth > 0) header += 'x'
+          else headerDead = true
+          i = next
+          continue
+        }
         const ansi = readAnsiC(command, next + 1)
-        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
-        const rawSq = command.slice(next + 1, rawEnd)
         text += `$'${ansi.text}'`
-        unquotedText += `$${rawSq}`
+        unquotedText += `'${ansi.text}'`
         bashText += `'${ansi.text}'`
         bashUnqText += ansi.text
         if (opActive) opExp.addText(ansi.text, true)
@@ -969,18 +993,19 @@ function tokenizeShell(command, delimMode = 'posix', delimState = null) {
         continue
       }
       if (command[next] === "'") {
+        if (delimMode === 'posix') {
+          if (delimState) delimState.ambiguous = true
+          hasToken = true
+          paramOnly = false
+          appendLiteral('$')
+          i = next
+          continue
+        }
         hasToken = true
         quoted = true
         paramOnly = false
         const ansi = readAnsiC(command, next + 1)
-        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
-        const rawSq = command.slice(next + 1, rawEnd)
-        cur += ansi.text
-        curUnq += `$${rawSq}`
-        curBash += ansi.text
-        curBashUnq += ansi.text
-        emptyCur += ansi.text
-        opExp.addText(ansi.text, true)
+        appendLiteral(ansi.text)
         i = ansi.end
         continue
       }
