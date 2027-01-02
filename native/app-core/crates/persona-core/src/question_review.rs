@@ -130,7 +130,7 @@ impl Click {
             Button::Advance => Action::Advance,
             Button::Submit | Button::ConfirmReview => Action::Submit,
         };
-        let questions = card
+        let questions: Vec<_> = card
             .questions
             .into_iter()
             .map(|prompt| {
@@ -142,6 +142,16 @@ impl Click {
                 }
             })
             .collect();
+        // The synchronous answer builder mirrors Swift's optional string. A
+        // stale set of picks can yield Some("") there, but an empty answer is
+        // not valid on the wire. Reject it before paging as well as on send.
+        if action != Action::PickOption
+            && questions
+                .iter()
+                .any(|q| answer::answer(q, &op.picks, &op.other).is_some_and(|value| value.is_empty()))
+        {
+            return None;
+        }
         let next = answer::project(&answer::Input {
             interaction: answer::Interaction {
                 kind: card.kind,

@@ -14,6 +14,7 @@ use identity::Remote;
 #[serde(rename_all = "snake_case")]
 enum Operation {
     Identity,
+    DraftIdentity,
     Links,
     Draft,
     Alias,
@@ -155,9 +156,14 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "task_repositories: invalid input";
     let (operation, input) = replay_request(json).ok_or(INVALID)?;
     match operation {
-        Operation::Identity => {
+        Operation::Identity | Operation::DraftIdentity => {
             let address: Address = record(input).ok_or(INVALID)?;
-            serde_json::to_string(&Remote::parse(&address.repository_url, &address.provider).map(|r| r.root))
+            let remote = if matches!(operation, Operation::DraftIdentity) {
+                Remote::web(&address.repository_url, &address.provider)
+            } else {
+                Remote::parse(&address.repository_url, &address.provider)
+            };
+            serde_json::to_string(&remote.map(|r| r.root))
         }
         Operation::Links | Operation::Draft => {
             let request: links::Batch = record(input).ok_or(INVALID)?;

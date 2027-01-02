@@ -1424,7 +1424,8 @@ methods. The [manifest](tests/task_review_manifest.json) pins names and order. A
 512 KiB of UTF-8 returns empty C bytes, an empty JNI string or a NAPI error. Optional ArkTS hooks fall back to
 the caller's TypeScript reader once on absence, an exception or a rejected decode. No production page uses them.
 
-- `task_repositories` takes `{operation, input}`. `identity` reads `{provider, repository_url}`. `links` adds
+- `task_repositories` takes `{operation, input}`. `identity` reads `{provider, repository_url}`. `draft_identity`
+  follows the Web parser for built-in hosts; generic and custom Web identities come from the catalogue. `links` adds
   `links` and optional `saved` links of that same repository. Return `{valid: true, links}` or `{valid: false, error}`
   atomically. Keep decimal numbers as strings. Never reconstruct a custom address from a number. `draft` previews
   Web edits, including pending custom URLs and browser path normalization for generic Git links only; a draft
@@ -1436,8 +1437,9 @@ the caller's TypeScript reader once on absence, an exception or a rejected decod
   Only the manager can bind a task or freeze an operation; these checks cannot authorize or perform a checkout.
 - `question_review` takes the `ios_current` fixture input. Set `steps_enabled: false` to model a host without steps.
   A click reports `allowed`, `reviewing`, `resolution` (null means no send), `next_page` on navigation or review
-  entry/exit, and the two draft maps on an accepted pick. The host schedules the single-choice page change. A
-  stale, incomplete review cannot send partial answers. The synchronous `answer` projection is unchanged.
+  entry/exit, and the two draft maps on an accepted pick. On single-choice picks, `next_page` is the target after
+  the host's cancellable delay, not an immediate page change. A stale pick with no matching option cannot stand
+  in for a required answer. An incomplete review cannot send partial answers. The synchronous `answer` projection is unchanged.
 - `runtime_policy_rotation` takes `running` and `sending` pairs of `{policy, style}`, `caps`, `assistant` and
   `carries_policy`. Compare the joined texts, not individual fields. `rotates` means a fresh native session with
   the full context, only on a rotating assistant carrying the layer on this input. An absent layer differs from

@@ -45,19 +45,25 @@ pub(super) struct Batch {
     saved: Vec<Record<Saved>>,
 }
 
-#[derive(Default, Deserialize)]
+// Missing fields and explicitly empty strings differ in a Web draft. Do not
+// let null impersonate an omitted URL or an absent read-only canonical field.
+fn supplied<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Edit {
-    #[serde(default)]
-    url: String,
+    #[serde(default, deserialize_with = "supplied")]
+    url: Option<String>,
     #[serde(default)]
     kind: String,
     #[serde(default)]
     number: String,
-    #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default, deserialize_with = "word")]
     role: Role,
+    #[serde(default, deserialize_with = "supplied")]
     canonical_url: Option<String>,
 }
 
@@ -126,30 +132,6 @@ fn under(root: &Root, url: &str) -> bool {
             .is_some_and(|rest| plain_path(rest.strip_suffix('/').unwrap_or(rest), 20))
 }
 
-// net/url sets RawPath only when the supplied spelling differs from the
-// default escape of the decoded path. An escaped digit fails ownership, but
-// a canonical escape for a space reaches (and fails) the decimal check.
-fn default_path(raw: &str) -> bool {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~$&+,/:;=@".contains(&b);
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let (Some(hi), Some(lo)) = (bytes.next(), bytes.next()) else {
-                return false;
-            };
-            let (Some(a), Some(b)) = ((hi as char).to_digit(16), (lo as char).to_digit(16)) else {
-                return false;
-            };
-            if hi.is_ascii_lowercase() || lo.is_ascii_lowercase() || plain((16 * a + b) as u8) {
-                return false;
-            }
-        } else if !plain(b) {
-            return false;
-        }
-    }
-    true
-}
-
 // Web's generic forge preview uses URL.pathname, unlike both the built-in
 // draft parsers and the manager. Never apply this to a saved/commit check.
 fn generic_preview(root: &Root, url: &str) -> Result<Saved, Problem> {
@@ -157,13 +139,10 @@ fn generic_preview(root: &Root, url: &str) -> Result<Saved, Problem> {
     if url.contains(['?', '#']) {
         return Err(Mismatch);
     }
-    let (origin, path) = url
-        .split_once("://")
-        .and_then(|(scheme, rest)| {
-            let (authority, path) = rest.split_once('/')?;
-            Some((format!("{scheme}://{authority}"), path))
-        })
-        .ok_or(Mismatch)?;
+    let url = url.replace(['\t', '\r', '\n'], "").replace('\\', "/");
+    let (scheme, address) = url.split_once(':').ok_or(Mismatch)?;
+    let (authority, path) = address.trim_start_matches('/').split_once('/').ok_or(Mismatch)?;
+    let origin = format!("{scheme}://{authority}");
     let mut parts = Vec::new();
     let path = path.to_ascii_lowercase();
     for part in path.split(['/', '\\']) {
@@ -191,7 +170,7 @@ fn from_url(root: &Root, forge: Forge, url: &str) -> Result<Saved, Problem> {
         return Err(Mismatch);
     }
     let remote = Remote::parse(url, &root.provider).ok_or(Mismatch)?;
-    if remote.ssh || remote.root != *root || !default_path(remote.raw_path) {
+    if remote.ssh || remote.root != *root || !remote.default_path {
         return Err(Mismatch);
     }
     let path = remote.raw_path.to_ascii_lowercase();
@@ -221,10 +200,11 @@ impl Saved {
         }
     }
 
-    fn belongs_to(&self, root: &Root, forge: Forge) -> bool {
+    // Web validates a stored response (including its untrimmed title) only
+    // when that row is actually used. Unknown roles do not grant anything.
+    fn valid_view(&self, root: &Root, forge: Forge) -> bool {
         self.kind != Kind::Unknown
             && number_ok(&self.number)
-            && self.role != Role::Unknown
             && title_ok(&self.title)
             && self.title.trim_matches(web_whitespace) == self.title
             && if forge == Forge::Custom {
@@ -238,17 +218,60 @@ impl Saved {
     }
 }
 
+impl Saved {
+    fn resolve(&self, root: &Root, forge: Forge, draft: bool, replacement: &str) -> Result<Self, Problem> {
+        if draft {
+            return self.valid_view(root, forge).then(|| self.clone()).ok_or(Mismatch);
+        }
+        if forge == Forge::Custom {
+            if self.kind == Kind::Unknown || !number_ok(&self.number) || !under(root, &self.canonical_url) {
+                return Err(Mismatch);
+            }
+            let mut link = self.clone();
+            // providerLink discards an unusable provider title, not the link.
+            if !title_ok(&link.title) {
+                link.title.clear();
+            }
+            return Ok(link);
+        }
+        // genericResolvedLink re-parses the saved address instead of guessing
+        // which of several layouts a kind and number should use.
+        if self.canonical_url.is_empty() {
+            return Err(Mismatch);
+        }
+        if self.canonical_url.len() > 2048 {
+            return Err(Invalid);
+        }
+        let mut link = from_url(root, forge, &self.canonical_url)?;
+        if link.kind != self.kind || link.number != self.number {
+            return Err(Mismatch);
+        }
+        if replacement.is_empty() {
+            let title = self.title.trim();
+            if !title_ok(title) {
+                return Err(Invalid);
+            }
+            link.title = title.to_owned();
+        }
+        Ok(link)
+    }
+}
+
 impl Edit {
     fn normalize(&self, root: &Root, forge: Forge, saved: &[Record<Saved>], draft: bool) -> Result<Preview, Problem> {
+        let url = self.url.as_deref().unwrap_or_default();
+        let title = self.title.as_deref().unwrap_or_default();
         let (url, mut title) = if draft {
-            (
-                self.url.trim_matches(web_whitespace),
-                self.title.trim_matches(web_whitespace),
-            )
+            (url.trim_matches(web_whitespace), title.trim_matches(web_whitespace))
         } else {
-            (self.url.as_str(), self.title.trim())
+            (url, title.trim())
         };
-        if forge == Forge::Reference || (!draft && self.role == Role::Unknown) || url.len() > 2048 {
+        // canonical_url is a saved Web response field, never a manager write field.
+        if forge == Forge::Reference
+            || !draft && (self.role == Role::Unknown || self.canonical_url.is_some())
+            || url.len() > 2048
+            || draft && self.url.is_some() && url.is_empty()
+        {
             return Err(Invalid);
         }
         if !title_ok(title) {
@@ -258,7 +281,9 @@ impl Edit {
             title = "";
         }
         let mut link = if !url.is_empty() {
-            if !self.kind.is_empty() || !self.number.is_empty() || self.canonical_url.is_some() {
+            // The Web view selects a pasted address by presence. The manager
+            // instead rejects an address mixed with structured identifiers.
+            if !draft && (!self.kind.is_empty() || !self.number.is_empty()) || self.canonical_url.is_some() {
                 return Err(Invalid);
             }
             if forge == Forge::Custom {
@@ -267,7 +292,7 @@ impl Edit {
                     return Err(Mismatch);
                 }
                 if let Some(found) = saved.iter().find(|s| s.canonical_url == url) {
-                    (**found).clone()
+                    found.resolve(root, forge, draft, title)?
                 } else if draft {
                     return Ok(Preview::Pending {
                         pending: true,
@@ -297,10 +322,10 @@ impl Edit {
                             kind,
                             number: self.number.clone(),
                             canonical_url: canonical.clone(),
-                            title: self.title.clone(),
+                            title: self.title.clone().unwrap_or_default(),
                             role: self.role,
                         };
-                        if !draft || !stored.belongs_to(root, forge) {
+                        if !stored.valid_view(root, forge) {
                             return Err(Mismatch);
                         }
                         stored
@@ -309,7 +334,7 @@ impl Edit {
                             .iter()
                             .find(|s| s.kind == kind && s.number == self.number)
                             .ok_or(Invalid)?;
-                        (**found).clone()
+                        found.resolve(root, forge, draft, title)?
                     }
                 }
                 _ => {
@@ -325,7 +350,7 @@ impl Edit {
         {
             return Err(Mismatch);
         }
-        if !title.is_empty() {
+        if !title.is_empty() || draft && self.title.is_some() {
             link.title = title.to_owned();
         }
         // cleanRepositoryDraft retains only known roles. The manager rejects an
@@ -345,9 +370,6 @@ fn normalize(
         return Err(Limit);
     }
     let forge = Forge::parse(&root.provider).ok_or(Invalid)?;
-    if !saved.iter().all(|link| link.belongs_to(root, forge)) {
-        return Err(Mismatch);
-    }
     let mut seen = BTreeSet::new();
     let mut rows = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -370,7 +392,12 @@ pub(super) fn validate(root: &Root, edits: &[Record<Edit>]) -> Result<(), Proble
 
 impl Batch {
     pub fn check(&self, draft: bool) -> Validation {
-        let result = Remote::parse(&self.repository_url, &self.provider)
+        let remote = if draft && matches!(self.provider.as_str(), "" | "github" | "gitlab") {
+            Remote::web(&self.repository_url, &self.provider)
+        } else {
+            Remote::parse(&self.repository_url, &self.provider)
+        };
+        let result = remote
             .ok_or(Invalid)
             .and_then(|r| normalize(&r.root, &self.links, &self.saved, draft));
         match result {

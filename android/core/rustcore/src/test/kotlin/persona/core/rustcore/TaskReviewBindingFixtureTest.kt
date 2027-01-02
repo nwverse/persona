@@ -77,7 +77,17 @@ class TaskReviewBindingFixtureTest {
         val refs = doc.getValue("refs").jsonArray
         assertEquals(5, refs.size)
         for (ref in refs) assertEquals(ref, repository("ref", ref))
-        fun path(layout: String, alias: String, count: Int) = repository("layout", buildJsonObject {
+        val entries = doc.getValue("catalog").jsonObject.getValue("repositories").jsonArray
+        assertEquals(2, entries.size)
+        for (entry in entries.map { it.jsonObject }) {
+            val address = buildJsonObject {
+                put("provider", entry.getValue("provider"))
+                put("repository_url", entry.getValue("canonical_url"))
+            }
+            val identity = entry.fields("provider", "instance_url", "path", "canonical_url")
+            for (op in listOf("identity", "draft_identity")) assertEquals(identity, repository(op, address))
+        }
+        fun path(layout: String, alias: String, count: Int, op: String = "layout") = repository(op, buildJsonObject {
             put("layout", JsonPrimitive(layout))
             put("alias", JsonPrimitive(alias))
             put("count", JsonPrimitive(count))
@@ -86,6 +96,8 @@ class TaskReviewBindingFixtureTest {
         assertEquals(JsonNull, path("root", "", 2))
         assertEquals(JsonPrimitive("web"), path("container", "web", 1))
         assertEquals(JsonNull, path("container", "", 1))
+        assertEquals(JsonNull, path("container", "web", 0))
+        assertEquals(JsonPrimitive("web"), path("container", "web", 0, "draft_layout"))
         val selection = buildJsonObject {
             put("manager", JsonPrimitive("assistant"))
             put("todo_id", JsonPrimitive("todo_example"))

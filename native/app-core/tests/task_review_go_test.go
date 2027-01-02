@@ -3,7 +3,9 @@
 package runtimeextras_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,7 +25,7 @@ type repositoryProbe struct {
 		repository.RequestedRef
 		Provider string                 `json:"provider"`
 		URL      string                 `json:"repository_url"`
-		Links    []repository.LinkInput `json:"links"`
+		Links    json.RawMessage        `json:"links"`
 		Saved    []repository.TaskLink  `json:"saved"`
 		Alias    string                 `json:"alias"`
 		Layout   repository.Layout      `json:"layout"`
@@ -67,16 +69,23 @@ func (p repositoryProbe) result(t *testing.T) any {
 		if err != nil {
 			return map[string]any{"valid": false, "error": "invalid"}
 		}
+		var edits []repository.LinkInput
+		if !repository.DecodeStrictBody(httptest.NewRecorder(), httptest.NewRequest("POST", "/", bytes.NewReader(in.Links)), &edits, 512<<10) {
+			return map[string]any{"valid": false, "error": "invalid"}
+		}
 		// The manager supplies previously resolved links; the probe never asks a provider.
-		for i, edit := range in.Links {
+		for i, edit := range edits {
+			byURL := edit.URL != "" && edit.Kind == "" && edit.Number == "" && repository.IsCustomProvider(root.Provider)
+			byNumber := edit.URL == "" && (edit.Kind == "issue" || edit.Kind == "pull_request") && edit.Number != "" &&
+				(root.Provider == repository.Generic || repository.IsCustomProvider(root.Provider))
 			for _, kept := range in.Saved {
-				if edit.URL == kept.CanonicalURL || edit.Kind == kept.Kind && edit.Number == kept.Number {
-					in.Links[i].Resolved = &repository.ResolvedLink{Source: repository.SourceSnapshot{Identity: root}, Link: kept}
+				if byURL && edit.URL == kept.CanonicalURL || byNumber && edit.Kind == kept.Kind && edit.Number == kept.Number {
+					edits[i].Resolved = &repository.ResolvedLink{Source: repository.SourceSnapshot{Identity: root}, Link: kept}
 					break
 				}
 			}
 		}
-		links, err := repository.NormalizeLinks(root, in.Links)
+		links, err := repository.NormalizeLinks(root, edits)
 		if err != nil {
 			if links != nil {
 				t.Fatal("partial link result")

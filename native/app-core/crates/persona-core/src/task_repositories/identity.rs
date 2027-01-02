@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deep_links::codec::unescape;
 use crate::hub_url::{split_authority, valid_escapes};
+use crate::projection_input::web_whitespace;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
 pub(super) struct Root {
@@ -123,16 +124,33 @@ fn port_is_valid(port: &str, minimum: u16) -> bool {
 
 const GITHUB_PAGES: &str = "tree blob raw blame commit commits pull pulls issues actions releases tags branches compare discussions wiki projects settings security network deployments packages graphs stargazers watchers forks";
 
+// Go unescapes to bytes, not Unicode. An arbitrary escaped octet on a discarded
+// subpage is allowed. Keep the byte-level traversal and RawPath checks even then.
+fn path_spelling(raw: &str) -> Option<bool> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~$&+,/:;=@".contains(&b);
+    let mut normal = true;
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let (hi, lo) = (bytes.next()?, bytes.next()?);
+            let byte = (16 * (hi as char).to_digit(16)? + (lo as char).to_digit(16)?) as u8;
+            normal &= !hi.is_ascii_lowercase() && !lo.is_ascii_lowercase() && !plain(byte);
+            decoded.push(byte);
+        } else {
+            normal &= plain(b);
+            decoded.push(b);
+        }
+    }
+    let unsafe_path = decoded
+        .split(|&b| b == b'/')
+        .any(|part| matches!(part, b"." | b"..") || part.iter().any(|b| matches!(b, b'\\' | 0 | b'\r' | b'\n')));
+    (!unsafe_path).then_some(normal)
+}
+
 // The first two providers have page boundaries. Namespaces on other hosts must
 // never be truncated to the last two components.
 fn repository_path(raw: &str, forge: Forge, ssh: bool, api: bool, known: bool) -> Option<String> {
-    let decoded = unescape(raw, false, true)?;
-    if decoded
-        .split('/')
-        .any(|p| matches!(p, "." | "..") || p.contains(['\\', '\0', '\r', '\n']))
-    {
-        return None;
-    }
     let path = raw.strip_suffix('/').unwrap_or(raw);
     let path = if api { path.strip_prefix("repos/")? } else { path };
     let mut parts: Vec<_> = path.split('/').collect();
@@ -184,9 +202,25 @@ pub(super) struct Remote<'a> {
     pub root: Root,
     pub raw_path: &'a str,
     pub ssh: bool,
+    // net/url sets RawPath when the spelling is not its default escape.
+    pub default_path: bool,
 }
 
 impl<'a> Remote<'a> {
+    // Web's local parseRepository handles the built-ins only. Generic and
+    // custom identities on the Web come directly from the saved catalogue.
+    pub fn web(url: &'a str, provider: &str) -> Option<Self> {
+        if !matches!(provider, "" | "github" | "gitlab") || url.chars().any(web_whitespace) {
+            return None;
+        }
+        let remote = Self::parse(url, provider)?;
+        unescape(remote.raw_path, false, true)?;
+        if remote.ssh && url.contains(['?', '#']) {
+            return None;
+        }
+        Some(remote)
+    }
+
     pub fn parse(url: &'a str, provider: &str) -> Option<Self> {
         if url.len() > 2048 || url.contains([' ', '\\']) || url.bytes().any(|b| b.is_ascii_control()) {
             return None;
@@ -257,6 +291,7 @@ impl<'a> Remote<'a> {
                 },
                 raw_path,
                 ssh,
+                default_path: true,
             });
         }
         let alternative = matches!(host.as_str(), "ssh.github.com" | "altssh.gitlab.com");
@@ -319,6 +354,7 @@ impl<'a> Remote<'a> {
             },
             raw_path,
             ssh,
+            default_path: path_spelling(raw_path)?,
         })
     }
 }

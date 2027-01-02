@@ -31,6 +31,15 @@ function repositoryCases() {
   for (const [layout, alias, count, path] of [['root', '', 1, '.'], ['root', '', 2, null], ['container', 'web', 1, 'web'], ['container', '', 1, null]]) {
     cases.push([{ operation: 'layout', input: { layout, alias, count } }, path]);
   }
+  assert.equal(catalog.repositories.length, 2);
+  for (const { provider, instance_url, path, canonical_url } of catalog.repositories) {
+    for (const operation of ['identity', 'draft_identity']) {
+      cases.push([{ operation, input: { provider, repository_url: canonical_url } }, { provider, instance_url, path, canonical_url }]);
+    }
+  }
+  for (const operation of ['layout', 'draft_layout']) {
+    cases.push([{ operation, input: { layout: 'container', alias: 'web', count: 0 } }, operation === 'layout' ? null : 'web']);
+  }
   cases.push([{ operation: 'snapshot', input: { manager: 'assistant', todo_id: 'todo_example', catalog, input, selected, snapshot_revision } },
     { snapshot_revision, canonical_snapshot_payload, snapshot_digest }]);
   return cases;

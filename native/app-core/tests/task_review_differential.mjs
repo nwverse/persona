@@ -43,6 +43,18 @@ function repositoryCases() {
   }
   const remotes = fixture('repository-remotes');
   for (const { provider, prefix = '', url } of [...remotes.valid, ...remotes.invalid]) add('identity', { provider, repository_url: prefix + url });
+  for (const file of ['%FF', 'a%FFb', 'a\u00a0b', '%FE/../x', '%ED%AA%80', '%2E%2E', 'x%2F..', 'a%20b']) {
+    add('identity', { provider: 'github', repository_url: `https://github.com/example/web/blob/main/${file}` });
+  }
+  const alternative = remotes.valid.find(row => row.url.startsWith('ssh.github.com:443/'));
+  add('identity', { provider: 'reference', repository_url: alternative.prefix + alternative.url });
+  for (const provider of ['git', 'reference', 'ext:example/source', 'node:example']) {
+    add('identity', { provider, repository_url: 'https://forge.example.com/Team/Product' });
+  }
+  for (const repository_url of ['https://github.com/example/web/pull/1', 'https://gitlab.com/team/sub/-/tree/main',
+    'https://code.example.com/Single', 'https://code.example.com/Group/Sub/Project.git', 'ssh://git@code.example.com:2222/Example/Web.git']) {
+    add('identity', { provider: 'reference', repository_url });
+  }
   const numbers = ['1', '7', '9007199254740993', '18446744073709551616', '9'.repeat(20), '1'.repeat(21), '0', '01', '-1', '+2', '', '1.0', '3e5', '２'];
   const roots = [
     ['github', 'github.com', 'example/web', 'issues', 'pull'],
@@ -93,6 +105,30 @@ function repositoryCases() {
       }
     }
     for (const number of numbers) add('links', { provider, repository_url, links: [{ kind: 'pull_request', number }], saved });
+  }
+  for (const [provider, path, segment] of [['github', 'team/app', 'pull'], ['gitlab', 'team/sub/app', '-/merge_requests'],
+    ['git', 'team/app', 'pulls'], ['node:example', 'Team/App', 'reviews'], ['ext:example/source', 'Team/App', 'reviews']]) {
+    const repository_url = `https://forge.example.com/${path}`;
+    const canonical_url = `${repository_url}/${segment}/7`;
+    const key = { kind: 'pull_request', number: '7' };
+    const stored = { ...key, canonical_url };
+    const addEdit = (edit, saved = []) => add('links', { provider, repository_url, links: [edit], saved });
+    for (const url of ['', '   ', canonical_url, canonical_url.replaceAll('/', '\\'), canonical_url.replace('/7', '/%FF')]) {
+      addEdit({ ...key, url }, [stored]);
+      addEdit({ url }, [stored]);
+    }
+    addEdit({ url: canonical_url.replace('com/', 'com\\') });
+    for (const role of ['reference', 'future']) {
+      for (const title of ['', '  ', 'ok', '  padded  ', 'a\nb', 'é'.repeat(513)]) addEdit({ ...stored, title, role });
+    }
+    for (const title of ['', '   ', ' saved ', 'a\nb', 'é'.repeat(513), 'Saved']) {
+      const saved = [{ ...stored, title }];
+      for (const edit of [key, { url: canonical_url }, { kind: 'issue', number: '9' }]) {
+        for (const replacement of [undefined, '', '  ', ' new ', 'invalid\nline']) addEdit({ ...edit, title: replacement }, saved);
+      }
+    }
+    addEdit(key, [{ ...stored, canonical_url: canonical_url.replace(path, 'other/repo') }]);
+    addEdit(key, [stored, { ...stored, canonical_url: '', title: 'wrong' }]);
   }
   const aliases = [...contract.aliases.valid, ...contract.aliases.invalid, 'x'.repeat(64), 'x'.repeat(65), 'a..b', 'AUX_1'];
   for (const base of ['com', 'lPt', 'CON', 'pRN', 'Nul', 'aux', 'device']) {
@@ -154,7 +190,7 @@ async function checkWeb(t, core, rows) {
     if (operation === 'alias') assert.equal(await check(operation), api.validRepositoryAlias(input.alias));
     if (operation === 'layout') assert.equal(await check('draft_layout'), api.repositoryRelativePath(input.layout, input.alias, input.count) ?? null);
     if (operation === 'ref') assert.equal((await check(operation)) !== null, api.validRequestedRef(input));
-    if (operation === 'identity') assert.deepEqual(await check(operation), parseRepository(repository_url, provider) ?? null);
+    if (operation === 'identity') assert.deepEqual(await check('draft_identity'), parseRepository(repository_url, provider) ?? null, JSON.stringify(input));
     if (operation === 'links') {
       // Generic and extension roots are supplied by the catalogue, not parseRepository.
       const origin = new URL(repository_url).origin;
@@ -207,10 +243,16 @@ function reviewCases() {
       }
     }
   }
-  for (const page of [0, 1]) for (const sending of [false, true]) {
+  for (const page of [0, 1]) for (const sending of [false, true]) for (const steps_enabled of [false, true]) {
     const input = structuredClone(questions[0].input);
+    input.steps_enabled = steps_enabled;
     Object.assign(input.operation, { page, sending, action: 'pick_option', option_index: 0 });
     inputs.push(input);
+    if (page === 0) {
+      const single = structuredClone(input);
+      single.interaction.questions.pop();
+      inputs.push(single);
+    }
   }
   return inputs;
 }

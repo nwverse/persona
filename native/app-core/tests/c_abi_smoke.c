@@ -5101,13 +5101,26 @@ static void check_repository_contract(const char *fixtures) {
     for (size_t i = 0; i < jcount(refs); ++i) repository_contract_case("ref", jclone(jat(refs, i)), jclone(jat(refs, i)));
     const struct { const char *layout, *alias; long count; const char *path; } layouts[] = {
         {"root", "", 1, "."}, {"root", "", 2, NULL}, {"container", "web", 1, "web"}, {"container", "", 1, NULL},
+        {"container", "web", 0, NULL},
     };
     for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); ++i) {
         JValue *query = jnew(J_OBJECT);
         jset(query, "layout", jstring(layouts[i].layout));
         jset(query, "count", jnumber(layouts[i].count));
         jset(query, "alias", jstring(layouts[i].alias));
+        if (layouts[i].count == 0) repository_contract_case("draft_layout", jclone(query), jstring("web"));
         repository_contract_case("layout", query, layouts[i].path ? jstring(layouts[i].path) : jnew(J_NULL));
+    }
+    const char *const origin[] = {"provider", "instance_url", "path", "canonical_url", NULL};
+    const JValue *entries = jget(jget(doc, "catalog"), "repositories");
+    if (jcount(entries) != 2) fail("task_repositories", "catalog", "expected two identities");
+    for (size_t i = 0; i < jcount(entries); ++i) {
+        const JValue *entry = jat(entries, i);
+        JValue *query = jnew(J_OBJECT);
+        jset(query, "provider", jclone(jget(entry, "provider")));
+        jset(query, "repository_url", jclone(jget(entry, "canonical_url")));
+        repository_contract_case("identity", jclone(query), pick_fields(entry, origin));
+        repository_contract_case("draft_identity", query, pick_fields(entry, origin));
     }
     const char *const fields[] = {"catalog", "input", "selected", "snapshot_revision", NULL};
     const char *const output[] = {"canonical_snapshot_payload", "snapshot_digest", "snapshot_revision", NULL};
@@ -5161,6 +5174,7 @@ static void check_task_review(const char *fixtures, const char *manifest_path) {
                 if (!jbool(jget(row, "valid"), &valid) || !jset(want, "valid", jbool_value(valid)) ||
                     !jset(want, valid ? "links" : "error", jclone(jget(row, valid ? "expected" : "error"))))
                     fail(kind, name, "invalid link expectation");
+                repository_contract_case("draft", pick_fields(row, keys), jclone(want));
             } else if (project == persona_core_project_runtime_policy_rotation) {
                 const char *const keys[] = {"running", "sending", NULL};
                 const char *const output[] = {"running_text", "sending_text", "rotates", NULL};

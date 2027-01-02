@@ -70,14 +70,19 @@ pub(super) fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn standard_short_and_two_block_versions() {
-    for (input, tag) in [
-        ("", "e3b0c44298fc"),
-        ("abc", "ba7816bf8f01"),
+    for (input, expected) in [
+        ("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
         (
             "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
-            "248d6a61d206",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
         ),
     ] {
-        assert_eq!(cache_tag(input.as_bytes().to_vec()), tag);
+        assert_eq!(cache_tag(input.as_bytes().to_vec()), &expected[..12]);
+        #[cfg(feature = "task-review-replay")]
+        assert_eq!(hex(input.as_bytes()), expected);
     }
 }

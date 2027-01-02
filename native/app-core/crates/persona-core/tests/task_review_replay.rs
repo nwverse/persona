@@ -277,6 +277,62 @@ fn web_previews_never_relax_manager_path_checks() {
 }
 
 #[test]
+fn saved_metadata_is_validated_on_use_and_cannot_become_a_write_field() {
+    let key = json!({"kind":"issue","number":"7"});
+    let stored = json!({"kind":"issue","number":"7","canonical_url":"https://code.example.com/team/app/issues/7","title":"Kept"});
+    for provider in ["git", "node:code", "ext:code/links"] {
+        let mut input = json!({"provider":provider,"repository_url":"https://code.example.com/team/app","links":[key],"saved":[stored]});
+        assert_eq!(repo("draft", input.clone())["links"][0], stored);
+        for title in ["", "  "] {
+            input["links"][0]["title"] = json!(title);
+            assert!(repo("draft", input.clone())["links"][0].get("title").is_none());
+            assert_eq!(repo("links", input.clone())["links"][0], stored);
+        }
+        input["saved"][0]["title"] = json!("broken\ntitle");
+        assert_eq!(repo("draft", input.clone())["valid"], false);
+        let result = repo("links", input.clone());
+        if provider == "git" {
+            assert_eq!(result["error"], "invalid");
+        } else {
+            assert_eq!(result["valid"], true);
+            assert!(result["links"][0].get("title").is_none());
+        }
+        input["links"][0]["title"] = json!(" replacement ");
+        assert_eq!(repo("links", input.clone())["links"][0]["title"], "replacement");
+        input["links"][0] = stored.clone();
+        input["links"][0]["role"] = json!("future");
+        assert_eq!(repo("draft", input.clone())["links"][0], stored);
+        input["links"][0] = stored.clone();
+        assert_eq!(repo("links", input), json!({"valid":false,"error":"invalid"}));
+    }
+    let mut input = json!({"provider":"github","repository_url":"https://code.example.com/team/app","links":[key]});
+    input["links"][0]["url"] = json!("  ");
+    assert_eq!(repo("draft", input.clone())["valid"], false);
+    input["links"][0]["url"] = stored["canonical_url"].clone();
+    assert_eq!(repo("draft", input.clone())["valid"], true);
+    assert_eq!(repo("links", input.clone())["valid"], false);
+    input["links"][0] = stored.clone();
+    assert_eq!(repo("links", input)["error"], "invalid");
+    let mut request = selection(&read(CONTRACT));
+    request["input"][0]["links"][0]["canonical_url"] = json!("https://github.com/example/web/pull/7");
+    assert_eq!(repo("snapshot", request), json!({"error":"invalid"}));
+}
+
+#[test]
+fn identity_parsers_preserve_distinct_host_contracts() {
+    for tail in ["%FF", "a\u{a0}b"] {
+        let raw = format!("https://github.com/team/app/blob/main/{tail}");
+        let input = json!({"provider":"github","repository_url":raw});
+        assert_eq!(repo("identity", input.clone())["path"], "team/app");
+        assert_eq!(repo("draft_identity", input), Value::Null);
+    }
+    let url = r"https://code.example.com\team\app\pulls\7";
+    let input = json!({"provider":"git","repository_url":"https://code.example.com/team/app","links":[{"url":url}]});
+    assert_eq!(repo("draft", input.clone())["links"][0]["number"], "7");
+    assert_eq!(repo("links", input)["valid"], false);
+}
+
+#[test]
 fn reachable_form_states_send_only_after_every_required_gate() {
     for n in 1..=4 {
         let prompts: Vec<_> = (0..n).map(|i| json!({"question":i.to_string()})).collect();
@@ -338,6 +394,10 @@ fn review_rejects_incomplete_confirmations_and_bad_profiles() {
     );
     input["operation"]["picks"] = json!({"Which layout?":["stale"]});
     assert!(REVIEW(&input.to_string()).is_err());
+    for action in ["advance", "submit"] {
+        input["operation"] = json!({"action":action,"page":0,"picks":{"Which layout?":["stale"]}});
+        assert!(REVIEW(&input.to_string()).is_err());
+    }
     for (path, value) in [
         ("/profile", json!("unified")),
         ("/profile", json!({"ios_current":null})),
