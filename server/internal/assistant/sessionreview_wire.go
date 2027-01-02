@@ -6,9 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
-	"github.com/nwverse/persona/server/internal/assistant/codereview"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
@@ -36,7 +33,10 @@ func (s *Service) sessionReviewComp() *sessionreview.Component {
 	if c := s.sessionReviews.component.Load(); c != nil {
 		return c
 	}
-	s.sessionReviews.component.CompareAndSwap(nil, sessionreview.New(sessionReviewHost{s, s, s, s}))
+	s.sessionReviews.component.CompareAndSwap(nil, sessionreview.New(
+		sessionReviewHost{s, s, s, s},
+		sessionreview.WithCollaborators(s.models, s.codeReviewCoord, s.codeReviewHost, &s.storeFn, s.publishSoon),
+	))
 	return s.sessionReviews.component.Load()
 }
 
@@ -130,17 +130,6 @@ type sessionReviewHost struct {
 
 var _ sessionreview.Host = sessionReviewHost{}
 
-// AnswerRefusal: fleet_ix.go's own errors, which the card routes answer with 400 (fleet_routes.go).
-func (h sessionReviewHost) AnswerRefusal(r proto.Resolution) error {
-	if r.EditedText != "" {
-		return cardanswer.ErrInvalidEditedAnswer
-	}
-	if r.SelectedSender != "" {
-		return cardanswer.ErrInvalidSenderSelection
-	}
-	return nil
-}
-
 func (h sessionReviewHost) AwaitListed(ctx context.Context, id string) error {
 	q, err := h.s.startListedReviewWaiter(ctx, id)
 	if err != nil {
@@ -154,10 +143,6 @@ func (h sessionReviewHost) AwaitListed(ctx context.Context, id string) error {
 	return q.registrationErr
 }
 
-func (h sessionReviewHost) CodeReviewCoord() *codereview.Coordinator { return h.s.codeReviewCoord() }
-
-func (h sessionReviewHost) CodeReviewHost() codereview.RunnerHost { return h.s.codeReviewHost() }
-
 func (h sessionReviewHost) FleetMachine(id string) (string, bool) {
 	m, ok := h.s.fleetMachineByID(id, false)
 	return m.ID, ok
@@ -167,27 +152,11 @@ func (h sessionReviewHost) HasPendingSessionInteraction(machine string, sid stri
 	return h.s.hasPendingSessionInteraction(machine, sid)
 }
 
-func (h sessionReviewHost) IsHiddenReviewerBlocked(machine string, sessionID string, c proto.Session) bool {
-	return h.s.isHiddenReviewerBlocked(machine, sessionID, c)
-}
-
-func (h sessionReviewHost) Models() *models.Component { return h.s.models() }
-
 func (h sessionReviewHost) PendingIx(id string) (proto.Interaction, bool) { return h.s.pendingIx(id) }
-
-func (h sessionReviewHost) PublishSoon() { h.s.publishSoon() }
 
 func (h sessionReviewHost) ResolveAnswer(ctx context.Context, id string, r proto.Resolution,
 	approver *assistantwire.HandoffApprover) error {
 	return h.s.resolveAnswerAt(ctx, id, r, true, nil, approver, nil)
-}
-
-func (h sessionReviewHost) ReviewChange(ctx context.Context, machine string, cwd string) (*proto.GitReview, string, error) {
-	return h.s.reviewChange(ctx, machine, cwd)
-}
-
-func (h sessionReviewHost) ReviewConfig(ctx context.Context) assistantwire.ReviewConfig {
-	return h.s.reviewConfig(ctx)
 }
 
 // StartResolved builds the reviewer's custody here, where its type is: the source session as its parent, the review
@@ -198,7 +167,3 @@ func (h sessionReviewHost) StartResolved(ctx context.Context, r assistantwire.Re
 		ParentMachine: parentMachine, ParentSession: parentSession, Origin: todobook.SourceReview,
 	})
 }
-
-func (h sessionReviewHost) StoppedAgent(c proto.Session) bool { return stoppedAgent(c) }
-
-func (h sessionReviewHost) StoreInstalled() bool { return h.s.storeInstalled() }

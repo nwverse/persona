@@ -16,6 +16,7 @@ import (
 
 type runRecord struct {
 	extID, machineID, slot, script string
+	timeoutMS                      int
 	policy                         extwire.BrowserSitePolicy
 }
 
@@ -33,8 +34,8 @@ func (f *fakeBackend) Guarded() bool { return f.guarded }
 func (f *fakeBackend) Machines(context.Context) ([]wire.BrowserMachine, error) {
 	return append([]wire.BrowserMachine(nil), f.machines...), f.err
 }
-func (f *fakeBackend) Run(_ context.Context, extID, machineID, slot, script string, policy extwire.BrowserSitePolicy) (wire.BrowserRunResult, error) {
-	f.runs = append(f.runs, runRecord{extID: extID, machineID: machineID, slot: slot, script: script, policy: policy})
+func (f *fakeBackend) Run(_ context.Context, extID, machineID, slot, script string, timeoutMS int, policy extwire.BrowserSitePolicy) (wire.BrowserRunResult, error) {
+	f.runs = append(f.runs, runRecord{extID: extID, machineID: machineID, slot: slot, script: script, timeoutMS: timeoutMS, policy: policy})
 	return f.out, f.err
 }
 
@@ -181,7 +182,7 @@ func TestAgentBrowserMachinesAndLookThroughGuardedBackend(t *testing.T) {
 	if run.extID != AgentRunPrefix+"agent-session-1" || run.machineID != "mac" || run.slot != "main" || run.script != ReadOnlyLookScript(true) {
 		t.Fatalf("look run params = %+v", run)
 	}
-	if run.policy.Legacy || len(run.policy.Sites) != 1 || run.policy.Sites[0] != "https://example.com" {
+	if run.policy.Legacy || len(run.policy.Sites) != 1 || run.policy.Sites[0] != "https://example.com" || !run.policy.ReadOnly {
 		t.Fatalf("look site policy = %+v", run.policy)
 	}
 	if len(*logs) == 0 {
@@ -249,9 +250,7 @@ func TestAgentBrowserRejectsUnavailableActionsAndBadInputs(t *testing.T) {
 	guarded := &fakeBackend{name: "ego", guarded: true, machines: []wire.BrowserMachine{{MachineID: "mac", Name: "Mac", Backend: "ego"}}}
 	bridge, _ := testBridge(guarded)
 	for _, action := range []string{
-		permissionmodel.AgentBrowserActionRun,
 		permissionmodel.AgentBrowserActionNavigate,
-		permissionmodel.AgentBrowserActionDownload,
 		permissionmodel.AgentBrowserActionSecretFill,
 		permissionmodel.AgentBrowserActionCookieAccess,
 		permissionmodel.AgentBrowserActionPolicyChange,

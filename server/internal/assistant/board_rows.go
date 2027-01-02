@@ -137,7 +137,7 @@ type awaitingAccept struct {
 	todo, title, machine, session string
 	since                         time.Time
 	ask                           acceptance.Ask       // its verdict for a conclusion's row (conclusion.go)
-	review                        *TaskReview          // active accepted review for owner verification
+	review                        *todobook.TaskReview // active accepted review for owner verification
 	delivery                      *stages.TodoDelivery // effective delivery state (currentDelivery)
 }
 
@@ -167,11 +167,11 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 	list := acceptance.CacheSessionAliases(func(m string) ([]proto.Session, bool) { return completeDecisionSessions(ctx, s, m) })
 	var out []awaitingAccept
 	for id, a := range asks {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if !ok || !a.Waits(taskFacts(t), policy, includeReturned) && !a.BlockedWaits(acceptance.WithLiveAliases(taskFacts(t), &a, list)) {
 			continue
 		}
-		var review *TaskReview
+		var review *todobook.TaskReview
 		if r := triageLatestReview(t.Supervision); t.Supervision.StateOf(t) == todobook.ReviewUserCheck && r != nil && r.Verdict == todobook.ReviewAccepted {
 			review = r
 		}

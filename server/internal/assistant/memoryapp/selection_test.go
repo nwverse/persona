@@ -1,13 +1,14 @@
 package memoryapp
 
 import (
-	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func budgetEntries(prefix string, n, size int) []proto.AssistantEntry {

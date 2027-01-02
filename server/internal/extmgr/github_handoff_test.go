@@ -140,7 +140,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		m.extensions.sandboxes.noDefault = true
 		m.startTokenRecord(ctx)
 		m.startConnectors(ctx)
-		subOpts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		subOpts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		subOpts.Clock = clock
 		m.subs.Use(subscriptions.New(subOpts))
 	}

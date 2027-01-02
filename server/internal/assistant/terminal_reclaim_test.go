@@ -88,17 +88,17 @@ func TestTerminalReclaimProtectsTaskAndAttention(t *testing.T) {
 	}
 	row.State = proto.StateUnknown
 	ft.d.setSessions("mac", []proto.Session{row})
-	task := &Todo{ID: "review", Agents: []TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}
-	ft.s.todos.todos = map[string]*Todo{task.ID: task}
+	task := &todobook.Todo{ID: "review", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}
+	restoreTodoInventoryForTest(ft.s, map[string]*todobook.Todo{task.ID: task}, nil, nil)
 	if allowed() {
 		t.Fatal("session linked to an open task was eligible")
 	}
-	task.DoneAt = &now
+	bookEditFull(ft.s, task.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 	if allowed() {
 		t.Fatal("recently completed task's session was eligible")
 	}
 	old := now.Add(-time.Hour)
-	task.DoneAt = &old
+	bookEditFull(ft.s, task.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 	if !allowed() {
 		t.Fatal("session from a completed task past the grace period must be eligible")
 	}

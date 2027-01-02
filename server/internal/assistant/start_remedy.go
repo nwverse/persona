@@ -83,7 +83,7 @@ func (s *Service) beginRemedy(ctx context.Context, planID string, i int, t PlanT
 	if pane == "" {
 		return false
 	}
-	todo, ok := s.todoNow(t.TodoID)
+	todo, ok := s.book().Now(t.TodoID)
 	if !ok || todo.Supervision == nil || todo.DoneAt != nil || s.agentSupervised(todo) { // a task leader's agent has no start remedies
 		return false
 	}
@@ -123,10 +123,10 @@ func (s *Service) beginRemedy(ctx context.Context, planID string, i int, t PlanT
 
 // remedyOf is the plan task of todo id whose start is being remedied, with its plan and index: the plan that binds it
 // now (currentPlanAssignment), also for a to-do a plan took over through todo_id, which has no plan id of its own (#8770).
-func (s *Service) remedyOf(ctx context.Context, id string) (Todo, *TaskPlan, int, error) {
-	todo, ok := s.todoNow(id)
+func (s *Service) remedyOf(ctx context.Context, id string) (todobook.Todo, *TaskPlan, int, error) {
+	todo, ok := s.book().Now(id)
 	if !ok {
-		return Todo{}, nil, 0, db.ErrTodoNotFound
+		return todobook.Todo{}, nil, 0, db.ErrTodoNotFound
 	}
 	p, i, err := s.currentPlanAssignment(ctx, todo)
 	return todo, p, i, err
@@ -134,11 +134,11 @@ func (s *Service) remedyOf(ctx context.Context, id string) (Todo, *TaskPlan, int
 
 // startRemedyAllowed gives main the override and uses the task's recorded owner for other conversations (#17273).
 // Archive and former-main checks also deny old side conversations while a handover is pending.
-func (s *Service) startRemedyAllowed(ctx context.Context, self string, todo Todo) bool {
+func (s *Service) startRemedyAllowed(ctx context.Context, self string, todo todobook.Todo) bool {
 	if s.isMain(ctx, self) {
 		return true
 	}
-	if self == "" || supervisorOf(todo) != self || s.isBackground(ctx, self) {
+	if self == "" || todobook.SupervisorOf(todo) != self || s.isBackground(ctx, self) {
 		return false
 	}
 	_, _, agent := parseLeaderRef(self)
@@ -146,7 +146,7 @@ func (s *Service) startRemedyAllowed(ctx context.Context, self string, todo Todo
 }
 
 // Only a delivered failure permits a same-launcher retry during that review.
-func (s *Service) independentRetry(ctx context.Context, self string, t Todo) bool {
+func (s *Service) independentRetry(ctx context.Context, self string, t todobook.Todo) bool {
 	base := s.supervisionHoldKey(ctx, self)
 	if !t.FailedStart() || !s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigFailed}) || !s.backgroundSupervises(ctx, base, t) {
 		return false
@@ -159,26 +159,26 @@ func (s *Service) independentRetry(ctx context.Context, self string, t Todo) boo
 }
 
 // remedyForTool checks the current supervisor after looking up the plan, which can overlap a handover.
-func (s *Service) remedyForTool(ctx context.Context, self, id string, retry bool) (Todo, *TaskPlan, int, error) {
+func (s *Service) remedyForTool(ctx context.Context, self, id string, retry bool) (todobook.Todo, *TaskPlan, int, error) {
 	todo, p, i, err := s.remedyOf(ctx, strings.TrimSpace(id))
 	if err != nil {
 		return todo, nil, 0, err
 	}
-	current, ok := s.todoNow(todo.ID)
+	current, ok := s.book().Now(todo.ID)
 	if !ok {
-		return Todo{}, nil, 0, db.ErrTodoNotFound
+		return todobook.Todo{}, nil, 0, db.ErrTodoNotFound
 	}
 	if s.startRemedyAllowed(ctx, self, current) || retry && startfailure.ReviewerCanRetry(p.Tasks[i].ErrorCode, p.Tasks[i].ErrorArgs) && s.independentRetry(ctx, self, current) {
 		return current, p, i, nil
 	}
-	if supervisor := supervisorOf(current); s.startRemedyAllowed(ctx, supervisor, current) && !s.isMain(ctx, supervisor) {
+	if supervisor := todobook.SupervisorOf(current); s.startRemedyAllowed(ctx, supervisor, current) && !s.isMain(ctx, supervisor) {
 		return current, nil, 0, errors.New("only the main conversation or the task's current supervising conversation can act on this failed start. Ask either conversation to do it")
 	}
 	return current, nil, 0, errors.New("only the main conversation can act on this failed start. Ask the main conversation to do it")
 }
 
 // remedyTool also checks that the task is in the state for kept-tab tools.
-func (s *Service) remedyTool(ctx context.Context, self, id string) (Todo, *TaskPlan, int, *StartRemedy, error) {
+func (s *Service) remedyTool(ctx context.Context, self, id string) (todobook.Todo, *TaskPlan, int, *StartRemedy, error) {
 	todo, p, i, err := s.remedyForTool(ctx, self, id, false)
 	if err != nil {
 		return todo, nil, 0, nil, err
@@ -253,7 +253,7 @@ func (s *Service) toolTaskRetry(ctx context.Context, self string, args json.RawM
 	return s.retryRemedy(ctx, todo, p, i, with, reason)
 }
 
-func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int, with retryWith, reason string) (string, error) {
+func (s *Service) retryRemedy(ctx context.Context, todo todobook.Todo, p *TaskPlan, i int, with retryWith, reason string) (string, error) {
 	pt := p.Tasks[i]
 	if with.by == "user" && (pt.Queue != nil || s.tasks.starts.TaskStartOnWay(todo.ID)) {
 		return "", errRemedyStarting
@@ -267,7 +267,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 		if out, err := retryUnsettledStart(ctx, s, todo, p, i, with.launcher); out != "" || err != nil {
 			return out, err
 		}
-		todo, _ = s.todoNow(todo.ID) // failed now: started again below
+		todo, _ = s.book().Now(todo.ID) // failed now: started again below
 	}
 	attempt := 1
 	if pt.Start != nil {
@@ -418,7 +418,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 // retryUnsettledStart is task_retry on an open task whose start has no outcome yet. One that waits for its computer is
 // tried now. One nothing is running for any more (its hub stopped, or could not record how it ended) is a failed start:
 // recorded as one, with "", for toolTaskRetry to start again under the same key.
-func retryUnsettledStart(ctx context.Context, s *Service, todo Todo, p *TaskPlan, i int, launcher string) (string, error) {
+func retryUnsettledStart(ctx context.Context, s *Service, todo todobook.Todo, p *TaskPlan, i int, launcher string) (string, error) {
 	starting := fmt.Errorf("task %s did not fail to start: %s", todo.ID, startfailure.StartingAgain)
 	if s.taskStartInFlight(todo.ID) {
 		return "", starting
@@ -438,7 +438,7 @@ func retryUnsettledStart(ctx context.Context, s *Service, todo Todo, p *TaskPlan
 		return "", starting
 	}
 	defer s.tasks.starts.Finish(st, proto.Session{}, false)
-	_, err := s.failTodoIf(ctx, todo.ID, i18n.T(s.lang(ctx), "assistant-tasks.start_interrupted"), func(t Todo) bool { return !todobook.TodoHasActiveAgent(t) })
+	_, err := s.failTodoIf(ctx, todo.ID, i18n.T(s.lang(ctx), "assistant-tasks.start_interrupted"), func(t todobook.Todo) bool { return !todobook.TodoHasActiveAgent(t) })
 	return "", err
 }
 
@@ -498,7 +498,7 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) str
 	s.remedyStep(ctx, p.Conversation, id, startRemedyBody{Action: "gave_up", By: by, Attempt: pt.Start.Attempt, Reason: reason})
 	_, _ = s.appendFeedAt(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
 		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
-	if t, ok := s.todoNow(id); ok {
+	if t, ok := s.book().Now(id); ok {
 		todo = t
 	}
 	s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
@@ -510,7 +510,7 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) str
 
 // failedStartNotice tells the user in conversation that task t did not start, and why, and pushes it when no
 // conversation supervises t: what the hub says itself when the supervision turn that saw the failure did not (#2570).
-func (s *Service) failedStartNotice(ctx context.Context, conversation string, t Todo, machine, reason string) {
+func (s *Service) failedStartNotice(ctx context.Context, conversation string, t todobook.Todo, machine, reason string) {
 	text := i18n.T(s.lang(ctx), "assistant-tasks.start_remedy_notice", i18n.Args{"title": t.Title, "reason": reason})
 	if _, err := s.appendFeedOnce(ctx, "feed_start_"+randomHex(4)+"_"+t.ID, conversation, feedNotice, "", noticeBody{Text: text}); err != nil { // the id: ExtensionFeed
 		s.logf("task %s: notice: %v", t.ID, err)
@@ -524,7 +524,7 @@ func (s *Service) failedStartNotice(ctx context.Context, conversation string, t 
 // remedyWatch fails for good the starts being remedied whose tab is no longer kept and that are not starting again:
 // on the supervisor's tick, so a hub restarted meanwhile catches up. history is the sweep's one read of the plans
 // (planHistoryOnce): it only picks the starts to give up, and giveUpStart rechecks the binding before writing.
-func (s *Service) remedyWatch(ctx context.Context, t Todo, now time.Time, history func(context.Context) ([]*TaskPlan, error)) string {
+func (s *Service) remedyWatch(ctx context.Context, t todobook.Todo, now time.Time, history func(context.Context) ([]*TaskPlan, error)) string {
 	if len(t.Agents) > 0 || t.DoneAt != nil {
 		return ""
 	}
@@ -601,7 +601,7 @@ func (s *Service) remedyFinishedStarts(ctx context.Context, end supervisionEnd) 
 	}
 	b.mu.Unlock()
 	for _, todo := range due {
-		t, ok := s.todoNow(todo)
+		t, ok := s.book().Now(todo)
 		if !ok {
 			continue
 		}
@@ -621,7 +621,7 @@ func (s *Service) remedyFinishedStarts(ctx context.Context, end supervisionEnd) 
 // remedyEntry fills a supervision message's entry for task t's failed start with its kept tab (until when, the
 // question, the screen, the retries left) while it is being remedied, and marks the failure as told to the
 // supervisor (remedySeen).
-func (s *Service) remedyEntry(ctx context.Context, t Todo, e *prompts.SuperviseEntry) {
+func (s *Service) remedyEntry(ctx context.Context, t todobook.Todo, e *prompts.SuperviseEntry) {
 	s.remedySeen(t.ID, time.Now())
 	_, p, i, err := s.remedyOf(ctx, t.ID)
 	if err != nil {

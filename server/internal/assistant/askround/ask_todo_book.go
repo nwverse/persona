@@ -47,7 +47,7 @@ func (a AskTodo) Held(now time.Time) bool {
 }
 
 // AskTodoBook is the durable book of question to-dos. Its mu guards list; the root holds it as the Service's askTodos field
-// and keeps taking the lock through Lock/Unlock so the existing lock order (todos.writing → askTodos.mu → relays.mu)
+// and keeps taking the lock through Lock/Unlock so the existing lock order (the to-do book's writer → askTodos.mu → relays.mu)
 // is unchanged.
 type AskTodoBook struct {
 	mu     sync.Mutex

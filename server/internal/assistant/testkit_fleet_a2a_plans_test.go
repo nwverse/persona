@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -296,24 +297,26 @@ func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 // releaseStoppedAgents after the agent stopped.
 func releaseBoxLink(t *testing.T, s *Service, todoID, sid string) {
 	t.Helper()
-	at := time.Now().UTC()
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	todo, ok := s.todos.todos[todoID]
-	if !ok {
-		t.Fatalf("no todo %s", todoID)
-	}
+	todo := mustResident(t, s, todoID)
+
 	found := false
-	for i := range todo.Agents {
-		if todo.Agents[i].MachineID == "box" && todo.Agents[i].SessionID == sid {
-			todo.Agents[i].ReleasedAt = &at
+	for _, a := range todo.Agents {
+		if a.MachineID == "box" && a.SessionID == sid {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatalf("todo %s has no agent box/%s", todoID, sid)
 	}
-	delete(s.todos.activeBySession, [2]string{"box", sid})
+	at := time.Now().UTC()
+	bookEditFull(s, todoID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			if t.Agents[i].MachineID == "box" && t.Agents[i].SessionID == sid {
+				t.Agents[i].ReleasedAt = &at
+			}
+		}
+	})
+	bookDeleteActiveSession(s, "box", sid)
 }
 
 // planMemStore is memStore with the task plans and the feed, in memory.
@@ -497,7 +500,7 @@ func boxAgent(sid string) proto.Session {
 
 // onBoxTask puts agent sid of box on a new todo of origin ("": the user's own), supervised by origin when doneWhen is
 // given, and marked done by the owner when closed (a failed start after the agent's round stays open since #42965).
-func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWhen ...string) Todo {
+func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWhen ...string) todobook.Todo {
 	t.Helper()
 	ctx := t.Context()
 	todo, err := s.createTodo(ctx, "Task of "+sid, "notes of "+sid, origin, "")

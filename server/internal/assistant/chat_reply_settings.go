@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"

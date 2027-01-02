@@ -11,50 +11,30 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// RulebooksPorts are the settings, direction, supervision, node and ledger questions the managed rulebooks ask. The
-// exported alias names an unexported constructor record, keeping the composition API explicit without adding an
-// exported-field record to the domain ratchet.
+// RulebooksPorts are the settings, supervision and node questions the managed rulebooks ask of the root beyond
+// platform.Base and their construction-time collaborators. The exported alias names an unexported constructor record,
+// keeping the composition API explicit without adding an exported-field record to the domain ratchet.
 type RulebooksPorts = rulebooksPorts
 
 type rulebooksPorts struct {
-	NodeCall          func(ctx context.Context, machine string, method string, params any, out any) error
-	Running           func() bool
-	StoreInstalled    func() bool
-	SavedRulebooks    func(ctx context.Context) []assistantwire.RulebookConfig
-	SavedFactbooks    func(ctx context.Context) []assistantwire.FactbookConfig
-	SaveRulebooks     func(ctx context.Context, books []assistantwire.RulebookConfig) error
-	SaveFactbooks     func(ctx context.Context, books []assistantwire.FactbookConfig) error
-	SettingsChanged   func(ctx context.Context)
-	OwnMachine        func(ctx context.Context) string
-	MainConversation  func(ctx context.Context) string
-	OwnerReader       func(ctx context.Context, machine string, session string) bool
-	IsLeader          func(ctx context.Context, id string) bool
-	DirectionProject  func(ctx context.Context, id string) (project string, open bool)
-	EntriesReadAccess func(id string) (bool, bool)
-	EntriesChanged    func(ev assistantwire.AssistantEntriesChanged) error
+	NodeCall      func(ctx context.Context, machine string, method string, params any, out any) error
+	Settings      func(ctx context.Context) rulebooks.SettingsSnapshot
+	SaveRulebooks func(ctx context.Context, books []assistantwire.RulebookConfig) error
+	SaveFactbooks func(ctx context.Context, books []assistantwire.FactbookConfig) error
+	IsLeader      func(ctx context.Context, id string) bool
 }
 
-// NewRulebooks constructs the managed rulebooks component on the root's narrow ports.
-func NewRulebooks(base platform.Base, p RulebooksPorts) *rulebooks.Component {
+// NewRulebooks constructs the managed rulebooks component on the root's narrow ports and wired collaborators.
+func NewRulebooks(base platform.Base, p RulebooksPorts, opts ...rulebooks.Option) *rulebooks.Component {
 	requirePorts("NewRulebooks",
 		portCheck{"Base", base != nil},
 		portCheck{"NodeCall", p.NodeCall != nil},
-		portCheck{"Running", p.Running != nil},
-		portCheck{"StoreInstalled", p.StoreInstalled != nil},
-		portCheck{"SavedRulebooks", p.SavedRulebooks != nil},
-		portCheck{"SavedFactbooks", p.SavedFactbooks != nil},
+		portCheck{"Settings", p.Settings != nil},
 		portCheck{"SaveRulebooks", p.SaveRulebooks != nil},
 		portCheck{"SaveFactbooks", p.SaveFactbooks != nil},
-		portCheck{"SettingsChanged", p.SettingsChanged != nil},
-		portCheck{"OwnMachine", p.OwnMachine != nil},
-		portCheck{"MainConversation", p.MainConversation != nil},
-		portCheck{"OwnerReader", p.OwnerReader != nil},
 		portCheck{"IsLeader", p.IsLeader != nil},
-		portCheck{"DirectionProject", p.DirectionProject != nil},
-		portCheck{"EntriesReadAccess", p.EntriesReadAccess != nil},
-		portCheck{"EntriesChanged", p.EntriesChanged != nil},
 	)
-	return rulebooks.New(rulebooksHost{Base: base, rulebooksPorts: p})
+	return rulebooks.New(rulebooksHost{Base: base, rulebooksPorts: p}, opts...)
 }
 
 type rulebooksHost struct {
@@ -68,16 +48,8 @@ func (h rulebooksHost) NodeCall(ctx context.Context, machine string, method stri
 	return h.rulebooksPorts.NodeCall(ctx, machine, method, params, out)
 }
 
-func (h rulebooksHost) Running() bool { return h.rulebooksPorts.Running() }
-
-func (h rulebooksHost) StoreInstalled() bool { return h.rulebooksPorts.StoreInstalled() }
-
-func (h rulebooksHost) SavedRulebooks(ctx context.Context) []assistantwire.RulebookConfig {
-	return h.rulebooksPorts.SavedRulebooks(ctx)
-}
-
-func (h rulebooksHost) SavedFactbooks(ctx context.Context) []assistantwire.FactbookConfig {
-	return h.rulebooksPorts.SavedFactbooks(ctx)
+func (h rulebooksHost) Settings(ctx context.Context) rulebooks.SettingsSnapshot {
+	return h.rulebooksPorts.Settings(ctx)
 }
 
 func (h rulebooksHost) SaveRulebooks(ctx context.Context, books []assistantwire.RulebookConfig) error {
@@ -88,34 +60,8 @@ func (h rulebooksHost) SaveFactbooks(ctx context.Context, books []assistantwire.
 	return h.rulebooksPorts.SaveFactbooks(ctx, books)
 }
 
-func (h rulebooksHost) SettingsChanged(ctx context.Context) { h.rulebooksPorts.SettingsChanged(ctx) }
-
-func (h rulebooksHost) OwnMachine(ctx context.Context) string {
-	return h.rulebooksPorts.OwnMachine(ctx)
-}
-
-func (h rulebooksHost) MainConversation(ctx context.Context) string {
-	return h.rulebooksPorts.MainConversation(ctx)
-}
-
-func (h rulebooksHost) OwnerReader(ctx context.Context, machine string, session string) bool {
-	return h.rulebooksPorts.OwnerReader(ctx, machine, session)
-}
-
 func (h rulebooksHost) IsLeader(ctx context.Context, id string) bool {
 	return h.rulebooksPorts.IsLeader(ctx, id)
-}
-
-func (h rulebooksHost) DirectionProject(ctx context.Context, id string) (project string, open bool) {
-	return h.rulebooksPorts.DirectionProject(ctx, id)
-}
-
-func (h rulebooksHost) EntriesReadAccess(id string) (bool, bool) {
-	return h.rulebooksPorts.EntriesReadAccess(id)
-}
-
-func (h rulebooksHost) EntriesChanged(ev assistantwire.AssistantEntriesChanged) error {
-	return h.rulebooksPorts.EntriesChanged(ev)
 }
 
 // RegisterRulebooks registers the rulebook_read tool and the rulebook-view loop through the kernel.

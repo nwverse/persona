@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
 	"strings"
@@ -16,6 +14,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"net/http/httptest"
 	"os"
@@ -41,7 +44,7 @@ func TestTodosCRUDAndPatch(t *testing.T) {
 		if !strings.Contains(w.Body.String(), `"agents":[]`) {
 			t.Fatalf("created = %s", w.Body)
 		}
-		var created struct{ Todo Todo }
+		var created struct{ Todo todobook.Todo }
 		_ = json.Unmarshal(w.Body.Bytes(), &created)
 		id := created.Todo.ID
 		if id == "" || created.Todo.Title != "天气 App 发 1.3 版" || created.Todo.Notes != "测试说明" {
@@ -51,7 +54,7 @@ func TestTodosCRUDAndPatch(t *testing.T) {
 			t.Fatalf("list = %s", w.Body)
 		}
 
-		var patched struct{ Todo Todo }
+		var patched struct{ Todo todobook.Todo }
 		_ = json.Unmarshal(e.must("PATCH", "/api/v1/todos/"+id, `{"title":"新标题"}`).Body.Bytes(), &patched)
 		if patched.Todo.Title != "新标题" || patched.Todo.Notes != "测试说明" {
 			t.Fatalf("patched = %+v", patched.Todo)
@@ -186,11 +189,8 @@ func TestTodoSnapshotIgnoresTitleStatusMarks(t *testing.T) {
 	}
 	// A session list decides at once whether a link's snapshot needs writing: a write it scheduled is either still
 	// marked syncing or has already reached the store, so nothing scheduled can be missed here.
-	e.s.todos.mu.Lock()
-	syncing := len(e.s.todos.snapshotSyncing)
-	e.s.todos.mu.Unlock()
-	if calls := cStore.snapshotCalls.Load(); calls != 1 || syncing != 0 {
-		t.Fatalf("%d title writes (%d under way) for one title's animation frames, want 1", calls, syncing)
+	if calls := cStore.snapshotCalls.Load(); calls != 1 {
+		t.Fatalf("%d title writes for one title's animation frames, want 1", calls)
 	}
 	todosTold(t, e.s) // any event the frames armed goes out before it is counted
 	if after := todosSent(e); after != before {
@@ -259,13 +259,13 @@ func TestTodoHandoffAndLink(t *testing.T) {
 // What the hub shows: the open todos' links, the agents of quiet tasks (done past quietKeep left out, working for a non-quiet todo spared).
 func TestTodoReport(t *testing.T) {
 	e := newTodoEnv(t, nil)
-	long := time.Now().Add(-quietKeep - time.Hour)
+	long := time.Now().Add(-7*24*time.Hour - time.Hour)
 	recent := time.Now().Add(-time.Hour)
-	putTodo(e.s, Todo{ID: "t_task", Title: "任务", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
-	putTodo(e.s, Todo{ID: "t_hand", Title: "手建", Agents: []TodoAgent{{MachineID: "box", SessionID: "s2"}}})
-	putTodo(e.s, Todo{ID: "t_quiet", Title: "安静", Origin: "main", Quiet: true, DoneAt: &recent,
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s3"}, {MachineID: "box", SessionID: "s2"}}})
-	putTodo(e.s, Todo{ID: "t_old", Title: "很早", Origin: "main", Quiet: true, DoneAt: &long, Agents: []TodoAgent{{MachineID: "box", SessionID: "s4"}}})
+	putTodo(e.s, todobook.Todo{ID: "t_task", Title: "任务", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+	putTodo(e.s, todobook.Todo{ID: "t_hand", Title: "手建", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s2"}}})
+	putTodo(e.s, todobook.Todo{ID: "t_quiet", Title: "安静", Origin: "main", Quiet: true, DoneAt: &recent,
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s3"}, {MachineID: "box", SessionID: "s2"}}})
+	putTodo(e.s, todobook.Todo{ID: "t_old", Title: "很早", Origin: "main", Quiet: true, DoneAt: &long, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s4"}}})
 	r := e.s.todoReport(context.Background())
 	if len(r.Links) != 2 || r.Links[0].TodoID != "t_task" || !r.Links[0].Task || r.Links[1].TodoID != "t_hand" || r.Links[1].Task {
 		t.Fatalf("links = %+v", r.Links)
@@ -274,7 +274,7 @@ func TestTodoReport(t *testing.T) {
 		t.Fatalf("quiet = %+v", r.Quiet)
 	}
 	setSettings(t, e.s, func(v *Settings) { v.Main, v.MainMachineID = "s9", "box" }) // main is never quiet (#33115)
-	putTodo(e.s, Todo{ID: "t_main", Title: "主对话任务", Origin: "main", Quiet: true, DoneAt: &recent, Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+	putTodo(e.s, todobook.Todo{ID: "t_main", Title: "主对话任务", Origin: "main", Quiet: true, DoneAt: &recent, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s9"}}})
 	if r := e.s.todoReport(context.Background()); len(r.Quiet) != 1 || r.Quiet[0].SessionID != "s3" {
 		t.Fatalf("main conversation marked quiet = %+v", r.Quiet)
 	}
@@ -370,8 +370,10 @@ func raceHeld(s *Service, committed <-chan struct{}, release chan struct{}, firs
 	go func() { defer close(firstDone); first() }()
 	<-committed
 	go func() { defer func() { secondDone <- struct{}{} }(); second() }()
-	lock := fmt.Sprintf("lockSlow(%p)", &s.todos.writing) // what second's goroutine, made here, waits on
-	waits := func(g string) bool { return strings.Contains(g, lock) && strings.Contains(g, ".raceHeld in ") }
+	// The writer lock now lives inside task/book; observe the blocked book writer frame.
+	waits := func(g string) bool {
+		return strings.Contains(g, "[sync.Mutex.Lock]") && strings.Contains(g, "task/book") && strings.Contains(g, ".raceHeld in ")
+	}
 	for end := time.Now().Add(time.Second); len(secondDone) == 0 && time.Now().Before(end) && !slices.ContainsFunc(goroutineStacks(), waits); {
 		time.Sleep(time.Millisecond) // sleep-ok: polls second's goroutine, for at most the second above
 	}
@@ -416,7 +418,12 @@ func TestTodoReopenOrder(t *testing.T) {
 	at := time.Now().UTC().Add(-8 * 24 * time.Hour)
 	seedTodos(t, g.DB, db.TodoRow{ID: "history", Title: "reopened", Notes: "retain", CreatedAt: at, UpdatedAt: at, DoneAt: &at})
 	e := newTodoEnv(t, overrideDB(g.DB, g))
-	todo, ok, err := e.s.todo(t.Context(), "history")
+	todo, ok, err := func() (todobook.Todo, bool, error) {
+		if err := e.s.ensureTodosLoaded(t.Context()); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return e.s.book().Detail(t.Context(), "history")
+	}()
 	if err != nil || !ok || todo.Notes != "retain" || todoNow(e.s, "history").Notes != "" {
 		t.Fatal("historical details", err)
 	}
@@ -780,9 +787,7 @@ func TestAutoDoneFollowsTheStoreAfterAnUnrelatedBump(t *testing.T) {
 		done <- result{ok, err}
 	}()
 	<-st.stored
-	e.s.todos.mu.Lock() // as updateTodoAgentSnapshots does (todo_sessions.go)
-	e.s.todos.todos[todo.ID].UpdatedAt = time.Now().Add(time.Second)
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, todo.ID, func(t *todobook.Todo) { t.UpdatedAt = time.Now().Add(time.Second) })
 	close(st.release)
 	if r := <-done; !r.ok || r.err != nil {
 		t.Fatalf("autoDoneTodo = %v %v, want closed", r.ok, r.err)
@@ -932,14 +937,12 @@ func TestColdTodoProgressView(t *testing.T) {
 	mustDo(t, err)
 	s := newTodoEnv(t, st).s
 	mustDo(t, s.ensureTodosLoaded(ctx))
-	if !s.todos.history.Cold("history") {
+	if !s.book().BriefIsCold("history") {
 		t.Fatal("precondition: completed history was not kept cold")
 	}
-	read := func(text string) *TaskProgress {
-		p := &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
-		s.todos.mu.Lock()
-		s.todos.todos["history"].Supervision.Progress = p
-		s.todos.mu.Unlock()
+	read := func(text string) *todobook.TaskProgress {
+		p := &todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
+		bookEditFull(s, "history", func(t *todobook.Todo) { t.Supervision.Progress = p })
 		row, ok, err := (taskWorkspaceHost{s: s}).TaskNow(ctx, "history", true)
 		if err != nil || !ok {
 			t.Fatalf("read history: %v", err)
@@ -1056,8 +1059,8 @@ func TestProjectTodoColdHistoryAfterRestart(t *testing.T) {
 	_, err = d.LinkTodoAgentOfDoneTask(ctx, id, mgr, "cold-history-session", "", "/home/owner", "", "", "", "", time.Now().Add(-8*24*time.Hour))
 	must(err)
 	s2 := start() // the restart
-	if mem, ok := s2.todoNow(id); !ok || mem.Notes != "" || !s2.todos.history.Cold(id) {
-		t.Fatalf("precondition: the restarted book keeps it as cold history (notes %q, cold %v)", mem.Notes, s2.todos.history.Cold(id))
+	if mem, ok := s2.book().Now(id); !ok || mem.Notes != "" || !s2.book().BriefIsCold(id) {
+		t.Fatalf("precondition: the restarted book keeps it as cold history (notes %q, cold %v)", mem.Notes, s2.book().BriefIsCold(id))
 	}
 	if code, out = do(s2, &w, "GET", "/todos/"+id, ""); code != 200 || out["notes"] != notes || out["status"] != "done" {
 		t.Fatalf("get after restart: %d %v", code, out)

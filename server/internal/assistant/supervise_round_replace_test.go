@@ -4,14 +4,15 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/task/background"
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A legacy background stuck on a round moves its unread work to main (#5732, #7315), never archived or replaced; drainingRound marks the relay book's going-into id (or clears it).

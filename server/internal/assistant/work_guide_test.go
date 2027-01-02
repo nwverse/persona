@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
@@ -150,7 +151,7 @@ func TestWorkGuideLinkedDispatchAndApproval(t *testing.T) {
 	if out, bad := tool(t, s, "task_plan", args); bad || !strings.Contains(out, "dispatch") {
 		t.Fatal(out)
 	}
-	var child Todo
+	var child todobook.Todo
 	waitFor(t, "linked dispatch", func() bool {
 		child, _ = todoByTitle(s, "Draft checklist.md")
 		return child.PartOf == parent.ID && len(child.Agents) == 1

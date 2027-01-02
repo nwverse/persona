@@ -3,6 +3,13 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -18,12 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"maps"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 // supervisequeue.SigCheck's kinds of news (supervisequeue.Signal.Report).
@@ -56,7 +57,7 @@ func (s *Service) verifyStop(g supervisequeue.Signal, other string) bool {
 	if supervisequeue.MayReplaceStop(g.Key, other, nil, false) || supervisequeue.StaleStop(g.Key, other, nil) {
 		return false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok {
 		return false
 	}
@@ -83,7 +84,6 @@ type superviseBook struct {
 	routingMu       sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
 	askTickMu       sync.Mutex   // one askTick pass at a time: a refusal starts a pass of its own beside the tick (#38697)
 	mu              sync.Mutex
-	writeMu         sync.Mutex // one ledger write at a time (updateSupervision)
 	sentinelMu      sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
 	// sentinelMem is the process-memory fallback for the sentinel budget when the Service has no Store
 	// (storeless build). The published map is treated as immutable after publication: loadSentinelRecovery
@@ -98,8 +98,7 @@ type superviseBook struct {
 	sentinelInflightMu  sync.Mutex
 	sentinelInflight    map[string]struct{}
 	sentinelWg          sync.WaitGroup
-	roundEpochs         map[string]uint64 // by todo, protected by writeMu; distinguishes a new round from a scope's state reset
-	digestMu            sync.Mutex        // one whole digest, including todo and durable-pending restoration; teardown drains it
+	digestMu            sync.Mutex // one whole digest, including todo and durable-pending restoration; teardown drains it
 	stopScans           supervisequeue.StopScans
 	dedupMu             sync.Mutex // serializes digest reservations and delivery
 	dedup               map[string]superviseFingerprint
@@ -523,7 +522,7 @@ func turnNotice(g supervisequeue.Signal) turns.TurnSignal {
 // regather their unrelated signals. False leaves every durable form available for retry when the ledger cannot be
 // read or written. What still waited is kept as taken back, not as told (turns.TurnSignal.TakenBack): a start heard late
 // leaves the same turn at rest, and its judgment, put back, tells the supervisor what nobody got (#42491).
-func (s *Service) retractSupervisedIdle(ctx context.Context, t Todo) bool {
+func (s *Service) retractSupervisedIdle(ctx context.Context, t todobook.Todo) bool {
 	mid, sid := codereview.TurnStartSourceFrom(ctx) // the agent whose turn started (taskWorking)
 	return s.retractSupervisedTurnSignals(ctx, t.ID, supervisequeue.StartRetraction(supervisequeue.ScopedTurnAgent(len(t.Agents), s.canonical(mid), sid)))
 }
@@ -767,7 +766,7 @@ func (s *Service) signalReplacing(old *supervisequeue.Signal, g supervisequeue.S
 		return false // the mode drops it (off, or a routine check under outcomes): nothing is gathered, scheduled or told (supervise_switch.go)
 	}
 	if g.Todo != "" {
-		if t, ok := s.todoNow(g.Todo); ok && s.reporterStopped(context.Background(), t.Origin) {
+		if t, ok := s.book().Now(g.Todo); ok && s.reporterStopped(context.Background(), t.Origin) {
 			return false // /stop silences the reporting task's notices on every route until the user speaks again (#3308)
 		}
 	}
@@ -819,30 +818,11 @@ func (s *Service) queueSignal(g supervisequeue.Signal) {
 var reportStopHold = 2 * time.Minute
 
 // activeAutoReviewDeadlines returns effective deadlines for todos with an actively running auto-review.
-// Callers MUST invoke this before locking s.supervise.mu (lock order: todos.mu -> supervise.mu).
+// Callers MUST invoke this before locking s.supervise.mu (lock order: the to-do book, then supervise.mu).
 func (s *Service) activeAutoReviewDeadlines(now time.Time, fallbackTimeout time.Duration) map[string]time.Time {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	var out map[string]time.Time
-	for id, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Supervision == nil || t.Supervision.AutoReview == nil {
-			continue
-		}
-		a := t.Supervision.AutoReview
-		if !codereview.IsActivelyRunning(a.State, a.StartedAt, a.DeadlineAt, now, fallbackTimeout) {
-			continue
-		}
-		until := a.DeadlineAt
-		if until.IsZero() {
-			until = a.StartedAt.Add(fallbackTimeout)
-		}
-		if out == nil {
-			out = map[string]time.Time{}
-		}
-		out[id] = until
-	}
-	return out
+	return s.book().ActiveAutoReviewDeadlines(now, fallbackTimeout)
 }
+
 func (s *Service) holdDoneReportForAutoReview(todoID string, until time.Time) {
 	if todoID == "" || until.IsZero() {
 		return
@@ -881,7 +861,7 @@ func (s *Service) releaseScopeFor(g supervisequeue.Signal, turn bool) (supervise
 	if g.Todo == "" || !turn && (g.Kind != supervisequeue.SigReview || g.Recipient != "") {
 		return supervisequeue.ReportReleaseScope{}, ""
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	var supervisor, soleM, soleS string
 	if ok && g.Kind == supervisequeue.SigReview && g.Recipient == "" && t.Supervision != nil {
 		supervisor = t.Supervision.Supervisor
@@ -1160,7 +1140,7 @@ func (s *Service) stopSuperviseTimers() {
 // task waiting for review or for the user, only that its time came for a parked one, and nothing for one done or not
 // supervised. A task nobody works on any more
 // is told from what the minute pass found (orphanSignal, tasks_orphan.go), since that asks whether its computers answer.
-func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...superviseGroup) []supervisequeue.Signal {
+func watchSignals(t todobook.Todo, agents []proto.Session, now time.Time, groups ...superviseGroup) []supervisequeue.Signal {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
 		return nil
@@ -1199,7 +1179,7 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 			return nil // this worker has a bounded recheck already
 		}
 	}
-	group := superviseGroup{tasks: []Todo{t}, sessions: agents}
+	group := superviseGroup{tasks: []todobook.Todo{t}, sessions: agents}
 	if len(groups) > 0 {
 		group = groups[0]
 	}
@@ -1265,7 +1245,7 @@ func stalledSignalKey(session string, moved time.Time) string {
 // keeps: a manager that loaded the task again (a restart) reads UpdatedAt back at that precision, and a key of the
 // nanosecond one would name the same review differently than the pending copy the manager before it left in the
 // outbox, so both would be told.
-func reviewKey(v *Supervision) string {
+func reviewKey(v *todobook.Supervision) string {
 	if r := v.ExternalPRWake(); r != nil {
 		return supervisequeue.ExternalPRReviewPrefix + r.At.UTC().Format(time.RFC3339Nano)
 	}
@@ -1328,14 +1308,14 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.pruneTurns(ctx) // the turns' ledger: read before the first signal (what was told before a restart is not told again), closed tasks off it
 	s.recoverTaskInboxEvents(ctx)
 	// Only the open tasks: everything below passes the finished ones by, and there can be thousands of them.
-	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil })
+	tasks := s.book().OpenTracked(ctx)
 	openIDs := make(map[string]bool, len(tasks))
 	for _, t := range tasks {
 		openIDs[t.ID] = true
 	}
 	s.recoverOutsideDirectionDigests(ctx)
 	s.pruneAllStoppedDedup(ctx)
-	s.todos.markers.PruneMerged(ctx, s.todos.closedWakeIDs)
+	s.book().PruneMergedMarkers(ctx)
 	s.startParkWatchSweep(ctx, now)
 	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
@@ -1371,13 +1351,13 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			cfg, dirLeader := s.settings(ctx), s.isLeader(ctx, t.DirectionID)
 			taskapp.RecoverUnsupervisedTask(ctx, t.Origin, t.DirectionID, t.Cancelled(), rep, dirLeader,
 				dirLeader && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.DirectionID), t.DirectionID),
-				cfg.Main, taskapp.CountActiveItems(t.Agents, func(a TodoAgent) bool { return a.Active() }),
+				cfg.Main, taskapp.CountActiveItems(t.Agents, func(a todobook.TodoAgent) bool { return a.Active() }),
 				func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
 				readable, hasTurn, hasTurn && e.State == turns.Done, hasTurn && e.Judged != nil, hasTurn && e.Settled(),
 				func(agents []proto.Session) { s.watchTurn(ctx, t, agents) },
 				func(sup string, agents []proto.Session) {
 					if attached, err := s.superviseTodoGuarded(ctx, t.ID, sup, nil, 0, true); err == nil && attached {
-						if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil {
+						if cur, ok := s.book().Now(t.ID); ok && cur.DoneAt == nil {
 							s.watchTurn(ctx, cur, agents)
 						}
 					}
@@ -1410,7 +1390,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			}
 		}
 		s.closeStalledTask(ctx, t, agents, now)
-		if current, ok := s.todoNow(t.ID); ok {
+		if current, ok := s.book().Now(t.ID); ok {
 			t = current
 		} else {
 			continue
@@ -1519,7 +1499,7 @@ func SetSuperviseTimings(gather, every, urgent time.Duration) (restore func()) {
 // A sweep may have read its tasks before the park committed. Recheck the
 // live ledger both when queuing its result and when rendering a queued wake.
 func (s *Service) parkedMatter(id string, now time.Time) bool {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return false
 	}
@@ -1533,20 +1513,7 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 		return
 	}
 	cfg := s.settings(ctx)
-	var tasks []Todo
-	satisfiedDependencies := map[string]bool{}
-	parents := map[string]string{}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		parents[t.ID] = t.PartOf
-		if t.DoneAt != nil || t.Cancelled() {
-			satisfiedDependencies[t.ID] = true
-		}
-		if t.DoneAt == nil && !t.Cancelled() && !t.IsConcern() && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) && t.ItemType != db.ItemTypePersonal && (t.PartOf != "" || supervisorOf(*t) != "") {
-			tasks = append(tasks, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	tasks, parents, satisfiedDependencies := s.book().MatterSnapshot()
 	if len(tasks) == 0 {
 		return
 	}
@@ -1581,7 +1548,7 @@ taskLoop:
 		}
 		v := t.Supervision
 		working := pendingWake[t.ID] || s.matterReviewActive(t, now) || s.taskStartInFlight(t.ID) || v != nil && v.Progress != nil && truth.ProgressLive(v.Progress.At, now, stallAfter(v.ExpectMinutes))
-		if !waits.Complete() && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { _, ok := lists[a.MachineID]; return !ok && a.Active() }) {
+		if !waits.Complete() && slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool { _, ok := lists[a.MachineID]; return !ok && a.Active() }) {
 			sweep.Observe(t.ID, working, until, t.WaitState, t.After) // A timed-out scan must not start new unbounded node reads.
 			continue taskLoop
 		}
@@ -1598,7 +1565,7 @@ taskLoop:
 				v != nil && (v.StateOf(t) != "" || v.Waits != nil || v.ResumedAt != nil || len(v.Reviews) > 0))
 			if !working && !waits.IsLaunching(t.ID) {
 				inFlight := s.taskStartInFlight(t.ID)
-				if cur, ok := s.todoNow(t.ID); inFlight || !ok || cur.DoneAt != nil || cur.Cancelled() || len(cur.Agents) > len(t.Agents) {
+				if cur, ok := s.book().Now(t.ID); inFlight || !ok || cur.DoneAt != nil || cur.Cancelled() || len(cur.Agents) > len(t.Agents) {
 					continue taskLoop // concurrent close or agent launch/link invalidated this snapshot
 				}
 			}
@@ -1614,7 +1581,7 @@ taskLoop:
 		s.logf("matter watch: %v", err)
 	}
 }
-func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
+func (s *Service) matterReviewActive(t todobook.Todo, now time.Time) bool {
 	v := t.Supervision
 	if v == nil {
 		return false

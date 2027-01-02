@@ -107,7 +107,7 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			}
 			var s *Service
 			var f *fakeHub
-			var todo Todo
+			var todo todobook.Todo
 			posts := func() []string { return nil }
 			if bot {
 				s, f, todo, posts, _ = conclusionService(t, false)

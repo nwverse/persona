@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -53,9 +54,9 @@ func runContinues(t *testing.T, e *threadEnv, todoID, launcher string) (string, 
 	return res, nil
 }
 
-func waitForReplacementAgent(t *testing.T, e *threadEnv, todoID, oldSessionID string) TodoAgent {
+func waitForReplacementAgent(t *testing.T, e *threadEnv, todoID, oldSessionID string) todobook.TodoAgent {
 	t.Helper()
-	var old TodoAgent
+	var old todobook.TodoAgent
 	waitFor(t, "replacement agent on "+todoID, func() bool {
 		fresh := false
 		for _, a := range todoNow(e.s, todoID).Agents {
@@ -87,9 +88,9 @@ func TestContinuationStopsAndReleasesNativeAgyRuntimeSession(t *testing.T) {
 					Read: true, Send: true, Interrupt: true, Close: &closeable, Terminal: false,
 				},
 			})
-			putTodo(e.s, Todo{
+			putTodo(e.s, todobook.Todo{
 				ID: "todo_agy", Title: "Native AGY continuation", Origin: "m1",
-				Agents: []TodoAgent{{MachineID: "box", SessionID: agyID, Agent: "agy"}},
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: agyID, Agent: "agy"}},
 			})
 			brief, err := e.s.ensureTaskBrief(context.Background(), todoNow(e.s, "todo_agy"))
 			if err != nil {
@@ -167,8 +168,8 @@ func TestContinuationStopsAndReleasesOtherNonClaudeRuntimes(t *testing.T) {
 					Status:       tc.status,
 					Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Close: &closeable},
 				})
-				putTodo(e.s, Todo{ID: "todo_rt", Title: "Runtime task", Origin: "m1",
-					Agents: []TodoAgent{{MachineID: "box", SessionID: tc.sid}}})
+				putTodo(e.s, todobook.Todo{ID: "todo_rt", Title: "Runtime task", Origin: "m1",
+					Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: tc.sid}}})
 
 				var closeCalls, stopCalls atomic.Int32
 				e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
@@ -216,8 +217,8 @@ func TestContinuationStopsAndReleasesOtherNonClaudeRuntimes(t *testing.T) {
 					Status:       tc.status,
 					Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Close: &notCloseable},
 				})
-				putTodo(e.s, Todo{ID: "todo_int", Title: "Interrupt-only task", Origin: "m1",
-					Agents: []TodoAgent{{MachineID: "box", SessionID: tc.sid}}})
+				putTodo(e.s, todobook.Todo{ID: "todo_int", Title: "Interrupt-only task", Origin: "m1",
+					Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: tc.sid}}})
 
 				var stopCalls, closeCalls, interruptCalls atomic.Int32
 				var failInterrupt atomic.Bool
@@ -288,8 +289,8 @@ func TestContinuationUnlistedRuntimeFallsBackToCloseOnNoTerminal(t *testing.T) {
 			infoCalls.Add(1)
 			return map[string]any{"session_id": unlistedAgyID, "agent": "agy"}, nil
 		})
-		putTodo(e.s, Todo{ID: "todo_unlisted", Title: "Unlisted AGY", Origin: "m1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: unlistedAgyID}}})
+		putTodo(e.s, todobook.Todo{ID: "todo_unlisted", Title: "Unlisted AGY", Origin: "m1",
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: unlistedAgyID}}})
 
 		var stopCalls, closeCalls atomic.Int32
 		e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
@@ -321,8 +322,8 @@ func TestContinuationUnlistedRuntimeFallsBackToCloseOnNoTerminal(t *testing.T) {
 		e.f.answerNode(DeviceSessionsList, func(string, json.RawMessage) (any, error) {
 			return nil, errors.New("sessions list failed")
 		})
-		putTodo(e.s, Todo{ID: "todo_errlist", Title: "List error", Origin: "m1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: unlistedAgyID}}})
+		putTodo(e.s, todobook.Todo{ID: "todo_errlist", Title: "List error", Origin: "m1",
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: unlistedAgyID}}})
 
 		var closeCalls atomic.Int32
 		e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
@@ -368,8 +369,8 @@ func TestContinuationIdleReadOnlySession(t *testing.T) {
 			e.sessions("box", proto.Session{
 				SessionID: sid, Agent: "claude", SourceKind: tc.source, Status: tc.status, Capabilities: tc.capabilities,
 			})
-			putTodo(e.s, Todo{ID: todoID, Title: "Read-only predecessor", Origin: "m1",
-				Agents: []TodoAgent{{MachineID: "box", SessionID: sid, Agent: "claude"}}})
+			putTodo(e.s, todobook.Todo{ID: todoID, Title: "Read-only predecessor", Origin: "m1",
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: sid, Agent: "claude"}}})
 
 			var stopCalls, closeCalls atomic.Int32
 			e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
@@ -453,8 +454,8 @@ func TestContinuationRuntimeStopGuardsTerminalsAssistantsAndReadOnly(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			e := newThreadEnv(t, nil)
 			e.sessions("box", tc.row)
-			putTodo(e.s, Todo{ID: "todo_guard", Title: "Guard test", Origin: "m1",
-				Agents: []TodoAgent{{MachineID: "box", SessionID: tc.row.SessionID}}})
+			putTodo(e.s, todobook.Todo{ID: "todo_guard", Title: "Guard test", Origin: "m1",
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: tc.row.SessionID}}})
 
 			var stopCalls, closeCalls atomic.Int32
 			e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
@@ -504,8 +505,8 @@ func TestContinuationRuntimeStopGuardsTerminalsAssistantsAndReadOnly(t *testing.
 		}
 		row.SetAliases([]string{convID})
 		e.sessions("box", row)
-		putTodo(e.s, Todo{ID: "todo_alias_pane", Title: "Aliased AGY pane", Origin: "m1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: convID}}})
+		putTodo(e.s, todobook.Todo{ID: "todo_alias_pane", Title: "Aliased AGY pane", Origin: "m1",
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: convID}}})
 
 		var stopCalls, closeCalls atomic.Int32
 		e.f.answerNode(deviceSessionStop, func(_ string, raw json.RawMessage) (any, error) {

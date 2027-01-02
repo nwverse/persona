@@ -104,7 +104,7 @@ func TestGitHubLegacyMarketUpgradePostgres(t *testing.T) {
 	must(store.PutSetting(ctx, githubAuthKey, githubAuth{Source: "device"}))
 	must(store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Options: map[string]json.RawMessage{id: json.RawMessage(`{"ci":"off"}`)}}))
 	now := time.Now().UTC().Truncate(time.Second)
-	subs := subscriptions.NewDBStore(store)
+	subs := subscriptions.NewDBStoreOf(store)
 	var recipe subscriptions.Recipe
 	must(json.Unmarshal([]byte(`{"mode":"items","tool":"search","args":{"query":"repo:example/repo"},"fields":{"id":"$.id","title":"$.title","sender":"$.author","time":"$.time","body":"$.body","link":"$.link"},"kind":"sub_update","group_by":"thread"}`), &recipe))
 	must(subs.CreateSubscription(ctx, subscriptions.Subscription{

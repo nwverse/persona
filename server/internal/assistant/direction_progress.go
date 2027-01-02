@@ -5,9 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
+
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -182,20 +183,8 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 	return s.supervisorSummaries(ctx, now, false)
 }
 
-func (b *todoBook) openSupervisorIDs() []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenSupervisorIDs(b.todos)
-}
-
-func (b *todoBook) supervisorGroups(ids map[string]bool) map[string][]Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SupervisorGroups(b.todos, ids)
-}
-
 func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, base []string, hidden map[string]bool, maxExtra int) []string {
-	taskSups := s.todos.openSupervisorIDs()
+	taskSups := s.book().OpenSupervisorIDs()
 	return convpins.ActiveConversationIDs(cfg.Main, cfg.BackgroundSupervisor, base, cfg.Lists.Pins(), taskSups, hidden, func(id string) bool {
 		if s.archive().Has(id) {
 			return false
@@ -230,7 +219,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	for _, id := range ids {
 		supervisors[id] = true
 	}
-	todos := s.todos.supervisorGroups(supervisors)
+	todos := s.book().SupervisorGroups(supervisors)
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
 		seat, hasSeat := s.activeSupervisor(ctx, id)

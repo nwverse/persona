@@ -119,7 +119,7 @@ func newOutagePlanStore() Store {
 
 // newOutageSupervisedService returns while the task's started agent may still be naming its tab, which reads the hub's
 // hello: change the hello afterwards only through f.setHello / f.setLocale (#22414).
-func newOutageSupervisedService(t *testing.T, st Store) (*Service, *fakeHub, *outageTestDevices, Todo) {
+func newOutageSupervisedService(t *testing.T, st Store) (*Service, *fakeHub, *outageTestDevices, todobook.Todo) {
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
@@ -134,10 +134,10 @@ func newOutageSupervisedService(t *testing.T, st Store) (*Service, *fakeHub, *ou
 	}}})
 	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(context.Background(), "conv1", raw)))
 	waitFor(t, "supervised task agent linked", func() bool {
-		todos := s.todosOf(context.Background(), "*")
+		todos := s.book().ConversationHistory(context.Background(), "*")
 		return len(todos) == 1 && len(todos[0].Agents) > 0
 	})
-	todo := s.todosOf(context.Background(), "*")[0]
+	todo := s.book().ConversationHistory(context.Background(), "*")[0]
 	f.setSessions("box", proto.Session{
 		MachineID: "box", SessionID: todo.Agents[0].SessionID, Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread,
 		TurnError: "503 Service Unavailable: no eligible upstream account", TurnErrorCode: proto.TurnErrorUpstreamUnavailable,
@@ -193,7 +193,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 	}
 	held, ok := pendingOutageSignal(s, todo.ID)
 	if !ok || held.Outage == nil {
-		t.Fatalf("expected pending sigOutageRecovery for %s", todo.ID)
+		t.Fatalf("expected pending supervisequeue.SigOutageRecovery for %s", todo.ID)
 	}
 	if held.Outage.Suppressed != 3 || held.Outage.Interrupted != 2 || held.Outage.Unjudged != 1 {
 		t.Fatalf("unexpected coalesced counts: %+v", held.Outage)
@@ -240,7 +240,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 		t.Fatalf("distinct outage reused previous key %q", held.Key)
 	}
 
-	// Positive early recovery for Outage 2 releases immediately without waiting for recovery2.
+	// Positive early recovery for supervisequeue.Outage 2 releases immediately without waiting for recovery2.
 	d.setCapacity(proto.CapacitySnapshot{CheckedAt: time.Now(), Providers: []proto.ProviderCapacity{{
 		Provider: "claude", Accounts: 2, Available: 2,
 	}}})
@@ -251,7 +251,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 	failSupervisionIf(t, !strings.Contains(msg2, "signal="+supervisequeue.SigOutageRecovery) || !strings.Contains(msg2, "coalesced 2 suppressed signal(s)"), "second outage digest unexpected:\n%s", msg2)
 }
 
-func secondOutageTask(t *testing.T, s *Service, first Todo, title, prompt, why string) Todo {
+func secondOutageTask(t *testing.T, s *Service, first todobook.Todo, title, prompt, why string) todobook.Todo {
 	t.Helper()
 	ctx := t.Context()
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
@@ -260,13 +260,13 @@ func secondOutageTask(t *testing.T, s *Service, first Todo, title, prompt, why s
 	}}})
 	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(ctx, "conv1", raw)))
 
-	for _, item := range s.todosOf(ctx, "*") {
+	for _, item := range s.book().ConversationHistory(ctx, "*") {
 		if item.ID != first.ID {
 			return item
 		}
 	}
 	t.Fatal("second task missing")
-	return Todo{}
+	return todobook.Todo{}
 }
 
 func TestOutageHoldPreservesOwnerDecisionAndUnrelatedFailures(t *testing.T) {
@@ -290,13 +290,12 @@ func TestOutageHoldPreservesOwnerDecisionAndUnrelatedFailures(t *testing.T) {
 	// Its agent links off the plan's goroutine: wait for it, or the task stays claude's, in the claude outage below
 	// (superviseJudged reads the task as it is now, #21624).
 	waitFor(t, "the codex task's agent", func() bool { return len(todoNow(s, codexTodo.ID).Agents) > 0 })
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[codexTodo.ID]; cur != nil && len(cur.Agents) > 0 {
+	if cur, ok := s.book().Resident(codexTodo.ID); ok && len(cur.Agents) > 0 {
 		cur.Agents[0].SessionID = "s2"
 		cur.Agents[0].Agent = "codex"
-		codexTodo = *cur
+		codexTodo = cur
+		seedTodoMap(s, map[string]*todobook.Todo{codexTodo.ID: &cur})
 	}
-	s.todos.mu.Unlock()
 
 	// Only claude is in a provider-wide outage.
 	d.setCapacity(saturated("claude", time.Now().Add(10*time.Minute), false))
@@ -375,9 +374,9 @@ func TestOutageHoldDropsStaleOrClosedTask(t *testing.T) {
 					TurnError: "", LastText: "completed cleanly", UpdatedAt: time.Now().Add(time.Second),
 				})
 			case "parked":
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State = todobook.ReviewParked
-					v.Reviews = append(v.Reviews, TaskReview{
+					v.Reviews = append(v.Reviews, todobook.TaskReview{
 						At: time.Now().UTC(), Verdict: todobook.ReviewParked, Reason: "waiting on external check", Until: time.Now().Add(time.Hour).UTC(),
 						WaitingOn: "external_event",
 					})
@@ -504,16 +503,7 @@ func TestOutageHoldPersistsAcrossRestartAndSeparatesPerTaskDigests(t *testing.T)
 		Provider: "claude", Accounts: 2, Available: 1,
 	}}})
 	s2.devs = d2
-	s1.todos.mu.RLock()
-	s2.todos.mu.Lock()
-	s2.todos.todos = map[string]*Todo{}
-	for id, item := range s1.todos.todos {
-		cp := *item
-		s2.todos.todos[id] = &cp
-	}
-	s2.todos.loaded = true
-	s2.todos.mu.Unlock()
-	s1.todos.mu.RUnlock()
+	replaceTodoRowsForTest(s2, todoRowsForTest(s1))
 	f2.setSessions("box", proto.Session{
 		MachineID: "box", SessionID: todo1.Agents[0].SessionID, Agent: "claude", Status: proto.StatusDone,
 		TurnError: "503 Service Unavailable: no eligible upstream account", UpdatedAt: time.Now().Add(-time.Second),
@@ -531,7 +521,7 @@ func TestOutageHoldPersistsAcrossRestartAndSeparatesPerTaskDigests(t *testing.T)
 
 func TestTaskInterruptedNotice(t *testing.T) {
 	for name, machine := range map[string]string{"two machines": "mac", "skew across machines": "mac", "skew on one machine": "box"} {
-		runTurnBubble(t, name, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		runTurnBubble(t, name, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 			ctx := t.Context()
 			f.listSession(machine, "s2")
 			requireSupervisionOK(t, s.linkTodoAgent(ctx, todo.ID, machine, "s2", todo.Title, "/code/app", "claude"))

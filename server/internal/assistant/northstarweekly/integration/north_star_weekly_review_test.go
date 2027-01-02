@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -43,7 +44,7 @@ func TestNorthStarWeeklyIndependentReview(t *testing.T) {
 		{todo: "todo-failed", run: "rv-failed", state: "failed", link: false},
 	} {
 		mustDo(t, database.CreateTodo(ctx, db.TodoRow{ID: fixture.todo, Title: "synthetic", CreatedAt: started.Add(-time.Hour), UpdatedAt: started}))
-		raw, err := json.Marshal(AutoReview{ID: fixture.run, State: fixture.state, StartedAt: started, EndedAt: &ended})
+		raw, err := json.Marshal(todobook.AutoReview{ID: fixture.run, State: fixture.state, StartedAt: started, EndedAt: &ended})
 		mustDo(t, err)
 		mustDo(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: fixture.todo, DoneWhen: []string{}, AutoReview: raw}))
 		if fixture.link {
@@ -96,7 +97,7 @@ func TestNorthStarWeeklyIndependentReviewCountsRunOnceAcrossWeeks(t *testing.T) 
 		mustDo(t, database.CreateTodo(ctx, db.TodoRow{ID: todo, Title: "synthetic", CreatedAt: started.Add(-time.Hour), UpdatedAt: started}))
 	}
 	ended := started.Add(30 * time.Minute)
-	raw, err := json.Marshal(AutoReview{ID: "rv-cross-week", State: "clean", StartedAt: started, EndedAt: &ended})
+	raw, err := json.Marshal(todobook.AutoReview{ID: "rv-cross-week", State: "clean", StartedAt: started, EndedAt: &ended})
 	mustDo(t, err)
 	mustDo(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "todo-stored", DoneWhen: []string{}, AutoReview: raw}))
 	mustDo(t, database.LinkTodoReviewer(ctx, "todo-stored", "machine", "session-cross-week", "synthetic", "/synthetic/private/path", "", "rv-cross-week", linked))

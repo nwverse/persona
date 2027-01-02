@@ -33,7 +33,7 @@ func TestAcceptGuardLeavesReviewProseToSupervisor(t *testing.T) {
 	}
 }
 
-func testContractReviewTask(t *testing.T, mode, value, evidence string, v2 bool) (*Service, Todo, []ReviewCheck) {
+func testContractReviewTask(t *testing.T, mode, value, evidence string, v2 bool) (*Service, todobook.Todo, []todobook.ReviewCheck) {
 	t.Helper()
 	s, f := newQuietService(t)
 	if v2 {
@@ -56,7 +56,7 @@ func testContractReviewTask(t *testing.T, mode, value, evidence string, v2 bool)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, evidence, 0)
 	waitFor(t, "wait for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
-	return s, todo, []ReviewCheck{{Criterion: criterion, Met: true, Evidence: evidence}}
+	return s, todo, []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: evidence}}
 }
 
 func TestAcceptGuardAcceptsStructuredResearch(t *testing.T) {
@@ -121,7 +121,7 @@ func TestAcceptGuardStructuredContractKeepsOpenDecision(t *testing.T) {
 	wait := reviewRaw(t, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": todobook.ReviewNeedsUser, "why_owner": "only_owner_knows",
 		"reason": "Is there another sample?", "recommend": "Use the current samples",
-		"options": []DecisionOption{
+		"options": []todobook.DecisionOption{
 			{Label: "Use the current samples", LeadsTo: "Keep the report"},
 			{Label: "Add another sample", LeadsTo: "Include it in the analysis"},
 		},

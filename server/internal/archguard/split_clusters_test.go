@@ -442,6 +442,14 @@ var movedClusters = []struct {
 		"PendingSentAsUsers", "PendingSentAsUsersAfter", "CurrentSentAsUserSeq",
 		"QuerySendFacts", "SentAsUserWatermark",
 	}},
+	// Source subscriptions persistence (#34788, #52977): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "subscriptions/substore", []string{"subscriptions"}, []string{
+		"SubscriptionRow", "SubscriptionSeenRow", "SubscriptionItemRow", "SubscriptionItemsQuery",
+		"Subscriptions", "Subscription", "CreateSubscription", "UpdateSubscription", "UpdateSubscriptionWithPushes",
+		"DeleteSubscription", "DeleteSubscriptionAt", "LeaseSubscription", "SubscriptionSeen",
+		"CommitSubscriptionRun", "SubscriptionItems", "SubscriptionItem", "PruneSubscriptionItems",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

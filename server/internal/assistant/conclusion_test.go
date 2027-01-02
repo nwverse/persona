@@ -27,7 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
-func conclusionBubble(t *testing.T, onlyConclusions bool, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string)) {
+func conclusionBubble(t *testing.T, onlyConclusions bool, fn func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, posts func() []string)) {
 	t.Helper()
 	inBubble(true, func(t *testing.T) {
 		s, f := quietIn(t, nil)
@@ -40,7 +40,7 @@ func conclusionBubble(t *testing.T, onlyConclusions bool, fn func(t *testing.T, 
 // A supervised research task that ends with "cannot be done" is one card: that verdict, the reason, the link; its closing is not a line of the task report as well. The supervisor checked it, so the card says so and nothing waits for the owner's "OK" (#3240).
 func TestSupervisedCannotBeDoneIsOneConclusionCard(t *testing.T) {
 	needsLarkLayer(t)
-	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, posts func() []string) {
 		waitsForReview(t, s, f, todo.ID, "查了，对方接口不对外开放，直连做不了。文档 https://docs.example.com/api")
 		waitFor(t, "the turn's report", func() bool { return len(cardsWith(posts(), "这一轮做完")) == 1 }) // the switch is off: as before
 		before := len(posts())
@@ -83,7 +83,7 @@ func TestConclusionFindsItsLink(t *testing.T) {
 	s, f, todo, posts, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "做完了")
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "做完了",
-		"checks": []ReviewCheck{
+		"checks": []todobook.ReviewCheck{
 			{Criterion: "PR 合并到 master", Met: true, Evidence: "https://github.com/o/r/pull/7 merged"},
 			{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both screenshots verified"},
 		}})
@@ -96,7 +96,7 @@ func TestConclusionFindsItsLink(t *testing.T) {
 // Deployed work keeps its "Please verify" card, now with the verdict line on top; the review that accepts the task then sends no second card.
 func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	needsLarkLayer(t)
-	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, posts func() []string) {
 		s.ownerVerifiesAll = true
 		f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
 		agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -138,7 +138,7 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "补了一部分")
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI"})
@@ -210,7 +210,7 @@ func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 // With only_conclusions on, a task's turn ending (an intermediate state) is not pushed; its conclusion still is.
 func TestOnlyConclusionsPushesNoProgress(t *testing.T) {
 	needsLarkLayer(t)
-	conclusionBubble(t, true, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+	conclusionBubble(t, true, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, posts func() []string) {
 		waitsForReview(t, s, f, todo.ID, "查完了，可以做，方案见 https://docs.example.com/plan")
 		elapse(6 * testReportDelay)
 		if p := posts(); len(p) != 0 {

@@ -3,9 +3,10 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -128,14 +129,14 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	if closed || (ok && s.isSupersededWorkspaceOrphanWithKey(v.ctx, e.MachineID, c, dirKey)) {
 		return c, "task done"
 	}
-	if !ownCard && s.todos.followUpsHeld(e.MachineID, e.SessionID) {
+	if !ownCard && s.book().FollowUpsHeld(e.MachineID, e.SessionID) {
 		return c, "held: the owner said this task is not what they asked" // until its supervisor looks (decision.go)
 	}
-	if !ownCard && s.todos.parkedSession(e.MachineID, e.SessionID) {
+	if !ownCard && s.book().ParkedSession(e.MachineID, e.SessionID) {
 		return c, "held: its task is parked" // a turn of its agent would end the parking (parked.go)
 	}
 	if why := turnrecovery.WorkGuardSessionReason(c, ok, e.Work, e.InteractionID, ownCard, sameTurn(c, e.TurnAt), turnread.OwnerQueuedInput(c), models.SessionTurnErrorCode(c), func() bool {
-		_, open := s.todos.activeTodo([2]string{e.MachineID, e.SessionID})
+		_, open := s.book().ActiveTodo([2]string{e.MachineID, e.SessionID})
 		protected := !e.Work.ResetsAt.IsZero() && s.protectedQuotaWait(v.ctx, e.MachineID, c)
 		return turnread.MechanicalWakeSurvivesIdle(e.Work, protected, open)
 	}); why != "" {
@@ -146,7 +147,7 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 		if !allow {
 			return c, why
 		}
-		if _, linked := s.todos.activeTodo([2]string{e.MachineID, c.SessionID}); !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
+		if _, linked := s.book().ActiveTodo([2]string{e.MachineID, c.SessionID}); !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
 			return c, "unmanaged session"
 		}
 	}
@@ -230,7 +231,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	retrySess := c
 	if e.Work.On == proto.WaitTransient {
 		if !c.Assistant && sw.transientOn() {
-			if todo, open := s.todos.activeTodo([2]string{k[0], k[1]}); open && s.tasks.starts.TaskStartOnWay(todo.ID) {
+			if todo, open := s.book().ActiveTodo([2]string{k[0], k[1]}); open && s.tasks.starts.TaskStartOnWay(todo.ID) {
 				return
 			}
 			if e.Retries == 0 && !e.Turn1FailoverDone && !proto.HasQueuedInput(c) && c.QueuedRelayed == 0 {

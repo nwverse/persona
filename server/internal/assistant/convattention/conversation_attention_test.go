@@ -33,6 +33,7 @@ type attentionHost struct {
 	reads       int
 	fail        int
 	published   []string
+	publishedCh chan string
 	nodeLayer   bool
 	nodeSession *proto.Session
 }
@@ -107,8 +108,15 @@ func (h *attentionHost) setNodeSession(sess *proto.Session) {
 
 func (h *attentionHost) PublishSessions(machine string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.published = append(h.published, machine)
+	ch := h.publishedCh
+	h.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- machine:
+		default:
+		}
+	}
 }
 
 func attentionTranscript(t0 time.Time, promoted, laterInput bool) []proto.Item {
