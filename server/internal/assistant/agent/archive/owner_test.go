@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -115,5 +117,87 @@ func TestWiredCollaboratorsApplyManagerIDAndAgentDirs(t *testing.T) {
 	}
 	if len(f.retired) != 1 || f.retired[0] != keep.SessionID {
 		t.Fatalf("retired via nodeCall = %v, want [%s]", f.retired, keep.SessionID)
+	}
+}
+
+type modeActorSpyDevices struct {
+	ports.Devices
+	actor  *devicewire.Actor
+	method string
+}
+
+func (d *modeActorSpyDevices) CallNode(ctx context.Context, _, method string, _ json.RawMessage) (json.RawMessage, error) {
+	d.method = method
+	d.actor = devicewire.ModeActorOf(ctx)
+	return json.RawMessage(`{}`), nil
+}
+
+func TestOwnerNodeCallModeActorTagging(t *testing.T) {
+	explicit := &devicewire.Actor{Kind: "client", DeviceName: "laptop"}
+	wantDefault := devicewire.AssistantModeActor()
+
+	for _, tc := range []struct {
+		name      string
+		method    string
+		ctx       context.Context
+		wantNil   bool
+		wantActor *devicewire.Actor
+		wantSame  bool
+	}{
+		{
+			name:      "DeviceSessionModes defaults missing mode actor to assistant",
+			method:    assistantwire.DeviceSessionModes,
+			ctx:       context.Background(),
+			wantActor: wantDefault,
+		},
+		{
+			name:      "DeviceSessionModes preserves explicit mode actor",
+			method:    assistantwire.DeviceSessionModes,
+			ctx:       devicewire.WithModeActor(context.Background(), explicit),
+			wantActor: explicit,
+			wantSame:  true,
+		},
+		{
+			name:    "non-DeviceSessionModes does not inject mode actor",
+			method:  "session.close",
+			ctx:     context.Background(),
+			wantNil: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &modeActorSpyDevices{}
+			f := &fixture{st: new(platformtest.MemStore)}
+			h := &fakeHost{FakeBase: new(platformtest.FakeBase), f: f}
+			h.SetStore(f.st)
+			o := new(Owner).Connect(h, WithCollaborators(
+				nil,
+				nil,
+				func() ports.Devices { return spy },
+				nil,
+				nil,
+			))
+
+			if err := o.nodeCall(tc.ctx, "mac", tc.method, map[string]any{"session_id": "s1"}, nil); err != nil {
+				t.Fatalf("nodeCall(%q): %v", tc.method, err)
+			}
+			if spy.method != tc.method {
+				t.Fatalf("CallNode method = %q, want %q", spy.method, tc.method)
+			}
+			if tc.wantNil {
+				if spy.actor != nil {
+					t.Fatalf("mode actor = %+v, want nil", spy.actor)
+				}
+				return
+			}
+			if spy.actor == nil {
+				t.Fatalf("mode actor = nil, want %+v", tc.wantActor)
+			}
+			if tc.wantSame && spy.actor != tc.wantActor {
+				t.Fatalf("mode actor pointer = %p (%+v), want preserved %p (%+v)", spy.actor, spy.actor, tc.wantActor, tc.wantActor)
+			}
+			if *spy.actor != *tc.wantActor {
+				t.Fatalf("mode actor = %+v, want %+v", spy.actor, tc.wantActor)
+			}
+		})
 	}
 }

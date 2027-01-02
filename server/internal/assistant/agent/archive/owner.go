@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -111,6 +112,9 @@ func (o *Owner) nodeCall(ctx context.Context, machine, method string, params, ou
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
+	}
+	if method == assistantwire.DeviceSessionModes && devicewire.ModeActorOf(ctx) == nil {
+		ctx = devicewire.WithModeActor(ctx, devicewire.AssistantModeActor())
 	}
 	res, err := devs.CallNode(ctx, machine, method, raw)
 	if err != nil || out == nil || len(res) == 0 {
