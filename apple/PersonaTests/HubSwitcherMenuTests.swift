@@ -28,7 +28,12 @@ import PersonaWire
 
     @Test func oneRowIsCurrentAndFollowsTheHubPicked() throws {
         let hub = FakeHub()
-        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "hub-switcher-menu-" + UUID().uuidString))
+        let suite = "HubSwitcherMenuTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stateFolder = FileManager.default.temporaryDirectory.appending(path: "hub-switcher-menu-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: stateFolder) }
+        let model = AppModel(stateFolder: stateFolder, readHubRegistry: { .registry(HubRegistry()) }, hubSelectionDefaults: defaults)
         model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
         model.registry = HubRegistry(hubs: [("home", "", 1), ("work", "g1", 2)].map { id, group, port in
             PairedHub(id: id, config: ServerConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: "t-\(id)"), group: group, hubID: id)
