@@ -138,7 +138,7 @@ func (h *Manager) botMention() *botmention.Service {
 				return g
 			},
 			h.audit, h.userLang, h.takeBotWakeSource, h.beginBotHandoff, h.toAssistantSince,
-			func() int { return channelMessageMost },
+			func() int { return channelMessageMost }, h.ExtensionDisplayName,
 		))
 	}
 	return h.bots.botMentions

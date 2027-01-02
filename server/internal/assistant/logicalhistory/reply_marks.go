@@ -287,7 +287,9 @@ func (s *Component) settleReplyMarks(machine string, list []proto.Session) {
 			continue
 		}
 		if raw, err := json.Marshal(push); err == nil {
-			s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: machine, Event: "session.items", Params: raw})
+			if h := s.hub(); h != nil {
+				h.Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: machine, Event: "session.items", Params: raw})
+			}
 		}
 	}
 }

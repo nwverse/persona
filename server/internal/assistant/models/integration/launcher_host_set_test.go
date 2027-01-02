@@ -1,12 +1,10 @@
-//go:build !assistant_shard || assistant_launcher
-
-package assistant
+package integration_test
 
 import (
 	"context"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,11 +14,11 @@ import (
 
 // hostSetHub: sbox enables Orca and Paseo, def its default. Its login shell has codex, krcc and traex; Paseo's providers
 // are claude-sub, codex-cpa and krcc.
-func hostSetHub(t *testing.T, def string) (*Service, *fakeHub) {
+func hostSetHub(t *testing.T, def string) (*assistant.Service, *modelsHub) {
 	t.Helper()
-	f := newFakeHub().withMachine()
+	f := newModelsHub()
 	f.sessions["sbox"] = nil
-	f.devices = []Device{
+	f.devices = []assistant.Device{
 		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
 		{ID: "sbox", Name: "sbox", Home: "/home/me", Online: true, Reachable: true, ClaudeVersion: "2.1.0", Engine: def},
 	}
@@ -28,15 +26,16 @@ func hostSetHub(t *testing.T, def string) (*Service, *fakeHub) {
 	f.hostLaunchers = map[string][]proto.Launcher{"sbox": {
 		{Name: "claude-sub", Source: "paseo"}, {Name: "codex-cpa", Source: "paseo", Agent: "codex", PromptOptional: true}, {Name: "krcc", Source: "paseo"},
 	}}
-	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
+	s, _ := newModelsService(t, f)
+	optInDiscovered(t, s, "sbox", append(append([]proto.Launcher{}, f.zshrc["sbox"]...), f.hostLaunchers["sbox"]...)...)
 	return s, f
 }
 
 func TestNewAgentStartFitsTheStartsHost(t *testing.T) {
-	start := func(t *testing.T, s *Service, params map[string]any) (map[string]any, error) {
+	start := func(t *testing.T, s *assistant.Service, params map[string]any) (map[string]any, error) {
 		t.Helper()
 		params["cwd"] = "/home/me/code"
-		return s.AgentStartParams(context.Background(), AgentStartParams{MachineID: "sbox", Params: params, Lang: "en"})
+		return s.AgentStartParams(context.Background(), assistant.AgentStartParams{MachineID: "sbox", Params: params, Lang: "en"})
 	}
 	t.Run("orca default", func(t *testing.T) {
 		s, _ := hostSetHub(t, proto.EngineOrca)

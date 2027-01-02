@@ -590,6 +590,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		logicalhistory.WithSpaceDirectionServices(w),
 		logicalhistory.WithScheduleServices(w),
 		logicalhistory.WithSwitchPlatformServices(w),
+		logicalhistory.WithCollaborators(s.durableHistory, func() ports.Hub { return s.hub }),
 		logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {

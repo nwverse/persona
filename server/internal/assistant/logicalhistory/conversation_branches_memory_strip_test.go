@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -100,7 +99,7 @@ func TestCommittedBranchRouteStripsMemoryInjections(t *testing.T) {
 }
 
 type memorySubtreeNode struct {
-	ports.Devices
+	stubDevices
 	items []proto.Item
 }
 
@@ -114,7 +113,7 @@ func (n *memorySubtreeNode) CallNode(_ context.Context, _ string, method string,
 func TestNodeBranchSubtreeStripsMemoryInjections(t *testing.T) {
 	base := platformtest.NewBase(t)
 	node := &memorySubtreeNode{items: legacyBranchItems()}
-	c := New(pagedBranchHost{fakeHost{base}, node})
+	c := New(fakeHost{base}, withTestDevices(node))
 	c.Routes()
 	sub, err := c.readNodeSubtree(t.Context(), "server", "main-chat", "root-uuid", false)
 	if err != nil {
@@ -149,7 +148,7 @@ func TestNodeBranchSubtreeStripsMemoryInjections(t *testing.T) {
 }
 
 type memoryReadBackDevices struct {
-	ports.Devices
+	stubDevices
 }
 
 func (d *memoryReadBackDevices) CallNode(_ context.Context, _ string, method string, _ json.RawMessage) (json.RawMessage, error) {
@@ -165,7 +164,7 @@ func (d *memoryReadBackDevices) CallNode(_ context.Context, _ string, method str
 func TestReadBackStripsMemoryInjections(t *testing.T) {
 	base := platformtest.NewBase(t)
 	devs := &memoryReadBackDevices{}
-	c := New(pagedBranchHost{fakeHost{base}, devs})
+	c := New(fakeHost{base}, withTestDevices(devs))
 	items, history, _ := c.readBack(t.Context(), "server", "main-chat", nil, false, func(items []proto.Item, _ bool) bool {
 		return len(items) > 0
 	})

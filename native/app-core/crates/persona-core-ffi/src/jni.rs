@@ -808,6 +808,22 @@ export_replay!(
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
+// Only the host test source set declares these methods. The replay macro excludes Android Release.
+#[cfg(feature = "meeting-echo")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho,
+    meeting_echo
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems,
+    meeting_transcription_problems
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix,
+    capability_matrix
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

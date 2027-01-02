@@ -1295,28 +1295,28 @@ func TestHubRecordStoreHistoryPageKeysetGetAndScope(t *testing.T) {
 		}
 	}
 
-	first, err := store.HistoryPage(ctx, scope, "", 2)
+	first, err := store.HistoryPage(ctx, scope, "", 2, "")
 	if err != nil || len(first.Rows) != 2 {
 		t.Fatalf("first page=%d err=%v", len(first.Rows), err)
 	}
 	if first.Rows[0].ID != "cap_h4" || first.Rows[1].ID != "cap_h3" || first.Next == "" {
 		t.Fatalf("first page order/cursor wrong: %+v", first.Rows)
 	}
-	second, err := store.HistoryPage(ctx, scope, first.Next, 2)
+	second, err := store.HistoryPage(ctx, scope, first.Next, 2, "")
 	if err != nil || len(second.Rows) != 2 || second.Rows[0].ID != "cap_h2" || second.Rows[1].ID != "cap_h1" {
 		t.Fatalf("second page=%+v err=%v", second.Rows, err)
 	}
-	third, err := store.HistoryPage(ctx, scope, second.Next, 2)
+	third, err := store.HistoryPage(ctx, scope, second.Next, 2, "")
 	if err != nil || len(third.Rows) != 1 || third.Rows[0].ID != "cap_h0" || third.Next != "" {
 		t.Fatalf("last page=%+v err=%v", third, err)
 	}
 
 	// An invalid cursor is rejected instead of scanning unbounded.
-	if _, err := store.HistoryPage(ctx, scope, HistoryCursor("not-a-cursor"), 2); err == nil {
+	if _, err := store.HistoryPage(ctx, scope, HistoryCursor("not-a-cursor"), 2, ""); err == nil {
 		t.Fatal("invalid cursor accepted")
 	}
 	// Negative limits fall back to the default page size rather than unbounded scans.
-	defaultPage, err := store.HistoryPage(ctx, scope, "", -1)
+	defaultPage, err := store.HistoryPage(ctx, scope, "", -1, "")
 	if err != nil || len(defaultPage.Rows) != 5 {
 		t.Fatalf("default history page=%d err=%v", len(defaultPage.Rows), err)
 	}
@@ -1345,7 +1345,7 @@ func TestHubRecordStoreHistoryPagingDuringConcurrentUpdates(t *testing.T) {
 		created := legacyBaseTime.Add(time.Duration(i/3) * time.Second)
 		want[total-1-i] = insertStatefulCapture(t, store, hub, fmt.Sprintf("cap_conc_%02d", i), fmt.Sprintf("op-conc-%05d", i), created)
 	}
-	first, err := store.HistoryPage(ctx, scope, "", HistoryPageSize)
+	first, err := store.HistoryPage(ctx, scope, "", HistoryPageSize, "")
 	if err != nil || len(first.Rows) != HistoryPageSize || first.Next == "" {
 		t.Fatalf("first page: rows=%d next=%q err=%v", len(first.Rows), first.Next, err)
 	}
@@ -1392,7 +1392,7 @@ func TestHubRecordStoreHistoryPagingDuringConcurrentUpdates(t *testing.T) {
 		t.Helper()
 		for len(remaining) > 0 {
 			count := min(HistoryPageSize, len(remaining))
-			page, err := store.HistoryPage(ctx, scope, cursor, HistoryPageSize)
+			page, err := store.HistoryPage(ctx, scope, cursor, HistoryPageSize, "")
 			if err != nil || len(page.Rows) != count || (page.Next == "") != (count == len(remaining)) {
 				t.Fatalf("after %q: rows=%d next=%q err=%v, want %d of %d", cursor, len(page.Rows), page.Next, err, count, len(remaining))
 			}
@@ -1418,7 +1418,7 @@ func TestHubRecordStoreHistoryPageScanUpperBoundSkipsNewerPrefix(t *testing.T) {
 		insertStatefulCapture(t, store, hub, fmt.Sprintf("cap_bound_%d", i), fmt.Sprintf("op-bound-%05d", i), created)
 	}
 
-	first, err := store.HistoryPage(ctx, scope, "", 2)
+	first, err := store.HistoryPage(ctx, scope, "", 2, "")
 	if err != nil || len(first.Rows) != 2 || first.Next == "" {
 		t.Fatalf("first page=%+v err=%v", first.Rows, err)
 	}
@@ -1432,7 +1432,7 @@ func TestHubRecordStoreHistoryPageScanUpperBoundSkipsNewerPrefix(t *testing.T) {
 	// The cursor is the last row of page 1 (cap_bound_3). The storage scan must be bounded at that timestamp and must
 	// not even order the newer cap_bound_4 row. The cursor's own timestamp stays inside the exclusive upper so the ID
 	// tie-break can drop cap_bound_3 itself without dropping same-timestamp neighbours.
-	second, err := store.HistoryPage(ctx, scope, first.Next, 2)
+	second, err := store.HistoryPage(ctx, scope, first.Next, 2, "")
 	if err != nil || len(second.Rows) != 2 {
 		t.Fatalf("second page=%+v err=%v", second.Rows, err)
 	}
@@ -1456,7 +1456,7 @@ func TestHubRecordStoreHistoryPageScanUpperBoundSkipsNewerPrefix(t *testing.T) {
 		t.Fatalf("deep page storage candidates = %d, want 4 (newer prefix rescanned)", last)
 	}
 
-	third, err := store.HistoryPage(ctx, scope, second.Next, 2)
+	third, err := store.HistoryPage(ctx, scope, second.Next, 2, "")
 	if err != nil || len(third.Rows) != 1 || third.Rows[0].ID != "cap_bound_0" || third.Next != "" {
 		t.Fatalf("last page=%+v err=%v", third.Rows, err)
 	}
@@ -1479,7 +1479,7 @@ func TestHubRecordStoreHistoryPageTiesAcrossPageBoundary(t *testing.T) {
 	seen := map[CaptureID]struct{}{}
 	var cursor HistoryCursor
 	for page := range 3 {
-		got, err := store.HistoryPage(ctx, scope, cursor, 2)
+		got, err := store.HistoryPage(ctx, scope, cursor, 2, "")
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}

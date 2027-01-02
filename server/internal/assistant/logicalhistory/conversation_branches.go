@@ -160,7 +160,7 @@ func (s *Component) isRewindAssistantConversation(ctx context.Context, machine, 
 		return true
 	}
 	if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
-		if c, err := s.host.LogicalConversation(ctx, st, machine, sid); err == nil && c != nil {
+		if c, err := s.physicalLogicalConversation(ctx, st, machine, sid); err == nil && c != nil {
 			return true
 		}
 	}
@@ -257,7 +257,7 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 
 	var logicalConv *db.LogicalConversation
 	if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
-		c, err := s.host.LogicalConversation(ctx, st, machine, sid)
+		c, err := s.physicalLogicalConversation(ctx, st, machine, sid)
 		if err != nil {
 			return nil, err
 		}
@@ -342,10 +342,10 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 			s.host.Logf("what a rewind of %s took out: %v", textfmt.Short(sid), err)
 		}
 	}
-	s.host.HistoryRewound(machine, sid)
+	s.historyRewound(machine, sid)
 	if logicalConv != nil {
 		if active, ok := logicalConv.Active(); ok {
-			s.host.HistoryRewound(active.MachineID, active.SessionID)
+			s.historyRewound(active.MachineID, active.SessionID)
 		}
 	}
 	if kept.id != "" {
@@ -672,9 +672,12 @@ func (c *Component) dispatchSessionRewind(ctx context.Context, machine string, c
 			return out, err
 		}
 	}
-	d := c.host.PhysicalDevices()
+	d := c.PhysicalDevices()
 	if d == nil {
-		return c.host.Hub().DeviceCall(ctx, assistantwire.DeviceCall{Device: machine, Method: call.Method, Params: call.Params})
+		if h := c.hub(); h != nil {
+			return h.DeviceCall(ctx, assistantwire.DeviceCall{Device: machine, Method: call.Method, Params: call.Params})
+		}
+		return nil, errNoDevices
 	}
 	rawReq, err := json.Marshal(call)
 	if err != nil {
@@ -748,10 +751,12 @@ func (c *Component) readBack(ctx context.Context, machine, sid string, logicalCo
 				return nil, "", false
 			}
 			pageData, err = c.Call(snapCtx, st, logicalConv, assistantwire.DeviceSessionItems, rawParams)
-		} else if d := c.host.PhysicalDevices(); d != nil {
+		} else if d := c.PhysicalDevices(); d != nil {
 			pageData, err = d.CallNode(snapCtx, machine, assistantwire.DeviceSessionItems, rawParams)
+		} else if h := c.hub(); h != nil {
+			pageData, err = h.DeviceCall(snapCtx, assistantwire.DeviceCall{Device: machine, Method: assistantwire.DeviceSessionItems, Params: rawParams})
 		} else {
-			pageData, err = c.host.Hub().DeviceCall(snapCtx, assistantwire.DeviceCall{Device: machine, Method: assistantwire.DeviceSessionItems, Params: rawParams})
+			return nil, "", false
 		}
 		if err != nil {
 			return nil, "", false
@@ -1510,7 +1515,7 @@ func (c *Component) segmentRewound(ctx context.Context, machine, sid, history st
 	if !ok || !strings.HasPrefix(history, "logical:") {
 		return false
 	}
-	conv, err := c.host.LogicalConversation(ctx, st, machine, sid)
+	conv, err := c.physicalLogicalConversation(ctx, st, machine, sid)
 	if err != nil || conv == nil {
 		return false
 	}
@@ -1537,7 +1542,7 @@ func (s *Component) fetchNodeBranchPoints(ctx context.Context, machine, sid stri
 	targetMachine, targetSID := machine, sid
 	var logicalSegID string
 	if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
-		if c, err := s.host.LogicalConversation(cctx, st, machine, sid); err == nil && c != nil {
+		if c, err := s.physicalLogicalConversation(cctx, st, machine, sid); err == nil && c != nil {
 			active, ok := c.Active()
 			if !ok {
 				return nil, ""
@@ -1555,10 +1560,10 @@ func (s *Component) fetchNodeBranchPoints(ctx context.Context, machine, sid stri
 	var raw json.RawMessage
 	if logicalSegID != "" || targetMachine != machine || targetSID != sid {
 		raw, err = s.host.ReadPhysical(cctx, targetMachine, assistantwire.DeviceSessionBranches, json.RawMessage(params))
-	} else if d := s.host.PhysicalDevices(); d != nil {
+	} else if d := s.PhysicalDevices(); d != nil {
 		raw, err = d.CallNode(cctx, targetMachine, assistantwire.DeviceSessionBranches, params)
-	} else if s.host.Hub() != nil {
-		raw, err = s.host.Hub().DeviceCall(cctx, assistantwire.DeviceCall{Device: targetMachine, Method: assistantwire.DeviceSessionBranches, Params: params})
+	} else if h := s.hub(); h != nil {
+		raw, err = h.DeviceCall(cctx, assistantwire.DeviceCall{Device: targetMachine, Method: assistantwire.DeviceSessionBranches, Params: params})
 	}
 	if err != nil || len(raw) == 0 {
 		return nil, logicalSegID
@@ -1677,7 +1682,7 @@ func (c *Component) handleGetConversationBranch(w http.ResponseWriter, r *http.R
 		apierr.Write(w, http.StatusBadRequest, errors.New("machine_id, session_id, and branch_id are required"))
 		return
 	}
-	mid = c.host.Canonical(mid)
+	mid = c.canonical(mid)
 	if r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.host.HiddenFromExtension(ctx, sid) {
 		apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 		return
@@ -1808,10 +1813,10 @@ func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, s
 				return combined, false
 			}
 			pageData, err = c.Call(snapCtx, st, logicalConv, assistantwire.DeviceSessionItems, rawParams)
-		} else if d := c.host.PhysicalDevices(); d != nil {
+		} else if d := c.PhysicalDevices(); d != nil {
 			pageData, err = d.CallNode(snapCtx, machine, assistantwire.DeviceSessionItems, rawParams)
-		} else if c.host.Hub() != nil {
-			pageData, err = c.host.Hub().DeviceCall(snapCtx, assistantwire.DeviceCall{Device: machine, Method: assistantwire.DeviceSessionItems, Params: rawParams})
+		} else if h := c.hub(); h != nil {
+			pageData, err = h.DeviceCall(snapCtx, assistantwire.DeviceCall{Device: machine, Method: assistantwire.DeviceSessionItems, Params: rawParams})
 		} else {
 			return combined, false
 		}
@@ -1865,7 +1870,7 @@ func (s *Component) readNodeSubtree(ctx context.Context, mid, sid, rootUUID stri
 	targetMachine, targetSID := mid, sid
 	var logicalSeg *db.LogicalConversation
 	if st, ok := s.host.Store().(ports.LogicalConversationStore); ok {
-		if c, err := s.host.LogicalConversation(ctx, st, mid, sid); err == nil && c != nil {
+		if c, err := s.physicalLogicalConversation(ctx, st, mid, sid); err == nil && c != nil {
 			active, ok := c.Active()
 			if !ok {
 				return out, errNoSuchConversation
@@ -1888,10 +1893,10 @@ func (s *Component) readNodeSubtree(ctx context.Context, mid, sid, rootUUID stri
 	var raw json.RawMessage
 	if logicalSeg != nil {
 		raw, err = s.host.ReadPhysical(ctx, targetMachine, assistantwire.DeviceSessionBranchSubtree, json.RawMessage(params))
-	} else if d := s.host.PhysicalDevices(); d != nil {
+	} else if d := s.PhysicalDevices(); d != nil {
 		raw, err = d.CallNode(ctx, targetMachine, assistantwire.DeviceSessionBranchSubtree, params)
-	} else if s.host.Hub() != nil {
-		raw, err = s.host.Hub().DeviceCall(ctx, assistantwire.DeviceCall{Device: targetMachine, Method: assistantwire.DeviceSessionBranchSubtree, Params: params})
+	} else if h := s.hub(); h != nil {
+		raw, err = h.DeviceCall(ctx, assistantwire.DeviceCall{Device: targetMachine, Method: assistantwire.DeviceSessionBranchSubtree, Params: params})
 	} else {
 		return out, errNoDevices
 	}
@@ -2028,7 +2033,7 @@ func (c *Component) readBranchGroupsForPayload(ctx context.Context, mid, sid str
 	var logical *db.LogicalConversation
 	if len(wantUUIDs) > 0 {
 		if st, ok := c.host.Store().(ports.LogicalConversationStore); ok {
-			logical, _ = c.host.LogicalConversation(ctx, st, mid, sid)
+			logical, _ = c.physicalLogicalConversation(ctx, st, mid, sid)
 		}
 	}
 	activeItems, activeWhole := c.readActiveItemsForBranchMeta(ctx, mid, sid, logical, wantUUIDs, segID)

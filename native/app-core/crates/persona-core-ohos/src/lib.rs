@@ -374,6 +374,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_meeting_echo(input: String) -> Result<String> {
+        persona_core::meeting_echo::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_meeting_transcription_problems(input: String) -> Result<String> {
+        persona_core::meeting_transcription_problems::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_capability_matrix(input: String) -> Result<String> {
+        persona_core::capability_matrix::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
