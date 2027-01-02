@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -12,8 +10,8 @@ import (
 )
 
 func TestRunHistoryRetainsEnabledRecurringTaskFloorAndPreservesStreak(t *testing.T) {
-	n := newFakeHub().withMachine()
-	h := newStorelessService(t, n)
+	n := newSchedFakeHub().withMachine()
+	h := newSchedStorelessService(t, n)
 	setTasks(h,
 		schedule.Task{ID: "nightly", Title: "Nightly audit", Prompt: "audit", Repeat: schedule.RepeatDaily, Time: "02:00", Enabled: true},
 		schedule.Task{ID: "patrol", Title: "Fast patrol", Prompt: "patrol", Repeat: schedule.RepeatInterval, EveryMinutes: 5, Enabled: true},
@@ -33,7 +31,7 @@ func TestRunHistoryRetainsEnabledRecurringTaskFloorAndPreservesStreak(t *testing
 		outcome(h, "patrol", schedule.RunOK, "")
 	}
 
-	sc := h.schedule().LoadSchedule(context.Background())
+	sc := h.ScheduleComponent().LoadSchedule(context.Background())
 	sc.Mu.Lock()
 	runs := slices.Clone(sc.Runs)
 	sc.Mu.Unlock()
