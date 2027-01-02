@@ -92,6 +92,8 @@ type activeQueryTestExtensions struct {
 	readCalls int
 }
 
+func (*activeQueryTestExtensions) ConnectorTool(string) bool { return false }
+
 func (e *activeQueryTestExtensions) MemorySourceReads(ctx context.Context, b extmgr.MemoryReadBounds) []extmgr.MemorySourceRead {
 	e.extMu.Lock()
 	e.readCalls++
