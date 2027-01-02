@@ -35,6 +35,12 @@ func (s *quietRelayHubStore) SettleSend(ctx context.Context, id, state string) e
 
 func quietRelayHub(t *testing.T) (*Hub, *assistantNode) {
 	t.Helper()
+	return quietRelayHubWith(t, func(h *Hub) { connectAssistant(t, h) })
+}
+
+// quietRelayHubWith lets a test connect its own assistant, such as one that runs its loops.
+func quietRelayHubWith(t *testing.T, connect func(*Hub)) (*Hub, *assistantNode) {
+	t.Helper()
 	h := newTestHub(t)
 	h.store = &quietRelayHubStore{
 		settingsStore: &settingsStore{vals: map[string][]byte{}},
@@ -59,7 +65,7 @@ func quietRelayHub(t *testing.T) (*Hub, *assistantNode) {
 	for _, s := range list {
 		n.known[s.SessionID] = true
 	}
-	connectAssistant(t, h)
+	connect(h)
 	eventually(t, 5*time.Second, "main conversation reported", func() bool { return h.isMainOn("server", "main-0001") })
 	return h, n
 }

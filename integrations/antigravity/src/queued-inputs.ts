@@ -4,7 +4,7 @@ import { lstatSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { isImageReference, localMediaPath, readMediaImageResult, type MediaReference } from "./media.js";
 import { isDoneStepStatus, normalizeStepSource, normalizeStepStatus, normalizeStepType } from "./errors.js";
-import { cleanUserText, readTranscriptAsync } from "./map.js";
+import { cleanUserText, isCompactCommand, readTranscriptAsync } from "./map.js";
 import { atOrAfter, comparableInput, comparablePromptText } from "./prompt-session.js";
 import { sessionFile, type SessionIdentity } from "./session-state.js";
 import { explicitInput, type TurnStep } from "./turn-lifecycle.js";
@@ -445,6 +445,23 @@ function ownPlace(input: QueuedInput, step: NativeStep, state: State, steps: rea
     (!!text || mediaImages(other).length === input.images.length));
   return found.length === sends.length && found.indexOf(step) === near.findIndex(send => send.input) &&
     found.every((other, i) => atOrAfter(Date.parse(other.created_at!), sends[i]!.at));
+}
+
+// agy can run a /compact without exporting its input. That echo never comes, and its place belongs to the next message,
+// so the receipt takes a place that no input has.
+const UNEXPORTED_ORDINAL = Number.MAX_SAFE_INTEGER;
+
+/** The checkpoint that a dispatched /compact wrote, when the export leaves out its input. One that another /compact
+ *  has (taken) is not evidence for this one too. */
+function unexportedCompaction(input: QueuedInput, steps: readonly NativeStep[], taken: (step: NativeStep) => boolean): NativeStep | undefined {
+  const { dispatch } = input;
+  if (!dispatch || input.images.length || !isCompactCommand(cleanUserText(input.text))) return undefined;
+  const later = steps.filter(step => Number.isSafeInteger(step.step_index) && step.step_index! > dispatch.after &&
+    atOrAfter(Date.parse(step.created_at!), dispatch.at));
+  const at = later.findIndex(step => normalizeStepType(step.type) === "CHECKPOINT" && isDoneStepStatus(step.status) && !taken(step));
+  // An exported input before it is the command itself, which its echo confirms, or another message. The checkpoint
+  // alone then does not tell whether the command ran.
+  return at < 0 || later.slice(0, at).some(explicitInput) ? undefined : later[at];
 }
 
 function hasTruncatedField(step: NativeStep): boolean {
@@ -1043,15 +1060,27 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       try { options.log(line); } catch { /* Diagnostics cannot prevent a checkpoint. */ }
     };
     const byId = new Map<string, QueuedInput>(), byOrdinal = new Map<number, QueuedInput | null>();
+    const confirmed = new Map<QueuedInput, Echo>();
+    const checkpointDigest = (step: NativeStep) => echoDigest(step.native_step_index ?? step.step_index, "", step.created_at);
+    const takenCheckpoint = (step: NativeStep) => {
+      const digest = checkpointDigest(step);
+      return state.receipts.some(receipt => hasEchoDigest(receipt.echo, digest)) ||
+        [...confirmed.values()].some(echo => hasEchoDigest(echo, digest));
+    };
     for (const input of state.inputs) {
       if (!input.dispatch) continue;
       pending++;
+      const checkpoint = unexportedCompaction(input, steps, takenCheckpoint);
+      if (checkpoint) {
+        confirmed.set(input, { ordinal: UNEXPORTED_ORDINAL, digest: checkpointDigest(checkpoint) });
+        continue;
+      }
       if (input.clientMsgId) byId.set(input.clientMsgId, input);
       const { ordinal } = input.dispatch;
       byOrdinal.set(ordinal, byOrdinal.has(ordinal) ? null : input);
     }
     const receiptsByOrd = receiptsByOrdinal(state);
-    if (!byOrdinal.size && !receiptsByOrd.size) {
+    if (!byOrdinal.size && !receiptsByOrd.size && !confirmed.size) {
       watchedDeps.delete(rawId);
       return;
     }
@@ -1349,7 +1378,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       return undefined;
     }
 
-    const confirmed = new Map<QueuedInput, Echo>();
     const amended = new Map<string, Echo>();
     // The step already confirmed a message, wherever it stood then, and also one without a client ID.
     const owned = (step: NativeStep) => {

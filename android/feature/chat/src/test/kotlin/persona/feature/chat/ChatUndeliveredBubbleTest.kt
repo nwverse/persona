@@ -173,6 +173,11 @@ class ChatUndeliveredBubbleTest {
             listOf(DeliveryAction.StopBackgroundAndSend, DeliveryAction.Edit, DeliveryAction.Delete),
             undeliveredBubbleActions(base.copy(blocker = UndeliveredBlocker.BACKGROUND_TASKS), canSend = true, canSendNow = true),
         )
+        // A message waking its idle conversation has no earlier turn to interrupt.
+        assertEquals(
+            listOf(DeliveryAction.Edit, DeliveryAction.Cancel),
+            undeliveredBubbleActions(base.copy(blocker = UndeliveredBlocker.WAKING), canSend = true, canSendNow = true),
+        )
         // Failed, away-computer held, and logical-reason rows never offer SendNow or Edit.
         assertEquals(
             listOf(DeliveryAction.Retry, DeliveryAction.Delete),

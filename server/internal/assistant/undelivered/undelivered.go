@@ -181,6 +181,13 @@ func (k KeptMessage) inDoubt() bool {
 	return !k.TriedAt.IsZero() && !k.OwnerRetry
 }
 
+// stopWaking: the try that was to wake the conversation ended without an answer, so the message only waits to be found.
+func (k *KeptMessage) stopWaking() {
+	if k.waking() {
+		k.Blocker = ""
+	}
+}
+
 func (k KeptMessage) text() string {
 	t, _ := k.Params["text"].(string)
 	return t
@@ -313,7 +320,13 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 		(p.Code == assistantwire.CodeConversationBusy && p.Reason == assistantwire.BusyReasonCompacting)
 	waitCompaction := compacting
 	waitBackground := p.Code == assistantwire.CodeConversationBusy && p.Blocker == proto.UndeliveredBlockerBackgroundTasks
+	// An idle conversation being woken has no work to wait for and its session list may never change: this message's
+	// own try wakes it, at once (#53222).
+	waking := undeliveredbg.IsWakingRefusal(p.Code, p.Reason) && !switching
 	nextAt := now.Add(undeliveredBackoff[0])
+	if waking {
+		nextAt = now
+	}
 	if waitCompaction {
 		nextAt = now.Add(undeliveredCompactionFallback)
 	}
@@ -332,9 +345,12 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	k := KeptMessage{ID: id, Machine: p.MachineID, Session: p.SessionID, Params: params, Human: p.Human, ChannelOwner: p.ChannelOwner, Lang: string(lang), CredentialID: p.CredentialID, OriginDeviceID: p.OriginDeviceID,
 		WaitRestart: p.Code == nodeproto.CodeRestarting,
 		At:          now, State: proto.UndeliveredWaiting, Attempts: 1, NextAt: nextAt, CompactionEndedAt: settleEndedAt,
-		Error: undeliveredbg.Reason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy && !compacting, WaitBackground: waitBackground, WaitCompaction: waitCompaction}
+		Error: undeliveredbg.Reason(lang, p.Code), WaitIdle: p.Code == assistantwire.CodeConversationBusy && !compacting && !waking, WaitBackground: waitBackground, WaitCompaction: waitCompaction}
 	if compacting {
 		k.Error = undeliveredbg.Reason(lang, assistantwire.CodeConversationCompacting)
+	}
+	if waking {
+		k.Blocker, k.Error = proto.UndeliveredBlockerWaking, i18n.T(lang, "assistant-undelivered.waking")
 	}
 	if waitBackground {
 		k.Blocker, k.BackgroundTasks, k.BackgroundTasksCount = proto.UndeliveredBlockerBackgroundTasks, slices.Clone(p.BackgroundTasks), max(p.BackgroundTasksCount, len(p.BackgroundTasks))
@@ -452,9 +468,14 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 	return nil
 }
 
+// queued: the message waits its turn rather than on a failure. One waking its conversation stays so during the try
+// that wakes it, which is already marked as one that may go in.
 func (k KeptMessage) queued() bool {
-	return k.State == proto.UndeliveredWaiting && !k.inDoubt() && (k.WaitIdle || k.WaitBackground || k.WaitCompaction || k.WaitBehind)
+	return k.State == proto.UndeliveredWaiting &&
+		(k.waking() || !k.inDoubt() && (k.WaitIdle || k.WaitBackground || k.WaitCompaction || k.WaitBehind))
 }
+
+func (k KeptMessage) waking() bool { return k.Blocker == proto.UndeliveredBlockerWaking }
 
 // Shown is k as a conversation's row shows it.
 func (k KeptMessage) Shown() proto.UndeliveredMessage {
@@ -835,7 +856,13 @@ func (c *Component) Loop(ctx context.Context) {
 		// save keeps such a deadline); the wait itself is measured from now, after the pass, so the pass duration
 		// (a slow send call) is not waited a second time.
 		started := time.Now()
-		c.undeliveredPass(ctx, started)
+		woken := c.passServingWakes(ctx, started, wake)
+		if ctx.Err() != nil {
+			return
+		}
+		if woken {
+			continue // as for a wake that waited until the pass ended: one more look at what it was for
+		}
 		wait := undeliveredTick
 		if next, ok := c.nextDeadline(started); ok {
 			// A deadline that expired during the pass needs the minimum wait below.
@@ -860,6 +887,33 @@ func (c *Component) Loop(ctx context.Context) {
 		case <-wake:
 		}
 	}
+}
+
+// passServingWakes runs a pass, and one more for each wake that comes before it ends: a conversation that takes long
+// to wake must not hold up a message just kept for another. A conversation already being sent to is left alone by the
+// later passes (sending). It returns once all have ended, and whether a wake came meanwhile. A canceled ctx starts no
+// more passes.
+func (c *Component) passServingWakes(ctx context.Context, started time.Time, wake <-chan struct{}) (woken bool) {
+	ended := make(chan struct{})
+	pass := func(at time.Time) {
+		c.undeliveredPass(ctx, at)
+		ended <- struct{}{}
+	}
+	go pass(started)
+	for running := 1; running > 0; {
+		select {
+		case <-ended:
+			running--
+		case <-wake:
+			if ctx.Err() != nil {
+				continue
+			}
+			woken = true
+			running++
+			go pass(time.Now())
+		}
+	}
+	return woken
 }
 
 // nextDeadline reports the earliest NextAt strictly after the pass started among waiting messages that can still be
@@ -1200,6 +1254,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				m.Attempts++
 				m.LookUntil, m.Looks, m.NextAt = now.Add(undeliveredLookFor), 0, now.Add(undeliveredWait(1))
 				m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), undeliveredbg.ErrCode(err))
+				m.stopWaking()
 			})
 			c.host.Logf("undelivered: a kept message to %s may have gone in (try %d): %v; looking for it", textfmt.Short(id), k.Attempts+1, err)
 		case undeliveredbg.Gone(err, codeSessionNotFound, assistantwire.CodeBadRequest):
@@ -1223,6 +1278,7 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				(code == assistantwire.CodeConversationBusy && assistantwire.BusyReason(reason) == assistantwire.BusyReasonCompacting)
 			blocker, bgTasks, bgCount := undeliveredbg.ErrBackgroundTasks(err)
 			waitBackground := code == assistantwire.CodeConversationBusy && blocker == proto.UndeliveredBlockerBackgroundTasks
+			waking := undeliveredbg.IsWakingRefusal(code, assistantwire.BusyReason(reason))
 			unavailable := unavailableRefusal(err)
 			now := time.Now().UTC()
 			saveErr = c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
@@ -1243,11 +1299,14 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 				} else if compacting {
 					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
 					m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), assistantwire.CodeConversationCompacting)
+				} else if waking {
+					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = proto.UndeliveredBlockerWaking, nil, 0
+					m.Error = i18n.T(i18n.Lang(m.Lang), "assistant-undelivered.waking")
 				} else {
 					m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
 					m.Error = undeliveredbg.Reason(i18n.Lang(m.Lang), code)
 				}
-				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = code == assistantwire.CodeConversationBusy && !compacting, waitBackground, compacting, false
+				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = code == assistantwire.CodeConversationBusy && !compacting && !waking, waitBackground, compacting, false
 				m.WaitRestart = code == nodeproto.CodeRestarting
 				m.WaitAvailable = unavailable
 				// Nothing typed: the mark is as before the try. A first try's is cleared (the next need not look
@@ -1348,6 +1407,7 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 		}
 		if m.LookUntil.IsZero() {
 			m.LookUntil = now.Add(undeliveredLookFor) // the manager stopped during the try: the look begins now
+			m.stopWaking()
 		}
 		if !now.Before(m.LookUntil) {
 			m.State, m.Error, failed = proto.UndeliveredFailed, i18n.T(i18n.Lang(m.Lang), "assistant-undelivered.may_have_gone_in"), true

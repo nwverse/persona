@@ -194,7 +194,7 @@ test('Send now interrupts the active turn once, without a dialog, resend or dele
   const model = client(), gate = Promise.withResolvers();
   const kept = { id: 'kept', state: 'waiting', queued: true, text: 'next' };
   for (const override of [{ reason: 'queued' }, { reason: 'awaiting_receipt' }, { computer: 'away' },
-    { blocker: 'background_tasks' }, { state: 'failed' }, { queued: false }, { delete_only: true }]) {
+    { blocker: 'background_tasks' }, { blocker: 'waking' }, { state: 'failed' }, { queued: false }, { delete_only: true }]) {
     assert.equal(HeldAgentMessage.from({ ...kept, ...override }).waitsForWork(), false);
   }
   const row = ResourceRow.from({ id: 'thread', session_id: 'thread', machine_id: 'machine', state: 'working',
@@ -235,6 +235,33 @@ test('Send now interrupts the active turn once, without a dialog, resend or dele
   await sendNow();
   assert.equal(stops, 1);
   assert.match(component('ConversationInteractionHost'), /composer_queue_send_now[\s\S]+?this\.onRetryHeld\(this\.message\)/);
+});
+
+test('a message that wakes its idle conversation offers Cancel, and never Send now for its own turn', async () => {
+  const model = client();
+  const waking = { id: 'kept', state: 'waiting', queued: true, text: 'next', blocker: 'waking', error: 'waking line' };
+  const row = ResourceRow.from({ id: 'thread', session_id: 'thread', machine_id: 'machine', state: 'working',
+    capabilities: { can_send: true, can_interrupt: true }, undelivered: [waking] }, 'conversation');
+  model.selected = row;
+  model.conversations = [row];
+  model.canInterrupt = () => true;
+  model.publishMessages();
+  const message = model.messages[0], host = heldControls(model, message);
+  let calls = 0;
+  model.repository = { async stop() { ++calls; }, async call() { ++calls; return { ok: true }; } };
+  assert.equal(message.held.queued, true);
+  assert.equal(message.held.line, 'waking line');
+  assert.ok(model.canStop());
+  assert.equal(host.offersSendNow(), false);
+  assert.equal(model.offersHeldAction(message, true), false);
+  assert.equal(model.heldBlockerFor(message), undefined);
+  await model.actOnHeld(message, true, () => true);
+  assert.equal(calls, 0);
+  assert.ok(model.offersHeldAction(message, false));
+  // Once its wake ended with a conversation at work, the same message offers Send now again.
+  row.raw = JSON.stringify({ ...row.data(), undelivered: [{ ...waking, blocker: undefined }] });
+  model.publishMessages();
+  assert.ok(heldControls(model, model.messages[0]).offersSendNow());
 });
 
 async function recording(t, live) {

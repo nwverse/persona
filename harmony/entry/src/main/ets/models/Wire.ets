@@ -418,6 +418,9 @@ export class HeldAgentMessage implements HeldMessageStatusInput {
       held.backgroundTasks = tasks;
       const rawCount = Wire.number(data, 'background_tasks_count', 0);
       held.backgroundTasksCount = Math.max(rawCount > 0 ? Math.floor(rawCount) : 0, tasks.length);
+    } else if (blocker === 'waking') {
+      // The message is waking its idle conversation: the turn that Send now would interrupt is its own.
+      held.blocker = blocker;
     }
     return held;
   }

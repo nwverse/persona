@@ -114,6 +114,7 @@ describe("a kept message waiting for the current work", () => {
     const others: [string, UndeliveredMessage, boolean?][] = [
       ["background tasks", { ...kept, blocker: "background_tasks", background_tasks_count: 1, error: "bg line" }],
       ["a compaction", kept, true],
+      ["its own wake of an idle conversation", { ...kept, blocker: "waking", error: "waking line" }],
       ["an away computer", { ...kept, queued: undefined, computer: "Studio", error: "held line" }],
       ["a logical input", { ...kept, queued: undefined, reason: "queued", error: "logical line" }],
       ["a switch under way", { ...kept, queued: undefined, reason: "switch_pending", error: "logical line" }],
@@ -125,5 +126,13 @@ describe("a kept message waiting for the current work", () => {
       expect(line(), why).not.toContain("Running a command");
     }
     expect(work.interrupt).not.toHaveBeenCalled();
+  });
+
+  it("shows a wake of an idle conversation as on its way, never as a wait for current work or as not delivered", () => {
+    const waking = "Waking session — will send shortly";
+    act(() => root.render(<UndeliveredBubble mid="m" sid="s" m={{ ...kept, blocker: "waking", error: waking }} work={{}} />));
+    expect(line()).toBe(waking);
+    expect(host.querySelector("[data-undelivered-queued]")).not.toBeNull();
+    expect(buttons()).toEqual([t("chat-outboxbubbles.delete")]);
   });
 });

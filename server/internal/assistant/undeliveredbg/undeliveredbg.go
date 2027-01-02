@@ -116,6 +116,12 @@ func IsCompactionRefusal(err error) (string, assistantwire.BusyReason, bool) {
 	return "", "", false
 }
 
+// IsWakingRefusal reports whether a node left a message for its kept delivery only because the idle conversation's
+// runtime has to start first. Nothing is at work, so nothing will report that the message can go.
+func IsWakingRefusal(code string, reason assistantwire.BusyReason) bool {
+	return code == assistantwire.CodeConversationBusy && reason == assistantwire.BusyReasonWaking
+}
+
 // ChannelKeepParams builds the raw keepable send-params map for a channel message before
 // SendParams mutates it. Images are normalized to JSON-compatible maps so KeptMessage sees the
 // same structure both in memory and after a Postgres reload.

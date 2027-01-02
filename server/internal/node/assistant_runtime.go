@@ -754,7 +754,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 			if err := n.agyRevokedGuest(id); err != nil {
 				return "", err
 			}
-			return "", sessionexec.Refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-undelivered.not_saved"), nil)
+			return "", nodeassistant.Refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-undelivered.not_saved"), string(assistantwire.BusyReasonWaking))
 		}
 		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
 			return "", err

@@ -2168,10 +2168,11 @@ export interface UndeliveredMessage {
   /** A failed message that can only be deleted. */
   delete_only?: boolean;
   /** True when a waiting kept message is queued behind active conversation work (busy, compacting, or earlier queued
-   *  messages) rather than delayed by an offline computer or startup failure. */
+   *  messages), or goes in as its idle conversation wakes, rather than delayed by an offline computer or startup failure. */
   queued?: boolean;
-  /** Set when a waiting kept message is blocked only by running background tasks/monitors after the turn ended. */
-  blocker?: "background_tasks";
+  /** background_tasks: a waiting kept message is blocked only by running background tasks/monitors after the turn ended.
+   *  waking: the conversation was idle and its runtime starts for this message, so there is no work to interrupt. */
+  blocker?: "background_tasks" | "waking";
   /** Running background tasks blocking delivery of this message. */
   background_tasks?: BlockingBackgroundTask[];
   /** Total count of running background tasks blocking delivery (may exceed background_tasks.length). */

@@ -24,7 +24,10 @@ object UndeliveredReason {
 object UndeliveredBlocker {
     const val BACKGROUND_TASKS = "background_tasks"
 
-    val all: Set<String> = setOf(BACKGROUND_TASKS)
+    /** The conversation was idle and its runtime starts for this message: there is no current work to interrupt. */
+    const val WAKING = "waking"
+
+    val all: Set<String> = setOf(BACKGROUND_TASKS, WAKING)
 }
 
 /** One running background task or monitor holding a kept assistant message back (`proto.BlockingBackgroundTask`). */
@@ -47,7 +50,7 @@ data class HeldAgentMessage(
     @WireTime @SerialName("next_at") val nextAt: String? = null,
     val error: String? = null,
     @SerialName("delete_only") val deleteOnly: Boolean = false,
-    /** Waiting behind active conversation work (busy, compacting, or earlier queued messages) rather than offline/failure. */
+    /** Waiting behind active conversation work (busy, compacting, or earlier queued messages), or waking the idle conversation. */
     val queued: Boolean = false,
     val computer: String? = null,
     /** Logical conversation delivery queue reason (#17436); null on kept/held messages. */

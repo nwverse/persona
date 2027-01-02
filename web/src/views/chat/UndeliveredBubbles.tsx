@@ -135,7 +135,8 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const canDelete = !(m.reason && !failed);
   const now = useNow(m.reason === "awaiting_receipt");
   // kept until the current work ends (or behind one that is): what that work is, and Send now where it can be stopped
-  const waitsForWork = waiting && !m.reason && !m.computer && !compacting;
+  // a message that wakes its idle conversation waits for none: the turn about to run there is its own
+  const waitsForWork = waiting && !m.reason && !m.computer && !compacting && m.blocker !== "waking";
   const workNow = useNow(waitsForWork, WAIT_TICK_MS);
   const detail = waitsForWork ? waitDetail(m, work, workNow) : "";
   const sendNow = waitsForWork && work?.interrupt;
