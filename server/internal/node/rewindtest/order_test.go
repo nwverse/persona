@@ -81,7 +81,8 @@ func TestARewindToTheFirstMessageKeepsWhatWent(t *testing.T) {
 			went := func() { c.got("the running question", "the one that waits") }
 			late := &readsLate{Devices: c.remote.(managed).d, lost: lost, before: went}
 			lhHost := &lateHost{host, late}
-			_, err := logicalhistory.New(lhHost, logicalhistory.WithDeviceServices(lhHost)).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
+			opts := append([]logicalhistory.Option{logicalhistory.WithDeviceServices(lhHost)}, host.branchOptions()...)
+			_, err := logicalhistory.New(lhHost, opts...).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
 				Params: json.RawMessage(`{"session_id":"` + conversation + `","target_item_id":"u1#0","restore":"conversation","reason":"rewind","stop":true}`)})
 			if (err != nil) != lost {
 				t.Fatal(err)
@@ -95,7 +96,7 @@ func TestARewindToTheFirstMessageKeepsWhatWent(t *testing.T) {
 
 			c.restart() // whoever reads it next knows the store and the files
 			c.until("the new conversation", func() bool { return len(c.lines()) == 2 })
-			lh := logicalhistory.New(host, logicalhistory.WithDeviceServices(host))
+			lh := logicalhistory.New(host, append([]logicalhistory.Option{logicalhistory.WithDeviceServices(host)}, host.branchOptions()...)...)
 			params := json.RawMessage(`{"session_id":"` + conversation + `","limit":80}`)
 			page, err := host.DeviceLayer().CallNode(t.Context(), machine, assistantwire.DeviceSessionItems, params)
 			if err != nil {

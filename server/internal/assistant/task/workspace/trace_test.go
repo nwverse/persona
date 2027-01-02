@@ -37,11 +37,15 @@ const tracePattern = "GET /api/v1/todos/{id}/trace"
 
 func TestCausalTraceRouteAnswersTheToDosEvents(t *testing.T) {
 	base := platformtest.NewBase(t)
+	created := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	st := &traceStore{
+		MemStore: &platformtest.MemStore{},
+		blockers: map[string][]db.TodoBlockerRow{"t1": {{ID: "b1", TodoID: "t1", Kind: "pr", TargetRef: "https://example.com/pr/1", State: "active", CreatedAt: created}}},
+	}
+	base.SetStore(st)
 	h := newHost(base)
 	h.tasks["t1"] = newTask("t1", "Ship the report")
-	created := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	h.blockers = map[string][]db.TodoBlockerRow{"t1": {{ID: "b1", TodoID: "t1", Kind: "pr", TargetRef: "https://example.com/pr/1", State: "active", CreatedAt: created}}}
-	New(h).CausalTraceRoutes()
+	newComponent(h).CausalTraceRoutes()
 
 	w := traceRequest(t, base, tracePattern, "t1", "")
 	if w.Code != http.StatusOK {
@@ -72,7 +76,7 @@ func TestTraceRoutesRefuseWhatTheyMayNotShow(t *testing.T) {
 		h := newHost(base)
 		h.tasks["t1"] = newTask("t1", "Private")
 		h.hidden = map[string]bool{"t1": true}
-		c := New(h)
+		c := newComponent(h)
 		c.CausalTraceRoutes()
 		c.JourneyRoutes()
 
@@ -100,7 +104,7 @@ func TestJourneyRouteServesTheVisualAndTheJourneyOnTheViewsClock(t *testing.T) {
 	base := platformtest.NewBase(t)
 	h := newHost(base)
 	h.tasks["t1"] = newTask("t1", "Ship the report")
-	New(h).JourneyRoutes()
+	newComponent(h).JourneyRoutes()
 	if got := base.Patterns(); !slices.Equal(got, []string{
 		assistantwire.RouteTaskVisual, assistantwire.RouteTodoJourney,
 		assistantwire.RouteTaskJourney,
@@ -201,7 +205,7 @@ func TestJourneyInputReadsTheGraphOnlyWhenAsked(t *testing.T) {
 	h.neighbors = map[string][]string{"t1": {"t2"}}
 	h.waitingSince = map[string]time.Time{"t1": asked}
 	h.queue = map[string][]journey.QueueItem{"t1": {{PlanID: "p1", TaskIndex: 1, TodoID: "t1", Queue: &journey.Queue{Key: "repo"}}}}
-	c := New(h)
+	c := newComponent(h)
 
 	in, err := c.JourneyInput(t.Context(), h.tasks["t1"], false, false)
 	if err != nil {
@@ -272,13 +276,16 @@ func TestJourneyInputHidesNeighborsOnlyFromAnExtension(t *testing.T) {
 
 func TestJourneyInputSkipsBlockersItCannotReadAndStopsOnAToDoItCannotDecode(t *testing.T) {
 	base := platformtest.NewBase(t)
-	st := &traceStore{MemStore: &platformtest.MemStore{}, decisionErr: errBookDown}
+	st := &traceStore{
+		MemStore:    &platformtest.MemStore{},
+		blockers:    map[string][]db.TodoBlockerRow{"t1": {{ID: "b1"}}},
+		blockersErr: errBookDown,
+		decisionErr: errBookDown,
+	}
 	base.SetStore(st)
 	h := newHost(base)
 	h.tasks["t1"] = newTask("t1", "Ship the report")
-	h.blockers = map[string][]db.TodoBlockerRow{"t1": {{ID: "b1"}}}
-	h.blockersErr = errBookDown
-	c := New(h)
+	c := newComponent(h)
 	in, err := c.JourneyInput(t.Context(), h.tasks["t1"], false, false)
 	if err != nil || in.Blockers != nil || in.Decisions != nil {
 		t.Fatalf("failed reads = blockers %+v decisions %+v, err %v", in.Blockers, in.Decisions, err)
@@ -302,4 +309,137 @@ func TestJourneyInputSkipsBlockersItCannotReadAndStopsOnAToDoItCannotDecode(t *t
 	if _, err := c.JourneyInput(t.Context(), h.tasks["t1"], true, false); err == nil {
 		t.Fatal("decoded a neighbor journey cannot read")
 	}
+}
+
+func TestJourneyInputReadsBlockersDirectlyFromHostStore(t *testing.T) {
+	created := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	base := platformtest.NewBase(t)
+	st := &traceStore{
+		MemStore: &platformtest.MemStore{},
+		blockers: map[string][]db.TodoBlockerRow{
+			"t1": {{ID: "b1", TodoID: "t1", Kind: "pr", TargetRef: "https://example.com/pr/1", State: "active", Attempts: 2, CreatedAt: created}},
+		},
+	}
+	base.SetStore(st)
+	h := newHost(base)
+	h.tasks["t1"] = newTask("t1", "Blocked task")
+
+	in, err := New(h).JourneyInput(t.Context(), h.tasks["t1"], false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(st.reads, "blockers t1") {
+		t.Fatalf("store reads = %v, want blockers t1", st.reads)
+	}
+	if len(in.Blockers) != 1 || in.Blockers[0].ID != "b1" || in.Blockers[0].Attempts != 2 {
+		t.Fatalf("blockers = %+v", in.Blockers)
+	}
+
+	// A store without ListTodoBlockersByTodo returns empty non-nil blockers (matches Service.listTodoBlockers).
+	baseNoBlockers := platformtest.NewBase(t)
+	hNoBlockers := newHost(baseNoBlockers)
+	hNoBlockers.tasks["t1"] = newTask("t1", "Plain store task")
+	inPlain, err := New(hNoBlockers).JourneyInput(t.Context(), hNoBlockers.tasks["t1"], false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inPlain.Blockers == nil || len(inPlain.Blockers) != 0 {
+		t.Fatalf("plain store blockers = %#v, want empty non-nil slice", inPlain.Blockers)
+	}
+}
+
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := t.Context()
+
+	// Nil *Component and New(nil) must never panic and must fail closed.
+	for _, tc := range []struct {
+		name string
+		c    *Component
+	}{
+		{name: "nil component", c: nil},
+		{name: "nil host", c: New(nil)},
+		{name: "nil host with nil options", c: New(nil, nil, WithClock(nil), WithUnavailableErr(nil), WithQueueReader(nil), WithRunSessions(nil), WithMergeTrainTasks(nil))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.c.CausalTraceRoutes()
+			tc.c.JourneyRoutes()
+			tc.c.MergeTrainRoutes()
+
+			if _, err := tc.c.ProjectMergeTrain(ctx); err == nil {
+				t.Fatal("ProjectMergeTrain succeeded without host")
+			}
+			if _, err := tc.c.TodoStory(ctx, "t1"); err == nil {
+				t.Fatal("TodoStory succeeded without host")
+			}
+			if got := tc.c.TaskStoryNotice(ctx, nil); got != nil {
+				t.Fatalf("TaskStoryNotice(nil) = %+v, want nil", got)
+			}
+			if got := tc.c.DecisionStoryNotice(ctx, nil, nil, time.Time{}, ""); got != nil {
+				t.Fatalf("DecisionStoryNotice(nil) = %+v, want nil", got)
+			}
+			if in, err := tc.c.JourneyInput(ctx, nil, true, true); err != nil || in.Todo.ID != "" {
+				t.Fatalf("JourneyInput(nil) = %+v, %v", in, err)
+			}
+			if in, err := tc.c.JourneyInput(ctx, newTask("t1", "Task"), true, true); err != nil || in.Todo.ID != "t1" || in.AskWaiting || len(in.Neighbors) != 0 || len(in.Queue) != 0 {
+				t.Fatalf("JourneyInput without host = %+v, %v", in, err)
+			}
+
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/todos/t1/journey", nil)
+			r.SetPathValue("id", "t1")
+			tc.c.JourneyHandler()(w, r)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("JourneyHandler status = %d, want 503: %s", w.Code, w.Body)
+			}
+
+			vw := httptest.NewRecorder()
+			vr := httptest.NewRequest(http.MethodPut, "/api/v1/tasks/t1/visual", strings.NewReader(`{}`))
+			vr.SetPathValue("id", "t1")
+			tc.c.VisualHandler()(vw, vr)
+			if vw.Code != http.StatusBadRequest && vw.Code != http.StatusServiceUnavailable {
+				t.Fatalf("VisualHandler status = %d: %s", vw.Code, vw.Body)
+			}
+		})
+	}
+
+	// Valid host with omitted/nil options and nil Store: must not panic, uses safe defaults, and keeps extension hiding.
+	t.Run("omitted and nil options with nil store", func(t *testing.T) {
+		base := platformtest.NewBase(t)
+		base.SetStore(nil)
+		h := newHost(base)
+		h.tasks["t1"] = newTask("t1", "Visible")
+		h.tasks["t2"] = newTask("t2", "Secret")
+		h.neighbors = map[string][]string{"t1": {"t2"}}
+		h.hidden = map[string]bool{"t2": true}
+
+		c := New(h, nil, WithClock(nil), WithUnavailableErr(nil), WithQueueReader(nil), WithRunSessions(nil), WithMergeTrainTasks(nil))
+		c.CausalTraceRoutes()
+		c.JourneyRoutes()
+		c.MergeTrainRoutes()
+
+		// Extension hiding remains enforced on hidden target and hidden neighbors.
+		if w := traceRequest(t, base, assistantwire.RouteTodoJourney, "t2", "extension"); w.Code != http.StatusNotFound {
+			t.Fatalf("hidden extension journey status = %d, want 404", w.Code)
+		}
+		if w := traceRequest(t, base, assistantwire.RouteTodoJourney, "t1", "extension"); w.Code != http.StatusOK {
+			t.Fatalf("visible extension journey status = %d: %s", w.Code, w.Body)
+		} else if strings.Contains(w.Body.String(), "Secret") {
+			t.Fatalf("extension journey leaked hidden neighbor: %s", w.Body)
+		}
+
+		// Merge train safely returns empty snapshot with nil MergeTrainTasks and nil Store.
+		snap, err := c.ProjectMergeTrain(ctx)
+		if err != nil || len(snap.Repos) != 0 {
+			t.Fatalf("ProjectMergeTrain with omitted options = %+v, %v", snap, err)
+		}
+		if w := getMergeTrain(t, base, "extension"); w.Code != http.StatusOK {
+			t.Fatalf("merge train route status = %d: %s", w.Code, w.Body)
+		}
+
+		// Default unavailable error is used when WithUnavailableErr is nil.
+		h.loadErr = errBookDown
+		if w := traceRequest(t, base, tracePattern, "t1", ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), errDefaultTodosUnavailable.Error()) {
+			t.Fatalf("unavailable fallback = %d %s", w.Code, w.Body)
+		}
+	})
 }

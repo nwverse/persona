@@ -102,18 +102,24 @@ func (s *CodexStartup) Arm(space bool, logf func(string, ...any)) {
 // StartTurn sends turn/start only once the Persona tools are there, and returns when it
 // sent it, so the wait is not counted as the model's first-token latency.
 func (s *CodexStartup) StartTurn(ctx context.Context, thread string, call Caller, params, out any) (time.Time, error) {
-	if err := s.Await(ctx, thread, call); err != nil {
-		var u *Unavailable
-		if !errors.As(err, &u) {
-			return time.Time{}, err
-		}
-		s.mu.Lock()
-		space, logf := s.space, s.logf
-		s.mu.Unlock()
-		return time.Time{}, u.rpcError(ctx, "codex", space, logf)
+	if err := s.Ready(ctx, thread, call); err != nil {
+		return time.Time{}, err
 	}
 	sentAt := time.Now()
 	return sentAt, call(ctx, "turn/start", params, out)
+}
+
+// Ready is Await with the refusal that a sender gets: nothing was sent.
+func (s *CodexStartup) Ready(ctx context.Context, thread string, call Caller) error {
+	err := s.Await(ctx, thread, call)
+	var u *Unavailable
+	if !errors.As(err, &u) {
+		return err
+	}
+	s.mu.Lock()
+	space, logf := s.space, s.logf
+	s.mu.Unlock()
+	return u.rpcError(ctx, "codex", space, logf)
 }
 
 // Observe records an app-server notification and logs a Persona startup failure.

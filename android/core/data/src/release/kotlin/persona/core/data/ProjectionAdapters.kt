@@ -50,6 +50,10 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun sidebarChats(snapshot: persona.core.contracts.api.AssistantSnapshot, filtered: Boolean, orthogonal: Boolean,
+        main: Session?, directions: List<Session>, pinned: List<Session>, others: List<Session>,
+        groups: List<persona.core.domain.ConversationGroupSection<Session>>, recent: List<Session>, limit: Int) = Unit
+    fun fileIcon(name: String, attachment: Boolean, icon: String) = Unit
     fun approvalPolicy(entry: AnswerEntry, kind: String, locked: Boolean, actions: List<AvailableAction>) = Unit
     fun tokenCount(count: Long, label: String) = Unit
     fun todoReply(op: String, reply: TodoAskAnswered, local: TaskAnswerDelivery) = Unit
