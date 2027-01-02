@@ -74,7 +74,7 @@ function scanHeredocBody(body, embedded) {
         continue
       }
       if (body[next] === '{') {
-        const sub = readParamSub(body, next + 1, embedded, true, false)
+        const sub = readParamSub(body, next + 1, embedded, true)
         i = sub.end
         continue
       }
@@ -89,6 +89,13 @@ function scanHeredocBody(body, embedded) {
   }
 }
 
+function heredocDelims(a, b, c) {
+  const out = [a]
+  if (b !== undefined && b !== a) out.push(b)
+  if (c !== undefined && c !== a && c !== b) out.push(c)
+  return out
+}
+
 function consumeHeredocs(command, start, heredocs, embedded) {
   const n = command.length
   let i = start
@@ -100,7 +107,7 @@ function consumeHeredocs(command, start, heredocs, embedded) {
       const lineEnd = nl >= 0 ? nl : n
       let line = command.slice(i, lineEnd)
       if (hd.stripTabs) line = line.replace(/^\t+/, '')
-      if (line === hd.delim) {
+      if (hd.delims ? hd.delims.includes(line) : line === hd.delim) {
         bodyEnd = i
         i = nl >= 0 ? nl + 1 : n
         break
@@ -121,16 +128,23 @@ function readCommandSub(command, start) {
   let depth = 1
   let cmdPos = true
   let word = ''
+  let wordUnq = ''
+  let wordBash = ''
   let hasWord = false
   let wordQuoted = false
   let expectHeredoc = false
   let heredocStrip = false
   const heredocs = []
   const caseStack = []
+  const appendWord = (s) => {
+    word += s
+    wordUnq += s
+    wordBash += s
+  }
   const finishWord = () => {
     if (!hasWord) return
     if (expectHeredoc) {
-      heredocs.push({ delim: word, stripTabs: heredocStrip, quoted: wordQuoted })
+      heredocs.push({ delims: heredocDelims(word, wordUnq, wordBash), stripTabs: heredocStrip, quoted: wordQuoted })
       expectHeredoc = false
     } else {
       const top = caseStack.at(-1)
@@ -152,6 +166,8 @@ function readCommandSub(command, start) {
       }
     }
     word = ''
+    wordUnq = ''
+    wordBash = ''
     hasWord = false
     wordQuoted = false
   }
@@ -240,7 +256,7 @@ function readCommandSub(command, start) {
       }
       hasWord = true
       wordQuoted = true
-      word += command[i + 1]
+      appendWord(command[i + 1])
       i += 2
       continue
     }
@@ -250,7 +266,7 @@ function readCommandSub(command, start) {
         hasWord = true
         wordQuoted = true
         const ansi = readAnsiC(command, next + 1)
-        word += ansi.text
+        appendWord(ansi.text)
         i = ansi.end
         continue
       }
@@ -261,8 +277,10 @@ function readCommandSub(command, start) {
       }
       if (command[next] === '{') {
         hasWord = true
-        const sub = readParamSub(command, next + 1, null, false, false)
+        const sub = readParamSub(command, next + 1, null, false)
         word += sub.text
+        wordUnq += sub.unquotedText
+        wordBash += sub.bashText
         i = sub.end
         continue
       }
@@ -271,6 +289,8 @@ function readCommandSub(command, start) {
         wordQuoted = true
         const dq = readDoubleQuoted(command, next + 1, null)
         word += dq.text
+        wordUnq += dq.unquotedText
+        wordBash += dq.text
         i = dq.end
         continue
       }
@@ -279,7 +299,9 @@ function readCommandSub(command, start) {
       hasWord = true
       wordQuoted = true
       i++
-      while (i < n && command[i] !== "'") word += command[i++]
+      let sq = ''
+      while (i < n && command[i] !== "'") sq += command[i++]
+      appendWord(sq)
       if (i < n) i++
       continue
     }
@@ -288,6 +310,8 @@ function readCommandSub(command, start) {
       wordQuoted = true
       const dq = readDoubleQuoted(command, i + 1, null)
       word += dq.text
+      wordUnq += dq.unquotedText
+      wordBash += dq.text
       i = dq.end
       continue
     }
@@ -299,7 +323,7 @@ function readCommandSub(command, start) {
       continue
     }
     hasWord = true
-    word += ch
+    appendWord(ch)
     i++
   }
   return { body: command.slice(start, i), end: i }
@@ -326,94 +350,208 @@ function readBacktick(command, start, inDoubleQuotes) {
   return { body, end: i }
 }
 
-const PARAM_WORD_OP = /^(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\r\n]+\])?|[0-9]+|[*@#?$!-]):?[-=+]/
+const PARAM_WORD_OP_END = /^!?(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\r\n]+\])?|[0-9]+|[*@#?$!-]):?[-=+]$/
 
-function readParamSub(command, start, embedded, inDoubleQuotes = true, extractOperand = true) {
+function makeExpander() {
+  const segs = [{ text: '', explicit: false }]
+  return {
+    segs,
+    addText(s, explicit = true) {
+      const last = segs[segs.length - 1]
+      last.text += s
+      if (explicit || s.length > 0) last.explicit = true
+    },
+    split() {
+      const last = segs[segs.length - 1]
+      if (last.explicit) segs.push({ text: '', explicit: false })
+      else if (segs.length === 1) last.leadingSplit = true
+    },
+    addSub(subSegs) {
+      if (!subSegs || subSegs.length === 0) return
+      for (let idx = 0; idx < subSegs.length; idx++) {
+        const piece = subSegs[idx]
+        if (idx > 0 || piece.leadingSplit) this.split()
+        if (piece.explicit || piece.text.length > 0) this.addText(piece.text, piece.explicit)
+      }
+    },
+  }
+}
+
+function readParamSub(command, start, embedded, inDoubleQuotes = true) {
   const n = command.length
   let i = start
   let text = '${'
+  let unquotedText = '${'
+  let bashText = '${'
+  let header = ''
+  let headerDead = false
+  let inBracket = false
+  let opActive = false
+  let operandText = ''
+  const opExp = inDoubleQuotes ? null : makeExpander()
   while (i < n && command[i] !== '}') {
-    if (command[i] === '\\' && i + 1 < n) {
+    const ch = command[i]
+    if (ch === '\\' && i + 1 < n) {
       const next = command[i + 1]
       if (next === '\n') {
         i += 2
         continue
       }
-      text += `\\${next}`
+      const rawEsc = `\\${next}`
+      const unqEsc = !inDoubleQuotes
+        ? next
+        : ((next === '"' || next === '\\' || next === '$' || next === '`') ? next : rawEsc)
+      text += rawEsc
+      unquotedText += unqEsc
+      bashText += rawEsc
+      if (opActive) {
+        if (inDoubleQuotes) operandText += unqEsc
+        else opExp.addText(next, true)
+      } else {
+        headerDead = true
+      }
       i += 2
       continue
     }
-    if (!inDoubleQuotes && command[i] === "'") {
+    if (!inDoubleQuotes && ch === "'") {
       text += "'"
+      bashText += "'"
       i++
-      while (i < n && command[i] !== "'") text += command[i++]
+      let sq = ''
+      while (i < n && command[i] !== "'") sq += command[i++]
+      text += sq
+      unquotedText += sq
+      bashText += sq
       if (i < n) {
         text += "'"
+        bashText += "'"
         i++
       }
+      if (opActive) opExp.addText(sq, true)
+      else headerDead = true
       continue
     }
-    if (command[i] === '"') {
+    if (ch === '"') {
       const dq = readDoubleQuoted(command, i + 1, embedded)
       text += `"${dq.text}"`
+      unquotedText += dq.unquotedText
+      bashText += `"${dq.text}"`
+      if (opActive) {
+        if (inDoubleQuotes) operandText += dq.operandText
+        else opExp.addText(dq.operandText, true)
+      } else {
+        headerDead = true
+      }
       i = dq.end
       continue
     }
-    if (command[i] === '$') {
+    if (ch === '$') {
       const next = skipLineCont(command, i + 1)
       if (command[next] === '(') {
         const sub = readCommandSub(command, next + 1)
         embedded?.push(sub.body)
+        if (!opActive) headerDead = true
         i = sub.end
         continue
       }
       if (command[next] === '{') {
-        const sub = readParamSub(command, next + 1, embedded, inDoubleQuotes, false)
+        const sub = readParamSub(command, next + 1, embedded, inDoubleQuotes)
         text += sub.text
+        unquotedText += sub.unquotedText
+        bashText += sub.bashText
+        if (opActive) {
+          if (inDoubleQuotes) {
+            if (sub.hasOperand) operandText += sub.operandText
+          } else if (sub.hasOperand) {
+            opExp.addSub(sub.operandSegs)
+          }
+        } else {
+          headerDead = true
+        }
         i = sub.end
         continue
       }
       if (!inDoubleQuotes && command[next] === "'") {
         const ansi = readAnsiC(command, next + 1)
+        const rawEnd = ansi.end > next + 1 && command[ansi.end - 1] === "'" ? ansi.end - 1 : ansi.end
+        const rawSq = command.slice(next + 1, rawEnd)
         text += `$'${ansi.text}'`
+        unquotedText += `$${rawSq}`
+        bashText += `'${ansi.text}'`
+        if (opActive) opExp.addText(ansi.text, true)
+        else headerDead = true
         i = ansi.end
         continue
       }
       if (command[next] === '"') {
         const dq = readDoubleQuoted(command, next + 1, embedded)
         text += `$"${dq.text}"`
+        unquotedText += `$${dq.unquotedText}`
+        bashText += `"${dq.text}"`
+        if (opActive) {
+          if (inDoubleQuotes) operandText += dq.operandText
+          else opExp.addText(dq.operandText, true)
+        } else {
+          headerDead = true
+        }
         i = dq.end
         continue
       }
     }
-    if (command[i] === '`') {
+    if (ch === '`') {
       const sub = readBacktick(command, i + 1, inDoubleQuotes)
       embedded?.push(sub.body)
+      if (!opActive) headerDead = true
       i = sub.end
       continue
     }
-    text += command[i++]
-  }
-  const contentEnd = i
-  if (i < n) {
-    text += '}'
+    text += ch
+    unquotedText += ch
+    bashText += ch
     i++
-  }
-  if (embedded && extractOperand) {
-    const rawInner = command.slice(start, contentEnd).replace(/\\\n/g, '')
-    const op = PARAM_WORD_OP.exec(rawInner)
-    if (op) {
-      const operand = rawInner.slice(op[0].length)
-      if (operand) embedded.push(operand)
+    if (opActive) {
+      if (inDoubleQuotes) operandText += ch
+      else if (ch === ' ' || ch === '\t' || ch === '\n') opExp.split()
+      else opExp.addText(ch, true)
+    } else if (!headerDead) {
+      if (!inBracket && ch === '[') inBracket = true
+      else if (inBracket && ch === ']') inBracket = false
+      else if (!inBracket && (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t')) {
+        headerDead = true
+        continue
+      }
+      header += ch
+      if (!inBracket && (ch === '-' || ch === '=' || ch === '+') && PARAM_WORD_OP_END.test(header)) {
+        opActive = true
+      }
     }
   }
-  return { text, end: i }
+  if (i < n) {
+    text += '}'
+    unquotedText += '}'
+    bashText += '}'
+    i++
+  }
+  return {
+    text,
+    unquotedText,
+    bashText,
+    hasOperand: opActive,
+    operandText,
+    operandSegs: opActive && opExp ? opExp.segs : null,
+    end: i,
+  }
 }
 
 function readDoubleQuoted(command, start, embedded) {
   const n = command.length
   let i = start
   let text = ''
+  let unquotedText = ''
+  let emptyText = ''
+  let operandText = ''
+  let hasParam = false
+  let hasOperand = false
   while (i < n && command[i] !== '"') {
     if (command[i] === '\\' && i + 1 < n) {
       const next = command[i + 1]
@@ -421,7 +559,11 @@ function readDoubleQuoted(command, start, embedded) {
         i += 2
         continue
       }
-      text += (next === '"' || next === '\\' || next === '$' || next === '`') ? next : `\\${next}`
+      const esc = (next === '"' || next === '\\' || next === '$' || next === '`') ? next : `\\${next}`
+      text += esc
+      unquotedText += esc
+      emptyText += esc
+      operandText += esc
       i += 2
       continue
     }
@@ -434,8 +576,14 @@ function readDoubleQuoted(command, start, embedded) {
         continue
       }
       if (command[next] === '{') {
-        const sub = readParamSub(command, next + 1, embedded)
+        const sub = readParamSub(command, next + 1, embedded, true)
+        hasParam = true
         text += sub.text
+        unquotedText += sub.unquotedText
+        if (sub.hasOperand) {
+          hasOperand = true
+          operandText += sub.operandText
+        }
         i = sub.end
         continue
       }
@@ -446,10 +594,14 @@ function readDoubleQuoted(command, start, embedded) {
       i = sub.end
       continue
     }
-    text += command[i++]
+    const ch = command[i++]
+    text += ch
+    unquotedText += ch
+    emptyText += ch
+    operandText += ch
   }
   if (i < n) i++
-  return { text, end: i }
+  return { text, unquotedText, emptyText, operandText, hasParam, hasOperand, end: i }
 }
 
 // Parse shell words/operators, split simple commands, and retain nested substitutions.
@@ -457,8 +609,25 @@ function tokenizeShell(command) {
   const tokens = []
   const commands = []
   const embedded = []
-  let cmd = { args: [], vanishables: [], stdins: [] }
+  const newCmd = () => ({
+    args: [],
+    vanishables: [],
+    emptyArgs: [],
+    operandArgs: [],
+    operandRawArgs: [],
+    operandVanishables: [],
+    hasParam: false,
+    stdins: [],
+  })
+  let cmd = newCmd()
   let cur = ''
+  let curUnq = ''
+  let curBash = ''
+  let emptyCur = ''
+  let opExp = makeExpander()
+  let wordHasParam = false
+  let wordHasOperand = false
+  let isAssignWord = false
   let hasToken = false
   let quoted = false
   let paramOnly = false
@@ -474,27 +643,84 @@ function tokenizeShell(command) {
   const endCommand = () => {
     if (cmd.args.length || cmd.stdins.length) {
       commands.push(cmd)
-      cmd = { args: [], vanishables: [], stdins: [] }
+      cmd = newCmd()
     }
+  }
+  const appendLiteral = (s) => {
+    cur += s
+    curUnq += s
+    curBash += s
+    emptyCur += s
+    opExp.addText(s, true)
+  }
+  const appendDoubleQuoted = (dq) => {
+    if (dq.hasParam) wordHasParam = true
+    if (dq.hasOperand) wordHasOperand = true
+    cur += dq.text
+    curUnq += dq.unquotedText
+    curBash += dq.text
+    emptyCur += dq.emptyText
+    opExp.addText(dq.operandText, true)
   }
   const flush = (asRedir = false) => {
     if (hasToken) {
       if (expectHeredoc) {
-        heredocs.push({ delim: cur, stripTabs: heredocStrip, quoted, target: heredocStdin ? cmd.stdins : null })
+        heredocs.push({
+          delims: heredocDelims(cur, curUnq, curBash),
+          stripTabs: heredocStrip,
+          quoted,
+          target: heredocStdin ? cmd.stdins : null,
+        })
         expectHeredoc = false
         heredocStdin = false
       } else if (expectHereString) {
-        if (heredocStdin) cmd.stdins.push(cur)
+        if (heredocStdin) {
+          cmd.stdins.push(cur)
+          if (wordHasParam) {
+            const opText = opExp.segs.filter((s) => s.explicit).map((s) => s.text).join(' ')
+            if (opText && opText !== cur) cmd.stdins.push(opText)
+            if (emptyCur && emptyCur !== cur && emptyCur !== opText) cmd.stdins.push(emptyCur)
+          }
+        }
         expectHereString = false
         heredocStdin = false
       }
       tokens.push(cur)
       if (!asRedir && !redirTarget) {
+        const vanishable = paramOnly && !quoted
+        const priorAllAssign = cmd.args.every((a) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(a))
         cmd.args.push(cur)
-        cmd.vanishables.push(paramOnly && !quoted)
+        cmd.vanishables.push(vanishable)
+        cmd.emptyArgs.push(emptyCur)
+        if (wordHasParam) cmd.hasParam = true
+        if (!wordHasParam) {
+          cmd.operandArgs.push(cur)
+          cmd.operandRawArgs.push(cur)
+          cmd.operandVanishables.push(false)
+        } else if (isAssignWord && priorAllAssign) {
+          const joined = opExp.segs.filter((s) => s.explicit).map((s) => s.text).join(' ')
+          cmd.operandArgs.push(joined)
+          cmd.operandRawArgs.push(wordHasOperand ? joined : cur)
+          cmd.operandVanishables.push(false)
+        } else {
+          const expanded = opExp.segs.filter((s) => s.explicit).map((s) => s.text)
+          const opVanish = vanishable && expanded.length === 1
+          for (const w of expanded) {
+            cmd.operandArgs.push(w)
+            cmd.operandRawArgs.push(wordHasOperand ? w : cur)
+            cmd.operandVanishables.push(opVanish)
+          }
+        }
       }
       if (redirTarget) redirTarget = false
       cur = ''
+      curUnq = ''
+      curBash = ''
+      emptyCur = ''
+      opExp = makeExpander()
+      wordHasParam = false
+      wordHasOperand = false
+      isAssignWord = false
       hasToken = false
       quoted = false
       paramOnly = false
@@ -517,7 +743,7 @@ function tokenizeShell(command) {
       embedded.push(sub.body)
       hasToken = true
       paramOnly = false
-      cur += `${ch}()`
+      appendLiteral(`${ch}()`)
       i = sub.end
       continue
     }
@@ -605,10 +831,17 @@ function tokenizeShell(command) {
         continue
       }
       if (command[next] === '{') {
-        const sub = readParamSub(command, next + 1, embedded, false, true)
+        const sub = readParamSub(command, next + 1, embedded, false)
         if (!hasToken) paramOnly = true
         hasToken = true
+        wordHasParam = true
         cur += sub.text
+        curUnq += sub.unquotedText
+        curBash += sub.bashText
+        if (sub.hasOperand) {
+          wordHasOperand = true
+          opExp.addSub(sub.operandSegs)
+        }
         i = sub.end
         continue
       }
@@ -617,7 +850,7 @@ function tokenizeShell(command) {
         quoted = true
         paramOnly = false
         const ansi = readAnsiC(command, next + 1)
-        cur += ansi.text
+        appendLiteral(ansi.text)
         i = ansi.end
         continue
       }
@@ -626,7 +859,7 @@ function tokenizeShell(command) {
         quoted = true
         paramOnly = false
         const dq = readDoubleQuoted(command, next + 1, embedded)
-        cur += dq.text
+        appendDoubleQuoted(dq)
         i = dq.end
         continue
       }
@@ -636,9 +869,9 @@ function tokenizeShell(command) {
       quoted = true
       paramOnly = false
       i++
-      while (i < n && command[i] !== "'") {
-        cur += command[i++]
-      }
+      let sq = ''
+      while (i < n && command[i] !== "'") sq += command[i++]
+      appendLiteral(sq)
       if (i < n) i++
       continue
     }
@@ -647,7 +880,7 @@ function tokenizeShell(command) {
       quoted = true
       paramOnly = false
       const dq = readDoubleQuoted(command, i + 1, embedded)
-      cur += dq.text
+      appendDoubleQuoted(dq)
       i = dq.end
       continue
     }
@@ -659,13 +892,16 @@ function tokenizeShell(command) {
       hasToken = true
       quoted = true
       paramOnly = false
-      cur += command[i + 1]
+      appendLiteral(command[i + 1])
       i += 2
       continue
     }
+    if (ch === '=' && !quoted && !wordHasParam && /^[A-Za-z_][A-Za-z0-9_]*$/.test(cur)) {
+      isAssignWord = true
+    }
     hasToken = true
     paramOnly = false
-    cur += ch
+    appendLiteral(ch)
     i++
   }
   flush()
@@ -791,8 +1027,8 @@ function splitEnvString(str) {
 const ENV_LONG_VALUE_FLAGS = new Set(['--unset', '--chdir', '--argv0', '--block-signal', '--default-signal', '--ignore-signal'])
 const ENV_SHORT_VALUE_FLAGS = new Set(['u', 'C', 'a', 'P'])
 
-function envSplitExpansion(cmdArgs, envIdx, vanishables) {
-  if (!isShellPrefix(cmdArgs, envIdx, vanishables)) return null
+function envSplitExpansions(cmdArgs, envIdx, vanishables) {
+  if (!isShellPrefix(cmdArgs, envIdx, vanishables)) return []
   const build = (str, restStart) => {
     const parts = splitEnvString(str)
     const tailArgs = cmdArgs.slice(restStart)
@@ -802,23 +1038,36 @@ function envSplitExpansion(cmdArgs, envIdx, vanishables) {
       vanishables: [false, ...parts.map(() => false), ...tailVanishables],
     }
   }
+  const collectSplit = (argStart) => {
+    const results = []
+    for (let m = argStart; m < cmdArgs.length; m++) {
+      const parts = splitEnvString(cmdArgs[m])
+      if (parts.length > 0 || !vanishables?.[m]) {
+        const tailArgs = cmdArgs.slice(m + 1)
+        const tailVanishables = vanishables ? vanishables.slice(m + 1) : tailArgs.map(() => false)
+        results.push({
+          args: ['env', ...parts, ...tailArgs],
+          vanishables: [false, ...parts.map(() => false), ...tailVanishables],
+        })
+      }
+      if (!vanishables?.[m]) break
+    }
+    return results
+  }
   for (let j = envIdx + 1; j < cmdArgs.length; j++) {
     const arg = cmdArgs[j]
-    if (arg === '--') return null
+    if (arg === '--') return []
     if (arg === '-') continue
     if (!arg.startsWith('-')) {
       if (vanishables?.[j]) continue
-      return null
+      return []
     }
     if (arg.startsWith('--')) {
       if (arg.startsWith('--split-string=')) {
-        return build(arg.slice('--split-string='.length), j + 1)
+        return [build(arg.slice('--split-string='.length), j + 1)]
       }
       if (arg === '--split-string') {
-        let next = j + 1
-        while (next < cmdArgs.length && vanishables?.[next]) next++
-        if (next >= cmdArgs.length) return null
-        return build(cmdArgs[next], next + 1)
+        return collectSplit(j + 1)
       }
       if (ENV_LONG_VALUE_FLAGS.has(arg)) j++
       continue
@@ -827,12 +1076,9 @@ function envSplitExpansion(cmdArgs, envIdx, vanishables) {
       const ch = arg[k]
       if (ch === 'S') {
         if (k + 1 < arg.length) {
-          return build(arg.slice(k + 1), j + 1)
+          return [build(arg.slice(k + 1), j + 1)]
         }
-        let next = j + 1
-        while (next < cmdArgs.length && vanishables?.[next]) next++
-        if (next >= cmdArgs.length) return null
-        return build(cmdArgs[next], next + 1)
+        return collectSplit(j + 1)
       }
       if (ENV_SHORT_VALUE_FLAGS.has(ch)) {
         if (k + 1 === arg.length) j++
@@ -840,7 +1086,7 @@ function envSplitExpansion(cmdArgs, envIdx, vanishables) {
       }
     }
   }
-  return null
+  return []
 }
 
 function isShellPrefix(args, end, vanishables) {
@@ -854,14 +1100,22 @@ function isShellPrefix(args, end, vanishables) {
       const flag = args[++k]
       if (vanishables?.[k]) continue
       if (flag === '--') break
-      if (takeArg?.has(flag) && k + 1 < end) k++
+      if (takeArg?.has(flag)) {
+        while (k + 1 < end && vanishables?.[k + 1]) k++
+        if (k + 1 >= end) return false
+        k++
+      }
     }
-    if (w === 'timeout' && k + 1 < end) k++
+    if (w === 'timeout') {
+      while (k + 1 < end && vanishables?.[k + 1]) k++
+      if (k + 1 >= end) return false
+      k++
+    }
   }
   return true
 }
 
-function shellCommandArgs(tokens, start, base, vanishables) {
+function shellCommandArgs(tokens, start, base, vanishables, scriptTokens = tokens) {
   const isZsh = base === 'zsh'
   const isKsh = base === 'ksh'
   const shortRe = isZsh ? /^[-+][A-Za-z0-9][A-Za-z0-9_-]*$/ : /^[-+][A-Za-z][A-Za-z0-9_-]*$/
@@ -874,7 +1128,7 @@ function shellCommandArgs(tokens, start, base, vanishables) {
       if (arg === '--' || arg === '-') {
         if (hasC) {
           for (let k = j + 1; k < tokens.length; k++) {
-            out.push(tokens[k])
+            out.push(scriptTokens[k])
             if (!vanishables?.[k]) break
           }
         } else if (hasS || j + 1 >= tokens.length) {
@@ -882,7 +1136,7 @@ function shellCommandArgs(tokens, start, base, vanishables) {
         } else {
           let allVanish = true
           for (let k = j + 1; k < tokens.length; k++) {
-            if (isKsh) out.push(tokens[k])
+            if (isKsh) out.push(scriptTokens[k])
             if (!vanishables?.[k]) {
               allVanish = false
               break
@@ -969,16 +1223,16 @@ function shellCommandArgs(tokens, start, base, vanishables) {
         continue
       }
       if (hasC) {
-        out.push(arg)
+        out.push(scriptTokens[j])
         if (vanishables?.[j]) continue
         return
       }
       if (vanishables?.[j]) {
-        if (isKsh && !hasS) out.push(arg)
+        if (isKsh && !hasS) out.push(scriptTokens[j])
         continue
       }
       if (hasS) readsStdin = true
-      else if (isKsh) out.push(arg)
+      else if (isKsh) out.push(scriptTokens[j])
       return
     }
     if (!hasC) readsStdin = true
@@ -997,28 +1251,39 @@ function matchTokens(tokens, gates) {
   return undefined
 }
 
-function matchCommand(cmdArgs, stdins, gates, depth, vanishables) {
+function matchCommand(cmdArgs, stdins, gates, depth, vanishables, prefixOnly = false, scriptArgs = cmdArgs) {
   if (depth > 4) return undefined
   for (let i = 0; i < cmdArgs.length; i++) {
+    if (prefixOnly && !isShellPrefix(cmdArgs, i, vanishables)) continue
+    if (prefixOnly) {
+      const direct = matchTokens([cmdArgs[i]], gates)
+      if (direct) return direct
+    }
     const base = basenameOf(cmdArgs[i])
     if (base === 'eval' && i + 1 < cmdArgs.length) {
-      const sub = matchShellGate(cmdArgs.slice(i + 1).join(' '), gates, depth + 1)
+      const sub = matchShellGate(scriptArgs.slice(i + 1).join(' '), gates, depth + 1)
       if (sub) return sub
     } else if (base === 'env') {
-      const expanded = envSplitExpansion(cmdArgs, i, vanishables)
-      if (expanded) {
-        const direct = matchTokens(expanded.args, gates)
-        if (direct) return direct
-        const sub = matchCommand(expanded.args, stdins, gates, depth + 1, expanded.vanishables)
+      for (const expanded of envSplitExpansions(cmdArgs, i, vanishables)) {
+        if (!prefixOnly) {
+          const direct = matchTokens(expanded.args, gates)
+          if (direct) return direct
+        }
+        const sub = matchCommand(expanded.args, stdins, gates, depth + 1, expanded.vanishables, prefixOnly)
         if (sub) return sub
+        const envEmptyArgs = expanded.args.map((a) => a.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, ''))
+        if (envEmptyArgs.some((a, idx) => a !== expanded.args[idx])) {
+          const emptySub = matchCommand(envEmptyArgs, stdins, gates, depth + 1, expanded.vanishables, true, expanded.args)
+          if (emptySub) return emptySub
+        }
       }
     } else if (SHELL_BINARIES.has(base)) {
-      const { inline, readsStdin } = shellCommandArgs(cmdArgs, i + 1, base, vanishables)
+      const { inline, readsStdin } = shellCommandArgs(cmdArgs, i + 1, base, vanishables, scriptArgs)
       for (const inner of inline) {
         const sub = matchShellGate(inner, gates, depth + 1)
         if (sub) return sub
       }
-      if (readsStdin && stdins.length && isShellPrefix(cmdArgs, i, vanishables)) {
+      if (readsStdin && stdins.length && (prefixOnly || isShellPrefix(cmdArgs, i, vanishables))) {
         for (const inner of stdins) {
           const sub = matchShellGate(inner, gates, depth + 1)
           if (sub) return sub
@@ -1038,9 +1303,15 @@ export function matchShellGate(command, gates, depth = 0) {
   const direct = matchTokens(tokens, gates)
   if (direct) return direct
   // Check eval, env -S, nested shells and substitutions.
-  for (const { args: cmdArgs, vanishables, stdins } of commands) {
+  for (const { args: cmdArgs, vanishables, emptyArgs, operandArgs, operandRawArgs, operandVanishables, hasParam, stdins } of commands) {
     const sub = matchCommand(cmdArgs, stdins, gates, depth, vanishables)
     if (sub) return sub
+    if (hasParam) {
+      const emptyHit = matchCommand(emptyArgs, stdins, gates, depth, vanishables, true, cmdArgs)
+      if (emptyHit) return emptyHit
+      const operandHit = matchCommand(operandArgs, stdins, gates, depth, operandVanishables, true, operandRawArgs)
+      if (operandHit) return operandHit
+    }
   }
   for (const inner of embedded) {
     const sub = matchShellGate(inner, gates, depth + 1)
