@@ -117,6 +117,21 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 		t.Fatalf("retired entry without a date lacks the plain explanation and restore action: %s", raw)
 	}
 	act(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-invalid-r5"}, "act:invalid_restore:e-invalid-r5", nil, "zh-Hans")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		a.c.St.Lock()
+		live := a.c.St.S.Entries["e-invalid-r5"].Live()
+		a.c.St.Unlock()
+		if live {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background invalid-restore drain did not restore the entry")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	a.c.St.Lock()
+	defer a.c.St.Unlock()
 	if e := a.c.St.S.Entries["e-invalid-r5"]; !e.Live() || e.Status != entry.Stable {
 		t.Fatalf("invalid-restore action did not return the entry to normal use: %+v", e)
 	}
