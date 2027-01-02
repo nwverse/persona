@@ -66,6 +66,9 @@ func (m *messageAPI) messages(w http.ResponseWriter, r *http.Request) {
 		receipts = rh.TrackOwnerReceipts(r.Context(), c)
 	}
 	batch := receipts.NewReceiptBatch(false)
+	// TrackMessageItems returns only the latest turns window, so older receipts are absent from this batch. Keep
+	// exact item-id/client-id verification only; never persist a digest/window claim from the partial page.
+	batch.SetFallbackEnabled(false)
 	type observed struct {
 		it          proto.Item
 		isFirstUser bool

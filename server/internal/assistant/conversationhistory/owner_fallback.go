@@ -203,6 +203,14 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 	if !ok || cs == nil {
 		return
 	}
+	// A pre-# stem shared by several coalesced sends (EchoRecord.Parts) cannot identify one item. Do not bind a
+	// receipt to that shared stem, and clear the in-memory claim so a later same-stem truncated item is not promoted.
+	stemCount := map[string]int{}
+	for _, ob := range b.obs {
+		if stem := canonicalItemID(ob.it.ID); stem != "" {
+			stemCount[stem]++
+		}
+	}
 	for i := range b.obs {
 		ob := &b.obs[i]
 		if ob.claim == "" {
@@ -214,7 +222,7 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 		}
 		row := b.receipts.rows[ob.claimRow]
 		itemID := canonicalItemID(ob.it.ID)
-		if itemID == "" {
+		if itemID == "" || stemCount[itemID] > 1 {
 			ob.claim = ""
 			continue
 		}

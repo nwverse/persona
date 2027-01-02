@@ -1000,3 +1000,39 @@ func TestReadMessagesPartialHistoryDoesNotClaimBotmuxSameText(t *testing.T) {
 		}
 	})
 }
+
+// TestReadMessagesSharedStemNotBoundByClaim ensures a fallback claim never persists a pre-# stem shared by multiple
+// coalesced sends (EchoRecord.Parts): the in-memory claim is cleared and no item_id is written.
+func TestReadMessagesSharedStemNotBoundByClaim(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "First send phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {rcpt},
+	}}}
+	items := []proto.Item{
+		{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-shared#0", Text: "First send phrase."},
+		{Seq: 2, TS: created.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, ID: "line-shared#1", Text: "Second send phrase."},
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = items
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(res.Messages))
+	}
+	if res.Messages[0].Origin != "" {
+		t.Fatalf("shared-stem item claimed: %+v", res.Messages[0])
+	}
+	if len(store.claims) != 0 {
+		t.Fatalf("shared stem persisted claims: %v", store.claims)
+	}
+}
