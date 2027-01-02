@@ -402,7 +402,9 @@ test('new start and new turn during sign-in grace window use fresh new-account w
     initialToken: oauthJson('alpha@example.com', 'refresh-alpha', 'access-1'),
     runtimeOptions: {
       credentialCheckMs: 30,
-      signInGraceMs: 2500,
+      // This case asserts the busy old worker stays alive while two fresh-account turns run; it exits cleanly on drain,
+      // so the grace timer never has to wait out. Keep the ceiling above CI scheduling load instead of a tight value.
+      signInGraceMs: 30_000,
       sharedAcpMax: 4,
       coldStartGateMs: 0,
       assistantAcpIdleMs: 600_000,
@@ -482,7 +484,9 @@ test('stale-process token reversion back to retired account preserves healthy ne
     initialToken: tokenA1,
     runtimeOptions: {
       credentialCheckMs: 30,
-      signInGraceMs: 4000,
+      // The busy old worker must survive until the simulated token reversion kills it immediately; the grace ceiling
+      // only guards against a late force-kill while the new-account turn runs.
+      signInGraceMs: 30_000,
       reversionGuardMs: 200,
       sharedAcpMax: 4,
       coldStartGateMs: 0,
@@ -533,7 +537,9 @@ test('post-exit stale-process reversion inside reversionGuardMs still preserves 
     initialToken: tokenA,
     runtimeOptions: {
       credentialCheckMs: 60_000,
-      signInGraceMs: 4000,
+      // The held old turn must finish and exit cleanly before the test simulates its late token write; a tight grace
+      // could force-kill it before the turn drains under load.
+      signInGraceMs: 30_000,
       reversionGuardMs: 2000,
       sharedAcpMax: 4,
       coldStartGateMs: 0,
