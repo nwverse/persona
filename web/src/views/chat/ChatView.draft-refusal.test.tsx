@@ -46,17 +46,40 @@ const { ChatView } = await import("../shell/chat/ChatView");
 const { useCardKeys } = await import("./Interactions");
 const { useShortcuts } = await import("../../lib/use-shortcuts");
 const { currentPlatform } = await import("../../lib/shortcuts");
+const { loadMarkdown } = await import("../../ui/MarkdownOnDemand");
 const { t } = await import("../../i18n");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const DRAFT_KEY = "draft:hub/c1";
 const TERMINAL_DRAFT = "half-typed at the computer";
+const LAZY_WAIT_TIMEOUT_MS = 5_000;
 
 let host: HTMLDivElement;
 let root: Root;
 let fetcher: ReturnType<typeof vi.fn>;
 const flush = async () => {
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+};
+// Finish each act round before checking so a timeout never leaves an act running into the next test.
+const waitForElement = async <T,>(
+  read: () => T | null | undefined,
+  description: string,
+  timeout = LAZY_WAIT_TIMEOUT_MS,
+): Promise<T> => {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    const found = read();
+    if (found != null) return found;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeout}ms waiting for ${description}`);
+    }
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    });
+  }
 };
 const box = () => host.querySelector<HTMLTextAreaElement>("textarea")!;
 const typeInto = (text: string, field = box()) =>
@@ -100,10 +123,10 @@ const sendRefused = async (text: string) => {
   expect(clearAndSend()).toBeDefined();
 };
 
-// The chat's lazy parts, so that no case starts with their first load.
+// The chat's lazy parts (including Markdown preview), so that no case starts with their first load.
 beforeAll(() => Promise.all([
   import("../../lib/compare-runs"), import("../../lib/image-scale"), import("../../lib/outbox-ask"), import("../../lib/outbox-receipts"), import("../../lib/payload-images-idb"),
-  import("../../lib/saved-prompts"), import("../../ui/coding-agent-avatar-parts"),
+  import("../../lib/saved-prompts"), import("../../ui/coding-agent-avatar-parts"), loadMarkdown(),
   import("../assistant/DecisionPager"), import("../assistant/MainRuntimeBadge"), import("../assistant/urgent-calls"), import("../session/TerminalPanel"),
   import("../shell/chat/AgentStatusLine"), import("../shell/chat/QueuePanel"), import("../shell/chat/ReadOnlyAgentLine"), import("../shell/chat/ReplyBar"), import("../shell/chat/RunningStatusBar"),
   import("./ChatEmptyState"), import("./ChatNavRail"), import("./CommentMarks"), import("./ComposerOverlays"), import("./ComposerQuotaRing"), import("./ForwardCard"), import("./InboxBack"),
@@ -209,6 +232,13 @@ describe("Markdown drafts in Assistant conversations", () => {
   beforeEach(() => { pinDraftPreview(); });
   const preview = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composeroverlays.message_preview")}"]`);
   const pane = () => host.querySelector<HTMLElement>(`[role="region"][aria-label="${t("chat-composeroverlays.message_preview")}"]`);
+  const openPreview = async () => {
+    const button = await waitForElement(preview, "draft preview toggle button");
+    await act(async () => {
+      button.click();
+    });
+    return waitForElement(pane, "draft preview pane");
+  };
 
   it("returns to the selected draft after a waiting card loses its focused answer", async () => {
     const { getState } = await import("../../lib/store");
@@ -228,11 +258,11 @@ describe("Markdown drafts in Assistant conversations", () => {
       const field = host.querySelector<HTMLTextAreaElement>("textarea[data-composer-input]")!;
       typeInto("**selected** draft", field); // the waiting card, above it, has a box of its own
       field.setSelectionRange(2, 10);
-      await act(async () => vi.dynamicImportSettled());
-      await act(async () => preview()!.click());
-      await act(async () => vi.dynamicImportSettled());
-      const answer = [...host.querySelectorAll<HTMLButtonElement>("[data-pending-card] button")]
-        .find((b) => b.textContent?.includes("First version"))!;
+      await openPreview();
+      const answer = await waitForElement(
+        () => [...host.querySelectorAll<HTMLButtonElement>("[data-pending-card] button")].find((b) => b.textContent?.includes("First version")),
+        "pending question answer button",
+      );
       act(() => answer.focus());
       expect(document.activeElement).toBe(answer);
       act(() => answer.click());
@@ -277,9 +307,7 @@ describe("Markdown drafts in Assistant conversations", () => {
     const source = "# Weekend";
     typeInto(source);
     field.setSelectionRange(2, 6);
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    const region = pane()!;
+    const region = await openPreview();
     expect(document.activeElement).toBe(region);
     // jsdom has no layout. Both panes are visible, only one holds this conversation.
     const rects = [new DOMRect(0, 0, 100, 32)] as unknown as DOMRectList;
@@ -316,10 +344,10 @@ describe("Markdown drafts in Assistant conversations", () => {
     const source = "A [walk](https://example.com)";
     typeInto(source);
     field.setSelectionRange(3, 3);
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    await act(async () => vi.dynamicImportSettled());
-    const target = from === "link" ? pane()!.querySelector("a")! : pane()!;
+    const region = await openPreview();
+    const target = from === "link"
+      ? await waitForElement(() => region.querySelector("a"), "draft preview link")
+      : region;
     act(() => target.focus());
     expect(document.activeElement).toBe(target);
     const key = (init: KeyboardEventInit = {}) => new KeyboardEvent("keydown", { key: character, bubbles: true, cancelable: true, ...init });
@@ -349,9 +377,8 @@ describe("Markdown drafts in Assistant conversations", () => {
     await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
     const source = "    Notes\n\n# Weekend\n\n**Park**  \nLunch\n";
     typeInto(source);
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    await act(async () => vi.dynamicImportSettled());
+    const region = await openPreview();
+    await waitForElement(() => region.querySelector("strong"), "rendered Markdown strong element");
     expect(pane()?.querySelector("strong")?.textContent).toBe("Park");
     expect(posts()).toHaveLength(0);
     act(() => void pane()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
@@ -370,10 +397,7 @@ describe("Markdown drafts in Assistant conversations", () => {
     const area = box();
     const source = "# Weekend\n\n" + "- **Park**\n".repeat(12);
     typeInto(source);
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    await act(async () => vi.dynamicImportSettled());
-    const body = pane()!;
+    const body = await openPreview();
     expect(area).toBe(box());
     expect(area.style.display).toBe("none");
     expect(body.parentElement).toBe(area.parentElement);
@@ -402,10 +426,8 @@ describe("Markdown drafts in Assistant conversations", () => {
         box().dispatchEvent(paste);
       }
     });
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    await act(async () => vi.dynamicImportSettled());
-    const surface = pane()!.closest<HTMLElement>("[data-composer-surface]")!;
+    const region = await openPreview();
+    const surface = region.closest<HTMLElement>("[data-composer-surface]")!;
     const tray = surface.querySelector<HTMLElement>("[data-composer-staged-area]")!;
     expect(tray.querySelectorAll("[data-pasted-chip]")).toHaveLength(blocks.length);
     expect(surface.style.maxHeight).toContain("--dock-max");
@@ -431,14 +453,14 @@ describe("Markdown drafts in Assistant conversations", () => {
     };
     await show("c1");
     typeInto("# First");
-    await act(async () => vi.dynamicImportSettled());
-    await act(async () => preview()!.click());
-    await act(async () => vi.dynamicImportSettled());
+    const region = await openPreview();
+    await waitForElement(() => region.querySelector("h1"), "rendered Markdown heading");
     expect(pane()?.querySelector("h1")?.textContent).toBe("First");
     await show("c2");
     expect(pane()).toBeNull();
     expect(box().value).toBe("");
     typeInto("# Second");
+    await waitForElement(preview, "draft preview toggle button after session switch");
     expect(preview()?.getAttribute("aria-expanded")).toBe("false");
     await show("c1");
     expect(box().value).toBe("# First");
