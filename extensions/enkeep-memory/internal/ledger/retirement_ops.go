@@ -416,10 +416,14 @@ func (s *State) otherRetiredRulesSharingEvidence(excludeRuleID string, evIDs []s
 func (s *State) nextRetirementOpID(preferred string) string {
 	s.init()
 	s.RetirementOpSeq++
-	if p := strings.TrimSpace(preferred); p != "" && s.findRetirementOpIndex(p) < 0 {
-		return p
+	id := strings.TrimSpace(preferred)
+	if id == "" || s.findRetirementOpIndex(id) >= 0 {
+		id = NewLocalRetirementOpID(s.RetirementOpSeq - 1)
 	}
-	return NewLocalRetirementOpID(s.RetirementOpSeq)
+	if seq, ok := parseRetirementOpSeq(id); ok && seq > s.RetirementOpSeq {
+		s.RetirementOpSeq = seq
+	}
+	return id
 }
 
 func (op RetirementOperation) isHalfUndone() bool {
@@ -427,8 +431,13 @@ func (op RetirementOperation) isHalfUndone() bool {
 }
 
 func (s *State) pruneRetirementOpsExcept(keepOpID string, allowActiveFallback bool) {
-	keep := strings.TrimSpace(keepOpID)
-	for len(s.RetirementOps) > MaxRetirementOps {
+	keep, nonDisp := strings.TrimSpace(keepOpID), 0
+	for i := range s.RetirementOps {
+		if s.RetirementOps[i].Kind != DispositionKind {
+			nonDisp++
+		}
+	}
+	for nonDisp > MaxRetirementOps {
 		evictIdx := -1
 		// Priority 1: oldest fully undone operation (excluding keepOpID so an operation just
 		// finalized remains available for an immediate idempotent repeat undo).
@@ -458,6 +467,7 @@ func (s *State) pruneRetirementOpsExcept(keepOpID string, allowActiveFallback bo
 			break
 		}
 		s.RetirementOps = append(s.RetirementOps[:evictIdx], s.RetirementOps[evictIdx+1:]...)
+		nonDisp--
 	}
 }
 

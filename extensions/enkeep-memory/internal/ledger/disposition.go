@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -13,8 +14,9 @@ import (
 )
 
 const (
-	DispositionKind   = "supervisor_disposition"
-	maxDispositionOps = 30
+	DispositionKind     = "supervisor_disposition"
+	maxDispositionOps   = 200
+	maxDispositionBytes = 3_000_000
 )
 
 // DispositionRule stores typed whole-rule before/after images.
@@ -26,6 +28,7 @@ type DispositionRule struct {
 
 // DispositionState is carried by an existing RetirementOperation.
 type DispositionState struct {
+	BatchHash       string            `json:"batch_hash,omitempty"`
 	Rules           []DispositionRule `json:"rules,omitempty"`
 	CorrectionIDs   []string          `json:"correction_ids,omitempty"`
 	LedgerRefs      map[string]string `json:"ledger_refs,omitempty"`
@@ -46,7 +49,7 @@ func cloneDispositionState(in *DispositionState) *DispositionState {
 	if in == nil {
 		return nil
 	}
-	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...)}
+	out := &DispositionState{BatchHash: in.BatchHash, CorrectionIDs: append([]string(nil), in.CorrectionIDs...)}
 	if len(in.LedgerRefs) > 0 {
 		out.LedgerRefs = make(map[string]string, len(in.LedgerRefs))
 		for id, ref := range in.LedgerRefs {
@@ -73,40 +76,79 @@ func (s *State) DispositionOperation(id string) (RetirementOperation, bool) {
 	return RetirementOperation{}, false
 }
 
-// FinishDisposition records changed rules and retains the newest 30 batches.
-func (s *State) FinishDisposition(op *RetirementOperation, before *State, correctionIDs []string) {
+func parseRetirementOpSeq(id string) (uint64, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(id), "rop-")
+	num, tail, sep := strings.Cut(rest, "-")
+	seq, err := strconv.ParseUint(num, 10, 64)
+	return seq, ok && sep && tail != "" && err == nil && seq > 0
+}
+
+// DispositionMissingError distinguishes an evicted disposition op from an unknown or non-disposition ID.
+func (s *State) DispositionMissingError(id string) error {
+	if s != nil && s.findRetirementOpIndex(id) < 0 {
+		if seq, ok := parseRetirementOpSeq(id); !ok {
+			return fmt.Errorf("disposition operation not found or outside undo retention window")
+		} else if seq <= s.RetirementOpSeq {
+			return fmt.Errorf("disposition operation evicted: outside undo retention window")
+		}
+	}
+	return fmt.Errorf("disposition operation not found")
+}
+
+func (s *State) dispositionAfterMismatch(d *DispositionState) error {
+	for _, obj := range d.Rules {
+		if cur := s.Rules[obj.ID]; cur == nil {
+			return fmt.Errorf("undo blocked: %s is missing", obj.ID)
+		} else if fields := dispositionContentDiff(obj.After, cur); len(fields) > 0 {
+			return fmt.Errorf("undo blocked: %s changed fields %s", obj.ID, strings.Join(fields, ","))
+		}
+	}
+	return nil
+}
+
+// FindActiveDispositionByHash returns the newest non-undone disposition op matching hash whose rules still match its after-images.
+func (s *State) FindActiveDispositionByHash(hash string) (RetirementOperation, bool) {
+	for i := len(s.RetirementOps) - 1; s != nil && hash != "" && i >= 0; i-- {
+		if op := s.RetirementOps[i]; op.Kind == DispositionKind && op.UndoneAt == "" && op.Disposition != nil && op.Disposition.BatchHash == hash && s.dispositionAfterMismatch(op.Disposition) == nil {
+			return op.Clone(), true
+		}
+	}
+	return RetirementOperation{}, false
+}
+
+// FinishDisposition records changed rules and enforces the 3 MB / 200-batch retention caps.
+func (s *State) FinishDisposition(op *RetirementOperation, before *State, correctionIDs []string) error {
 	if before == nil {
 		before = NewState()
 	}
-	d := &DispositionState{CorrectionIDs: append([]string(nil), correctionIDs...)}
+	if op.Disposition == nil {
+		op.Disposition = &DispositionState{}
+	}
+	op.Disposition.Rules, op.Disposition.CorrectionIDs = nil, append([]string(nil), correctionIDs...)
 	for id, after := range s.Rules {
-		if reflect.DeepEqual(before.Rules[id], after) {
-			continue
+		if !reflect.DeepEqual(before.Rules[id], after) {
+			op.Disposition.Rules = append(op.Disposition.Rules, DispositionRule{ID: id, Before: cloneDispositionRule(before.Rules[id]), After: cloneDispositionRule(after)})
 		}
-		d.Rules = append(d.Rules, DispositionRule{ID: id, Before: cloneDispositionRule(before.Rules[id]), After: cloneDispositionRule(after)})
 	}
-	sort.Slice(d.Rules, func(i, j int) bool { return d.Rules[i].ID < d.Rules[j].ID })
-	op.Kind = DispositionKind
-	op.MarkedBy = ConfirmedBySupervisor
-	op.Disposition = d
-	op.ID = s.nextRetirementOpID(op.ID)
+	sort.Slice(op.Disposition.Rules, func(i, j int) bool { return op.Disposition.Rules[i].ID < op.Disposition.Rules[j].ID })
+	op.Kind, op.MarkedBy, op.ID = DispositionKind, ConfirmedBySupervisor, s.nextRetirementOpID(op.ID)
 	s.RetirementOps = append(s.RetirementOps, *op)
-	for {
-		count, oldest := 0, -1
-		for i := range s.RetirementOps {
-			if s.RetirementOps[i].Kind == DispositionKind {
-				count++
-				if oldest < 0 {
-					oldest = i
-				}
-			}
+	dispIdx, dispSize, total := []int(nil), []int(nil), 0
+	for i := range s.RetirementOps {
+		if s.RetirementOps[i].Kind == DispositionKind {
+			b, _ := json.MarshalIndent(s.RetirementOps[i], "    ", "  ")
+			dispIdx, dispSize, total = append(dispIdx, i), append(dispSize, len(b)+2), total+len(b)+2
 		}
-		if count <= maxDispositionOps {
-			break
-		}
-		s.RetirementOps = append(s.RetirementOps[:oldest], s.RetirementOps[oldest+1:]...)
 	}
-	s.pruneRetirementOpsExcept(op.ID, true)
+	if sz := dispSize[len(dispSize)-1]; sz > maxDispositionBytes {
+		s.RetirementOps = s.RetirementOps[:len(s.RetirementOps)-1]
+		return fmt.Errorf("disposition batch exceeds %d-byte limit (%d bytes); split into smaller batches", maxDispositionBytes, sz)
+	}
+	for drop := 0; len(dispIdx)-drop > maxDispositionOps || total > maxDispositionBytes; drop++ {
+		total -= dispSize[drop]
+		s.RetirementOps = slices.Delete(s.RetirementOps, dispIdx[drop]-drop, dispIdx[drop]-drop+1)
+	}
+	return nil
 }
 
 func dispositionContent(r *LedgerRule) map[string]any {
@@ -241,7 +283,7 @@ func dispositionsIntersect(a, b *DispositionState) bool {
 func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error) {
 	idx := s.findRetirementOpIndex(strings.TrimSpace(id))
 	if idx < 0 || s.RetirementOps[idx].Kind != DispositionKind || s.RetirementOps[idx].Disposition == nil {
-		return nil, fmt.Errorf("disposition operation not found")
+		return nil, s.DispositionMissingError(id)
 	}
 	op := &s.RetirementOps[idx]
 	if op.UndoneAt != "" {
@@ -260,14 +302,8 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 	if len(blockers) > 0 {
 		return nil, fmt.Errorf("undo blocked: undo later batches first: %s", strings.Join(blockers, ", "))
 	}
-	for _, obj := range op.Disposition.Rules {
-		current := s.Rules[obj.ID]
-		if current == nil {
-			return nil, fmt.Errorf("undo blocked: %s is missing", obj.ID)
-		}
-		if fields := dispositionContentDiff(obj.After, current); len(fields) > 0 {
-			return nil, fmt.Errorf("undo blocked: %s changed fields %s", obj.ID, strings.Join(fields, ","))
-		}
+	if err := s.dispositionAfterMismatch(op.Disposition); err != nil {
+		return nil, err
 	}
 	type replay struct {
 		items []replayEvidence

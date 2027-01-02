@@ -12,7 +12,7 @@
     "memory"
   ],
   "engines": {
-    "persona": ">=202612020820",
+    "persona": ">=202701030000",
     "extension_protocol": 1
   },
   "runtime": {
@@ -148,7 +148,19 @@
           },
           {
             "action": "enkeep_correction_decide",
-            "reversible": true
+            "reversible": true,
+            "resource_arg": "ledger_id",
+            "managed_ledger": {
+              "type": "local_revocable",
+              "allowed_caller_roles": ["main", "leader"],
+              "allowed_resources": ["enkeep-correction-ledger"],
+              "entries_arg": "decisions",
+              "undo_arg": "undo_op_id",
+              "entry_forbidden_fields": ["destination", "landed", "target"],
+              "max_entries_per_call": 50,
+              "rolling_window_seconds": 3600,
+              "rolling_max_entries": 200
+            }
           }
         ]
       }
