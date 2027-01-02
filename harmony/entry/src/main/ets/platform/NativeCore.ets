@@ -387,6 +387,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectPassedUpCards(input));
   hooks.coreProjectChatExport = displayReplay(() => typeof native.coreProjectChatExport === 'function',
     (input: string): string => native.coreProjectChatExport(input));
+  hooks.coreProjectDueGroups = displayReplay(() => typeof native.coreProjectDueGroups === 'function',
+    (input: string): string => native.coreProjectDueGroups(input));
+  hooks.coreProjectAttentionDecay = displayReplay(() => typeof native.coreProjectAttentionDecay === 'function',
+    (input: string): string => native.coreProjectAttentionDecay(input));
+  hooks.coreProjectScreenInput = displayReplay(() => typeof native.coreProjectScreenInput === 'function',
+    (input: string): string => native.coreProjectScreenInput(input));
   hooks.coreProjectSpeakersNames = displayReplay(() => typeof native.coreProjectSpeakersNames === 'function',
     (input: string): string => native.coreProjectSpeakersNames(input));
   hooks.coreProjectMinutesOverview = displayReplay(() => typeof native.coreProjectMinutesOverview === 'function',
@@ -606,6 +612,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectBotSessions) names.push('coreProjectBotSessions');
   if (hooks.coreProjectPassedUpCards) names.push('coreProjectPassedUpCards');
   if (hooks.coreProjectChatExport) names.push('coreProjectChatExport');
+  if (hooks.coreProjectDueGroups) names.push('coreProjectDueGroups');
+  if (hooks.coreProjectAttentionDecay) names.push('coreProjectAttentionDecay');
+  if (hooks.coreProjectScreenInput) names.push('coreProjectScreenInput');
   if (hooks.coreProjectSpeakersNames) names.push('coreProjectSpeakersNames');
   if (hooks.coreProjectMinutesOverview) names.push('coreProjectMinutesOverview');
   if (hooks.coreProjectMinutesDebates) names.push('coreProjectMinutesDebates');

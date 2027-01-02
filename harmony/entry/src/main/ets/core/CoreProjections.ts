@@ -78,6 +78,10 @@ export interface CoreProjectionHooks {
   coreProjectBotSessions?: (input: string) => string;
   coreProjectPassedUpCards?: (input: string) => string;
   coreProjectChatExport?: (input: string) => string;
+  /** Optional off-thread replays. These do not schedule, deliver notifications or send input. */
+  coreProjectDueGroups?: (input: string) => string;
+  coreProjectAttentionDecay?: (input: string) => string;
+  coreProjectScreenInput?: (input: string) => string;
   /** Retained document and roster previews only. Call off the UI thread. */
   coreProjectSpeakersNames?: (input: string) => string;
   coreProjectMinutesOverview?: (input: string) => string;
@@ -154,6 +158,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectBotSessions) next.coreProjectBotSessions = source.coreProjectBotSessions;
   if (source.coreProjectPassedUpCards) next.coreProjectPassedUpCards = source.coreProjectPassedUpCards;
   if (source.coreProjectChatExport) next.coreProjectChatExport = source.coreProjectChatExport;
+  if (source.coreProjectDueGroups) next.coreProjectDueGroups = source.coreProjectDueGroups;
+  if (source.coreProjectAttentionDecay) next.coreProjectAttentionDecay = source.coreProjectAttentionDecay;
+  if (source.coreProjectScreenInput) next.coreProjectScreenInput = source.coreProjectScreenInput;
   if (source.coreProjectSpeakersNames) next.coreProjectSpeakersNames = source.coreProjectSpeakersNames;
   if (source.coreProjectMinutesOverview) next.coreProjectMinutesOverview = source.coreProjectMinutesOverview;
   if (source.coreProjectMinutesDebates) next.coreProjectMinutesDebates = source.coreProjectMinutesDebates;
@@ -239,6 +246,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectBotSessions) merged.coreProjectBotSessions = hooks.coreProjectBotSessions;
   if (hooks.coreProjectPassedUpCards) merged.coreProjectPassedUpCards = hooks.coreProjectPassedUpCards;
   if (hooks.coreProjectChatExport) merged.coreProjectChatExport = hooks.coreProjectChatExport;
+  if (hooks.coreProjectDueGroups) merged.coreProjectDueGroups = hooks.coreProjectDueGroups;
+  if (hooks.coreProjectAttentionDecay) merged.coreProjectAttentionDecay = hooks.coreProjectAttentionDecay;
+  if (hooks.coreProjectScreenInput) merged.coreProjectScreenInput = hooks.coreProjectScreenInput;
   if (hooks.coreProjectSpeakersNames) merged.coreProjectSpeakersNames = hooks.coreProjectSpeakersNames;
   if (hooks.coreProjectMinutesOverview) merged.coreProjectMinutesOverview = hooks.coreProjectMinutesOverview;
   if (hooks.coreProjectMinutesDebates) merged.coreProjectMinutesDebates = hooks.coreProjectMinutesDebates;
@@ -381,6 +391,18 @@ export function projectPassedUpCardsOrFallback<T>(input: string, decode: (json: 
 
 export function projectChatExportOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectChatExport, input, decode, pureTS);
+}
+
+export function projectDueGroupsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectDueGroups, input, decode, pureTS);
+}
+
+export function projectAttentionDecayOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAttentionDecay, input, decode, pureTS);
+}
+
+export function projectScreenInputOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenInput, input, decode, pureTS);
 }
 
 export function projectSpeakersNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

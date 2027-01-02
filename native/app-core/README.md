@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -150,6 +150,7 @@ emulator results never fill the physical-device column.
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `speakers_names` / `minutes_overview` / `minutes_debates` | [20 roster cases](../../spec/fixtures/speakers-names/README.md), [15 summary cards](../../spec/fixtures/minutes-overview/README.md), [15 disagreements](../../spec/fixtures/minutes-debates/README.md), bounded properties and refusals | All 50 under CheckJNI, host/debug only | All 50, independent C11 client | | All 50 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#53026) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
+| `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1299,6 +1300,58 @@ Node.js 24, the Go version in `server/go.mod` and Swift 6.2+ (`swiftc` on PATH o
 cargo test --locked -p persona-core --test todo_counts_pref_scope_file_types -- --include-ignored --nocapture
 ```
 
+## Due dates, attention and pixel scrolling (#52866)
+
+For native maintainers replaying existing contracts offline. Calls are synchronous and belong off the UI thread.
+No page uses these projections. The hub still owns filing, settings, delivery and audit history. These operations
+have no runtime, storage, system clock, timezone database or transport dependency.
+
+- `due_groups` takes an `operation`. For `groups`, supply `reader` (`board`, `personal` or `calendar`), RFC 3339
+  `now`, `today` (the actual start of the local day), the `zone` label, and ordered `items`. Each item has `id`,
+  `open`, optional `someday_until` and optional `due: {due_day, due_at, all_day}`. Resolve a timed deadline first;
+  otherwise an all-day deadline ends at the start of the following day. Pass both boundaries with their **own**
+  offsets. An unreadable date is undated. The board already knows which rows are open and skips empty IDs. Only
+  the personal reader schedules a future deferral before the year-end sentinel. The calendar skips deferred rows
+  and formats whole seconds. The shared `Local` label is `""`: Go omits an empty label, whereas the device calendar
+  returns the machine's resolved zone name. The differential checks those representations before comparing.
+  The result includes all three ordered groups and an optional `next_boundary`.
+- `join` takes `groups` in hub format, `narrowed` and `items` in the client's `DueBucketItemMeta` format.
+  Unknown keys, unseen and repeated IDs do not contribute. `fallback` takes that metadata, `now_ms` and the
+  host-resolved `tomorrow_ms`. Supply `dueAtMs` (the day start for all-day rows) and `dueEndMs` for dated rows;
+  absent or null end times are undated. A future end with no finite start stays dated in `later`. When sorting,
+  an explicit null start coerces to zero, while a missing start without a day keeps its input position. Only
+  these client projections omit empty groups. For `wait`, pass
+  `now_ms`, `tried` and a parsed `boundary_ms` (null or absent for no usable boundary). The result is milliseconds
+  or JSON `null` to stop. A step strictly beyond six hours does not consume a read attempt.
+- `attention_decay` accepts `{stats: {config, now, events}}` or `{policy: {config, notice, stats, restored?}}`.
+  Use the corresponding fixture fields, with only the relevant settings. The first simulates recording each
+  event, one read of the inclusive 30-day window and a separate prune. Presentations never enter the denominator.
+  The second uses the first matching non-null rate, at least four terminal outcomes and a rate in `[0.8, 1]`.
+  Disabled or exempt requests never inspect statistics. Advice includes the recommendation. Apply returns a
+  projected action and audit counts assuming successful storage, unless the host says the category was restored.
+  These are not instructions to send, suppress or persist anything. A real downgrade needs a successful audit.
+- `screen_input` has a byte API (`PixelScroll::decode` / `encode`). The bridges take `{operation:"decode",hex}`
+  for one record and return `kind`, `phase`, `momentum`, `dy`, `dx` and canonical `hex`. `encode` takes those five
+  fields and returns a hex string. Refusals are `{error: check}`. Both deltas must be finite. Their exact binary32
+  bits, including negative zero, survive; bytes 5 through 7 are ignored on read and zero on write.
+
+The [ordered names](tests/due_decay_scroll_manifest.json) and [host expansion](tests/due_decay_scroll_cases.py)
+produce 93 complete comparisons per host: nine lists through five projections, nine waits, four windows,
+11 policy decisions, nine decodes, nine encodes and six refusals. A malformed request returns an empty C buffer,
+a non-null empty JNI string or a NAPI error. Optional HarmonyOS hooks keep the caller's TypeScript fallback.
+Android Release exports none of the six C/JNI symbols.
+
+Run the [reader differential](tests/due_decay_scroll_differential.py) from `native/app-core` with Python 3.9+
+with zone data, Node.js 24, the server's Go toolchain and Swift 6.2+ (`swiftc` on PATH or `SWIFTC_BIN`). It uses
+an isolated Go test overlay, the original TypeScript readers, Swift's scroll codec and the non-UI join and wait
+methods from `TodoDueSections.swift` with generated wire types. The methods receive IDs as opaque row payloads.
+The Swift codec preserves non-finite values. The test checks that separately and requires the node's `delta`
+refusal in Rust. It does not load SwiftUI or a device NAPI module.
+
+```sh
+cargo test --locked -p persona-core --test due_decay_scroll -- --include-ignored --nocapture
+```
+
 ## Android comparisons and HarmonyOS consumers (#52150)
 
 Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. All
@@ -1664,6 +1717,8 @@ published snapshots, `persona_core_project_prompt_cache` for six estimates,
 and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and one list of choices,
 `persona_core_project_bot_sessions` for 30 rows, `persona_core_project_passed_up_cards` for 13 pairs of lists and
 `persona_core_project_chat_export` for five Markdown documents,
+`persona_core_project_due_groups` for 54 results, `persona_core_project_attention_decay` for 15 results and
+`persona_core_project_screen_input` for 24 results,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -1704,7 +1759,7 @@ chat search, Inbox, fold changes and sources, deep links, side fold, card action
 file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
 injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
 time, tool input clipping, session details, provider links, source choices, filed to-do counts, preference scope,
-raw file probes, extension checks, state and
+raw file probes, extension checks, due groups, attention statistics and policy, pixel scrolls, state and
 static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the
 complete expected objects for two `session_state` and eleven `hub_state` fixtures through `NativeBridge.projectState`.
 The pure fixture adapter in `persona_core::state` is shared with the ArkTS host helper; no second state machine,
@@ -1989,6 +2044,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectRewindEdit`,
 `coreProjectGraphLayout`, `coreProjectMinutesWait`, `coreProjectPromptCache`,
 `coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
+`coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

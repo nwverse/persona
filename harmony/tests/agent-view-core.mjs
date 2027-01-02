@@ -154,6 +154,18 @@ export function hostChatExport(input) {
   return project(12, 'chat_export', input);
 }
 
+export function hostDueGroups(input) {
+  return project(12, 'due_groups', input);
+}
+
+export function hostAttentionDecay(input) {
+  return project(12, 'attention_decay', input);
+}
+
+export function hostScreenInput(input) {
+  return project(12, 'screen_input', input);
+}
+
 export function hostSpeakersNames(input) {
   return project(12, 'speakers_names', input);
 }

@@ -314,6 +314,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_due_groups(input: String) -> Result<String> {
+        persona_core::due_groups::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_attention_decay(input: String) -> Result<String> {
+        persona_core::attention_decay::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_input(input: String) -> Result<String> {
+        persona_core::screen_input::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_speakers_names(input: String) -> Result<String> {
         persona_core::speakers_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

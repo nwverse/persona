@@ -210,6 +210,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectChatExport(input: String): String
 
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
     /** Off-thread host/debug replays of retained data. No edit is sent or persisted. */
     @JvmStatic external fun projectSpeakersNames(input: String): String
 
