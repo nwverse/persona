@@ -384,6 +384,27 @@ class GitHubMergeClient:
     def get_commit(self, sha: str) -> dict[str, Any]:
         return self.rest("GET", f"repos/{self.repo}/commits/{urllib.parse.quote(sha, safe='')}")
 
+    def list_review_comments(self, pr_number: int, *, max_pages: int = 10) -> list[dict[str, Any]]:
+        """List inline PR review comments (including thread replies) with fail-closed truncation check."""
+        out: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.rest("GET", f"repos/{self.repo}/pulls/{pr_number}/comments?per_page=100&page={page}")
+            if not isinstance(batch, list):
+                raise MergeGateError(f"Unexpected review comments response on page {page}")
+            if not batch:
+                return out
+            out.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                return out
+        probe = self.rest(
+            "GET", f"repos/{self.repo}/pulls/{pr_number}/comments?per_page=1&page={max_pages * 100 + 1}"
+        )
+        if isinstance(probe, list) and probe:
+            raise MergeGateError(
+                f"PR #{pr_number} inline review comments exceed pagination limit ({max_pages * 100}); failing closed"
+            )
+        return out
+
     def list_issue_comments(self, pr_number: int, *, max_pages: int = 10) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for page in range(1, max_pages + 1):
@@ -1499,6 +1520,19 @@ def run_exact_head_merge(
             log(f"Warning: could not determine changed paths for PR #{config.pr_number}: {err}")
             return None
 
+    def _revoke_unsafe_preexisting_auto_merge(pr_obj: dict[str, Any], *, reason: str) -> bool:
+        """Disable any pre-existing native auto-merge request when delegating is unsafe; raise on failure."""
+        if pr_obj.get("auto_merge") is None or config.dry_run:
+            return False
+        pr_node_id = str(pr_obj.get("node_id") or latest_pr.get("node_id") or "")
+        if not pr_node_id:
+            raise MergeGateError(
+                f"PR #{config.pr_number} has unsafe pre-existing auto-merge ({reason}) but missing node_id to disable it"
+            )
+        gh.disable_pull_request_auto_merge(pr_node_id)
+        log(f"Disabled unsafe pre-existing native auto-merge on PR #{config.pr_number}: {reason}")
+        return True
+
     if req_state == "green" and latest_mergeable_state in ("clean", "has_hooks", "unstable"):
         log(f"All required checks green; executing exact-head squash merge for PR #{config.pr_number}")
         dispatched_post_merge: list[str] = []
@@ -1509,8 +1543,14 @@ def run_exact_head_merge(
                     f"could not determine changed paths for PR #{config.pr_number}; deferring merge so "
                     "post-merge publication triggers are never silently skipped"
                 )
+                disabled = _revoke_unsafe_preexisting_auto_merge(latest_pr, reason=reason)
                 log(reason)
-                return {"action": "deferred", "reason": reason, "required_checks": req_details}
+                return {
+                    "action": "deferred",
+                    "reason": reason,
+                    "required_checks": req_details,
+                    "disabled_preexisting_auto_merge": disabled,
+                }
             try:
                 gh.squash_merge(
                     config.pr_number,
@@ -1533,12 +1573,24 @@ def run_exact_head_merge(
                                 f"PR #{config.pr_number} touches extension publication paths; deferring native "
                                 "auto-merge so direct merge can dispatch extensions-publish.yml once checks pass"
                             )
+                            disabled = _revoke_unsafe_preexisting_auto_merge(recheck, reason=reason)
                             log(reason)
-                            return {"action": "deferred", "reason": reason, "required_checks": req_details}
+                            return {
+                                "action": "deferred",
+                                "reason": reason,
+                                "required_checks": req_details,
+                                "disabled_preexisting_auto_merge": disabled,
+                            }
                         safe_am, safe_reason = _can_safely_enable_native_auto_merge()
                         if not safe_am:
+                            disabled = _revoke_unsafe_preexisting_auto_merge(recheck, reason=safe_reason)
                             log(f"Direct merge rejected and native auto-merge refused: {safe_reason}")
-                            return {"action": "deferred", "reason": safe_reason, "required_checks": req_details}
+                            return {
+                                "action": "deferred",
+                                "reason": safe_reason,
+                                "required_checks": req_details,
+                                "disabled_preexisting_auto_merge": disabled,
+                            }
                         log(
                             f"Direct merge deferred ({err}); enabling native GitHub auto-merge for PR #{config.pr_number}"
                         )
@@ -1583,12 +1635,14 @@ def run_exact_head_merge(
     # configured required check (so native auto-merge cannot merge ahead of an unenforced check).
     safe_am, safe_reason = _can_safely_enable_native_auto_merge()
     if not safe_am:
+        disabled = _revoke_unsafe_preexisting_auto_merge(latest_pr, reason=safe_reason)
         log(f"Deferring PR #{config.pr_number} until required checks complete: {safe_reason}")
         return {
             "action": "deferred",
             "reason": safe_reason,
             "head_sha": config.expected_head_sha,
             "required_checks": req_details,
+            "disabled_preexisting_auto_merge": disabled,
         }
 
     # Native auto-merge enabled via GITHUB_TOKEN also suppresses downstream push events on `main`,
@@ -1600,33 +1654,21 @@ def run_exact_head_merge(
             f"could not determine changed paths for PR #{config.pr_number}; deferring native auto-merge "
             "so extension publication triggers are never silently skipped"
         )
+        disabled = _revoke_unsafe_preexisting_auto_merge(latest_pr, reason=reason)
         log(reason)
         return {
             "action": "deferred",
             "reason": reason,
             "head_sha": config.expected_head_sha,
             "required_checks": req_details,
+            "disabled_preexisting_auto_merge": disabled,
         }
     if config.extensions_publish_workflow and touches_extensions_publish_paths(pending_changed_paths):
-        disabled_preexisting = False
-        if latest_pr.get("auto_merge") is not None and not config.dry_run:
-            node_id = str(latest_pr.get("node_id") or "")
-            if node_id:
-                try:
-                    gh.disable_pull_request_auto_merge(node_id)
-                    disabled_preexisting = True
-                    log(
-                        f"Disabled pre-existing native auto-merge on extension PR #{config.pr_number} "
-                        "so direct merge can dispatch extensions-publish.yml once checks pass"
-                    )
-                except MergeGateError as err:
-                    log(
-                        f"Warning: could not disable pre-existing auto-merge on extension PR #{config.pr_number}: {err}"
-                    )
         reason = (
             f"PR #{config.pr_number} touches extension publication paths; deferring native auto-merge "
             "so direct merge can dispatch extensions-publish.yml once required checks pass"
         )
+        disabled_preexisting = _revoke_unsafe_preexisting_auto_merge(latest_pr, reason=reason)
         log(reason)
         return {
             "action": "deferred",

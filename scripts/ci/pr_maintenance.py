@@ -149,9 +149,14 @@ def latest_substantive_activity(
     *,
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
+    review_comments: list[dict[str, Any]] = (),
     head_commit_at: datetime | None = None,
 ) -> datetime | None:
-    """Compute latest substantive progress timestamp (commits, reviews, non-stale-notice comments)."""
+    """Compute latest substantive progress timestamp (commits, reviews, non-stale-notice comments & inline replies).
+
+    Uses comment `created_at` (not `updated_at`) so editing an old comment or changing a label
+    does not reset the seven-day substantive-progress clock (`docs/operations/collaboration.md` Rule 6).
+    """
     timestamps: list[datetime] = []
     created = parse_iso8601(str(pr.get("created_at") or ""))
     if created is not None:
@@ -164,7 +169,16 @@ def latest_substantive_activity(
         body = str(comment.get("body") or "")
         if STALE_CLOSE_MARKER in body:
             continue
-        ts = parse_iso8601(str(comment.get("updated_at") or comment.get("created_at") or ""))
+        ts = parse_iso8601(str(comment.get("created_at") or ""))
+        if ts is not None:
+            timestamps.append(ts)
+    for rcomment in review_comments:
+        if not isinstance(rcomment, dict):
+            continue
+        body = str(rcomment.get("body") or "")
+        if STALE_CLOSE_MARKER in body:
+            continue
+        ts = parse_iso8601(str(rcomment.get("created_at") or ""))
         if ts is not None:
             timestamps.append(ts)
     for review in reviews:
@@ -175,10 +189,6 @@ def latest_substantive_activity(
             timestamps.append(ts)
     if not timestamps:
         return parse_iso8601(str(pr.get("updated_at") or ""))
-    if head_commit_at is None and not has_stale_close_comment(comments):
-        updated = parse_iso8601(str(pr.get("updated_at") or ""))
-        if updated is not None:
-            timestamps.append(updated)
     return max(timestamps)
 
 
@@ -312,29 +322,25 @@ def run_stale_cleanup(
 ) -> dict[str, Any]:
     """Identify stale non-draft open PRs without continuations, re-read before and after notice, and close."""
     continuation_targets = find_prs_with_open_continuation(open_prs)
+    cutoff = now - timedelta(days=config.stale_days)
     candidates: list[int] = []
     for pr in open_prs:
         pr_num = pr.get("number")
         if not isinstance(pr_num, int):
             continue
-        stale, _ = is_pr_stale(
-            pr,
-            now=now,
-            stale_days=config.stale_days,
-            skip_label=config.skip_label,
-            continuation_targets=continuation_targets,
-        )
-        # Also screen PRs already carrying the stale label (e.g. a prior close attempt failed after
-        # labeling/posting the notice, which bumped updated_at without substantive progress).
-        prior_stale_retry = (
-            not stale
-            and str(pr.get("state") or "").lower() == "open"
-            and not pr.get("draft")
-            and not (config.skip_label and has_label(pr, config.skip_label))
-            and pr_num not in continuation_targets
-            and has_label(pr, config.stale_label)
-        )
-        if stale or prior_stale_retry:
+        if str(pr.get("state") or "").lower() != "open" or pr.get("draft"):
+            continue
+        if config.skip_label and has_label(pr, config.skip_label):
+            continue
+        if pr_num in continuation_targets:
+            continue
+        # Screen every eligible PR whose creation timestamp is past the stale cutoff (or fallback
+        # to updated_at when created_at is absent), so non-substantive edits/labels/bot comments
+        # that bump pr.updated_at can never hide an inactive PR from substantive live evaluation.
+        created = parse_iso8601(str(pr.get("created_at") or ""))
+        updated = parse_iso8601(str(pr.get("updated_at") or ""))
+        screen_ts = created if created is not None else updated
+        if screen_ts is not None and screen_ts <= cutoff:
             candidates.append(int(pr_num))
 
     closed: list[int] = []
@@ -352,11 +358,13 @@ def run_stale_cleanup(
         live_pr = gh.get_pull_request(pr_number)
         comments = gh.list_issue_comments(pr_number)
         reviews = gh.list_reviews(pr_number)
+        review_comments = gh.list_review_comments(pr_number)
         head_commit_at = _read_head_commit_timestamp(gh, live_pr)
         activity_at = latest_substantive_activity(
             live_pr,
             comments=comments,
             reviews=reviews,
+            review_comments=review_comments,
             head_commit_at=head_commit_at,
         )
         still_stale, reason = is_pr_stale(

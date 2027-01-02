@@ -218,6 +218,7 @@ class FakeMaintenanceGitHubClient:
         live_prs: dict[int, dict] | None = None,
         check_runs_by_sha: dict[str, list[dict]] | None = None,
         comments_by_pr: dict[int, list[dict]] | None = None,
+        review_comments_by_pr: dict[int, list[dict]] | None = None,
         reviews_by_pr: dict[int, list[dict]] | None = None,
         commits_by_sha: dict[str, dict] | None = None,
         branch_tip_sha: str = BASE_SHA,
@@ -227,6 +228,7 @@ class FakeMaintenanceGitHubClient:
         self.live_prs = dict(live_prs or {})
         self.check_runs_by_sha = dict(check_runs_by_sha or {})
         self.comments_by_pr = dict(comments_by_pr or {})
+        self.review_comments_by_pr = dict(review_comments_by_pr or {})
         self.reviews_by_pr = dict(reviews_by_pr or {})
         self.commits_by_sha = dict(commits_by_sha or {})
         self.branch_tip_sha = branch_tip_sha
@@ -267,6 +269,9 @@ class FakeMaintenanceGitHubClient:
 
     def list_issue_comments(self, pr_number: int) -> list[dict]:
         return list(self.comments_by_pr.get(pr_number, []))
+
+    def list_review_comments(self, pr_number: int) -> list[dict]:
+        return list(self.review_comments_by_pr.get(pr_number, []))
 
     def list_reviews(self, pr_number: int) -> list[dict]:
         return list(self.reviews_by_pr.get(pr_number, []))
@@ -678,9 +683,10 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertIn("does not enforce required check", res["reason"])
         self.assertEqual(gh.auto_merges, [])
 
-        # Also refuse native auto-merge when require_local_gate=True and branch ruleset lacks persona/local-gate.
+        # Also refuse native auto-merge when require_local_gate=True and branch ruleset lacks persona/local-gate,
+        # AND revoke any pre-existing unsafe native auto-merge request.
         gh_lg = FakeMergeGitHubClient(
-            pr=make_pr(mergeable_state="blocked"),
+            pr=make_pr(mergeable_state="blocked", auto_merge={"enabled_by": {"login": "maintainer"}}),
             check_runs=[
                 {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
                 {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
@@ -704,6 +710,8 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res_lg["action"], "deferred")
+        self.assertTrue(res_lg["disabled_preexisting_auto_merge"])
+        self.assertEqual(gh_lg.disabled_auto_merges, ["PR_kwDO_fake_101"])
         self.assertIn("persona/local-gate", res_lg["reason"])
         self.assertEqual(gh_lg.auto_merges, [])
 
@@ -1171,6 +1179,23 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertEqual(summary["stale"]["closed"], [])
         self.assertEqual(summary["stale"]["rechecked_active"], [41])
         self.assertEqual(gh.closed_prs, [])
+
+        # Inline review-thread reply counts as substantive activity; editing an old comment's updated_at does not.
+        pr_inline_reply = make_pr(number=43, updated_at=old_ts)
+        pr_inline_reply["created_at"] = old_ts
+        pr_edited_old_comment = make_pr(number=44, updated_at=fresh_ts)
+        pr_edited_old_comment["created_at"] = old_ts
+        gh2 = FakeMaintenanceGitHubClient(
+            open_prs=[pr_inline_reply, pr_edited_old_comment],
+            review_comments_by_pr={43: [{"id": 7, "body": "Addressed in next push", "created_at": fresh_ts}]},
+            comments_by_pr={
+                44: [{"id": 8, "body": "old note", "created_at": old_ts, "updated_at": fresh_ts}],
+            },
+        )
+        summary2 = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh2)
+        self.assertEqual(summary2["stale"]["closed"], [44])
+        self.assertEqual(summary2["stale"]["rechecked_active"], [43])
+        self.assertEqual(gh2.closed_prs, [44])
 
     def test_main_ci_backfill_supplies_first_parent_base_and_comment_pagination_fails_closed(self):
         tip = "e" * 40
