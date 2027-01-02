@@ -35,6 +35,20 @@ MA_MERGED_LABEL = "ma-merged"
 DEFAULT_SKIP_LABEL = ai_review.DEFAULT_SKIP_LABEL
 CHECK_RUN_NAME = ai_review.CHECK_RUN_NAME
 REQUIRED_CHECK_DEFAULT = "CI required"
+LOCAL_GATE_CONTEXT = "persona/local-gate"
+LOCAL_GATE_WRITER_PERMISSIONS = frozenset({"write", "maintain", "admin"})
+LOCAL_GATE_BASE_RE = re.compile(r"^BASE=([0-9a-fA-F]{40})\s+NEW_FAILURES=0$")
+EXTENSIONS_PUBLISH_PREFIXES = (
+    "extensions/",
+    "pluginkit/",
+    "scripts/extensions/",
+)
+EXTENSIONS_PUBLISH_EXACT = frozenset(
+    {
+        "catalog/l10n.json",
+        ".github/workflows/extensions-publish.yml",
+    }
+)
 SHA_RE = ai_review.SHA_RE
 REPO_RE = ai_review.REPO_RE
 
@@ -60,6 +74,10 @@ class MergeConfig:
     required_checks: tuple[str, ...] = (REQUIRED_CHECK_DEFAULT,)
     merged_label: str = MA_MERGED_LABEL
     repo_kind: str = "auto"  # "auto" | "persona" | "generic"
+    require_local_gate: bool = False
+    review_workflow: str = "ai-review.yml"
+    ci_workflow: str = "ci.yml"
+    extensions_publish_workflow: str = "extensions-publish.yml"
     enable_auto_merge: bool = True
     dry_run: bool = False
 
@@ -384,6 +402,69 @@ class GitHubMergeClient:
     def add_labels(self, pr_number: int, labels: list[str]) -> None:
         self.rest("POST", f"repos/{self.repo}/issues/{pr_number}/labels", body={"labels": labels})
 
+    def get_branch_required_check_contexts(self, branch: str) -> set[str] | None:
+        """Return required status check contexts enforced by GitHub branch rulesets, or None if unreadable."""
+        try:
+            rules = self.rest("GET", f"repos/{self.repo}/rules/branches/{urllib.parse.quote(branch, safe='')}")
+        except MergeGateError as err:
+            log(f"Warning: unable to read branch rules for {branch!r}: {err}")
+            return None
+        if not isinstance(rules, list):
+            return None
+        contexts: set[str] = set()
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+                continue
+            params = rule.get("parameters") if isinstance(rule.get("parameters"), dict) else {}
+            for item in params.get("required_status_checks") or []:
+                if isinstance(item, dict) and item.get("context"):
+                    contexts.add(str(item["context"]))
+        return contexts
+
+    def list_commit_statuses_detailed(self, head_sha: str, *, max_pages: int = 5) -> list[dict[str, Any]]:
+        """Return raw commit statuses (newest first) including creator metadata."""
+        out: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.rest(
+                "GET",
+                f"repos/{self.repo}/commits/{urllib.parse.quote(head_sha, safe='')}/statuses?per_page=100&page={page}",
+            )
+            if not isinstance(batch, list):
+                return out
+            if not batch:
+                return out
+            out.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                return out
+        return out
+
+    def get_collaborator_permission(self, username: str) -> str:
+        resp = self.rest(
+            "GET",
+            f"repos/{self.repo}/collaborators/{urllib.parse.quote(username, safe='')}/permission",
+        )
+        return str((resp.get("permission") if isinstance(resp, dict) else "") or "").lower()
+
+    def list_pull_files(self, pr_number: int, *, max_pages: int = 10) -> list[str]:
+        paths: list[str] = []
+        for page in range(1, max_pages + 1):
+            batch = self.rest("GET", f"repos/{self.repo}/pulls/{pr_number}/files?per_page=100&page={page}")
+            if not isinstance(batch, list) or not batch:
+                return paths
+            for item in batch:
+                if isinstance(item, dict) and item.get("filename"):
+                    paths.append(str(item["filename"]))
+            if len(batch) < 100:
+                return paths
+        return paths
+
+    def dispatch_workflow(self, workflow_file: str, *, ref: str, inputs: dict[str, Any] | None = None) -> None:
+        self.rest(
+            "POST",
+            f"repos/{self.repo}/actions/workflows/{urllib.parse.quote(workflow_file, safe='')}/dispatches",
+            body={"ref": ref, "inputs": inputs or {}},
+        )
+
     def update_branch(self, pr_number: int, expected_head_sha: str) -> dict[str, Any]:
         return self.rest(
             "PUT",
@@ -658,6 +739,113 @@ def check_merge_eligibility(
     return True, "eligible"
 
 
+def touches_extensions_publish_paths(paths: list[str]) -> bool:
+    for path in paths:
+        if path in EXTENSIONS_PUBLISH_EXACT or any(path.startswith(prefix) for prefix in EXTENSIONS_PUBLISH_PREFIXES):
+            return True
+    return False
+
+
+def verify_local_gate_attestation(
+    gh: GitHubMergeClient,
+    *,
+    head_sha: str,
+    base_sha: str,
+) -> tuple[bool, str]:
+    """Verify exact-head `persona/local-gate` commit status from a current repository writer.
+
+    Mirrors docs/operations/pr-review-automation.md ("Dedicated local-runner merge evidence"):
+    - Latest status for context `persona/local-gate` must have state `success`.
+    - Description must be `EXIT_CODE=0` or `BASE=<current base SHA> NEW_FAILURES=0`.
+    - Status creator must hold `write`, `maintain`, or `admin` permission on the repository.
+    """
+    statuses = gh.list_commit_statuses_detailed(head_sha)
+    matching = [st for st in statuses if str(st.get("context") or "") == LOCAL_GATE_CONTEXT]
+    if not matching:
+        return False, f"missing required '{LOCAL_GATE_CONTEXT}' status on {head_sha[:12]}"
+    latest = matching[0]  # GitHub /statuses returns newest first.
+    state = str(latest.get("state") or "").lower()
+    if state != "success":
+        return False, f"latest '{LOCAL_GATE_CONTEXT}' status is {state!r} (must be 'success')"
+    desc = str(latest.get("description") or "").strip()
+    if desc != "EXIT_CODE=0":
+        match = LOCAL_GATE_BASE_RE.match(desc)
+        if not match:
+            return False, f"'{LOCAL_GATE_CONTEXT}' has invalid description {desc!r}"
+        if match.group(1).lower() != base_sha.lower():
+            return (
+                False,
+                f"'{LOCAL_GATE_CONTEXT}' base exception {match.group(1)[:12]} does not match current base {base_sha[:12]}",
+            )
+    creator = latest.get("creator") if isinstance(latest.get("creator"), dict) else {}
+    login = str(creator.get("login") or "").strip()
+    if not login:
+        return False, f"'{LOCAL_GATE_CONTEXT}' status missing creator login"
+    try:
+        perm = gh.get_collaborator_permission(login)
+    except MergeGateError as err:
+        return False, f"could not verify repository permission for '{login}': {err}"
+    if perm not in LOCAL_GATE_WRITER_PERMISSIONS:
+        return False, f"'{LOCAL_GATE_CONTEXT}' creator '{login}' lacks write permission (permission={perm!r})"
+    return True, f"'{LOCAL_GATE_CONTEXT}' verified ({desc} by {login})"
+
+
+def _dispatch_post_update_branch_workflows(
+    gh: GitHubMergeClient,
+    config: MergeConfig,
+    *,
+    pr: dict[str, Any],
+    base_branch: str,
+) -> list[str]:
+    """Compensate for GITHUB_TOKEN event suppression after PUT /pulls/{n}/update-branch.
+
+    Commits pushed by `GITHUB_TOKEN` do not trigger new workflow runs automatically. Dispatch
+    `ai-review.yml` (from default branch) and `ci.yml` (on the PR branch when same-repo) so the
+    updated head gets fresh review and CI runs immediately.
+    """
+    dispatched: list[str] = []
+    if config.review_workflow:
+        try:
+            gh.dispatch_workflow(
+                config.review_workflow,
+                ref=base_branch,
+                inputs={"pr_number": str(config.pr_number)},
+            )
+            dispatched.append(config.review_workflow)
+        except MergeGateError as err:
+            log(f"Warning: failed to dispatch {config.review_workflow} after update-branch: {err}")
+    head_ref = str(((pr.get("head") or {}).get("ref")) or "")
+    if config.ci_workflow and head_ref and is_same_repo_pr(pr):
+        try:
+            gh.dispatch_workflow(config.ci_workflow, ref=head_ref, inputs={})
+            dispatched.append(config.ci_workflow)
+        except MergeGateError as err:
+            log(f"Warning: failed to dispatch {config.ci_workflow} on {head_ref} after update-branch: {err}")
+    return dispatched
+
+
+def _dispatch_post_merge_workflows(
+    gh: GitHubMergeClient,
+    config: MergeConfig,
+    *,
+    base_branch: str,
+    changed_paths: list[str],
+) -> list[str]:
+    """Compensate for GITHUB_TOKEN event suppression after a direct squash merge onto `main`."""
+    dispatched: list[str] = []
+    if config.extensions_publish_workflow and touches_extensions_publish_paths(changed_paths):
+        try:
+            gh.dispatch_workflow(
+                config.extensions_publish_workflow,
+                ref=base_branch,
+                inputs={"phase": "packages", "mode": "versions"},
+            )
+            dispatched.append(config.extensions_publish_workflow)
+        except MergeGateError as err:
+            log(f"Warning: failed to dispatch {config.extensions_publish_workflow} after merge: {err}")
+    return dispatched
+
+
 def is_same_repo_pr(pr: dict[str, Any]) -> bool:
     head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
     base_repo = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
@@ -735,9 +923,21 @@ def run_exact_head_merge(
     if mergeable_state == "behind":
         if can_update_branch:
             log(f"PR #{config.pr_number} is behind base; requesting update-branch on {config.expected_head_sha[:12]}")
+            dispatched_after_update: list[str] = []
             if not config.dry_run:
                 gh.update_branch(config.pr_number, config.expected_head_sha)
-            return {"action": "updated_branch", "head_sha": config.expected_head_sha}
+                base_branch = str(((pr.get("base") or {}).get("ref")) or "main")
+                dispatched_after_update = _dispatch_post_update_branch_workflows(
+                    gh,
+                    config,
+                    pr=pr,
+                    base_branch=base_branch,
+                )
+            return {
+                "action": "updated_branch",
+                "head_sha": config.expected_head_sha,
+                "dispatched_workflows": dispatched_after_update,
+            }
         reason = f"PR #{config.pr_number} is behind base and cannot be updated by maintainers"
         log(f"Not merging PR #{config.pr_number}: {reason}")
         return {"action": "blocked", "reason": reason}
@@ -749,6 +949,7 @@ def run_exact_head_merge(
 
     # Fetch immutable base & head objects and run trusted public repository gates.
     base_branch = str(((pr.get("base") or {}).get("ref")) or "main")
+    initial_base_sha = str(((pr.get("base") or {}).get("sha")) or "")
     commit_headline, commit_body, full_message = build_squash_message(pr)
     fetched_base_sha, fetched_head_sha = object_fetcher(
         config.root,
@@ -770,7 +971,7 @@ def run_exact_head_merge(
         log(f"Public gates blocked PR #{config.pr_number}: {summary}")
         return {"action": "blocked", "reason": summary, "gate_failures": gate_failures}
 
-    # Re-read PR immediately before merging / enabling auto-merge (anti-TOCTOU).
+    # Re-read PR, base SHA, and reviews immediately before merging / enabling auto-merge (anti-TOCTOU).
     latest_pr = gh.get_pull_request(config.pr_number)
     ok_again, reason_again = check_merge_eligibility(
         latest_pr,
@@ -781,6 +982,45 @@ def run_exact_head_merge(
     if not ok_again:
         log(f"TOCTOU recheck blocked PR #{config.pr_number}: {reason_again}")
         return {"action": "blocked", "reason": reason_again}
+
+    latest_base_sha = str(((latest_pr.get("base") or {}).get("sha")) or "")
+    if latest_base_sha and latest_base_sha != fetched_base_sha:
+        reason = (
+            f"PR #{config.pr_number} base moved from {fetched_base_sha[:12]} to {latest_base_sha[:12]} "
+            "while gates ran; refusing merge without fresh gate verification"
+        )
+        log(f"TOCTOU base check blocked PR #{config.pr_number}: {reason}")
+        return {"action": "blocked", "reason": reason}
+    if initial_base_sha and latest_base_sha and latest_base_sha != initial_base_sha:
+        reason = (
+            f"PR #{config.pr_number} base moved from {initial_base_sha[:12]} to {latest_base_sha[:12]} "
+            "during merge evaluation"
+        )
+        log(f"TOCTOU base check blocked PR #{config.pr_number}: {reason}")
+        return {"action": "blocked", "reason": reason}
+
+    latest_reviews = gh.list_reviews(config.pr_number)
+    if has_unresolved_changes_requested(latest_reviews, config.expected_head_sha):
+        reason = f"PR #{config.pr_number} received an unresolved CHANGES_REQUESTED review during gate evaluation"
+        log(f"TOCTOU review check blocked PR #{config.pr_number}: {reason}")
+        return {"action": "blocked", "reason": reason}
+
+    latest_mergeable_state = str(latest_pr.get("mergeable_state") or mergeable_state).lower()
+    if latest_mergeable_state == "dirty" or latest_pr.get("mergeable") is False:
+        reason = f"PR #{config.pr_number} became conflicted during gate evaluation"
+        log(reason)
+        return {"action": "blocked", "reason": reason}
+
+    # Optional dedicated local-runner attestation gate (`persona/local-gate`).
+    if config.require_local_gate:
+        lg_ok, lg_reason = verify_local_gate_attestation(
+            gh,
+            head_sha=config.expected_head_sha,
+            base_sha=fetched_base_sha,
+        )
+        if not lg_ok:
+            log(f"Local-gate attestation blocked PR #{config.pr_number}: {lg_reason}")
+            return {"action": "blocked", "reason": lg_reason}
 
     # Check required CI status checks on exact head.
     latest_check_runs = gh.list_check_runs(config.expected_head_sha)
@@ -795,9 +1035,31 @@ def run_exact_head_merge(
         log(f"Not merging PR #{config.pr_number}: {reason}")
         return {"action": "blocked", "reason": reason, "required_checks": req_details}
 
-    if req_state == "green" and mergeable_state in ("clean", "has_hooks", "unstable"):
+    def _can_safely_enable_native_auto_merge() -> tuple[bool, str]:
+        """Confirm branch ruleset enforces every configured required check before delegating to native Auto-Merge."""
+        if not config.required_checks:
+            return True, "no extra required checks configured"
+        enforced = gh.get_branch_required_check_contexts(base_branch)
+        if enforced is None:
+            return False, f"unable to confirm branch ruleset required checks for '{base_branch}'"
+        missing = [name for name in config.required_checks if name not in enforced]
+        if missing:
+            return (
+                False,
+                f"branch '{base_branch}' ruleset does not enforce required check(s) {missing}; "
+                "refusing native auto-merge while those checks are still pending",
+            )
+        return True, "all configured required checks enforced by branch ruleset"
+
+    if req_state == "green" and latest_mergeable_state in ("clean", "has_hooks", "unstable"):
         log(f"All required checks green; executing exact-head squash merge for PR #{config.pr_number}")
+        dispatched_post_merge: list[str] = []
         if not config.dry_run:
+            changed_paths: list[str] = []
+            try:
+                changed_paths = gh.list_pull_files(config.pr_number)
+            except MergeGateError as err:
+                log(f"Warning: could not list PR #{config.pr_number} files before merge: {err}")
             try:
                 gh.squash_merge(
                     config.pr_number,
@@ -807,13 +1069,18 @@ def run_exact_head_merge(
                 )
             except MergeGateError as err:
                 # If GitHub rejects direct merge due to ruleset / pending checks (HTTP 405/409/422),
-                # verify whether already merged; otherwise fall back to native auto-merge when possible.
+                # verify whether already merged; otherwise fall back to native auto-merge only when
+                # branch ruleset actually enforces all required checks.
                 recheck = gh.get_pull_request(config.pr_number)
                 if recheck.get("merged"):
                     log(f"PR #{config.pr_number} confirmed merged on recheck")
                 else:
                     node_id = str(recheck.get("node_id") or latest_pr.get("node_id") or "")
                     if node_id and any(code in str(err) for code in ("HTTP 405", "HTTP 409", "HTTP 422")):
+                        safe_am, safe_reason = _can_safely_enable_native_auto_merge()
+                        if not safe_am:
+                            log(f"Direct merge rejected and native auto-merge refused: {safe_reason}")
+                            return {"action": "deferred", "reason": safe_reason, "required_checks": req_details}
                         log(
                             f"Direct merge deferred ({err}); enabling native GitHub auto-merge for PR #{config.pr_number}"
                         )
@@ -839,14 +1106,32 @@ def run_exact_head_merge(
                     gh.add_labels(config.pr_number, [config.merged_label])
                 except MergeGateError as err:
                     log(f"Warning: merged PR #{config.pr_number} but failed to apply '{config.merged_label}': {err}")
+            dispatched_post_merge = _dispatch_post_merge_workflows(
+                gh,
+                config,
+                base_branch=base_branch,
+                changed_paths=changed_paths,
+            )
         return {
             "action": "merged",
             "head_sha": config.expected_head_sha,
             "required_checks": req_details,
+            "dispatched_workflows": dispatched_post_merge,
         }
 
     # Required checks are pending (or mergeable_state == blocked waiting on ruleset checks):
-    # enable GitHub native Auto-Merge pinned to exact expectedHeadOid.
+    # only enable GitHub native Auto-Merge when the branch ruleset actually enforces every
+    # configured required check (so native auto-merge cannot merge ahead of an unenforced check).
+    safe_am, safe_reason = _can_safely_enable_native_auto_merge()
+    if not safe_am:
+        log(f"Deferring PR #{config.pr_number} until required checks complete: {safe_reason}")
+        return {
+            "action": "deferred",
+            "reason": safe_reason,
+            "head_sha": config.expected_head_sha,
+            "required_checks": req_details,
+        }
+
     if latest_pr.get("auto_merge") is not None:
         log(f"Native auto-merge already enabled on PR #{config.pr_number} ({config.expected_head_sha[:12]})")
         return {
@@ -915,6 +1200,7 @@ def load_config_from_env(argv: list[str] | None = None) -> MergeConfig:
 
     enabled_raw = os.environ.get("AI_REVIEW_AUTO_MERGE_ENABLED", "true").strip().lower()
     enable_auto_merge = enabled_raw == "true"
+    require_local_gate = os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE", "").strip().lower() == "true"
 
     return MergeConfig(
         repo=repo,
@@ -927,6 +1213,7 @@ def load_config_from_env(argv: list[str] | None = None) -> MergeConfig:
         required_checks=_parse_required_checks(args.required_checks),
         merged_label=os.environ.get("AI_REVIEW_MERGED_LABEL", MA_MERGED_LABEL).strip(),
         repo_kind=args.repo_kind,
+        require_local_gate=require_local_gate,
         enable_auto_merge=enable_auto_merge,
         dry_run=args.dry_run,
     )

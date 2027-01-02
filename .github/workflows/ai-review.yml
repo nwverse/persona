@@ -123,9 +123,12 @@ jobs:
     runs-on: persona-linux-fast
     timeout-minutes: 15
     permissions:
+      actions: write
+      checks: read
       contents: write
-      pull-requests: write
       issues: write
+      pull-requests: write
+      statuses: read
     steps:
       - name: Checkout trusted default branch for gates
         uses: actions/checkout@v4
@@ -143,6 +146,7 @@ jobs:
           PR_NUMBER: ${{ needs.review.outputs.pr_number }}
           REVIEWED_HEAD_SHA: ${{ needs.review.outputs.head_sha }}
           AI_REVIEW_AUTO_MERGE_ENABLED: ${{ vars.AI_REVIEW_AUTO_MERGE_ENABLED }}
+          AI_REVIEW_REQUIRE_LOCAL_GATE: ${{ vars.AI_REVIEW_REQUIRE_LOCAL_GATE }}
         run: |
           set -euo pipefail
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then

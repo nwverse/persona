@@ -1560,7 +1560,14 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertIn("vars.AI_REVIEW_AUTO_MERGE_ENABLED == 'true'", merge_job["if"])
         self.assertEqual(
             merge_job["permissions"],
-            {"contents": "write", "pull-requests": "write", "issues": "write"},
+            {
+                "actions": "write",
+                "checks": "read",
+                "contents": "write",
+                "issues": "write",
+                "pull-requests": "write",
+                "statuses": "read",
+            },
         )
         merge_checkouts = [s for s in merge_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
         self.assertEqual(len(merge_checkouts), 1)

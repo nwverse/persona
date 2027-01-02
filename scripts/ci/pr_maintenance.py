@@ -54,6 +54,7 @@ class MaintenanceConfig:
     max_dispatches: int = DEFAULT_MAX_DISPATCHES
     retry_cooldown_minutes: int = DEFAULT_RETRY_COOLDOWN_MINUTES
     auto_merge_enabled: bool = False
+    require_local_gate: bool = False
     required_checks: tuple[str, ...] = (ai_review_merge.REQUIRED_CHECK_DEFAULT,)
     repo_kind: str = "auto"
     dry_run: bool = False
@@ -349,6 +350,7 @@ def run_missed_review_sweep(
                     skip_label=config.skip_label,
                     required_checks=config.required_checks,
                     repo_kind=config.repo_kind,
+                    require_local_gate=config.require_local_gate,
                     enable_auto_merge=True,
                     dry_run=config.dry_run,
                 )
@@ -450,6 +452,7 @@ def load_config_from_env(argv: list[str] | None = None) -> MaintenanceConfig:
 
     dry_run_env = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     auto_merge_enabled = os.environ.get("AI_REVIEW_AUTO_MERGE_ENABLED", "").strip().lower() == "true"
+    require_local_gate = os.environ.get("AI_REVIEW_REQUIRE_LOCAL_GATE", "").strip().lower() == "true"
 
     return MaintenanceConfig(
         repo=repo,
@@ -464,6 +467,7 @@ def load_config_from_env(argv: list[str] | None = None) -> MaintenanceConfig:
         max_dispatches=args.max_dispatches,
         retry_cooldown_minutes=args.retry_cooldown_minutes,
         auto_merge_enabled=auto_merge_enabled,
+        require_local_gate=require_local_gate,
         required_checks=ai_review_merge._parse_required_checks(args.required_checks),
         repo_kind=args.repo_kind,
         dry_run=args.dry_run or dry_run_env,

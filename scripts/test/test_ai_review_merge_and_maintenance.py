@@ -56,7 +56,7 @@ def make_pr(
         "body": body,
         "labels": [{"name": lbl} for lbl in (labels or [])],
         "user": {"login": user_login, "type": user_type},
-        "head": {"sha": head_sha, "repo": {"full_name": head_repo}},
+        "head": {"ref": "feature/branch", "sha": head_sha, "repo": {"full_name": head_repo}},
         "base": {
             "ref": base_ref,
             "sha": BASE_SHA,
@@ -80,18 +80,31 @@ class FakeMergeGitHubClient:
         latest_pr: dict | None = None,
         check_runs: list[dict] | None = None,
         commit_statuses: list[dict] | None = None,
+        detailed_statuses: list[dict] | None = None,
         reviews: list[dict] | None = None,
+        latest_reviews: list[dict] | None = None,
         comments: list[dict] | None = None,
+        files: list[str] | None = None,
+        branch_required_checks: set[str] | None = None,
+        collaborator_permissions: dict[str, str] | None = None,
         squash_merge_error: Exception | None = None,
     ):
         self.repo = "example/repo"
         self._pr = pr
         self._latest_pr = latest_pr
         self._get_pr_calls = 0
+        self._list_reviews_calls = 0
         self.check_runs = list(check_runs or [])
         self.commit_statuses = list(commit_statuses or [])
+        self.detailed_statuses = list(detailed_statuses or [])
         self.reviews = list(reviews or [])
+        self.latest_reviews = latest_reviews
         self.comments = list(comments or [])
+        self.files = list(files or [])
+        self.branch_required_checks = (
+            {"CI required", "MA Review"} if branch_required_checks is None else branch_required_checks
+        )
+        self.collaborator_permissions = dict(collaborator_permissions or {})
         self.squash_merge_error = squash_merge_error
 
         self.updated_branches: list[tuple[int, str]] = []
@@ -100,6 +113,7 @@ class FakeMergeGitHubClient:
         self.auto_merges: list[dict] = []
         self.ensured_labels: list[str] = []
         self.added_labels: list[tuple[int, list[str]]] = []
+        self.dispatched_workflows: list[tuple[str, str, dict]] = []
 
     def get_pull_request(self, pr_number: int) -> dict:
         self._get_pr_calls += 1
@@ -113,7 +127,25 @@ class FakeMergeGitHubClient:
     def list_commit_statuses(self, head_sha: str) -> list[dict]:
         return list(self.commit_statuses)
 
+    def list_commit_statuses_detailed(self, head_sha: str) -> list[dict]:
+        return list(self.detailed_statuses)
+
+    def get_collaborator_permission(self, username: str) -> str:
+        return self.collaborator_permissions.get(username, "none")
+
+    def get_branch_required_check_contexts(self, branch: str) -> set[str] | None:
+        return None if self.branch_required_checks is None else set(self.branch_required_checks)
+
+    def list_pull_files(self, pr_number: int) -> list[str]:
+        return list(self.files)
+
+    def dispatch_workflow(self, workflow_file: str, *, ref: str, inputs: dict | None = None) -> None:
+        self.dispatched_workflows.append((workflow_file, ref, dict(inputs or {})))
+
     def list_reviews(self, pr_number: int) -> list[dict]:
+        self._list_reviews_calls += 1
+        if self._list_reviews_calls >= 2 and self.latest_reviews is not None:
+            return list(self.latest_reviews)
         return list(self.reviews)
 
     def list_issue_comments(self, pr_number: int) -> list[dict]:
@@ -393,7 +425,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(gh_fail.squash_merges, [])
         self.assertEqual(gh_fail.auto_merges, [])
 
-    def test_behind_branch_calls_update_branch_with_expected_head_sha(self):
+    def test_behind_branch_calls_update_branch_and_dispatches_downstream_workflows(self):
         gh = FakeMergeGitHubClient(
             pr=make_pr(mergeable_state="behind", same_repo=True),
             check_runs=[
@@ -407,6 +439,165 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         )
         self.assertEqual(res["action"], "updated_branch")
         self.assertEqual(gh.updated_branches, [(101, HEAD_SHA)])
+        self.assertEqual(
+            gh.dispatched_workflows,
+            [
+                ("ai-review.yml", "main", {"pr_number": "101"}),
+                ("ci.yml", "feature/branch", {}),
+            ],
+        )
+
+    def test_direct_merge_dispatches_extensions_publish_when_extension_files_change(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            files=["extensions/health/manifest.json"],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "merged")
+        self.assertEqual(
+            gh.dispatched_workflows,
+            [("extensions-publish.yml", "main", {"phase": "packages", "mode": "versions"})],
+        )
+
+    def test_toctou_revalidation_blocks_when_base_moves_or_changes_requested_arrives(self):
+        # 1) Base moves while public gates run.
+        moved_pr = make_pr()
+        moved_pr["base"]["sha"] = "f" * 40
+        gh_base = FakeMergeGitHubClient(
+            pr=make_pr(),
+            latest_pr=moved_pr,
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_base,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("base moved", res["reason"])
+        self.assertEqual(gh_base.squash_merges, [])
+
+        # 2) Reviewer files CHANGES_REQUESTED while public gates run.
+        gh_rev = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            reviews=[],
+            latest_reviews=[{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": HEAD_SHA}],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_rev,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("CHANGES_REQUESTED", res["reason"])
+        self.assertEqual(gh_rev.squash_merges, [])
+
+    def test_refuses_native_auto_merge_when_branch_ruleset_does_not_enforce_required_check(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="blocked"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
+            ],
+            branch_required_checks={"MA Review"},  # missing "CI required"
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "deferred")
+        self.assertIn("does not enforce required check", res["reason"])
+        self.assertEqual(gh.auto_merges, [])
+
+    def test_local_gate_attestation_blocks_missing_or_non_writer_and_allows_verified_writer(self):
+        # Missing status -> blocked
+        gh_missing = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            detailed_statuses=[],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(require_local_gate=True),
+            gh_factory=lambda *a, **kw: gh_missing,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("persona/local-gate", res["reason"])
+
+        # Non-writer creator -> blocked
+        gh_non_writer = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            detailed_statuses=[
+                {
+                    "context": "persona/local-gate",
+                    "state": "success",
+                    "description": "EXIT_CODE=0",
+                    "creator": {"login": "external-user"},
+                }
+            ],
+            collaborator_permissions={"external-user": "read"},
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(require_local_gate=True),
+            gh_factory=lambda *a, **kw: gh_non_writer,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("lacks write permission", res["reason"])
+
+        # Verified writer with EXIT_CODE=0 -> merges
+        gh_ok = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            detailed_statuses=[
+                {
+                    "context": "persona/local-gate",
+                    "state": "success",
+                    "description": "EXIT_CODE=0",
+                    "creator": {"login": "maintainer"},
+                }
+            ],
+            collaborator_permissions={"maintainer": "admin"},
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(require_local_gate=True),
+            gh_factory=lambda *a, **kw: gh_ok,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "merged")
 
     def test_fork_conflict_posts_idempotent_comment_once_per_head(self):
         gh = FakeMergeGitHubClient(
@@ -605,7 +796,14 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertIn("github.event.repository.default_branch", job["if"])
         self.assertEqual(
             job["permissions"],
-            {"actions": "write", "contents": "write", "pull-requests": "write", "issues": "write"},
+            {
+                "actions": "write",
+                "checks": "read",
+                "contents": "write",
+                "issues": "write",
+                "pull-requests": "write",
+                "statuses": "read",
+            },
         )
         checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
         self.assertEqual(len(checkouts), 1)
