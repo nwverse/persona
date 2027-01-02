@@ -134,7 +134,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
         onOpen={onRetry ? () => onRetry() : (el) => setAnchor((a) => (a ? null : el))}
         workflow={ultracodeOn ? {} : undefined}
       />
-      {anchor && ready && <NewAgentPanel key={scopeKey} {...props} anchor={anchor} onClose={close} />}
+      {anchor && ready && <NewAgentPanel key={mid} {...props} anchor={anchor} onClose={close} />}
     </>
   );
 }
