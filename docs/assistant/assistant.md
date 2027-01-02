@@ -913,7 +913,8 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   on `GET/PUT /api/v1/assistant`, stored as `assistant.interject_background` and initially false. The manager applies
   it to Assistant sends. Agent clients express the same preference or a one-message override with `steer` on
   `session.send` ([protocol.md](../protocol/protocol.md) "Follow-up delivery"). In a Codex Assistant chat, omitting
-  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead.
+  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead. So does omitting it
+  while earlier messages of the owner's wait there: the new one goes behind them, as the apps show it.
 - **While replying**, Codex can merge input into the running turn and Antigravity can steer an unchanged-option
   follow-up. The Assistant companion also receives a short context note while working. Ordinary Agent messages
   carry no Assistant note. Claude Code 2.1.139+ can move foreground work into the background. On other engines,
@@ -922,6 +923,12 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
 - **Waiting for a decision** takes precedence. A follow-up stays on the normal queue path while a question,
   approval, switch or compaction is pending. **Send now** on an already queued item (`session.queue.send_now`)
   remains a separate action.
+- **After Stop in a Codex chat**, messages still in its queue stay there, over a restart too. The owner's next
+  ordinary message goes behind them and sets the queue going again in the order it was sent, on the permission mode,
+  model and effort in effect now; its receipt says `queued`. A message that asks to go in at once (`steer: true`) and
+  **Send now** do what they always do. The node refuses Persona's own messages as `busy` meanwhile. The manager keeps
+  them, and a scheduled run waits as it does for a conversation that works (`node/assistant/codex_queue_resume.go`; what
+  Codex does is in `docs/lessons/agents.md`).
 - **Background work holding Antigravity's request** (#32474): when agy's turn is over but a background command keeps
   its request open, a message with other options cannot join it. The refusal says `reason: background_tasks` and the
   node lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a
