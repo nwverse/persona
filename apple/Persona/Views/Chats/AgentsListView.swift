@@ -228,21 +228,23 @@ struct AgentsList: View {
     }
 
     /// The Needs you section's rows split into the ones the badge counts and the uncounted groups named for why:
-    /// Muted, and Assistant is looking for quiet tasks' agents and held questions (D6, D11).
-    func needsYouGroups(_ rows: [AgentsNeedsYou.Row]) -> (counted: [AgentsNeedsYou.Row], muted: [AgentsNeedsYou.Row], looking: [AgentsNeedsYou.Row]) {
+    /// Muted for an explicitly muted agent or space, and Assistant is looking for quiet tasks' agents, held questions
+    /// and any other row the hub's view does not count (D6, D11). A muted row stays Muted when it is also a quiet
+    /// task's agent or waits only on held cards, as the hub's `badgeWhy` orders the reasons.
+    func needsYouGroups(_ rows: [AgentsNeedsYou.Row]) -> AgentsNeedsYou.Groups {
         let cardSession = model.cardSessionResolver()
         func latest(_ key: SessionKey) -> Session? { model.latest(key) ?? cardSession(key) ?? session(key) }
         func place(_ key: SessionKey) -> TabBadges.Place {
             TabBadges.place(key, session: latest(key), quiet: model.isQuiet(key), mutes: model.pinsStore(key.group)?.mutes)
         }
-        var counted: [AgentsNeedsYou.Row] = [], muted: [AgentsNeedsYou.Row] = [], looking: [AgentsNeedsYou.Row] = []
-        for row in rows {
-            if AgentsNeedsYou.counts(row, session: latest, place: place) { counted.append(row) }
-            else if AgentsNeedsYou.heldCards(row) { looking.append(row) }
-            else if place(row.key) == .muted { muted.append(row) }
-            else { looking.append(row) }
+        // Explicit mute, as `AppModel.isMuted` and `TabBadges.place` read it: the agent itself or its space in the
+        // group's mutes, unless the agent was allowed back on. Read on its own, since `place` answers `.quiet` before
+        // `.muted` for a quiet task's agent.
+        func muted(_ key: SessionKey) -> Bool {
+            let space = latest(key)?.spaceName.map { "\(key.machineID)/\($0)" }
+            return model.pinsStore(key.group)?.isMuted(session: AppModel.pinKey(session: key), space: space) == true
         }
-        return (counted, muted, looking)
+        return AgentsNeedsYou.groups(rows, session: latest, place: place, muted: muted)
     }
 
     /// The scope the list applies. The Sidebar layout's field (chats and Agents) names no scope: Full Text there
@@ -1950,5 +1952,38 @@ private struct AgentsSlotRowBodyView: View {
                               showHost: showHost, depth: depth, pane: pane, branch: branch, open: open,
                               highlightReason: highlightReason, highlightPinned: highlightPinned,
                               hideTodoTag: hideTodoTag, forHighlights: forHighlights, pinnedOrder: pinnedOrder)
+    }
+}
+
+nonisolated extension AgentsNeedsYou {
+    /// A Needs you section's rows split by how the count treats them.
+    struct Groups: Equatable {
+        var counted: [Row] = []
+        var muted: [Row] = []
+        var looking: [Row] = []
+    }
+
+    /// `rows` split into the rows the badge counts (`counts`) and the uncounted groups named for why: an explicitly
+    /// muted row (`muted`: the agent or its space, as `TabBadges.place` and `AppModel.isMuted` decide) goes to `muted`
+    /// first, then every other uncounted row (a quiet task's agent, a held question, any other row the hub's view does
+    /// not count) goes to `looking`. Muted comes before the rest, as the hub's `badgeWhy` orders the reasons, so a
+    /// muted row that is also quiet or held stays Muted.
+    static func groups(_ rows: [Row], session: (SessionKey) -> Session?, place: (SessionKey) -> TabBadges.Place,
+                       muted: (SessionKey) -> Bool) -> Groups {
+        var out = Groups()
+        for row in rows {
+            if counts(row, session: session, place: place) { out.counted.append(row) }
+            else if muted(row.key) { out.muted.append(row) }
+            else { out.looking.append(row) }
+        }
+        return out
+    }
+
+    /// Whether By Status draws its own `needs` phase section with `needsYou` in scope under `query`: only when the
+    /// Needs you section (`needsYouSection`, drawn after Error as the phases go, #19617) does not render. That section
+    /// lists the rows the badge counts and the uncounted Muted and Assistant is looking groups (D6, D11), so a phase
+    /// bucket beside it would repeat the same sessions with a second total.
+    static func showsStateNeedsPhase(needsYou: [Row], query: String) -> Bool {
+        needsYou.isEmpty || !query.isEmpty
     }
 }

@@ -174,4 +174,131 @@ final class AgentsNeedsYouFixtureTests: XCTestCase {
         }
         try Self.report(lines)
     }
+
+    // MARK: - Uncounted groups and By Status counts
+
+    private static func fixtureCases() throws -> [Case] {
+        let data = try Data(contentsOf: repo.appending(path: "spec/fixtures/needs-you/cases.json"))
+        return try JSON.decoder.decode(Fixture.self, from: data).cases
+    }
+
+    private static func caseNamed(_ name: String) throws -> Case {
+        try XCTUnwrap(try fixtureCases().first { $0.name == name }, "no needs-you case \(name)")
+    }
+
+    /// The rows `c` replays with `mutes` and `quiet` (default: its own input), and the two rules the section's groups
+    /// read: where the tab badge puts a row (`place`), and whether the row is explicitly muted — the agent itself or
+    /// its space, unless allowed back on (`TabBadges.place` with no quiet task's agent, which answers `.quiet` first).
+    private static func replay(_ c: Case, mutes: Pins? = nil, quiet: [String]? = nil)
+        -> (rows: [AgentsNeedsYou.Row], byKey: [SessionKey: Session], place: (SessionKey) -> TabBadges.Place,
+            muted: (SessionKey) -> Bool) {
+        let i = c.input
+        let mutes = mutes ?? i.mutes
+        let quietKeys = quiet ?? i.quiet
+        let byKey = Dictionary(i.sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        let listed = SideFold.fold(i.sessions, groups: [""]).listed
+        let pending = i.interactions.sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
+        let rows = AgentsNeedsYou.rows(cards: AgentsNeedsYou.cards(pending, session: { byKey[$0] }), waiting: AgentsNeedsYou.waiting(listed))
+        func place(_ key: SessionKey) -> TabBadges.Place {
+            TabBadges.place(key, session: byKey[key], quiet: quietKeys.contains(AppModel.pinKey(session: key)), mutes: mutes)
+        }
+        func muted(_ key: SessionKey) -> Bool {
+            TabBadges.place(key, session: byKey[key], quiet: false, mutes: mutes) == .muted
+        }
+        return (rows, byKey, place, muted)
+    }
+
+    private static func groups(_ c: Case, mutes: Pins? = nil, quiet: [String]? = nil) -> AgentsNeedsYou.Groups {
+        let r = replay(c, mutes: mutes, quiet: quiet)
+        return AgentsNeedsYou.groups(r.rows, session: { r.byKey[$0] }, place: r.place, muted: r.muted)
+    }
+
+    /// The uncounted groups: an explicitly muted row goes to Muted even when it is also a quiet task's agent or waits
+    /// only on held cards, as the hub's `badgeWhy` orders the reasons; quiet and held rows that are not muted go to
+    /// Assistant is looking, and the rows the badge counts are counted.
+    func testNeedsYouGroupsPutMutedFirstThenQuietAndHeld() throws {
+        // s1 muted itself, s2 in a muted space, s3 allowed back on in that space, s4 a quiet task's agent, s5 plain.
+        let mutedAndQuiet = try Self.caseNamed("muted_and_quiet_agents_are_rows_but_not_on_the_badge")
+        let g = Self.groups(mutedAndQuiet)
+        XCTAssertEqual(g.counted.map(\.id), ["agent:studio/s3", "agent:macbook/s5"], "counted rows are the badge's")
+        XCTAssertEqual(g.muted.map(\.id), ["agent:studio/s1", "agent:studio/s2"], "the muted agent and the muted space's")
+        XCTAssertEqual(g.looking.map(\.id), ["agent:macbook/s4"], "a quiet task's agent that is not muted")
+        XCTAssertEqual(g.counted.count, mutedAndQuiet.expected.badge)
+
+        // A quiet task's agent that is also muted stays Muted: `TabBadges.place` answers `.quiet` for it, so the mute
+        // is read on its own.
+        let quiet = try Self.caseNamed("a_quiet_tasks_card_is_a_row_but_not_on_the_badge")
+        var quietMutes = quiet.input.mutes
+        quietMutes.sessions = ["macbook/q"]
+        let quietRun = Self.replay(quiet, mutes: quietMutes)
+        let quietKey = try XCTUnwrap(quietRun.rows.first { $0.id == "agent:macbook/q" }?.key)
+        XCTAssertEqual(quietRun.place(quietKey), .quiet, "the badge's place answers quiet first")
+        XCTAssertTrue(quietRun.muted(quietKey), "the mute is still explicit")
+        let quietMuted = Self.groups(quiet, mutes: quietMutes)
+        XCTAssertEqual(quietMuted.counted.map(\.id), ["agent:macbook/p"])
+        XCTAssertEqual(quietMuted.muted.map(\.id), ["agent:macbook/q"], "muted and quiet goes to Muted")
+        XCTAssertTrue(quietMuted.looking.isEmpty)
+        let quietPlain = Self.groups(quiet)
+        XCTAssertEqual(quietPlain.counted.map(\.id), ["agent:macbook/p"])
+        XCTAssertTrue(quietPlain.muted.isEmpty)
+        XCTAssertEqual(quietPlain.looking.map(\.id), ["agent:macbook/q"], "quiet alone goes to Assistant is looking")
+
+        // A held card's session that is also muted stays Muted; without the mute it is Assistant is looking.
+        let held = try Self.caseNamed("a_held_card_is_listed_but_counts_nowhere")
+        var heldMutes = held.input.mutes
+        heldMutes.sessions = ["studio/d"]
+        let heldMuted = Self.groups(held, mutes: heldMutes)
+        XCTAssertTrue(heldMuted.counted.isEmpty)
+        XCTAssertEqual(heldMuted.muted.map(\.id), ["agent:studio/d"], "muted and held goes to Muted")
+        XCTAssertTrue(heldMuted.looking.isEmpty)
+        let heldPlain = Self.groups(held)
+        XCTAssertTrue(heldPlain.counted.isEmpty && heldPlain.muted.isEmpty)
+        XCTAssertEqual(heldPlain.looking.map(\.id), ["agent:studio/d"], "held alone goes to Assistant is looking")
+
+        // A held card beside one handed to the user counts, and an ordinary row counts.
+        let handed = try Self.caseNamed("a_handed_card_beside_a_held_one_counts")
+        let handedGroups = Self.groups(handed)
+        XCTAssertEqual(handedGroups.counted.map(\.id), ["agent:studio/m"])
+        XCTAssertTrue(handedGroups.muted.isEmpty && handedGroups.looking.isEmpty)
+        let plain = try Self.caseNamed("cards_of_one_session_are_one_row")
+        let plainGroups = Self.groups(plain)
+        XCTAssertEqual(plainGroups.counted.map(\.id), ["agent:studio/s1"])
+        XCTAssertTrue(plainGroups.muted.isEmpty && plainGroups.looking.isEmpty)
+    }
+
+    /// By Status counts its Needs you rows as the badge does and does not draw the old all-row `needs` phase section
+    /// beside the Needs you section: the case with five rows shows one count (2, not 5), and the phase bucket is drawn
+    /// again only while searching or with no Needs you row in scope.
+    func testByStatusCountsMatchTheBadgeAndDropTheAllRowPhaseTotal() throws {
+        for c in try Self.fixtureCases() {
+            let want = Self.wanted(c)
+            let r = Self.replay(c)
+            let g = AgentsNeedsYou.groups(r.rows, session: { r.byKey[$0] }, place: r.place, muted: r.muted)
+            let badge = AgentsNeedsYou.badge(r.rows, session: { r.byKey[$0] }, place: r.place)
+            XCTAssertEqual(g.counted.count, want.header, "\(c.name): the Needs you section's header counts the counted rows")
+            XCTAssertEqual(g.counted.count, want.badge, "\(c.name): By Status's Needs you count equals the badge")
+            XCTAssertEqual(g.counted.count, badge, "\(c.name): the badge counts the same rows")
+            XCTAssertEqual(want.header, want.badge, "\(c.name): header and badge agree")
+            XCTAssertEqual(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: ""), r.rows.isEmpty,
+                           "\(c.name): By Status draws the needs phase only without a Needs you section")
+            XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: "needle"),
+                          "\(c.name): searching keeps the needs phase")
+            XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: [], query: ""),
+                          "\(c.name): no Needs you row keeps the needs phase")
+        }
+
+        // The case the review named: five rows, two counted; By Status shows 2, never the old 5-row phase total.
+        let c = try Self.caseNamed("muted_and_quiet_agents_are_rows_but_not_on_the_badge")
+        let r = Self.replay(c)
+        XCTAssertEqual(r.rows.count, 5)
+        XCTAssertEqual(Self.groups(c).counted.count, 2)
+        XCTAssertFalse(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: ""),
+                       "By Status does not draw the 5-row needs phase bucket beside the Needs you section")
+        XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: "weather"),
+                      "search still draws the needs phase bucket")
+
+        // By Status applies that rule to its needs bucket, so the old all-row total is gone from the view.
+        let byState = try String(contentsOf: Self.repo.appending(path: "apple/Persona/Views/Chats/AgentsListByState.swift"), encoding: .utf8)
+        XCTAssertTrue(byState.contains("AgentsNeedsYou.showsStateNeedsPhase(needsYou: needsYou, query: query)"))
+    }
 }

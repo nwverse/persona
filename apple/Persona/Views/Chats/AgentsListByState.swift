@@ -53,33 +53,53 @@ extension AgentsList {
     /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
     /// questions and approvals answered in place. Not while searching. Its header, the Needs you filter and the tab's
     /// badge count the rows the badge counts (D6, D11); the rows left out stay listed in the uncounted Muted and
-    /// Assistant is looking groups.
+    /// Assistant is looking groups. With no counted row only those groups are drawn, never an empty Needs you header;
+    /// the list's Needs you anchor and the search trace's `needs` mark sit on the first group drawn, counted or not.
     @ViewBuilder func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
         if !needsYou.isEmpty && query.isEmpty {
             let groups = needsYouGroups(needsYou)
-            listSection {
-                ForEach(groups.counted) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
-            } header: {
-                SectionHeader(title: StateName.needsYou.text, count: groups.counted.count, tone: StatusPalette.needsYou)
-                    .searchTraceMark("needs")
-                    .modifier(NeedsAnchor(unified: unified))
+            let counted = groups.counted, muted = groups.muted, looking = groups.looking
+            if !counted.isEmpty {
+                listSection {
+                    ForEach(counted) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+                } header: {
+                    SectionHeader(title: StateName.needsYou.text, count: counted.count, tone: StatusPalette.needsYou)
+                        .searchTraceMark("needs")
+                        .modifier(NeedsAnchor(unified: unified))
+                }
+                .id(UnifiedSidebar.needsAnchor)
             }
-            .id(UnifiedSidebar.needsAnchor)
-            if !groups.muted.isEmpty {
-                uncountedNeedsYouSection(String(localized: "Muted [Chats View b66705]"), rows: groups.muted)
+            if !muted.isEmpty {
+                uncountedNeedsYouSection(String(localized: "Muted [Chats View b66705]"), rows: muted, anchored: counted.isEmpty)
             }
-            if !groups.looking.isEmpty {
-                uncountedNeedsYouSection(String(localized: "Assistant is looking"), rows: groups.looking)
+            if !looking.isEmpty {
+                uncountedNeedsYouSection(String(localized: "Assistant is looking"), rows: looking, anchored: counted.isEmpty && muted.isEmpty)
             }
         }
     }
 
     /// A group of Needs You rows the count leaves out, open by default and named for why (`Muted`, or
-    /// `Assistant is looking` for quiet tasks' agents and held questions).
-    @ViewBuilder func uncountedNeedsYouSection(_ title: String, rows: [AgentsNeedsYou.Row]) -> some View {
-        listSection {
+    /// `Assistant is looking` for quiet tasks' agents and held questions). `anchored` makes it the section the Needs you
+    /// jump scrolls to and the search trace names, for when no counted row is drawn above it.
+    @ViewBuilder func uncountedNeedsYouSection(_ title: String, rows: [AgentsNeedsYou.Row], anchored: Bool = false) -> some View {
+        let section = listSection {
             ForEach(rows) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
         } header: {
+            uncountedNeedsYouHeader(title, traced: anchored)
+        }
+        if anchored {
+            section.id(UnifiedSidebar.needsAnchor)
+        } else {
+            section
+        }
+    }
+
+    @ViewBuilder func uncountedNeedsYouHeader(_ title: String, traced: Bool) -> some View {
+        if traced {
+            SectionHeader(title: title, count: nil, tone: StatusPalette.idle)
+                .searchTraceMark("needs")
+                .modifier(NeedsAnchor(unified: unified))
+        } else {
             SectionHeader(title: title, count: nil, tone: StatusPalette.idle)
                 .modifier(NeedsAnchor(unified: unified))
         }
@@ -89,7 +109,9 @@ extension AgentsList {
     /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
     /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
-    /// phases go (#19617): what stopped first, then what waits for the owner.
+    /// phases go (#19617): what stopped first, then what waits for the owner. It is By Status's Needs you list, so the
+    /// `needs` phase bucket yields to it while it is drawn (not searching, with a Needs you row in scope) and is never
+    /// shown beside it with a second, unaligned total.
     @ViewBuilder func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
@@ -99,13 +121,14 @@ extension AgentsList {
         // seen rows leaving with their chat, the open one counts as it always did.
         let stay = model.seenRows == .stay
         let open = model.heldInList
+        let showsNeedsPhase = AgentsNeedsYou.showsStateNeedsPhase(needsYou: needsYou, query: query)
         ForEach(buckets, id: \.key) { b in
             let rows = order.ordered(b.rows)
             let id = "state/" + b.key
             let seen = stay ? rows.filter { order.isHeldSeen($0) && $0.key != open }.map(\.key) : []
             // As the quick filters count: not a subtask that is a row only because its parent is not drawn.
             let counted = rows.filter { !$0.isNestedSubtask && !(stay && order.isHeldSeen($0)) }.count
-            if !rows.isEmpty {
+            if !rows.isEmpty && (b.key != AgentPhaseSection.needsYou.key || showsNeedsPhase) {
                 listSection(foldable: true) {
                     if isFolded(id) {
                     } else {
