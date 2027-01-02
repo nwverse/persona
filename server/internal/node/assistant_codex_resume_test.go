@@ -96,8 +96,8 @@ func TestCodexApprovalSurvivesReconnect(t *testing.T) {
 					t.Fatal("hub would cancel approval on disconnect")
 				}
 				disconnect()
-				a.handOverAssistants()
-				b.takeOverAssistants()
+				a.seat().HandOverConnection(a.execution())
+				b.seat().TakeOver()
 				resumed := receiveApproval(t, second)
 				if resumed.ID != original.ID || !resumed.ExpiresAt.Equal(original.ExpiresAt) {
 					t.Fatal("reconnect replaced the approval or extended its expiry")
@@ -170,9 +170,9 @@ func TestCodexReportsToAdoptedNode(t *testing.T) {
 	residentOf(a, b)
 	oldHub, newHub := withFakeHub(t, a), withFakeHub(t, b)
 	p, c, _ := newFakeCodex(t, a, t.TempDir(), func(s *procNow) { s.ID = testThread })
-	a.publishSession(p)
-	a.handOverAssistants()
-	b.takeOverAssistants()
+	a.seat().Publish(p)
+	a.seat().HandOverConnection(a.execution())
+	b.seat().TakeOver()
 	a.codexNotified(c, "item/agentMessage/delta", json.RawMessage(`{"delta":"continued"}`))
 	waitFor(t, "delta on new connection", func() bool {
 		newHub.mu.Lock()

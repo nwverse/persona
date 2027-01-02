@@ -7,27 +7,28 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // fakeHost is the component's Host in its tests: the platform's fake, one machine "mac" listing sessions, the cards
-// in cards (told: told), and mutes by session id. It has no hub and no devices, and the fleet is off: a test that
-// needs one of those gives this struct the field that says it.
+// in cards (told: told), and mutes by session id. Collaborators are unwired by default (fleet off, no hub or devices).
 type fakeHost struct {
 	*platformtest.FakeBase
-	sessions []proto.Session
-	cards    []proto.Interaction
-	told     map[string]bool
-	muted    map[string]bool
-	pruned   int
+	sessions   []proto.Session
+	cards      []proto.Interaction
+	told       map[string]bool
+	muted      map[string]bool
+	pruned     int
+	countsSeen []assistantwire.CountsView
+	traysSeen  int
 }
-
-func (*fakeHost) Computers() ports.Devices { return nil }
 
 func (h *fakeHost) ReadRound() RoundReader { return h }
 
@@ -37,30 +38,16 @@ func (h *fakeHost) DecoratedInto(machine string, buf []proto.Session) []proto.Se
 
 func (*fakeHost) FleetMachines() []Machine { return []Machine{NewMachine("mac", "Mac")} }
 
-func (*fakeHost) FleetOn() bool { return false }
-
-func (*fakeHost) ForgetCountsTold() {}
-
-func (*fakeHost) HideAgentIntroducedUnread(context.Context) bool { return false }
-
-func (*fakeHost) Hub() ports.Hub { return nil }
-
-func (*fakeHost) MachineName(id string) string { return id }
-
 func (h *fakeHost) MutedAs(_, sessionID, _ string) bool { return h.muted[sessionID] }
 
 func (h *fakeHost) PruneRemovedFoldMachines() { h.pruned++ }
 
-func (*fakeHost) TellCounts(assistantwire.CountsView) {}
-
-func (*fakeHost) TellTrays(_, _ []Input, _ []proto.Interaction) {}
-
-func (*fakeHost) TodoCounts() opt.Option[assistantwire.TodoCounts] {
-	return opt.None[assistantwire.TodoCounts]()
+func (h *fakeHost) TellCounts(v assistantwire.CountsView) {
+	h.countsSeen = append(h.countsSeen, v)
 }
 
-func (*fakeHost) TurnStarts() func(key string) time.Time {
-	return func(string) time.Time { return time.Time{} }
+func (h *fakeHost) TellTrays(_, _ []Input, _ []proto.Interaction) {
+	h.traysSeen++
 }
 
 func (h *fakeHost) VisiblePendingCards() ([]proto.Interaction, map[string]bool) {
@@ -181,33 +168,45 @@ func (h *stubHub) Tell(event string, _ any) error {
 	return nil
 }
 
+type stubDisplayPrefs bool
+
+func (p stubDisplayPrefs) HideAgentIntroducedUnread(context.Context) bool { return bool(p) }
+
 type stubDevices struct {
 	ports.Devices
+	usage     assistantwire.UsageSummary
+	summaries map[string]devices.Summary
+	attns     *atomic.Int32
 }
 
-func (stubDevices) Usage() assistantwire.UsageSummary { return assistantwire.UsageSummary{} }
-func (stubDevices) SetAttention(link.Attention)       {}
-
-type liveTestHost struct {
-	*fakeHost
-	hub  ports.Hub
-	devs ports.Devices
+func (d stubDevices) Usage() assistantwire.UsageSummary { return d.usage }
+func (d stubDevices) SetAttention(link.Attention) {
+	if d.attns != nil {
+		d.attns.Add(1)
+	}
+}
+func (d stubDevices) Summary(id string) (devices.Summary, bool) {
+	s, ok := d.summaries[id]
+	return s, ok
 }
 
-func (*liveTestHost) FleetOn() bool              { return true }
-func (h *liveTestHost) Hub() ports.Hub           { return h.hub }
-func (h *liveTestHost) Computers() ports.Devices { return h.devs }
+func liveOpts(hub ports.Hub, devs ports.Devices) Option {
+	return WithCollaborators(
+		func() ports.Devices { return devs },
+		func() ports.Hub { return hub },
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+}
 
 // A forced LiveChanged(true) arriving while Hub().Tell is in flight must not be erased when
 // that Tell returns, so the reconnected hub still receives the next identical EventFleetLive.
 func TestTellLiveForceDuringInFlightTellResendsToReconnectedHub(t *testing.T) {
 	hub := &stubHub{}
-	h := &liveTestHost{
-		fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t)},
-		hub:      hub,
-		devs:     stubDevices{},
-	}
-	c := New(h)
+	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	c := New(h, liveOpts(hub, stubDevices{}))
 	hub.onFirst = func() { c.LiveChanged(true) }
 
 	st := assistantwire.FleetState{Phase: assistantwire.FleetPhaseWorking, Working: 1}
@@ -223,15 +222,11 @@ func TestTellLiveForceDuringInFlightTellResendsToReconnectedHub(t *testing.T) {
 func TestLoopStopsPromptlyWhenCanceledDuringSignalDebounce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub := &stubHub{}
-		h := &liveTestHost{
-			fakeHost: &fakeHost{
-				FakeBase: platformtest.NewBase(t),
-				sessions: []proto.Session{{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking}},
-			},
-			hub:  hub,
-			devs: stubDevices{},
+		h := &fakeHost{
+			FakeBase: platformtest.NewBase(t),
+			sessions: []proto.Session{{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking}},
 		}
-		c := New(h)
+		c := New(h, liveOpts(hub, stubDevices{}))
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
@@ -251,6 +246,178 @@ func TestLoopStopsPromptlyWhenCanceledDuringSignalDebounce(t *testing.T) {
 		}
 		if got := hub.tells.Load(); got != 0 {
 			t.Fatalf("Loop sent %d EventFleetLive messages after cancellation, want 0", got)
+		}
+	})
+}
+
+// TestNilCollaboratorsFailClosed verifies that every direct collaborator wired via WithCollaborators
+// fails closed without panicking when omitted or returning nil.
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	t.Run("unwired_and_nil_returning_collaborators", func(t *testing.T) {
+		cases := []struct {
+			name string
+			opts []Option
+		}{
+			{name: "no_options"},
+			{name: "nil_option", opts: []Option{nil}},
+			{name: "all_nil_args", opts: []Option{WithCollaborators(nil, nil, nil, nil, nil, nil)}},
+			{name: "nil_returning_getters", opts: []Option{WithCollaborators(
+				func() ports.Devices { return nil },
+				func() ports.Hub { return nil },
+				func() DisplayPrefs { return nil },
+				nil,
+				nil,
+				nil,
+			)}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				at := time.Date(2026, 11, 9, 7, 0, 0, 0, time.UTC)
+				h := &fakeHost{
+					FakeBase: platformtest.NewBase(t),
+					sessions: []proto.Session{{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking, UpdatedAt: at}},
+				}
+				c := New(h, tc.opts...)
+
+				// Fleet is off when devices is nil: LiveChanged is a safe no-op and does not enqueue a signal.
+				c.LiveChanged(true)
+				select {
+				case <-c.book.ch():
+					t.Fatal("LiveChanged signaled with nil devices")
+				default:
+				}
+
+				// tellLive is a safe no-op when hub is nil and must not mark sent.
+				c.tellLive(assistantwire.FleetState{Phase: assistantwire.FleetPhaseWorking, Working: 1})
+				if c.book.sent != "" {
+					t.Fatalf("tellLive marked sent=%q with nil hub", c.book.sent)
+				}
+
+				// fleetStats returns empty stats without panicking when devices is nil.
+				if st := c.fleetStats(); st.TPM != 0 || st.Tokens != 0 || st.Requests != 0 || len(st.Loads) != 0 {
+					t.Fatalf("fleetStats with nil devices = %+v, want zero", st)
+				}
+
+				// hideAgentIntroducedUnread defaults to false when agentPrefs is nil.
+				if c.hideAgentIntroducedUnread(context.Background()) {
+					t.Fatal("hideAgentIntroducedUnread = true with nil agentPrefs, want false")
+				}
+
+				// todoCounts defaults to None when unwired.
+				if got := c.todoCounts(); !got.IsNone() {
+					t.Fatalf("todoCounts = %v, want None", got)
+				}
+
+				// turnStart returns zero time when turns book is nil.
+				if got := c.turnStart("mac/s-1"); !got.IsZero() {
+					t.Fatalf("turnStart = %v, want zero", got)
+				}
+
+				// fleetInputs succeeds cleanly with zero TurnStart.
+				agents, _, _ := c.fleetInputs()
+				if len(agents) != 1 || !agents[0].TurnStart.IsZero() {
+					t.Fatalf("fleetInputs = %+v, want 1 agent with zero TurnStart", agents)
+				}
+
+				// Loop tick completes cleanly without panicking when devices and hub are nil.
+				// Use a fresh Component inside synctest so book.signal is created within the bubble.
+				synctest.Test(t, func(t *testing.T) {
+					loopComp := New(h, tc.opts...)
+					stop := runLoop(loopComp)
+					advance(15 * time.Second)
+					stop()
+				})
+				if len(h.countsSeen) != 1 || h.countsSeen[0].Counts.TodosNeedsYou != nil {
+					t.Fatalf("countsSeen = %+v, want 1 view with nil TodosNeedsYou", h.countsSeen)
+				}
+				if h.traysSeen != 1 {
+					t.Fatalf("traysSeen = %d, want 1", h.traysSeen)
+				}
+			})
+		}
+	})
+
+	t.Run("wired_collaborators_delegate", func(t *testing.T) {
+		start := time.Date(2026, 11, 9, 7, 30, 0, 0, time.UTC)
+		var turns donealert.Book
+		turns.Working("mac/s-1", start)
+		var forgot atomic.Int32
+		var attns atomic.Int32
+		hub := &stubHub{}
+		devs := stubDevices{
+			usage: assistantwire.UsageSummary{
+				TPM: 12345, Tokens: 987, Requests: 42,
+				Machines: []assistantwire.MachineUsage{
+					{ID: "mac", Load: 1.46},
+					{ID: "unnamed", Load: 0.5},
+				},
+			},
+			summaries: map[string]devices.Summary{
+				"mac": {ID: "mac", Name: "Studio Mac"},
+			},
+			attns: &attns,
+		}
+		prefs := stubDisplayPrefs(true)
+		h := &fakeHost{
+			FakeBase: platformtest.NewBase(t),
+			sessions: []proto.Session{
+				{MachineID: "mac", SessionID: "s-1", State: proto.StateWorking, UpdatedAt: start},
+				{MachineID: "mac", SessionID: "s-intro", State: proto.StateUnread, SourceKind: proto.SourceRuntime, UpdatedAt: start},
+			},
+		}
+		c := New(h, WithCollaborators(
+			func() ports.Devices { return devs },
+			func() ports.Hub { return hub },
+			func() DisplayPrefs { return prefs },
+			func() { forgot.Add(1) },
+			func() opt.Option[assistantwire.TodoCounts] { return opt.Some(assistantwire.TodoCounts{NeedsYou: 3}) },
+			&turns,
+		))
+
+		if !c.hideAgentIntroducedUnread(context.Background()) {
+			t.Fatal("hideAgentIntroducedUnread = false with wired displayPrefs, want true")
+		}
+
+		st := c.fleetStats()
+		if st.TPM != 12000 || st.Tokens != 990 || st.Requests != 42 || len(st.Loads) != 2 {
+			t.Fatalf("fleetStats = %+v", st)
+		}
+		if st.Loads[0].Name != "Studio Mac" || st.Loads[0].Percent != 150 || st.Loads[1].Name != "unnamed" {
+			t.Fatalf("fleetStats loads = %+v", st.Loads)
+		}
+
+		agents, _, _ := c.fleetInputs()
+		if len(agents) != 2 || !agents[0].TurnStart.Equal(start) {
+			t.Fatalf("fleetInputs TurnStart = %+v, want 2 agents with first TurnStart=%v", agents, start)
+		}
+
+		c.LiveChanged(true)
+		if got := forgot.Load(); got != 1 {
+			t.Fatalf("forgetCountsTold calls = %d, want 1", got)
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			loopComp := New(h, WithCollaborators(
+				func() ports.Devices { return devs },
+				func() ports.Hub { return hub },
+				func() DisplayPrefs { return prefs },
+				func() { forgot.Add(1) },
+				func() opt.Option[assistantwire.TodoCounts] { return opt.Some(assistantwire.TodoCounts{NeedsYou: 3}) },
+				&turns,
+			))
+			stop := runLoop(loopComp)
+			loopComp.LiveChanged(true)
+			advance(200 * time.Millisecond)
+			stop()
+		})
+		if got := forgot.Load(); got != 2 {
+			t.Fatalf("forgetCountsTold calls = %d, want 2", got)
+		}
+		if hub.tells.Load() != 1 || attns.Load() != 1 {
+			t.Fatalf("hub tells=%d attns=%d, want 1 and 1", hub.tells.Load(), attns.Load())
+		}
+		if len(h.countsSeen) != 1 || h.countsSeen[0].Counts.TodosNeedsYou == nil || h.countsSeen[0].Counts.TodosNeedsYou.N != 3 {
+			t.Fatalf("countsSeen = %+v, want TodosNeedsYou.N=3", h.countsSeen)
 		}
 	})
 }

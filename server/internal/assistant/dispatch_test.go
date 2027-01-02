@@ -26,7 +26,7 @@ func TestDispatchIsOffByDefault(t *testing.T) {
 	if r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the tests"}`); !r.IsError || !strings.Contains(resultText(r), "agents.dispatch.enabled") || len(f.starts) != 0 {
 		t.Fatalf("result %q, starts %v", resultText(r), f.starts)
 	}
-	if n := len(s.todosOf(context.Background(), "*")); n != 0 {
+	if n := len(s.book().ConversationHistory(context.Background(), "*")); n != 0 {
 		t.Fatalf("a refused dispatch made %d todos", n)
 	}
 }
@@ -333,7 +333,7 @@ func TestDispatchWithoutMainConversationMakesNoTodo(t *testing.T) {
 	if r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"build it"}`); r.IsError {
 		t.Fatal(resultText(r))
 	}
-	if n := len(s.todosOf(context.Background(), "*")); n != 0 {
+	if n := len(s.book().ConversationHistory(context.Background(), "*")); n != 0 {
 		t.Fatalf("%d todos without a main conversation", n)
 	}
 }

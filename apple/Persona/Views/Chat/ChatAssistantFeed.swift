@@ -556,7 +556,7 @@ extension ChatLines {
             liveCardIDs: u7.liveCardIDs,
             stateCards: stateCards
         )
-        input.earliest = U7.Timestamp(date: earliest)
+        input.earliest = earliest.map { U7.Timestamp(date: $0) }
         input.processRecords = processRecords ?? []
         if shown.contains(where: { U7.nonEmpty($0.afterItemID) == nil }) {
             var times: [String: U7.Timestamp] = [:]

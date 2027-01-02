@@ -59,6 +59,11 @@ When comparing a settled round across readers (#52221), check the hub's lock sep
 An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
 items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
 
+A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
+scheduler segments that raw `ItemSource` does not. Check `FormalReplies` on the original items, not a copy with
+an inferred source: the latter would hide a difference between the readers. An unpaired owner action can also
+invalidate a later silent finish. Put a generation error after that receipt to check the mark as well as the lock.
+
 ## Inline HTML is not one Markdown node (#9420)
 
 An inline script or style can have its tags in separate raw HTML nodes and its body in ordinary text, emphasis or code-span nodes. Track the hidden element across nodes when building searchable prose, but keep literal code examples and ordinary preview formatting. Render separate source fields independently so an unclosed tag in one cannot hide text from another; test the real search index, not only the text helper.
@@ -337,7 +342,7 @@ A view that fetches once per id cannot recover when the store puts the same id b
   an agent started normally must keep whatever its launcher decided.
 - Symptom to recognize: a pane whose Claude works and herdr reports an id, and a `sessions/<pid>.json` that names a session
   id whose `projects/…/<id>.jsonl` never appears. (The pid file has no transcript path; node derives it from the session id —
-  `transcriptPath` in `node/transcript_files.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
+  `transcriptPath` in `node/transcriptindex/stream/paths.go` looks for `<config dir>/projects/*/<id>.jsonl`.) Check the node's own environment
   for the child flag first (`/proc/<pid>/environ`, on macOS `KERN_PROCARGS2`), then the pane shell's.
 
 ## A session's cwd follows `cd` (#2368, Claude Code 2.1.319)

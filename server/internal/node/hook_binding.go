@@ -40,7 +40,9 @@ func (n *Node) boundaryRequest(ctx context.Context, req sockRequest) nodeclient.
 		return nodeclient.NewCodexBoundaryReply(false, nodeclient.CodexBoundaryUnavailable)
 	}
 	id, cwd, model, origin := p.StartedAs()
-	src := codexdialog.BoundarySource{Session: id, Directory: cwd, Origin: origin, Main: model.IsMain, Launched: p.StartedWith().WritePolicy, Connection: c}
+	started := p.StartedWith()
+	src := codexdialog.BoundarySource{Session: id, Directory: cwd, Origin: origin, Main: model.IsMain,
+		Restricted: started.Visitor || started.Guest || model.IsRouter(), Launched: started.WritePolicy, Connection: c}
 	return codexdialog.CheckBoundary(ctx, src, req.Input, boundaryChecks{n: n, conn: c})
 }
 
@@ -50,8 +52,11 @@ type boundaryChecks struct {
 	terminalText
 }
 
-func (b boundaryChecks) BoundarySnapshot(ctx context.Context) (proto.AssistantWriteBoundary, int64, bool) {
-	return b.n.commandLink().Snapshot(ctx).Boundary()
+func (b boundaryChecks) BoundarySnapshot(ctx context.Context) (policy proto.AssistantWriteBoundary, generation int64, known, gated bool) {
+	snap := b.n.commandLink().Snapshot(ctx)
+	policy, generation, known = snap.Boundary()
+	cfg := snap.Config()
+	return policy, generation, known, len(cfg.Gates) > 0 || len(cfg.Policy.Rules) > 0
 }
 func (b boundaryChecks) BoundaryMain(id string) bool {
 	_, main := b.n.writeBoundaryMain(id)

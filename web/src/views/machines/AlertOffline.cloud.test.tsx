@@ -349,7 +349,7 @@ describe("the offline sheet with a cloud host", () => {
     render();
     await until(() => !!button());
     expect($("[data-testid=cloud-power]")?.textContent, "never the binding's old state").toBe(t("machines-cloud.power") + t("machines-cloud.state_unknown"));
-    expect($("[data-testid=cloud-quota]")?.textContent).toContain(t("machines-cloud.quota_unknown"));
+    expect($("[data-testid=cloud-quota]")).toBeNull(); // nothing said: no tile that only says so
     expect(button()?.textContent).toBe(t("machines-cloud.check_again"));
     expect($("[data-cloud-error=provider_off]")?.textContent).toContain("It is off.");
     const before = reads();

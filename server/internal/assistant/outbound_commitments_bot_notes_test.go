@@ -152,7 +152,7 @@ func TestOutboundPromiseFromNativeFeishuTopicAnswer(t *testing.T) {
 	if !receipt.Promise || receipt.SentAt.IsZero() || !receipt.DueAt.Equal(receipt.SentAt.Add(24*time.Hour)) {
 		t.Fatalf("native answer has no confirmed promise with its deadline: %+v", receipt)
 	}
-	todo, ok := s.todoNow(receipt.Reply.TodoID)
+	todo, ok := s.book().Now(receipt.Reply.TodoID)
 	topicURL := outboundTopicURL("oc_example", "omt_example", r.ReplyTo)
 	if !ok || !strings.Contains(todo.Notes, answer) || !strings.Contains(todo.Notes, topicURL) {
 		t.Fatalf("native answer did not put its wording and original topic on the to-do: %+v", todo)

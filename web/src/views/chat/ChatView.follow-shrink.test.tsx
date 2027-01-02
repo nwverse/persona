@@ -7,7 +7,7 @@
 // shrank, before that clamped scroll event is dispatched, as browsers order them.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -61,6 +61,11 @@ let host: HTMLDivElement;
 let root: Root;
 let size = { scrollHeight: 0, clientHeight: 0 };
 let top = 0;
+
+// Opening at a message loads these two on demand. A first load can outlast a case's own wait on a busy host (#52631).
+beforeAll(async () => {
+  await Promise.all([import("./land-message"), import("../../lib/chat-search-history")]);
+}, 60_000);
 
 beforeEach(() => {
   vi.useFakeTimers();

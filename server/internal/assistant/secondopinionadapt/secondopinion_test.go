@@ -3,9 +3,11 @@ package secondopinionadapt_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,20 +15,50 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+type fakeModelsHost struct {
+	models.Host
+	base *platformtest.FakeBase
+}
+
+func (h fakeModelsHost) Store() platform.Store                         { return h.base.Store() }
+func (h fakeModelsHost) Hello(ctx context.Context) assistantwire.Hello { return h.base.Hello(ctx) }
+func (h fakeModelsHost) Lang(ctx context.Context) i18n.Lang            { return h.base.Lang(ctx) }
+func (h fakeModelsHost) Logf(format string, args ...any)               { h.base.Logf(format, args...) }
+func (h fakeModelsHost) DeviceList(ctx context.Context) []assistantwire.Device {
+	return h.base.DeviceList(ctx)
+}
+func (h fakeModelsHost) Device(ctx context.Context, id string) (assistantwire.Device, bool) {
+	return h.base.Device(ctx, id)
+}
+func (h fakeModelsHost) DeviceLayer() models.DeviceLayer         { return nil }
+func (h fakeModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
+func (h fakeModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("local", "conversation", "local", "claude", "", nil, false)
+}
 
 type fakeHost struct {
 	mu          sync.Mutex
 	settings    map[string][]byte
 	binding     assistantwire.ModelBinding
 	cfg         ai.Config
-	fingerprint string
+	modelsBase  *platformtest.FakeBase
+	modelsStore *platformtest.MemStore
+	modelsComp  *models.Component
+	modelsKey   *secretkey.Box
+	sealedKey   string
 	plans       map[assistantwire.PlanID]assistantwire.SecondOpinionPlanInput
 	decisions   map[wireids.TodoID]assistantwire.SecondOpinionDecisionInput
 	worktrees   map[string]assistantwire.SecondOpinionSessionWorktree
@@ -39,10 +71,27 @@ type fakeHost struct {
 	loc         *time.Location
 }
 
-func newFakeHost(serverURL string) *fakeHost {
-	return &fakeHost{
-		settings: map[string][]byte{},
-		binding:  assistantwire.ModelBinding{Provider: "launcher.reviewer", Model: "review-model"},
+func newFakeHost(t *testing.T, serverURL string) *fakeHost {
+	t.Helper()
+	base := platformtest.NewBase(t)
+	ms := &platformtest.MemStore{}
+	base.SetStore(ms)
+	base.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
+	key := secretkey.New(filepath.Join(t.TempDir(), "models.key"))
+	mc := models.New(fakeModelsHost{base: base})
+	mc.SetModelsSecret(key)
+	sealed, err := mc.SealKey("fixture-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHost{
+		settings:    map[string][]byte{},
+		binding:     assistantwire.ModelBinding{Provider: "launcher.reviewer", Model: "review-model"},
+		modelsBase:  base,
+		modelsStore: ms,
+		modelsComp:  mc,
+		modelsKey:   key,
+		sealedKey:   sealed,
 		cfg: ai.Config{
 			API:                  "messages",
 			BaseURL:              serverURL,
@@ -50,17 +99,75 @@ func newFakeHost(serverURL string) *fakeHost {
 			Model:                "review-model",
 			ModelMaxOutputTokens: 4096,
 		},
-		fingerprint: "fp-1",
-		plans:       map[assistantwire.PlanID]assistantwire.SecondOpinionPlanInput{},
-		decisions:   map[wireids.TodoID]assistantwire.SecondOpinionDecisionInput{},
-		worktrees:   map[string]assistantwire.SecondOpinionSessionWorktree{},
-		identities:  map[string]proto.RepositoryIdentity{},
-		now:         time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC),
-		loc:         time.UTC,
+		plans:      map[assistantwire.PlanID]assistantwire.SecondOpinionPlanInput{},
+		decisions:  map[wireids.TodoID]assistantwire.SecondOpinionDecisionInput{},
+		worktrees:  map[string]assistantwire.SecondOpinionSessionWorktree{},
+		identities: map[string]proto.RepositoryIdentity{},
+		now:        time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC),
+		loc:        time.UTC,
 	}
+	h.syncModels(t)
+	return h
 }
 
-func (h *fakeHost) ReviewSettings() secondopinionadapt.Settings { return h }
+func (h *fakeHost) syncModels(t testing.TB) {
+	t.Helper()
+	ctx := context.Background()
+	name := strings.TrimPrefix(h.binding.Provider, "launcher.")
+	var launchers []models.StoredLauncher
+	if h.cfg.RunLauncher == "" {
+		var modelCatalog []proto.ProviderModel
+		if h.cfg.ModelMaxOutputTokens > 0 {
+			modelCatalog = []proto.ProviderModel{{ID: h.cfg.Model, MaxOutputTokens: h.cfg.ModelMaxOutputTokens}}
+		}
+		launchers = []models.StoredLauncher{{
+			ManagedLauncher: proto.ManagedLauncher{
+				Kind:    "api",
+				API:     h.cfg.API,
+				Name:    name,
+				BaseURL: h.cfg.BaseURL,
+				Model:   h.cfg.Model,
+				Models:  modelCatalog,
+			},
+			KeySealed: h.sealedKey,
+		}}
+	}
+	if err := h.modelsStore.PutSetting(ctx, models.LaunchersManagedKey, launchers); err != nil {
+		t.Fatal(err)
+	}
+	rec := models.ModelRecord{Revision: 1, Binding: h.binding}
+	if err := h.modelsStore.PutSetting(ctx, models.ModelKeyPrefix+models.PurposeReviewPlan, rec); err != nil {
+		t.Fatal(err)
+	}
+	mc := models.New(fakeModelsHost{base: h.modelsBase})
+	mc.SetModelsSecret(h.modelsKey)
+	h.mu.Lock()
+	h.modelsComp = mc
+	h.mu.Unlock()
+}
+
+func (h *fakeHost) currentModels() *models.Component {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.modelsComp
+}
+
+func (h *fakeHost) opts(storeOverride secondopinionadapt.Settings) []secondopinionadapt.Option {
+	st := secondopinionadapt.Settings(h)
+	if storeOverride != nil {
+		st = storeOverride
+	}
+	return []secondopinionadapt.Option{
+		secondopinionadapt.WithCollaborators(
+			func() secondopinionadapt.Settings { return st },
+			h.currentModels,
+			func() ports.Devices { return nil },
+			nil,
+			h.nodeCall,
+		),
+		secondopinionadapt.WithClock(func() time.Time { return h.now }),
+	}
+}
 
 func (h *fakeHost) Setting(_ context.Context, key string, dst any) (bool, error) {
 	h.mu.Lock()
@@ -83,12 +190,6 @@ func (h *fakeHost) PutSetting(_ context.Context, key string, value any) error {
 	return nil
 }
 
-func (h *fakeHost) ResolveReviewPlan(context.Context) (assistantwire.ModelBinding, ai.Config, string, error) {
-	return h.binding, h.cfg, h.fingerprint, nil
-}
-
-func (h *fakeHost) AIClient(cfg ai.Config) *ai.Client { return ai.New(cfg) }
-func (h *fakeHost) Fleet() isolatedreview.Fleet       { return nil }
 func (h *fakeHost) Location(context.Context) *time.Location {
 	return h.loc
 }
@@ -108,19 +209,29 @@ func (h *fakeHost) SessionWorktree(_ context.Context, machine wireids.MachineID,
 	return wt, ok
 }
 
-func (h *fakeHost) GitIdentity(_ context.Context, _ wireids.MachineID, cwd string) (proto.RepositoryIdentity, error) {
-	id, ok := h.identities[cwd]
-	if !ok {
-		return proto.RepositoryIdentity{IsRepo: false}, nil
+func (h *fakeHost) nodeCall(_ context.Context, _ string, method string, params, out any) error {
+	switch method {
+	case proto.MethodGitStatus:
+		p, _ := params.(proto.GitIdentityParams)
+		id, ok := h.identities[p.Cwd]
+		if !ok {
+			id = proto.RepositoryIdentity{IsRepo: false}
+		}
+		if dst, ok := out.(*proto.RepositoryIdentity); ok {
+			*dst = id
+		}
+		return nil
+	case proto.MethodWorktreeReadTracked:
+		h.mu.Lock()
+		h.readCalls++
+		h.mu.Unlock()
+		if dst, ok := out.(*proto.WorktreeReadTrackedResult); ok {
+			*dst = h.trackedRes
+		}
+		return h.trackedErr
+	default:
+		return fmt.Errorf("unexpected node method %q", method)
 	}
-	return id, nil
-}
-
-func (h *fakeHost) ReadTrackedFiles(_ context.Context, _ wireids.MachineID, _ proto.WorktreeReadTrackedParams) (proto.WorktreeReadTrackedResult, error) {
-	h.mu.Lock()
-	h.readCalls++
-	h.mu.Unlock()
-	return h.trackedRes, h.trackedErr
 }
 
 func (h *fakeHost) RecordWorkEvent(_ context.Context, e db.WorkEvent) {
@@ -128,8 +239,6 @@ func (h *fakeHost) RecordWorkEvent(_ context.Context, e db.WorkEvent) {
 	h.events = append(h.events, e)
 	h.mu.Unlock()
 }
-
-func (h *fakeHost) Now() time.Time { return h.now }
 
 func TestDecisionAcceptTelemetryPreHashAndClassification(t *testing.T) {
 	if got := secondopinionadapt.ClassifyDecisionAcceptAction("", "", "10% first", false); got != assistantwire.SecondOpinionActionApprovedAsIs {
@@ -201,9 +310,9 @@ func TestDecisionReviewPromptIncludesSupervisionReason(t *testing.T) {
 		t.Fatalf("DecisionContentHash changed when Reason changed: %s != %s", h1, h2)
 	}
 
-	h := newFakeHost(srv.URL)
+	h := newFakeHost(t, srv.URL)
 	h.decisions["todo-reason"] = withReason
-	port := secondopinionadapt.NewClient(h)
+	port := secondopinionadapt.NewClient(h, h.opts(nil)...)
 	if _, err := port.RunScopedReview(t.Context(), "local", "conversation", true, wire.ReviewSource{TodoID: "todo-reason"}, reviewRequest(), activeReview); err != nil {
 		t.Fatalf("Review: %v", err)
 	}

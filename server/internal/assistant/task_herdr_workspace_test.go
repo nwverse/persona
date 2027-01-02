@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,7 +98,7 @@ func TestRetiredTaskLeaderReworkAndContinueReuseWorkspace(t *testing.T) {
 	}
 }
 
-func leaderWithAcceptedWorker(t *testing.T) (*Service, *fakeHub, Todo, Todo) {
+func leaderWithAcceptedWorker(t *testing.T) (*Service, *fakeHub, todobook.Todo, todobook.Todo) {
 	t.Helper()
 	s, f := taskHerdrHub(t, nil)
 	leader := startTaskLeader(t, s, f)
@@ -331,9 +332,7 @@ func TestTaskWorkspaceCloseChecksEveryAgentMachine(t *testing.T) {
 	f.mu.Lock()
 	f.devices = append(f.devices, Device{ID: remote, Name: remote, Home: "/home/me", Online: true, Reachable: true})
 	f.mu.Unlock()
-	s.todos.mu.Lock()
-	s.todos.todos[worker.ID].Agents[0].MachineID = remote
-	s.todos.mu.Unlock()
+	bookEditRow(s, worker.ID, func(t *todobook.Todo) { t.Agents[0].MachineID = remote })
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 		"todo_id": leader.ID, "verdict": "accepted", "note": "finish the whole task", "checks": completeReviewChecks(todoNow(s, leader.ID)),
 	}); err != nil {

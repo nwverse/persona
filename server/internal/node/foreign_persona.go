@@ -7,6 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,8 +43,8 @@ func ownPersonaFor(home string, dataDirs ...string) ownPersona {
 	return ownPersonaWithHome(home, localpath.RealHome(home), nil, sessionassistant.GuestPathFold(), dataDirs...)
 }
 
-func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {
-	bases := localpath.DataDirs(home, homeReal, pass.evalSymlinks, dataDirs...)
+func ownPersonaWithHome(home, homeReal string, pass *sessionlist.Files, fold bool, dataDirs ...string) ownPersona {
+	bases := localpath.DataDirs(home, homeReal, pass.EvalSymlinks, dataDirs...)
 	o := ownPersona{dirs: bases, projects: map[string]bool{}}
 	o.guestProjects = make([]string, 0, len(bases))
 	o.meetingProjects = make([]string, 0, len(bases))
@@ -75,7 +77,7 @@ func isManagerHex(s string) bool {
 // room's), whichever home it is in: this node's or another Persona's on the computer. For leaving such sessions out of
 // what lists Agents' work; ownPersona.assistantProject says whether it is this node's.
 func assistantShapedProject(base string) bool {
-	if isMeetingRoomProject(base) {
+	if sessionexec.IsMeetingRoomProject(base) {
 		return true
 	}
 	former := "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-")

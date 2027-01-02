@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -56,11 +57,8 @@ func (p *todoRetryPosts) snapshot() ([]map[string]any, int) {
 	return append([]map[string]any(nil), p.posts...), len(p.accepted)
 }
 
-func installRetryTodo(s *Service, todo Todo) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	s.todos.todos = map[string]*Todo{todo.ID: &todo}
-	s.todos.loaded = true
+func installRetryTodo(s *Service, todo todobook.Todo) {
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &todo})
 }
 
 func TestFeishuTodoReminderRecovery(t *testing.T) {
@@ -110,7 +108,7 @@ func TestFeishuTodoReminderRecovery(t *testing.T) {
 				})
 				now := time.Now()
 				at := now.Add(-time.Minute)
-				todo := Todo{ID: "todo_retry", Title: "Synthetic reminder", Notes: "Synthetic notes", RemindAt: &at}
+				todo := todobook.Todo{ID: "todo_retry", Title: "Synthetic reminder", Notes: "Synthetic notes", RemindAt: &at}
 				if tc.health {
 					todo.Origin = "health1"
 				}
@@ -179,7 +177,7 @@ func TestFeishuTodoReminderMultipartRecovery(t *testing.T) {
 			return map[string]any{"message_id": mid}, nil
 		})
 		at := time.Now().Add(-time.Minute)
-		todo := Todo{ID: "todo_multipart_retry", Title: "Long reminder", Notes: notes.String(), RemindAt: &at}
+		todo := todobook.Todo{ID: "todo_multipart_retry", Title: "Long reminder", Notes: notes.String(), RemindAt: &at}
 		installRetryTodo(s, todo)
 		s.remindDue(context.Background(), time.Now())
 		synctest.Wait()
@@ -217,8 +215,8 @@ func TestFeishuTodoReminderOccurrenceKeys(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	_, s, posts := todoReminderHub(t)
 	at := time.Date(2026, 11, 21, 10, 0, 0, 123, time.UTC)
-	todo := Todo{ID: "todo_identity", Title: "Reminder", RemindAt: &at}
-	send := func(todo Todo) string {
+	todo := todobook.Todo{ID: "todo_identity", Title: "Reminder", RemindAt: &at}
+	send := func(todo todobook.Todo) string {
 		t.Helper()
 		sendTestLarkReminder(s, "server", "m1", todo.Title, "Notes", todo)
 		key, _ := (*posts)[len(*posts)-1]["uuid"].(string)
@@ -257,25 +255,25 @@ func TestFeishuTodoReminderStopsObsoleteOccurrence(t *testing.T) {
 			f, s, _ := todoReminderHub(t)
 			synctest.Test(t, func(t *testing.T) {
 				at := time.Now().Add(-time.Minute)
-				todo := Todo{ID: "todo_obsolete", Title: "Reminder", RemindAt: &at}
+				todo := todobook.Todo{ID: "todo_obsolete", Title: "Reminder", RemindAt: &at}
 				installRetryTodo(s, todo)
 				var capture todoRetryPosts
 				f.answerApp(AppFeishu, FeishuPost, func(raw json.RawMessage) (any, error) {
 					capture.record(raw, false)
-					s.todos.mu.Lock()
-					defer s.todos.mu.Unlock()
-					cur := s.todos.todos[todo.ID]
-					switch change {
-					case "done":
-						now := time.Now()
-						cur.DoneAt = &now
-					case "deleted":
-						delete(s.todos.todos, todo.ID)
-					case "rearmed":
-						later := at.Add(time.Hour)
-						cur.RemindAt = &later
-					case "removed":
-						cur.RemindAt = nil
+					bookEditRow(s, todo.ID, func(cur *todobook.Todo) {
+						switch change {
+						case "done":
+							now := time.Now()
+							cur.DoneAt = &now
+						case "rearmed":
+							later := at.Add(time.Hour)
+							cur.RemindAt = &later
+						case "removed":
+							cur.RemindAt = nil
+						}
+					})
+					if change == "deleted" {
+						bookDeleteRow(s, todo.ID)
 					}
 					return nil, errors.New("temporary send failure")
 				})
@@ -352,7 +350,7 @@ func TestFeishuTodoReminderRetryAuthority(t *testing.T) {
 					return map[string]any{"message_id": mid}, nil
 				})
 				at := time.Now().Add(-time.Minute)
-				todo := Todo{ID: "todo_authority", Title: "Private synthetic title", Notes: "Private synthetic notes", RemindAt: &at}
+				todo := todobook.Todo{ID: "todo_authority", Title: "Private synthetic title", Notes: "Private synthetic notes", RemindAt: &at}
 				if change == "health disconnected" {
 					todo.Origin = "health1"
 				}
@@ -440,7 +438,7 @@ func TestFeishuTodoReminderUnknownDuplicateReceipt(t *testing.T) {
 					return map[string]any{}, nil
 				})
 				at := time.Now().Add(-time.Minute)
-				todo := Todo{ID: "todo_unknown_receipt", Title: "Reminder", RemindAt: &at}
+				todo := todobook.Todo{ID: "todo_unknown_receipt", Title: "Reminder", RemindAt: &at}
 				installRetryTodo(s, todo)
 				sendTestLarkReminder(s, "server", "m1", todo.Title, "Notes", todo)
 				posts, accepted := capture.snapshot()

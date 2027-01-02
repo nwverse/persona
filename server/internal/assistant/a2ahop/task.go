@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -24,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -83,16 +83,16 @@ func a2aLaunchEffective(launch *Launch) (string, string) {
 }
 
 type a2aStore interface {
-	A2ACreate(context.Context, db.A2ARow) (*db.A2ARow, error)
-	A2ARequest(context.Context, string, string) (*db.A2ARow, error)
-	A2AGet(context.Context, string) (*db.A2ARow, error)
-	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error)
+	A2ACreate(context.Context, a2astore.A2ARow) (*a2astore.A2ARow, error)
+	A2ARequest(context.Context, string, string) (*a2astore.A2ARow, error)
+	A2AGet(context.Context, string) (*a2astore.A2ARow, error)
+	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]a2astore.A2ARow, error)
 	A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error)
-	A2AUpdate(context.Context, *db.A2ARow, time.Time, *time.Time) (bool, error)
-	A2AClaim(context.Context, int) ([]db.A2ARow, error)
+	A2AUpdate(context.Context, *a2astore.A2ARow, time.Time, *time.Time) (bool, error)
+	A2AClaim(context.Context, int) ([]a2astore.A2ARow, error)
 	A2AReady(context.Context, string, string) error
-	A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error)
-	A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error)
+	A2ADispatches(context.Context, string, string, string, time.Time) ([]a2astore.A2ARow, error)
+	A2ALaunchesForTargets(context.Context, string, []string) ([]a2astore.A2ARow, error)
 }
 
 type a2aRef = assistantwire.A2AEndpoint
@@ -195,7 +195,7 @@ type a2aLaunch struct {
 type TaskBody = a2aBody
 
 type a2aTask struct {
-	db.A2ARow
+	a2astore.A2ARow
 	TaskBody
 }
 
@@ -231,7 +231,7 @@ func (t *a2aTask) View() a2aTaskView {
 	return out
 }
 
-func DecodeA2A(row *db.A2ARow, err error) (*a2aTask, error) {
+func DecodeA2A(row *a2astore.A2ARow, err error) (*a2aTask, error) {
 	if row == nil || err != nil {
 		return nil, err
 	}
@@ -251,11 +251,21 @@ func (s *Engine) A2AConfig(ctx context.Context) assistantwire.A2AConfig {
 }
 
 func (s *Engine) A2AStore() (a2aStore, error) {
-	st, ok := s.store().(a2aStore)
+	st, ok := a2astore.Resolve[a2aStore](s.store())
 	if !ok || st == nil {
 		return nil, errA2AUnavailable
 	}
 	return st, nil
+}
+
+// A2AParticipantReader returns a batch waiting-participant reader over the store,
+// adapting raw *db.DB / db.SQLHandle stores through a2astore.
+func (s *Engine) A2AParticipantReader() (interface {
+	A2AWaitingParticipants(context.Context, []a2astore.A2AParticipant) ([]a2astore.A2AParticipant, error)
+}, bool) {
+	return a2astore.Resolve[interface {
+		A2AWaitingParticipants(context.Context, []a2astore.A2AParticipant) ([]a2astore.A2AParticipant, error)
+	}](s.store())
 }
 
 func (s *Engine) A2AMachineAllowed(ctx context.Context, cfg assistantwire.A2AConfig, machine string) bool {
@@ -653,7 +663,7 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			alertMins = int(d / time.Minute)
 		}
 		ct := s.d.PropagateA2ATaint(ctx, c.Ref, nil, text, true)
-		t := a2aTask{A2ARow: db.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: randomHex(16),
+		t := a2aTask{A2ARow: a2astore.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: randomHex(16),
 			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
 			TaskBody: a2aBody{Wake: wake, Launch: launch,
 				Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt,
@@ -703,7 +713,7 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 		return nil, err
 	}
 	probe := a2aTask{
-		A2ARow:   db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
+		A2ARow:   a2astore.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
 		TaskBody: a2aBody{Wake: wake, Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt, UrgentInterrupt: cfg.UrgentInterruptEnabled()},
 	}
 	initialReason, disconnected, err := s.A2APlanDelivery(ctx, &probe, targetSess, now)
@@ -719,7 +729,7 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	}
 	taskID := randomHex(16)
 	ct := s.d.PropagateA2ATaint(ctx, c.Ref, nil, text, false)
-	t := a2aTask{A2ARow: db.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: contextID,
+	t := a2aTask{A2ARow: a2astore.A2ARow{ID: taskID, Owner: c.Owner, Request: id, Context: contextID,
 		TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
 		TaskBody: a2aBody{Wake: wake, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer,
 			Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt,
@@ -807,7 +817,7 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	attempted := time.Now().UTC()
 	ct := s.d.PropagateA2ATaint(ctx, from, nil, prompt, true)
 	task := a2aTask{
-		A2ARow: db.A2ARow{ID: taskID, Owner: caller.Owner, Request: requestID, Context: randomHex(16),
+		A2ARow: a2astore.A2ARow{ID: taskID, Owner: caller.Owner, Request: requestID, Context: randomHex(16),
 			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: from.Machine, SourceSession: from.Session},
 		TaskBody: a2aBody{Wake: true, Launch: &launch, ContentTaint: ct},
 	}

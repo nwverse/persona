@@ -102,7 +102,7 @@ func (r *rounds) advance(ctx context.Context, a answer) (operation, int) {
 		x = nil
 	}
 	switch a.Kind {
-	case "probe":
+	case "probe", "probe_rest_limit":
 		if a.Seq != 0 {
 			return operation{}, http.StatusBadRequest
 		}

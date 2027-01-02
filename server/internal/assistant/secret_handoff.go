@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -80,23 +82,16 @@ func (s *Service) secretCards() *secrets.Component {
 			claim, ok := s.takeHandoffClaim(id)
 			return claim.approver.DeviceID, ok
 		},
-		OwnerCardMaxWait: func() time.Duration { return ownerCardMaxWait },
-		HandoffCardWait:  func() time.Duration { return handoffCardWait },
-		RunCardWait:      func() time.Duration { return secretRunCardWait },
-		KnowsMachine: func(machine string) bool {
-			return s.devs != nil && s.devs.Has(machine)
-		},
-		MachineByName:   s.machineByName,
-		MachineIDs:      s.machineIDs,
-		MachineName:     s.machineName,
 		VerifySession:   s.verifySecretSession,
 		AssistantCaller: s.assistantCaller,
-		IsGuestSession: func(ctx context.Context, machine, session string) (bool, error) {
-			_, guest, err := s.guestOf(ctx, machine, session)
-			return guest, err
-		},
-		Refs: func() models.LauncherSecrets { return s.refs },
-	})
+	}, secrets.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		func() models.LauncherSecrets { return s.refs },
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		func() time.Duration { return ownerCardMaxWait },
+		func() time.Duration { return handoffCardWait },
+		func() time.Duration { return secretRunCardWait },
+	))
 }
 
 // toolSecretRun is the secret_run tool (tools.go).

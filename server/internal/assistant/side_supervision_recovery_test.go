@@ -36,7 +36,7 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 			f.setSessions("server",
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			updated := time.Now().UTC()
-			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
+			putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{
 				Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending, UpdatedAt: updated,
 			}})
 			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigAllStopped, supervisequeue.SigOwnerPresent} {
@@ -122,7 +122,7 @@ func TestArchivedSideHandoverWaitsForOriginRecovery(t *testing.T) {
 		SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}}
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
-	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: "plan"}})
+	putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{Supervisor: "side1", SupervisorSource: "plan"}})
 
 	s.setStore(func() Store { return originErrorStore{st} })
 	s.originsBook.Store(nil)
@@ -152,7 +152,7 @@ func TestInboxSupervisionHandoverRecoversAfterOriginStoreReturns(t *testing.T) {
 		SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}}
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
-	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
+	putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{
 		Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending,
 		UpdatedAt: time.Now().UTC().Add(-sideReviewAfter - time.Minute),
 	}})

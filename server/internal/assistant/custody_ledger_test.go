@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,9 +85,7 @@ func TestCustodyCoversTheDispatcherTheSpaceLeadAndMain(t *testing.T) {
 // A to-do's agents follow its supervisor: a move to the space's lead moves the chain without a custody write.
 func TestCustodyFollowsATodosSupervisorMove(t *testing.T) {
 	s, ctx := custodyWorld(t), t.Context()
-	s.todos.mu.Lock()
-	s.todos.todos["todo_w"].Supervision.Supervisor = "lead"
-	s.todos.mu.Unlock()
+	bookEditFull(s, "todo_w", func(t *todobook.Todo) { t.Supervision.Supervisor = "lead" })
 	if got, want := custodyNames(s.custodyLevels(ctx, "box", "by-writing")), []string{"lead:lead", "main:main"}; !slices.Equal(got, want) {
 		t.Errorf("chain %v, want %v", got, want)
 	}
@@ -105,7 +105,7 @@ func TestCustodyIsRecordedBesideEveryLaunchRecord(t *testing.T) {
 	ctx := context.Background()
 	s.recordSubagentLink("box", "by-research", "server", "research", proto.SubagentOriginDispatch)
 	s.recordSubagentLink("box", "helper", "box", "by-research", proto.SubagentOriginSpawned)
-	s.recordA2ASubagent(&a2ahop.Task{A2ARow: db.A2ARow{ID: "task_1", TargetMachine: "box", TargetSession: "by-main",
+	s.recordA2ASubagent(&a2ahop.Task{A2ARow: assistantwire.A2ARow{ID: "task_1", TargetMachine: "box", TargetSession: "by-main",
 		SourceMachine: "server", SourceSession: "main"}, TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{}}})
 	for _, tc := range []struct {
 		agent, kind, parentMachine, parent, origin, task string

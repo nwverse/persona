@@ -92,11 +92,26 @@ nonisolated extension AgentsNeedsYou {
 
     /// Whether a row counts in the Agents tab's Needs you: a session the hub sent a view for counts exactly when its view
     /// says so (`AgentView.counted`, fleetcount's decision, never recomputed); for a sessionless card and a hub without
-    /// `agent_view`, the rows that are the tab's to announce (`TabBadges.place`): no muted agents and spaces, and no
-    /// quiet task's agents, which the main conversation tells about.
+    /// `agent_view`, the rows that are the tab's to announce (`TabBadges.place`): no muted agents and spaces, no
+    /// quiet task's agents, which the main conversation tells about, and no row whose pending cards are all held
+    /// (`heldCards`): the assistant is still deciding whether it may answer them for the user (D11).
     static func counts(_ row: Row, session: (SessionKey) -> Session?, place: (SessionKey) -> TabBadges.Place) -> Bool {
         if let view = session(row.key)?.view { return view.counted == true }
-        return place(row.key) == .agents
+        return place(row.key) == .agents && !heldCards(row)
+    }
+
+    /// Whether every pending card of `row` is held: a question the assistant is still deciding whether it may answer
+    /// for the user (`Interaction.isDelegating`). Such a row stays listed and answerable, and counts nowhere until one
+    /// of its cards is handed to the user (D11); a row waiting in its terminal with no card read is not held.
+    static func heldCards(_ row: Row) -> Bool {
+        !row.cards.isEmpty && row.cards.allSatisfy(\.isDelegating)
+    }
+
+    /// The rows the badge counts (`counts`), in order: what the Needs you section's header and filter count too
+    /// (D6, D11).
+    static func counted(_ rows: [Row], session: (SessionKey) -> Session? = { _ in nil },
+                        place: (SessionKey) -> TabBadges.Place) -> [Row] {
+        rows.filter { counts($0, session: session, place: place) }
     }
 
     /// The row each session of `sessions` is in, as the hub's fleetcount decides it, for a hub that sends no view
@@ -107,10 +122,9 @@ nonisolated extension AgentsNeedsYou {
         var out: [SessionKey: AgentViewFallback.Row] = [:]
         for r in rows {
             if r.cards.first?.isSessionless == true { continue }
-            let owners = r.cards.contains { $0.delegating != true }
-            // A row none of whose cards is the owner's yet (all questions the assistant still decides on) counts nowhere
-            // on the hub (D11), though this app's badge still counts it for a hub without views (the needs-you
-            // fixture's known difference).
+            // A row whose cards are all held (questions the assistant still decides on) counts nowhere (D11),
+            // as the app's badge now leaves it out for a hub without views too (spec/fixtures/needs-you).
+            let owners = !heldCards(r)
             out[r.key] = r.cards.isEmpty ? .dialog(counted: countedKeys.contains(r.key))
                 : .cards(n: r.cards.count, held: !owners, counted: owners && countedKeys.contains(r.key))
         }

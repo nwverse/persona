@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -124,7 +125,7 @@ func TestBoundQuietAgyAssistantsKeepsActiveLogicalSegmentsAndStaysFailClosedForM
 		assistant(id)
 		rows = append(rows, proto.Session{SessionID: id, Agent: agyAgent, Status: proto.StatusIdle, UpdatedAt: now.Add(-age)})
 	}
-	for i := range maxAssistantOffline + 25 {
+	for i := range sessionexec.MaxAssistantOffline + 25 {
 		addRow(fmt.Sprintf("agy-00000000-0000-4000-8000-%012d", i+100), time.Duration(i)*time.Minute)
 	}
 	const mainPhysical = "agy-00000000-0000-4000-8000-000000000001"
@@ -136,7 +137,7 @@ func TestBoundQuietAgyAssistantsKeepsActiveLogicalSegmentsAndStaysFailClosedForM
 	// Kept list includes active physical segments plus a deleted physical ID not present in rows.
 	n.setKept([]string{mainPhysical, leadPhysical, deletedPhysical})
 
-	got := n.boundQuietAgyAssistantsIn(rows, now, nil)
+	got := n.BoundQuietAgyAssistantsIn(rows, now, nil)
 	listed := make(map[string]bool, len(got))
 	for _, r := range got {
 		listed[r.SessionID] = true
@@ -147,7 +148,7 @@ func TestBoundQuietAgyAssistantsKeepsActiveLogicalSegmentsAndStaysFailClosedForM
 	if listed[deletedPhysical] {
 		t.Fatal("deleted physical session must stay fail-closed and never be fabricated into the list")
 	}
-	if len(got) != maxAssistantOffline+2 {
-		t.Fatalf("listed %d rows, want %d (newest %d quiet + 2 kept)", len(got), maxAssistantOffline+2, maxAssistantOffline)
+	if len(got) != sessionexec.MaxAssistantOffline+2 {
+		t.Fatalf("listed %d rows, want %d (newest %d quiet + 2 kept)", len(got), sessionexec.MaxAssistantOffline+2, sessionexec.MaxAssistantOffline)
 	}
 }

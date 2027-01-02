@@ -1,0 +1,52 @@
+{
+  "due": [
+    "two zones: UTC",
+    "two zones: Shanghai (already the next day)",
+    "boundary: before it",
+    "boundary: at it, the to-do has moved",
+    "boundary: the next midnight",
+    "DST midnight gap: America/Havana (negative offset)",
+    "DST midnight gap: Asia/Beirut (positive offset)",
+    "undated, in the machine's own zone",
+    "empty"
+  ],
+  "wait": ["absent", "long step", "exact step", "before", "at", "late", "retry", "last retry", "stop"],
+  "stats": [
+    "grouped presentations and terminal outcomes",
+    "prune only facts older than 30 days",
+    "missing flag makes no store calls",
+    "explicit false makes no store calls"
+  ],
+  "policy": [
+    "missing flag ignores high ignore rate without reading stats",
+    "explicit false ignores high ignore rate without reading stats",
+    "high ignore rate suggests by default",
+    "apply mode holds high ignore rate by default",
+    "apply mode can silence high ignore rate",
+    "low ignore rate leaves delivery unchanged",
+    "fewer than four terminal outcomes does not trigger",
+    "null ignore rate does not trigger",
+    "P0 is permanently exempt despite full ignore rate",
+    "system notice is permanently exempt despite full ignore rate",
+    "urgent notice is permanently exempt despite full ignore rate"
+  ],
+  "valid": [
+    "hello",
+    "fingers down, scrolling to see below",
+    "fingers moving, a little sideways",
+    "fingers lifted",
+    "coast begins",
+    "coast goes on",
+    "coast ends",
+    "touch cancelled",
+    "reserved bytes are read past"
+  ],
+  "invalid": [
+    "one byte short",
+    "another message type",
+    "a newer version",
+    "an unknown kind",
+    "an unknown scroll phase",
+    "an unknown momentum phase"
+  ]
+}

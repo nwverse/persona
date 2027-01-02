@@ -117,10 +117,10 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	ix := ccplugin.Card(in, entry.PID(), entry.ReqID(), entry.CreatedAt(), time.Now())
 	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			m := n.meta(p, st)
-			ix.SessionTitle = m.title
+			m := n.metadata().Read(p, st)
+			ix.SessionTitle = m.Tail().Title
 			if ix.Cwd == "" {
-				ix.Cwd = m.cwd
+				ix.Cwd = m.Tail().Cwd
 			}
 		}
 	}

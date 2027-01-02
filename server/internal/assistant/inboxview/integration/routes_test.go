@@ -246,7 +246,7 @@ func TestInboxConfirmPersonalTodoPreservesPromiseID(t *testing.T) {
 	item := newItem("promise", now)
 	item.Source, item.Last = "larkcli", "om_example"
 	item.Connector = &assistant.InboxConnector{OwnerPromise: &connectorwire.OwnerPromise{ChatID: "oc_example", TopicID: "omt_example"}}
-	item.Suggestion = &record.InboxSuggestion{Version: 1, Kind: assistant.SuggestTodo, Text: "Check the example import", At: now}
+	item.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "Check the example import", At: now}
 	item.SuggestSeq = 1
 	seedItems(t, st, item)
 	s := newService(st)

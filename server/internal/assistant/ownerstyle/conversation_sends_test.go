@@ -9,29 +9,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type convSendsStore struct {
 	*platformtest.MemStore
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 	err  error
 }
 
-func (s *convSendsStore) SentAsUsersForArchive(_ context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (s *convSendsStore) SentAsUsersForArchive(_ context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range s.rows {
 		if r.Connector == conn && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
@@ -54,15 +52,7 @@ func (h *convSendsHub) SavedProfile(context.Context) (knowledge.SavedProfileView
 func (h *convSendsHub) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
-func (h *convSendsHub) PurposeModel(string) *ai.Client                            { return ai.New(ai.Config{}) }
-func (h *convSendsHub) ExtensionGrant(context.Context, string) knowledge.DocGrant { return nil }
-func (h *convSendsHub) OpenTodoProjects(context.Context) ([]string, error)        { return nil, nil }
-func (h *convSendsHub) InboxOfKBChat(context.Context, *kb.Chat) []knowledge.ChatInboxItem {
-	return nil
-}
-func (h *convSendsHub) EveningClock() (int, int)       { return 21, 0 }
-func (h *convSendsHub) FinalPasses(context.Context)    {}
-func (h *convSendsHub) TranscriptionReadyCached() bool { return false }
+func (h *convSendsHub) OpenTodoProjects(context.Context) ([]string, error) { return nil, nil }
 func (h *convSendsHub) TaskLessonSources(context.Context, []string) (bool, map[string]string) {
 	return false, nil
 }
@@ -91,7 +81,7 @@ func TestConversationSendsReturnsStructuredProvenanceAcrossCrosswalk(t *testing.
 	recalledAt := now.Add(-2 * time.Minute)
 	st := &convSendsStore{
 		MemStore: base.MemStore(),
-		rows: []db.SentAsUser{
+		rows: []connectorwire.SentAsUser{
 			{
 				ID: 101, At: now.Add(-10 * time.Minute), Connector: "lark", Action: "message_send",
 				Target: json.RawMessage(`{"chat":"feed_1"}`), Text: "Gateway user send",
@@ -195,7 +185,7 @@ func TestConversationSendsReturnsStructuredProvenanceAcrossCrosswalk(t *testing.
 	if err := e.Store.PutChat(mailChat); err != nil {
 		t.Fatal(err)
 	}
-	st.rows = append(st.rows, db.SentAsUser{
+	st.rows = append(st.rows, connectorwire.SentAsUser{
 		ID: 201, At: now.Add(-4 * time.Minute), Connector: "mail",
 		Target: json.RawMessage(`{"account_id":"Acct1","to":["Alice@Example.com"],"subject":"Hi"}`),
 		Text:   "Mixed-case mail row", MessageRef: "<m201@example.com>",

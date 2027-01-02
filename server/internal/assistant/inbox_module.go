@@ -156,7 +156,7 @@ func (s *Service) inboxPostCall(ctx context.Context, p assistantwire.InboxPostPa
 // inboxTriagePreviewCall is inbox.triage_preview: the triage model's verdicts on a subscription's dry-run items
 // (inbox_triage_preview.go).
 func (s *Service) inboxTriagePreviewCall(ctx context.Context, p assistantwire.InboxTriagePreview) (assistantwire.InboxTriagePreviewResult, error) {
-	return assistantwire.InboxTriagePreviewResult{Verdicts: s.InboxTriagePreview(ctx, p)}, nil
+	return assistantwire.InboxTriagePreviewResult{Verdicts: s.inbox.triage.Preview(ctx, p)}, nil
 }
 
 // inboxUnmuteCall is inbox.unmute: the user unmuted one on the Inbox Sources pages; what it filed stays done.

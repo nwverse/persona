@@ -117,7 +117,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 			})
 		},
 		Status: func(key proto.StartIdempotencyKey) (proto.StartStatus, error) {
-			return n.startRequestStatus(t.Context(), key)
+			return n.receipts().RequestStatus(t.Context(), key)
 		},
 		Receipt: func() (string, string) {
 			st, _ := recordtest.Get(n.state, startThread)

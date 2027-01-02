@@ -3,6 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
@@ -10,10 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
 )
 
 func permissionSettingsRequest(t *testing.T, s *Service, method, path, target, role, body string) (*httptest.ResponseRecorder, assistantView) {

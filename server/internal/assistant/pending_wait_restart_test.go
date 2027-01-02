@@ -4,14 +4,15 @@ package assistant
 
 import (
 	"context"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"

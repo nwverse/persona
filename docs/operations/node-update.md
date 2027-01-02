@@ -437,7 +437,7 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
   replacement's `node-update-check` says `pty_handover`; a node includes the pty host in a take over only when the
   generation lists panes, so a generation from an image without it is verified on its headless sessions alone. A take
   back that fails drops the panes and retries the headless sessions alone.
-- **Companions and external adapters** (`server/internal/node/sessionhost_external.go`). The Antigravity companion
+- **Companions and external adapters** (`server/internal/node/resident/hosted/companion.go` and `server/internal/node/sessionexec/startflow/sessionhost_external.go`). The Antigravity companion
   (`companion.mjs`) runs in a runner of its own (runtime `agy-companion`) and is listed under the snapshot's
   `companions`; its adapter state (`persona.agy-companion/v1`) is its instance id, its `runtime.sock` path, the `agy`
   it runs and its package hash. A node taking the generation over has its bridge wait for the take over instead of

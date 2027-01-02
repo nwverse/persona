@@ -47,7 +47,7 @@ func permissionDecision(d map[string]any) any {
 
 func (n *Node) replay() *hooks.Replay {
 	return hooks.NewReplay(n.peer, n.flow.Ahead(), n.toolGate.Questions(), n.ownPane, n.flow.Observation(n, n, bashGate{n}).Replay, hooks.NewScripts(n.peer, n.flow.Outbox(), n).NotifyCall, n.logf).
-		WithStopLoss(&n.stopLoss, n.lookupStopLossSession, func(pane string) string { id, _ := n.ScriptPane(pane); return id }, n.reportTodo)
+		WithStopLoss(n.processes.StopLoss(), n.lookupStopLossSession, func(pane string) string { id, _ := n.ScriptPane(pane); return id }, n.reportTodo)
 }
 
 func (n *Node) hookGuard() secgate.HookGuard {

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
 // A watch belongs to the hub connection that asked for it. The resident node makes one Node per connection, so a
@@ -23,7 +25,7 @@ func TestWatchStopsWithItsConnection(t *testing.T) {
 	hub := withHub(t, n)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	if err := n.watchFor(ctx, id, 0); err != nil {
+	if err := n.WatchFor(ctx, id, 0); err != nil {
 		t.Fatal(err)
 	}
 	writeCodexToolLines(t, path, 1, 1) // a line after the watch began is streamed
@@ -59,10 +61,10 @@ func TestOldWatchLoopKeepsNewWatch(t *testing.T) {
 	writeCodexToolLines(t, path, 0, 1)
 	hub := withHub(t, n)
 
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
-	current := func() *watch {
+	current := func() *stream.Watch[watchCLI] {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		return n.watchBook.ActiveValue(id)
@@ -70,12 +72,12 @@ func TestOldWatchLoopKeepsNewWatch(t *testing.T) {
 	old := current()
 
 	// Park the old loop inside refresh, waiting on the push lock.
-	mu := n.pushLock(id)
+	mu := n.output().Lock(id)
 	mu.Lock()
 	time.Sleep(400 * time.Millisecond) // more than one 250 ms tick
 	n.unwatch(id)
 	done := make(chan error, 1)
-	go func() { done <- n.watch(id, 0) }() // registers, then waits on the push lock too
+	go func() { done <- n.WatchFor(context.Background(), id, 0) }() // registers, then waits on the push lock too
 	waitFor(t, "the new watch to register", func() bool { w := current(); return w != nil && w != old })
 	mu.Unlock()
 	if err := <-done; err != nil {

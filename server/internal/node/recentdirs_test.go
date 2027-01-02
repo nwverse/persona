@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,7 +32,7 @@ func TestDirsRecentExcludesAssistantDirectories(t *testing.T) {
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.transcriptMetaCache.Metas().Put(fmt.Sprint(i), quickMeta{cwd: path, mtime: newest})
+		n.transcriptMetaCache.Metas().Put(fmt.Sprint(i), metadata.FromTail(transcripttail.QuickMeta{Cwd: path, Mtime: newest}))
 		seedLiveAgent(n, fmt.Sprint(i), host.Agent{Cwd: path})
 	}
 	alias := filepath.Join(home, "alias", "assistant")
@@ -40,7 +42,7 @@ func TestDirsRecentExcludesAssistantDirectories(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "assistant"), alias); err != nil {
 		t.Fatal(err)
 	}
-	n.transcriptMetaCache.Metas().Put("alias", quickMeta{cwd: alias, mtime: newest})
+	n.transcriptMetaCache.Metas().Put("alias", metadata.FromTail(transcripttail.QuickMeta{Cwd: alias, Mtime: newest}))
 
 	project := filepath.Join(home, "projects", "app")
 	assistantProject := filepath.Join(home, "projects", "assistant")
@@ -50,10 +52,10 @@ func TestDirsRecentExcludesAssistantDirectories(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n.transcriptMetaCache.Metas().Put("app", quickMeta{cwd: project, mtime: newest.Add(-time.Hour)})
-	n.transcriptMetaCache.Metas().Put("app-older", quickMeta{cwd: project, mtime: newest.Add(-3 * time.Hour)})
-	n.transcriptMetaCache.Metas().Put("assistant-project", quickMeta{cwd: assistantProject, mtime: newest.Add(-2 * time.Hour)})
-	n.transcriptMetaCache.Metas().Put("missing", quickMeta{cwd: filepath.Join(home, "missing"), mtime: newest})
+	n.transcriptMetaCache.Metas().Put("app", metadata.FromTail(transcripttail.QuickMeta{Cwd: project, Mtime: newest.Add(-time.Hour)}))
+	n.transcriptMetaCache.Metas().Put("app-older", metadata.FromTail(transcripttail.QuickMeta{Cwd: project, Mtime: newest.Add(-3 * time.Hour)}))
+	n.transcriptMetaCache.Metas().Put("assistant-project", metadata.FromTail(transcripttail.QuickMeta{Cwd: assistantProject, Mtime: newest.Add(-2 * time.Hour)}))
+	n.transcriptMetaCache.Metas().Put("missing", metadata.FromTail(transcripttail.QuickMeta{Cwd: filepath.Join(home, "missing"), Mtime: newest}))
 	seedLiveAgent(n, "live", host.Agent{Cwd: liveProject})
 
 	dirs, err := filelocal.ListDirs(n.home, "~", n.recentDirs())
@@ -89,14 +91,14 @@ func TestRecentDirsAppliesLimitAfterExcludingAssistant(t *testing.T) {
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.transcriptMetaCache.Metas().Put(path, quickMeta{cwd: path, mtime: time.Unix(int64(i+1), 0)})
+		n.transcriptMetaCache.Metas().Put(path, metadata.FromTail(transcripttail.QuickMeta{Cwd: path, Mtime: time.Unix(int64(i+1), 0)}))
 	}
 	assistant := filepath.Join(home, ".persona", "assistant")
 	if err := os.MkdirAll(assistant, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	seedLiveAgents(n, map[string]host.Agent{"assistant": {Cwd: assistant}})
-	n.transcriptMetaCache.Metas().Put(assistant, quickMeta{cwd: assistant, mtime: time.Unix(100, 0)})
+	n.transcriptMetaCache.Metas().Put(assistant, metadata.FromTail(transcripttail.QuickMeta{Cwd: assistant, Mtime: time.Unix(100, 0)}))
 	got := n.recentDirs()
 	if len(got) != 15 {
 		t.Fatalf("got %d recent directories, want 15", len(got))
@@ -130,10 +132,10 @@ func TestRecentDirsListsADirectoryOnceWhateverItsPath(t *testing.T) {
 	alias := filepath.Join(link, "projects", "demo")
 	newest := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 	n := &Node{home: home}
-	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{
-		"physical": {cwd: repo, mtime: newest.Add(-2 * time.Hour)},
-		"alias":    {cwd: alias, mtime: newest},
-		"other":    {cwd: other, mtime: newest.Add(-time.Hour)},
+	n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{
+		"physical": metadata.FromTail(transcripttail.QuickMeta{Cwd: repo, Mtime: newest.Add(-2 * time.Hour)}),
+		"alias":    metadata.FromTail(transcripttail.QuickMeta{Cwd: alias, Mtime: newest}),
+		"other":    metadata.FromTail(transcripttail.QuickMeta{Cwd: other, Mtime: newest.Add(-time.Hour)}),
 	})
 	want := []proto.RecentDir{
 		{Path: alias, Name: "demo", LastUsed: newest},
@@ -150,7 +152,7 @@ func TestRecentDirsListsADirectoryOnceWhateverItsPath(t *testing.T) {
 				t.Fatalf("git %v: %v: %s", args, err, out)
 			}
 		}
-		n.transcriptMetaCache.Metas().Put("worktree", quickMeta{cwd: worktree, mtime: newest.Add(-3 * time.Hour)})
+		n.transcriptMetaCache.Metas().Put("worktree", metadata.FromTail(transcripttail.QuickMeta{Cwd: worktree, Mtime: newest.Add(-3 * time.Hour)}))
 		want = append(want, proto.RecentDir{Path: worktree, Name: "demo", LastUsed: newest.Add(-3 * time.Hour)})
 	}
 	if got := n.recentDirs(); !reflect.DeepEqual(got, want) {
@@ -158,7 +160,7 @@ func TestRecentDirsListsADirectoryOnceWhateverItsPath(t *testing.T) {
 	}
 
 	// Used last under its physical path: listed under that one.
-	n.transcriptMetaCache.Metas().Put("physical", quickMeta{cwd: repo, mtime: newest.Add(time.Hour)})
+	n.transcriptMetaCache.Metas().Put("physical", metadata.FromTail(transcripttail.QuickMeta{Cwd: repo, Mtime: newest.Add(time.Hour)}))
 	if got := n.recentDirs(); len(got) == 0 || got[0].Path != repo || !got[0].LastUsed.Equal(newest.Add(time.Hour)) ||
 		slices.ContainsFunc(got, func(d proto.RecentDir) bool { return d.Path == alias }) {
 		t.Fatalf("after a run under the physical path: %+v", got)
@@ -183,8 +185,8 @@ func TestRecentDirsLimitCountsDirectoriesNotPaths(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(data, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.transcriptMetaCache.Metas().Put("data-"+name, quickMeta{cwd: filepath.Join(data, name), mtime: time.Unix(int64(10*i+1), 0)})
-		n.transcriptMetaCache.Metas().Put("link-"+name, quickMeta{cwd: filepath.Join(link, name), mtime: time.Unix(int64(10*i+2), 0)})
+		n.transcriptMetaCache.Metas().Put("data-"+name, metadata.FromTail(transcripttail.QuickMeta{Cwd: filepath.Join(data, name), Mtime: time.Unix(int64(10*i+1), 0)}))
+		n.transcriptMetaCache.Metas().Put("link-"+name, metadata.FromTail(transcripttail.QuickMeta{Cwd: filepath.Join(link, name), Mtime: time.Unix(int64(10*i+2), 0)}))
 	}
 	got := n.recentDirs()
 	if len(got) != 15 {
@@ -213,9 +215,9 @@ func TestDirsRecentOmitsExistingGoSuiteScratch(t *testing.T) {
 	project := t.TempDir()
 	now := time.Now()
 	n := &Node{home: project}
-	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{
-		"test": {cwd: scratch, mtime: now},
-		"real": {cwd: project, mtime: now.Add(-time.Minute)},
+	n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{
+		"test": metadata.FromTail(transcripttail.QuickMeta{Cwd: scratch, Mtime: now}),
+		"real": metadata.FromTail(transcripttail.QuickMeta{Cwd: project, Mtime: now.Add(-time.Minute)}),
 	})
 	dirs, err := filelocal.ListDirs(n.home, project, n.recentDirs())
 	if err != nil {

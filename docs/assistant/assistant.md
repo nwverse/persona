@@ -1992,7 +1992,7 @@ actions. To verify the Web flow, run the mock hub with `MOCK_SKIP_OCCURRENCE=1` 
 
 **Last run** (#10182): the scheduler saves a run's `last_run` before the run starts (a restart in between loses the run rather than repeating it), while `last_status` / `last_error` change only when the run is recorded (sent, failed to start, skipped, its turn failed). The task also stores when the run that outcome is of started (`status_run`: the recorded run's own start, an automatic retry's being the retry's, so a Run now that ended without starting its conversation never lends its time to another run's outcome; a task saved before it has none, which means `last_run`). Every view shows the outcome with that time: the live snapshot's daily tasks, `list_followups`, and `GET /api/v1/assistant/tasks`, which sends it as `last_run` and never sends `status_run`. So a run that is still starting shows the previous run with its own time and outcome, not its own start with the previous outcome: a morning briefing read "last run today 08:45 failed" about the day before's failure while it was starting, and told the owner its run had been recorded as failed. A run lost to a restart leaves the previous run shown until the next one; nothing marks a run as running. Recording an outcome makes the next message take a new live snapshot.
 
-**Tasks it hands out** (#8045): a round's `task_plan` follows the plan rules ([unified-entry.md](unified-entry.md) "Plans"), and `user_requested` counts for nothing in it. A writable task waits on its card unless the owner let this scheduled task start its kind, on the card of one of its own rounds: the task's `start_grant`, shown with Remove on its page and dropped when the task changes. A task with a grant runs each round in a new conversation without the live snapshot, and a round that reads anything from outside (mail, Inbox, web pages, a shell) keeps the card; a task given facts, the report or a state note never offers a grant ([unified-entry.md](unified-entry.md) "A scheduled task's own start grant").
+**Tasks it hands out**: a round's `task_plan` follows the plan rules ([unified-entry.md](unified-entry.md) "Plans"), and `user_requested` counts for nothing in it. An owner-subscribed schedule's own clean run round starts its writable tasks without an extra card; a round that reads outside content (mail, Inbox, web pages, a shell, relayed messages), a source-conversation or non-owner task, or an ended round keeps the card ([unified-entry.md](unified-entry.md) "A scheduled task's own trusted round").
 
 **Wait for main-chat setup** (#4253, `assistant/schedule/ready_gate.go`, design `docs/assistant/onboarding.md` 4.4): due runs check readiness without probing / tokens; if a required step (computer, Claude Code, model) is blocked, skip with "Computer or model not connected yet; skipped", no push / retry. Check only what's needed: follow-ups to another computer don't await assistant computer; tasks using another launcher don't await main-chat Claude / model. "Run now" isn't blocked (user must see actual errors), nor one-shot tasks (reminders, assistant follow-ups): they disable on due, so skipping loses them; send normally, push failures, retry once. If a user-action setup step (no computer, not logged in, invalid key…) causes a skip, store `routines_waiting` in `assistant.readiness` (not sleeping / offline computers; wakeup isn't news), clear before the first full-ready run (`mode: full`), and add a main-chat activity `notice`. Default morning briefing stays enabled.
 
@@ -2239,11 +2239,17 @@ Push says whether a run reaches the phone; `inbox` says whether it leaves a row 
 `null`, non-string, unknown values return 400. `schedule_routine` / `schedule_followup` accept optional `push` (`every` / `asked`) and `POST /api/v1/assistant/tasks` accepts optional `push` (`""` / `"asked"`); omission defaults new recurring tasks (`daily`, `interval`, `cron`) to `"asked"`, defaults new one-shot follow-ups to every run (`""`), and preserves existing values (including stored tasks with no `push` field, which keep every-run push). `schedule_routine` with `id` / `push` can change only this field on any task. Web, iOS / Mac, Android editors include the switch (#2570, #2676: shown with hub `task_push` or an already-asked task; "Only when it notifies" hides "Continue original chat", list marks "Push only on notification"; tasks without prior `push` omit it on save for old hubs).
 
 `schedule_routine` with `push: "every"` also lets the routine's own briefing through low-distraction mode (its notice grant,
-`ScheduledBriefingAllowed` in `assistant/schedule/schedule_grant.go`; an edit that changes what the grant was given under drops it).
+`ScheduledBriefingAllowed` in `assistant/schedule/schedule_rounds.go`;
 When the owner asked for that change in this turn (`user_requested: true` on a verified owner turn via `VerifiedOwnerTurn`),
 the grant is recorded with no card. Otherwise (the model's own idea, a scheduled run, an unverified turn) a phone card
 asks first, and a denial changes nothing. Recurring schedule creates, edits, and promotions themselves require no
 recurring-task approval card (pre-run `run_if` shell commands still require `ApproveRoutineCheck`).
+
+After upgrading, schedules created or edited before the owner-trust fingerprint existed keep waiting for the owner's
+Start on writable plans until the owner saves the task's definition from their own signed-in device (or a verified clean
+owner turn changes the prompt or run location). Other credentials may edit a task but never confirm it. The old per-kind StartGrant list is no longer read; its stored JSON is ignored. This is
+intentional: the new fingerprint attests the prompt and run location, while the whole-conversation external-content
+check still decides whether a round is clean.
 
 Each task can separately set **launcher (model), permission mode, effort** (empty = assistant default, unchanged), editable only in the App, not assistant tools
 (no self-escalation). `bypassPermissions` requires startup `--permission-mode` (control requests can't switch): node doesn't use a spare on new startup,
@@ -2983,7 +2989,7 @@ manager that connects the computer holds it and sends it once the computer is ba
 
 Starting a new Agent (`POST /api/v1/sessions`, without `resume_session_id`) on a paired computer that is offline
 follows the same durable-hold model in `held_operations` (`kind = "start"`, `session_id = ""`,
-`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/start_op.go`):
+`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/sessionexec/startflow/start_op.go`):
 
 - **Held after validation.** When a person's full device declaring `agent_start_hold` (`client_hello` or
   `X-Persona-Features`) sends `POST /api/v1/sessions` with a UUID `X-Persona-Op-Id` targeting a trusted, paired

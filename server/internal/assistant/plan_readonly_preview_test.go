@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func seedReadonlyOverlapTodo(t *testing.T, s *Service, id, title string, done bool) Todo {
+func seedReadonlyOverlapTodo(t *testing.T, s *Service, id, title string, done bool) todobook.Todo {
 	t.Helper()
 	todo, err := s.createTaskTodoAs(t.Context(), id, title, "Read-only investigation", "conv1", "", "", "", "", "")
 	if err != nil {
@@ -35,15 +35,12 @@ func seedReadonlyOverlapTodo(t *testing.T, s *Service, id, title string, done bo
 	s.tasks.stageBook.Store(nil)
 	if done {
 		at := time.Now().UTC()
-		s.todos.mu.Lock()
-		cur := s.todos.todos[id]
-		cur.DoneAt = &at
-		s.todos.mu.Unlock()
+		setTodoDoneAt(s, id, at, "")
 		s.fakeHubForOverlapTest(t).setSessions("box", proto.Session{
 			SessionID: "sess-" + id, MachineID: "box", Status: proto.StatusDone, State: proto.StateIdle,
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true, StopCause: proto.StopTaskCompleted},
 		})
-		todo, _ = s.todoNow(id)
+		todo = todoNow(s, id)
 	}
 	return todo
 }
@@ -129,10 +126,11 @@ func TestPlanReadonlyPreviewPreservesClosedAndParkedSeparation(t *testing.T) {
 	t.Run("parked with ordinary reason remains clear", func(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
 		existing := seedReadonlyOverlapTodo(t, s, "todo_ro_parked", "Investigate flaky test", false)
-		s.todos.mu.Lock()
-		s.todos.todos[existing.ID].Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked}}}
-		s.todos.mu.Unlock()
-		existing, _ = s.todoNow(existing.ID)
+		_, _, err := seedSupervisionValue(t.Context(), s, existing.ID, todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		existing = todoNow(s, existing.ID)
 		task := PlanTask{Title: "Fix flaky test", Readonly: false,
 			DistinctFrom: []briefs.TaskDistinctFrom{{TodoID: existing.ID, Reason: "Separate fix from parked investigation"}}}
 		p := readonlyPreviewPlan("plan_ro_parked", task)

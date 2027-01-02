@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
@@ -512,10 +515,8 @@ func TestReceiptRecheckNewGenerationSupersedesPending(t *testing.T) {
 	now := time.Now()
 	first, f, st, _ := newReceiptWaitFixture(t, now.Add(-2*time.Second))
 	id := onlyTodo(first).ID
-	first.todos.mu.Lock()
 	reopened := now
-	first.todos.todos[id].ReopenedAt = &reopened
-	first.todos.mu.Unlock()
+	bookEditRow(first, id, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 	newer := first.newReceiptRecheck(context.Background(), "box", "s1", now.Add(-time.Second))
 	selected, arm, err := first.schedule().PersistReceiptRecheck(context.Background(), newer)
 	if err != nil || !arm {
@@ -541,10 +542,8 @@ func TestReceiptRecheckNewGenerationReplacesLocalTimer(t *testing.T) {
 	first.running.Store(&ctx)
 	first.taskTurnEndedAfter(ctx, "box", "s1", oldAt)
 	id := onlyTodo(first).ID
-	first.todos.mu.Lock()
 	reopened := time.Now()
-	first.todos.todos[id].ReopenedAt = &reopened
-	first.todos.mu.Unlock()
+	bookEditRow(first, id, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 	first.taskTurnEndedAfter(ctx, "box", "s1", oldAt.Add(150*time.Millisecond))
 	waitFor(t, "the new generation's local recheck timer", func() bool {
 		return strings.Count(feedKinds(first, "conv1"), "receipt") == 1
@@ -899,31 +898,31 @@ func TestRestoredReceiptRecheckRejectsStaleBinding(t *testing.T) {
 	}{
 		{name: "closed", change: func(s *Service, id string) {
 			now := time.Now()
-			s.todos.todos[id].DoneAt = &now
+			bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt = &now })
 		}},
 		{name: "deleted", change: func(s *Service, id string) {
-			delete(s.todos.todos, id)
-			for ref, todoID := range s.todos.activeBySession {
+			bookDeleteRow(s, id)
+			for ref, todoID := range todoActiveForTest(s) {
 				if todoID == id {
-					delete(s.todos.activeBySession, ref)
+					bookDeleteActiveKeyForTest(s, ref)
 				}
 			}
 		}},
 		{name: "reopened", change: func(s *Service, id string) {
 			now := time.Now()
-			s.todos.todos[id].ReopenedAt = &now
+			bookEditRow(s, id, func(t *todobook.Todo) { t.ReopenedAt = &now })
 		}},
 		{name: "relinked", change: func(s *Service, id string) {
-			for i := range s.todos.todos[id].Agents {
-				s.todos.todos[id].Agents[i].LinkedAt = s.todos.todos[id].Agents[i].LinkedAt.Add(time.Minute)
-			}
+			bookEditFull(s, id, func(t *todobook.Todo) {
+				for i := range t.Agents {
+					t.Agents[i].LinkedAt = t.Agents[i].LinkedAt.Add(time.Minute)
+				}
+			})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first, f, st, w := newReceiptWaitFixture(t, time.Now().Add(-time.Second))
-			first.todos.mu.Lock()
 			tc.change(first, w.Receipt.TodoID)
-			first.todos.mu.Unlock()
 			second := newServiceOn(t, f, st)
 			copyReceiptFixtureTasks(first, second)
 			second.schedule().RestoreDelayedWaits(context.Background())

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +48,7 @@ func (s *Service) agyReaderSpace(ctx context.Context, machine, recipient string)
 	return runSpace(row), true
 }
 
-func (s *Service) agyUnlinkedDetail(ctx context.Context, t Todo, panes []supervisequeue.UnlinkedPane, machine, recipient string) string {
+func (s *Service) agyUnlinkedDetail(ctx context.Context, t todobook.Todo, panes []supervisequeue.UnlinkedPane, machine, recipient string) string {
 	lang := s.lang(ctx)
 	shortReason := i18n.T(lang, checkReasonAgyUnlinked)
 	space, ok := s.agyReaderSpace(ctx, machine, recipient)
@@ -80,7 +81,7 @@ func (s *Service) agyUnlinkedDetail(ctx context.Context, t Todo, panes []supervi
 			pane.HiddenByDirectory() || pane.IsDeleted() || pane.Archived || runSpace(pane) != space {
 			continue
 		}
-		linkCwd, linked, held := s.todos.paneClaims(t.ID, [2]string{ref.MachineID, ref.SessionID}, ref.LinkedAt)
+		linkCwd, linked, held := s.book().PaneClaims(t.ID, [2]string{ref.MachineID, ref.SessionID}, ref.LinkedAt)
 		if !linked {
 			continue
 		}

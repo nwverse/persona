@@ -372,3 +372,28 @@ func TestTaskInputSourceMarksOnlyWhatSaysNothingOfItself(t *testing.T) {
 		}
 	}
 }
+
+// An owner message may carry a leading system block (quote/workspace/channel) before a pasted A2A
+// header. The raw-prefix A2A check must still mark it author=user so cleaning and provenance do
+// not classify the genuine owner turn as automated (ma-review #52711 P2-1).
+func TestProtectUserMessageA2AAfterLeadingBlocks(t *testing.T) {
+	blocks := map[string]string{
+		"quote":     `<persona-context kind="quote" title="Quoted">quote text</persona-context>`,
+		"workspace": `<persona-context kind="workspace" machine="box" cwd="/work/project">workspace</persona-context>`,
+		"channel":   `<persona-context kind="context" title="Lark bot">channel note</persona-context>`,
+	}
+	const header = "A2A task-42 answer\nPlease explain alpha-gateway."
+	for name, block := range blocks {
+		raw := block + "\n" + header
+		protected := ProtectUserMessage(raw)
+		if !UserAuthoredContext(protected) {
+			t.Fatalf("%s: leading block + A2A header was not marked author=user:\n%s", name, protected)
+		}
+		if again := ProtectUserMessage(protected); again != protected {
+			t.Fatalf("%s: protected message was wrapped twice", name)
+		}
+		if cleaned := compat.StripSystemEnvelope(protected); !strings.Contains(cleaned, "alpha-gateway") {
+			t.Fatalf("%s: owner question dropped after cleaning: %q", name, cleaned)
+		}
+	}
+}

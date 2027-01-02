@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -46,7 +48,7 @@ func (n *Node) prepareHerdrCoreProgram(ctx context.Context, launch host.Launcher
 	if _, ok := launch.(*herdr.CoreHost); !ok {
 		return ctx, nil
 	}
-	if adoptedPane(ctx) != nil || keptClaimOf(ctx) != nil {
+	if adoptedPane(ctx) != nil || startflow.ClaimOf(ctx) != nil {
 		return ctx, errors.New("native Herdr App starts require a new terminal; start or resume in a new tab")
 	}
 	ps, err := windowsPowerShell()

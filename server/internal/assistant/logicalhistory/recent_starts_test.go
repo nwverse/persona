@@ -3,6 +3,8 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -11,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
 )
 
 type recentStartStubDevices struct {

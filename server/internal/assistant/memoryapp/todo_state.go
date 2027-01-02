@@ -266,7 +266,7 @@ func UnifiedRecall(
 	if queryAllowed != nil && !queryAllowed(turnQuery, space) {
 		return memrecall.UnifiedRecallOutcome{}
 	}
-	turnScene := scene.WithQuery(turnQuery)
+	turnScene := scene.WithCleanedQuery(turnQuery)
 	in := memrecall.NewUnifiedRecallInput(enabled, wire.MemoryBriefSessionID(session), turnQuery, own).
 		WithProjects(scene.Projects())
 	if check {

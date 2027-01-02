@@ -10,7 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"time"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,7 +35,6 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // assistantHasResumeTranscript also checks the selected Claude profile when discovery misses it.
@@ -72,10 +72,7 @@ func assistantStartupRefusal(err error) error {
 	if errors.As(err, &coded) && coded.Code != "" {
 		return err
 	}
-	var data map[string]any
-	if errors.Is(err, errAssistantOriginUnknown) {
-		data = map[string]any{"reason": assistantwire.ReasonOriginUnavailable}
-	}
+	data := nodeassistant.StartupRefusalData(errors.Is(err, errAssistantOriginUnknown))
 	return host.Mark(sessionexec.Refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
 }
 
@@ -117,7 +114,7 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	if agent == traexAgent {
 		// The main-repo TRAE app-server launch is retired; active TRAE runs on the runtime/remote-driver extension.
 		// Refuse instead of falling through to the Claude spawner, which would start the wrong agent on this id.
-		return nil, unsupportedAgentTypeError(traexAgent)
+		return nil, agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	if _, ok := runnerRuntimes[agent].(codexRunner); ok {
 		return n.spawnAssistantAppServer(agent, id, cwd, launcher, resume, spare, "", options...)
@@ -246,23 +243,17 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		return nil, err
 	}
 	isGuest, isRoom, guestKind, guestTools, _ := n.guests(nil).Resolve(id, cwd)
-	visitor := !isGuest && (execution.Visitor || n.sessionFlags().Visitor(id))
-	router := !isGuest && !visitor && (execution.IsRouter() || n.sessionFlags().Router(id))
-	if visitor && (spare || round.anchor != "") {
-		return nil, nodekit.ErrVisitorWarm
-	}
-	if router && (spare || round.anchor != "") {
-		return nil, sessionexec.Refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
+	visitor, router := nodeassistant.IsolateStart(isGuest, execution.Visitor, n.sessionFlags().Visitor(id),
+		execution.IsRouter(), n.sessionFlags().Router(id))
+	if err := nodeassistant.ValidateWarmIsolation(visitor, router, spare, round.anchor); err != nil {
+		return nil, err
 	}
 	if visitor && proto.IsExternalLauncher(launcher) {
 		n.logf("%s", nodekit.VisitorUnisolatedLog(id, launcher))
 	}
 	if isGuest {
-		if sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil {
-			if isRoom {
-				return nil, assistantguest.ErrRoomRecord // a meeting's room never runs with the assistant's tools
-			}
-			return nil, assistantguest.ErrAgent
+		if err := nodeassistant.ValidateGuestStart(guestKind, guestTools, isRoom); err != nil {
+			return nil, err
 		}
 		if err := n.guestPaths(nil).CheckCwd(isRoom, cwd); err != nil {
 			return nil, err
@@ -415,12 +406,19 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	// procOrigin is resolved above (it also feeds compaction.direct).
 	var mounts assistantwire.AssistantMCPMounts
 	privateMCP := false
-	if execution.TurnResumeToolsDisabled {
+	var wantMode string
+	if !spare && !isolated && !router {
+		wantMode, _ = n.modesOf(id)
+	}
+	startPlan := nodeassistant.NewClaudeStart(visitor, router, isolated, spare,
+		execution.TurnResumeToolsDisabled, wantMode)
+	switch {
+	case startPlan.TurnResumeTools:
 		args = append(args, turnresume.ClaudeToolArgs()...)
-	} else if visitor || router {
+	case startPlan.VisitorTools:
 		args = append(args, n.visitorMCPAndTools(id)...)
-	} else {
-		mounts = n.assistantState.mcpMounts.Get(cwd)
+	default:
+		mounts = n.processes.MCPMounts(cwd)
 		var mcpFlags []string
 		mcpFlags, privateMCP = n.claudeAssistantMCPFlags(id, cwd, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
 		args = append(args, mcpFlags...)
@@ -432,13 +430,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		model = n.launcherConfig().ClaudeModelArg(launcher, n.resumeModel(launcher, cwd, settings, configPath))
 	}
 	// bypassPermissions only takes as a flag at start; the other modes are set with a control request (Process.SyncSettings).
-	var startMode, wantMode string
-	if !spare && !isolated && !router {
-		if wantMode, _ = n.modesOf(id); wantMode == proto.ModeBypass {
-			startMode = wantMode
-		}
-	}
-	args = append(args, nodeassistant.ClaudeStartArgs(model, startMode, resume, id, round.anchor)...)
+	args = append(args, nodeassistant.ClaudeStartArgs(model, startPlan.StartMode, resume, id, round.anchor)...)
 	// Tool search by where the requests go (toolSearchFor, #10365): personad mcp marks the Persona tools used all the
 	// time alwaysLoad, the rest and other MCP servers' tools wait behind ToolSearch (#5838, #7317). On Anthropic's own
 	// API, ENABLE_TOOL_SEARCH=true lifts Claude Code's hold-off for a conversation that ran without ToolSearch (one from
@@ -557,31 +549,23 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	cmd.SysProcAttr = osproc.GroupAttr() // so stop() can kill the whole group
 	msysCmdLine(cmd)
 	processExecution := execution
-	processExecution.StartupContext = nil // a live or resident process must never keep the completed RPC's context
-	processExecution.Visitor = visitor
-	if router {
-		processExecution.SessionProfile = assistantwire.SessionProfileRouter
-	}
-	procKey := n.processKey(launcher, processExecution)
-	if visitor || router {
-		procKey = "" // visitor and router sessions never enter shared process reuse keys
-	}
+	startPlan.PrepareExecution(execution.Execution)
+	processExecution.Execution = startPlan.Execution
+	procKey := startPlan.ReuseKey(n.processKey(launcher, processExecution))
 	// Effort is deliberately unconfirmed here: --effort cannot express auto and
 	// launcher environment/policy can override a flag. SyncSettings must
 	// receive its ACK before the user's first input, just as for live changes.
-	mode, effort := startMode, ""
-	if wantTUI {
-		mode, effort = tuiMode, tuiEffort // its start flags: nothing to set by control request (Process.SyncSettings)
-	}
-	effects := assistantClaudeStart{n: n, spare: spare, isolated: isolated, router: router, main: execution.IsMain, inbox: execution.Origin == originInbox}
+	startPlan.CommandModes(wantTUI, tuiMode, tuiEffort)
+	mode, effort := startPlan.Mode, startPlan.Effort
+	effects := assistantClaudeStart{n: n, isolated: isolated, router: router, main: execution.IsMain, inbox: execution.Origin == originInbox}
 	if proto.IsExternalLauncher(launcher) {
 		// Its own runtime (external:<adapter id>), handed over with its adapter's target.
-		if effects.external, err = n.hostExternal(startCtx, runner, id, launcher); err != nil {
+		if effects.external, err = startflow.HostExternal(startCtx, n.external, runner, id, launcher); err != nil {
 			return nil, externalAdapterError(startCtx, err)
 		}
 	}
 	launch := nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd,
-		Mode: mode, Effort: effort, CanBypass: startMode == proto.ModeBypass, FixedEffort: fixedEffort,
+		Mode: mode, Effort: effort, CanBypass: startPlan.StartMode == proto.ModeBypass, FixedEffort: fixedEffort,
 		Fingerprint: n.executionFingerprint(launcher, processExecution), ProcKey: procKey, CatalogDigest: catalog, MCPRevision: mounts.Revision,
 		NoAskSkills: noAskSkills, NoAsk: noAsk, WritePolicy: writePolicy,
 		Categories: categories.Value, CategoriesKnown: categories.Known, CategoriesFile: categoriesFile,
@@ -597,9 +581,9 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		if !resume {
 			dir, note = n.localFirstTurnOf(startCtx, launcher, configDir)
 		}
-		launch.AsksLocal(localAnswerWait, dir, note)
+		launch.AsksLocal(dir, note)
 	}
-	p, err := n.startPrepared(startCtx, id, cwd, launcher, launch)
+	p, err := n.seat().StartPrepared(startCtx, id, cwd, launcher, spare, launch)
 	started, startedCacheProxy = p != nil, p != nil
 	if err == nil {
 		return p, nil
@@ -610,57 +594,34 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	return nil, err
 }
 
-// startPrepared has the owner run a prepared start of conversation id, "" for one its CLI is still to name. The process
-// comes with an error too when it ran and the start failed all the same.
-func (n *Node) startPrepared(ctx context.Context, id, cwd, launcher string, launch *nodeassistant.Launch) (*nodeassistant.Process, error) {
-	target, _, err := n.resolveAssistant(ctx, id, nodeassistant.Input{})
-	if err != nil {
-		return nil, err
-	}
-	plan := agentexec.LaunchPlan{LaunchRequest: agentexec.LaunchRequest{Purpose: agentexec.HostedAssistant, Launcher: proto.Launcher{Name: launcher}}}
-	was := target.Ref()
-	_, err = target.Start(ctx, plan, agentexec.StartParams{SessionID: wireids.SessionID(id), Dir: cwd}, launch)
-	if err != nil && target.Ref() == was {
-		if !proto.IsExternalLauncher(launcher) { // with why the runner could not start the child (noderunner Launch)
-			err = fmt.Errorf("start %s: %w", launcher, err)
-		}
-		return nil, err
-	}
-	return target.Ref().Process(), err
-}
-
 // assistantClaudeStart is what a start of Claude Code changes on n outside its process.
 type assistantClaudeStart struct {
-	n                                    *Node
-	spare, isolated, router, main, inbox bool
-	external                             *externalHosting // nil for no external adapter
+	n                             *Node
+	isolated, router, main, inbox bool
+	external                      *startflow.ExternalHosting // nil for no external adapter
 }
 
 func (s assistantClaudeStart) Launched(id string, r *nodeassistant.Runner) {
 	if s.external != nil {
-		s.external.launched(id, r)
+		s.external.Launched(id, r)
 	}
 }
 
 func (s assistantClaudeStart) Installed(p *nodeassistant.Process) {
-	n, id, launcher := s.n, p.ID(), p.StartedWith().Launcher
+	n, launcher := s.n, p.StartedWith().Launcher
 	if !p.StartedWith().Visitor && !s.router {
-		p.KeepsWarm(n.cacheWarmPool(), n.executionFingerprint(launcher, modelExecution{}))
-	}
-	n.seat().Connects(p)
-	p.Lives()
-	if s.spare {
-		return
-	}
-	n.publishSession(p)
-	if !s.isolated { // so a node started afresh still knows a protected main one (write_boundary_starts.go)
-		n.recordWriteBoundaryStart(id, s.main, s.inbox, p.StartedWith().WritePolicy)
+		p.KeepsWarm(n.processes.WarmPool(), n.executionFingerprint(launcher, modelExecution{}))
 	}
 }
 
 // Claude Code opens no thread: its conversation has an id before it starts.
 func (assistantClaudeStart) OpenThread(*nodeassistant.Process) error { return nil }
-func (assistantClaudeStart) ThreadOpened(*nodeassistant.Process)     {}
+
+func (s assistantClaudeStart) Published(p *nodeassistant.Process) {
+	if !s.isolated {
+		s.n.recordWriteBoundaryStart(p.ID(), s.main, s.inbox, p.StartedWith().WritePolicy)
+	}
+}
 
 var _ nodeassistant.ProcessEvents = (*Node)(nil)
 
@@ -709,10 +670,6 @@ func (n *Node) fixedAssistantEffort(cwd, configPath, settings string, c assistan
 // program or script, which only a start can tell about. So a conversation on one is checked twice: the program answers
 // the initialize request before the first message goes in, and a new conversation's first turn leaves its record in
 // the configuration directory the node chose.
-
-// localAnswerWait is how long a local launcher's program has to answer initialize: its script runs first (sourced
-// files, version managers), so longer than an external adapter's.
-var localAnswerWait = 30 * time.Second
 
 // localFirstTurnOf is the check for a new conversation of launcher whose process was given configDir ("" for Claude
 // Code's default): the directory this conversation was started in, whatever the launcher is registered with.

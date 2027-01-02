@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -75,8 +76,7 @@ func TestWorkflowProgress(t *testing.T) {
 
 	started := time.Now().Add(-10 * time.Minute)
 	runs := []proto.Workflow{{TaskID: "w1", RunID: "wf_r1", Status: proto.WorkflowRunning, Running: true, StartedAt: started}}
-	m := quickMeta{wf: runs, wfScript: map[string]string{"wf_r1": script},
-		bg: []proto.BackgroundTask{{ID: "w1", Kind: "workflow", RunID: "wf_r1"}, {ID: "b1", Kind: "shell"}, {ID: "x", Kind: "agent"}}}
+	m := metadata.Meta{}.WithWorkflows(runs).WithScripts(map[string]string{"wf_r1": script}).WithBackground([]proto.BackgroundTask{{ID: "w1", Kind: "workflow", RunID: "wf_r1"}, {ID: "b1", Kind: "shell"}, {ID: "x", Kind: "agent"}})
 	s := proto.Session{SessionID: parent}
 	n.setBackground(&s, m)
 	if len(s.Workflows) != 1 {
@@ -98,10 +98,10 @@ func TestWorkflowProgress(t *testing.T) {
 		t.Fatalf("background: %+v", s.Background)
 	}
 	// A workflow agent reads like a subagent.
-	if f, err := n.subagentFile(parent + "@a2"); err != nil || !strings.HasSuffix(f.Path, filepath.Join("wf_r1", "agent-a2.jsonl")) {
+	if f, err := n.SubagentFile(parent + "@a2"); err != nil || !strings.HasSuffix(f.Path, filepath.Join("wf_r1", "agent-a2.jsonl")) {
 		t.Fatalf("agent file: %v %v", f, err)
 	}
-	if _, err := n.subagentFile(parent + "@a*"); err == nil {
+	if _, err := n.SubagentFile(parent + "@a*"); err == nil {
 		t.Fatal("a glob in the id found a file")
 	}
 }
@@ -119,7 +119,7 @@ func TestWorkflowEnded(t *testing.T) {
 	// The state file says it ended even though the transcript has no notification yet.
 	runs := []proto.Workflow{{TaskID: "wk", RunID: "wf_k", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-time.Hour)}}
 	s := proto.Session{SessionID: parent}
-	n.setBackground(&s, quickMeta{wf: runs, bg: []proto.BackgroundTask{{ID: "wk", Kind: "workflow"}}})
+	n.setBackground(&s, metadata.Meta{}.WithWorkflows(runs).WithBackground([]proto.BackgroundTask{{ID: "wk", Kind: "workflow"}}))
 	if len(s.Background) != 0 {
 		t.Fatalf("an ended run is still background: %+v", s.Background)
 	}
@@ -134,7 +134,7 @@ func TestWorkflowEnded(t *testing.T) {
 
 	// The transcript's word wins: a notification seen means completed.
 	runs[0].Status, runs[0].Running, runs[0].EndedAt = proto.WorkflowCompleted, false, time.Now()
-	n.setBackground(&s, quickMeta{wf: runs})
+	n.setBackground(&s, metadata.Meta{}.WithWorkflows(runs))
 	if w := s.Workflows[0]; w.Running || w.Status != proto.WorkflowCompleted || w.Error != "" {
 		t.Fatalf("notified: %+v", w)
 	}
@@ -145,14 +145,14 @@ func TestWorkflowStalled(t *testing.T) {
 	writeRun(t, sess, "wf_s", `{"type":"started","agentId":"s1","label":"a","phase":"P"}`+"\n", map[string]string{"s1": "…"}, 2*time.Hour)
 	runs := []proto.Workflow{{TaskID: "ws", RunID: "wf_s", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-3 * time.Hour)}}
 	s := proto.Session{SessionID: parent}
-	n.setBackground(&s, quickMeta{wf: runs, bg: []proto.BackgroundTask{{ID: "ws", Kind: "workflow"}}})
+	n.setBackground(&s, metadata.Meta{}.WithWorkflows(runs).WithBackground([]proto.BackgroundTask{{ID: "ws", Kind: "workflow"}}))
 	if w := s.Workflows[0]; w.Running || w.Status != proto.WorkflowStalled || len(s.Background) != 0 {
 		t.Fatalf("stalled: %+v %+v", w, s.Background)
 	}
 	// Ended more than a day ago: not listed.
 	runs[0].Status, runs[0].Running, runs[0].EndedAt = proto.WorkflowCompleted, false, time.Now().Add(-25*time.Hour)
 	writeRun(t, sess, "wf_s", "", nil, 25*time.Hour)
-	n.setBackground(&s, quickMeta{wf: runs})
+	n.setBackground(&s, metadata.Meta{}.WithWorkflows(runs))
 	if len(s.Workflows) != 0 {
 		t.Fatalf("old run listed: %+v", s.Workflows)
 	}
@@ -173,7 +173,7 @@ func TestWorkflowFromTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(tp)
-	m := n.meta(tp, st)
+	m := n.metadata().Read(tp, st)
 	s := proto.Session{SessionID: parent}
 	n.setBackground(&s, m)
 	if len(s.Background) != 1 || s.Background[0].Kind != "workflow" || len(s.Workflows) != 1 || !s.Workflows[0].Running ||
@@ -217,11 +217,11 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 			}
 			list := func(n *Node) proto.Session {
 				n.mu.Lock()
-				n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{}) // read again now, not after metaMinInterval
+				n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{}) // read again now, not after metaMinInterval
 				n.mu.Unlock()
 				st, _ := os.Stat(tp)
 				s := proto.Session{SessionID: parent}
-				n.setBackground(&s, n.meta(tp, st))
+				n.setBackground(&s, n.metadata().Read(tp, st))
 				return s
 			}
 			s := list(n)
@@ -247,8 +247,8 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 			}
 
 			// A node that starts after the run ended reads the whole transcript, in the background when it is big.
-			defer func(v int64) { bgSyncLimit = v }(bgSyncLimit)
-			bgSyncLimit = 1 << 10
+			defer func(v int64) { metadata.SyncLimit = v }(metadata.SyncLimit)
+			metadata.SyncLimit = 1 << 10
 			fresh := &Node{home: n.home}
 			fresh.localTranscripts.Paths().Replace(n.localTranscripts.Paths().Snapshot(), nil)
 			deadline := time.Now().Add(5 * time.Second)

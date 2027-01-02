@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -258,10 +259,8 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		s, _, _, todoPR := prForwardHub(t, directVis)
 		now := time.Now()
 		doneAt := now.Add(-time.Minute)
-		doneTodo := Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
-		s.todos.mu.Lock()
-		s.todos.todos[doneTodo.ID] = &doneTodo
-		s.todos.mu.Unlock()
+		doneTodo := todobook.Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
+		putTodo(s, doneTodo)
 
 		// Unquarantined excluded DM mentioning an open todo's PR URL.
 		dmUnquarantined := &record.InboxItem{

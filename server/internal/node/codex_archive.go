@@ -5,15 +5,15 @@ import (
 	"errors"
 	"os"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
-func resolveCodexRolloutPath(path string, pass *listFS) (string, error) {
-	return nodekit.ResolveCodexRolloutPath(localpath.StripWinExtendedPath(path), pass.pathPresence)
+func resolveCodexRolloutPath(path string, pass *sessionlist.Files) (string, error) {
+	return nodekit.ResolveCodexRolloutPath(localpath.StripWinExtendedPath(path), pass.PathPresence)
 }
 
 // The registry remembers routing identities, not whether a conversation is still
@@ -62,8 +62,8 @@ func (n *Node) listedCodexSource(id string, src codexdaemon.Source, pass *codexR
 	return src, app
 }
 
-func codexPathArchived(home, path string, pass *listFS) bool {
-	return nodekit.CodexPathArchived(home, path, pass.stat, pass.realPath)
+func codexPathArchived(home, path string, pass *sessionlist.Files) bool {
+	return nodekit.CodexPathArchived(home, path, pass.Stat, pass.RealPath)
 }
 
 // codexSourceArchived reports whether Codex has archived src (rollout moved to archived_sessions,
@@ -72,7 +72,7 @@ func (n *Node) codexSourceArchived(id string, src codexdaemon.Source, pass *code
 	files := pass.rolloutFacts().files()
 	if codexPathArchived(src.Home(), src.Path(), files) {
 		if pass != nil {
-			pass.questionArchives.Rollout(id, src.Path(), files.stat)
+			pass.questionArchives.Rollout(id, src.Path(), files.Stat)
 		}
 		return true
 	}

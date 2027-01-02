@@ -33,7 +33,7 @@ func TestLaterTodoTitleWaitsForACLIOnALauncher(t *testing.T) {
 		t.Fatalf("on a launcher: %s; want 50s", got)
 	}
 	s.nameTodoLater(ctx, "no-such-todo", "from", "fix the login crash on the phone")
-	s.todos.titling.Wait()
+	s.tasks.titling.Wait()
 	if s.todoTitleFromModel(ctx, "fix the login crash") == "" {
 		t.Fatal("no title where a caller waits")
 	}

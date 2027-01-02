@@ -116,7 +116,7 @@ func withdrawNode(t *testing.T, sim *withdrawSim, lines []string) (*Node, string
 
 func (n *Node) isWithdrawn(t *testing.T, line string) bool {
 	t.Helper()
-	f, err := n.file(withdrawID)
+	f, err := n.files().Open(withdrawID)
 	if err != nil {
 		t.Fatal(err)
 	}

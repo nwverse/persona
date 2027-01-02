@@ -1882,7 +1882,7 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
 on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-apk` lane's tasks and its tests in the parallel `build-guards` lane, the `test-modules` lane runs
-the `:module:*` tests, the `core-alone-test-shots`, `core-alone-test-core`, and `core-alone-lint` lanes run the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-edition-core-only` and `hub-edition-full` lanes run the real-hub client checks in parallel.
+the `:module:*` tests, the `core-alone-test-shots`, `core-alone-test-core-1`, `core-alone-test-core-2`, and `core-alone-lint` lanes run the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-edition-core-only` and `hub-edition-full` lanes run the real-hub client checks in parallel.
 
 **Adding a module:**
 
@@ -2520,7 +2520,7 @@ The and-inbox batch of #2919; iOS is the reference throughout.
 - **Tests**: `ParityInboxTest` (one each in `feature:inbox`, `feature:settings`), `ParityInboxTransportTest` in `core:hub` (MockWebServer path and request-body checks); screenshots `ParityInboxShotsTest` (both modules) and `MarkAllReadShotsTest`, three styles × light / dark, PNGs in each module's `build/parity-shots/`.
 - **Topic groups** (G134, #576, iOS `LarkTopicCard`): a chat the inbox row marks `is_topic`, or whose page the hub answers with `topic: true`, is read as its topics (`InboxAssistantTransport.topics`, `…/messages?topic=1`, backward paging only). Each topic is its own card (`LarkTopicCard.kt`): avatar, name (Bot tag), day and time, the topic folded past 320 dp behind Expand / Collapse, the newest two replies under "View N earlier replies" (read from its thread a moment after the card is drawn, again when its reply count changes; "Couldn't load replies" with Retry), reactions, React and Reply; a tap or Reply opens the thread sheet, a long press the chat's menu. System lines stay lines and my messages still on their way stay bubbles. A recalled reply is left out of the preview. Tests `LarkTopicCardTest`, `LarkConversationTest.aTopicGroupIsReadAsItsTopics`, shots `LarkTopicCardShotsTest` (`build/lark-topic-shots/`); mock `MOCK_LARK_TOPIC=1` (版本发布).
 - **Group @mentions** (G122, #576, iOS `LarkMentions`): typing @ in a known group or topic composer's reply box opens the existing `JRow` / `JAvatar` people-picker pattern (also in a group's thread sheet), reading `GET /api/v1/lark/conversations/{feed}/members?q=<typed>&limit=30` after the same 250 ms debounce as document comments. **Everyone** (`user_id: "all"`) comes first when it matches, then up to five members; a pick replaces the query with `@name `. Direct chats do not query or open the picker. Editing prunes picked recipients whose literal `@name` is gone (longest names first, duplicates by user id), and restoring characters cannot resurrect them. `ReplyDraft`, `ReplyRequest` and `InboxStoredDraft` retain the ordered mentions through draft/outbox JSON and legacy thread-pending recovery, so initial sends and retries are identical; the normal message and thread-reply transports add `mentions` only when non-empty, keeping their existing routes and other fields. Tests `LarkMentionsTest`, `LarkMentionComposerTest`, `LarkMentionReplyStateTest`, `LarkMentionTransportTest`, `InboxReplyMentionsJournalTest`, `InboxStoredDraftMentionsTest`; captures `LarkMentionPickerShotsTest` (three styles × light / dark, `build/lark-mention-shots/`).
-- **Not done**: sending Lark images / files (G121) still requires the attachment outbox and upload routes; it is not part of the mention change.
+- **Pictures and files** (G121, `LarkAttachmentComposer.kt`, `LarkAttachments.kt`): **+** in the chat and thread composers stages up to four photos or files, then uploads them in order. A still picture is sent as a JPEG, at most 2560 px on its long edge and 7.5 MiB. Files, including GIF, SVG, icon and vendor-format pictures and any picture the phone cannot decode, keep their bytes, up to 100 MiB each; what fails stays in the tray. Only the native Lark account can send them: with another sender chosen (`OutboundSenderRules.isAlternateMessagingSender`), Send is off while anything is attached. A hub that lists its features without `lark_attachments` is reported as needing an update; a thread reply also needs `lark_attachment_reply`. Staged files last only as long as the composer: they are not in the saved draft or the outbox.
 
 ## Collaboration groups (#27518)
 
@@ -3693,19 +3693,32 @@ Agent chat ⋯ Files / Git · N opens session-directory files/Git (`feature/file
 - Shots `PORT=<port> MOCK_FILES=1 MOCK_TIME_OFFSET=+08:00 python3 scripts/mock/mock_hub.py`, adb reverse/debug.mockAddress, debug.openSession macbook/a1f3c2d4-0000-4000-8000-000000000001 cwd `/Users/me/code/weather`, ⋯ Files, debug.style/theme. uiautomator XML parse, not regex since attribute may contain>.
 - Verified 2026-11-02 API 35 mock: hidden/root/back/failure/Markdown-source/README local image-link/text-large-PDFshare/PDF/image/code/Git/history/commit/filediff/hashcopy, phone/tablet2pane styles × light / dark screenshot-inspected. initialPath temporary local chat wiring tested file/~ /folder slash-noSlash/missing, all Back chat; entry outside module. No physical/realhub; PDF/long-Markdown performance unmeasured.
 
-## Old main-line additions awaiting the new architecture
+## Remaining gaps from the old single-module App
 
-Features added after `81dc6928` to the old single-module App (PRs from `git log 81dc6928..origin/master --format='%h %s' -- android docs/android/android.md`). Port lanes read81dc6928 and did not include these. Checked against new code 2026-11-03; existing locations listed, missing issues created, remove each item when done.
+Features the old App gained after `81dc6928`, which the port lanes did not include. Rechecked against the code on 2027-01-01 (#4208), without a device run. Remove a gap when it ships. The issue numbers in the two lists below are the previous tracker's, kept as first written; here they belong to unrelated issues.
 
-- To-dos (old#427): **absent**, no Android API/page/grouping →#815 sidebar/list/detail/Agent handoff/grouping/chat association.
-- Mail reading/composing (old#320): **reading exists**, feature/inbox/MailScreen.kt thread N/latest, locked WebView/jsoup MailHtml.kt, downloads, manual read/unread, AI summary/draft/handoff/done. **Missing** compose/new/reply-all/forward/cc-bcc/mailto, remote Show images, open-marks-read, star →#816.
-- Connectors settings (old#320): **absent**, only Phone data; mail add/test/delete/Gmail android.google_oauth_scheme OAuthRedirectActivity/Lark gateway status absent →#817 current iOS grouping, later generic connectors/Microsoft login.
-- Lark chat (old#365): **page exists**, LarkScreen.kt start_position/paging/visible-read/events/cache/@me/quote/recalled-system/topic LARK_THREAD.md/images-files (full-screen/swipe #2981 iOS LarkImageGallery, cards/link covers/topics/forwarded images `LocalLarkImageOpener`)/static cards/send. **Missing** reactions/rich text (plain+links now)/merged-forward/audio/video/stickers (Open in Lark)/card callbacks disabled/contact cards/media disk cache/Lark palette tokens →#818.
-- Moments (old#365): **absent**, InboxItem doesn't parse moment, item cannot open post →#819.
-- Already-read mentions hide @ tags (old#246,#821): **exists**, RealInboxRepository read into InboxRecord, read mention Group chat, unread @me/@everyone; original kind/tier retained matching docs/assistant/inbox.md.
-- Script relocation#505 followed, paths scripts/app/android.sh/scripts/mock/mock_hub.py throughout.
+**In place**, with the page that opens each:
 
-### Agents herdr startup notice (#1916)
+- To-dos (old#427, #815): see [To-dos: iOS parity](#to-dos-ios-parity-3034). `TodosRoute` and `NewTodoRoute` open `TasksKernelCoreListHost`, which shows a notice instead when the hub has no Core tasks.
+- Mail (old#320, #816): the Inbox's pencil button writes a new mail (`InboxScreen.kt`); an open mail has Reply all, Forward, Star, Show images and `mailto:` links, and opening it marks it read (`MailScreen.kt`, `ComposeMail.kt` with Cc and Bcc). With the mail module off, only the stored text shows (`MailStoredScreen`).
+- Connectors (old#320, #817): Settings › Connectors adds, tests and deletes mail accounts, signs in to Google and Microsoft, and shows the Lark gateway's status (`ConnectorsScreens.kt`, `OutlookSignIn.kt`, `OAuthRedirectActivity.kt`).
+- Moments (old#365, #819): an Inbox item with a post opens it with its comments (`inboxItemPage` → `LarkMomentRoute` → `LarkMomentsScreen`).
+- Mentions (old#246, #821): a read mention shows as Group chat, an unread one as @me or @all (`kindLabel` in `InboxScreen.kt`).
+- Lark chat (old#365, #818): adding and removing reactions, code blocks, card buttons that open a link or call back, and the full-screen picture viewer with swiping (#2981) (`LarkScreen.kt`, `LarkReactions.kt`, `LarkCardView.kt`, `LarkImages.kt`).
+- Script paths (#505): `scripts/app/android.sh` and `scripts/mock/mock_hub.py`.
+
+**Still missing in Lark chat** (#818; message kinds are mapped in `LarkMessageMapping.kt`):
+
+- Voice messages: `LarkVoiceView` only animates progress; it never reads or plays the audio.
+- Videos: `LarkVideoPlayerDialog` gives `VideoView` the hub's relative media path, without the hub address or the pairing's credentials, so the video cannot load.
+- Stickers: `LarkStickerView` gives Coil an `AuthenticatedLarkImage`, which no registered fetcher reads, so the picture does not load.
+- Rich text: links, @mentions, inline code and emoji are styled (`LarkRichInlineText`). Headings, lists and quotes are not: the mapping drops `metadata.blocks`, and only tests use the block tree behind `LarkRichBlockView`.
+- Merged forwards, contact and group cards, meetings and votes: the gateway sends them as a `card` with `metadata.variant`, which the mapping ignores, so they show only a title and plain text. `LarkForwardedSheet` opens only for `merge_forward` / `forward` parts, and shows their messages as text.
+- Other unmapped kinds, such as `docs` and `table`: a line with **Open in Lark**.
+- Pictures are cached in memory only, not on disk.
+- Cards use the App's own colors; there are no Lark palette tokens.
+
+## Agents herdr startup notice (#1916)
 
 Visible Agents queries online classic herdr/herdr-both `GET /api/v1/machines/{mid}/herdr` every 5 sec;
 normal machine list lacks this state. Notice only known true/running false, respecting hub-group/machine filters;

@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -28,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+	"github.com/pelletier/go-toml/v2"
 )
 
 func checkCodexExecArgs(t *testing.T, args []string) {
@@ -822,9 +821,7 @@ printf '\n'
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return fakeAgyBin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(fakeAgyBin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	// 1. Verified built-in Antigravity companion is admitted and sets BuiltinCompanion=true.
 	t.Run("builtin Antigravity companion admitted", func(t *testing.T) {
@@ -834,10 +831,7 @@ printf '\n'
 		n, _ := runtimeNode(t)
 		n.home = home
 		const builtinInst = "builtin-agy-test-1"
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = builtinInst
-		n.runtimeHost.agy().bin = fakeAgyBin
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, builtinInst, 0, fakeAgyBin)
 
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
@@ -1011,14 +1005,12 @@ printf '\n'
 func TestModelRunWaitsForASlot(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	fakeClaudeHome(t, "touch "+shellQuote(ran)+"\n")
-	for range cap(modelRunSlots) {
-		modelRunSlots <- struct{}{}
-	}
-	defer func() {
-		for range cap(modelRunSlots) {
-			<-modelRunSlots
+	for range proto.DefaultModelRunSlots {
+		if !modelRunSlots.Acquire(t.Context()) {
+			t.Fatal("no free slot")
 		}
-	}()
+		defer modelRunSlots.Release()
+	}
 	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 200}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("busy: %v", err)
 	}

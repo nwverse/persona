@@ -22,7 +22,7 @@ import (
 // rowsOf are the listed rows of thread id.
 func rowsOf(n *Node, id string) []proto.Session {
 	var out []proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == id || s.SourceThreadID == id {
 			out = append(out, s)
 		}

@@ -586,7 +586,8 @@ func positionalSource(chat string, msgs []history.SourceMessage, anchors ...int)
 func TestHistoryPositionalWindows(t *testing.T) {
 	t.Parallel()
 	const n = 1000
-	start := recentStart(n, 10*time.Minute)
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	start := now.Add(-time.Duration(n+24) * 10 * time.Minute)
 	msgs := historyConv("g", n, start, 10*time.Minute, 100, 160, 600)
 	src := positionalSource("g", msgs, 100, 160, 600)
 	src.convs["g"][640].Mentioned = true // not found by the search, read in a window: kept, but no window of its own
@@ -594,6 +595,7 @@ func TestHistoryPositionalWindows(t *testing.T) {
 	m := msgs[800]
 	src.anchors[m.At.Year()] = append(src.anchors[m.At.Year()], history.HistoryAnchor{Chat: "g", Position: m.Position, At: m.At, Mention: true})
 	ht := newHistoryTest(t, src)
+	pinWindowFixture(ht, now)
 	ht.plan(true, nil)
 	ht.run()
 	want := append(append(span(50, 210), span(550, 650)...), 800)

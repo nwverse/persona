@@ -23,9 +23,11 @@ const (
 	reviewPath = assistantwire.SecondOpinionPath + "/review"
 )
 
-func Bind(host Host, extensions func() any, lang func(context.Context) i18n.Lang, register func(string, http.HandlerFunc)) *Client {
+func Bind(host Host, extensions func() any, lang func(context.Context) i18n.Lang, register func(string, http.HandlerFunc), opts ...Option) *Client {
 	// Routes are sealed before the extension manager starts. Resolve the provider on each request.
-	client := &Client{host: host, language: lang, extensions: extensions}
+	client := NewClient(host, opts...)
+	client.language = lang
+	client.extensions = extensions
 	for _, route := range []string{"POST " + reviewPath, "GET " + assistantwire.SecondOpinionPath + "/status", "GET " + assistantwire.SecondOpinionPath + "/policy", "PUT " + assistantwire.SecondOpinionPath + "/policy"} {
 		register(route, client.serve)
 	}

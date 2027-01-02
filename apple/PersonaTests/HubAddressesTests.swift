@@ -97,6 +97,7 @@ struct HubAddressesTests {
 
     @Test func anAddedAddressMustAnswerAsThePairedHub() async {
         URLProtocol.registerClass(HealthProtocol.self)
+        HubRoute.registerProbeProtocolForTests(HealthProtocol.self)
         let config = ServerConfig(url: URL(string: "https://addresses.invalid")!, token: "device")
         #expect(await HubRoute.healthProbe(.init(config: config, hub: "h", address: 1, hubID: "H")))
         #expect(await !HubRoute.healthProbe(.init(config: config, hub: "h", address: 1, hubID: "OTHER")))

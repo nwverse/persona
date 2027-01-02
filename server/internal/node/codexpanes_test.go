@@ -87,7 +87,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 
 	// The working pane's session is listed working, with the new turn readable.
 	var got *proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == oldThread {
 			got = &s
 		}
@@ -117,7 +117,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	if err := os.Chtimes(codexhistory.RolloutPath(codexDir, otherNew), bump, bump); err != nil {
 		t.Fatal(err)
 	}
-	if n.setAgents([]host.Agent{resumed, nonHerdr}); slices.ContainsFunc(slices.Collect(maps.Values(n.panes.View().AgentsSnapshot())), func(a host.Agent) bool { return a.PaneID == "orca:t9:p1" }) || slices.ContainsFunc(n.sessionList(context.Background(), false), func(s proto.Session) bool { return s.PaneID == "orca:t9:p1" }) {
+	if n.setAgents([]host.Agent{resumed, nonHerdr}); slices.ContainsFunc(slices.Collect(maps.Values(n.panes.View().AgentsSnapshot())), func(a host.Agent) bool { return a.PaneID == "orca:t9:p1" }) || slices.ContainsFunc(n.listing().List(context.Background(), false), func(s proto.Session) bool { return s.PaneID == "orca:t9:p1" }) {
 		t.Fatal("non-Herdr pane claimed older rollout after mtime bump")
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(codexhistory.RolloutPath(codexDir, newThread)), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl"), []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644); err != nil {

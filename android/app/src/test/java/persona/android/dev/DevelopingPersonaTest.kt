@@ -1,5 +1,6 @@
 package persona.android.dev
 
+import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
@@ -19,11 +20,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import persona.core.contracts.DevProbe
 import persona.core.contracts.JsonCodec
 import persona.core.data.dev.DevCategory
 
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class DevelopingPersonaTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private var now = Instant.parse("2026-11-17T12:00:00Z")

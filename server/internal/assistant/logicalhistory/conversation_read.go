@@ -4,6 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -16,10 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // ReadLink keeps ordinary reads web-only. Search results also link to messages on hubs without a public URL.
@@ -151,7 +152,7 @@ func (s *Component) persistedItems(ctx context.Context, st ports.LogicalConversa
 		if err := s.CheckRead(ctx, st, logical); err != nil {
 			return nil, "", err
 		}
-	} else if latest, err := s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
+	} else if latest, err := s.physicalLogicalConversation(ctx, st, c.MachineID, c.SessionID); err != nil {
 		return nil, "", err
 	} else if latest != nil {
 		return nil, "", db.ErrConversationHistoryChanged

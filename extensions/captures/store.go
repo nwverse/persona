@@ -12,6 +12,7 @@ var ErrCaptureNotFound = errors.New("capture not found")
 // Filter selects records within one trusted scope. Statuses is empty for any status; UpdatedSince is inclusive and
 // zero means no lower bound; Limit is the newest-first page size.
 type Filter struct {
+	Project      string
 	Statuses     []Status
 	UpdatedSince time.Time
 	Limit        int
@@ -55,9 +56,9 @@ type RecordStore interface {
 	GetByOperation(ctx context.Context, scope Scope, operation OperationID) (Capture, bool, error)
 	// List returns matching captures newest first, bounded by Filter.Limit.
 	List(ctx context.Context, scope Scope, filter Filter) ([]Capture, error)
-	// HistoryPage returns one newest-first page of every capture (all statuses) after cursor. An empty cursor starts
+	// HistoryPage returns one newest-first page across statuses after cursor, optionally limited to one project. An empty cursor starts
 	// at the newest row; Next is empty on the last page. The owner-only page and detail use it.
-	HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int) (HistoryPage, error)
+	HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int, project string) (HistoryPage, error)
 	// Get returns one capture by its stable ID for the owner-only detail view.
 	Get(ctx context.Context, scope Scope, id CaptureID) (Capture, bool, error)
 	// Pending returns new captures with fewer than maxSortAttempts attempts, oldest first.

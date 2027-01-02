@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -157,9 +158,9 @@ func TestTodoSpaceRename(t *testing.T) {
 	e.must("PUT", "/api/v1/todos/td_ren/spaces/macbook/old_name", "")
 	e.must("PUT", "/api/v1/todos/t2/spaces/macbook/beta", "")
 	changes := func(from, to string) bool {
-		gen := e.s.todos.gen.Load()
+		gen := e.s.book().Generation()
 		e.s.TodoSpaceRenamed(context.Background(), TodoSpaceRenamed{MachineID: "macbook", Old: from, New: to})
-		return e.s.todos.gen.Load() != gen
+		return e.s.book().Generation() != gen
 	}
 	if first, again, other := changes("old_name", "new_name"), changes("old_name", "new_name"), changes("no_link", "beta"); !first || again || other {
 		t.Fatalf("changed something: the rename %v, told again %v, one of a workspace without a link %v", first, again, other)
@@ -506,12 +507,9 @@ func TestTodoBotmuxChatLimits(t *testing.T) {
 		if e.todoOf("mac", "x1") != "" {
 			t.Fatal("removed by hand, taken back")
 		}
-		// A machine whose last list is old does not vote.
-		e.s.todos.mu.Lock()
-		seen := e.s.todos.botmux["mac"]
-		seen.at = seen.at.Add(-2 * botmuxChatStale)
-		e.s.todos.botmux["mac"] = seen
-		e.s.todos.mu.Unlock()
+		// A machine whose last list is old does not vote. Re-see the same chat sessions at an aged timestamp through
+		// the book's real session ingestion.
+		e.s.book().SeeBotmux("mac", []proto.Session{s("a1", "oc_x"), s("x1", "oc_x")}, time.Now().Add(-20*time.Minute))
 		e.sessions("n37", s("far", "oc_x"))
 		if e.todoOf("n37", "far") != "" {
 			t.Fatal("a stale machine voted")
@@ -543,7 +541,7 @@ func TestTodoLinkFollowsAnEngineSwitch(t *testing.T) {
 			gs, d := newGoalSyncService()
 			d.sessions = map[string]proto.Session{to.SessionID: switchedRow(to.SessionID, "codex"), from: switchedRow(from, "codex")}
 			gs.syncCodexGoalsForTask(context.Background(), todo)
-			todo.Supervision = &Supervision{}
+			todo.Supervision = &todobook.Supervision{}
 			c, stuck := stuckOf(todo, nil, false, time.Time{}, moved.Add(2*stuckAfter))
 			if now, calls := agentOf(todo, to.SessionID), d.Calls(); now == nil || !now.Active() || now.Source != "manual" || agentOf(todo, from).Active() || len(calls) != 1 || calls[0].SessionID.String() != to.SessionID || !stuck || c.since.Before(moved) {
 				t.Fatalf("after the switch to %s: agents %+v, goal syncs %+v, stuck %v since %v", to.SessionID, todo.Agents, calls, stuck, c.since.Sub(moved))
@@ -568,9 +566,10 @@ func TestEngineSwitchMoveLeavesTheUsersLaterLink(t *testing.T) {
 		e.sessions("box", switchedRow("claude-1", "claude"))
 		e.must("PUT", "/api/v1/todos/"+td+"/agents/box/claude-1", "")
 		e.f.setSessions("box", to)
-		e.s.todos.writing.Lock()
-		release, _, _ := e.s.acquireIdleCloseFenceLocked("box", []string{"codex-1"})
-		e.s.todos.writing.Unlock()
+		release, _, fenceOK := e.s.book().ReserveIdleClose("box", []string{"codex-1"}, e.s.canonical, &e.s.idleCloseFences)
+		if !fenceOK || release == nil {
+			t.Fatal("idle-close fence for codex-1 was not installed")
+		}
 		e.s.moveSwitchedLinks(doneHook{context.Background(), sync.OnceFunc(func() {
 			release()
 			e.must("PUT", "/api/v1/todos/"+other+"/agents/box/codex-1", "")

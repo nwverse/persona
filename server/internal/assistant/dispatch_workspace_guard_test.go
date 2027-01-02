@@ -48,7 +48,7 @@ func TestAutoTaskRefusesAssistantWorkspaceBeforeQueue(t *testing.T) {
 			if !errors.As(err, &message) || message.Key != "rpc-errors.agent_assistant_workspace" {
 				t.Fatalf("expected a submission error, got %v", err)
 			}
-			if got := feedKinds(s, "conv9"); got != "" || len(s.todosOf(t.Context(), "conv9")) != 0 {
+			if got := feedKinds(s, "conv9"); got != "" || len(s.book().ConversationHistory(t.Context(), "conv9")) != 0 {
 				t.Fatalf("invalid plan created a feed item or to-do: %s", got)
 			}
 		})

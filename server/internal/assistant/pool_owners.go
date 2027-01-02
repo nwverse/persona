@@ -6,8 +6,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // poolOwnerBook records which execution pool started which work, so a pool's max_concurrent_tasks never counts work
@@ -108,27 +106,11 @@ func (s *Service) sessionPool(machine, session string) string {
 	if pool := s.sessionOwnerPool(canon, session); pool != "" {
 		return pool
 	}
-	todoID := s.todos.sessionTodoID(machine, session, s.canonical)
+	todoID := s.book().SessionTodoID(machine, session, s.canonical)
 	if todoID == "" {
 		return ""
 	}
 	return s.todoPool(todoID)
-}
-
-func (b *todoBook) sessionTodoID(machine, session string, canonical func(string) string) string {
-	b.mu.RLock()
-	id, elsewhere := todobook.SessionTodoID(b.activeBySession, machine, session)
-	b.mu.RUnlock() // resolving an alias can read the store
-	if id != "" || len(elsewhere) == 0 {
-		return id
-	}
-	canon := canonical(machine)
-	for other, id := range elsewhere {
-		if canonical(other) == canon {
-			return id
-		}
-	}
-	return ""
 }
 
 // refreshPoolOwners rebuilds the to-do ownership a restart lost from each open to-do's plan task, and forgets
@@ -136,19 +118,11 @@ func (b *todoBook) sessionTodoID(machine, session string, canonical func(string)
 // admission.mu.
 func (s *Service) refreshPoolOwners(ctx context.Context) {
 	type openTodo struct{ id, planID string }
-	var open []openTodo
-	openIDs := map[string]bool{}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
-		openIDs[t.ID] = true
-		if t.PlanID != "" {
-			open = append(open, openTodo{t.ID, t.PlanID})
-		}
+	openIDs, rows := s.book().PoolTasks()
+	open := make([]openTodo, 0, len(rows))
+	for _, t := range rows {
+		open = append(open, openTodo{t.ID, t.PlanID})
 	}
-	s.todos.mu.RUnlock()
 
 	var missing []openTodo
 	var stale [][2]string

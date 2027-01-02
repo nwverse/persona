@@ -77,7 +77,7 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 	enableTaskWorkspaceConfig(t, overrideRepos(st.Store, st))
 	e := taskWorkspaceEnv(t, overrideRepos(st.Store, st))
 	ctx := t.Context()
-	piece := func(title, parentID string) Todo {
+	piece := func(title, parentID string) todobook.Todo {
 		t.Helper()
 		row := e.create(title)
 		e.must(http.MethodPut, taskWorkspacePrefix+"/hierarchy/"+row.ID+"?manager=assistant", fmt.Sprintf(`{"part_of":%q}`, parentID))
@@ -101,7 +101,7 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 		storeTodoViewState(t, st.Store.DB, id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"})
 	}
 	for _, phase := range []struct{ id, state string }{{review.ID, todobook.ReviewPending}, {verify.ID, todobook.ReviewUserCheck}} {
-		_, _, err := e.s.updateSupervision(ctx, phase.id, func(v *Supervision) bool {
+		_, _, err := e.s.updateSupervision(ctx, phase.id, func(v *todobook.Supervision) bool {
 			v.State = phase.state
 			return true
 		})
@@ -253,7 +253,7 @@ func TestTaskWorkspaceSplitMergePostgres(t *testing.T) {
 		for _, child := range split.Children {
 			row, err := st.GetTodo(ctx, child.ID.String())
 			mustDo(t, err)
-			live, _ := e.s.todoNow(child.ID.String())
+			live, _ := e.s.book().Now(child.ID.String())
 			if row.PartOf != parent || live.PartOf != parent || row.SplitFrom != source.ID {
 				t.Fatalf("merge child = %+v, live parent %q, want parent %q", row, live.PartOf, parent)
 			}
@@ -318,7 +318,7 @@ func TestTaskWorkspaceWriteConflictsPostgres(t *testing.T) {
 func TestTaskWorkspaceMergeTrainPostgres(t *testing.T) {
 	e, st := workspaceOrchestrationPostgres(t)
 	ctx := t.Context()
-	observe := func(title, pr string, status stages.TodoPRStatus) Todo {
+	observe := func(title, pr string, status stages.TodoPRStatus) todobook.Todo {
 		t.Helper()
 		task := e.create(title)
 		e.s.setTaskStage(ctx, task.ID, "review", pr)

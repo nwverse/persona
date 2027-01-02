@@ -577,6 +577,7 @@ class Manager:
         except (OSError, ValueError, http.client.HTTPException):
             raise AttachmentError("offline")
         tmp = ""
+        fd = None
         try:
             status = getattr(resp, "status", 200)
             if status != 200:
@@ -598,7 +599,9 @@ class Manager:
             digest = hashlib.sha256()
             total = 0
             head = b""
-            with os.fdopen(fd, "wb") as f:
+            f = os.fdopen(fd, "wb")
+            fd = None
+            with f:
                 while True:
                     try:
                         chunk = resp.read(CHUNK)
@@ -634,6 +637,11 @@ class Manager:
                 resp.close()
             except Exception:
                 pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if tmp:
                 try:
                     os.unlink(tmp)

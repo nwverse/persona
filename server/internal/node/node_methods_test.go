@@ -160,9 +160,9 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		want   string // the error both answer ("": none)
 	}{
 		{"sessions.history", `{"since":"2026-01-01T00:00:00Z","source":"runtime","limit":1}`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, ""},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, ""},
 		{"sessions.history", `{"since":`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, "sessions.history: malformed params"},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, "sessions.history: malformed params"},
 		{"workspace.naming.resolve", `{`, plain, localRPC((*localws.Service).ResolveWorkspaceNaming), "unexpected end of JSON input"},
 		{"node.doctor", `{"fix":"yes"}`, plain,
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.doctor(ctx, p, false) }, "bad node.doctor params"},

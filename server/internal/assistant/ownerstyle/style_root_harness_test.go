@@ -14,13 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,17 +28,17 @@ import (
 type ownerStyleMemLedgerStore struct {
 	*platformtest.MemStore
 	mu    sync.Mutex
-	rows  []db.SentAsUser
+	rows  []connectorwire.SentAsUser
 	fail  bool
 	delay time.Duration
 	reads atomic.Int32
 }
 
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.reads.Add(1)
 	st.mu.Lock()
 	delay, fail := st.delay, st.fail
-	rows := append([]db.SentAsUser(nil), st.rows...)
+	rows := append([]connectorwire.SentAsUser(nil), st.rows...)
 	st.mu.Unlock()
 	if delay > 0 {
 		select {
@@ -51,7 +50,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	if fail {
 		return nil, errors.New("sent_as_user ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range rows {
 		if row.Connector == conn && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -60,7 +59,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	return out, nil
 }
 
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
+func (st *ownerStyleMemLedgerStore) addSent(rows ...connectorwire.SentAsUser) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.rows = append(st.rows, rows...)
@@ -228,12 +227,6 @@ func (h *styleHost) SavedProfile(context.Context) (knowledge.SavedProfileView, b
 func (h *styleHost) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
-
-func (h *styleHost) PurposeModel(string) *ai.Client { return nil }
-
-func (h *styleHost) TranscriptionReadyCached() bool { return false }
-
-func (h *styleHost) EveningClock() (int, int) { return 0, 0 }
 
 func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedgerStore) {
 	t.Helper()

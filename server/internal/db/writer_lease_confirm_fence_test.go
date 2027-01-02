@@ -101,9 +101,9 @@ func TestConfirmManagerWriterLeaseSignalsSpendCapRenewal(t *testing.T) {
 	}
 	d.SetWriterLease(lease)
 
-	epoch, _, expires, renewed := d.SpendCapWriter()
+	epoch, _, expires, renewed := WriterLeaseInfo(NewExecutor(d))
 	if epoch != 3 || !expires.IsZero() {
-		t.Fatalf("SpendCapWriter during probation = (epoch=%d, expires=%v), want (3, zero)", epoch, expires)
+		t.Fatalf("WriterLeaseInfo during probation = (epoch=%d, expires=%v), want (3, zero)", epoch, expires)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -115,12 +115,12 @@ func TestConfirmManagerWriterLeaseSignalsSpendCapRenewal(t *testing.T) {
 	select {
 	case <-renewed:
 	default:
-		t.Fatal("ConfirmManagerWriterLease did not signal SpendCapWriter renewed channel after clearing probation")
+		t.Fatal("ConfirmManagerWriterLease did not signal WriterLeaseInfo renewed channel after clearing probation")
 	}
 
-	epochAfter, _, expiresAfter, _ := d.SpendCapWriter()
+	epochAfter, _, expiresAfter, _ := WriterLeaseInfo(NewExecutor(d))
 	if epochAfter != 3 || expiresAfter.IsZero() {
-		t.Fatalf("SpendCapWriter after confirm = (epoch=%d, expires=%v), want (3, non-zero)", epochAfter, expiresAfter)
+		t.Fatalf("WriterLeaseInfo after confirm = (epoch=%d, expires=%v), want (3, non-zero)", epochAfter, expiresAfter)
 	}
 }
 

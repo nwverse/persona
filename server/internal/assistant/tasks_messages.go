@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -32,7 +33,7 @@ func (s *Service) messageCard(ctx context.Context, itemID string, body MessageCa
 // draftProgressVersion changes with Agent output, not polling, read receipts or
 // task-decision timestamps. Missing sessions fail closed: an offline Agent is not
 // evidence of a new progress generation. No transcript text is exposed in the key.
-func (s *Service) draftProgressVersion(ctx context.Context, t Todo) string {
+func (s *Service) draftProgressVersion(ctx context.Context, t todobook.Todo) string {
 	type progress struct {
 		Machine, Session, Last, Activity string
 		Rev                              int64
@@ -145,9 +146,13 @@ func (s *Service) feedItem(ctx context.Context, id string) (*assistantwire.FeedI
 // activeTasks are the tasks going on, as the inbox's judge and AI twin see them.
 func (s *Service) activeTasks(ctx context.Context) []prompts.InboxTask {
 	var out []prompts.InboxTask
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && !t.Cancelled() }) {
+	var activeTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		activeTasks = s.book().ActiveTracked(ctx, "")
+	}
+	for _, t := range activeTasks {
 		agents := s.taskAgents(ctx, t)
-		task := snapshotTask(t, taskState(t, agents), agents, time.Now())
+		task := snapshotTask(t, t.TaskState(agents), agents, time.Now())
 		out = append(out, prompts.InboxTask{ID: t.ID, Title: t.Title, State: task.State, Last: task.Last, Notes: clip(t.Notes, 1200)})
 	}
 	// The assistant's brief is capped and age-filtered; the task judge must see every open candidate.

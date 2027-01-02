@@ -640,6 +640,9 @@ func (s stage1BoundedSource) List(ctx context.Context, kind string) (out []wire.
 }
 
 func (s stage1BoundedSource) Get(ctx context.Context, kind, id string) (out wire.KBDetail, err error) {
+	if b, ok := stage1ReadBudgetOf(ctx); ok && b.srcCache != nil {
+		ctx = kbsrc.WithReadHooks(ctx, s.c.stage1Hooks(ctx, b))
+	}
 	err = s.c.runStage1Call(ctx, "kb.get:"+kind, false, func(callCtx context.Context) error {
 		var rerr error
 		out, rerr = s.inner.Get(callCtx, kind, id)
@@ -694,12 +697,6 @@ func (c *Curator) runStage1Recent(ctx context.Context, src kbsrc.Source, fn func
 	}
 	rctx := kbsrc.WithReadHooks(ctx, c.stage1Hooks(ctx, budget))
 	err := fn(rctx)
-	if budget.srcCache != nil {
-		budget.srcCache.cp.mu.Lock()
-		reused := budget.srcCache.reused
-		budget.srcCache.cp.mu.Unlock()
-		c.logf("daily %s stage1 sources: reused=%d", budget.day, reused)
-	}
 	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
 		return budget.parentCtx.Err()
 	}

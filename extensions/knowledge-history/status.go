@@ -1,10 +1,24 @@
 package main
 
 import (
+	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
 )
+
+func (st *sourceStatus) UnmarshalJSON(raw []byte) error {
+	fixed, count, err := history.RepairStatusTimes(raw)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		slog.Warn("history status timestamps repaired", "count", count)
+	}
+	type plain sourceStatus
+	return json.Unmarshal(fixed, (*plain)(st))
+}
 
 // ---- the log and the status ----
 
@@ -263,7 +277,11 @@ func (d *historyDriver) persistPaceStates() {
 }
 
 func (d *historyDriver) status(source string) sourceStatus {
-	st, _ := d.io.status(source)
+	st, err := d.io.status(source)
+	if err != nil {
+		slog.Warn("history status read failed")
+		d.logf("history status read failed")
+	}
 	return st
 }
 
@@ -271,7 +289,10 @@ func (d *historyDriver) setStatus(source string, f func(*sourceStatus)) {
 	if source == "" {
 		return
 	}
-	_ = d.io.updateStatus(source, f)
+	if err := d.io.updateStatus(source, f); err != nil {
+		slog.Warn("history status update failed")
+		d.logf("history status update failed")
+	}
 }
 
 // replaceChatProgress rebuilds the per-chat mirror from the plan's state files and recomputes the totals.

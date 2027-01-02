@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
@@ -68,7 +69,17 @@ func (host settingsHost) CurrentModuleSnapshot() settings.ModuleSnapshot {
 // loadModules seals the Core route bindings and supplies the ports once per Manager.
 func (s *Service) loadModules(mods []modapi.Module, off []string) {
 	s.backgroundComponents.briefing = s.newBriefing(briefingadapt.Installed(func() any { return s.ext }))
-	s.webPublish.port = webpublishadapt.Bind(webPublishHost{s, s, s, s}, func() any { return s.ext }, s.appCall).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
+	s.webPublish.port = webpublishadapt.Bind(webPublishHost{s, s}, func() any { return s.ext }, s.appCall,
+		webpublishadapt.WithAssistantID(func() string { return s.id }),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return webpublishadapt.BusHubClientFrom(s.currentHub()) }),
+		webpublishadapt.WithCollaborators(
+			func() webpublishadapt.ViewHTMLReader { return s.viewsComp() },
+			func() ports.Devices { return s.devs },
+			func() webpublishadapt.LogicalRootLookup { return s.logicalHistory() },
+			s.machineTrust,
+			s.call,
+		),
+	).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
 	s.moduleChanges.SetPublish(func(ctx context.Context, sw ModuleSwitch) error {
 		before := s.moduleRuntime.Current()
 		return s.moduleRuntime.Publish(sw, func(toolsChanged bool) {

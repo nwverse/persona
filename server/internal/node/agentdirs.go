@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -75,7 +76,9 @@ func (n *Node) sessionCwd(sid string) string {
 }
 
 // sessionFolder is sessionCwd, else what the session's transcript says.
-func (n *Node) sessionFolder(sid string) string { return cmp.Or(n.sessionCwd(sid), n.metaOf(sid).cwd) }
+func (n *Node) sessionFolder(sid string) string {
+	return cmp.Or(n.sessionCwd(sid), n.metaOf(sid).Tail().Cwd)
+}
 
 // loadBlockedAgentDirs takes the last patterns the hub gave (~/.persona/agent-dirs-blocked.json): a hook, a runtime's
 // card or a replay of what standby kept that comes before the hub's node.configure is held to them. The file contents
@@ -186,7 +189,7 @@ func (h claudeDirHost) SaveBlockedAgentDirs(patterns []string) {
 	h.n.saveBlockedAgentDirs(patterns)
 }
 
-func (h claudeDirHost) InvalidateOfflineCache() { forgetOfflineScan() }
+func (h claudeDirHost) InvalidateOfflineCache() { sessionlist.ForgetOfflineScan() }
 
 var (
 	_ machineops.ClaudeDirEnvironment  = claudeDirHost{}

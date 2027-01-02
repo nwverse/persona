@@ -158,11 +158,13 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingAt := now.Add(-3 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[pendingReview.ID].Supervision = &Supervision{
-		Supervisor: "conv1", State: todobook.ReviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt,
+	supLedger0 := seedSupervisionCopy(t, s, pendingReview.ID)
+	{
+		supLedger0 = todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt}
 	}
-	s.todos.mu.Unlock()
+	if _, _, err := seedSupervisionValue(ctx, s, pendingReview.ID, supLedger0); err != nil {
+		t.Fatal(err)
+	}
 
 	// 5. Critical-path dependency chain vs older isolated ask.
 	olderAsk, err := s.createPieceTodo(ctx, "conv1", "Isolated older decision", "", db.TodoEdit{})
@@ -191,16 +193,22 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 
 	olderAt := now.Add(-3 * time.Hour)
 	blockerAt := now.Add(-1 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[olderAsk.ID].Supervision = &Supervision{
-		Supervisor: "conv1", State: todobook.ReviewNeedsUser, UpdatedAt: olderAt,
-		Reviews: []TaskReview{{At: olderAt, Verdict: todobook.ReviewNeedsUser, Reason: "Approve isolated ask?"}},
+	supLedger1 := seedSupervisionCopy(t, s, olderAsk.ID)
+	{
+		supLedger1 = todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, UpdatedAt: olderAt,
+			Reviews: []todobook.TaskReview{{At: olderAt, Verdict: todobook.ReviewNeedsUser, Reason: "Approve isolated ask?"}}}
 	}
-	s.todos.todos[blocker.ID].Supervision = &Supervision{
-		Supervisor: "conv1", State: todobook.ReviewNeedsUser, UpdatedAt: blockerAt,
-		Reviews: []TaskReview{{At: blockerAt, Verdict: todobook.ReviewNeedsUser, Reason: "Unblock critical path?"}},
+	if _, _, err := seedSupervisionValue(ctx, s, olderAsk.ID, supLedger1); err != nil {
+		t.Fatal(err)
 	}
-	s.todos.mu.Unlock()
+	supLedger2 := seedSupervisionCopy(t, s, blocker.ID)
+	{
+		supLedger2 = todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, UpdatedAt: blockerAt,
+			Reviews: []todobook.TaskReview{{At: blockerAt, Verdict: todobook.ReviewNeedsUser, Reason: "Unblock critical path?"}}}
+	}
+	if _, _, err := seedSupervisionValue(ctx, s, blocker.ID, supLedger2); err != nil {
+		t.Fatal(err)
+	}
 
 	// 6. Shared external blocker tasks (two open tasks waiting on the same upstream PR #99).
 	sharedPrA, err := s.createPieceTodo(ctx, "conv1", "Waiting on PR 99 A", "", db.TodoEdit{})
@@ -213,23 +221,24 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 	}
 	parkedAt := now.Add(-2 * time.Hour)
 	parkUntil := now.Add(4 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[sharedPrA.ID].Supervision = &Supervision{
-		Supervisor: "conv1", State: todobook.ReviewParked, UpdatedAt: parkedAt,
-		Reviews: []TaskReview{{
-			At: parkedAt, Verdict: todobook.ReviewParked, Reason: "Waiting on upstream PR", Until: parkUntil, WaitingOn: todobook.ParkExternalEvent,
-			Evidence: &ParkEvidence{
-				Kind: todobook.ParkExternalEvent, Target: "PR 99",
-				URL: "https://GitHub.com/Acme/Core/pull/99/?w=1#discussion",
-			},
-		}},
+	supLedger3 := seedSupervisionCopy(t, s, sharedPrA.ID)
+	{
+		supLedger3 = todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewParked, UpdatedAt: parkedAt,
+			Reviews: []todobook.TaskReview{{
+				At: parkedAt, Verdict: todobook.ReviewParked, Reason: "Waiting on upstream PR", Until: parkUntil, WaitingOn: todobook.ParkExternalEvent,
+				Evidence: &todobook.ParkEvidence{
+					Kind: todobook.ParkExternalEvent, Target: "PR 99",
+					URL: "https://GitHub.com/Acme/Core/pull/99/?w=1#discussion",
+				},
+			}}}
 	}
-	s.todos.todos[sharedPrB.ID].PRURL = "https://github.com/acme/core/pull/99/"
-	s.todos.todos[sharedPrB.ID].PRStatus = &stages.TodoPRStatus{
-		URL:   "https://github.com/acme/core/pull/99/",
-		State: "open", CheckedAt: now,
+	if _, _, err := seedSupervisionValue(ctx, s, sharedPrA.ID, supLedger3); err != nil {
+		t.Fatal(err)
 	}
-	s.todos.mu.Unlock()
+	s.book().SetStage(sharedPrB.ID, stages.TodoStage{
+		PR:       "https://github.com/acme/core/pull/99/",
+		PRStatus: &stages.TodoPRStatus{URL: "https://github.com/acme/core/pull/99/", State: "open", CheckedAt: now},
+	})
 
 	wantSharedPRIDs := []wireids.TodoID{wireids.TodoID(sharedPrA.ID), wireids.TodoID(sharedPrB.ID)}
 	slices.Sort(wantSharedPRIDs)
@@ -254,7 +263,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 			t.Fatalf("PATCH audience: code=%d body=%s", w.Code, w.Body.String())
 		}
 		acceptReviewForTest(t, s, autoTask.ID, nil)
-		gotAuto, _ := s.todoNow(autoTask.ID)
+		gotAuto, _ := s.book().Now(autoTask.ID)
 		if gotAuto.Audience != db.AudienceAutonomous || gotAuto.SeenAt == nil || gotAuto.DoneAt == nil || gotAuto.AutoSeenUndone {
 			t.Fatalf("after auto-seen accept: audience=%q seen=%v done=%v undone=%t",
 				gotAuto.Audience, gotAuto.SeenAt, gotAuto.DoneAt, gotAuto.AutoSeenUndone)
@@ -270,13 +279,13 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		if strings.Contains(wUndo.Body.String(), "auto_seen_undone") {
 			t.Fatalf("internal auto_seen_undone leaked on DELETE /seen wire response: %s", wUndo.Body.String())
 		}
-		gotAuto, _ = s.todoNow(autoTask.ID)
+		gotAuto, _ = s.book().Now(autoTask.ID)
 		if gotAuto.SeenAt != nil || !gotAuto.AutoSeenUndone {
 			t.Fatalf("after DELETE /seen: seen=%v undone=%t", gotAuto.SeenAt, gotAuto.AutoSeenUndone)
 		}
 		// Re-accept must respect persisted AutoSeenUndone.
 		acceptReviewForTest(t, s, autoTask.ID, nil)
-		if gotAuto, _ = s.todoNow(autoTask.ID); gotAuto.SeenAt != nil || !gotAuto.AutoSeenUndone {
+		if gotAuto, _ = s.book().Now(autoTask.ID); gotAuto.SeenAt != nil || !gotAuto.AutoSeenUndone {
 			t.Fatalf("re-accept overwrote manual undo: seen=%v undone=%t", gotAuto.SeenAt, gotAuto.AutoSeenUndone)
 		}
 
@@ -310,7 +319,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 			t.Fatalf("default reorganize must not transfer supervision, got %v", reorgResp.TransferredIDs)
 		}
 
-		gotRunning, _ := s.todoNow(running.ID)
+		gotRunning, _ := s.book().Now(running.ID)
 		if gotRunning.PartOf != goal.ID || gotRunning.DirectionID != "lead0002" {
 			t.Fatalf("running after reorganize: part_of=%q direction_id=%q", gotRunning.PartOf, gotRunning.DirectionID)
 		}
@@ -323,9 +332,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		if len(gotRunning.Agents) != 1 || gotRunning.Agents[0].SessionID != "leadw001" || gotRunning.Agents[0].ReleasedAt != nil {
 			t.Fatalf("running active agent mutated: %+v", gotRunning.Agents)
 		}
-		s.todos.mu.RLock()
-		activeTodo := s.todos.activeBySession[[2]string{"box", "leadw001"}]
-		s.todos.mu.RUnlock()
+		activeTodo := s.book().ActiveTodoID([2]string{"box", "leadw001"})
 		if activeTodo != running.ID {
 			t.Fatalf("activeBySession mutated: got %q, want %q", activeTodo, running.ID)
 		}
@@ -334,7 +341,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		}
 		assertNoAgentControlCalls(t, f, callsBefore)
 
-		gotChild, _ := s.todoNow(childPersonal.ID)
+		gotChild, _ := s.book().Now(childPersonal.ID)
 		if gotChild.PartOf != running.ID || gotChild.DirectionID != "lead0002" {
 			t.Fatalf("childPersonal after include_children reorganize: part_of=%q direction_id=%q", gotChild.PartOf, gotChild.DirectionID)
 		}
@@ -382,7 +389,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		reSnap := fetchTodosListSnapshot(t, s)
 
 		// Verify stored & wire additive fields survived intact without re-entry.
-		gotAuto, ok := s.todoNow(autoTask.ID)
+		gotAuto, ok := s.book().Now(autoTask.ID)
 		if !ok || gotAuto.Audience != db.AudienceAutonomous || !gotAuto.AutoSeenUndone || gotAuto.SeenAt != nil {
 			t.Fatalf("autoTask additive state lost: ok=%t audience=%q undone=%t seen=%v",
 				ok, gotAuto.Audience, gotAuto.AutoSeenUndone, gotAuto.SeenAt)
@@ -392,11 +399,11 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 		}
 		// Persisted AutoSeenUndone must still block auto-seen on subsequent re-accept.
 		acceptReviewForTest(t, s, autoTask.ID, nil)
-		if gotAuto, _ = s.todoNow(autoTask.ID); gotAuto.SeenAt != nil || !gotAuto.AutoSeenUndone {
+		if gotAuto, _ = s.book().Now(autoTask.ID); gotAuto.SeenAt != nil || !gotAuto.AutoSeenUndone {
 			t.Fatalf("re-accept overwrote AutoSeenUndone: seen=%v undone=%t", gotAuto.SeenAt, gotAuto.AutoSeenUndone)
 		}
 
-		gotPersonal, ok := s.todoNow(personal.ID)
+		gotPersonal, ok := s.book().Now(personal.ID)
 		if !ok || gotPersonal.DirectionID != "dir_personal" {
 			t.Fatalf("personal direction_id lost: ok=%t dir=%q", ok, gotPersonal.DirectionID)
 		}
@@ -404,7 +411,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 			t.Fatalf("personal wire direction_id = %v", reSnap.byID[personal.ID]["direction_id"])
 		}
 
-		gotRunning, ok := s.todoNow(running.ID)
+		gotRunning, ok := s.book().Now(running.ID)
 		if !ok || gotRunning.PartOf != goal.ID || gotRunning.DirectionID != "lead0002" ||
 			gotRunning.Origin != "lead0001" || gotRunning.Supervision == nil || gotRunning.Supervision.Supervisor != "lead0001" ||
 			len(gotRunning.Agents) != 1 || gotRunning.Agents[0].SessionID != "leadw001" || gotRunning.Agents[0].ReleasedAt != nil {
@@ -415,7 +422,7 @@ func TestTasksGACombinedLegacyAPI(t *testing.T) {
 				reSnap.byID[running.ID]["part_of"], reSnap.byID[running.ID]["direction_id"])
 		}
 
-		gotChild, ok := s.todoNow(childPersonal.ID)
+		gotChild, ok := s.book().Now(childPersonal.ID)
 		if !ok || gotChild.PartOf != running.ID || gotChild.DirectionID != "lead0002" {
 			t.Fatalf("childPersonal hierarchy/direction lost: ok=%t part_of=%q dir=%q",
 				ok, gotChild.PartOf, gotChild.DirectionID)

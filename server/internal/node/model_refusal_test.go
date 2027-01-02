@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,41 +29,41 @@ func refusalMetaNode() *Node {
 	return &Node{}
 }
 
-func freshRefusalMeta(t *testing.T, n *Node, path string, lines []string) quickMeta {
+func freshRefusalMeta(t *testing.T, n *Node, path string, lines []string) metadata.Meta {
 	t.Helper()
 	st := writeLines(t, path, lines)
 	n.mu.Lock()
 	m := n.transcriptMetaCache.Metas().Value(path)
-	m.readAt = time.Time{}
+	m = m.WithReadAt(time.Time{})
 	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
-	return n.meta(path, st)
+	return n.metadata().Read(path, st)
 }
 
 func TestModelRefusalMetaSurvivesTailAndRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
-	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`
+	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", metadata.QuickTail+1) + `"}`
 	lines := []string{nodeRefusalPrompt, nodeRefusalFallback, blob, nodeRefusalError}
 	st := writeLines(t, path, lines)
-	if m := readQuickMeta(path, st); m.modelFallback != nil || m.turnErr.code != "" {
+	if m := metadata.Read(path, st); m.Tail().ModelFallback != nil || m.Failure().Code != "" {
 		t.Fatal("the test must put the fallback outside the quick tail")
 	}
 	for range 2 { // A fresh Node represents a process restart: only the transcript supplies the evidence.
 		n := refusalMetaNode()
-		m := n.meta(path, st)
-		if r := m.modelFallback; r == nil || r.OriginalModel != "primary-model" || r.FallbackModel != "fallback-model" ||
+		m := n.metadata().Read(path, st)
+		if r := m.Tail().ModelFallback; r == nil || r.OriginalModel != "primary-model" || r.FallbackModel != "fallback-model" ||
 			r.Category != "synthetic-policy" || r.Scope != "session" || r.Raw != nodeRefusalFallback {
 			t.Fatalf("fallback lost outside tail: %+v", r)
 		}
-		if m.model != "fallback-model" || m.turnErr.code != proto.TurnErrorModelFallbackUnavailable || m.turnErr.kind != proto.TurnErrorUser {
-			t.Fatalf("fallback failure not classified: model=%q failure=%+v", m.model, m.turnErr)
+		if m.Tail().Model != "fallback-model" || m.Failure().Code != proto.TurnErrorModelFallbackUnavailable || m.Failure().Kind != proto.TurnErrorUser {
+			t.Fatalf("fallback failure not classified: model=%q failure=%+v", m.Tail().Model, m.Failure())
 		}
 		var s proto.Session
-		m.turnErr.set(&s)
+		m.Failure().Set(&s)
 		if s.TurnErrorCode != proto.TurnErrorModelFallbackUnavailable {
 			t.Fatalf("session code lost: %+v", s)
 		}
-		turnFailure{}.set(&s)
+		metadata.Failure{}.Set(&s)
 		if s.TurnErrorCode != "" {
 			t.Fatal("clearing a failure left its code")
 		}
@@ -91,14 +94,14 @@ func TestQuickMetaRewindKeepsPreTailModelFallback(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "session.jsonl")
 			lines := []string{nodeRefusalPrompt, nodeRefusalFallback, visibleReply,
 				`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","timestamp":"2026-01-01T12:00:05Z","durationMs":10}`,
-				`{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`}
+				`{"type":"api-request-blob","content":"` + strings.Repeat("x", metadata.QuickTail+1) + `"}`}
 			st := writeLines(t, path, lines)
-			prev := readQuickMeta(path, st)
-			prev.modelFallback = &proto.ModelRefusal{OriginalModel: "primary-model", FallbackModel: "fallback-model", Scope: "session"}
+			prev := metadata.Read(path, st)
+			prev = prev.WithModelFallback(&proto.ModelRefusal{OriginalModel: "primary-model", FallbackModel: "fallback-model", Scope: "session"})
 			lines = append(lines, tc.hiddenTurn...)
 			lines = append(lines, `{"type":"system","subtype":"away_summary","uuid":"s1","parentUuid":"d1","timestamp":"2026-01-01T12:02:00Z","content":"recap"}`)
-			m := readQuickMetaSince(path, writeLines(t, path, lines), prev)
-			if got := m.modelFallback; got == nil || got.FallbackModel != "fallback-model" {
+			m := metadata.ReadSince(path, writeLines(t, path, lines), prev)
+			if got := m.Tail().ModelFallback; got == nil || got.FallbackModel != "fallback-model" {
 				t.Fatalf("hidden turn changed the pre-tail fallback: %+v", got)
 			}
 		})
@@ -109,40 +112,40 @@ func TestModelRefusalMetaFollowsSessionAndClears(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	n := refusalMetaNode()
 	lines := []string{nodeRefusalPrompt, nodeRefusalFallback, nodeRefusalError}
-	if m := freshRefusalMeta(t, n, path, lines); m.turnErr.code != proto.TurnErrorModelFallbackUnavailable {
-		t.Fatalf("initial failure: %+v", m.turnErr)
+	if m := freshRefusalMeta(t, n, path, lines); m.Failure().Code != proto.TurnErrorModelFallbackUnavailable {
+		t.Fatalf("initial failure: %+v", m.Failure())
 	}
 	// Another session has no fallback, even when the model error is identical.
 	other := filepath.Join(t.TempDir(), "other.jsonl")
-	if m := freshRefusalMeta(t, n, other, []string{nodeRefusalPrompt, nodeRefusalError}); m.modelFallback != nil || m.turnErr.code != "" {
+	if m := freshRefusalMeta(t, n, other, []string{nodeRefusalPrompt, nodeRefusalError}); m.Tail().ModelFallback != nil || m.Failure().Code != "" {
 		t.Fatalf("fallback crossed sessions: %+v", m)
 	}
 	// A new prompt clears the error while retaining a session-scoped fallback for later turns.
 	lines = append(lines, strings.Replace(nodeRefusalPrompt, `"uuid":"u1"`, `"uuid":"u2"`, 1))
 	m := freshRefusalMeta(t, n, path, lines)
-	if m.modelFallback == nil || m.turnErr.code != "" || m.turnErr.text != "" {
-		t.Fatalf("new turn: fallback=%+v failure=%+v", m.modelFallback, m.turnErr)
+	if m.Tail().ModelFallback == nil || m.Failure().Code != "" || m.Failure().Text != "" {
+		t.Fatalf("new turn: fallback=%+v failure=%+v", m.Tail().ModelFallback, m.Failure())
 	}
 	lines = append(lines, nodeRefusalError)
-	if m := freshRefusalMeta(t, n, path, lines); m.turnErr.code != proto.TurnErrorModelFallbackUnavailable {
-		t.Fatalf("later failed turn: %+v", m.turnErr)
+	if m := freshRefusalMeta(t, n, path, lines); m.Failure().Code != proto.TurnErrorModelFallbackUnavailable {
+		t.Fatalf("later failed turn: %+v", m.Failure())
 	}
 	lines = append(lines, nodeRefusalSuccess)
-	if m := freshRefusalMeta(t, n, path, lines); m.modelFallback == nil || m.turnErr.code != "" || m.turnErr.text != "" {
+	if m := freshRefusalMeta(t, n, path, lines); m.Tail().ModelFallback == nil || m.Failure().Code != "" || m.Failure().Text != "" {
 		t.Fatalf("successful fallback reply: %+v", m)
 	}
 	lines = append(lines, `{"type":"user","uuid":"local1","message":{"role":"user","content":"<local-command-stdout>Set model to primary-model</local-command-stdout>"}}`, nodeRefusalError)
-	if m := freshRefusalMeta(t, n, path, lines); m.modelFallback != nil || m.turnErr.code != "" {
+	if m := freshRefusalMeta(t, n, path, lines); m.Tail().ModelFallback != nil || m.Failure().Code != "" {
 		t.Fatalf("model switch left stale cause: %+v", m)
 	}
 	// A rewritten transcript cannot inherit the old scan's fallback.
-	if m := freshRefusalMeta(t, n, path, []string{nodeRefusalPrompt, nodeRefusalError}); m.modelFallback != nil || m.turnErr.code != "" {
+	if m := freshRefusalMeta(t, n, path, []string{nodeRefusalPrompt, nodeRefusalError}); m.Tail().ModelFallback != nil || m.Failure().Code != "" {
 		t.Fatalf("rewritten transcript inherited fallback: %+v", m)
 	}
 }
 
 func TestModelRefusalScanObservesLargeRows(t *testing.T) {
-	big := strings.Repeat("x", quickTail+1)
+	big := strings.Repeat("x", metadata.QuickTail+1)
 	for _, tc := range []struct {
 		name, scope, row string
 		keep             bool
@@ -158,8 +161,8 @@ func TestModelRefusalScanObservesLargeRows(t *testing.T) {
 			fallback := strings.Replace(nodeRefusalFallback, `"scope":"session"`, `"scope":"`+tc.scope+`"`, 1)
 			n := refusalMetaNode()
 			m := freshRefusalMeta(t, n, path, []string{nodeRefusalPrompt, fallback, tc.row, nodeRefusalError})
-			if (m.modelFallback != nil) != tc.keep || (m.turnErr.code == proto.TurnErrorModelFallbackUnavailable) != tc.keep {
-				t.Fatalf("large row ignored: fallback=%+v failure=%+v", m.modelFallback, m.turnErr)
+			if (m.Tail().ModelFallback != nil) != tc.keep || (m.Failure().Code == proto.TurnErrorModelFallbackUnavailable) != tc.keep {
+				t.Fatalf("large row ignored: fallback=%+v failure=%+v", m.Tail().ModelFallback, m.Failure())
 			}
 		})
 	}
@@ -169,7 +172,7 @@ func TestModelRefusalScanWaitsForCompleteLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	n := refusalMetaNode()
 	writeLines(t, path, []string{nodeRefusalPrompt, nodeRefusalFallback})
-	n.backgroundTasks(path)
+	n.metadata().BackgroundTasks(path)
 	row := strings.Replace(nodeRefusalSuccess, "fallback-model", "primary-model", 1)
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -179,27 +182,27 @@ func TestModelRefusalScanWaitsForCompleteLine(t *testing.T) {
 	if _, err := file.WriteString(row[:len(row)/2]); err != nil {
 		t.Fatal(err)
 	}
-	n.backgroundTasks(path)
+	n.metadata().BackgroundTasks(path)
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := quickMeta{size: st.Size()}
-	n.mergeModelFallback(path, &m)
-	if m.modelFallback == nil {
+	m := metadata.FromTail(transcripttail.QuickMeta{Size: st.Size()})
+	n.metadata().MergeFallback(path, &m)
+	if m.Tail().ModelFallback == nil {
 		t.Fatal("incomplete line cleared fallback")
 	}
 	if _, err := file.WriteString(row[len(row)/2:] + "\n"); err != nil {
 		t.Fatal(err)
 	}
-	n.backgroundTasks(path)
+	n.metadata().BackgroundTasks(path)
 	st, err = os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.size = st.Size()
-	n.mergeModelFallback(path, &m)
-	if m.modelFallback != nil {
+	m = m.WithSize(st.Size())
+	n.metadata().MergeFallback(path, &m)
+	if m.Tail().ModelFallback != nil {
 		t.Fatal("completed model switch retained fallback")
 	}
 }
@@ -213,10 +216,10 @@ func TestModelRefusalSessionRow(t *testing.T) {
 	seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.watchBook.ReplaceActive(map[string]*watch{})
+	n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 	row := func() proto.Session {
 		t.Helper()
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s
 			}
@@ -253,11 +256,11 @@ func TestModelRefusalScanDoesNotReclassifyOlderSnapshot(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	n := refusalMetaNode()
 	st := writeLines(t, path, []string{nodeRefusalPrompt, nodeRefusalError})
-	m := readQuickMeta(path, st)
+	m := metadata.Read(path, st)
 	writeLines(t, path, []string{nodeRefusalPrompt, nodeRefusalError, nodeRefusalFallback, nodeRefusalError})
-	n.backgroundTasks(path)
-	n.mergeModelFallback(path, &m)
-	if m.modelFallback != nil || m.turnErr.code != "" {
+	n.metadata().BackgroundTasks(path)
+	n.metadata().MergeFallback(path, &m)
+	if m.Tail().ModelFallback != nil || m.Failure().Code != "" {
 		t.Fatalf("a later fallback reclassified an earlier failure: %+v", m)
 	}
 }
@@ -279,7 +282,7 @@ func TestModelRefusalNodeOutputsLeaveNothingHidden(t *testing.T) {
 	seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.watchBook.ReplaceActive(map[string]*watch{})
+	n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 	clean := func(what string, v any) []byte {
 		t.Helper()
 		b, err := json.Marshal(v)
@@ -292,7 +295,7 @@ func TestModelRefusalNodeOutputsLeaveNothingHidden(t *testing.T) {
 		return b
 	}
 	var row *proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == id {
 			row = &s
 		}

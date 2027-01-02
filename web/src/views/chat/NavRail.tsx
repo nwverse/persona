@@ -72,6 +72,19 @@ const OWN_KEYS = "[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-
 /** Throttle observer-driven re-measurements so streaming DOM growth does not force full layout every frame. */
 export const NAV_RAIL_OBSERVER_MS = 250;
 
+/** State whose setter ignores a write of the value it already holds: a scroll frame that selects the same tick and
+ *  the same track offset writes no state, so the rail does not re-render. */
+function useStableState<T>(initial: T): [T, (next: T) => void] {
+  const [value, setValue] = useState(initial);
+  const current = useRef(initial);
+  const set = useCallback((next: T) => {
+    if (Object.is(current.current, next)) return;
+    current.current = next;
+    setValue(next);
+  }, []);
+  return [value, set];
+}
+
 function labelOf(tick: NavRailTick): string {
   if (tick.preview) return tick.preview;
   if (tick.comments?.length) return tick.comments.join(" · ");
@@ -192,8 +205,8 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
   const enabled = finePointer || touch;
   const markOf = (tick: NavRailTick | undefined) => (tick ? marks?.get(tick.lineId ?? tick.retainedLineId ?? tick.id) : undefined);
   const [layout, setLayout] = useState<{ height: number; width: number; scrollbar: number } | null>(null);
-  const [trackTop, setTrackTop] = useState(0);
-  const [active, setActive] = useState<string | null>(null);
+  const [trackTop, setTrackTop] = useStableState(0);
+  const [active, setActive] = useStableState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewSelection | null>(null);
   const [filter, setFilter] = useState<HighlightFilter>("all");
@@ -242,7 +255,6 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     selected.current = null;
     suppressClick.current = false;
     setPreview(null);
-    setTrackTop(0);
   }, []);
 
   const measure = useCallback(() => {
@@ -285,6 +297,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
         setLayout(null);
         setActive(null);
         resetInteraction();
+        setTrackTop(0);
         return;
       }
       setLayout((old) => old?.height === availableHeight && old.width === width && old.scrollbar === scrollbar ? old : { height: availableHeight, width, scrollbar });
@@ -313,7 +326,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     const index = activeNavRailOffset(offsets.current, scroller.scrollTop + M.activeOffset);
     setActive(index === null ? null : list.current[index]?.id ?? null);
     keepActiveVisible.current(index);
-  }, [scroller, enabled, resetInteraction]);
+  }, [scroller, enabled, resetInteraction, setActive]);
 
   const schedule = useCallback(() => {
     if (!frame.current) frame.current = requestAnimationFrame(measure);
@@ -382,7 +395,12 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     };
     const onMutation: MutationCallback = (records) => {
       if (!trackedIds.current.size) return;
-      if (isTailOnlyMutation(records, parent, lastTick.current?.line ?? null, trackedIds.current)) return;
+      // Virtual transcript rows mount and unmount inside their own container, never as direct children of the content
+      // this rail measures. Ignoring those records keeps scroll-time recycling from scheduling a full re-measure of
+      // every tracked row on each scroll or scrollbar drag.
+      const relevant = records.filter((record) => !(record.target instanceof Element && record.target.closest("[data-virtual-transcript]")));
+      if (!relevant.length) return;
+      if (isTailOnlyMutation(relevant, parent, lastTick.current?.line ?? null, trackedIds.current)) return;
       pendingObserver.current = "mutation";
       armObserver(true);
     };
@@ -415,6 +433,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     resetInteraction();
     jumpRun.current++;
     setActive(null);
+    setTrackTop(0);
     setPending(null);
     setLayout(null);
     setFilter("all");
@@ -426,7 +445,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     checkResize.current = false;
     dirty.current = true;
     schedule();
-  }, [reset, finePointer, highlights, schedule, resetInteraction]);
+  }, [reset, finePointer, highlights, schedule, resetInteraction, setActive, setTrackTop]);
 
   useEffect(() => {
     if (!filterOpen) return;

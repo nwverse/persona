@@ -6,13 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
-	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -39,12 +40,16 @@ func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 	// The hub passes the methods in silent to a real RPC connection whose other end reads every request and never
 	// answers: a computer that still reads as connected while its node no longer responds (#13196).
 	peer, silent := connectedSilentNode(t), map[string]bool{DeviceSessionItems: true, DeviceSessionSend: true, "session.interrupt": true}
+	interrupt := make(chan error, 1)
 	h := &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 		if !silent[p.Method] {
 			return f.DeviceCall(ctx, p)
 		}
 		var out json.RawMessage
 		err := peer.Call(ctx, p.Method, p.Params, &out)
+		if p.Method == "session.interrupt" {
+			interrupt <- err
+		}
 		return out, err
 	}}
 	s := newQuietServiceOnHub(t, f, nil, shortSuperviseTimings, Options{Hub: h})
@@ -61,7 +66,7 @@ func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 	}{
 		{"agent_read", map[string]any{"machine": "mini", "session_id": sid, "turns": 1}, "the transcript could not be read"},
 		{"agent_send", map[string]any{"machine": "mini", "session_id": sid, "text": "status?"}, "check with agent_read before sending again"},
-		{"agent_interrupt", map[string]any{"machine": "mini", "session_id": sid}, "it is not known whether it was done"},
+		{"agent_interrupt", map[string]any{"machine": "mini", "session_id": sid}, ""},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			raw, _ := json.Marshal(tc.args)
@@ -74,7 +79,12 @@ func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 			select {
 			case res := <-done:
 				text := res.Content[0].Text
-				if !res.IsError || !strings.Contains(text, "did not answer within 0s") || !strings.Contains(text, tc.want) {
+				if tc.tool == "agent_interrupt" {
+					err := recvWithin(t, interrupt, time.Second, "no interrupt reached the peer")
+					if !res.IsError || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrNotSent) || time.Since(start) < bound {
+						t.Fatalf("interrupt: isError=%v rpc=%v", res.IsError, err)
+					}
+				} else if !res.IsError || !strings.Contains(text, "did not answer within 0s") || !strings.Contains(text, tc.want) {
 					t.Fatalf("result: %q (error=%v)", text, res.IsError)
 				}
 				if took := time.Since(start); took > 5*time.Second {

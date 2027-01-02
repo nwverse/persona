@@ -103,7 +103,7 @@ func TestAssistantSessionsListBackgroundWork(t *testing.T) {
 	n.mu.Lock()
 	n.localTranscripts.Paths().SetNow(id, path)
 	n.mu.Unlock()
-	for _, s := range n.assistantSessionsIn(nil) {
+	for _, s := range n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) != 1 || s.Background[0].ID != "beg3p1s7d" {
 				t.Fatalf("background: %+v", s.Background)

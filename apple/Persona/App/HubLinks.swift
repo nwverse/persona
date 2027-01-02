@@ -201,6 +201,7 @@ final class HubLink: Identifiable {
         self.fallback = config
         self.pins = pins
         self.agentsDisplay = agentsDisplay ?? AgentsDisplayStore(deps: .init(api: { nil }))
+        self.routePreferences = config.isDemo ? HubRoute.Preferences() : HubRoute.Preferences(group: group, store: .shared)
         live.usesSessionList = true
         #if os(iOS)
         live.usesExtensionUIStream = true
@@ -528,10 +529,52 @@ extension AppModel {
         return client
     }
 
+    /// Whether links are currently suspended (including suspension triggered by a background wake lease while the
+    /// foreground grace window was still pending, or a link initialized while the app was in the background).
+    var areLinksSuspended: Bool {
+        linksSuspendedAt != nil || links.contains { $0.live.suspended }
+    }
+
+    /// Common foreground bookkeeping shared by both full `resumeLinks()` and fast `resumeLinksQuick()`:
+    /// drops stale background wake leases, restores foreground route state, and bumps foreground cache epochs so
+    /// the next conversation open re-reads todos and extension declarations drop stale TTL entries.
+    private func recordForegroundReturn() {
+        backgroundWakeLeases.removeAll()
+        backgroundGraceExpired = false
+        routesInForeground = true
+        TodoStore.shared.cameToFront() // the first conversation opening reads the task list (#41256)
+        ExtensionDeclarations.changed() // what the extensions declare is read again (#41159)
+    }
+
+    /// Back in the app before background suspension closed the sockets (or from `.inactive`, e.g. Control Center):
+    /// keep live sockets and tunnels intact, probe each connected socket with a fast replacement timeout so a silently
+    /// dead link recovers quickly, and ensure any dropped link reconnects. Returns `true` when every non-demo link is
+    /// still connected and healthy (so the caller can skip a redundant full REST refresh).
+    @discardableResult
+    func resumeLinksQuick() -> Bool {
+        if areLinksSuspended {
+            resumeLinks()
+            return false
+        }
+        recordForegroundReturn()
+        var allHealthy = true
+        for link in links {
+            link.live.suspended = false
+            if link.live.state == .connected {
+                link.live.probe(replaceAfter: LiveConnection.probeReplaceAfter)
+                if !link.isDemo, link.live.stalled { allHealthy = false }
+            } else {
+                if !link.isDemo { allHealthy = false }
+                link.live.ensureConnected()
+            }
+            watchRoutes(link)
+        }
+        return allHealthy
+    }
+
     /// Back in the app: every group's socket opens again.
     func resumeLinks() {
-        backgroundWakeLeases.removeAll()
-        routesInForeground = true
+        recordForegroundReturn()
         let clearBackoff = RouteBackoffResumePolicy().shouldClear(
             suspendedAt: linksSuspendedAt,
             suspendedPathGeneration: linksSuspendedPathGeneration,
@@ -541,8 +584,6 @@ extension AppModel {
         linksSuspendedAt = nil
         linksSuspendedPathGeneration = nil
         addressBoard.cameToFront(at: .now) // probes from now on say what they came to (#11390)
-        TodoStore.shared.cameToFront() // the first conversation opening reads the task list (#41256)
-        ExtensionDeclarations.changed() // what the extensions declare is read again (#41159)
         reportGroups() // a period in front begins for Developing Persona's connection tally
         for link in links {
             link.live.suspended = false
@@ -554,11 +595,73 @@ extension AppModel {
         }
     }
 
+    /// Whether at least one background wake lease (`persona_wake`, HealthKit workout wake) currently owns the links.
+    var hasActiveBackgroundWake: Bool { !backgroundWakeLeases.isEmpty }
+
+    /// Whether a background wake lease or an in-flight `phone_*` tool call with an active background assertion
+    /// currently needs the live WebSocket to remain connected across background grace expiry.
+    var hasActiveBackgroundWork: Bool { !backgroundWakeLeases.isEmpty || !inFlightPhoneTools.isEmpty }
+
+    /// Suspends links when the background grace window expires (or iOS expires its background task), unless a
+    /// background wake lease or in-flight phone tool is currently active — in which case suspension is deferred to
+    /// the final `endBackgroundWake` or `endPhoneToolWork` so in-flight work is never cut off mid-flight.
+    func suspendLinksForGraceExpiry() {
+        guard !hasActiveBackgroundWork, !areLinksSuspended else { return }
+        suspendLinks()
+    }
+
+    /// Acquires a UIKit background task assertion for an in-flight `phone_*` tool call so the background grace
+    /// window keeps its socket open until `tool_result` flushes. When UIKit refuses a grant (`.invalid`), the call is
+    /// not tracked as an active background assertion so grace expiry still suspends cleanly before iOS freezes the app.
+    @discardableResult
+    func beginPhoneToolWork() -> UUID {
+        let id = UUID()
+        hubPairing.phoneToolExpiredDuringBegin = nil
+        let taskID = beginPhoneToolBackgroundTask { [weak self] in
+            self?.expirePhoneToolWork(id)
+        }
+        guard taskID != .invalid else { return id }
+        if hubPairing.phoneToolExpiredDuringBegin == id {
+            hubPairing.phoneToolExpiredDuringBegin = nil
+            endPhoneToolBackgroundTask(taskID)
+            return id
+        }
+        inFlightPhoneTools[id] = taskID
+        return id
+    }
+
+    /// Releases an in-flight phone tool's background assertion; if the background grace window already ended and no
+    /// other background wake or tool work remains while the app is still in the background, disconnects links
+    /// synchronously before ending the background task assertion.
+    func endPhoneToolWork(_ id: UUID) {
+        guard let taskID = inFlightPhoneTools.removeValue(forKey: id) else { return }
+        if backgroundGraceExpired, !hasActiveBackgroundWork, isApplicationInBackground() {
+            suspendLinks()
+        }
+        endPhoneToolBackgroundTask(taskID)
+    }
+
+    private func expirePhoneToolWork(_ id: UUID) {
+        guard let taskID = inFlightPhoneTools.removeValue(forKey: id) else {
+            hubPairing.phoneToolExpiredDuringBegin = id
+            if backgroundGraceExpired, !hasActiveBackgroundWork, isApplicationInBackground() {
+                suspendLinks()
+            }
+            return
+        }
+        if backgroundGraceExpired, !hasActiveBackgroundWork, isApplicationInBackground() {
+            suspendLinks()
+        }
+        endPhoneToolBackgroundTask(taskID)
+    }
+
     /// In the background: every socket closes (the hubs wake the phone with a silent push when they need it).
     func suspendLinks() {
         routesInForeground = false
-        linksSuspendedAt = .now
-        linksSuspendedPathGeneration = connection.pathGeneration
+        if linksSuspendedAt == nil {
+            linksSuspendedAt = .now
+            linksSuspendedPathGeneration = connection.pathGeneration
+        }
         addressBoard.wentToBackground(at: .now) // probes still running are cut short (#11390)
         for link in links {
             link.stopHealthRelay(notifyHub: true, forgetConsent: false)
@@ -600,7 +703,7 @@ extension AppModel {
         }
     ) {
         guard backgroundWakeLeases.remove(lease) != nil else { return }
-        if backgroundWakeLeases.isEmpty, isBackground() {
+        if !hasActiveBackgroundWork, isBackground() {
             suspendLinks()
         }
     }
@@ -728,6 +831,7 @@ extension AppModel {
         let link = link(group)
         let transport = connection.routeTransport
         let path = connection.pathGeneration
+        await link?.routePreferences.warmPersistedHints()
         let ordered = link?.routePreferences.order(candidates, on: transport) ?? candidates
         let deferred = HubRoute.usesManualOrder(candidates) ? [] : ordered.filter {
             link?.routePreferences.isDeferred($0, on: transport) == true

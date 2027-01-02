@@ -179,7 +179,7 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 	if got := read(); got.Supervision == nil || got.Supervision.State != "" || got.Supervision.Progress != nil {
 		t.Fatalf("supervision was not assigned as expected: %+v", got.Supervision)
 	}
-	if _, _, err := env.s.updateSupervision(t.Context(), row.ID, func(supervision *Supervision) bool {
+	if _, _, err := env.s.updateSupervision(t.Context(), row.ID, func(supervision *todobook.Supervision) bool {
 		supervision.State = todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -188,7 +188,7 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 	if got := read(); got.Supervision == nil || got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("supervision state not visible: %+v", got.Supervision)
 	}
-	if !env.s.noteProgress(t.Context(), row.ID, TaskProgress{Kind: "progress", Text: "Reading the notes", At: time.Now()}) {
+	if !env.s.noteProgress(t.Context(), row.ID, todobook.TaskProgress{Kind: "progress", Text: "Reading the notes", At: time.Now()}) {
 		t.Fatal("could not record in-memory supervisor progress")
 	}
 	if got := read(); got.Supervision == nil || got.Supervision.Progress == nil || got.Supervision.Progress.Text != "Reading the notes" {

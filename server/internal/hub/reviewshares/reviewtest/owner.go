@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 func CheckResolution(t *testing.T, fixture Fixture) {
@@ -47,7 +47,7 @@ func CheckResolution(t *testing.T, fixture Fixture) {
 
 	// Insert a historical reviewer comment whose sec-key points to Unrelated Table (sec-5),
 	// but whose quote_text lives under Rule Locks paragraph (sec-4).
-	_, err := store.CreateReviewComment(context.Background(), db.ReviewComment{
+	_, err := store.CreateReviewComment(context.Background(), reviewstore.ReviewComment{
 		ID:         "cmt_hist",
 		SnapshotID: snapID,
 		ReviewerID: "rev_anon",
@@ -100,7 +100,7 @@ func CheckResolution(t *testing.T, fixture Fixture) {
 		t.Fatalf("public GET failed: %d %s", pubW.Code, pubW.Body.String())
 	}
 	var pubOut struct {
-		Comments []db.ReviewComment `json:"comments"`
+		Comments []reviewstore.ReviewComment `json:"comments"`
 	}
 	_ = json.Unmarshal(pubW.Body.Bytes(), &pubOut)
 	if len(pubOut.Comments) != 2 {
@@ -117,9 +117,9 @@ func CheckResolution(t *testing.T, fixture Fixture) {
 	detReq.Header.Set("Authorization", "Bearer "+fixture.Token)
 	handler.ServeHTTP(detW, detReq)
 	var detOut struct {
-		Review   map[string]any          `json:"review"`
-		Comments []db.ReviewComment      `json:"comments"`
-		Events   []db.ReviewCommentEvent `json:"events"`
+		Review   map[string]any                   `json:"review"`
+		Comments []reviewstore.ReviewComment      `json:"comments"`
+		Events   []reviewstore.ReviewCommentEvent `json:"events"`
 	}
 	_ = json.Unmarshal(detW.Body.Bytes(), &detOut)
 	if len(detOut.Comments) != 3 {
@@ -169,7 +169,7 @@ func CheckOwnerAsset(t *testing.T, fixture Fixture) {
 	detW := httptest.NewRecorder()
 	handler.ServeHTTP(detW, detReq)
 	var detResp struct {
-		Assets []db.ReviewSnapshotAsset `json:"assets"`
+		Assets []reviewstore.ReviewSnapshotAsset `json:"assets"`
 	}
 	_ = json.Unmarshal(detW.Body.Bytes(), &detResp)
 	if len(detResp.Assets) != 1 {
