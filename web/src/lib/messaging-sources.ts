@@ -3,7 +3,7 @@
 // GET /conversations/{id}/messages) plugs into Persona's Messages tab without custom client code.
 // Optional capabilities (send, read, pinned, accounts, threads, reactions, chat_pins, etc.) are strictly gated.
 import { useEffect, useSyncExternalStore } from "react";
-import { api, ApiError, enc, errorText } from "./api";
+import { api, ApiError, credentialOwner, enc, errorText, getToken, onCredentialChange, subscribeCredentialOwner } from "./api";
 import type {
   MessagingAccount,
   MessagingAccounts,
@@ -209,6 +209,43 @@ export function createHubMessagingProvider(source: MessagingSource): MessagingSo
   return provider;
 }
 
+// -- Credential isolation helpers -------------------------
+
+let credentialGeneration = 0;
+let signedOut = false;
+
+function readCredentialOwner(): string {
+  try {
+    return typeof credentialOwner === "function" ? credentialOwner() : "";
+  } catch {
+    return "";
+  }
+}
+
+function readToken(): string {
+  try {
+    return typeof getToken === "function" ? getToken().trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+const subscribeOwner = (listener: () => void): (() => void) => {
+  try {
+    if (typeof window !== "undefined" && typeof subscribeCredentialOwner === "function") {
+      return subscribeCredentialOwner(listener);
+    }
+    if (typeof onCredentialChange === "function") {
+      return onCredentialChange(listener);
+    }
+  } catch {
+    // Partial ./api test mocks may omit credential subscription hooks.
+  }
+  return () => {};
+};
+
+let observedOwner = readCredentialOwner();
+
 // ── Discovered sources store ─────────────────────────────
 
 export interface MessagingSourcesState {
@@ -222,6 +259,7 @@ class MessagingSourcesStore {
   private s: MessagingSourcesState = { sources: [], loaded: false, loading: false };
   private listeners = new Set<() => void>();
   private inflight: Promise<MessagingSource[]> | null = null;
+  private generation = 0;
 
   get state(): MessagingSourcesState {
     return this.s;
@@ -239,17 +277,27 @@ class MessagingSourcesStore {
     this.listeners.forEach((l) => l());
   }
 
-  async refresh(): Promise<MessagingSource[]> {
+  refresh(): Promise<MessagingSource[]> {
+    const owner = readCredentialOwner();
+    const gen = credentialGeneration;
+    const storeGen = this.generation;
     if (this.inflight) return this.inflight;
     this.set({ loading: true });
+    const isCurrent = () =>
+      this.generation === storeGen
+      && credentialGeneration === gen
+      && readCredentialOwner() === owner;
+    let current!: Promise<MessagingSource[]>;
     const req = (async () => {
       try {
         const res = await api<MessagingSources>("/messaging");
+        if (!isCurrent()) return this.s.sources;
         const next = Array.isArray(res?.sources) ? res.sources : [];
         const sources = sameValue(this.s.sources, next) ? this.s.sources : next;
         this.set({ sources, loaded: true, loading: false, error: undefined });
         return sources;
       } catch (e) {
+        if (!isCurrent()) return this.s.sources;
         // Older hubs without /api/v1/messaging return 404: treat cleanly as no generic messaging sources.
         if (e instanceof ApiError && e.status === 404) {
           this.set({ sources: [], loaded: true, loading: false, error: undefined });
@@ -258,14 +306,18 @@ class MessagingSourcesStore {
         this.set({ loaded: true, loading: false, error: errorText(e) });
         return this.s.sources;
       } finally {
-        this.inflight = null;
+        if (this.inflight === current) {
+          this.inflight = null;
+        }
       }
     })();
-    this.inflight = req;
-    return req;
+    current = req;
+    this.inflight = current;
+    return current;
   }
 
   reset() {
+    this.generation += 1;
     this.inflight = null;
     this.s = { sources: [], loaded: false, loading: false };
     this.listeners.forEach((l) => l());
@@ -274,14 +326,22 @@ class MessagingSourcesStore {
 
 export const messagingSourcesStore = new MessagingSourcesStore();
 
+const getMessagingSourcesSnapshot = () => messagingSourcesStore.state;
+
 /** Reads and subscribes to the hub's discovered `contributes.messaging` sources. */
 export function useMessagingSources(active = true): MessagingSourcesState {
   const hasMessaging = useStore((s) => s.features.includes(MESSAGING_FEATURE));
   const featuresLoaded = useStore((s) => s.loaded || s.features.length > 0);
-  const state = useSyncExternalStore(messagingSourcesStore.subscribe, () => messagingSourcesStore.state);
+  const owner = useSyncExternalStore(subscribeOwner, readCredentialOwner, readCredentialOwner);
+  const state = useSyncExternalStore(
+    messagingSourcesStore.subscribe,
+    getMessagingSourcesSnapshot,
+    getMessagingSourcesSnapshot,
+  );
 
   useEffect(() => {
     if (!active) return;
+    if (signedOut && !readToken()) return;
     if (featuresLoaded && !hasMessaging) {
       if (messagingSourcesStore.state.sources.length || !messagingSourcesStore.state.loaded) {
         void messagingSourcesStore.refresh();
@@ -289,8 +349,11 @@ export function useMessagingSources(active = true): MessagingSourcesState {
       return;
     }
     void messagingSourcesStore.refresh();
-    return onHubEvent("hello", () => void messagingSourcesStore.refresh());
-  }, [active, hasMessaging, featuresLoaded]);
+    return onHubEvent("hello", () => {
+      if (signedOut && !readToken()) return;
+      void messagingSourcesStore.refresh();
+    });
+  }, [active, hasMessaging, featuresLoaded, owner]);
 
   return state;
 }
@@ -363,6 +426,10 @@ export class SourceConversationsStore {
   private listeners = new Set<() => void>();
   private revision = 0;
   private again = false;
+  private inflight: Promise<void> | null = null;
+  private generation = 0;
+  private owner = readCredentialOwner();
+  private credGen = credentialGeneration;
 
   constructor(private readonly provider: MessagingSourceProvider) {
     this.s = {
@@ -398,7 +465,35 @@ export class SourceConversationsStore {
     this.listeners.forEach((l) => l());
   }
 
+  resetForCredentialChange(): void {
+    this.owner = readCredentialOwner();
+    this.credGen = credentialGeneration;
+    this.generation += 1;
+    this.revision += 1;
+    this.again = false;
+    this.inflight = null;
+    this.s = {
+      source: this.provider.source,
+      capabilities: this.provider.capabilities,
+      accounts: [],
+      rows: [],
+      pinned: [],
+      pages: 1,
+      loaded: false,
+      loading: false,
+      loadingMore: false,
+    };
+    this.listeners.forEach((l) => l());
+  }
+
+  private syncCredential(): void {
+    const owner = readCredentialOwner();
+    if (this.owner === owner && this.credGen === credentialGeneration) return;
+    this.resetForCredentialChange();
+  }
+
   selectAccount(accountId: string | undefined) {
+    this.syncCredential();
     if (accountId === this.s.account) return;
     this.revision += 1;
     this.set({
@@ -415,122 +510,226 @@ export class SourceConversationsStore {
   }
 
   async refresh(): Promise<void> {
-    if (this.s.loading || this.s.loadingMore) {
+    this.syncCredential();
+    if (this.inflight) {
       this.again = true;
       return;
     }
-    do {
-      this.again = false;
-      const request = ++this.revision;
-      this.set({ loading: true });
+    const owner = readCredentialOwner();
+    const gen = credentialGeneration;
+    const storeGen = this.generation;
+    const isCurrent = () =>
+      this.generation === storeGen
+      && credentialGeneration === gen
+      && readCredentialOwner() === owner;
+    let current!: Promise<void>;
+    const req = (async () => {
       try {
-        let accounts = this.s.accounts;
-        let account = this.s.account;
-        if (this.provider.capabilities.hasAccounts && this.provider.accounts) {
-          try {
-            const acc = await this.provider.accounts();
-            accounts = acc.accounts ?? [];
-            if (!account && acc.default) account = acc.default;
-          } catch {
-            // keep last known account list
-          }
-        }
-
-        let rows: MessagingConversation[] = [];
-        let cursor: string | undefined;
-        const seen = new Set<string>();
-        let read = 0;
         do {
-          const p = await this.provider.conversations({ cursor, limit: MESSAGING_PAGE_LIMIT, account });
-          if (p.account && !account) account = p.account;
-          rows = mergeSourceRows(rows, p.conversations ?? []);
-          read += 1;
-          cursor = p.next_cursor || undefined;
-          if (cursor && seen.has(cursor)) cursor = undefined;
-          if (cursor) seen.add(cursor);
-        } while (cursor && read < this.s.pages);
-
-        let pinned: MessagingConversation[] = [];
-        if (this.provider.capabilities.hasPinned && this.provider.pinned) {
+          this.again = false;
+          const request = ++this.revision;
+          this.set({ loading: true });
           try {
-            const p = await this.provider.pinned(account);
-            pinned = keepUnchangedRows(this.s.pinned, p.conversations ?? []);
-          } catch {
-            pinned = this.s.pinned;
+            let accounts = this.s.accounts;
+            let account = this.s.account;
+            if (this.provider.capabilities.hasAccounts && this.provider.accounts) {
+              try {
+                const acc = await this.provider.accounts();
+                if (!isCurrent()) {
+                  this.syncCredential();
+                  return;
+                }
+                accounts = acc.accounts ?? [];
+                if (!account && acc.default) account = acc.default;
+              } catch {
+                if (!isCurrent()) {
+                  this.syncCredential();
+                  return;
+                }
+                // keep last known account list
+              }
+            }
+
+            let rows: MessagingConversation[] = [];
+            let cursor: string | undefined;
+            const seen = new Set<string>();
+            let read = 0;
+            do {
+              const p = await this.provider.conversations({ cursor, limit: MESSAGING_PAGE_LIMIT, account });
+              if (!isCurrent()) {
+                this.syncCredential();
+                return;
+              }
+              if (p.account && !account) account = p.account;
+              rows = mergeSourceRows(rows, p.conversations ?? []);
+              read += 1;
+              cursor = p.next_cursor || undefined;
+              if (cursor && seen.has(cursor)) cursor = undefined;
+              if (cursor) seen.add(cursor);
+            } while (cursor && read < this.s.pages);
+
+            let pinned: MessagingConversation[] = [];
+            if (this.provider.capabilities.hasPinned && this.provider.pinned) {
+              try {
+                const p = await this.provider.pinned(account);
+                if (!isCurrent()) {
+                  this.syncCredential();
+                  return;
+                }
+                pinned = keepUnchangedRows(this.s.pinned, p.conversations ?? []);
+              } catch {
+                if (!isCurrent()) {
+                  this.syncCredential();
+                  return;
+                }
+                pinned = this.s.pinned;
+              }
+            }
+
+            let status = this.s.status;
+            try {
+              const nextStatus = await this.provider.status(account);
+              if (!isCurrent()) {
+                this.syncCredential();
+                return;
+              }
+              status = nextStatus;
+            } catch {
+              if (!isCurrent()) {
+                this.syncCredential();
+                return;
+              }
+              // status is advisory when conversations already succeeded
+            }
+
+            if (!isCurrent()) {
+              this.syncCredential();
+              return;
+            }
+            if (request !== this.revision) {
+              this.set({ loading: false });
+              continue;
+            }
+            rows = keepUnchangedRows(this.s.rows, rows);
+            this.set({
+              account,
+              accounts,
+              rows,
+              pinned,
+              cursor,
+              pages: Math.max(read, 1),
+              loaded: true,
+              loading: false,
+              status,
+              problem: undefined,
+              moreProblem: undefined,
+            });
+          } catch (e) {
+            if (!isCurrent()) {
+              this.syncCredential();
+              return;
+            }
+            if (request !== this.revision) {
+              this.set({ loading: false });
+              continue;
+            }
+            const problem = classifySourceProblem(e);
+            if (problem.kind === "not_signed_in") {
+              this.set({ rows: [], pinned: [], cursor: undefined, pages: 1, loaded: true, loading: false, problem });
+            } else {
+              this.set({ loaded: true, loading: false, problem });
+            }
           }
-        }
-
-        let status = this.s.status;
-        try {
-          status = await this.provider.status(account);
-        } catch {
-          // status is advisory when conversations already succeeded
-        }
-
-        if (request !== this.revision) {
-          this.set({ loading: false });
-          continue;
-        }
-        rows = keepUnchangedRows(this.s.rows, rows);
-        this.set({
-          account,
-          accounts,
-          rows,
-          pinned,
-          cursor,
-          pages: Math.max(read, 1),
-          loaded: true,
-          loading: false,
-          status,
-          problem: undefined,
-          moreProblem: undefined,
-        });
-      } catch (e) {
-        if (request !== this.revision) {
-          this.set({ loading: false });
-          continue;
-        }
-        const problem = classifySourceProblem(e);
-        if (problem.kind === "not_signed_in") {
-          this.set({ rows: [], pinned: [], cursor: undefined, pages: 1, loaded: true, loading: false, problem });
-        } else {
-          this.set({ loaded: true, loading: false, problem });
+        } while (this.again && isCurrent());
+      } finally {
+        if (this.inflight === current) {
+          this.inflight = null;
         }
       }
-    } while (this.again);
+    })();
+    current = req;
+    this.inflight = current;
+    return current;
   }
 
   async more(): Promise<void> {
+    this.syncCredential();
     const { cursor, account } = this.s;
-    if (!cursor || this.s.loading || this.s.loadingMore) return;
+    if (!cursor || this.inflight) return;
+    const owner = readCredentialOwner();
+    const gen = credentialGeneration;
+    const storeGen = this.generation;
     const request = this.revision;
+    const isCurrent = () =>
+      this.generation === storeGen
+      && credentialGeneration === gen
+      && readCredentialOwner() === owner;
     this.set({ loadingMore: true, moreProblem: undefined });
-    try {
-      const p = await this.provider.conversations({ cursor, limit: MESSAGING_PAGE_LIMIT, account });
-      if (request !== this.revision) {
+    let shouldRefresh = false;
+    let current!: Promise<void>;
+    const req = (async () => {
+      try {
+        const p = await this.provider.conversations({ cursor, limit: MESSAGING_PAGE_LIMIT, account });
+        if (!isCurrent()) {
+          this.syncCredential();
+          return;
+        }
+        if (request !== this.revision) {
+          this.set({ loadingMore: false });
+          shouldRefresh = this.again;
+          return;
+        }
+        const next = p.next_cursor && p.next_cursor !== cursor ? p.next_cursor : undefined;
+        this.set({
+          rows: mergeSourceRows(this.s.rows, p.conversations ?? []),
+          cursor: next,
+          pages: this.s.pages + 1,
+          loadingMore: false,
+        });
+        shouldRefresh = this.again;
+      } catch (e) {
+        if (!isCurrent()) {
+          this.syncCredential();
+          return;
+        }
         this.set({ loadingMore: false });
-        return;
+        if (request !== this.revision) {
+          shouldRefresh = this.again;
+          return;
+        }
+        this.set({ moreProblem: errorText(e) });
+        shouldRefresh = this.again;
+      } finally {
+        if (this.inflight === current) {
+          this.inflight = null;
+        }
       }
-      const next = p.next_cursor && p.next_cursor !== cursor ? p.next_cursor : undefined;
-      this.set({
-        rows: mergeSourceRows(this.s.rows, p.conversations ?? []),
-        cursor: next,
-        pages: this.s.pages + 1,
-        loadingMore: false,
-      });
-    } catch (e) {
-      this.set({ loadingMore: false });
-      if (request !== this.revision) return;
-      this.set({ moreProblem: errorText(e) });
-    }
-    if (this.again) await this.refresh();
+    })();
+    current = req;
+    this.inflight = current;
+    await current;
+    if (shouldRefresh && isCurrent()) await this.refresh();
   }
 }
 
 const sourceStores = new Map<string, SourceConversationsStore>();
 
+function handleCredentialChange(): void {
+  const nextOwner = readCredentialOwner();
+  if (nextOwner && nextOwner === observedOwner) return;
+  observedOwner = nextOwner;
+  credentialGeneration += 1;
+  signedOut = !readToken();
+  for (const store of sourceStores.values()) store.resetForCredentialChange();
+  sourceStores.clear();
+  messagingSourcesStore.reset();
+}
+
+subscribeOwner(handleCredentialChange);
+
 /** Returns the tab's conversation store for a discovered messaging source. */
 export function sourceConversationsFor(source: MessagingSource): SourceConversationsStore {
+  readCredentialOwner();
   let store = sourceStores.get(source.id);
   if (!store || !sameValue(store.state.source, source)) {
     store = new SourceConversationsStore(createHubMessagingProvider(source));
@@ -540,6 +739,10 @@ export function sourceConversationsFor(source: MessagingSource): SourceConversat
 }
 
 export function resetSourceConversationsForTest(): void {
+  credentialGeneration += 1;
+  signedOut = false;
+  observedOwner = readCredentialOwner();
+  for (const store of sourceStores.values()) store.resetForCredentialChange();
   sourceStores.clear();
   messagingSourcesStore.reset();
 }
