@@ -855,6 +855,11 @@ round marked for the owner survives on the client. Replay the same text with an 
 relay ID: only the right delivery restores a missing recovery or approval marker. Check queued blocks on both sides
 of a wake, since entry membership alone does not determine which turn receives the promotion.
 
+Keep a followup's source separate from whether it continues existing work. Test a starred continuation alone,
+then add a second block under the same entry ID. The first block still supplies the origin if its sibling makes
+that entry visible. A skipped group leaves the preceding turn open; a hidden independent exchange closes it.
+The hub can also recognize a stopped task notice that the older cache reader must leave alone.
+
 ## Compare slot and time values as numbers, not JSON spellings (#52893)
 
 The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the

@@ -67,7 +67,7 @@ enum Provenance {
     #[serde(alias = "conversation", alias = "side_conversation")]
     Relay,
     Extension,
-    #[serde(alias = "notice", alias = "meeting")]
+    #[serde(rename = "notice", alias = "meeting")]
     System,
     #[serde(alias = "auto-continue")]
     AutoContinue,
@@ -124,7 +124,7 @@ pub(super) struct Injection {
 impl Injection {
     fn origin(&self) -> Provenance {
         match self.kind {
-            Some(InjectionKind::Followup) => Provenance::Scheduled,
+            Some(InjectionKind::Followup) => Provenance::Followup,
             _ if self.state == Some(State::Supervise) => Provenance::Supervision,
             Some(InjectionKind::ExtensionEvent) => Provenance::Extension,
             Some(InjectionKind::TaskNotice | InjectionKind::System) => Provenance::System,
@@ -390,6 +390,17 @@ impl Group {
             Some(Provenance::Relay) => Origin::Relay,
             Some(Provenance::Extension) => Origin::Extension,
             Some(Provenance::System) => Origin::System,
+            // turnOriginOf falls back to the injection for a source without a display
+            // origin. Another block in the same stem can still make the group visible.
+            Some(Provenance::Unknown | Provenance::AutoContinue)
+                if prompt == Some(Prompt::Continuation)
+                    || item
+                        .injected
+                        .as_ref()
+                        .is_some_and(|i| matches!(i.kind, Some(InjectionKind::Followup))) =>
+            {
+                Origin::Scheduled
+            }
             _ if !item.from.is_empty() => Origin::Relay,
             _ if bot => Origin::Extension,
             Some(Provenance::Unknown | Provenance::AutoContinue) => Origin::System,

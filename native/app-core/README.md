@@ -1473,11 +1473,14 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
 
 - `timeline_highlights` accepts one ordered `{items, pending_tool_use_ids?, starred_item_ids?}` transcript or
   `{inputs, stars}` for one cold session (up to 8 MiB). Both return `{inputs}` with compact positions only.
-  Text and image blocks share an entry stem. A hidden exchange still ends the preceding turn. Leading attachment
-  markup is ignored for `/loop` detection, not for input presence. Old unmarked notices retain their system or
-  extension origin. The replay follows hub annotation for restart continuations, relayed approvals and the first
-  supervision level. Queued blocks can promote a decision only inside the turn, never beyond a wake. The Go
-  comparison checks the raw reader separately, including where it lacks the delivery metadata.
+  Text and image blocks share an entry stem. A hidden exchange still ends the preceding turn, but whitespace
+  and continuations do not. A `followup` can supply the scheduled origin without starting a new turn:
+  the hub can recover a wake or usage-limit marker from local text with no injection or delivery ID. A literal
+  `scheduled_task` instead protects an external scheduler's instructions. Leading attachment markup is ignored
+  for `/loop` detection, not for input presence. Old task notices, including `stopped in the agent`, need the
+  notice marker in the body. The replay follows hub annotation for restart continuations, relayed approvals and
+  the first supervision level. Queued blocks can promote a decision only inside the turn, never beyond a wake.
+  The Go comparison checks the raw reader separately, including where it lacks the delivery metadata.
   Only live calls, stars and owner answers introduce marks. The cold overlay drops empty marks, `error`,
   `interrupted`, `delivered` and the old `changed_files` count field. It keeps other nonempty marks once,
   in first-seen order after the four known priorities. Only an empty origin denotes a user. An unfamiliar

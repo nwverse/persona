@@ -417,14 +417,27 @@ fn continuation_sources(rows: &mut Vec<Case>) {
             before_annotation: Some(position(Some(origin), Some("starred"))),
         });
     }
-    for (name, item) in [("implicit", opening(LIMIT)), ("explicit", followup(LIMIT))] {
+    // A sibling can make this stem visible. The first block still supplies its origin:
+    // notice and conversation win over the injection, whereas auto-continue only controls membership.
+    for (kind, origin, raw) in [
+        (None, "scheduled_task", None),
+        (Some("followup"), "scheduled_task", None),
+        (Some("notice"), "system", None),
+        (Some("conversation"), "conversation", None),
+        (Some("auto-continue"), "scheduled_task", Some("system")),
+        (Some("system"), "scheduled_task", Some("system")),
+    ] {
+        let mut first = opening(LIMIT);
+        if let Some(kind) = kind {
+            first["source"] = json!({"kind":kind});
+        }
         rows.push(Case {
-            name: format!("mixed/{name}"),
-            input: json!({"items":[item,
+            name: format!("mixed/{}", kind.unwrap_or("implicit")),
+            input: json!({"items":[first,
                 {"id":"u#1","seq":2,"role":"user","kind":"text","source":{"kind":"notice"},"text":"Update"}],
                 "origin_format":"wire","starred_item_ids":["u#0"]}),
-            want: position(Some("scheduled_task"), Some("starred")),
-            before_annotation: None,
+            want: position(Some(origin), Some("starred")),
+            before_annotation: raw.map(|kind| position(Some(kind), Some("starred"))),
         });
     }
 }
@@ -744,7 +757,7 @@ pub(super) fn check(go: &Value, history: &[Case], replies: &[Case], overlays: &[
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     assert_eq!(
         differences.len(),
-        19,
-        "10 recovery/approval rows, 7 owner-level digests and 2 restored continuations"
+        21,
+        "10 recovery/approval rows, 7 owner-level digests and 4 restored continuations"
     );
 }
