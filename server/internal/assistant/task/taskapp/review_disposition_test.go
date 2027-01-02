@@ -332,3 +332,15 @@ func TestMovedReviewHelpers(t *testing.T) {
 		t.Fatal("HasScheduleTime mismatch")
 	}
 }
+
+// The findings verdict went with the investigation gate. A caller with an older tool schema must not store it as a state.
+func TestRetiredFindingsVerdictIsRefused(t *testing.T) {
+	for name, err := range map[string]error{
+		"supervisor": taskapp.ValidateVerdict("findings", "", "", "", false, false, false),
+		"leader":     taskapp.ValidateLeaderVerdict("findings", "", "", false, false),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "verdict must be accepted") || strings.Contains(err.Error(), "findings") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

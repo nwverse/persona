@@ -262,9 +262,9 @@ const ReviewStageResult = "stage"
 // ValidateLeaderVerdict checks a task leader's review intent before looking up the worker.
 func ValidateLeaderVerdict(verdict, kind, note string, qualityDefect, hasUnmet bool) error {
 	switch verdict {
-	case "accepted", "rework", "needs_user", "cancelled", "findings", ReviewStageResult:
+	case "accepted", "rework", "needs_user", "cancelled", ReviewStageResult:
 	default:
-		return fmt.Errorf("verdict must be accepted, rework, needs_user, cancelled, findings or %s", ReviewStageResult)
+		return fmt.Errorf("verdict must be accepted, rework, needs_user, cancelled or %s", ReviewStageResult)
 	}
 	if err := ValidateReworkClassification(verdict, kind, qualityDefect); err != nil {
 		return err
@@ -279,9 +279,9 @@ func ValidateLeaderVerdict(verdict, kind, note string, qualityDefect, hasUnmet b
 func ValidateVerdict(verdict, kind, note, reason string, withdraw, userCheck, qualityDefect bool) error {
 	switch verdict {
 	case "accepted", "rework", "needs_user", "parked", "cancelled":
-	case "findings", ReviewStageResult:
+	case ReviewStageResult:
 	default:
-		return fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled, findings or %s", ReviewStageResult)
+		return fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled or %s", ReviewStageResult)
 	}
 	if err := ValidateReworkClassification(verdict, kind, qualityDefect); err != nil {
 		return err
