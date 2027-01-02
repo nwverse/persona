@@ -67,7 +67,7 @@ func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) e
 			return err
 		}
 		if creating {
-			return nil
+			return restoreMatterRootTx(ctx, tx, t.ID)
 		}
 	}
 	if t.PartOf != "" || t.Kind == KindConcern || t.ItemType == ItemTypePersonal || strings.HasPrefix(t.ID, "todo_ask_") || strings.HasPrefix(t.ID, "todo_od_") || t.DoneAt != nil {
@@ -90,10 +90,24 @@ func projectMatterTx(ctx context.Context, tx pgx.Tx, t TodoRow, creating bool) e
 	return err
 }
 
+// restoreMatterRootTx adds the contract an older manager left out for the open root of step: attaching, reviewing or
+// closing the step puts the root back under the health checks.
+func restoreMatterRootTx(ctx context.Context, tx pgx.Tx, step string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO matter_contracts(todo_id,self_contained)
+ SELECT r.id,false FROM `+todosTable+` s JOIN `+todosTable+` r ON r.id=s.part_of
+ WHERE s.id=$1 AND r.part_of='' AND r.done_at IS NULL AND r.kind<>'concern'
+ AND NOT starts_with(r.id,'todo_ask_') AND NOT starts_with(r.id,'todo_od_') AND r.item_type IS DISTINCT FROM 'personal'
+ ON CONFLICT (todo_id) DO NOTHING`, step)
+	return err
+}
+
 // Never infer an owner deadline from later estimates or ledger revisions.
 // Merged tasks, ordinary reviews and reopens share this lifecycle projection.
 func projectMatterReviewTx(ctx context.Context, tx pgx.Tx, id string, closed bool, ledger *TodoSupervisionRow) error {
 	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return err
+	}
+	if err := restoreMatterRootTx(ctx, tx, id); err != nil {
 		return err
 	}
 	if closed {
