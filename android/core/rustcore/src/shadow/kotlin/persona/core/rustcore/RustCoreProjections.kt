@@ -27,4 +27,7 @@ object RustCoreProjections {
     fun graphLayout(input: String): String = NativeBridge.projectGraphLayout(input)
     fun sessionInfo(input: String): String = NativeBridge.projectSessionInfo(input)
     fun inboxSources(input: String): String = NativeBridge.projectInboxSources(input)
+    fun speakersAlign(input: String): String = NativeBridge.projectSpeakersAlign(input)
+    fun agentHighlights(input: String): String = NativeBridge.projectAgentHighlights(input)
+    fun todoPush(input: String): String = NativeBridge.projectTodoPush(input)
 }

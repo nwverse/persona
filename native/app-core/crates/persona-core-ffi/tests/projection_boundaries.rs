@@ -448,6 +448,42 @@ fn c_abi_chat_replays_distinguish_owned_empty_results_from_rejection() {
     assert_eq!(project(export, &document), "# Notes\n");
 }
 
+#[cfg(all(feature = "snapshot-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_snapshots_distinguish_empty_success_and_preserve_legacy_decision_bytes() {
+    use persona_core::{
+        persona_core_project_agent_highlights as highlights, persona_core_project_speakers_align as align,
+        persona_core_project_todo_push as push,
+    };
+    use serde_json::json;
+
+    for replay in [align, highlights, push] {
+        for bad in [
+            b"".as_slice(),
+            b"\xff",
+            b"null",
+            b"[",
+            b"[]",
+            b"{}{}",
+            br#"{"expected":{}}"#,
+        ] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(
+        project(align, &json!({"operation":"number","input":{"raw_turns":[]}})),
+        json!({"next":1,"turns":[],"people":[]})
+    );
+    let empty = json!({"now":"2026-01-01T08:00:00+08:00","records":[]});
+    assert_eq!(
+        project(highlights, &empty),
+        json!({"mode":"rules","fallback_reason":"","groups":[],"generated_at":"2026-01-01T00:00:00Z"})
+    );
+    let raw = br#"{"owner":"m","todo":{"id":"t","asked_at":"2026-01-02T00:00:00Z","recommend":"a&b","options":["c"],"ask":"hidden"}}"#;
+    let expected = br#"{"category":"TODO_DECIDE","mutable_content":false,"todo":{"asked_at":"2026-01-02T00:00:00Z","id":"t","manager":"m","recommend":"a\u0026b"}}"#;
+    assert_eq!(call(push, raw).unwrap(), expected);
+}
+
 #[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
 #[test]
 fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {

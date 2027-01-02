@@ -793,6 +793,18 @@ export_replay!(Java_persona_core_rustcore_NativeBridge_projectScreenVideo, scree
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectSpeakersAlign,
+    speakers_align
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectAgentHighlights,
+    agent_highlights
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoPush, todo_push);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

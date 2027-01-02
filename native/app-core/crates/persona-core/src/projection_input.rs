@@ -210,6 +210,32 @@ impl<'de> Deserialize<'de> for Time {
     }
 }
 
+/// The reference adapters decode time.Time. Its RFC 3339 decoder requires
+/// uppercase T/Z and also accepts a comma before fractional seconds.
+#[cfg(feature = "snapshot-replay")]
+pub(super) fn go_timestamp(raw: &str) -> Option<Time> {
+    if raw.as_bytes().get(10) != Some(&b'T') || raw.ends_with('z') {
+        return None;
+    }
+    if raw.as_bytes().get(19) == Some(&b',') {
+        crate::state::utc_timestamp(&raw.replacen(',', ".", 1)).map(Time)
+    } else {
+        crate::state::utc_timestamp(raw).map(Time)
+    }
+}
+
+/// Match Go's binary64 conversion at threshold and tie boundaries without changing
+/// serde_json's float mode for the whole workspace.
+#[cfg(feature = "snapshot-replay")]
+pub(super) fn finite_number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    <&serde_json::value::RawValue>::deserialize(d)?
+        .get()
+        .parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
+}
+
 /// Unit variants also accept externally tagged objects. A projection tag must be a string.
 pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let text = Text::deserialize(d)?;

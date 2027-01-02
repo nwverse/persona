@@ -885,6 +885,12 @@ export_replay!(
 export_replay!(persona_core_project_todo_writes, todo_writes, REPLAY_LIMIT);
 export_replay!(persona_core_project_comments, comments, REPLAY_LIMIT);
 export_replay!(persona_core_project_map_tiles, map_tiles, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_speakers_align, speakers_align, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_agent_highlights, agent_highlights, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_todo_push, todo_push, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

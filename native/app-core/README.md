@@ -149,6 +149,7 @@ emulator results never fill the physical-device column.
 | `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
+| `speakers_align` / `agent_highlights` / `todo_push` | [23 timelines](../../spec/fixtures/speakers-align/cases.json), [four inventories](../../spec/fixtures/agent-highlights/ranking.json), [eight decisions](../../spec/fixtures/todo-push/todo_decide_push.json), bounded matrices and refusals | All 35 under CheckJNI, host/debug only | All 35, independent C11 client | | All 35 through the helper and optional hooks | All 35 via the Linux Node-API host, not the device loader | Offline replay only (#53152) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1251,6 +1252,48 @@ From `native/app-core` with Go, JDK 21, the Android SDK, Node.js 24, Python 3 an
 cargo build --locked -p persona-core-ohos --example host_replay
 PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/todo_comments_map_differential.mjs
 ```
+
+## Speaker alignment, agent highlights and to-do pushes (#53152)
+
+For native maintainers comparing snapshots off the UI thread. The default `snapshot-replay` feature adds three
+JSON projections to C, host/debug JNI and HarmonyOS. Android Release builds without this feature and exports
+none of the six replay symbols. Each request is at most 512 KiB of UTF-8. Refusals return empty bytes in C,
+a non-null empty string in JNI or an error in NAPI. An absent, throwing or rejected hook invokes the caller's
+TypeScript fallback once. The [manifest](tests/alignment_highlights_push_manifest.json) stores ordered names
+only. No case name or expected object is a projection input.
+
+- `speakers_align` takes `{operation, input}` with the [original kind and input](../../spec/fixtures/speakers-align/README.md).
+  Merge overlapping or touching intervals per original ID before pairing or attributing a line. Pair on rounded
+  nanosecond ticks below 2²² seconds, then numeric ID, first speech and cluster name. Resolve line ties by numeric
+  ID within the reference epsilon (1 ns). Count lines before merging; use the roster to combine seconds and decide
+  certainty. A canonical person with under 20 combined seconds can be minor; a merged-away ID cannot. Check coverage
+  within the supplied duration and use the shared Unicode Han table. Reject invalid timelines, work above 8,388,608
+  interval comparisons (upper bound) or more than 131,072 candidate pairs or returned overlap cells.
+- `agent_highlights` takes `{now, records}`. Filter before deduplicating. Compare windows at nanosecond precision,
+  decay on whole elapsed seconds, and sort Focused by owner or pin priority, then half-point buckets of the rounded
+  score. Cap Focused at 25 and Recently viewed at 15; do not cap Needs you. `seen_at` is a discounted fallback,
+  never a real open. The compact summary omits unset `seen_at` and `state_since`, as in the shared cases. The
+  differential restores those two zero timestamps before comparing with Go's compatibility encoder.
+- `todo_push` takes `{owner, todo}`. Only `answer` can offer distinct, whole options. Promote the recommendation
+  if present before limiting to four. An unknown rule opens the app without actions. Preserve the legacy payload
+  when the rule is absent. Only an accepted HTTP(S) link is forwarded. Compare the projected envelope byte for byte,
+  including escaping, key order and UTC nanoseconds. Alert fitting, transport, authorization and delivery stay outside.
+
+Run the [offline Go differential](tests/alignment_highlights_push_differential.py) from `native/app-core` with
+Python 3.10+ and the server's Go toolchain. Temporary `go test -overlay` files call the real domain methods,
+`agenthighlightsadapt.Project` and `pushburst.DecidePayloadIn`. Inputs include the 35 cases, seeded fleets,
+threshold neighbors, ties, sparse subrecords, future values and refusals. No server checkout changes are needed.
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" python3 -I tests/alignment_highlights_push_differential.py
+```
+
+For an additional Linux Node-API pass, run `bash tests/snapshot_napi.sh` with Node 24, its headers
+(`NODE_INCLUDE_DIR` if not under the Node prefix), a C compiler, a GNU-compatible linker and cached Cargo sources.
+The isolated host link retains the constructor's registration descriptor and name for Node's deferred use. The
+callbacks, argument conversions and return values are the generated binding's. This is not an OHOS device or HAP
+run. The regular core lane uses `host_replay`, checks the OHOS target and verifies the NAPI declarations.
 
 ## Filed counts, preference scope and file types (#52668)
 

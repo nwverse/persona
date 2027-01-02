@@ -1,0 +1,313 @@
+use std::collections::BTreeSet;
+
+use persona_core::{REPLAY_LIMIT, agent_highlights, speakers_align, todo_push};
+use serde_json::{Value, json};
+
+type Project = fn(&str) -> Result<String, &'static str>;
+
+fn run(project: Project, input: Value) -> Value {
+    serde_json::from_str(&project(&input.to_string()).unwrap()).unwrap()
+}
+
+fn same(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) => (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() <= 1e-9,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && b.iter().all(|(k, v)| a.get(k).is_some_and(|x| same(x, v)))
+        }
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        _ => actual == expected,
+    }
+}
+
+#[test]
+fn utf8_bytes_bound_real_requests() {
+    for (project, raw) in [
+        (
+            speakers_align::project_json as Project,
+            r#"{"operation":"number","input":{"raw_turns":[[0,1,"🐾"]]}}"#,
+        ),
+        (
+            agent_highlights::project_json,
+            r#"{"now":"2026-12-01T00:00:00Z","records":[]}"#,
+        ),
+        (
+            todo_push::project_json,
+            r#"{"owner":"m","todo":{"id":"t","recommend":"🐾","asked_at":"2026-01-01T00:00:00Z"}}"#,
+        ),
+    ] {
+        let control = project(raw).unwrap();
+        let padded = format!("{raw}{}", " ".repeat(REPLAY_LIMIT - raw.len()));
+        assert_eq!(project(&padded).unwrap(), control);
+        assert!(project(&(padded + " ")).is_err());
+    }
+}
+
+#[test]
+fn numbering_is_independent_of_order_and_matches_only_once() {
+    for old in ["s1", "s2", "s10"] {
+        for left in 1..=10 {
+            for right in 1..=10 {
+                for swapped in [true, false] {
+                    let mut raw = [[0, left], [10, 10 + right]];
+                    if swapped {
+                        raw.reverse();
+                    }
+                    let turns = raw.map(|[a, b]| json!([a, b, if a == 0 { "later_key" } else { "a" }]));
+                    let result = run(
+                        speakers_align::project_json,
+                        json!({"operation":"pair","input":{
+                        "prev_turns":[[0,18,old],[1,20,old]],"raw_turns":turns,"next":11,
+                        "people":[{"id":old,"me":true,"name":"  User "}]}}),
+                    );
+                    assert_eq!(result["next"], 12);
+                    assert_eq!(
+                        result["people"],
+                        json!([{"id":old,"me":true,"name":"User"},{"id":"s11"}])
+                    );
+                    let first = usize::from(swapped);
+                    assert_eq!(result["turns"][first][2], if left >= right { old } else { "s11" });
+                    assert_eq!(result["turns"][1 - first][2], if left >= right { "s11" } else { old });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overlap_is_a_union_before_merging_and_thresholds_are_not_rounded_for_display() {
+    for split in 1..10 {
+        for quality in ["ok", "low"] {
+            for minor in [false, true] {
+                let got = run(
+                    speakers_align::project_json,
+                    json!({"operation":"align","input":{
+                    "turns":[[0,split,"s10"],[0,split,"s10"],[split,10,"s2"]],"covered":[[0,3],[1,5]],
+                    "timing":"exact","quality":quality,"next":11,"people":[{"id":"s10","minor":minor},{"id":"s2"}],
+                    "segments":[{"start":0,"end":10,"source":"device"}]}}),
+                );
+                let row = &got["results"][0];
+                assert_eq!(row["over"]["s10"].as_f64(), Some(split.into()));
+                assert_eq!(row["speaker"], if split > 5 { "s10" } else { "s2" });
+                assert_eq!(
+                    row["speaker_unsure"],
+                    quality == "low" || (3..=7).contains(&split) || (minor && split > 5)
+                );
+            }
+        }
+    }
+    let got = run(
+        speakers_align::project_json,
+        json!({"operation":"stats","input":{
+        "turns":[[0,8,"s1"],[5,10,"s1"],[10,19,"s2"]],"covered":[[0,20]],"timing":"turn","next":4,
+        "people":[{"id":"s3"},{"id":"s1"},{"id":"s2","merged_into":"s1"}],
+        "segments":[{"start":0,"end":19,"source":"hub"}]}}),
+    );
+    assert!(same(
+        &got,
+        &json!({"original":{"s1":[10,1],"s2":[9,0]},"merged":{"s1":[19,1]},"minor_ids":["s3","s1"]})
+    ));
+}
+
+#[test]
+fn malformed_timelines_and_expansion_are_refused() {
+    for turn in [
+        json!([0, 0, "c"]),
+        json!([1, 0, "c"]),
+        json!([-1, 1, "c"]),
+        json!([0, 1, " "]),
+        json!([1, 2]),
+        json!([0, 1, "c", 2]),
+    ] {
+        let input = json!({"operation":"number","input":{"raw_turns":[turn]}});
+        assert!(speakers_align::project_json(&input.to_string()).is_err());
+    }
+    for prev in ["s0", "s001", "S1", "s+1", "s9223372036854775807"] {
+        let request = json!({"operation":"pair","input":{"prev_turns":[[0,5,prev]],"raw_turns":[[0,5,"c"]]}});
+        assert!(speakers_align::project_json(&request.to_string()).is_err());
+    }
+    let dense: Vec<_> = (1..=400).map(|i| json!([0, 5, format!("s{i}")])).collect();
+    let input = json!({"operation":"pair","input":{"prev_turns":dense,"raw_turns":dense}}).to_string();
+    assert!(input.len() < REPLAY_LIMIT && speakers_align::project_json(&input).is_err());
+    for bad in [
+        r#"{"operation":{"number":null},"input":{"raw_turns":[]}}"#,
+        r#"{"operation":"stats","input":{"turns":[],"segments":[],"covered":[],"timing":"future"}}"#,
+        r#"{"operation":"number","input":{"raw_turns":[[0,1e309,"x"]]}}"#,
+        r#"{"operation":"trim","input":{"length":1,"turns":[],"length":2}}"#,
+        r#"{"operation":"pair","input":{"prev_turns":[],"raw_turns":[],"next":3,"people":[{"id":"s1","merged_into":"s2"},{"id":"s2","merged_into":"s1"}]}}"#,
+    ] {
+        assert!(speakers_align::project_json(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn caps_and_dedup_apply_after_visibility_with_a_total_tie_break() {
+    let now = "2026-12-07T12:00:00Z";
+    for n in [0, 1, 14, 15, 16, 24, 25, 26, 40] {
+        let mut records = Vec::new();
+        for i in (0..n).rev() {
+            for state in ["needs_you", "working", "idle"] {
+                let row = json!({"machine_id":"m", "session_id":format!("{state}-{i:03}"), "state":state});
+                records.push(json!({"session":row,"hidden_by_directory":true}));
+                records.push(json!({"session":row,"last_opened_at":"2026-12-04T12:00:00Z"}));
+                records.push(json!({"session":row,"pin_session":true}));
+            }
+        }
+        let result = run(agent_highlights::project_json, json!({"now":now,"records":records}));
+        let groups = result["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), if n == 0 { 0 } else { 3 });
+        for (group, (state, cap)) in groups.iter().zip([("needs_you", n), ("working", 25), ("idle", 15)]) {
+            let items = group["items"].as_array().unwrap();
+            assert_eq!(items.len(), n.min(cap));
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(item["session_id"], format!("{state}-{i:03}"));
+                assert_eq!(item["pinned"], false);
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_stop_window_unknown_phase_and_sparse_summary() {
+    for (stamp, included) in [
+        ("2026-12-06T11:59:59.999999999Z", false),
+        ("2026-12-06T12:00:00Z", true),
+    ] {
+        let result = run(
+            agent_highlights::project_json,
+            json!({"now":"2026-12-07T13:00:00+01:00", "records":[
+                {"session":{"machine_id":"m","session_id":"stop","updated_at":stamp,"turn_error":"stop"}},
+                {"session":{"machine_id":"m","session_id":"fresh","state":"working","last_text":"🪴".repeat(205),
+                    "queued":["private"], "view":{"phase":"next","counted":true,"rank":0}}}
+            ]}),
+        );
+        let groups = result["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1 + usize::from(included));
+        let item = &groups.last().unwrap()["items"][0];
+        assert_eq!(item["reason_code"], "working");
+        assert_eq!(item["summary"]["view"]["phase"], "next");
+        assert_eq!(item["summary"]["last_text"], "🪴".repeat(200));
+        assert_eq!(item["summary"]["current_summary"], "🪴".repeat(79) + "…");
+        assert!(item["summary"].get("queued").is_none());
+    }
+}
+
+#[test]
+fn only_explicit_answer_can_offer_whole_distinct_options() {
+    let labels = ["A", " B ", "A", "", "\u{3000}", "b", "c", "🪴"];
+    for bitset in 0..1 << labels.len() {
+        let options: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bitset & (1 << i) != 0)
+            .map(|(_, s)| *s)
+            .collect();
+        for rule in ["", "answer", "open_only", "future"] {
+            let got = run(
+                todo_push::project_json,
+                json!({"owner":"", "todo":{
+                "id":"t","recommend":"🪴", "asked_at":"2026-01-01T02:00:00.123400+02:00",
+                "options":options,"ask":"q","lockscreen":rule,"responses":["extra"]}}),
+            );
+            let row = &got["todo"];
+            assert_eq!(row["asked_at"], "2026-01-01T00:00:00.1234Z");
+            assert!(row.get("manager").is_none() && row.get("responses").is_none());
+            assert_eq!(row.get("ask").is_some(), !rule.is_empty());
+            let mut expected = Vec::new();
+            if rule == "answer" {
+                let mut seen = BTreeSet::new();
+                expected.extend(
+                    options
+                        .iter()
+                        .copied()
+                        .filter(|s| !s.trim().is_empty() && seen.insert(*s)),
+                );
+                expected.sort_by_key(|s| *s != "🪴");
+                expected.truncate(4);
+            }
+            assert_eq!(got["mutable_content"], !expected.is_empty());
+            if expected.is_empty() {
+                assert!(row.get("options").is_none());
+            } else {
+                assert_eq!(row["options"], json!(expected));
+            }
+            if matches!(rule, "future" | "open_only") {
+                assert_eq!(row["lockscreen"], "open_only");
+                assert_eq!(got["category"], "TODO_DECIDE_OPEN");
+            }
+        }
+    }
+}
+
+#[test]
+fn refuse_bad_clocks_tags_or_positional_objects() {
+    for case in [
+        r#"{"now":"2026-02-30T00:00:00Z","records":[]}"#,
+        r#"{"now":"2026-01-01T00:00:00Z","records":[{"session":[]}]}"#,
+        r#"{"now":"2026-01-01T00:00:00Z","records":[{"session":{},"open_ema":1e309}]}"#,
+        r#"{"now":"2026-01-01T00:00:00Z","records":[{"session":{"view":{"phase":{}}}}]}"#,
+    ] {
+        assert!(agent_highlights::project_json(case).is_err(), "{case}");
+    }
+    for rule in [
+        r#"{"answer":null}"#,
+        "true",
+        "[]",
+        "1",
+        "null",
+        r#""answer","lockscreen":"open_only""#,
+    ] {
+        let raw =
+            r#"{"owner":"m","todo":{"id":"t","recommend":"a","asked_at":"2026-01-01T00:00:00Z","lockscreen":RULE}}"#
+                .replace("RULE", rule);
+        assert!(todo_push::project_json(&raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn complete_official_snapshots_and_closed_requests() {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../tests/alignment_highlights_push_manifest.json")).unwrap();
+    assert_eq!(manifest.as_object().unwrap().len(), 3);
+    for (suite, count, project, document) in [
+        (
+            "speakers_align",
+            23,
+            speakers_align::project_json as Project,
+            include_str!("../../../../../spec/fixtures/speakers-align/cases.json"),
+        ),
+        (
+            "agent_highlights",
+            4,
+            agent_highlights::project_json,
+            include_str!("../../../../../spec/fixtures/agent-highlights/ranking.json"),
+        ),
+        (
+            "todo_push",
+            8,
+            todo_push::project_json,
+            include_str!("../../../../../spec/fixtures/todo-push/todo_decide_push.json"),
+        ),
+    ] {
+        let doc: Value = serde_json::from_str(document).unwrap();
+        assert_eq!(doc["version"], 1);
+        let rows = doc["cases"].as_array().unwrap();
+        let names: Vec<_> = rows.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), count);
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), count);
+        assert_eq!(manifest[suite], json!(names));
+        for row in rows {
+            let input = if suite == "speakers_align" {
+                json!({"operation":row["kind"], "input":row["input"]})
+            } else {
+                row["input"].clone()
+            };
+            let got = run(project, input);
+            assert!(same(&got, &row["expected"]), "{}: {got}", row["name"]);
+            assert!(project(&row.to_string()).is_err());
+        }
+        for bad in ["", "{", "null", "{}", "[]", "false", "{}{}"] {
+            assert!(project(bad).is_err());
+        }
+    }
+}

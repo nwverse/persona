@@ -1,0 +1,152 @@
+//! Project a decision's notification fields, not an alert or permission to answer it.
+//! The transport still owns delivery, alert fitting and any final removal of actions.
+
+use crate::hub_url::{hub_host, valid_escapes};
+use crate::ids_wire::TodoID;
+use crate::projection_input::{Record, Time, escape_json, go_timestamp, record, word};
+use crate::turns::timestamp_text;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const INVALID: &str = "todo_push: invalid decision";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    owner: String,
+    todo: Record<Decision>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LockRule {
+    #[default]
+    #[serde(rename = "")]
+    Legacy,
+    Answer,
+    OpenOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    id: TodoID,
+    asked_at: String,
+    recommend: String,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(rename = "responses")]
+    _responses: Option<Vec<String>>,
+    #[serde(default)]
+    ask: String,
+    #[serde(default, deserialize_with = "word")]
+    lockscreen: LockRule,
+    #[serde(default)]
+    link: String,
+}
+
+// Match textfmt.ValidWebURL: the prose filter precedes net/url, not the browser's
+// URL parser. The query stays opaque. In particular an escaped host cannot encode
+// ASCII and a malformed escape in the path or fragment invalidates the link.
+fn web_link(raw: &str) -> Option<&str> {
+    let url = raw.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    if rest.contains([
+        ' ', '\t', '\n', '\r', '\x0c', '<', '>', '(', ')', '[', ']', '"', '\'', '，', '。', '；', '、', '）',
+    ]) {
+        return None;
+    }
+    let (base, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let path = base.split_once('?').map_or(base, |(path, _)| path);
+    let (authority, path) = path.split_once('/').unwrap_or((path, ""));
+    if base.bytes().any(|b| b.is_ascii_control()) || !valid_escapes(path) || !valid_escapes(fragment) {
+        return None;
+    }
+    let (user, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    if !valid_escapes(user)
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&*+,;=%@".contains(&b))
+    {
+        return None;
+    }
+    // The reference checks Host, not Hostname: a port alone is nonempty too.
+    if host.is_empty()
+        || host
+            .split_once(':')
+            .is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    hub_host(host, false)?;
+    Some(url)
+}
+
+impl Decision {
+    fn labels(&self) -> Vec<&str> {
+        // Look for the recommendation before taking four. Do not synthesize it
+        // when it is not an option; the untrimmed string is the answer identity.
+        let mut labels = Vec::with_capacity(4);
+        if !self.recommend.trim().is_empty() && self.options.contains(&self.recommend) {
+            labels.push(self.recommend.as_str());
+        }
+        for label in &self.options {
+            if !label.trim().is_empty() && !labels.contains(&label.as_str()) {
+                labels.push(label);
+                if labels.len() == 4 {
+                    break;
+                }
+            }
+        }
+        labels
+    }
+}
+
+#[derive(Serialize)]
+struct ProjectedDecision<'a> {
+    category: &'static str,
+    mutable_content: bool,
+    todo: &'a serde_json::Value,
+}
+
+pub fn project_json(input: &str) -> Result<String, &'static str> {
+    if input.len() > crate::REPLAY_LIMIT {
+        return Err(INVALID);
+    }
+    let Envelope { owner, todo } = record(input).ok_or(INVALID)?;
+    let Time(at) = go_timestamp(&todo.asked_at).ok_or(INVALID)?;
+    let asked_at = timestamp_text(at).ok_or(INVALID)?;
+    let mut fields = json!({"id": todo.id, "asked_at": asked_at, "recommend": todo.recommend});
+    if !owner.is_empty() {
+        fields["manager"] = owner.into();
+    }
+    if let Some(link) = web_link(&todo.link) {
+        fields["link"] = link.into();
+    }
+    if !matches!(todo.lockscreen, LockRule::Legacy) && !todo.ask.is_empty() {
+        fields["ask"] = json!(todo.ask);
+    }
+    let category = match todo.lockscreen {
+        LockRule::Legacy => "TODO_DECIDE",
+        LockRule::Answer => {
+            fields["lockscreen"] = "answer".into();
+            let labels = todo.labels();
+            if !labels.is_empty() {
+                fields["options"] = json!(labels);
+            }
+            "TODO_DECIDE"
+        }
+        LockRule::OpenOnly | LockRule::Unknown => {
+            fields["lockscreen"] = "open_only".into();
+            "TODO_DECIDE_OPEN"
+        }
+    };
+    serde_json::to_string(&ProjectedDecision {
+        category,
+        mutable_content: fields.get("options").is_some(),
+        todo: &fields,
+    })
+    .map(escape_json)
+    .map_err(|_| INVALID)
+}

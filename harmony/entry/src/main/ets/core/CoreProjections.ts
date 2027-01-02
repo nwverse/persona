@@ -90,6 +90,10 @@ export interface CoreProjectionHooks {
   coreProjectTodoWrites?: (input: string) => string;
   coreProjectComments?: (input: string) => string;
   coreProjectMapTiles?: (input: string) => string;
+  /** Optional snapshot checks only. Never deliver or authorize from a replay. */
+  coreProjectSpeakersAlign?: (input: string) => string;
+  coreProjectAgentHighlights?: (input: string) => string;
+  coreProjectTodoPush?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -171,6 +175,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTodoWrites) next.coreProjectTodoWrites = source.coreProjectTodoWrites;
   if (source.coreProjectComments) next.coreProjectComments = source.coreProjectComments;
   if (source.coreProjectMapTiles) next.coreProjectMapTiles = source.coreProjectMapTiles;
+  if (source.coreProjectSpeakersAlign) next.coreProjectSpeakersAlign = source.coreProjectSpeakersAlign;
+  if (source.coreProjectAgentHighlights) next.coreProjectAgentHighlights = source.coreProjectAgentHighlights;
+  if (source.coreProjectTodoPush) next.coreProjectTodoPush = source.coreProjectTodoPush;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -262,6 +269,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTodoWrites) merged.coreProjectTodoWrites = hooks.coreProjectTodoWrites;
   if (hooks.coreProjectComments) merged.coreProjectComments = hooks.coreProjectComments;
   if (hooks.coreProjectMapTiles) merged.coreProjectMapTiles = hooks.coreProjectMapTiles;
+  if (hooks.coreProjectSpeakersAlign) merged.coreProjectSpeakersAlign = hooks.coreProjectSpeakersAlign;
+  if (hooks.coreProjectAgentHighlights) merged.coreProjectAgentHighlights = hooks.coreProjectAgentHighlights;
+  if (hooks.coreProjectTodoPush) merged.coreProjectTodoPush = hooks.coreProjectTodoPush;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -440,6 +450,18 @@ export function projectCommentsOrFallback<T>(input: string, decode: (json: strin
 
 export function projectMapTilesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectMapTiles, input, decode, pureTS);
+}
+
+export function projectSpeakersAlignOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSpeakersAlign, input, decode, pureTS);
+}
+
+export function projectAgentHighlightsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentHighlights, input, decode, pureTS);
+}
+
+export function projectTodoPushOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoPush, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {
