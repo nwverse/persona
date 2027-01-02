@@ -16,6 +16,7 @@ import {
   previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
   type PreviewMessage, type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers, type PreviewSize,
 } from "../../lib/preview";
+import { browserSigninsPath, type RemoteBrowserCookieProfile } from "../../lib/cookies";
 import { classifyLinkURL } from "../../lib/link-routing-engine";
 import { sessionCan } from "../../lib/format";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
@@ -29,13 +30,24 @@ import { Icon } from "../../ui/icons";
 import { SelectListbox } from "../../ui/SelectListbox";
 import { hasKey, t } from "../../i18n";
 import { PanelHeader } from "../../ui/PanelHeader";
-import { FILE_PREVIEW_PORT, projectFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
+import { FILE_PREVIEW_PORT, FILE_PREVIEW_SIGNINS, projectFilePreviewToolbar, type ProjectedFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
+import {
+  nodePreviewWebRTCAdvertised, PreviewRTCClient, RTC_CONNECT_TIMEOUT_MS, rtcSignalPath,
+  type RTCFallbackReason, type RTCSignal, type RTCState,
+} from "../../lib/preview-rtc";
+import {
+  handoffIdentityKey, machineSupportsOpenURL, parseBlockedHandoffMessage, parsePageHandoffMessage,
+  safeHandoffHTTPURL, type PreviewHandoffReason,
+} from "../../lib/preview-handoff";
+import { PreviewHandoffControl } from "./PreviewHandoffControl";
 
 const RECOVERY_PROBE_MS = 4000;
+// Phone preview frame shape shared by the direct iframe, canvas and video surfaces.
+const PHONE_FRAME_CLASS = "rounded-[18px] shadow-overlay";
 
 /** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
 function remembered(mid: string, sid: string): { port: number; path: string } | null {
@@ -94,6 +106,8 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
   const machine = useStore((s) => s.machines.find((m) => m.id === mid));
   const hasPreviewOrigin = useStore((s) => hubHas(s.features, PREVIEW_ORIGIN_FEATURE));
   const machineName = machine?.name || mid;
+  const webrtcHint = nodePreviewWebRTCAdvertised(machine);
+  const supportsOpenURL = machineSupportsOpenURL(machine);
   const hostnames = useMemo(() => (machine?.hostname ? [machine.hostname] : []), [machine?.hostname]);
   const ports = session?.ports;
   // A server runs in a new tab of the session's terminal workspace; a runtime engine's session (Paseo's) names a workspace with none.
@@ -241,7 +255,16 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
     }
   };
 
-  const items: MenuItem[] = [
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const previewPlacement = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const previewPortVis = previewPlacement.previewPort;
+  const live = phase.kind === "live" ? phase : null;
+  const signinsMore = remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore;
+  const items: MenuItem[] = remoteMode ? [] : [
     ...options.map((o) => ({
       key: o.key,
       label: o.name,
@@ -255,13 +278,19 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
     // opens custom localhost port dialog from servers menu
     { key: "other", label: t("preview.other_port"), icon: "plus", divider: options.length > 0, onSelect: () => setOther(true) },
   ];
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(NARROW);
-  const previewPortVis = useMemo(
-    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular").previewPort,
-    [publicPlacements, narrow],
-  );
-  const live = phase.kind === "live" ? phase : null;
+  if (remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore) {
+    // projected core/files.preview-signins overflow menu row
+    items.push({
+      key: "preview-signins",
+      placementId: FILE_PREVIEW_SIGNINS,
+      label: t("machines-browserlogins.title"),
+      icon: "lock" as const,
+      onSelect: () => {
+        onClose();
+        navigate(browserSigninsPath(mid, remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"));
+      },
+    });
+  }
   const livePortKey = live ? previewPortKey(mid, live.port) : "";
   const liveMode: PreviewMode = live
     ? initialPreviewMode({
@@ -315,27 +344,45 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
         subtitle={subtitle}
         onClose={onClose}
         actions={
-          (options.length > 0 || live) && previewPortVis !== "hidden" && (
-            previewPortVis === "more" ? (
-              <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
-                {/* projected core/files.preview-port overflow trigger */}
-                <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode} />
+          <>
+            {remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSignins && (
+              <PreviewBrowserSignins
+                data-ui-placement={FILE_PREVIEW_SIGNINS}
+                projected={previewPlacement}
+                mid={mid}
+                profile={remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"}
+                onClose={onClose}
+              />
+            )}
+            {remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore
+              && !((options.length > 0 || live) && previewPortVis === "more") && (
+              <span data-ui-placement={FILE_PREVIEW_SIGNINS} className="inline-flex shrink-0 items-center">
+                {/* projected core/files.preview-signins overflow trigger */}
+                <IconButton data-ui-placement={FILE_PREVIEW_SIGNINS} icon="more" label={t("preview.more")} onClick={menu.open} active={Boolean(menu.anchor)} />
               </span>
-            ) : (
-              // projected core/files.preview-port switcher
-              <button
-                type="button"
-                data-ui-placement={FILE_PREVIEW_PORT}
-                onClick={menu.open}
-                disabled={remoteMode}
-                aria-haspopup="menu"
-                className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-              >
-                {t("preview.servers")}
-                <Icon name="chevron" size={12} />
-              </button>
-            )
-          )
+            )}
+            {(options.length > 0 || live) && previewPortVis !== "hidden" && (
+              previewPortVis === "more" ? (
+                <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
+                  {/* projected core/files.preview-port overflow trigger */}
+                  <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode && !signinsMore} />
+                </span>
+              ) : (
+                // projected core/files.preview-port switcher
+                <button
+                  type="button"
+                  data-ui-placement={FILE_PREVIEW_PORT}
+                  onClick={menu.open}
+                  disabled={remoteMode}
+                  aria-haspopup="menu"
+                  className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                >
+                  {t("preview.servers")}
+                  <Icon name="chevron" size={12} />
+                </button>
+              )
+            )}
+          </>
         }
       />
       {menu.anchor && (
@@ -376,6 +423,8 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
           remotePendingNav={remotePendingNav}
           sourceMid={sourceMid}
           sourceSid={sourceSid}
+          webrtcHint={webrtcHint}
+          supportsOpenURL={supportsOpenURL}
           onRemotePrivateRequired={requestRemotePrivate}
           onRemotePendingNavSent={clearRemotePendingNav}
           onPath={(p) => remember(mid, sid, live.port, p)}
@@ -627,7 +676,18 @@ type ModeNoticeCode = "direct_fallback" | "switched_for_pick" | "switched_for_sh
 type PendingAction = { kind: "pick" } | { kind: "shot"; full: boolean };
 
 type Bar =
-  | { kind: "blocked"; code: string; error: string; url?: string; host?: string }
+  | {
+      kind: "blocked";
+      code: string;
+      error: string;
+      url?: string;
+      host?: string;
+      handoff_eligible?: boolean;
+      handoff_reason?: PreviewHandoffReason;
+      handoff_url?: string;
+      handoff_host?: string;
+    }
+  | { kind: "handoff"; reason: "app_link" | "sso_device_binding"; url: string; host: string }
   | { kind: "external"; url: string }
   | { kind: "failed"; url: string; error: string }
   | { kind: "crashed" }
@@ -638,7 +698,7 @@ type Bar =
 type Conn = { kind: "connecting" } | { kind: "open" } | { kind: "lost"; tries: number } | { kind: "error"; code: string; error: string } | { kind: "closed" };
 
 /** One server shown: isolated-origin direct iframe (when available) or headless-browser stream, with toolbar and fallback. */
-function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone, remoteURL, allowPrivate, remotePendingNav, sourceMid, sourceSid, onRemotePrivateRequired, onRemotePendingNavSent }: {
+function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone, remoteURL, allowPrivate, remotePendingNav, sourceMid, sourceSid, webrtcHint, supportsOpenURL, onRemotePrivateRequired, onRemotePendingNavSent }: {
   mid: string;
   sid: string;
   cwd: string;
@@ -659,6 +719,8 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   remotePendingNav: string | null;
   sourceMid?: string;
   sourceSid?: string;
+  webrtcHint: boolean;
+  supportsOpenURL: boolean;
   onRemotePrivateRequired: (request: RemotePrivateNeed) => void;
   onRemotePendingNavSent: () => void;
 }) {
@@ -682,6 +744,10 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<PickedElement | null>(null);
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
+  const dismissedHandoffRef = useRef<string | null>(null);
+  useEffect(() => {
+    dismissedHandoffRef.current = null;
+  }, [mid, sid, remoteURL]);
   const [area, setArea] = useState<{ w: number; h: number } | null>(null);
   const [drawn, setDrawn] = useState(false);
   const [selectOpen, setSelectOpen] = useState<PreviewSelectState | null>(null);
@@ -707,6 +773,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const commentOwnerSid = sourceSid ?? sid;
   const key = commentKey(commentOwnerMid, commentOwnerSid);
   const [previewBounds, setPreviewBounds] = useState<PaneBounds | null>(null);
+  const [rtcSession, setRtcSession] = useState<{ session: string; tab: string } | null>(null);
+  const [rtcState, setRtcState] = useState<{ state: RTCState; fallback: RTCFallbackReason | "" }>({ state: "idle", fallback: "" });
+  const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
+  const rtc = useRef<PreviewRTCClient | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     if (!picked || !key) return;
@@ -743,6 +815,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   }, [onFallback]);
 
   const send = useCallback((m: Record<string, unknown>) => {
+    if (rtc.current?.sendEvent(m)) return;
     const s = sock.current;
     if (s?.readyState === WebSocket.OPEN) s.send(JSON.stringify(m));
   }, []);
@@ -869,7 +942,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   // the socket: opened in stream mode once the panel's size is known, opened again after it drops (1, 2, 4, 8, 15 s)
   const ready = size !== null;
   useEffect(() => {
-    if (direct || !ready) return;
+    if (direct || !ready) {
+      setRtcSession((prev) => (prev === null ? prev : null));
+      return;
+    }
+    // A fresh socket connection starts signaling from scratch; ready below binds the new session and tab.
+    setRtcSession((prev) => (prev === null ? prev : null));
     let gone = false;
     let tries = 0;
     let timer: ReturnType<typeof setTimeout>;
@@ -984,6 +1062,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             }
           }
         }
+        if (m.t === "ready") {
+          const session = typeof m.session === "string" ? m.session : "";
+          const tabRaw = typeof m.tab === "string" ? m.tab : "";
+          const tab = tabRaw || "tab-1";
+          const binding = /^[A-Za-z0-9_.:-]{1,128}$/;
+          if (binding.test(session) && binding.test(tab)) {
+            setRtcSession((prev) => (prev && prev.session === session && prev.tab === tab ? prev : { session, tab }));
+          } else {
+            setRtcSession((prev) => (prev === null ? prev : null));
+          }
+        }
         if (m.t === "error") refused = true;
         onMessage(m);
       };
@@ -991,6 +1080,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         if (gone || sock.current !== s) return;
         stopProbe();
         sock.current = null;
+        setRtcSession((prev) => (prev === null ? prev : null));
         dismissSelect(false, false);
         if (refused) return;
         if (remote && !opened) {
@@ -1040,6 +1130,81 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     }, PREVIEW_RESIZE_DEBOUNCE_MS);
     return () => clearTimeout(id);
   }, [direct, size, send, conn.kind]);
+
+  // WebRTC media/DataChannel transport for the stream: starts once ready binds the node session and tab, and
+  // falls back one-way to the CDP stream on absent capability, legacy hub, timeout or transport error.
+  useEffect(() => {
+    if (direct || !rtcSession || !webrtcHint) {
+      setRtcState((prev) => (prev.state === "idle" && prev.fallback === "" ? prev : { state: "idle", fallback: "" }));
+      setVideoReady(false);
+      setVideoStream((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const client = new PreviewRTCClient({
+      session: rtcSession.session,
+      tab: rtcSession.tab,
+      capable: true,
+      sendSignal: (signal: RTCSignal, abortSignal: AbortSignal) => api<unknown>(rtcSignalPath(mid), {
+        method: "POST", json: signal, signal: abortSignal, timeout: RTC_CONNECT_TIMEOUT_MS,
+      }),
+      onState: (state, _reason, fallback) => {
+        setRtcState((prev) => (prev.state === state && prev.fallback === fallback ? prev : { state, fallback }));
+        if (state === "degraded_cdp" || state === "closed") {
+          setVideoReady(false);
+          setVideoStream((prev) => (prev === null ? prev : null));
+        }
+      },
+      onTrack: (stream) => {
+        // A newly attached track starts hidden until the <video> reports a decoded frame (loadeddata), so a stream
+        // without fresh frames never hides the existing CDP canvas or claims Live playback.
+        setVideoReady(false);
+        setVideoStream((prev) => (prev === stream ? prev : stream));
+      },
+    });
+    rtc.current = client;
+    client.start();
+    return () => {
+      if (rtc.current === client) rtc.current = null;
+      client.close();
+    };
+  }, [direct, rtcSession, mid, webrtcHint]);
+
+  // Attach the remote video track to the <video> surface; muted inline autoplay is allowed without a gesture.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.muted = true;
+      v.srcObject = videoStream;
+    } catch {
+      // A DOM without srcObject support leaves the element without a stream.
+    }
+    if (videoStream) {
+      if (v.readyState >= 2) setVideoReady(true);
+      try {
+        const played = v.play?.();
+        if (played && typeof played.catch === "function") played.catch(() => undefined);
+      } catch {
+        // Autoplay refusal leaves the first frame to the controls-free muted element.
+      }
+    }
+    return () => {
+      if (videoRef.current === v) {
+        try {
+          v.srcObject = null;
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [videoStream]);
+
+  // Input mapping and the select overlay follow the requested logical viewport; when WebRTC video is shown the
+  // CDP frame path may be idle, so keep the page size aligned with the requested viewport and DPR.
+  const videoVisible = videoStream !== null && videoReady;
+  useEffect(() => {
+    if (videoVisible && size) pageSize.current = { w: size.w, h: size.h };
+  }, [videoVisible, size]);
 
   const draw = async (seq: number, data: Uint8Array, w: number, h: number) => {
     const c = canvas.current;
@@ -1110,7 +1275,22 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             if (a.startsWith("/")) onPath(a);
           }
         }
-        setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" ? null : b));
+        const handoff = remote ? parsePageHandoffMessage(m) : null;
+        if (handoff) {
+          const identity = handoffIdentityKey(handoff);
+          if (dismissedHandoffRef.current === identity) {
+            // Keep a dismissed banner suppressed for repeated page events of the same handoff.
+            setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" || b?.kind === "handoff" ? null : b));
+          } else {
+            // Navigation moved to a different handoff host or URL: the old dismissal no longer applies.
+            dismissedHandoffRef.current = null;
+            setBar((b) => (b?.kind === "dialog" ? b : { kind: "handoff", reason: handoff.reason, url: handoff.url, host: handoff.host }));
+          }
+        } else {
+          // Left any handoff host: clear the dismissal memory so a later visit can show the banner again.
+          dismissedHandoffRef.current = null;
+          setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" || b?.kind === "handoff" ? null : b));
+        }
         if (!m.loading && pendingActionRef.current?.kind === "shot") {
           const { full } = pendingActionRef.current;
           pendingActionRef.current = null;
@@ -1121,13 +1301,22 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         setBar({ kind: "external", url: m.url });
         break;
       case "blocked":
+        // A fresh blocked event resets any dismissed handoff memory.
+        dismissedHandoffRef.current = null;
         if (remote && m.code === "link_private_network_blocked" && m.url) {
           // The panel owns the one explicit private-network confirmation; the blocked bar is for other codes.
           setBar(null);
           setPicking(false);
           onRemotePrivateRequired({ kind: "navigate", url: m.url });
         } else {
-          setBar({ kind: "blocked", code: m.code, error: m.error, url: m.url, host: m.host });
+          const handoff = parseBlockedHandoffMessage(remote ? m : null);
+          setBar({
+            kind: "blocked", code: m.code, error: m.error, url: m.url, host: m.host,
+            ...(handoff.eligible ? { handoff_eligible: true } : handoff.reason ? { handoff_eligible: false } : {}),
+            ...(handoff.reason ? { handoff_reason: handoff.reason } : {}),
+            ...(handoff.url ? { handoff_url: handoff.url } : {}),
+            ...(handoff.host ? { handoff_host: handoff.host } : {}),
+          });
         }
         break;
       case "failed":
@@ -1179,11 +1368,13 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       case "error":
         pendingActionRef.current = null;
         dismissSelect(false, false);
+        setRtcSession((prev) => (prev === null ? prev : null));
         setConn({ kind: "error", code: m.code, error: m.error });
         break;
       case "closed":
         pendingActionRef.current = null;
         dismissSelect(false, false);
+        setRtcSession((prev) => (prev === null ? prev : null));
         setConn({ kind: "closed" });
         break;
     }
@@ -1451,6 +1642,18 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     if (!area) return { w: PHONE_SIZE.w, h: PHONE_SIZE.h, scale: 1 };
     return canvasFit(area, PHONE_SIZE, { mobile: true, dpr: window.devicePixelRatio || 1 });
   }, [area]);
+  const transportKind: "webrtc" | "connecting" | "cdp" =
+    rtcState.state === "webrtc" && videoVisible
+      ? "webrtc"
+      : rtcState.state === "connecting" || rtcState.state === "webrtc"
+        ? "connecting"
+        : "cdp";
+  const transportLabel = transportKind === "webrtc"
+    ? t("preview.transport_webrtc")
+    : transportKind === "connecting"
+      ? t("preview.transport_connecting")
+      : t("preview.transport_cdp");
+  const pageLabel = page.title || (remote ? previewURLOrigin(remoteURL!) ?? remoteURL! : `localhost:${port}`);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -1510,6 +1713,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           />
         </form>
         {(direct ? !iframeLoaded : page.loading && conn.kind === "open") && <Spinner />}
+        {!direct && (
+          // shows the active preview transport (WebRTC media or CDP stream fallback)
+          <span
+            data-preview-transport={transportKind}
+            title={t("preview.transport_label", { transport: transportLabel })}
+            aria-label={t("preview.transport_label", { transport: transportLabel })}
+            className="shrink-0 rounded-full bg-inset px-2 py-0.5 text-meta font-medium text-ink-3"
+          >
+            {transportLabel}
+          </span>
+        )}
         {/* switches desktop vs phone viewport simulation */}
         <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone(!phone); keepPreview(mid, sid, { port, phone: !phone }); }} />
         {/* toggles element picker for preview comments */}
@@ -1584,6 +1798,9 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           bar={{ kind: "mode_notice", code: temporaryAction === "pick" ? "switched_for_pick" : "switched_for_shot" }}
           onClose={returnToDirect}
           send={send}
+          mid={mid}
+          supportsOpenURL={supportsOpenURL}
+          allowPrivate={allowPrivate}
         />
       )}
       {!direct && picking && (
@@ -1596,12 +1813,24 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           </button>
         </div>
       )}
-      {bar && <PreviewBar bar={bar} onClose={() => setBar(null)} send={send} />}
+      {bar && (
+        <PreviewBar
+          bar={bar}
+          onClose={() => {
+            if (bar.kind === "handoff") dismissedHandoffRef.current = handoffIdentityKey(bar);
+            setBar(null);
+          }}
+          send={send}
+          mid={mid}
+          supportsOpenURL={supportsOpenURL}
+          allowPrivate={allowPrivate}
+        />
+      )}
       <div ref={box} className={cx("relative flex min-h-0 flex-1 overflow-hidden", phone ? "items-center justify-center bg-inset p-4" : "items-start justify-start bg-page")}>
         {direct ? (
           <>
             <div
-              className={cx("relative overflow-hidden bg-white", phone ? "rounded-[18px] shadow-overlay" : "size-full")}
+              className={cx("relative overflow-hidden bg-white", phone ? PHONE_FRAME_CLASS : "size-full")}
               style={phone ? { width: directPhoneFit.w, height: directPhoneFit.h } : undefined}
               data-preview-phone-frame={phone ? "" : undefined}
             >
@@ -1642,7 +1871,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             <canvas
               ref={canvas}
               tabIndex={-1}
-              aria-label={t("preview.page_label", { title: page.title || (remote ? previewURLOrigin(remoteURL!) ?? remoteURL! : `localhost:${port}`) })}
+              aria-label={t("preview.page_label", { title: pageLabel })}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -1653,14 +1882,34 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
               onContextMenu={(e) => e.preventDefault()}
               className={cx(
                 "block touch-none bg-white transition-opacity duration-200 select-none",
-                phone && "rounded-[18px] shadow-overlay",
+                phone && PHONE_FRAME_CLASS,
                 picking ? "cursor-crosshair" : "cursor-default",
-                (lost || stopped) && drawn && "opacity-40",
-                !drawn && "opacity-0",
+                videoVisible ? "opacity-0" : cx((lost || stopped) && drawn && "opacity-40", !drawn && "opacity-0"),
               )}
               style={fit ? { width: fit.w, height: fit.h } : undefined}
               data-preview-canvas
             />
+            {videoStream && (
+              // WebRTC video track surface: same logical viewport box as the canvas, events fall through to it
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                aria-label={t("preview.page_label", { title: pageLabel })}
+                data-preview-video
+                data-preview-video-ready={videoReady ? "true" : "false"}
+                onLoadedData={() => setVideoReady(true)}
+                onEmptied={() => setVideoReady(false)}
+                onError={() => setVideoReady(false)}
+                className={cx(
+                  "pointer-events-none absolute bg-white object-fill transition-opacity duration-200",
+                  phone ? `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${PHONE_FRAME_CLASS}` : "top-0 left-0",
+                  videoReady ? cx((lost || stopped) && "opacity-40") : "opacity-0",
+                )}
+                style={fit ? { width: fit.w, height: fit.h } : undefined}
+              />
+            )}
             {selectOpen && (
               <SelectListbox
                 select={selectOpen}
@@ -1714,7 +1963,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                 el.value = "";
               }}
             />
-            {!drawn && !stopped && (
+            {!drawn && !videoVisible && !stopped && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-tree-row text-ink-3">
                 <Spinner />
                 {t("preview.connecting", { machine: machineName })}
@@ -1805,20 +2054,74 @@ function Stopped({ conn, port, machineName, onRetry, onGone }: { conn: Conn; por
   }
 }
 
+/** Direct entry from the remote URL preview to the target computer's Browser sign-ins settings. */
+function PreviewBrowserSignins({ projected, mid, profile, onClose }: {
+  "data-ui-placement"?: string;
+  projected: ProjectedFilePreviewToolbar;
+  mid: string;
+  profile: RemoteBrowserCookieProfile;
+  onClose: () => void;
+}) {
+  const openSettings = () => {
+    onClose();
+    navigate(browserSigninsPath(mid, profile));
+  };
+  return projected.showPreviewSignins && (
+    <span data-ui-placement={FILE_PREVIEW_SIGNINS} className="inline-flex shrink-0 items-center">
+      <IconButton
+        data-ui-placement={FILE_PREVIEW_SIGNINS}
+        icon="lock"
+        label={t("machines-browserlogins.title")}
+        onClick={openSettings}
+        testId="preview-browser-signins"
+      />
+    </span>
+  );
+}
+
 /** A line over the page: a link it wanted to open elsewhere, a load that failed, a dialog it is waiting on. */
-function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; send: (m: Record<string, unknown>) => void }) {
+function PreviewBar({ bar, onClose, send, mid, supportsOpenURL, allowPrivate }: {
+  bar: Bar;
+  onClose: () => void;
+  send: (m: Record<string, unknown>) => void;
+  mid: string;
+  supportsOpenURL: boolean;
+  allowPrivate: boolean;
+}) {
   const [answer, setAnswer] = useState(bar.kind === "dialog" ? (bar.dialog.default ?? "") : "");
   const row = "flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-tree-row text-ink-2";
-  if (bar.kind === "blocked") {
-    const text = bar.code === "link_metadata_blocked"
-      ? t("preview.blocked_metadata")
-      : bar.code === "link_private_network_blocked"
-        ? t("preview.blocked_private")
-        : t("preview.blocked_invalid");
+  if (bar.kind === "blocked" || bar.kind === "handoff") {
+    const blocked = bar.kind === "blocked";
+    const handoffURL = blocked
+      ? (bar.handoff_eligible === true && bar.handoff_reason === "custom_scheme" ? safeHandoffHTTPURL(bar.handoff_url) : null)
+      : safeHandoffHTTPURL(bar.url);
+    const text = blocked
+      ? handoffURL
+        ? t("preview.handoff_custom_blocked")
+        : bar.code === "link_metadata_blocked"
+          ? t("preview.blocked_metadata")
+          : bar.code === "link_private_network_blocked"
+            ? t("preview.blocked_private")
+            : t("preview.blocked_invalid")
+      : bar.reason === "app_link"
+        ? t("preview.handoff_app_link")
+        : t("preview.handoff_sso_device_binding");
     return (
-      <div className={row} data-preview-bar="blocked" data-preview-blocked-code={bar.code}>
-        <Icon name="warning" size={13} className="shrink-0 text-orange" />
+      <div
+        className={cx(row, "flex-wrap")}
+        data-preview-bar={blocked ? "blocked" : "handoff"}
+        data-preview-blocked-code={blocked ? bar.code : undefined}
+        data-preview-handoff-reason={blocked ? bar.handoff_reason : bar.reason}
+        data-preview-handoff-eligible={blocked ? (handoffURL ? "true" : "false") : undefined}
+        data-preview-handoff-host={blocked ? undefined : bar.host}
+      >
+        {blocked
+          ? <Icon name="warning" size={13} className="shrink-0 text-orange" />
+          : <Icon name="external" size={13} className="shrink-0 text-ink-3" />}
         <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere]" title={bar.host || text}>{text}</span>
+        {handoffURL && (
+          <PreviewHandoffControl key={handoffURL} mid={mid} url={handoffURL} supportsOpenURL={supportsOpenURL} allowPrivate={allowPrivate} />
+        )}
         <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
       </div>
     );

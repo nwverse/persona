@@ -152,6 +152,73 @@ func TestStopShellReinstallKeepsMailScopedOwnership(t *testing.T) {
 	}
 }
 
+func TestStopShellMailNameRecoveryThroughRegistryAndPostgres(t *testing.T) {
+	ctx := t.Context()
+	d := open(t)
+	const id = "mail"
+	root := t.TempDir()
+	raw := stopShellOwnerManifest(t, id, "9.0.0")
+	pkg := stopShellOwnerManifest(t, id, "1.0.0")
+	market := newOrphanTestMarket(t, true)
+	market.upgrade = id
+
+	reg := newStopShellOwnerRegistry(t, d, root, id, raw, true)
+	pv, err := market.preview(t, reg, pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Upgrade(ctx, id, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	first := reg.SnapshotExact(id).Record
+	firstScope := ExtensionInstallationScope(id, first.InstalledAt)
+	oldAccount := mailNameTestRow(t, "old-login", "same@example.com", "imap", "Old Display Name", "old-secret")
+	if err := d.ReplaceMailAccountsScoped(ctx, firstScope, []MailAccountRow{oldAccount}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Uninstall(ctx, id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	requireMailNameSnapshotCount(t, d, 1)
+
+	reg = newStopShellOwnerRegistry(t, d, root, id, raw, true)
+	pv, err = market.preview(t, reg, pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Upgrade(ctx, id, pv.ID, pv.Digest, "test"); err != nil {
+		t.Fatal(err)
+	}
+	second := reg.SnapshotExact(id).Record
+	if second.LegacyDataOwner || second.VerifiedLegacyDataOwner() {
+		t.Fatalf("stop-shell reinstall acquired global ownership: %+v", second)
+	}
+	secondScope := ExtensionInstallationScope(id, second.InstalledAt)
+	if secondScope == firstScope {
+		t.Fatal("reinstall reused the old installation scope")
+	}
+	current := mailNameTestRow(t, "new-login", "same@example.com", "imap", "Current Name", "new-secret")
+	if err := d.ReplaceMailAccountsScoped(ctx, secondScope, []MailAccountRow{current}); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := d.DisplayNameRecoveryAccounts(ctx, second)
+	if err != nil || len(view.Accounts) != 1 || len(view.Accounts[0].Candidates) != 1 ||
+		view.Accounts[0].Candidates[0].DisplayName != "Old Display Name" {
+		t.Fatalf("recovery view = %+v, err = %v", view, err)
+	}
+	if err := d.RestoreDisplayNameRecovery(ctx, second, current.ID, first.InstalledAt); err != nil {
+		t.Fatal(err)
+	}
+	requireMailNameUnchangedExceptName(t, d, secondScope, current.ID, current, "Old Display Name")
+	requireMailNameSnapshotCount(t, d, 0)
+	oldRows, err := d.MailAccountsScoped(ctx, firstScope)
+	if err != nil || len(oldRows) != 1 || oldRows[0].PasswordEnc != oldAccount.PasswordEnc {
+		t.Fatalf("restore consumed or changed the old account row: %+v %v", oldRows, err)
+	}
+	requireGlobalMailCount(t, d, 0)
+}
+
 func TestStopShellReinstallDoesNotInheritBuiltinDefaults(t *testing.T) {
 	ctx := t.Context()
 	d := open(t)

@@ -322,7 +322,11 @@ func TestResolutionFixturesIOS(t *testing.T) {
 	chat := read("apple/Shared/ChatStore.swift")
 	notification := read("apple/Persona/App/NotificationActions.swift")
 	source := "import Foundation\n" + read("apple/Packages/PersonaWire/Sources/PersonaWire/JSONValue.swift") + "\n"
-	for _, marker := range []string{"nonisolated struct SessionKey", "nonisolated struct MachineRef", "nonisolated enum InteractionKind", "nonisolated struct QuestionOption", "nonisolated struct Question:", "@propertyWrapper\nnonisolated struct InteractionOccurrenceDate:", "nonisolated struct Interaction:", "extension Interaction {", "nonisolated struct Delegate:", "nonisolated struct InteractionField:", "nonisolated struct LenientText:", "nonisolated struct Resolution:", "nonisolated struct ScreenDialog:"} {
+	identity := read("apple/Packages/PersonaWire/Sources/PersonaWire/SessionIdentity.swift")
+	for _, marker := range []string{"public nonisolated struct SessionKey", "public nonisolated struct MachineRef"} {
+		source += swiftBlock(t, identity, marker) + "\n"
+	}
+	for _, marker := range []string{"nonisolated enum InteractionKind", "nonisolated struct QuestionOption", "nonisolated struct Question:", "@propertyWrapper\nnonisolated struct InteractionOccurrenceDate:", "nonisolated struct Interaction:", "extension Interaction {", "nonisolated struct Delegate:", "nonisolated struct InteractionField:", "nonisolated struct LenientText:", "nonisolated struct Resolution:", "nonisolated struct ScreenDialog:"} {
 		source += swiftBlock(t, models, marker) + "\n"
 	}
 	rules := read("apple/Shared/RuleSuggestion.swift")

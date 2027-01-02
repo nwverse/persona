@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
@@ -88,7 +89,7 @@ func TestClaudeDesktopOpenFailureNeverResumesTerminal(t *testing.T) {
 			terminal.reset()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := n.send(ctx, sidA, "continue", nil, sendOpts{}); refusalCode(err) != desktop.DesktopOpenFailedCode {
+			if err := n.sender().Send(ctx, sidA, "continue", nil, inputwire.SendOptions{}); refusalCode(err) != desktop.DesktopOpenFailedCode {
 				t.Fatalf("opener failure was not refused: %v", err)
 			}
 			if len(links) != 1 {
@@ -235,7 +236,7 @@ func TestClaudeDesktopPartialSeedRecoveryKeepsStartSettings(t *testing.T) {
 				t.Fatalf("the partial seed lost the session: %v", err)
 			}
 			checkDesktopCreationError(t, err, s.SessionID)
-			if got := importedDesktopMode(t, n.transcriptPath(s.SessionID)); got != mode {
+			if got := importedDesktopMode(t, n.TranscriptPath(s.SessionID)); got != mode {
 				t.Fatalf("partial seed mode = %q, want %q", got, mode)
 			}
 			n.ccPlugins.Mu.Lock()

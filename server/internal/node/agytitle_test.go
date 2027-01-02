@@ -14,7 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // agyTestMetadata writes agy's conversation metadata (cache/conversation_metadata.json) under root, in the shape agy
@@ -69,11 +71,10 @@ func TestAgyPaneTitle(t *testing.T) {
 	n, f, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	root := n.agyDataRoot()
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, "")
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
 	companion := func(title string) {
-		n.runtimes.setSessions(runtime, []proto.Session{
+		n.runtimes.SetSessions(runtime, []proto.Session{
 			{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: title},
 		})
 	}
@@ -108,7 +109,7 @@ func TestAgyPaneTitle(t *testing.T) {
 	// The companion's title for the conversation comes first, as for its own row, with its provenance.
 	companion("Release Checklist")
 	agyTestTitle(t, n, "Release Checklist", proto.TitleSourceUnknown)
-	n.runtimes.setSessions(runtime, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home,
+	n.runtimes.SetSessions(runtime, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home,
 		Status: proto.StatusIdle, Title: "Named By Hand", TitleManual: true, TitleSource: proto.TitleSourceManual}})
 	if row := agyTestPaneRow(t, n); row.Title != "Named By Hand" || !row.TitleManual || row.TitleSource != proto.TitleSourceManual {
 		t.Fatalf("companion's title provenance not kept: %q %q %v", row.Title, row.TitleSource, row.TitleManual)
@@ -140,7 +141,7 @@ func TestAgyPaneDropsStartScriptTitleAndUsesFirstPrompt(t *testing.T) {
 		{"agy", false},
 		{"", false},
 	} {
-		if got := isStartScriptTitle(tc.title); got != tc.want {
+		if got := transcript.IsStartScriptTitle(tc.title); got != tc.want {
 			t.Errorf("isStartScriptTitle(%q) = %v, want %v", tc.title, got, tc.want)
 		}
 	}
@@ -323,16 +324,14 @@ func TestAgyPaneRenameViaCompanion(t *testing.T) {
 	}
 
 	// A newer daemon conn must not shadow the local companion, and an extra-root pane must not route to the default companion.
-	daemonConn := n.runtimes.add(nil)
-	daemonConn.mu.Lock()
-	daemonConn.ready, daemonConn.daemon, daemonConn.hello.Runtime, daemonConn.hello.Caps.Rename = true, "remote-daemon", agyRuntimeID, true
-	saidHello(daemonConn)
-	daemonConn.mu.Unlock()
-	if got := n.runtimes.agyPaneRenameConn(agyOtherTestID, n.agyDataRoot(), n.agyDataRoot()); got == nil || got == daemonConn {
+	dHello := runtimewire.Hello{Runtime: "remote-daemon", Agent: agyAgent}
+	dHello.Caps.Rename = true
+	daemonConn := linkDaemon(t, n.runtimes, nil, "remote-daemon", dHello)
+	if got, _ := n.runtimes.AgyPaneRenameConn(agyOtherTestID, n.agyDataRoot(), n.agyDataRoot()); got == nil || got == daemonConn {
 		t.Fatalf("daemon conn shadowed local agy companion: got %v", got)
 	}
 	extraRoot := t.TempDir()
-	if got := n.runtimes.agyPaneRenameConn(agyOtherTestID, extraRoot, n.agyDataRoot()); got != nil {
+	if got, _ := n.runtimes.AgyPaneRenameConn(agyOtherTestID, extraRoot, n.agyDataRoot()); got != nil {
 		t.Fatalf("extra-root conversation unexpectedly matched default agy companion: got %v", got)
 	}
 }

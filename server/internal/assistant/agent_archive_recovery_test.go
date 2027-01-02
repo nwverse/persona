@@ -53,7 +53,7 @@ func TestArchiveBlockedRecoveryAdvice(t *testing.T) {
 			row.Status, row.State = proto.StatusOffline, proto.StateOffline
 			row.Queued = nil
 			ft.d.setSessions("mac", []proto.Session{row})
-			if _, err := ft.s.setAgentArchive(context.Background(), "mac", row.SessionID, true); err != nil {
+			if _, err := ft.s.archives().Set(context.Background(), "mac", row.SessionID, true); err != nil {
 				t.Fatalf("retry after exit: %v", err)
 			}
 			if !archivedIDs(t, ft.s)[row.SessionID] {
@@ -89,16 +89,16 @@ func TestArchiveCloseAdviceMatchesPlainGuard(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/?close=1", nil)
 			r.SetPathValue("sid", row.SessionID)
 			r.Header.Set(RoleHeader, roleFull)
-			ft.s.setAgentSessionArchive(w, r, "mac", true)
+			ft.s.archives().SetHTTP(w, r, "mac", true)
 			if w.Code != http.StatusConflict {
 				t.Fatalf("HTTP %d: %s", w.Code, w.Body)
 			}
 			// Inspect the typed refusal separately: the endpoint localizes for its caller.
-			_, err = ft.s.archiveAndCloseAgentSession(context.Background(), "mac", row.SessionID)
+			_, err = ft.s.archives().ArchiveAndClose(context.Background(), "mac", row.SessionID)
 			if strings.Contains(i18n.Localize(err, i18n.En), "without clos") != tc.plain {
 				t.Fatalf("service advice: %v", err)
 			}
-			_, plainErr := ft.s.setAgentArchive(context.Background(), "mac", row.SessionID, true)
+			_, plainErr := ft.s.archives().Set(context.Background(), "mac", row.SessionID, true)
 			if (plainErr == nil) != tc.plain {
 				t.Fatalf("plain archive: %v", plainErr)
 			}
@@ -156,7 +156,7 @@ func TestForceArchiveRecoveryDistinguishesQuestionAndIdle(t *testing.T) {
 		if len(ft.d.callsTo("mac", "session.close")) != 0 || len(archivedIDs(t, ft.s)) != 0 {
 			t.Fatal("idle force changed session")
 		}
-		if _, err := ft.s.setAgentArchive(context.Background(), "mac", row.SessionID, true); err != nil {
+		if _, err := ft.s.archives().Set(context.Background(), "mac", row.SessionID, true); err != nil {
 			t.Fatalf("ordinary archive: %v", err)
 		}
 	})

@@ -8,7 +8,10 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,11 +19,11 @@ import (
 // A claimed session id alone is insufficient: the socket must descend from the
 // live process that owns that session. Unsupported/ambiguous runtimes state none.
 func (n *Node) sourcePermission(c net.Conn, session, name string, args json.RawMessage) proto.SourcePermission {
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return proto.SourcePermission{}
 	}
-	return n.sourcePermissionIn(lineage(pid, parentPID), session, name, args)
+	return n.sourcePermissionIn(toolgate.Lineage(pid, parentPID), session, name, args)
 }
 
 func (n *Node) sourcePermissionIn(pids []int, session, name string, args json.RawMessage) proto.SourcePermission {
@@ -39,7 +42,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 			live[c.pid] = c
 		}
 	}
-	roots := n.localAssistantRoots()
+	roots := n.assistantCallers().LocalAssistantRoots()
 	for _, pid := range pids {
 		// A direct lookup sees custom profiles that the global scan may miss.
 		if c, ok := n.liveClaudeForPID(pid); ok {
@@ -60,17 +63,17 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 		}
 	}
 	if n.runtimes != nil {
-		for _, w := range n.runtimes.allAssistantWorkersWithParent(parent) {
-			owners.Bind(w.pid, nodekit.Antigravity(w.session, w.procID.Start, w.runtimePID,
+		for _, w := range n.runtimes.AllAssistantWorkersWithParent(parent) {
+			owners.Bind(w.PID(), nodekit.Antigravity(w.Session(), w.ProcID().Start, w.RuntimePID(),
 				func() (string, string, bool, bool) {
-					if w.closed || w.revoked || w.host == nil || n.isReadonlyProtected(w.host, w.session) {
+					if w.Closed() || w.Revoked() || w.Host() == nil || n.isReadonlyProtected(w.Host(), w.Session()) {
 						return "", "", false, false
 					}
-					witness, ok := n.cli(w.host.agent()).(workerWitness)
-					if !ok || !runtimeWorkerLineageValid(w, parent) || !n.runtimeWorkerBoundToSession(w.host, w.session) {
+					witness, ok := n.cli(w.Host().Agent()).(workerWitness)
+					if !ok || !w.Identity().Valid(parent) || !n.assistantCallers().RuntimeWorkerBoundToSession(w.Host(), w.Session()) {
 						return "", "", false, false
 					}
-					return witness.workerMode(w.host, w.session)
+					return witness.workerMode(w.Host(), w.Session())
 				}))
 		}
 	}
@@ -104,10 +107,10 @@ type processWitness interface {
 // workerWitness is a CLI whose runtime can do so for a conversation it runs in a worker of its own: the mode it
 // acknowledged, the one asked of it, whether the conversation is the Inbox's, and whether all that stands.
 type workerWitness interface {
-	workerMode(h *runtimeConn, session string) (acknowledged, asked string, inbox, ok bool)
+	workerMode(h *runtimeowner.Conn, session string) (acknowledged, asked string, inbox, ok bool)
 }
 
-func (c agyCLI) workerMode(h *runtimeConn, session string) (acknowledged, asked string, inbox, ok bool) {
+func (c agyCLI) workerMode(h *runtimeowner.Conn, session string) (acknowledged, asked string, inbox, ok bool) {
 	guest, _, _, _, _ := c.n.guests(nil).Resolve(session, "")
 	ack := c.n.runtimeModeAckOf(session)
 	return ack.Mode(), c.n.runtimePermissionMode(h, session), c.n.assistantOrigin(session) == originInbox, !guest && ack.By(h)
@@ -141,7 +144,9 @@ func (cli codexCLI) attestProcess(p *nodeassistant.Process, id string, current f
 		}
 		release, held := p.TryHoldSettings()
 		if !held {
-			return nodekit.CodexPolicy{}, "", "", "", false
+			// Only contention on this live process permits a second read.
+			policy, thread, turn, _ := c.Proof()
+			return policy, thread, turn, "", false
 		}
 		defer release()
 		mode := n.codexPermissionMode(id)
@@ -154,8 +159,6 @@ func (cli codexCLI) attestProcess(p *nodeassistant.Process, id string, current f
 		return policy, thread, turn, mode, active && p.Origin() != originInbox && current()
 	})
 }
-
-func permissionClass(mode string) string { return nodekit.PermissionClass(mode) }
 
 func (n *Node) putSourcePermission(c net.Conn, params map[string]any, session, name string, args json.RawMessage) {
 	if p := n.sourcePermission(c, session, name, args); p.Valid() {

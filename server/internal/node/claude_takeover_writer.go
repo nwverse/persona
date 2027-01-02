@@ -40,7 +40,7 @@ func mapClaudeStopErr(ctx context.Context, err error) error {
 	}
 }
 
-func (n *Node) closeOutsideClaudeCLI(ctx context.Context, id string) (bool, error) {
+func (n *Node) CloseOutsideClaudeCLI(ctx context.Context, id string) (bool, error) {
 	var found claudeProc
 	outside := func(sid string) (claude.BgProc, bool) {
 		c, ok := n.outsideClaude(sid)
@@ -59,7 +59,7 @@ func (n *Node) closeOutsideClaudeCLI(ctx context.Context, id string) (bool, erro
 			return pids
 		})
 	if handled && err == nil {
-		n.readonlyReports.Make().RevokeSession(id)
+		n.reportGrants.Make().RevokeSession(id)
 	}
 	return handled, mapClaudeStopErr(ctx, err)
 }

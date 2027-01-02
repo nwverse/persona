@@ -10,12 +10,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +55,7 @@ func (n *Node) profiles() nodeassistant.Profiles {
 	if n.sessionScope != nil {
 		scope = &n.sessionScope.claude
 	}
-	return nodeassistant.NewProfiles(n.home, n.dir, n.bin, n.claudeDirsOwner().DefaultDir(), scope, n.claudeStartDir.Load(), &n.managed, n.profileProbe)
+	return n.processes.Profiles(n.home, n.dir, n.bin, n.claudeDirsOwner().DefaultDir(), scope, n.claudeStartDir.Load(), &n.managed, n.profileProbe, localShell, n.logger)
 }
 
 // profileProbe returns the environment a managed launcher or shell actually supplies.
@@ -97,7 +98,11 @@ func (n *Node) profileSession(ctx context.Context, id string, resume bool) (node
 	if resume {
 		busy = func() bool { return n.hasRunningSubagent(id) }
 	}
-	return nodeassistant.NewProfileSession(selected, n.transcriptPath(id), p, busy), nil
+	recordedLauncher := ""
+	if st, ok := n.state.Get(id); ok {
+		recordedLauncher = st.Launcher()
+	}
+	return nodeassistant.NewProfileSession(selected, n.TranscriptPath(id), recordedLauncher, p, busy), nil
 }
 
 func (n *Node) selectProfile(ctx context.Context, id, launcher, asked string, resume bool) (string, error) {
@@ -109,7 +114,11 @@ func (n *Node) selectProfile(ctx context.Context, id, launcher, asked string, re
 			return "", err
 		}
 	}
-	return n.profiles().Select(ctx, id, launcher, asked, resume, session, n.signedInResume)
+	selected, copied, err := n.profiles().Select(ctx, id, launcher, asked, resume, session, n.claudeAuthStatusProfile)
+	if copied != "" {
+		n.localTranscripts.Paths().SetNow(id, copied)
+	}
+	return selected, err
 }
 
 func (n *Node) authProfile(ctx context.Context, launcher, id, asked string) (string, bool, error) {
@@ -117,7 +126,7 @@ func (n *Node) authProfile(ctx context.Context, launcher, id, asked string) (str
 	if id != "" {
 		session, _ = n.profileSession(ctx, id, false)
 	}
-	return n.profiles().Auth(ctx, launcher, id, asked, session, n.isOtherShellLauncherProfile)
+	return n.profiles().Auth(ctx, launcher, id, asked, session)
 }
 
 func shellStamp(home, launcher string) (string, bool) {
@@ -128,15 +137,6 @@ func shellStamp(home, launcher string) (string, bool) {
 
 // ---- Cache keepalive fact-wiring (rules/state live in internal/node/assistant/cache_keepalive*.go) ----
 
-func (n *Node) cacheWarmPool() *nodeassistant.WarmPool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.assistantState.cacheWarm == nil {
-		n.assistantState.cacheWarm = nodeassistant.NewWarmPool()
-	}
-	return n.assistantState.cacheWarm
-}
-
 func (n *Node) cacheWarmLauncherStamp(launcher string) string {
 	shell, _ := shellStamp(n.home, launcher)
 	return n.executionFingerprint(launcher, modelExecution{}) + shell
@@ -144,7 +144,7 @@ func (n *Node) cacheWarmLauncherStamp(launcher string) string {
 
 func (n *Node) forgetCacheWarm(id string) {
 	if id != "" {
-		n.cacheWarmPool().Forget(id)
+		n.processes.WarmPool().Forget(id)
 	}
 }
 
@@ -161,9 +161,9 @@ func (n *Node) recycleTrippedCacheWarm(p *nodeassistant.Process) bool {
 		return false
 	}
 	if failure != "" {
-		n.rememberAssistantExitError(id, failure, kind, p)
+		n.rememberAssistantExitError(id, failure, kind, p, false)
 	}
-	return stopAndWait([]*nodeassistant.Process{p}) == 0
+	return nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait) == 0
 }
 
 func (n *Node) recycleSendCacheWarm(ctx context.Context, p, recoveryProc *nodeassistant.Process, recoveryRevision uint64) error {
@@ -171,7 +171,7 @@ func (n *Node) recycleSendCacheWarm(ctx context.Context, p, recoveryProc *nodeas
 		if !n.detachAssistantForRestart(p, &recoveryRevision, true) {
 			return errAssistantRecoveryTasks
 		}
-		if stopAndWait([]*nodeassistant.Process{p}) == 0 {
+		if nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait) == 0 {
 			return nil
 		}
 	} else if n.recycleTrippedCacheWarm(p) {
@@ -180,25 +180,25 @@ func (n *Node) recycleSendCacheWarm(ctx context.Context, p, recoveryProc *nodeas
 	return nodeassistant.CacheWarmBusy(ctx)
 }
 
-func (n *Node) agyWarmRuntime(launcher string) *runtimeConn {
-	if h := n.assistantRuntime(launcher); h != nil && h.agent() == agyAgent {
+func (n *Node) agyWarmRuntime(launcher string) *runtimeowner.Conn {
+	if h := n.assistantRuntime(launcher); h != nil && h.Agent() == agyAgent {
 		return h
 	}
 	return nil
 }
 
-func (n *Node) agyCacheWarmResources(h *runtimeConn, launcher string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, nodeassistant.WarmRoute, string, bool) {
+func (n *Node) agyCacheWarmResources(h *runtimeowner.Conn, launcher string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, nodeassistant.WarmRoute, string, bool) {
 	scope := nodeassistant.NewAgyWarmScope(
 		launcher,
 		localAgyCompactionRuntime(h),
-		h != nil && h.assistantEnvironment(),
+		h != nil && h.AssistantEnvironment(),
 		c.endpointKnown,
 		excluded,
 		e.Strict,
 		e.CacheKeepalive,
 		n.cacheWarmLauncherStamp(launcher),
 	)
-	return n.cacheWarmPool().AgyWarmResources(scope, func() (string, map[string]string, bool, error) {
+	return n.processes.WarmPool().AgyWarmResources(scope, func() (string, map[string]string, bool, error) {
 		ch, err := n.agyChannelForRuntime(context.Background(), h, launcher)
 		if err != nil {
 			return "", nil, false, err
@@ -210,7 +210,7 @@ func (n *Node) agyCacheWarmResources(h *runtimeConn, launcher string, c assistan
 	})
 }
 
-func (n *Node) agyCacheWarmEnvironment(h *runtimeConn, id, launcher string, ch *agyChannelSpec, env map[string]string, excluded bool, e modelExecution) (map[string]string, func(), func(string), bool) {
+func (n *Node) agyCacheWarmEnvironment(h *runtimeowner.Conn, id, launcher string, ch *panebind.ChannelSpec, env map[string]string, excluded bool, e modelExecution) (map[string]string, func(), func(string), bool) {
 	resources, route, stamp, ok := n.agyCacheWarmResources(h, launcher, assistantCompaction{endpointKnown: true}, e, excluded)
 	var syncCh func(baseURL, upper, lower string)
 	if ch != nil {
@@ -224,7 +224,7 @@ func (n *Node) agyCacheWarmEnvironment(h *runtimeConn, id, launcher string, ch *
 			ch.Rev = agyChannelEnvHash(ch.Env)
 		}
 	}
-	return n.cacheWarmPool().PrepareAgyEnv(
+	return n.processes.WarmPool().PrepareAgyEnv(
 		id, launcher, n.executionFingerprint(launcher, modelExecution{}), e.Execution,
 		env, resources, route, stamp, ok, n.logf, syncCh,
 	)
@@ -239,7 +239,7 @@ func (n *Node) cacheWarmResources(id, launcher, cwd, settings, configPath string
 		launcher, c.endpoint, c.endpointKnown, excluded, e.Strict, e.CacheKeepalive,
 		isManaged, managed.AgentType(), managed.Local, n.cacheWarmLauncherStamp(launcher),
 	)
-	return n.cacheWarmPool().ClaudeWarmResources(
+	return n.processes.WarmPool().ClaudeWarmResources(
 		scope,
 		func() (string, error) { return n.assistantAgent(context.Background(), launcher) },
 		func() map[string]string { return n.claudeEffectiveProxyEnv(launcher, cwd, settings, configPath, c) },
@@ -270,17 +270,17 @@ func (n *Node) checkCacheWarm(ctx context.Context, c nodeassistant.WarmCheck, no
 	defer cancel()
 	id := c.ID()
 	launcher, current, known := n.assistantModelDecision(check, id)
-	h, _, _ := n.runtimes.belongs(id)
+	h, _, _ := n.runtimes.Belongs(id)
 	st, _ := n.state.Get(id)
 	var runtimeStatus string
 	var runtimeCompacting bool
 	if h != nil {
 		runtimeStatus = n.runtimeStatus(h, id)
-		runtimeCompacting = n.runtimes.activeCompaction(id) != nil
+		runtimeCompacting = n.runtimes.Compacting(id)
 	}
 	p := n.localSessionProc(id)
 	activity := nodeassistant.NewWarmActivity(
-		runtimeSessionID(id),
+		runtimeowner.SessionID(id),
 		h != nil,
 		runtimeStatus,
 		runtimeCompacting,
@@ -291,13 +291,13 @@ func (n *Node) checkCacheWarm(ctx context.Context, c nodeassistant.WarmCheck, no
 	nodeassistant.EvaluateWarmCheck(
 		ctx, c, now, known, n.sessionFlags().Visitor(id), n.sessionFlags().Router(id),
 		launcher, n.executionFingerprint(c.Launcher(), modelExecution{}), current.Execution,
-		st, h != nil, h != nil && h.supervisionPolicy(), n.openingReferences,
+		st, h != nil, h != nil && h.SupervisionPolicy(), n.preparations.OpeningReferences,
 		current.CacheKeepalive, activity,
 	)
 }
 
 func (n *Node) sweepCacheWarm(ctx context.Context, now time.Time) {
-	n.cacheWarmPool().Sweep(ctx, now, n.checkCacheWarm)
+	n.processes.WarmPool().Sweep(ctx, now, n.checkCacheWarm)
 }
 
 type cacheSettingsPort struct{}
@@ -361,12 +361,7 @@ func (n *Node) clearTasks(id string) {
 func (n *Node) commitAssistantTasks(p *nodeassistant.Process, change nodeassistant.TaskChange) {
 	for here := false; !here; {
 		o := ownerOf(p, n)
-		here = o.state.CommitProcessTasks(p.ID(), func(recorded bool) (launch recordwire.AssistantLaunch, tasks []string, save, applied bool) {
-			o.mu.Lock()
-			tasks, save, applied = o.seat().ChangeTasks(p, change, recorded, o.assistantState.recoveryClosed)
-			o.mu.Unlock()
-			return nodeassistant.LaunchOf(p, p.ID()), tasks, save, applied
-		})
+		here = o.seat().CommitTasks(o.state, p, change)
 	}
 }
 
@@ -411,7 +406,7 @@ func (n *Node) recordStreamTaskEvent(p *nodeassistant.Process, subtype string, l
 }
 
 func (n *Node) runtimeBackgroundRefusal(ctx context.Context, id string, err error) error {
-	row, _, _ := n.runtimes.rowOf(id)
+	row, _, _ := n.runtimes.RowOf(id)
 	return nodeassistant.RuntimeBackgroundRefusal(ctx, err, row.Background)
 }
 
@@ -427,12 +422,12 @@ func (n *Node) assistantStopBackgroundTasksRPC(ctx context.Context, p assistantw
 }
 
 type backgroundStopper interface {
-	stopBackground(ctx context.Context, h *runtimeConn, id string, row proto.Session) ([]string, error)
+	stopBackground(ctx context.Context, h *runtimeowner.Conn, id string, row proto.Session) ([]string, error)
 }
 
-func (c agyCLI) stopBackground(ctx context.Context, h *runtimeConn, id string, row proto.Session) ([]string, error) {
+func (c agyCLI) stopBackground(ctx context.Context, h *runtimeowner.Conn, id string, row proto.Session) ([]string, error) {
 	n := c.n
-	return nodeassistant.StopAgyBackgroundTasks(ctx, id, row, n.runtimes.agyTurnActive(h, id), func(ctx context.Context, params json.RawMessage) error {
+	return nodeassistant.StopAgyBackgroundTasks(ctx, id, row, n.runtimes.AgyTurnActive(h, id), func(ctx context.Context, params json.RawMessage) error {
 		_, err, _ := n.runtimeHandle(ctx, h, "session.queue.send_now", params)
 		return err
 	})
@@ -448,8 +443,8 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.Alive() {
-		if row, h, ok := n.runtimes.rowOf(id); ok && h != nil {
-			if cli, stops := n.cli(h.agent()).(backgroundStopper); stops {
+		if row, h, ok := n.runtimes.RowOf(id); ok && h != nil {
+			if cli, stops := n.cli(h.Agent()).(backgroundStopper); stops {
 				return cli.stopBackground(ctx, h, id, row)
 			}
 		}
@@ -459,9 +454,11 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	}
 	return nodeassistant.StopLocalProcessTasks(
 		ctx, p,
-		func() { n.cancelAssistantRecovery(id) },
+		func() { n.seat().CancelRecovery(id) },
 		func() { n.stopAssistantProcessAndForgetTasks(id) },
-		func(proc *nodeassistant.Process) int { return stopAndWait([]*nodeassistant.Process{proc}) },
+		func(proc *nodeassistant.Process) int {
+			return nodeassistant.StopAndWait([]*nodeassistant.Process{proc}, keeperStopGrace, keeperKillWait)
+		},
 		func() { n.notifySessionsSoon() },
 	)
 }
@@ -470,7 +467,7 @@ func (n *Node) hasRunningSubagent(id string) bool {
 	if n == nil || id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}
@@ -484,8 +481,4 @@ func (n *Node) hasRunningSubagent(id string) bool {
 		}
 	}
 	return nodeassistant.HasRunningSubagent(id, subagentlife.Directory(path), ended)
-}
-
-func (n *Node) runningSubagentSet(ids []string) map[string]bool {
-	return nodeassistant.RunningSubagentSet(ids, n.hasRunningSubagent)
 }

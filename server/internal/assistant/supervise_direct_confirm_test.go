@@ -30,7 +30,7 @@ func conv2RelayHub(t *testing.T) (*memStore, *Service, *fakeHub, context.Context
 	return store, s, f, context.Background(), conv2
 }
 
-func directSupervisionTask(t *testing.T, s *Service, f *fakeHub, supervisor, title string) (Todo, supervisequeue.Signal) {
+func directSupervisionTask(t *testing.T, s *Service, f *fakeHub, supervisor, title string) (todobook.Todo, supervisequeue.Signal) {
 	t.Helper()
 	ctx := context.Background()
 	f.mu.Lock()
@@ -41,7 +41,7 @@ func directSupervisionTask(t *testing.T, s *Service, f *fakeHub, supervisor, tit
 	task, err := s.createTodo(ctx, title, "Verify direct supervision transcript confirmation", supervisor, "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, task.ID, supervisor, []string{"Verified"}, 0)
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.SupervisorSource = "plan"
 		v.State = todobook.ReviewPending
 		return true

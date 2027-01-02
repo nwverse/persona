@@ -286,8 +286,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
 	var answerImgs botcard.AnswerImageResolver
 	if !read {
-		allowLocal := r.Ext["chat"] == "" && r.Ext["thread"] == "" && r.TargetKind != targetAgent
-		answerImgs = s.answerImageResolver(r.MachineID, allowLocal)
+		answerImgs = s.answerImageResolver(r)
 	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}

@@ -897,6 +897,10 @@ func TestReconcileCheckedDedupAndTransientErrorSafe(t *testing.T) {
 	addDerived("gone", "chats/chat-gone", "gone-secret-quote")
 	addDerived("timeout", "chats/chat-timeout", "timeout-secret-quote")
 	addDerived("persona", "chats/persona-conv-1", "persona-secret-quote")
+	st.S.Rejections = append(st.S.Rejections,
+		store.Rejection{Key: "wd-reconcile-gone", Code: store.RejectionWrongLineageBlock, Source: "chats/chat-gone"},
+		store.Rejection{Key: "wd-reconcile-keep", Code: store.RejectionWrongLineageBlock, Source: "chats/chat-keep"},
+	)
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -942,6 +946,13 @@ func TestReconcileCheckedDedupAndTransientErrorSafe(t *testing.T) {
 	}
 	if !strings.Contains(string(evRaw), "timeout-secret-quote") {
 		t.Fatal("transient-error chat quote was wrongly scrubbed from events.jsonl")
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	rejDisk := rejectionDiskBytes(t, dir)
+	if strings.Contains(string(rejDisk), "wd-reconcile-gone") || !strings.Contains(string(rejDisk), "wd-reconcile-keep") {
+		t.Fatalf("reconcile rejection disk retention mismatch: %s", rejDisk)
 	}
 }
 

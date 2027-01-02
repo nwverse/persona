@@ -6,13 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -65,7 +66,7 @@ var (
 
 // placeholderEligibleTodo reports whether task t is in an open supervised state where a placeholder-only turn
 // should trigger bounded automatic recovery rather than waiting or falling through to completion judging.
-func placeholderEligibleTodo(t Todo) bool {
+func placeholderEligibleTodo(t todobook.Todo) bool {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false
@@ -89,7 +90,7 @@ func placeholderEligibleTodo(t Todo) bool {
 
 // placeholderTurn reports whether items, the latest closed turn of a supervised task's agent last, ended with only a
 // whole-reply runtime placeholder while the task still has work to do and is not in a cut-off / model-error branch.
-func placeholderTurn(t Todo, last proto.Session, items []proto.Item, text string) bool {
+func placeholderTurn(t todobook.Todo, last proto.Session, items []proto.Item, text string) bool {
 	if !placeholderEligibleTodo(t) {
 		return false
 	}
@@ -133,7 +134,7 @@ func placeholderResumeID(todo, machine, session, key string, attempt int) string
 // placeholderTargetState freshly verifies that every non-superseded active agent of task t is settled and returns
 // the current row of target (last). Any working, needs_you, starting, queued or unreachable peer/target defers
 // recovery without consuming the resume budget.
-func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto.Session) (target proto.Session, outcome placeholderOutcome) {
+func (s *Service) placeholderTargetState(ctx context.Context, t todobook.Todo, last proto.Session) (target proto.Session, outcome placeholderOutcome) {
 	fresh, reached := s.taskAgentsReached(ctx, t)
 	if !reached {
 		return proto.Session{}, placeholderDefer
@@ -174,7 +175,7 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 // placeholderTurnEnded handles a placeholder-only turn of supervised task t (placeholderTurn already returned true).
 // It resumes the agent up to placeholderResumeMost times per consecutive streak, or wakes the supervisor once with
 // supervisequeue.SigInterrupted when the budget is spent or recovery cannot proceed.
-func (s *Service) placeholderTurnEnded(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turns.TurnClose, since time.Time) placeholderOutcome {
+func (s *Service) placeholderTurnEnded(ctx context.Context, t todobook.Todo, last proto.Session, items []proto.Item, end turns.TurnClose, since time.Time) placeholderOutcome {
 	if s.reporterStopped(ctx, t.Origin) {
 		return placeholderFallthrough // /stop silenced reporting for this conversation: do not auto-resume
 	}
@@ -205,7 +206,7 @@ func (s *Service) placeholderTurnEnded(ctx context.Context, t Todo, last proto.S
 	}
 
 	// Re-check task lifecycle and sibling/target readiness before sending anything.
-	current, ok := s.todoNow(t.ID)
+	current, ok := s.book().Now(t.ID)
 	if !ok || !placeholderEligibleTodo(current) {
 		return placeholderFallthrough
 	}
@@ -271,7 +272,7 @@ func (s *Service) placeholderTurnEnded(ctx context.Context, t Todo, last proto.S
 
 // deliverPlaceholderResume sends text to target once (session.send_once when live) or resumes it through the
 // guarded resumeAllowed + resumeAndSend path when target is stopped.
-func (s *Service) deliverPlaceholderResume(ctx context.Context, t Todo, target proto.Session, resumeID, text string) (placeholderSendResult, error) {
+func (s *Service) deliverPlaceholderResume(ctx context.Context, t todobook.Todo, target proto.Session, resumeID, text string) (placeholderSendResult, error) {
 	if stoppedAgent(target) {
 		return s.resumeStoppedPlaceholderTarget(ctx, t, target, resumeID, text)
 	}
@@ -305,7 +306,7 @@ func (s *Service) deliverPlaceholderResume(ctx context.Context, t Todo, target p
 // resumeStoppedPlaceholderTarget routes a stopped placeholder target through the guarded resume path
 // (resumeAllowed + resumeAndSend). Supervision-timeout stops are refused so automatic recovery never overrides
 // an explicit timeout stop.
-func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t Todo, target proto.Session, resumeID, text string) (placeholderSendResult, error) {
+func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t todobook.Todo, target proto.Session, resumeID, text string) (placeholderSendResult, error) {
 	am, lookupErr := s.taskDevice(ctx, target.MachineID)
 	if lookupErr != nil {
 		return placeholderSendTransient, lookupErr
@@ -318,7 +319,7 @@ func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t Todo, ta
 		self = t.Supervision.Supervisor
 	}
 	why := cleanWhy("placeholder-only turn recovery")
-	if err := s.resumeAllowed(ctx, self, am, target, why, nil, resumeReview{}); err != nil {
+	if err := s.resumeAllowed(ctx, self, am, target, why, nil, todobook.NewResumeReview()); err != nil {
 		if d, ok := s.device(ctx, am.ID); !ok || !d.Reachable {
 			return placeholderSendTransient, err
 		}
@@ -338,7 +339,7 @@ func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t Todo, ta
 
 // placeholderStall emits a one-time supervisequeue.SigInterrupted signal to the supervisor once the streak's automatic resumes
 // are exhausted or recovery could not proceed.
-func (s *Service) placeholderStall(ctx context.Context, t Todo, e turns.TaskTurn, unresumable bool) {
+func (s *Service) placeholderStall(ctx context.Context, t todobook.Todo, e turns.TaskTurn, unresumable bool) {
 	turns := 1
 	if e.Placeholder != nil && e.Placeholder.Count > 0 {
 		turns = e.Placeholder.Count

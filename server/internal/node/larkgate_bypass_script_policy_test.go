@@ -52,13 +52,13 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		for _, tc := range positiveCases {
 			t.Run(tc.name, func(t *testing.T) {
 				n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: false}, proto.ModeBypass, false)
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, tc.cmd,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, tc.cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(fh.interactions()) != 0 || res.decision != "allow" {
-					t.Fatalf("disabled %s: decision=%q cards=%d, want allow without card", tc.name, res.decision, len(fh.interactions()))
+				if len(fh.interactions()) != 0 || res.Decision() != "allow" {
+					t.Fatalf("disabled %s: decision=%q cards=%d, want allow without card", tc.name, res.Decision(), len(fh.interactions()))
 				}
 			})
 		}
@@ -88,13 +88,13 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		for _, tc := range extraAllowed {
 			t.Run(tc.name, func(t *testing.T) {
 				n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, proto.ModeBypass, false)
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, tc.cmd,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, tc.cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if res.decision == "deny" || len(fh.interactions()) != 0 {
-					t.Fatalf("enabled local bypass %s: decision=%q reason=%q cards=%d, want no card and no deny", tc.name, res.decision, res.reason, len(fh.interactions()))
+				if res.Decision() == "deny" || len(fh.interactions()) != 0 {
+					t.Fatalf("enabled local bypass %s: decision=%q reason=%q cards=%d, want no card and no deny", tc.name, res.Decision(), res.Reason(), len(fh.interactions()))
 				}
 			})
 		}
@@ -106,10 +106,10 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 
 		// ModeDefault
 		nDef, fhDef, _, workDef := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, proto.ModeDefault, false)
-		res, err := nDef.larkCheckOutcome(context.Background(), testThread, workDef, cmd,
+		res, err := nDef.commandGate().Evaluate(context.Background(), testThread, workDef, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || len(fhDef.interactions()) != 1 {
-			t.Fatalf("ModeDefault: decision=%q cards=%d err=%v, want 1 card", res.decision, len(fhDef.interactions()), err)
+			t.Fatalf("ModeDefault: decision=%q cards=%d err=%v, want 1 card", res.Decision(), len(fhDef.interactions()), err)
 		}
 
 		// Space session (inSpace)
@@ -118,19 +118,19 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		if err := os.MkdirAll(spaceDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		res, err = nSpace.larkCheckOutcome(context.Background(), testThread, spaceDir, cmd,
+		res, err = nSpace.commandGate().Evaluate(context.Background(), testThread, spaceDir, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || len(fhSpace.interactions()) != 1 {
-			t.Fatalf("space session: decision=%q cards=%d err=%v, want 1 card", res.decision, len(fhSpace.interactions()), err)
+			t.Fatalf("space session: decision=%q cards=%d err=%v, want 1 card", res.Decision(), len(fhSpace.interactions()), err)
 		}
 
 		// Remote runtime session
 		nRemote, fhRemote, _, workRemote := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, proto.ModeBypass, false)
-		nRemote.gates().MarkRemote(testThread)
-		res, err = nRemote.larkCheckOutcome(context.Background(), testThread, workRemote, cmd,
+		nRemote.commandLink().Proxy().MarkRemote(testThread)
+		res, err = nRemote.commandGate().Evaluate(context.Background(), testThread, workRemote, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || len(fhRemote.interactions()) != 1 {
-			t.Fatalf("remote runtime session: decision=%q cards=%d err=%v, want 1 card", res.decision, len(fhRemote.interactions()), err)
+			t.Fatalf("remote runtime session: decision=%q cards=%d err=%v, want 1 card", res.Decision(), len(fhRemote.interactions()), err)
 		}
 
 		// Guest session
@@ -138,10 +138,10 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		stGuest, _ := recordtest.Get(nGuest.state, testThread)
 		stGuest.Guest = []string{"kb_search"}
 		recordtest.Put(nGuest.state, testThread, stGuest)
-		res, err = nGuest.larkCheckOutcome(context.Background(), testThread, workGuest, cmd,
+		res, err = nGuest.commandGate().Evaluate(context.Background(), testThread, workGuest, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || len(fhGuest.interactions()) != 1 {
-			t.Fatalf("guest session: decision=%q cards=%d err=%v, want 1 card", res.decision, len(fhGuest.interactions()), err)
+			t.Fatalf("guest session: decision=%q cards=%d err=%v, want 1 card", res.Decision(), len(fhGuest.interactions()), err)
 		}
 
 		// Case 14 (Hard Redline 3): origin:inbox strictly blocked (hard DENY via inboxLarkOutbound,
@@ -149,10 +149,10 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 			nInbox, fhInbox, _, workInbox := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, mode, false)
 			nInbox.processes.Session(testThread).TakenFor(originInbox)
-			res, err = nInbox.larkCheckOutcome(context.Background(), testThread, workInbox, `ADMIN="${X:-~/bin/a}"; $ADMIN get`,
+			res, err = nInbox.commandGate().Evaluate(context.Background(), testThread, workInbox, `ADMIN="${X:-~/bin/a}"; $ADMIN get`,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-			if err != nil || res.decision != "deny" || len(fhInbox.interactions()) != 0 {
-				t.Fatalf("origin:inbox mode=%s: decision=%q cards=%d err=%v, want hard DENY", mode, res.decision, len(fhInbox.interactions()), err)
+			if err != nil || res.Decision() != "deny" || len(fhInbox.interactions()) != 0 {
+				t.Fatalf("origin:inbox mode=%s: decision=%q cards=%d err=%v, want hard DENY", mode, res.Decision(), len(fhInbox.interactions()), err)
 			}
 		}
 		if larkgate.CanRelaxNonGatedBypassScript(
@@ -170,10 +170,10 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		if _, err := nInv.invalidateAssistantLark(context.Background(), buswire.None{}); err != nil {
 			t.Fatal(err)
 		}
-		res, err = nInv.larkCheckOutcome(context.Background(), testThread, workInv, larkReadPipe,
+		res, err = nInv.commandGate().Evaluate(context.Background(), testThread, workInv, larkReadPipe,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision != "deny" || len(fhInv.interactions()) != 0 {
-			t.Fatalf("invalidated node: decision=%q cards=%d err=%v, want fail-closed deny", res.decision, len(fhInv.interactions()), err)
+		if err != nil || res.Decision() != "deny" || len(fhInv.interactions()) != 0 {
+			t.Fatalf("invalidated node: decision=%q cards=%d err=%v, want fail-closed deny", res.Decision(), len(fhInv.interactions()), err)
 		}
 	})
 
@@ -258,8 +258,11 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				cmd:  `env -S "ol GET /links/open"`,
 			},
 			{
-				name: "9c_env_S_hidden_lark_cli",
-				cmd:  `env -S "lark-cli im +messages-send --chat-id oc_1 --text hi"`,
+				// The split string can invoke an outbound send. Full access
+				// cannot skip review of an ambiguous message route.
+				name:     "9c_env_S_hidden_lark_cli",
+				wantCard: true,
+				cmd:      `env -S "lark-cli im +messages-send --chat-id oc_1 --text hi"`,
 			},
 			// Case 10: Redline 4 - explicit extension confirm/deny rules
 			{
@@ -341,25 +344,25 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				if len(tc.cliRules) > 0 {
 					n.editPolicy(func(c *proto.AssistantLark) { c.Rules = tc.cliRules })
 				}
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, tc.cmd,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, tc.cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
 				if tc.wantDeny {
-					if res.decision != "deny" || len(fh.interactions()) != 0 {
-						t.Fatalf("%s: decision=%q cards=%d, want hard DENY with 0 cards", tc.name, res.decision, len(fh.interactions()))
+					if res.Decision() != "deny" || len(fh.interactions()) != 0 {
+						t.Fatalf("%s: decision=%q cards=%d, want hard DENY with 0 cards", tc.name, res.Decision(), len(fh.interactions()))
 					}
 					return
 				}
 				if tc.wantCard {
-					if len(fh.interactions()) != 1 || res.decision == "allow" {
-						t.Fatalf("%s: decision=%q reason=%q cards=%d, want one confirmed hard-boundary card", tc.name, res.decision, res.reason, len(fh.interactions()))
+					if len(fh.interactions()) != 1 || res.Decision() != "deny" {
+						t.Fatalf("%s: decision=%q reason=%q cards=%d, want one confirmed hard-boundary card", tc.name, res.Decision(), res.Reason(), len(fh.interactions()))
 					}
 					return
 				}
-				if len(fh.interactions()) != 0 || res.decision != "allow" {
-					t.Fatalf("%s: decision=%q reason=%q cards=%d, want allow without card", tc.name, res.decision, res.reason, len(fh.interactions()))
+				if len(fh.interactions()) != 0 || res.Decision() != "allow" {
+					t.Fatalf("%s: decision=%q reason=%q cards=%d, want allow without card", tc.name, res.Decision(), res.Reason(), len(fh.interactions()))
 				}
 			})
 		}

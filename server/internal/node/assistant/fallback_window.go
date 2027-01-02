@@ -13,7 +13,7 @@ import (
 // as long so a Codex without `debug models` is not re-invoked on every step.
 const CodexWindowsTTL = 10 * time.Minute
 
-var defaultCodexWindowCatalog = W122NewWindowCatalog()
+var defaultCodexWindowCatalog = NewWindowCatalog()
 
 // FallbackFit interprets the request size against the original model's window.
 // Only Codex has a separate catalog. A failed lookup uses the transcript's
@@ -34,7 +34,7 @@ func (a *Attempt) FallbackFit(home string, list proto.LauncherModels, tokens, re
 // windows, last request token count, transcript-recorded window, configured
 // model, and failed current model.
 func FallbackFitValues(list proto.LauncherModels, windows map[string]int, tokens, recorded int, configured, current string) (need, prefer int) {
-	return W122WindowFitValues(windows, tokens, recorded, configured,
+	return WindowFitValues(windows, tokens, recorded, configured,
 		assistantrecovery.ResolvedDefault(list, configured), current)
 }
 

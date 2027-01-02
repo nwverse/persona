@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"

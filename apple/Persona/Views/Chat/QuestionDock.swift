@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // The assistant's To Decide entry and its pager (#12831, docs/design/DESIGN_SYSTEM.md 4.8): what waits for the owner in an

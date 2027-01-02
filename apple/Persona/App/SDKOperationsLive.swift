@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import os
 #if os(iOS) && canImport(Sentry)
 @preconcurrency import Sentry

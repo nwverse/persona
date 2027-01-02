@@ -29,7 +29,7 @@ func spaceMDDir(t *testing.T) (dir, initial string, now func() time.Time) {
 		t.Fatal(err)
 	}
 	initial = "# QA plain\n\n## How to answer\n\nBriefly.\n\n" + spaceStateBegin + "\n" + spaceStateEnd + "\n\nAfter the block.\n"
-	if _, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-plain", InitialSpaceMD: initial}); err != nil {
+	if _, err := PrepareSpaceDir(dir, "qa-plain", initial); err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Date(2026, 11, 22, 21, 0, 0, 0, time.UTC)

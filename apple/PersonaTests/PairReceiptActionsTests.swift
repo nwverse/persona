@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import UserNotifications
 @testable import Persona
+import PersonaWire
 
 /// Pairing receipts (#4199, docs/protocol/protocol.md「Computer pairing codes」): the hub's payloads, the buttons, the requests they send,
 /// and what the user is told.

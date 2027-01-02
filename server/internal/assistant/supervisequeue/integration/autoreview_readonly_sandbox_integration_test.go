@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,18 +42,16 @@ func (h *autoReviewHub) copies() int {
 	return h.snapshots
 }
 
-func TestAutoReviewAntigravityNeedsReadonlySandbox(t *testing.T) {
+func TestAutoReviewAntigravityStartsWithoutHardReadonlySandbox(t *testing.T) {
 	for _, c := range []struct {
-		name         string
-		sandboxed    bool
-		agyPrimary   bool
-		wantLauncher string
-		wantWarning  bool
+		name       string
+		sandboxed  bool
+		agyPrimary bool
 	}{
-		{name: "configured reviewer without a sandbox is refused before the copy", agyPrimary: true},
-		{name: "configured reviewer with a sandbox starts read-only", agyPrimary: true, sandboxed: true, wantLauncher: "agy"},
-		{name: "fallback without a sandbox is skipped", wantLauncher: "claude", wantWarning: true},
-		{name: "fallback with a sandbox replaces the same-model reviewer", sandboxed: true, wantLauncher: "agy"},
+		{name: "configured reviewer without sandbox flag starts normally", agyPrimary: true, sandboxed: false},
+		{name: "configured reviewer with sandbox flag starts without enforce_readonly", agyPrimary: true, sandboxed: true},
+		{name: "fallback without sandbox flag replaces same-model reviewer", sandboxed: false},
+		{name: "fallback with sandbox flag replaces same-model reviewer", sandboxed: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			svc, st, hub := newAutoReviewEnv(t, finishedClaudeWorker(), []models.TierCandidate{{Launcher: "agy", Model: agyReviewModel}}, nil)
@@ -66,36 +63,23 @@ func TestAutoReviewAntigravityNeedsReadonlySandbox(t *testing.T) {
 			}
 			triggerDoneCheck(t, svc, arTodoID)
 			var ar map[string]any
-			waitAutoReview(t, hub, "the review to start or be refused", func() bool {
+			waitAutoReview(t, hub, "the review to start", func() bool {
 				ar, _ = st.persistedAutoReview(arTodoID)
 				sid, _ := ar["session_id"].(string)
 				return sid != "" || ar["state"] == "failed"
 			})
 			starts, copies := hub.snapshotStarts(), hub.copies()
-			if c.wantLauncher == "" {
-				why, _ := ar["error"].(string)
-				if ar["state"] != "failed" || !strings.HasPrefix(why, codereview.WhyNoReviewerErr) || !strings.Contains(why, "agy") || copies != 0 || len(starts) != 0 {
-					t.Fatalf("review %+v, copies %d, starts %v: want a refusal that names agy, with no copy and no start", ar, copies, starts)
-				}
-				if strings.Contains(why, "readonly false") {
-					t.Fatalf("refusal suggests a writable reviewer: %s", why)
-				}
-				return
-			}
 			if len(starts) != 1 || copies != 1 {
-				t.Fatalf("starts %v, copies %d: want one of each", starts, copies)
+				t.Fatalf("starts %v, copies %d: want one of each (review=%+v)", starts, copies, ar)
 			}
-			if starts[0]["launcher"] != c.wantLauncher || starts[0]["enforce_readonly"] != true || (ar["same_model_warning"] == true) != c.wantWarning {
-				t.Fatalf("start %v, review %+v: want %s held read-only, same-model warning %v", starts[0], ar, c.wantLauncher, c.wantWarning)
-			}
-			if c.wantLauncher == "agy" && starts[0]["host"] != proto.HostAgy {
-				t.Fatalf("start %v: want the Antigravity companion", starts[0])
+			if starts[0]["launcher"] != "agy" || starts[0]["enforce_readonly"] != nil {
+				t.Fatalf("start %v: want agy without enforce_readonly", starts[0])
 			}
 		})
 	}
 }
 
-func TestSessionReviewAntigravityNeedsReadonlySandbox(t *testing.T) {
+func TestSessionReviewAntigravityStartsWithoutHardReadonlySandbox(t *testing.T) {
 	for _, c := range []struct {
 		launcher  string
 		sandboxed bool
@@ -110,25 +94,18 @@ func TestSessionReviewAntigravityNeedsReadonlySandbox(t *testing.T) {
 			if err := json.Unmarshal(menu.Body.Bytes(), &state); err != nil || menu.Code != http.StatusOK {
 				t.Fatalf("review state: %d %s (%v)", menu.Code, menu.Body, err)
 			}
-			offered := slices.ContainsFunc(state.Reviewers, func(o assistantwire.SessionReviewOption) bool { return o.Launcher == c.launcher })
-			if offered != c.sandboxed {
-				t.Fatalf("reviewers %+v: want %s offered %v", state.Reviewers, c.launcher, c.sandboxed)
+			if !slices.ContainsFunc(state.Reviewers, func(o assistantwire.SessionReviewOption) bool { return o.Launcher == c.launcher }) {
+				t.Fatalf("reviewers %+v: want %s offered", state.Reviewers, c.launcher)
 			}
 			w := httptest.NewRecorder()
 			body := strings.NewReader(fmt.Sprintf(`{"launcher":%q,"model":%q}`, c.launcher, agyReviewModel))
 			svc.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, body))
 			starts, copies := hub.snapshotStarts(), hub.copies()
-			if !c.sandboxed {
-				if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "read_only_unsupported") || copies != 0 || len(starts) != 0 {
-					t.Fatalf("answer %d %s, copies %d, starts %v: want read_only_unsupported, with no copy and no start", w.Code, w.Body, copies, starts)
-				}
-				return
-			}
 			if w.Code != http.StatusOK || copies != 1 || len(starts) != 1 {
 				t.Fatalf("answer %d %s, copies %d, starts %v: want one of each", w.Code, w.Body, copies, starts)
 			}
-			if starts[0]["launcher"] != c.launcher || starts[0]["host"] != proto.HostAgy || starts[0]["enforce_readonly"] != true {
-				t.Fatalf("start %v: want a read-only start on the Antigravity companion", starts[0])
+			if starts[0]["launcher"] != c.launcher || starts[0]["enforce_readonly"] != nil {
+				t.Fatalf("start %v: want %s without enforce_readonly", starts[0], c.launcher)
 			}
 		})
 	}

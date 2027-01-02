@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 // A start that ended with shell_waiting or agent_start_stalled keeps its tab (keepStartTab, #2570). Whoever remedies it
@@ -49,7 +50,7 @@ func (n *Node) keptTabFreeLocked(pane string, k keptStart) bool {
 
 // errStartTabGone refuses typing into, or starting in, a pane that is not a failed start's kept tab (any more): it
 // expired, an agent runs there, or it never was one.
-var errStartTabGone = refusal("start_tab_gone", "that tab is not a failed start's kept tab any more (it expired, or an agent runs there)", nil)
+var errStartTabGone = sessionexec.Refusal("start_tab_gone", "that tab is not a failed start's kept tab any more (it expired, or an agent runs there)", nil)
 
 // startTypingKey carries withStartTyping's pane.
 type startTypingKey struct{}
@@ -76,7 +77,7 @@ func (n *Node) startKeys(ctx context.Context, pane, text string, keys []string) 
 		return errors.New("start.keys needs a pane and text or keys")
 	}
 	if utf8.RuneCountInString(text) > startKeysText || len(keys) > startKeysCount {
-		return refusal("too_large", "start.keys types at most 32 characters and 8 keys", nil)
+		return sessionexec.Refusal("too_large", "start.keys types at most 32 characters and 8 keys", nil)
 	}
 	// start.keys must not type into a pane that another request claims as a fresh start while it waits.
 	unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + pane)
@@ -117,7 +118,7 @@ func (n *Node) startKeys(ctx context.Context, pane, text string, keys []string) 
 // After use the start owns the tab it runs in, as any start does its new tab (startTabFailed keeps or closes it).
 
 // errStartTabTaken refuses a start named to a kept tab another start holds.
-var errStartTabTaken = refusal("start_tab_taken", "another start is using that kept tab", nil)
+var errStartTabTaken = sessionexec.Refusal("start_tab_taken", "another start is using that kept tab", nil)
 
 // errKeptTabUnavailable leaves a tab that recovered or expired during its close lookup untouched by the retry.
 var errKeptTabUnavailable = errors.New("the kept tab is no longer free")

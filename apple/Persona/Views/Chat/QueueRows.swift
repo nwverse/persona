@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// A queued message moved one place (#6088): the `keep` of `/queue` that re-queues them in the new order.

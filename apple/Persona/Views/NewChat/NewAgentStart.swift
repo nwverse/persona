@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Default folder fallback and Start Chat readiness logic for New Agent (#21342, Refs #21299).
 /// Matches the fallback order and filtering in `web/src/lib/new-agent-start.ts`:

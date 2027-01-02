@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -18,9 +19,9 @@ import (
 // changed. Times read back from the store keep microseconds, hence sameInstant.
 
 // markAnswer is the to-do a mark's 200 answers with.
-func markAnswer(t *testing.T, w *httptest.ResponseRecorder) Todo {
+func markAnswer(t *testing.T, w *httptest.ResponseRecorder) todobook.Todo {
 	t.Helper()
-	var res struct{ Todo Todo }
+	var res struct{ Todo todobook.Todo }
 	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Todo.ID == "" {
 		t.Fatalf("not {\"todo\": Todo}: %s %v", w.Body, err)
 	}

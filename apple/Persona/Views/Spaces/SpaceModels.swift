@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 // Domain spaces' state and what they ask the hub (#13500, docs/apple/ios.md "Domain spaces"; MVVM, docs/apple/ios.md
 // "Logic-layer choice"): the tracks the sidebar lists, a space's home, the SPACE.md editor, the new space form, a

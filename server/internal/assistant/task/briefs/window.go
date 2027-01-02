@@ -12,12 +12,16 @@ func NewColdPromotion(todoID string, entry *Entry, link TaskBriefLink) ColdPromo
 	return ColdPromotion{todoID: todoID, entry: entry, link: link}
 }
 
-// TryPromoteCold installs the cold entries and links while holding the state lock, acquired non-blockingly in the same
-// position as before (after the caller's reports lock). It returns false without running beside when the lock is busy.
-//
-// beside runs once per promoted row while the lock is held. It must do only the caller's own book work and MUST NOT
-// call any method of this Book: the lock is not reentrant.
-func (b *Book) TryPromoteCold(rows []ColdPromotion, beside func(todoID string)) bool {
+// HistoryPublisher is the book-side publisher for one filtered history batch. The briefs book calls it once per row,
+// in order, while its state lock is held. It must not call back into this Book: the lock is not reentrant.
+type HistoryPublisher interface {
+	PublishPromoted(todoID string)
+}
+
+// InstallHistory installs the cold entries and links of one filtered batch while holding the state lock, acquired
+// non-blockingly in the same position as before (after the caller's reports lock). It returns false without running
+// the publisher when the lock is busy.
+func (b *Book) InstallHistory(rows []ColdPromotion, publisher HistoryPublisher) bool {
 	if !b.mu.TryLock() {
 		return false
 	}
@@ -30,54 +34,52 @@ func (b *Book) TryPromoteCold(rows []ColdPromotion, beside func(todoID string)) 
 			}
 			b.links[row.todoID] = row.link
 		}
-		beside(row.todoID)
+		publisher.PublishPromoted(row.todoID)
 	}
 	return true
 }
 
-// SweepSection is the combined transition + state lock a todo-history sweep holds for one batch. It is a named section,
-// not two lock handles: TryLock takes writeMu then mu in that order, and Unlock releases both. It satisfies the
-// records.TryAll try-locker shape structurally. Only the to-do sweep opens one.
-type SweepSection struct {
+// HistoryPrune is one sweep batch's transition section. PruneHistory acquires writeMu then mu and binds the batch;
+// ForgetRetired removes only that batch's links while the section is held, and Unlock releases the locks in reverse.
+type HistoryPrune struct {
 	b    *Book
+	ids  []string
 	held bool
 }
 
-// SweepSection returns a fresh sweep section for b. The caller passes it to the todo window's Sweep lock list in the
-// position where the two book locks used to be.
-func (b *Book) SweepSection() *SweepSection { return &SweepSection{b: b} }
-
-// TryLock acquires writeMu then mu non-blockingly. On failure it releases any lock it took and leaves held false.
-func (s *SweepSection) TryLock() bool {
-	if !s.b.writeMu.TryLock() {
-		return false
+// PruneHistory tries writeMu then mu for the batch and binds its ids. On failure it releases any lock it took and the
+// returned section is not held.
+func (b *Book) PruneHistory(ids []string) (*HistoryPrune, bool) {
+	if !b.writeMu.TryLock() {
+		return nil, false
 	}
-	if !s.b.mu.TryLock() {
-		s.b.writeMu.Unlock()
-		return false
+	if !b.mu.TryLock() {
+		b.writeMu.Unlock()
+		return nil, false
 	}
-	s.held = true
-	return true
+	return &HistoryPrune{b: b, ids: ids, held: true}, true
 }
 
-// Unlock releases both locks.
-func (s *SweepSection) Unlock() {
-	if !s.held {
+// ForgetRetired removes this batch's links and, when a brief has no link left, the brief itself. It runs inside the
+// sweep section while it is held; it takes no lock and cannot name another batch.
+func (p *HistoryPrune) ForgetRetired() {
+	if p == nil || !p.held {
+		// The sweep window only calls this after PruneHistory acquired the section.
+		panic("briefs.HistoryPrune.ForgetRetired called without the sweep lock")
+	}
+	for _, id := range p.ids {
+		p.b.forgetLocked(id)
+	}
+}
+
+// Unlock releases mu then writeMu.
+func (p *HistoryPrune) Unlock() {
+	if p == nil || !p.held {
 		return
 	}
-	s.held = false
-	s.b.mu.Unlock()
-	s.b.writeMu.Unlock()
-}
-
-// Forget removes a to-do's link and, when the brief has no link left, the brief itself. It runs inside the sweep
-// section while Sweep holds it; it is not a standalone lock entry point.
-func (s *SweepSection) Forget(id string) {
-	if !s.held {
-		// Defensive: the sweep window only calls this from its drop callback under the acquired section.
-		panic("briefs.SweepSection.Forget called without the sweep lock")
-	}
-	s.b.forgetLocked(id)
+	p.held = false
+	p.b.mu.Unlock()
+	p.b.writeMu.Unlock()
 }
 
 func (b *Book) forgetLocked(id string) {

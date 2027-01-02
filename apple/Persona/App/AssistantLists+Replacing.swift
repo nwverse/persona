@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The incremental path's change to the Persona conversations (`AppModel.landUpdatedRows`, #50715). A row it lands
 /// differs from the one held only where no list's membership is decided (`SessionIncrementalUpdate.canFastPath`: the

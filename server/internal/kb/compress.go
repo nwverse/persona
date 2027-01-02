@@ -292,14 +292,17 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 	}
 	cleared := 0
 	for _, id := range ids {
+		e.Store.enterContextDefer()
 		e.Store.chatMu.Lock()
 		if err := e.Store.recoverIngest(id); err != nil {
 			e.Store.chatMu.Unlock()
+			e.Store.leaveContextDefer()
 			continue
 		}
 		cur, ok := e.Store.Chat(id)
 		if !ok || !shouldClearCompressBackoff(cur) {
 			e.Store.chatMu.Unlock()
+			e.Store.leaveContextDefer()
 			continue
 		}
 		cur.CompressFailures = 0
@@ -310,6 +313,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 			cleared++
 		}
 		e.Store.chatMu.Unlock()
+		e.Store.leaveContextDefer()
 	}
 	return cleared
 }
@@ -318,6 +322,8 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 // so the messages, people and history mode that archiving or a history import (WriteHistory) wrote while the model
 // was called stay. c gets the chat as written. A chat forgotten meanwhile is not written back (false).
 func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	return e.putCompressedLocked(c, set)
@@ -440,6 +446,8 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 
 // Acquire chatMu before the durable policy lock, as live ingestion does.
 func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func() error) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -456,6 +464,8 @@ func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func
 func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindow, d kbwire.ChatDigest, epoch uint64) error {
 	// Serialize publication with manual edits, project merges and source removal.
 	// Model calls and archive collection stay outside this lock.
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if _, ok := e.Store.Chat(c.ID); !ok {

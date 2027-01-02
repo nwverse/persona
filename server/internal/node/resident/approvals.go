@@ -768,3 +768,11 @@ func (l *PermLedger) SeedForTest(p *Perm) {
 	}
 	l.perms[p.id] = p
 }
+
+// Withdraw releases plugin cards when classic hooks take responsibility.
+// Cancel after releasing the ledger lock.
+func (l *PermLedger) Withdraw(sessionID string, pid int) {
+	for _, p := range l.CancelSession(sessionID, pid) {
+		p.CancelAsPassthrough()
+	}
+}

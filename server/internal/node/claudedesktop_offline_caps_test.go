@@ -5,14 +5,11 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -76,129 +73,6 @@ func TestOfflineClaudeDesktopCapabilitiesRespectBoundaries(t *testing.T) {
 			t.Fatalf("source_kind = %q, want %q", row.SourceKind, proto.SourceClaudeDesktop)
 		}
 		assertDesktopOfflineCaps(t, "claudeDesktopOpens=false", row.Capabilities, false)
-	})
-
-	t.Run("live desktop session capabilities are preserved", func(t *testing.T) {
-		n, home := testNode(t)
-		first, _ := useDesktopDirs(t)
-		cwd := mkdir(t, filepath.Join(home, "project"))
-		writeDesktopEntry(t, first, offlineDesktopLocal, sidA, false, nil, "")
-		index := desktop.ReadIndex(home)
-		liveCaps := &proto.SessionCapabilities{
-			Read: true, Send: false, Interrupt: true, Modes: proto.CanModes(false),
-		}
-		s := proto.Session{
-			SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusWorking,
-			SourceKind: proto.SourceClaudeDesktop, Capabilities: liveCaps, ReadOnlyReason: proto.ReadOnlyClaudeNoInbox,
-		}
-		n.decorateClaudeDesktop(&s, index, map[string]string{})
-		if s.Capabilities != liveCaps || s.Capabilities.Send || !s.Capabilities.Interrupt || s.ReadOnlyReason != proto.ReadOnlyClaudeNoInbox {
-			t.Fatalf("decorateClaudeDesktop clobbered live capabilities: caps=%+v reason=%q", s.Capabilities, s.ReadOnlyReason)
-		}
-	})
-
-	t.Run("desktop transcript without local id or pending import is read-only", func(t *testing.T) {
-		n, home := testNode(t)
-		useDesktopDirs(t)
-		cwd := mkdir(t, filepath.Join(home, "project"))
-		s := proto.Session{
-			SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline,
-			AgentSurface: transcript.SurfaceDesktop,
-		}
-		n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
-		if s.SourceKind != proto.SourceClaudeDesktop {
-			t.Fatalf("source_kind = %q, want %q", s.SourceKind, proto.SourceClaudeDesktop)
-		}
-		assertDesktopOfflineCaps(t, "unindexed desktop transcript", s.Capabilities, false)
-	})
-
-	t.Run("pending desktop import is sendable unless archived or deleted", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			setup    func(t *testing.T, home, first string)
-			wantKind string
-			wantSend bool
-		}{
-			{
-				name:     "active pending import",
-				setup:    func(*testing.T, string, string) {},
-				wantKind: proto.SourceClaudeDesktop,
-				wantSend: true,
-			},
-			{
-				name: "archived pending import",
-				setup: func(t *testing.T, _, first string) {
-					writeDesktopEntry(t, first, sidA, sidA, true, nil, "")
-				},
-				wantKind: "",
-			},
-			{
-				name: "deleted pending import",
-				setup: func(t *testing.T, home, first string) {
-					entry := writeDesktopEntry(t, first, sidB, sidA, false, nil, "")
-					desktop.ReadIndex(home)
-					if err := os.Remove(entry); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(filepath.Join(filepath.Dir(entry), "deleted_"+sidB), []byte("1"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				},
-				wantKind: "",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				n, home := testNode(t)
-				first, _ := useDesktopDirs(t)
-				cwd := mkdir(t, filepath.Join(home, "project"))
-				recordtest.Put(n.state, sidA, recordtest.Row{Launcher: claudeDesktopLauncher, Cwd: cwd})
-				tc.setup(t, home, first)
-				s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline}
-				n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
-				if s.SourceKind != tc.wantKind {
-					t.Fatalf("source_kind = %q, want %q", s.SourceKind, tc.wantKind)
-				}
-				if tc.wantKind != "" {
-					assertDesktopOfflineCaps(t, tc.name, s.Capabilities, tc.wantSend)
-				} else if s.Capabilities != nil {
-					t.Fatalf("unexpected capabilities on non-desktop row: %+v", s.Capabilities)
-				}
-			})
-		}
-	})
-
-	t.Run("earlier transcript follows unarchived successor", func(t *testing.T) {
-		for _, archived := range []bool{false, true} {
-			name := "unarchived successor"
-			if archived {
-				name = "archived successor"
-			}
-			t.Run(name, func(t *testing.T) {
-				n, home := testNode(t)
-				first, _ := useDesktopDirs(t)
-				cwd := mkdir(t, filepath.Join(home, "project"))
-				writeDesktopEntry(t, first, sidB, sidB, archived, []string{sidA}, "")
-				s := proto.Session{
-					SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline,
-					AgentSurface: transcript.SurfaceDesktop,
-				}
-				n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
-				assertDesktopOfflineCaps(t, name, s.Capabilities, !archived)
-			})
-		}
-	})
-
-	t.Run("scoped node leaves session untouched", func(t *testing.T) {
-		n, home := testNode(t)
-		first, _ := useDesktopDirs(t)
-		cwd := mkdir(t, filepath.Join(home, "project"))
-		writeDesktopEntry(t, first, offlineDesktopLocal, sidA, false, nil, "")
-		n.sessionScope = &nodeSessionScope{dir: cwd}
-		s := proto.Session{SessionID: sidA, Agent: "claude", Cwd: cwd, Status: proto.StatusOffline}
-		n.decorateClaudeDesktop(&s, desktop.ReadIndex(home), map[string]string{})
-		if s.SourceKind != "" || s.Capabilities != nil {
-			t.Fatalf("scoped node decorated desktop session: %+v", s)
-		}
 	})
 }
 

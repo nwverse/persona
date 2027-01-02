@@ -76,7 +76,7 @@ func TestTaskDoneSourceAllowsBackgroundWorkButKeepsQueuedPeer(t *testing.T) {
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Text: "Continue the login fix"}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindNotice, Role: "system", Task: &proto.TaskNote{}}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
 	} {
-		_, source := taskTurnSource(Todo{}, tc.items)
+		_, source := taskTurnSource(todobook.Todo{}, tc.items)
 		if got := source != ""; got != tc.wantBlocked {
 			t.Fatalf("blocked=%v, want %v: %+v", got, tc.wantBlocked, tc.items)
 		}
@@ -97,17 +97,17 @@ func TestAutoDoneSkip(t *testing.T) {
 	now := time.Now()
 	reopened := now.Add(-time.Minute)
 	for _, tc := range []struct {
-		t      Todo
+		t      todobook.Todo
 		work   time.Time
 		worked bool
 		want   string
 	}{
-		{Todo{}, now, true, "not_a_task"},
-		{Todo{Origin: "c", DoneAt: &now}, now, true, "done"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, now.Add(-2 * time.Minute), true, "reopened"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, time.Time{}, false, "reopened"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, now, true, ""},
-		{Todo{Origin: "c"}, time.Time{}, false, ""},
+		{todobook.Todo{}, now, true, "not_a_task"},
+		{todobook.Todo{Origin: "c", DoneAt: &now}, now, true, "done"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, now.Add(-2 * time.Minute), true, "reopened"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, time.Time{}, false, "reopened"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, now, true, ""},
+		{todobook.Todo{Origin: "c"}, time.Time{}, false, ""},
 	} {
 		if got := autoDoneSkip(tc.t, tc.work, tc.worked); got != tc.want {
 			t.Errorf("autoDoneSkip(%+v, worked %v) = %q, want %q", tc.t, tc.worked, got, tc.want)
@@ -221,7 +221,7 @@ func TestTaskDoneOwnStartPromptIsNotASideTurn(t *testing.T) {
 }
 
 func TestTaskTurnSourceKeepsTheTaskOwnRoute(t *testing.T) {
-	todo := Todo{Origin: "conv1", Notes: "Fix the login crash in landscape and add a test.", Supervision: &Supervision{Supervisor: "conv-lead"}}
+	todo := todobook.Todo{Origin: "conv1", Notes: "Fix the login crash in landscape and add a test.", Supervision: &todobook.Supervision{Supervisor: "conv-lead"}}
 	own := func(id string) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: id}
 	}

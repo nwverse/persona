@@ -15,8 +15,8 @@ const StartingAgain = "its agent is starting again already (a Retry, or a new ag
 
 // PlanRefusal is why a new plan cannot take a to-do whose planned start has not brought up an Agent, "" when it can.
 // It names task_retry only for a start task_retry takes (NextStep).
-func PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued bool, retries, most int) string {
-	retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
+func PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued bool) string {
+	retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued)
 	switch {
 	case wait:
 		return StartingAgain
@@ -34,15 +34,15 @@ func PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued bool, retri
 //
 // retry: the start is still to be settled, which only task_retry does; a plan would start a second Agent. wait: it is
 // running or queued, and both tools wait for how it ends. Neither: nothing of it is left open, and a new plan may take
-// the to-do; task_retry takes it as well while it is a failed start with retries left.
+// the to-do; task_retry takes it as well while it is a failed start remedied for its owner.
 //
 // gated: prerequisites added since the start take a new plan, as task_retry answers too. keyed: the start's key is kept,
 // so whether the computer started an Agent is not known. reconnect: it is queued until its computer is back. remedied: it
 // is being remedied, in a tab its computer keeps or as a failed start task_retry marked. queued: it waits in a queue of
-// the hub. retries: how many task_retry has made, of most.
-func NextStep(inFlight, gated, keyed, reconnect, remedied, queued bool, retries, most int) (retry, wait bool) {
+// the hub.
+func NextStep(inFlight, gated, keyed, reconnect, remedied, queued bool) (retry, wait bool) {
 	inLine := remedied && queued && !reconnect
-	open := keyed || reconnect || inLine || remedied && retries < most
+	open := keyed || reconnect || inLine || remedied
 	wait = inFlight || inLine
 	return open && !wait && !gated, wait
 }

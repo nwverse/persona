@@ -919,3 +919,10 @@ func PositiveResolution(ix proto.Interaction, r proto.Resolution, status string)
 		return false
 	}
 }
+
+// ownerDecides reports whether ix is a permission or plan card only the owner may allow (it sends, replies or
+// comments in their name, spends money, deletes, is an owner action or asks for a form or a secret). The classifier
+// also feeds the fingerprint so owner-only cards are counted separately from internal reviewer cards.
+func ownerDecides(ix proto.Interaction) bool {
+	return (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) && ownercard.Approval(ix) != ""
+}

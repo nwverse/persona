@@ -11,13 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
+	"github.com/nwverse/persona/server/internal/permissionmodel/modelwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
-)
-
-// How read-only tasks are kept read-only: by the runtime, or by their prompt alone.
-const (
-	ReadonlySandbox = "sandbox"
-	ReadonlyPrompt  = "prompt"
 )
 
 // ErrConfirmRequired refuses a write that would reach full access without the owner's confirmation.
@@ -35,11 +31,11 @@ type stored = struct {
 	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without a mode.
 	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
 	PermissionTier        string `json:"permission_tier,omitempty"`
-	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
-	ReadonlyMode        string `json:"readonly_mode,omitempty"`
-	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
+	OrchestrationPolicy   string `json:"orchestration_policy,omitempty"`
 	// AutoApproveReversibleSettings: nil follows the manager's configuration.
 	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
+	// PermissionPolicy is the explicitly persisted canonical 3+1 policy. Nil keeps legacy migration in force.
+	PermissionPolicy *modelwire.Policy `json:"permission_policy,omitempty"`
 }
 
 var _ settingshape.Segment = (*Settings)(nil)
@@ -72,25 +68,6 @@ func (s Settings) Autonomous() bool { return s.Policy() == OrchestrationAutonomo
 
 // DefaultMode is the stored permission mode of new conversations, "" when none is set.
 func (s Settings) DefaultMode() string { return s.v.DefaultPermissionMode }
-
-// Readonly is how read-only tasks are kept so, in force. Unset or unknown values keep the guard.
-func (s Settings) Readonly() string {
-	if s.v.ReadonlyMode == ReadonlyPrompt {
-		return ReadonlyPrompt
-	}
-	return ReadonlySandbox
-}
-
-// ReadReadonly reads a new assistant.readonly_mode into mode.
-func ReadReadonly(raw json.RawMessage, mode *string) error {
-	if err := json.Unmarshal(raw, mode); err != nil || *mode != ReadonlySandbox && *mode != ReadonlyPrompt {
-		return i18n.Err("assistant-profile.bad_readonly_mode")
-	}
-	return nil
-}
-
-// SetReadonly saves a mode ReadReadonly accepts.
-func (s *Settings) SetReadonly(mode string) { s.v.ReadonlyMode = mode }
 
 // ApprovesReversible reports whether low-risk reversible settings are approved unasked; configured is the manager's own
 // configuration, for a profile that says nothing.
@@ -126,7 +103,24 @@ func (s Settings) State(watch *bool) assistantwire.PermissionState {
 	if s.projected {
 		mode, policy = s.rawDefaultMode, s.rawPolicy
 	}
-	return dispatchcap.ResolveGlobalPermissionState(s.v.PermissionTier, mode, policy, s.v.AutoApproveReversibleSettings, watch)
+	state := dispatchcap.ResolveGlobalPermissionState(s.v.PermissionTier, mode, policy, s.v.AutoApproveReversibleSettings, watch)
+	state.PermissionPolicy, state.PermissionMigration = ProjectStoredPolicy(s.v.PermissionPolicy, s.v.PermissionTier, mode, policy, s.v.AutoApproveReversibleSettings, watch)
+	return state
+}
+
+// PolicyProjection returns the canonical 3+1 policy projection and migration state for this profile.
+func (s Settings) PolicyProjection(watch *bool) (modelwire.PolicyProjection, modelwire.PermissionMigrationView) {
+	mode, policy := s.v.DefaultPermissionMode, s.v.OrchestrationPolicy
+	if s.projected {
+		mode, policy = s.rawDefaultMode, s.rawPolicy
+	}
+	return ProjectStoredPolicy(s.v.PermissionPolicy, s.v.PermissionTier, mode, policy, s.v.AutoApproveReversibleSettings, watch)
+}
+
+// CurrentPolicy returns the canonical 3+1 policy in force for resolving explicit writes.
+func (s Settings) CurrentPolicy() modelwire.Policy {
+	projection, _ := s.PolicyProjection(nil)
+	return projection.Policy
 }
 
 // StateView is State projected on the assistant wire view, carrying the owner hint only when reconciliation is needed.
@@ -170,6 +164,45 @@ func (s *Settings) SetTier(tier string, watch **bool) {
 	eff := dispatchcap.DeriveGlobalEffects(tier)
 	s.v.PermissionTier, s.v.DefaultPermissionMode, s.v.OrchestrationPolicy = eff.Tier(), eff.DefaultPermissionMode(), eff.OrchestrationPolicy()
 	s.v.AutoApproveReversibleSettings, *watch = new(eff.AutoApproveReversibleSettings()), new(eff.ParkWatchAutoApprove())
+	s.syncCanonicalWorkspaceFromLegacy()
+}
+
+// SetPermissionPolicy persists an explicit canonical 3+1 policy and projects the consistent legacy fields older builds
+// read. Personal and credential authority never maps to a legacy field, so an older build stays stricter, never wider.
+func (s *Settings) SetPermissionPolicy(policy modelwire.Policy, watch **bool) {
+	copied := permissionmodel.ClonePolicy(policy)
+	s.v.PermissionPolicy = &copied
+	tier := dispatchcap.TierDefault
+	switch policy.Workspace.Tier {
+	case modelwire.WorkspaceAutoEdit:
+		tier = dispatchcap.TierAcceptEdits
+	case modelwire.WorkspaceFullAccess:
+		tier = dispatchcap.TierFullAccess
+	}
+	s.SetTier(tier, watch)
+}
+
+// syncCanonicalWorkspaceFromLegacy keeps an explicit canonical policy's workspace block aligned with a legacy write.
+func (s *Settings) syncCanonicalWorkspaceFromLegacy() {
+	if s.v.PermissionPolicy == nil {
+		return
+	}
+	workspace := modelwire.WorkspaceAskEveryTime
+	switch s.Tier() {
+	case dispatchcap.TierAcceptEdits, dispatchcap.TierAuto:
+		workspace = modelwire.WorkspaceAutoEdit
+	case dispatchcap.TierFullAccess:
+		workspace = modelwire.WorkspaceFullAccess
+	}
+	if s.v.PermissionPolicy.Workspace.Tier == workspace {
+		return
+	}
+	copied := permissionmodel.ClonePolicy(*s.v.PermissionPolicy)
+	copied.Workspace.Tier = workspace
+	if workspace != modelwire.WorkspaceFullAccess {
+		copied.Workspace.ConfirmHighRiskChanges = true
+	}
+	s.v.PermissionPolicy = &copied
 }
 
 // SetPolicy saves a policy and moves the tier with it: autonomous is full access, and guided ends full access.
@@ -210,6 +243,26 @@ func (s Settings) storedModeIsFullAccess() bool {
 	return dispatchcap.NormalizePermissionTier(s.v.DefaultPermissionMode) == dispatchcap.TierFullAccess
 }
 
+// SentMember is text as an optional member of a request: nil when raw says it was not sent.
+func SentMember(raw json.RawMessage, text string) *string {
+	if raw == nil {
+		return nil
+	}
+	return &text
+}
+
+// PatchProfile applies one profile request's legacy permission members and an optional canonical permission_policy
+// document through the same state transition. confirmed is the owner's confirmation.
+func (s *Settings) PatchProfile(tier, policy, mode *string, permissionPolicyRaw json.RawMessage, confirmed bool, watch **bool) error {
+	if err := s.Patch(tier, policy, mode, confirmed, watch); err != nil {
+		return err
+	}
+	if permissionPolicyRaw == nil {
+		return nil
+	}
+	return s.ApplyPermissionPolicyRaw(permissionPolicyRaw, confirmed, watch)
+}
+
 // Patch applies what a settings request sends; nil is not sent. A tier decides alone. confirmed is the owner's
 // confirmation of full access.
 func (s *Settings) Patch(tier, policy, mode *string, confirmed bool, watch **bool) error {
@@ -221,7 +274,12 @@ func (s *Settings) Patch(tier, policy, mode *string, confirmed bool, watch **boo
 		s.SetPolicy(*policy, watch)
 	}
 	if mode != nil && *mode != "" {
-		return s.SetDefaultMode(*mode, confirmed, watch)
+		if err := s.SetDefaultMode(*mode, confirmed, watch); err != nil {
+			return err
+		}
+	}
+	if s.v.PermissionPolicy != nil && (tier != nil || policy != nil || (mode != nil && *mode != "")) {
+		s.syncCanonicalWorkspaceFromLegacy()
 	}
 	return nil
 }

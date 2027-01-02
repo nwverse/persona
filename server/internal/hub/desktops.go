@@ -156,7 +156,7 @@ func (h *Hub) takeLinkDesktops(owner string, ds []devicewire.Desktop) {
 	now := time.Now()
 	var mine []linkDesktop
 	for _, d := range ds {
-		m := h.machineByID(d.MachineID) // a hub.json entry another one absorbed names that one's computer
+		m := h.reg().MachineByID(d.MachineID) // a hub.json entry another one absorbed names that one's computer
 		if m == nil || !d.Notifies || d.TTLMS <= 0 {
 			continue
 		}

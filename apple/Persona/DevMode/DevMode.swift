@@ -13,6 +13,7 @@ final class DevMode {
     static let onKey = "devMode.on"
     static let sinceKey = "devMode.since"
     static let callHandleKey = "devMode.callHandle"
+    static let showTouchesKey = TouchOverlayPrefs.enabledKey
 
     private(set) var isOn: Bool
     /// When the switch was turned on.
@@ -21,6 +22,9 @@ final class DevMode {
     /// Phone › Recents, which only a device shows. Read once at launch; it counts only while the switch is on
     /// (`callHandleInUse`).
     private(set) var callHandle: CallHandleKind
+    /// Show Touches: an iOS screen-recording aid under Developing Persona that highlights tap locations and swipe
+    /// trails. Off by default and persisted locally; active only while Developing Persona is on (`showTouchesInUse`).
+    private(set) var showTouches: Bool
     /// The bytes recorded, read by `refresh` (off the main actor).
     private(set) var size: Int64?
 
@@ -40,15 +44,30 @@ final class DevMode {
         isOn = on
         since = on ? defaults.object(forKey: Self.sinceKey) as? Date : nil
         callHandle = defaults.string(forKey: Self.callHandleKey).flatMap(CallHandleKind.init(rawValue:)) ?? .generic
+        showTouches = TouchOverlayPrefs.isEnabled(defaults: defaults)
     }
 
     /// The handle kind a new call carries: the switch's while Developing Persona is on, else the generic one.
     var callHandleInUse: CallHandleKind { isOn ? callHandle : .generic }
 
+    /// Whether the Show Touches screen-recording overlay is active: only while both Developing Persona and Show Touches are on.
+    var showTouchesInUse: Bool { isOn && showTouches }
+
     func setCallHandle(_ kind: CallHandleKind) {
         guard kind != callHandle else { return }
         callHandle = kind
         defaults.set(kind.rawValue, forKey: Self.callHandleKey)
+    }
+
+    func setShowTouches(_ enabled: Bool) {
+        guard enabled != showTouches else { return }
+        showTouches = enabled
+        TouchOverlayPrefs.setEnabled(enabled, defaults: defaults)
+        #if os(iOS)
+        if defaults === UserDefaults.standard {
+            TouchOverlayController.shared.setEnabled(showTouchesInUse)
+        }
+        #endif
     }
 
     /// At launch: carries on recording when the switch was left on.
@@ -68,6 +87,11 @@ final class DevMode {
             defaults.set(now, forKey: Self.sinceKey)
             size = nil
             begin(active: Self.inFront, fresh: false)
+            #if os(iOS)
+            if defaults === UserDefaults.standard {
+                TouchOverlayController.shared.setEnabled(showTouchesInUse)
+            }
+            #endif
         } else {
             end()
             since = nil
@@ -191,6 +215,9 @@ final class DevMode {
         DevSelectionProbe.shared.stop()
         recorder.stop()
         #if os(iOS)
+        if defaults === UserDefaults.standard {
+            TouchOverlayController.shared.setEnabled(false)
+        }
         UIDevice.current.isBatteryMonitoringEnabled = false
         #endif
     }

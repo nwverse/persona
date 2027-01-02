@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -226,9 +227,7 @@ func TestCardlessAskEndsLikeACardedOne(t *testing.T) {
 	}{
 		{"closed by the owner", func(s *Service, id string) {
 			done := time.Now()
-			s.todos.mu.Lock()
-			s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy, s.todos.todos[id].DoneReason = &done, "", ""
-			s.todos.mu.Unlock()
+			bookEditRow(s, id, func(t *todobook.Todo) { t.DoneAt, t.DoneBy, t.DoneReason = &done, "", "" })
 		}},
 		{"closed by a review", func(s *Service, id string) {
 			if ok, err := s.reviewDoneTodo(ctx, id, "验收通过", true); err != nil || !ok {

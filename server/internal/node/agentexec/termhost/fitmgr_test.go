@@ -24,7 +24,8 @@ const (
 )
 
 type fitTestLocal struct {
-	orcahost.Local
+	orcahost.ProcessProbe
+	orcahost.LaunchLocal
 	mu       sync.Mutex
 	termSize func(context.Context, int) (int, int, error)
 }
@@ -54,7 +55,7 @@ func fitRig(t *testing.T) (*Manager, *testTerminals, *orcarttest.Fake, *fitTestL
 			return c, r, nil
 		},
 	}
-	h := orcahost.New(&orcart.Client{MetaPath: o.MetaPath}, local)
+	h := orcahost.New(&orcart.Client{MetaPath: o.MetaPath}, local, local)
 	oldCheck, oldAge := FitCheckEvery, orcahost.FitListAge
 	FitCheckEvery, orcahost.FitListAge = 20*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { FitCheckEvery, orcahost.FitListAge = oldCheck, oldAge })

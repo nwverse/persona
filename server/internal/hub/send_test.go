@@ -38,14 +38,13 @@ func pipeNode(t *testing.T, h *Hub, id string, send func(ctx context.Context) er
 
 func pipeNodeRPC(t *testing.T, h *Hub, id string, reply func(context.Context, string, json.RawMessage) (any, error)) *rpc.Peer {
 	t.Helper()
-	h.fleet.mu.Lock()
-	m := h.byID[id]
+
+	m := h.reg().MachineByID(id)
 	if m == nil {
 		m = newMachine(h, MachineConfig{ID: id, Name: id})
-		h.byID[id] = m
-		h.machines = append(h.machines, m)
+		h.reg().AddRosterMachine(id, m)
 	}
-	h.fleet.mu.Unlock()
+
 	hubPeer := pipedNodePeer(t, reply)
 	m.mu.Lock()
 	m.peer, m.online = hubPeer, true
@@ -198,7 +197,7 @@ func TestSendMessageDeliveryRefusalReturns409AndFailedClientOp(t *testing.T) {
 		h := newTestHub(t)
 		h.store = store
 		pipeNodeRPC(t, h, "box", reply)
-		h.machineByID("box").setSessions([]proto.Session{{SessionID: "s1", Agent: "claude", PaneID: "w1:p1", Status: proto.StatusIdle}})
+		h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Agent: "claude", PaneID: "w1:p1", Status: proto.StatusIdle}})
 		return h.routes(), h.cfg.Token, store
 	})
 }
@@ -237,7 +236,7 @@ func TestSendMessageAssistantOfflineReleasesClientOpAndRetriesWithSameID(t *test
 			typed.Add(1)
 			return nil
 		})
-		m := h.byID["box"]
+		m := h.reg().MachineByID("box")
 		editSessions(m, func([]proto.Session) []proto.Session {
 			return []proto.Session{{SessionID: "s1", Assistant: assistant, Status: proto.StatusIdle}}
 		})
@@ -283,7 +282,7 @@ func TestSessionSendSteer(t *testing.T) {
 			return map[string]bool{"ok": true}, nil
 		})
 		// Model a pending card that only the hub has seen so far.
-		m := h.machineByID("box")
+		m := h.reg().MachineByID("box")
 		m.mu.Lock()
 		m.sessions = []proto.Session{row}
 		m.mu.Unlock()
@@ -301,16 +300,16 @@ func TestSendOwnerChangesDuringPreparation(t *testing.T) {
 	clientoptest.CheckSendOwnerChange(t, h.store, func(a, b *rpc.Peer) (func(string) *httptest.ResponseRecorder, func()) {
 		const other = "m-0a0a0a"
 		h.bus.current = map[string]*busConn{devicesOwner: {peer: a}, other: {peer: b}}
-		h.devices.upOpen = map[string]bool{devicesOwner: true, other: true}
+		h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true, other: true})
 		return func(body string) *httptest.ResponseRecorder { return sendAs(h, m, body) }, func() {
-			_ = h.devices.owners.Transfer(context.Background(), nil, "box", other, "")
+			h.restoreOwner("box", other)
 		}
 	})
 }
 
 func sendToTarget(h *Hub) clientoptest.SendToTarget {
 	return func(mid, sid, body string) *httptest.ResponseRecorder {
-		m := h.machineByID(mid)
+		m := h.reg().MachineByID(mid)
 		if m == nil {
 			m = newMachine(h, MachineConfig{ID: mid})
 		}
@@ -363,7 +362,7 @@ func TestSendReplaySkipsManagerSideEffects(t *testing.T) {
 		h := newTestHub(t)
 		h.store = store
 		pipeNode(t, h, "box", send)
-		m := h.machineByID("box")
+		m := h.reg().MachineByID("box")
 		m.sessions = []proto.Session{{SessionID: "s1", Assistant: true}}
 		h.bus.current = map[string]*busConn{devicesOwner: {peer: peer}}
 		return sendAs(h, m, body)

@@ -88,6 +88,18 @@ class AppleOfflineProjectTests(unittest.TestCase):
         ]
         self.result = apple_offline_project.filtered(self.project)
 
+    def assert_design_targets(self, objects, expected):
+        for obj in objects.values():
+            if obj['isa'] != 'PBXNativeTarget':
+                continue
+            name = obj['name']
+            products = [objects[ref].get('productName') for ref in obj.get('packageProductDependencies', [])]
+            sources = [Path(path).name for path in compiled_sources(objects, name)]
+            count = int(name in expected)
+            self.assertEqual(products.count('PersonaDesign'), count, name)
+            for source in ('Theme.swift', 'SidebarMetrics.swift'):
+                self.assertEqual(sources.count(source), count, (name, source))
+
     def test_real_host_dependencies_survive_but_watch_and_share_do_not(self):
         dependencies = self.result['targets']['Persona']['dependencies']
         self.assertEqual(self.result['targets']['Persona']['sources'],
@@ -112,6 +124,20 @@ class AppleOfflineProjectTests(unittest.TestCase):
         for name in ('PersonaWatch', 'PersonaWatchWidgets', 'PersonaShare', 'PersonaUITests'):
             self.assertNotIn(name, self.result['targets'])
             self.assertNotIn(name, dependencies)
+
+    def test_wire_identity_and_extension_products_are_distinct_direct_dependencies(self):
+        for project in (self.base, self.result):
+            self.assertEqual(project['packages']['PersonaWire'], {'path': 'Packages/PersonaWire'})
+            for name in self.result['targets']:
+                deps = project['targets'][name]['dependencies']
+                self.assertEqual(deps.count({'package': 'PersonaWire'}), 1, name)
+                self.assertEqual(deps.count({'package': 'PersonaWire', 'product': 'PersonaExtensionWire'}), 1, name)
+        # The extension product's transitive dependency cannot replace an explicit import in either target.
+        for name in ('Persona', 'PersonaTests'):
+            changed = deepcopy(self.project)
+            changed['targets'][name]['dependencies'].remove({'package': 'PersonaWire'})
+            with self.assertRaisesRegex(ValueError, f'canonical {name} dependencies'):
+                apple_offline_project.filtered(changed)
 
     def test_app_core_is_linked_only_by_the_hosts_and_hosted_tests(self):
         for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
@@ -145,6 +171,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
             linked = {name for name, target in project['targets'].items()
                       if any(dep.get('package') == 'PersonaAssistant' for dep in target.get('dependencies', []))}
             self.assertEqual(linked, expected)
+
+    def test_only_targets_compiling_the_sidebar_adapter_link_design(self):
+        apps_and_shares = {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare'}
+        for project, expected in ((self.base, apps_and_shares), (self.result, {'Persona'})):
+            self.assertEqual(project['packages']['PersonaDesign'], {'path': 'Packages/PersonaDesign'})
+            consumers = {name for name, target in project['targets'].items()
+                         if any(d.get('package') == 'PersonaDesign' for d in target.get('dependencies', []))}
+            self.assertEqual(consumers, expected)
 
     def test_test_host_and_loader_are_canonical(self):
         tests = self.result['targets']['PersonaTests']
@@ -186,6 +220,8 @@ class AppleOfflineProjectTests(unittest.TestCase):
                 'TypeScale*'),
             'chat host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaChat'}),
+            'design host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaDesign'}),
             'host package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaCore'}),
             'settings package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
@@ -400,12 +436,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
             self.assertIn('TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Persona.app/Persona";', pbx)
             self.assertIn('BUNDLE_LOADER = "$(TEST_HOST)";', pbx)
             objects = project_objects(project)
+            self.assert_design_targets(objects, {'Persona'})
             host = {Path(source).name for source in compiled_sources(objects, 'Persona')}
             for name in ('ExtensionChartV17', 'ExtensionComponents', 'DataChart'):
                 self.assertIn(f'{name}.swift', host)
             self.assertNotIn('ExtensionChartGeometry.swift', host)
             tests = {Path(source).name for source in compiled_sources(objects, 'PersonaTests')}
             self.assertIn('DataChartSelectionTests.swift', tests)
+            self.assertIn('SidebarMetricsTests.swift', tests)
             self.assertNotIn('ExtensionChartGeometryTests.swift', tests)
             scheme = (project / 'xcshareddata/xcschemes/PersonaOfflineUnitTests.xcscheme').read_text()
             self.assertIn('BuildableName = "Persona.app"', scheme)
@@ -430,6 +468,9 @@ class AppleOfflineProjectTests(unittest.TestCase):
                                               str(root / 'source/apple'), '--project', str(root / 'source/apple')],
                                              env=environment, capture_output=True, text=True, timeout=60)
             self.assertEqual(generated_whole.returncode, 0, generated_whole.stdout + generated_whole.stderr)
+            self.assert_design_targets(project_objects(whole_project), {
+                'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
+            })
             whole_pbx = (whole_project / 'project.pbxproj').read_text()
             whole_native = whole_pbx.split('/* Begin PBXNativeTarget section */', 1)[1].split(
                 '/* End PBXNativeTarget section */', 1)[0]

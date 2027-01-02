@@ -4,11 +4,12 @@ package assistant
 
 import (
 	"context"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
-	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"

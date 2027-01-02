@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -136,7 +135,7 @@ func Confirm(ctx context.Context, pane, text string, typedAt time.Time, p PaneSe
 	entered := false
 	for look := 1; ; look++ {
 		s, err := p.ReadScreen(ctx, pane)
-		if errors.Is(err, herdr.ErrTerminalFinished) {
+		if errors.Is(err, host.ErrTerminalFinished) {
 			return last, err
 		}
 		if err != nil {
@@ -160,7 +159,7 @@ func Confirm(ctx context.Context, pane, text string, typedAt time.Time, p PaneSe
 		case stuck && !entered:
 			p.Logf("prompt still in the input box of %s %s after typing, pressing enter", pane, time.Since(typedAt).Round(100*time.Millisecond))
 			err := p.SendKeys(ctx, pane, "enter")
-			if errors.Is(err, herdr.ErrTerminalFinished) {
+			if errors.Is(err, host.ErrTerminalFinished) {
 				return last, err
 			}
 			if err == nil {

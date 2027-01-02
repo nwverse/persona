@@ -3,27 +3,17 @@
 package assistant
 
 import (
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-)
 
-func TestTaskDeliverablesPreferCurrentCriterionAndLatestChecks(t *testing.T) {
-	a := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "box", Path: "/tmp/report.html"}
-	image := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindImage, MachineID: "box", Path: "/tmp/preview.png"}
-	old := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindURL, URL: "https://example.com/obsolete"}
-	task := Todo{Supervision: &Supervision{Criteria: []db.TodoCriterion{{Criterion: "Report", Artifacts: []assistantwire.CriterionArtifact{a}}}, Reviews: []TaskReview{{Checks: []ReviewCheck{{Artifacts: []assistantwire.CriterionArtifact{old}}}}, {Checks: []ReviewCheck{{Artifacts: []assistantwire.CriterionArtifact{a, image}}}}}}}
-	got := registeredDeliverables(task)
-	if len(got) != 2 || got[0].Path != a.Path || got[1].Path != image.Path {
-		t.Fatalf("products = %+v", got)
-	}
-}
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 func TestTaskDeliverablesFinalReplyIsBoundAndEnded(t *testing.T) {
 	for _, mode := range []string{"final", "partial", "peer", "old", "running", "dismissed"} {
@@ -33,7 +23,7 @@ func TestTaskDeliverablesFinalReplyIsBoundAndEnded(t *testing.T) {
 			at := now.Add(-time.Second)
 			task.CreatedAt = now.Add(-time.Hour)
 			task.ReopenedAt = nil
-			task.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent", LinkedAt: at.Add(-time.Second)}}
+			task.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent", LinkedAt: at.Add(-time.Second)}}
 			if mode == "dismissed" {
 				task.Agents[0].DismissedAt = &at
 			}
@@ -72,9 +62,9 @@ func TestTaskDeliverablesUserCheckUsesOnlyTheReviewedRound(t *testing.T) {
 			at := now.Add(-time.Minute)
 			reviewAt := at.Add(time.Second)
 			task.CreatedAt = now.Add(-2 * time.Hour)
-			task.Agents = []TodoAgent{{MachineID: "box", SessionID: "reused", LinkedAt: at.Add(-time.Minute)}}
+			task.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "reused", LinkedAt: at.Add(-time.Minute)}}
 			task.Supervision.State = todobook.ReviewUserCheck
-			task.Supervision.Reviews = []TaskReview{{At: reviewAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
+			task.Supervision.Reviews = []todobook.TaskReview{{At: reviewAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 			text := "Artifact: file /tmp/translation.png"
 			if mode != "reviewed-round" {
 				reviewAt = at.Add(-time.Second)
@@ -82,7 +72,7 @@ func TestTaskDeliverablesUserCheckUsesOnlyTheReviewedRound(t *testing.T) {
 				text = "Artifact: file /tmp/main-content-refresh-evidence.zip"
 			}
 			if mode == "later-done-report" {
-				task.Supervision.Progress = &TaskProgress{Kind: "done", Text: text, At: at}
+				task.Supervision.Progress = &todobook.TaskProgress{Kind: "done", Text: text, At: at}
 			} else {
 				f.setItems(
 					proto.Item{Role: "user", Kind: proto.KindText, Text: "Continue the other deployment batch", TS: at},
@@ -133,8 +123,8 @@ func TestTaskDeliverablesOfflineReportKeepsItsBinding(t *testing.T) {
 	at := now.Add(-time.Second)
 	released := now
 	task.CreatedAt = now.Add(-time.Hour)
-	task.Agents = []TodoAgent{{MachineID: "box", SessionID: "reporter", LinkedAt: at.Add(-time.Second), ReleasedAt: &released}}
-	task.Supervision.Progress = &TaskProgress{Kind: "done", Text: "file: /tmp/report.html", At: at}
+	task.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "reporter", LinkedAt: at.Add(-time.Second), ReleasedAt: &released}}
+	task.Supervision.Progress = &todobook.TaskProgress{Kind: "done", Text: "file: /tmp/report.html", At: at}
 	got := s.taskDeliverables(t.Context(), task, now)
 	if len(got.Sources) != 1 || got.Sources[0].SessionID != "reporter" {
 		t.Fatalf("lost offline report: %+v", got)

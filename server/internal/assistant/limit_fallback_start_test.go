@@ -152,15 +152,11 @@ func TestNewConversationFirstRoundIsTheOwners(t *testing.T) {
 		name := map[bool]string{false: "round under way before the start answered", true: "round ended before the start answered"}[ended]
 		t.Run(name, func(t *testing.T) {
 			s, _ := limitStartFixture(t)
-			k := [2]string{"server", "fresh"}
-			s.avail.mu.Lock()
-			s.avail.init()
 			if ended {
-				s.avail.ended[k] = availRound{source: roundOther, started: time.Now()}
+				s.avail.rounds.RecordEnded("server", "fresh", roundOther, time.Now())
 			} else {
-				s.avail.rounds[k] = availRound{source: roundOther, started: time.Now()}
+				s.avail.rounds.Start("server", "fresh", roundOther, time.Now())
 			}
-			s.avail.mu.Unlock()
 			s.availStartedBy("server", "fresh", availability.RoundOwner, time.Now())
 			if !ended {
 				s.availability().AvailTurnEnded(ctx, "server", "fresh", time.Now())
@@ -179,10 +175,7 @@ func TestLimitFallbackEligibleForTheOwnersNewChat(t *testing.T) {
 	row := proto.Session{SessionID: "new-chat", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", row)
 	now := time.Now()
-	s.avail.mu.Lock()
-	s.avail.init()
-	s.avail.ended[[2]string{"server", "new-chat"}] = availRound{source: roundOther, started: now}
-	s.avail.mu.Unlock()
+	s.avail.rounds.RecordEnded("server", "new-chat", roundOther, now)
 	if s.limitFallbackEligible(ctx, "server", "new-chat", row) {
 		t.Fatal("a first round nobody vouched for is eligible")
 	}

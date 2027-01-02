@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 )
 
 // Launcher-group usage in the scheduled-round work queue.
@@ -114,13 +114,18 @@ func (u *launcherUsage) line(what string) string {
 
 // UsageDirSpanStore is the minimal store surface for reading launcher-group usage spans.
 type UsageDirSpanStore interface {
-	UsageDirSpans(context.Context, []time.Time, bool, []string) ([]db.UsageDirSpan, error)
+	UsageDirSpans(context.Context, []time.Time, bool, []string) ([]usagestore.UsageDirSpan, error)
 }
 
 // FetchLauncherGroupUsageFromStore converts configured admission launcher groups and UsageDirSpanStore
 // rows into work-queue launcher-group usage lines via FetchLauncherGroupUsage.
 func FetchLauncherGroupUsageFromStore(ctx context.Context, now time.Time, store any, admGroups []assistantwire.LauncherGroup) []string {
 	us, ok := store.(UsageDirSpanStore)
+	if !ok {
+		if resolved := usagestore.StoreOf(store); resolved != nil {
+			us, ok = resolved, true
+		}
+	}
 	if !ok {
 		return nil
 	}

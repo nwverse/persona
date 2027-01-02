@@ -67,7 +67,7 @@ func TestSessionModesHonorsRowCapability(t *testing.T) {
 				gotParams = p
 				return map[string]any{"ok": true}, nil
 			})
-			m := h.machineByID("box")
+			m := h.reg().MachineByID("box")
 			nodeCaps := []string{nodeproto.Sessions}
 			if !tc.oldNode {
 				nodeCaps = append(nodeCaps, nodeproto.LauncherSwitch)
@@ -167,7 +167,7 @@ func TestSessionModesModelQueueForwarding(t *testing.T) {
 				method, got = name, params
 				return json.RawMessage(tc.response), nil
 			})
-			m := h.machineByID("box")
+			m := h.reg().MachineByID("box")
 			m.mu.Lock()
 			m.info.Protocol = 1
 			if !tc.oldNode {
@@ -387,7 +387,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
 			if method == "session.modes" {
 				// Simulate the node going offline after session.modes completes and before session.ultracode starts.
-				m := h.byID["box"]
+				m := h.reg().MachineByID("box")
 				m.mu.Lock()
 				m.peer = nil
 				m.mu.Unlock()

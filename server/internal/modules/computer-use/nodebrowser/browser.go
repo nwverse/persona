@@ -125,9 +125,103 @@ func ensureBrowserDownloadsDir() (string, error) {
 	return real, nil
 }
 
+func validAgentSessionName(session string) bool {
+	if !strings.HasPrefix(session, "agent-") {
+		return false
+	}
+	rest := strings.TrimPrefix(session, "agent-")
+	if len(rest) < 24+1+1 || rest[24] != '-' {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		c := rest[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	slot := rest[25:]
+	if len(slot) < 1 || len(slot) > 32 {
+		return false
+	}
+	for i := 0; i < len(slot); i++ {
+		c := slot[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || i > 0 && (c == '_' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func browserDownloadDirFor(session string, create bool) (string, error) {
+	base := browserDownloadsDir()
+	if !filepath.IsAbs(base) {
+		return "", errors.New("cannot locate Persona browser downloads: the home directory is unavailable")
+	}
+	if session == "" {
+		if create {
+			return ensureBrowserDownloadsDir()
+		}
+		real, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			return "", fmt.Errorf("locate Persona browser downloads: %w", err)
+		}
+		return real, nil
+	}
+	if !validAgentSessionName(session) {
+		return "", errors.New("browser downloads: invalid agent session task space")
+	}
+	if create {
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			return "", fmt.Errorf("create Persona browser downloads directory: %w", err)
+		}
+	}
+	baseReal, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", fmt.Errorf("locate Persona browser downloads: %w", err)
+	}
+	dir := filepath.Join(baseReal, session)
+	if create {
+		if info, err := os.Lstat(dir); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return "", errors.New("the agent browser downloads directory changed")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", fmt.Errorf("create agent browser downloads directory: %w", err)
+		}
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", fmt.Errorf("locate agent browser downloads: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", errors.New("the agent browser downloads directory changed")
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || real != dir {
+		return "", errors.New("the agent browser downloads directory changed")
+	}
+	return dir, nil
+}
+
+func ensureBrowserDownloadsDirFor(session string) (string, error) {
+	return browserDownloadDirFor(session, true)
+}
+
+// validDownloadFilename starts here.
 func validDownloadFilename(filename string) bool {
-	return filename != "" && filename != "." && filename != ".." &&
-		!strings.ContainsAny(filename, "/\\\x00") && filepath.Base(filename) == filename
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\\x00") || filepath.Base(filename) != filename {
+		return false
+	}
+	for i := 0; i < len(filename); i++ {
+		if filename[i] < 0x20 || filename[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func browserDownloadCandidates(filename string) []string {
@@ -142,20 +236,20 @@ func browserDownloadCandidates(filename string) []string {
 }
 
 func resolveBrowserDownload(filename string) (string, os.FileInfo, error) {
+	return resolveBrowserDownloadFor(filename, "")
+}
+
+func resolveBrowserDownloadFor(filename, session string) (string, os.FileInfo, error) {
 	if !validDownloadFilename(filename) {
 		return "", nil, errors.New("give the exact filename in Persona browser downloads, without a directory")
 	}
-	dir := browserDownloadsDir()
-	if !filepath.IsAbs(dir) {
-		return "", nil, errors.New("cannot locate Persona browser downloads: the home directory is unavailable")
-	}
-	dirReal, err := filepath.EvalSymlinks(dir)
+	dirReal, err := browserDownloadDirFor(session, false)
 	if err != nil {
-		return "", nil, fmt.Errorf("locate Persona browser downloads: %w", err)
+		return "", nil, err
 	}
 	var firstErr error
 	for _, cand := range browserDownloadCandidates(filename) {
-		path := filepath.Join(dir, cand)
+		path := filepath.Join(dirReal, cand)
 		info, err := os.Lstat(path)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -185,7 +279,11 @@ func resolveBrowserDownload(filename string) (string, os.FileInfo, error) {
 }
 
 func openBrowserDownload(filename string) (*os.File, os.FileInfo, error) {
-	path, info, err := resolveBrowserDownload(filename)
+	return openBrowserDownloadFor(filename, "")
+}
+
+func openBrowserDownloadFor(filename, session string) (*os.File, os.FileInfo, error) {
+	path, info, err := resolveBrowserDownloadFor(filename, session)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -214,11 +312,12 @@ func checkBrowserDownload(f *os.File, info os.FileInfo) error {
 func browserDownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, error) {
 	var p struct {
 		Filename string `json:"filename"`
+		Session  string `json:"session"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return proto.BrowserDownloadInfo{}, fmt.Errorf("bad download info params: %w", err)
 	}
-	f, info, err := openBrowserDownload(p.Filename)
+	f, info, err := openBrowserDownloadFor(p.Filename, p.Session)
 	if err != nil {
 		return proto.BrowserDownloadInfo{}, err
 	}
@@ -240,6 +339,7 @@ func browserDownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, err
 func browserDownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, error) {
 	var p struct {
 		Filename string `json:"filename"`
+		Session  string `json:"session"`
 		Offset   int64  `json:"offset"`
 		Length   int    `json:"length"`
 	}
@@ -249,7 +349,7 @@ func browserDownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, e
 	if p.Offset < 0 {
 		return proto.BrowserDownloadChunk{}, errors.New("download offset cannot be negative")
 	}
-	f, info, err := openBrowserDownload(p.Filename)
+	f, info, err := openBrowserDownloadFor(p.Filename, p.Session)
 	if err != nil {
 		return proto.BrowserDownloadChunk{}, err
 	}
@@ -600,6 +700,8 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		AllowedSites []string `json:"allowed_sites"`
 		// Probe answers the page's address and title only: the site a fill's card names (browser_fill.go).
 		Probe bool `json:"probe"`
+		// ReadOnly physically restricts the wrapped script to pure read-only page/task methods.
+		ReadOnly bool `json:"read_only"`
 		// Secrets are the call's fills, staged after the user approved them (browser_fill.go); a node without
 		// nodeproto.BrowserSecretFill is never sent them.
 		Secrets *proto.BrowserSecretFill `json:"secrets"`
@@ -616,6 +718,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	if p.Secrets != nil && (p.Look || p.Probe) {
 		return nil, errors.New("browser.call: secrets go with a script")
+	}
+	if p.ReadOnly && p.Secrets != nil {
+		return nil, errors.New("browser.call: read_only scripts cannot fill secrets")
 	}
 	switch p.SitePolicy {
 	case "", "legacy":
@@ -644,7 +749,11 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	var dlDir string
 	if !p.Look {
 		var err error
-		dlDir, err = ensureBrowserDownloadsDir()
+		if validAgentSessionName(p.Session) || strings.HasPrefix(p.Session, "agent-") {
+			dlDir, err = ensureBrowserDownloadsDirFor(p.Session)
+		} else {
+			dlDir, err = ensureBrowserDownloadsDir()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +764,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	defer os.RemoveAll(dir)
 	shot := filepath.Join(dir, "page.png")
-	mode := scriptMode{probe: p.Probe}
+	mode := scriptMode{probe: p.Probe, readOnly: p.ReadOnly}
 	// Fields an earlier call of this conversation filled and could not clear: cleared before anything else runs, and
 	// until they are, a script runs restricted (browser_fill.go).
 	var clearNote string
@@ -790,8 +899,10 @@ const browserMark = "@@persona-browser@@"
 // XHR and other subresources remain the page's own business. It is plain JS in the node's wrapper because ego exposes
 // the browser through page.goto / Page.navigate / Fetch, not through a host-side navigation hook.
 const browserSiteGuardJS = `
-function __personaBrowserSiteInit(policy, sites, session) {
+function __personaBrowserSiteInit(policy, sites, session, readOnlyArg) {
   const enabled = policy === "allowlist";
+  const readOnly = readOnlyArg === true;
+  const guarded = enabled || readOnly;
   const nativeApply = Reflect.apply;
   const nativeGet = Reflect.get;
   const nativeArrayIsArray = Array.isArray;
@@ -852,6 +963,56 @@ function __personaBrowserSiteInit(policy, sites, session) {
     error.code = "browser_site_guard_required";
     return error;
   };
+  const readOnlyPageProps = new nativeSet([
+    "url", "title", "snapshot", "content", "textContent", "innerText",
+    "getAttribute", "hasAttribute", "count", "exists", "isVisible", "isEnabled", "isChecked",
+    "ariaSnapshot", "waitForSelector", "waitForURL", "waitForTimeout", "locator", "getByRole",
+    "getByText", "getByLabel", "getByPlaceholder", "getByTestId", "allTextContents", "allInnerTexts", "text"
+  ]);
+  const readOnlyTaskProps = new nativeSet(["page", "pages", "getPage"]);
+  const readOnlyResultProps = new nativeSet([
+    "text", "allTextContents", "allInnerTexts", "count", "getAttribute", "hasAttribute", "isVisible",
+    "isEnabled", "isChecked", "exists", "ariaSnapshot", "url", "title", "content", "innerText",
+    "textContent", "waitForSelector", "waitForURL", "locator", "getByRole", "getByText",
+    "getByLabel", "getByPlaceholder", "getByTestId", "first", "last", "nth", "filter", "join", "split",
+    "trim", "toLowerCase", "toUpperCase", "replace", "startsWith", "endsWith", "padStart", "padEnd",
+    "toString", "slice", "includes", "indexOf", "at", "concat", "substring", "charAt", "keys", "values",
+    "entries", "map", "filter", "find", "some", "every", "reduce", "json", "stringify", "parse", "length"
+  ]);
+  const readOnlyDenied = (prop) => {
+    const error = new nativeError("browser_read_only_denied: " + textOf(prop));
+    error.code = "browser_read_only_denied";
+    return error;
+  };
+  function guardReadOnlyResult(result) {
+    if (result === null || result === undefined) return result;
+    const kind = typeof result;
+    if (kind === "string" || kind === "number" || kind === "boolean" || kind === "bigint") return result;
+    if (kind !== "object") throw readOnlyDenied("callable");
+    if (nativeArrayIsArray(result)) {
+      const out = [];
+      for (let i = 0; i < result.length; i++) out[i] = guardReadOnlyResult(result[i]);
+      return out;
+    }
+    const proxy = new nativeProxy({}, {
+      get(_facade, prop) {
+        if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        if (prop === "then") return undefined;
+        if (!setHas(readOnlyResultProps, prop)) throw readOnlyDenied(prop);
+        const member = nativeGet(result, prop, result);
+        if (typeof member === "function") {
+          return (...args) => {
+            const out = apply(member, result, args);
+            if (out && typeof out.then === "function") return out.then(guardReadOnlyResult);
+            return guardReadOnlyResult(out);
+          };
+        }
+        return guardReadOnlyResult(member);
+      },
+      getPrototypeOf() { return nativeObjectPrototype; },
+    });
+    return proxy;
+  }
   const ownTaskSpace = (args) => args.length === 0 || textOf(args[0]) === taskSpaceName;
   function ownTaskSpaceArgs(args, message) {
     if (!ownTaskSpace(args)) throw guardRequired(message);
@@ -896,6 +1057,19 @@ function __personaBrowserSiteInit(policy, sites, session) {
       const u = new nativeURL(text, base || undefined);
       return urlPart(u, nativeURLProtocol) === "https:" && !urlPart(u, nativeURLUsername) &&
         !urlPart(u, nativeURLPassword) && setHas(allowed, urlPart(u, nativeURLOrigin));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Whether the tab is still on the browser's own new tab page, where a new task space's first tab opens, and has been
+  // nowhere else. A tab that was used, or whose history cannot be read, is held to the policy like any other.
+  async function unusedNewTab(rawPage) {
+    const text = trimmed(await rawPage.url());
+    if (text !== "chrome://newtab/" && text !== "chrome://new-tab-page/") return false;
+    try {
+      const history = await rawPage.cdp("Page.getNavigationHistory", {});
+      return nativeArrayIsArray(history.entries) && history.entries.length === 1;
     } catch (_) {
       return false;
     }
@@ -960,6 +1134,8 @@ function __personaBrowserSiteInit(policy, sites, session) {
         const tree = await rawPage.cdp("Page.getFrameTree", {});
         state.mainFrameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id || "";
       }
+      // Emptied, not allowed: no script runs on the browser's internal page.
+      if (await unusedNewTab(rawPage)) await rawPage.goto("about:blank");
       await rawPage.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document" }] });
       state.enabled = true;
       const current = await rawPage.url();
@@ -1000,12 +1176,27 @@ function __personaBrowserSiteInit(policy, sites, session) {
   }
 
   function guardPage(rawPage) {
-    if (!enabled) return rawPage;
+    if (!guarded) return rawPage;
     const existing = weakGet(pageProxies, rawPage);
     if (existing) return existing;
     const proxy = new nativeProxy({}, {
       get(_facade, prop) {
         if (prop === "constructor" || leaksRaw(prop)) return undefined;
+        if (readOnly) {
+          if (prop === "then") return undefined;
+          if (!setHas(readOnlyPageProps, prop)) throw readOnlyDenied(prop);
+          const value = nativeGet(rawPage, prop, rawPage);
+          if (typeof value !== "function") throw readOnlyDenied(prop);
+          return (...args) => (async () => {
+            if (enabled) {
+              const state = await pageState(rawPage);
+              await state.ready;
+            }
+            const result = await apply(value, rawPage, args);
+            if (prop === "snapshot" || prop === "ariaSnapshot") return result;
+            return guardReadOnlyResult(result);
+          })();
+        }
         if (prop === "cdp") {
           return async (method, params = {}, options = {}) => {
             const state = await pageState(rawPage);
@@ -1097,14 +1288,18 @@ function __personaBrowserSiteInit(policy, sites, session) {
   }
 
   function guardTask(rawTask) {
-    if (!enabled) return rawTask;
+    if (!guarded) return rawTask;
     const existing = weakGet(taskProxies, rawTask);
     if (existing) return existing;
     const overrides = new nativeMap();
     const proxy = new nativeProxy({}, {
       get(_facade, prop) {
         if (prop === "constructor" || leaksRaw(prop)) return undefined;
-        if (mapHas(overrides, prop)) return mapGet(overrides, prop);
+        if (readOnly) {
+          if (prop === "then") return undefined;
+          if (!setHas(readOnlyTaskProps, prop)) throw readOnlyDenied(prop);
+        }
+        if (!readOnly && mapHas(overrides, prop)) return mapGet(overrides, prop);
         if (prop === "newPage") {
           return async () => {
             const page = await rawTask.newPage();
@@ -1227,7 +1422,7 @@ function __personaBrowserSiteInit(policy, sites, session) {
     }
   }
 
-  if (enabled && typeof globalThis !== "undefined") {
+  if (guarded && typeof globalThis !== "undefined") {
     try {
       const claim = globalThis.claimTaskSpace;
       if (typeof claim === "function") globalThis.claimTaskSpace = async (...args) => {
@@ -1261,8 +1456,9 @@ func browserScript(session, script string, look, full, screenshot bool, shot, dl
 // scriptMode is what else a wrapped script does: a probe reads the page's address and title only; secret is
 // secretModeJS, the restricted page and fills of a call with secrets (browser_fill.go).
 type scriptMode struct {
-	probe  bool
-	secret string
+	probe    bool
+	readOnly bool
+	secret   string
 }
 
 func browserScriptMode(session, script string, look, full, screenshot bool, shot, dlDir, sitePolicy string, allowedSites []string, mode scriptMode) string {
@@ -1273,7 +1469,7 @@ func browserScriptMode(session, script string, look, full, screenshot bool, shot
 	}
 	b.WriteString(browserSiteGuardJS)
 	b.WriteString("\nconst __personaRawTaskSpace = taskSpace;\n")
-	b.WriteString("const __personaSite = __personaBrowserSiteInit(" + jsString(sitePolicy) + ", " + string(sitesJSON) + ", " + jsString(session) + ");\n")
+	b.WriteString("const __personaSite = __personaBrowserSiteInit(" + jsString(sitePolicy) + ", " + string(sitesJSON) + ", " + jsString(session) + ", " + strconv.FormatBool(mode.readOnly) + ");\n")
 	b.WriteString("const __personaStringify = JSON.stringify;\n")
 	b.WriteString("const __personaLog = console.log.bind(console);\n")
 	b.WriteString("try { if (typeof process !== \"undefined\") { void process.stdout; void process.stderr; } } catch (_) {}\n")
@@ -1288,7 +1484,7 @@ func browserScriptMode(session, script string, look, full, screenshot bool, shot
 	b.WriteString("try { globalThis.taskSpace = " + scriptSpace + "; } catch (e) {}\n")
 	b.WriteString("const task = await __personaTaskSpace(" + jsString(session) + ");\n")
 	b.WriteString("const page = task.page(\"p1\");\n")
-	if !look && dlDir != "" {
+	if !look && dlDir != "" && !mode.readOnly {
 		b.WriteString("const __dlDir = " + jsString(dlDir) + ";\n")
 		// Downloads are bound through task.cdp, the browser's own session: ego forgets a page's snapshot refs after
 		// every page.cdp call, so binding through the page made refs from browser_look or an earlier call stale before
@@ -1359,7 +1555,7 @@ try {
 	b.WriteString("const __denied = __personaSite.denied();\n")
 	b.WriteString("if (__denied) { __r.error = \"browser_site_denied: \" + __denied.origin; __r.code = \"browser_site_denied\"; __r.origin = __denied.origin; }\n")
 	b.WriteString("try { __r.url = await page.url(); __r.title = await page.title(); } catch (e) {}\n")
-	if screenshot {
+	if screenshot && !mode.readOnly {
 		b.WriteString("try { await page.screenshot({ path: " + jsString(shot) + " }); } catch (e) {}\n")
 	}
 	b.WriteString("__personaLog(" + jsString(browserMark) + " + __personaStringify(__r));\n")
@@ -1402,6 +1598,9 @@ func clipJSON(raw []byte) []byte {
 			r["snapshot"] = clipOutput(s, browserMost-2000)
 		}
 		if out, err := json.Marshal(r); err == nil && len(out) <= browserMost+200 {
+			return out
+		}
+		if out := clipJSONWithSemanticTree(r); out != nil {
 			return out
 		}
 	}

@@ -34,9 +34,9 @@ func TestSupervisorFollowUpDecisionQuestionAfterReplyNotice(t *testing.T) {
 	}
 	for _, question := range fixture.Questions {
 		t.Run(question, func(t *testing.T) {
-			v := &Supervision{Supervisor: "parent", Reviews: []TaskReview{{At: fixture.ReviewedAt}}}
+			v := &todobook.Supervision{Supervisor: "parent", Reviews: []todobook.TaskReview{{At: fixture.ReviewedAt}}}
 			v.RecordAssignment("box", "worker-b", fixture.AssignedAt)
-			todo := Todo{ID: "todo_decision_question", Supervision: todobook.SupervisionFromRow(v.Row("todo_decision_question")), Agents: []TodoAgent{{MachineID: "box", SessionID: "worker-b"}}}
+			todo := todobook.Todo{ID: "todo_decision_question", Supervision: todobook.SupervisionFromRow(v.Row("todo_decision_question")), Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker-b"}}}
 			worker := proto.Session{MachineID: "box", SessionID: "worker-b", Status: proto.StatusDone, UpdatedAt: fixture.StoppedAt, LastText: question, AwaitsReply: false}
 			s, _ := newQuietService(t)
 			s.stopSuperviseTimers()
@@ -69,18 +69,18 @@ func TestSupervisorFollowUpDecisionQuestionAfterReplyNotice(t *testing.T) {
 func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
 	now := time.Now().UTC()
 	assigned := now.Add(-20 * time.Minute)
-	v := &Supervision{Supervisor: "parent"}
+	v := &todobook.Supervision{Supervisor: "parent"}
 	v.RecordAssignment("box", "worker-a", assigned)
 	v.RecordAssignment("box", "worker-b", assigned.Add(time.Second))
 	v.RecordAssignment("box", "worker-recent", now.Add(-5*time.Minute))
-	todo := Todo{ID: "todo_independent_waiters", Supervision: v}
+	todo := todobook.Todo{ID: "todo_independent_waiters", Supervision: v}
 	agents := []proto.Session{
 		{MachineID: "box", SessionID: "worker-a", Status: proto.StatusDone, UpdatedAt: assigned.Add(time.Minute), LastText: "Waiting for the supervisor to decide."},
 		{MachineID: "box", SessionID: "worker-recent", Status: proto.StatusDone, UpdatedAt: now.Add(-4 * time.Minute), LastText: "Waiting for the supervisor to decide."},
 		{MachineID: "box", SessionID: "worker-b", Status: proto.StatusDone, UpdatedAt: assigned.Add(time.Minute), LastText: "Waiting for the supervisor to decide."},
 	}
 	for _, c := range agents {
-		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID})
+		todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID})
 	}
 	signals := watchSignals(todo, agents, now)
 	if len(signals) != 2 || signals[0].Session != "worker-a" || signals[1].Session != "worker-b" {
@@ -92,9 +92,7 @@ func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
 		if err := s.ensureTodosLoaded(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID] = &todo
-		s.todos.mu.Unlock()
+		putTodo(s, todo)
 		entries := make([]prompts.SuperviseEntry, len(gs))
 		rendered := map[[2]string]string{}
 		for i, g := range gs {
@@ -136,11 +134,11 @@ func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
 
 func TestSupervisorFollowUpDoesNotTreatCompletedDecisionAsARequest(t *testing.T) {
 	now := time.Now()
-	v := &Supervision{Supervisor: "parent"}
+	v := &todobook.Supervision{Supervisor: "parent"}
 	v.RecordAssignment("box", "worker", now.Add(-time.Hour))
 	// i18n-ignore: literal worker-output fixtures, not user-facing application strings.
 	for _, text := range []string{"主管已经决定继续，工作已完成。", "请主管查看已经完成的结果。"} {
-		todo := Todo{ID: "todo_completed_decision", Supervision: v}
+		todo := todobook.Todo{ID: "todo_completed_decision", Supervision: v}
 		worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-time.Hour), LastText: text}
 		for _, g := range watchSignals(todo, []proto.Session{worker}, now) {
 			if g.SupervisorFollowUp() {
@@ -155,9 +153,9 @@ func TestSupervisorFollowUpSurvivesUserCheckAndRestart(t *testing.T) {
 	assigned := now.Add(-20 * time.Minute)
 	for _, state := range []string{"", todobook.ReviewUserCheck, todobook.ReviewPending} {
 		t.Run(state, func(t *testing.T) {
-			v := &Supervision{State: state, Supervisor: "parent", Reviews: []TaskReview{{At: assigned.Add(-time.Hour), Verdict: todobook.ReviewAccepted, UserCheck: true}}}
+			v := &todobook.Supervision{State: state, Supervisor: "parent", Reviews: []todobook.TaskReview{{At: assigned.Add(-time.Hour), Verdict: todobook.ReviewAccepted, UserCheck: true}}}
 			v.RecordAssignment("box", "worker", assigned)
-			todo := Todo{ID: "todo_followup", Supervision: v, Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
+			todo := todobook.Todo{ID: "todo_followup", Supervision: v, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}}}
 			// Round-trip through the actual persistence adapter, with no in-memory send-wait tracker or report.
 			todo.Supervision = todobook.SupervisionFromRow(v.Row(todo.ID))
 			worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: assigned.Add(time.Minute), LastText: "Waiting for the supervisor to decide."}
@@ -191,9 +189,9 @@ func TestSupervisorFollowUpSurvivesUserCheckAndRestart(t *testing.T) {
 
 func TestSupervisorFollowUpDoesNotNagReviewedWork(t *testing.T) {
 	now := time.Now().UTC()
-	v := &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{At: now.Add(-time.Hour), UserCheck: true}}}
+	v := &todobook.Supervision{State: todobook.ReviewUserCheck, Reviews: []todobook.TaskReview{{At: now.Add(-time.Hour), UserCheck: true}}}
 	v.RecordAssignment("box", "worker", now.Add(-2*time.Hour))
-	todo := Todo{ID: "todo_reviewed", Supervision: v, Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
+	todo := todobook.Todo{ID: "todo_reviewed", Supervision: v, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}}}
 	worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-90 * time.Minute), LastText: "Waiting for supervisor"}
 	if signals := watchSignals(todo, []proto.Session{worker}, now); len(signals) != 0 {
 		t.Fatalf("reviewed owner wait woke: %+v", signals)
@@ -274,7 +272,7 @@ func TestAgentSendWithoutTaskWakesDuringUserCheck(t *testing.T) {
 	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", "worker-follow-up", "Follow-up investigator", "/code/app", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	a := lastAgent(todoNow(s, todo.ID))
+	a := todobook.LastAgent(todoNow(s, todo.ID))
 	row := agentSendWakeSession(a.SessionID, "Follow-up investigator")
 	row.MachineID = a.MachineID
 	f.setSessions(a.MachineID, row)
@@ -301,7 +299,7 @@ func TestAgentSendWithoutTaskWakesDuringUserCheck(t *testing.T) {
 
 func TestSupervisorWaitWithoutPriorReportOrFollowUp(t *testing.T) {
 	now := time.Now().UTC()
-	todo := Todo{ID: "todo_initial", Supervision: &Supervision{Supervisor: "parent"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: now.Add(-time.Hour)}}}
+	todo := todobook.Todo{ID: "todo_initial", Supervision: &todobook.Supervision{Supervisor: "parent"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: now.Add(-time.Hour)}}}
 	worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-16 * time.Minute), LastText: "Awaiting your approval before changing anything."}
 	signals := watchSignals(todo, []proto.Session{worker}, now)
 	if len(signals) != 1 || !signals[0].SupervisorFollowUp() {

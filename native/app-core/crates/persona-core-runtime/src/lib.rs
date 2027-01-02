@@ -19,7 +19,7 @@ mod diagnostics;
 #[cfg(any(feature = "android-attribution", feature = "test-support"))]
 use diagnostics::{Diagnostics, scheduler_switches};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -447,22 +447,27 @@ impl Worker {
             .worker_thread
             .store(diagnostics::thread_id(), Ordering::Relaxed);
         let mut group = None;
-        loop {
-            match receiver.recv() {
-                Ok(Message::Stop) | Err(_) => return,
-                Ok(Message::Sync(call)) => call.run(&mut group),
-                Ok(Message::Action(bytes)) => {
+        let mut ahead = VecDeque::new();
+        while let Some(message) = ahead.pop_front().or_else(|| receiver.recv().ok()) {
+            match message {
+                Message::Stop => return,
+                Message::Sync(call) => call.run(&mut group),
+                Message::Action(bytes) => {
+                    let mut completed = 1;
                     self.guarded(|worker| {
-                        worker.action(&bytes);
+                        worker.action(&bytes, |worker| {
+                            completed += worker.flush_storage(&receiver, &mut ahead);
+                        });
                         if worker
                             .storage
-                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == 1)
+                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == completed)
                         {
                             worker.write_chats();
                         }
                     });
-                    let previous = self.shared.pending.fetch_sub(1, Ordering::AcqRel);
-                    if previous == 1 {
+                    // All requests sharing a commit stay pending through both syncs or rejection.
+                    let previous = self.shared.pending.fetch_sub(completed, Ordering::AcqRel);
+                    if previous == completed {
                         let _waiters = lock(&self.shared.idle.waiters);
                         self.shared.idle.wake.notify_all();
                     }
@@ -492,7 +497,31 @@ impl Worker {
         self.host.run(&wire::encode(&Effect::Rejected { reason }));
     }
 
-    fn action(&mut self, bytes: &[u8]) {
+    fn flush_storage(&mut self, receiver: &Receiver<Message>, ahead: &mut VecDeque<Message>) -> u64 {
+        let ok = match self.storage.flush_backlog(receiver, ahead) {
+            Some(Ok(extra)) => {
+                #[cfg(any(feature = "android-attribution", feature = "test-support"))]
+                if let Some(diagnostics) = self.shared.diagnostics.get() {
+                    diagnostics
+                        .counters
+                        .worker_actions
+                        .fetch_add(extra as u64, Ordering::Relaxed);
+                }
+                return extra as u64;
+            }
+            Some(Err(())) => false,
+            None => {
+                let chats = self.write_chats();
+                self.storage.write_launches(None) && chats
+            }
+        };
+        if !ok {
+            self.reject("storage flush failed".into());
+        }
+        0
+    }
+
+    fn action(&mut self, bytes: &[u8], flush: impl FnOnce(&mut Self)) {
         #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let started = Instant::now();
         #[cfg(any(feature = "android-attribution", feature = "test-support"))]
@@ -544,12 +573,7 @@ impl Worker {
             Action::Tick { now_unix } => {
                 self.storage.write_launches(Some(now_unix));
             }
-            Action::FlushStorage => {
-                let chats = self.write_chats();
-                if !self.storage.write_launches(None) || !chats {
-                    self.reject("storage flush failed".into());
-                }
-            }
+            Action::FlushStorage => flush(self),
             Action::Chat { chat, event } => {
                 let Some(state) = self.chats.get_mut(&chat) else {
                     return self.reject("event for a chat that is not open".into());

@@ -8,13 +8,14 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestTodoGetIncludesCriterionArtifacts(t *testing.T) {
 	s, _, task := newSupervisedService(t)
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
-		v.ApplyChecks([]ReviewCheck{{Criterion: v.DoneWhen[0], Met: true, Evidence: "Verified report", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/13", HeadOid: "checked-head"}}}}, time.Now().UTC(), "supervisor:conv1")
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
+		v.ApplyChecks([]todobook.ReviewCheck{{Criterion: v.DoneWhen[0], Met: true, Evidence: "Verified report", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/13", HeadOid: "checked-head"}}}}, time.Now().UTC(), "supervisor:conv1")
 		return true
 	})
 	if err != nil {

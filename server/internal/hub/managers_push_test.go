@@ -70,7 +70,7 @@ func TestAMutedManagersPushesSkipTheDevice(t *testing.T) {
 		if err := m.g.call(t, assistantwire.MethodApp, assistantwire.AppCall{AppID: extwire.AppHub, Method: extwire.HubPushLocalized, Params: params}, nil); err != nil {
 			t.Fatalf("%s hub.push_localized: %v", m.mark, err)
 		}
-		if _, err := h.localMachine(m.mid).onRequest(context.Background(), "notify", json.RawMessage(`{"title":"`+m.mark+`-script","body":"x"}`)); err != nil {
+		if _, err := h.reg().MachineByID(m.mid).onRequest(context.Background(), "notify", json.RawMessage(`{"title":"`+m.mark+`-script","body":"x"}`)); err != nil {
 			t.Fatalf("%s personad notify: %v", m.mark, err)
 		}
 		if m.extensions != "" { // B knows the extension token bx-token (reachHub)

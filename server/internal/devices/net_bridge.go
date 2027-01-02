@@ -25,13 +25,13 @@ var errReservedNetMethod = &rpc.Error{
 	Message: "only the manager's tunnel bridge may call net.* on a node",
 }
 
-// hubEventBlocked reports whether a hub-relayed devices.notify event targets the manager's reserved net.* methods or
-// net-* tunnel streams and must be dropped before reaching any node queue.
+// hubEventBlocked reports whether a hub-relayed devices.notify event targets the manager's reserved net.* /
+// model.relay.* methods or net-* / model-* streams and must be dropped before reaching any node queue.
 func hubEventBlocked(event string, params json.RawMessage) bool {
-	if strings.HasPrefix(event, "net.") {
+	if strings.HasPrefix(event, "net.") || strings.HasPrefix(event, nodeproto.ModelRelayMethodPrefix) {
 		return true
 	}
-	if !strings.HasPrefix(event, "stream.") || !mayNameNetStream(params) {
+	if !strings.HasPrefix(event, "stream.") || (!mayNameNetStream(params) && !mayNameModelStream(params)) {
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(params))
@@ -51,7 +51,7 @@ func hubEventBlocked(event string, params json.RawMessage) bool {
 		}
 		if strings.EqualFold(key, "id") {
 			var id string
-			if json.Unmarshal(val, &id) == nil && strings.HasPrefix(id, nodeproto.NetStreamPrefix) {
+			if json.Unmarshal(val, &id) == nil && (strings.HasPrefix(id, nodeproto.NetStreamPrefix) || strings.HasPrefix(id, nodeproto.ModelStreamPrefix)) {
 				return true
 			}
 		}

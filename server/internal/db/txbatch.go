@@ -24,6 +24,67 @@ func (d *DB) writeAll(ctx context.Context, n int, queue func(b *pgx.Batch, i int
 	})
 }
 
+// WriteBatches runs n writes in one transaction over exec, falling back to per-write savepoints
+// when PostgreSQL rejects a row with a 22xxx/23xxx error so only the rejected writes are lost.
+// When exec is a SQLHandle backed by a live *DB, it delegates directly to writeBatches on the
+// guarded pool; any other non-nil Executor runs the same protocol through exec.Transaction;
+// nil or detached executors fail closed with ErrNilExecutor.
+func WriteBatches(ctx context.Context, exec Executor, n int, write func(pgx.Tx, int, int) error) (rejected []error, err error) {
+	if n == 0 {
+		return nil, nil
+	}
+	if exec == nil {
+		return nil, ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return nil, ErrNilExecutor
+		}
+		return h.db.writeBatches(ctx, n, write)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return nil, ErrNilExecutor
+		}
+		return h.db.writeBatches(ctx, n, write)
+	default:
+		return writeBatchesExec(ctx, exec, n, write)
+	}
+}
+
+func writeBatchesExec(ctx context.Context, exec Executor, n int, write func(pgx.Tx, int, int) error) (rejected []error, err error) {
+	if n == 0 {
+		return nil, nil
+	}
+	var rejectedRow bool
+	err = exec.Transaction(ctx, func(tx pgx.Tx) error {
+		err := write(tx, 0, n)
+		rejectedRow = batchRowRejected(err)
+		return err
+	})
+	if !rejectedRow || n == 1 || ctx.Err() != nil {
+		return nil, err
+	}
+	// A batch stops at its first error, and the transaction with it: find which writes Postgres takes.
+	rejected = make([]error, n)
+	err = exec.Transaction(ctx, func(tx pgx.Tx) error {
+		for i := range n {
+			err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint
+				return write(sp, i, i+1)
+			})
+			if err != nil && !batchRowRejected(err) {
+				return err
+			}
+			rejected[i] = err
+		}
+		return nil
+	})
+	if err != nil || !slices.ContainsFunc(rejected, func(err error) bool { return err != nil }) {
+		return nil, err
+	}
+	return rejected, nil
+}
+
 // writeBatches also lets a writer read the rows it will replace inside
 // the transaction. A savepoint retry must read its own snapshot again.
 func (d *DB) writeBatches(ctx context.Context, n int, write func(pgx.Tx, int, int) error) (rejected []error, err error) {

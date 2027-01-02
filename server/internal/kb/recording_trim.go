@@ -133,7 +133,7 @@ func (s *Store) putTrimmedMeta(r *Recording, now time.Time) error {
 	defer s.metaMu.Unlock()
 	path := s.entityPath(KindRecording, string(r.ID))
 	current := map[string]json.RawMessage{}
-	if exists, err := readJSON(path, &current); err != nil {
+	if exists, err := s.readCodecJSON(path, &current); err != nil {
 		return err
 	} else if !exists {
 		return ErrNotFound
@@ -147,7 +147,15 @@ func (s *Store) putTrimmedMeta(r *Recording, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := archiveWrite(path, append(raw, '\n')); err != nil {
+	disk := append(raw, '\n')
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		sealed, err := s.sealBlob(KindRecording, string(r.ID), "meta.json", disk)
+		if err != nil {
+			return err
+		}
+		disk = sealed
+	}
+	if err := archiveWrite(path, disk); err != nil {
 		return err
 	}
 	return s.withdrawPrivateSummaryLocked(KindRecording, string(r.ID))

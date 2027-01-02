@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,7 +47,7 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	}
 	noTranscript := func(what, id, params string) {
 		t.Helper()
-		if _, err := items(id, params); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		if _, err := items(id, params); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 			t.Fatalf("%s: want not_found / no_transcript, got %v", what, err)
 		}
 	}

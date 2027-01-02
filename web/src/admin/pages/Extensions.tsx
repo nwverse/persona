@@ -6,6 +6,7 @@ import { tRich } from "../../i18n/rich";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { extensionSignatureLabel } from "../../lib/extension-market";
 import { useStorageChoices, ReconnectExisting } from "./ExtensionReconnect";
+import { MailNameRecovery } from "./MailNameRecovery";
 import { previewBlocked } from "../../lib/extension-model";
 import { bytes, safeWebURL } from "../../lib/format";
 import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
@@ -337,6 +338,7 @@ function ExtensionRow({
       <Collapse open={open} lazy>
         <div className="mt-3 ml-12 grid min-w-0 gap-3 pr-px pb-px">
           {p.reconnect && <ReconnectExisting extension={p} offer={p.reconnect} onChanged={onChanged} />}
+          {p.id === "mail" && p.source === "installed" && <MailNameRecovery extension={p} />}
           {p.permissions.length > 0 && <Permissions lines={p.permissions} title={t("admin-pages-extensions.can")} />}
           <NetworkBlock p={p} onChanged={onChanged} linked={linked} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-label">

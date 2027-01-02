@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +29,7 @@ func TestSupervisionDigestDoesNotWaitForMissingSideConversation(t *testing.T) {
 			s, f := newQuietServiceTimed(t, st, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 			ctx := context.Background()
 			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
+			putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
 			if got := s.sideConversationStatus(ctx, cfg, "side1"); got != "gone" {
 				t.Fatalf("precondition: a conversation missing from a complete list reads %q, want gone", got)

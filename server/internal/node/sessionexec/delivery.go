@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 const (
@@ -69,7 +70,8 @@ func MarkQueued(ctx context.Context, durable bool) {
 	}
 }
 
-func (q QueueReceipt) Queued() bool  { return q.queued }
+func (q QueueReceipt) Queued() bool { return q.queued }
+
 func (q QueueReceipt) Durable() bool { return q.queued && q.durable }
 
 // Replayed reports whether q answers a repeat with the receipt of the send that went before it: nothing new was sent.
@@ -218,7 +220,7 @@ func Uncertain(err error) error {
 	if errors.As(err, &coded) {
 		out := *coded
 		out.Message = err.Error()
-		out.Data = mergeDeliveredUnknown(coded.Data)
+		out.Data = mergeDelivered(coded.Data, DeliveredUnknown)
 		return &out
 	}
 	b, _ := json.Marshal(struct {
@@ -227,7 +229,7 @@ func Uncertain(err error) error {
 	return &rpc.Error{Message: err.Error(), Data: b}
 }
 
-func mergeDeliveredUnknown(data json.RawMessage) json.RawMessage {
+func mergeDelivered(data json.RawMessage, delivery string) json.RawMessage {
 	fields := map[string]json.RawMessage{}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &fields); err != nil {
@@ -237,7 +239,7 @@ func mergeDeliveredUnknown(data json.RawMessage) json.RawMessage {
 	if fields == nil {
 		fields = map[string]json.RawMessage{}
 	}
-	fields["delivered"] = json.RawMessage(`"` + DeliveredUnknown + `"`)
+	fields["delivered"] = json.RawMessage(`"` + delivery + `"`)
 	out, _ := json.Marshal(fields)
 	return out
 }
@@ -254,4 +256,10 @@ func DeliveredOf(e *rpc.Error) string {
 	}
 	_ = json.Unmarshal(e.Data, &d)
 	return d.Delivered
+}
+
+// BeginNodeSend starts a relayed message.node span for a runtime or work-agent send and attaches it to ctx.
+func BeginNodeSend(ctx context.Context, logf func(string, ...any), clientMsgID, route string) (context.Context, telemetry.NodeSendTiming) {
+	timing := telemetry.NodeSendIn(ctx, logf, proto.SendTraceID(clientMsgID), rpc.CallerTrace(ctx)).Via(route)
+	return telemetry.WithNodeSend(ctx, timing), timing
 }

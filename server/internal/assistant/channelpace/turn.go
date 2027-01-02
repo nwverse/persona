@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -142,7 +141,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	in := prompts.ChannelMessage{Persona: true, Name: v.Name, Owner: strings.TrimSpace(owner), Assistant: assistantName, Plain: caps.Format == channel.FormatPlain,
 		Asks: caps.Asks != channel.AsksNone, ImagesOut: caps.ImagesOut, LocalImages: local, LocalFiles: localFiles, Public: public,
 		OwnerReply: prompts.OwnerReplyFor(id, v.OwnerReply), SendTools: slices.Clone(v.SendTools), Language: p.AnswerLanguage(locale),
-		Chat: m.Chat, Topic: m.Topic, Context: m.Context, Text: strings.TrimSpace(m.Text), Quote: m.Quote, Forward: m.Forward, Anchor: channelroute.AnchorID(id, m.ID),
+		Chat: m.Chat, Topic: m.Topic, Context: m.Context, Text: strings.TrimSpace(m.Text), Quote: m.Quote, Forward: m.Forward, Anchor: channel.AnchorID(id, m.ID),
 		Unsupported: slices.Clone(m.Unsupported), ToneCard: toneBlock}
 	if in.Public && !rt.IsNew() { // the main chat's card for the owner stays in its system layer: say it is not for this reply
 		in.OwnerToneCard = p.OwnerToneCard(ctx, rt.Machine(), rt.Session().SessionID)

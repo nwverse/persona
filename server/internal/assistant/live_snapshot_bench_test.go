@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -51,7 +52,7 @@ func TestTakeSnapshotFinishesTheFirstLoad(t *testing.T) {
 	plans, plansRead := context.WithCancel(t.Context())
 	s, done := newServiceOn(t, newFakeHub().withMachine(), &readsStore{&memStore{}, func() {}, plansRead}), make(chan struct{})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "server" })
-	s.todos.loaded = false
+	resetColdBookForTest(s)
 	s.supervise.mu.Lock() // the load gets no further than restoreSupervisePending
 	go s.takeSnapshot(done)
 	select {
@@ -89,21 +90,21 @@ func TestTakeSnapshotHoldsEverySource(t *testing.T) {
 // liveSnapshotService is a manager with 1200 to-dos: 28 open, 110 finished within the last hour, 3 that did not start.
 func liveSnapshotService(tb testing.TB) *Service {
 	s := benchTodosManager(tb, 1200, Options{}, true)
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	i := 0
-	for _, t := range s.todos.todos {
-		switch {
-		case i < 28:
-			t.DoneAt = nil
-		case i < 138:
-			at := time.Now().Add(-time.Hour)
-			t.DoneAt, t.UpdatedAt = &at, at
-		case i < 141:
-			t.StartError = "did not start"
+	editInventoryForTest(s, func(rows map[string]*todobook.Todo, _ map[[2]string]string) {
+		i := 0
+		for _, t := range rows {
+			switch {
+			case i < 28:
+				t.DoneAt = nil
+			case i < 138:
+				at := time.Now().Add(-time.Hour)
+				t.DoneAt, t.UpdatedAt = &at, at
+			case i < 141:
+				t.StartError = "did not start"
+			}
+			i++
 		}
-		i++
-	}
+	})
 	return s
 }
 

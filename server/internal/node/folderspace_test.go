@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +72,7 @@ func TestFolderSpaceDesktopSessionsJoinTheHerdrWorkspace(t *testing.T) {
 		}
 	}
 	// iOS names a space's host by the kind of the first of its sessions in tab order, which can be the desktop app's.
-	if got, err := n.gitDirOf(context.Background(), "", "wH", proto.SourceClaudeDesktop); err != nil || got != app {
+	if got, err := n.browser().GitDirOf(context.Background(), "", "wH", spaceHostKind(proto.SourceClaudeDesktop), n.defaultKind); err != nil || got != app {
 		t.Errorf("git in the space named by a desktop session's kind: %q, %v; want %q", got, err, app)
 	}
 }
@@ -90,10 +91,9 @@ func TestFolderSpaceAgyRuntimeConversationJoinsTheHerdrWorkspace(t *testing.T) {
 	}
 	linked := filepath.Join(link, "code", "app")
 	conversation := "agy-" + agyOtherTestID
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	readyAs(rt, agyAgent, "")
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
 		{SessionID: conversation, Agent: agyAgent, Cwd: app, Status: proto.StatusIdle, Title: "on the runtime", SpaceID: app, SpaceName: "app"},
 	}))
 	herdr.reply("session.snapshot", snapshot(

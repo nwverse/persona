@@ -13,7 +13,7 @@ func TestPaneCaller(t *testing.T) {
 	n := &Node{panes: boundPanes(map[string]string{"w1:p1": "sess-hook", "w1:p2": "sess-stale"})}
 	seedLiveAgents(n, map[string]host.Agent{"sess-host": {PaneID: "w1:p2"}})
 	for pane, want := range map[string]string{"w1:p1": "sess-hook", "w1:p2": "sess-host", "w1:p3": "", "": ""} {
-		if got := n.paneCaller(pane); got != want {
+		if got := n.PaneCaller(pane); got != want {
 			t.Errorf("paneCaller(%q) = %q, want %q", pane, got, want)
 		}
 	}

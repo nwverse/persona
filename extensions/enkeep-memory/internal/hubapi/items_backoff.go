@@ -33,6 +33,16 @@ func WithItemsOrigin(ctx context.Context, origin ItemsOrigin) context.Context {
 	return context.WithValue(ctx, itemsOriginKey{}, origin)
 }
 
+type itemsUpdatedKey struct{}
+
+// WithItemsUpdated binds item-read checkpoint keys to the observed session update time.
+func WithItemsUpdated(ctx context.Context, updated time.Time) context.Context {
+	if updated.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, itemsUpdatedKey{}, updated)
+}
+
 // changed ignores fields a historical or remembered row does not report.
 func (from ItemsOrigin) changed(to ItemsOrigin) bool {
 	return to.Manager != "" && from.Manager != to.Manager ||

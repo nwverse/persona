@@ -3,6 +3,7 @@ package recordingext
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,10 +28,11 @@ type fakeAudioFault struct {
 }
 
 type fakeAudioServer struct {
-	mu        sync.Mutex
-	spans     [][2]int64
-	confirmed int64
-	final     bool
+	mu         sync.Mutex
+	spans      [][2]int64
+	confirmed  int64
+	final      bool
+	audioUntil string
 
 	events      []string
 	appendCalls []struct {
@@ -71,7 +73,11 @@ func (f *fakeAudioServer) stateLocked() map[string]any {
 	if at == 0 {
 		gaps = [][2]int64{}
 	}
-	return map[string]any{"spans": append([][2]int64{}, f.spans...), "gaps": gaps, "confirmed_to": f.confirmed, "final": f.final}
+	state := map[string]any{"spans": append([][2]int64{}, f.spans...), "gaps": gaps, "confirmed_to": f.confirmed, "final": f.final}
+	if f.audioUntil != "" {
+		state["audio_until"] = f.audioUntil
+	}
+	return state
 }
 
 func (f *fakeAudioServer) addLocked(from, n int64) {
@@ -441,13 +447,20 @@ func TestDayAudioPutFirstChunkWindowAndLimits(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge || decodeAPIError(t, rec).Code != "audio_full" {
 		t.Fatalf("day audio_full = %d %s", rec.Code, rec.Body.String())
 	}
+	until := time.Date(2027, 1, 17, 10, 0, 0, 123456789, time.UTC).Format(time.RFC3339Nano)
+	fa.mu.Lock()
+	fa.audioUntil = until
+	fa.mu.Unlock()
+	var logs []string
+	app.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	rec = serveMedia(t, docs, app, http.MethodPut, "/"+audioTestID+"/audio?from_sample=100", "abcd")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("day put = %d %s", rec.Code, rec.Body.String())
 	}
 	var body struct {
-		Held [][2]float64 `json:"held"`
-		Gaps []any        `json:"gaps"`
+		Held       [][2]float64 `json:"held"`
+		Gaps       []any        `json:"gaps"`
+		AudioUntil string       `json:"audio_until"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
@@ -455,8 +468,56 @@ func TestDayAudioPutFirstChunkWindowAndLimits(t *testing.T) {
 	if len(body.Held) != 1 || body.Held[0][0] != 100.0/16000 || body.Held[0][1] != 102.0/16000 || body.Gaps != nil {
 		t.Fatalf("day response = %s", rec.Body.String())
 	}
+	if body.AudioUntil != until {
+		t.Fatalf("day response audio_until = %q, want %q (%s)", body.AudioUntil, until, rec.Body.String())
+	}
 	if len(fa.putCalls) != 1 || !fa.putCalls[0].DayFirst || fa.putCalls[0].From != 100 || fa.putCalls[0].N != 2 {
 		t.Fatalf("day put calls = %+v", fa.putCalls)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "day_audio_put ") ||
+		!strings.Contains(logs[0], "recording_id=11111111 ") ||
+		!strings.Contains(logs[0], "from_sample=100 body_bytes=4 held_spans_count=1 status=200 error_code=ok") ||
+		!strings.Contains(logs[0], "audio_until="+until) || strings.Contains(logs[0], audioTestID) {
+		t.Fatalf("success outcome logs = %q", logs)
+	}
+
+	fa.failPuts = 1
+	fa.putFault = fakeAudioFault{status: http.StatusConflict, code: "final"}
+	rec = serveMedia(t, docs, app, http.MethodPut, "/"+audioTestID+"/audio?from_sample=102", "abcd")
+	if rec.Code != http.StatusConflict || decodeAPIError(t, rec).Code != "transcription_final" {
+		t.Fatalf("expired/final day put = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(logs) != 2 || !strings.Contains(logs[1], "from_sample=102 body_bytes=4 held_spans_count=0 status=409 error_code=transcription_final audio_until=-") ||
+		strings.Contains(logs[1], "injected fault") {
+		t.Fatalf("error outcome logs = %q", logs)
+	}
+}
+
+func TestDayAudioPutWithoutHostDeadlineKeepsLegacyHeldOnlyContract(t *testing.T) {
+	docs := audioRecordMeta(audioTestID, docwriter.KindDay, 0)
+	app, _ := newAudioApp(t, docs)
+	t.Setenv("PERSONA_DAY_AUDIO_STAGING", "1")
+	rec := serveMedia(t, docs, app, http.MethodPut, "/"+audioTestID+"/audio?from_sample=0", "abcd")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("day put = %d %s", rec.Code, rec.Body.String())
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := fields["audio_until"]; present {
+		t.Fatalf("zero/unknown host deadline must be omitted: %s", rec.Body.String())
+	}
+	// The pre-deadline client decodes just held and ignores unknown additive
+	// fields on newer hosts; this is the same decode with that older shape.
+	var legacy struct {
+		Held [][2]float64 `json:"held"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.Held) != 1 || legacy.Held[0][0] != 0 || legacy.Held[0][1] != 2.0/16000 {
+		t.Fatalf("legacy held answer = %+v (%s)", legacy.Held, rec.Body.String())
 	}
 }
 

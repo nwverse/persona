@@ -399,7 +399,6 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		if b == old.Binding {
 			return nil, nil
 		}
-		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
 		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 	}
 	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
@@ -470,15 +469,6 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	}
 	if b == old.Binding {
 		return nil, nil
-	}
-	if t.StartGrant != nil {
-		basis := t.GrantBasis()
-		if b != (assistantwire.ModelBinding{}) {
-			basis = t.GrantBasis(effective)
-		}
-		if t.LiveGrant(basis) == nil {
-			t.StartGrant = nil
-		}
 	}
 	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 }
@@ -574,7 +564,8 @@ func taskEditConfig(t Task) Task {
 	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
-	t.RadarFailureAck, t.RadarMissedAck = nil, nil // acknowledgement is runtime state, not edit configuration
+	t.OwnerConfigTrust, t.PermissionRerun = nil, nil // internal attestation/runtime state, not owner run settings
+	t.RadarFailureAck, t.RadarMissedAck = nil, nil   // acknowledgement is runtime state, not edit configuration
 	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
 	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated
@@ -697,7 +688,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 	if record == nil {
 		return c.SaveLocked(sc, tasks)
 	}
-	dropEditedTaskGrants(sc.Tasks, tasks)
+	sc.releaseUnprovenRunsLocked(tasks)
 	if cas, ok := c.host.Store().(settingBatchRevisionCAS); ok {
 		baseTasks := sc.persistedTasks
 		targetTasks := cloneTasks(tasks)
@@ -708,7 +699,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 				map[string]int64{TasksKey: sc.tasksRev, modelKey: -1},
 				map[string]any{TasksKey: curTasks, modelKey: *record})
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				return err
 			}
 			if saved {
@@ -733,7 +724,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 		return errors.New("atomic task configuration storage is unavailable")
 	}
 	if err := batch.PutSettings(ctx, map[string]any{TasksKey: tasks, models.ModelRecordKey("task." + id): *record}); err != nil {
-		c.host.ObserveStoreWriteErr(err)
+		c.observeStoreWriteErr(err)
 		return err
 	}
 	sc.acceptTasks(tasks)
@@ -806,7 +797,6 @@ func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assis
 		model.effective, model.releaseProbe = c.host.Models().SelectTaskDefault(ctx, t.ID, c.TaskMachine(ctx, t), primary, model.defaults, true)
 		if model.effective != primary {
 			model.backup = true
-			t.RunGrantBasis = "" // a temporary substitute cannot use the original route's grant
 		}
 	}
 	return t, model, nil
@@ -837,7 +827,6 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		return t, taskRunModel{}, i18n.Err("assistant-schedule.execution_own_chat")
 	}
 	if t.Tier != "" {
-		t.RunGrantBasis = t.GrantBasis() // a grant given under the tier, which grantBasis names
 		return t, taskRunModel{}, nil
 	}
 	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
@@ -845,10 +834,6 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		return t, taskRunModel{}, err
 	}
 	b, err := c.host.Models().ResolveModelRecord(ctx, "task."+t.ID, &r)
-	t.RunGrantBasis = t.GrantBasis()
-	if r.Binding != (assistantwire.ModelBinding{}) {
-		t.RunGrantBasis = t.GrantBasis(b)
-	}
 	return t, taskRunModel{effective: b, override: r.Binding, defaults: def}, err
 }
 

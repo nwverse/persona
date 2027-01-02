@@ -90,16 +90,16 @@ func HeldInput(session string, in agentexec.TurnInput) TurnReport {
 	return TurnReport{session: session, in: in, held: true}
 }
 
-// QueuedInput reports that the runtime of session took in as queued behind its running turn (session.send answered
+// queuedInput reports that the runtime of session took in as queued behind its running turn (session.send answered
 // queued): a message sent after it runs after it.
-func QueuedInput(session string, in agentexec.TurnInput) TurnReport {
+func queuedInput(session string, in agentexec.TurnInput) TurnReport {
 	return TurnReport{session: session, in: in, queued: true}
 }
 
-// QueuedAnswer tells the manager on peer of QueuedInput when a runtime answered the send of in into session queued.
+// QueuedAnswer tells the manager on peer of queuedInput when a runtime answered the send of in into session queued.
 func QueuedAnswer(peer *rpc.Peer, session string, in agentexec.TurnInput, queued bool, err error) {
 	if err == nil && queued {
-		QueuedInput(session, in).Send(peer)
+		queuedInput(session, in).Send(peer)
 	}
 }
 
@@ -132,4 +132,13 @@ func WithInput(ctx context.Context, in agentexec.TurnInput, withClientMsgID func
 		ctx = withClientMsgID(ctx, string(in.ClientMsgID))
 	}
 	return WithOnceID(ctx, in.OnceID)
+}
+
+// queueReports publishes the accepted input to the node connection.
+type queueReports struct{ peer *rpc.Peer }
+
+func NewQueueReports(peer *rpc.Peer) queueReports { return queueReports{peer} }
+
+func (q queueReports) Queued(id, client string, once assistantwire.RelayOnceID) {
+	queuedInput(id, InputNamed(client, once)).Send(q.peer)
 }

@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// Value route pushing `AssistantProfileView` in `AssistantView`'s classic (non-shell) navigation stack.

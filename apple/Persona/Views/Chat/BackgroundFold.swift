@@ -33,7 +33,7 @@ nonisolated enum BackgroundFoldCategory: String, CaseIterable, Hashable, Sendabl
         case .extensionKind: .extensionInfo
         case .notice: .taskDoneNotice
         case .autoForward: .inboxAutoForward
-        case .autoRouted: .settledDispatch
+        case .autoRouted: .supervision
         case .autoSection: .autoRollover
         }
     }
@@ -136,7 +136,7 @@ struct BackgroundFoldSummary: Equatable {
                 }
             case .feed(let item):
                 let category: BackgroundFoldCategory
-                if item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (") {
+                if ChatLines.FeedEvidence.isInboxAutoForward(item) {
                     category = .autoForward
                 } else if item.kind == .routed {
                     category = .autoRouted

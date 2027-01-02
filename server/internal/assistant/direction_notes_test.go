@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -206,9 +207,7 @@ func TestDirectionNotesReachALeadersOwnTask(t *testing.T) {
 // its leader's task.
 func TestTaskSupervisorOf(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "lead1" })
 	if got := s.taskSupervisorOf(&PlanTask{TodoID: todo.ID}); got != "lead1" {
 		t.Fatalf("own plan: %q", got)
 	}

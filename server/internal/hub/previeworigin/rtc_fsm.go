@@ -3,32 +3,34 @@ package previeworigin
 import (
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 // RTCConnectTimeout bounds how long the reference state machine may stay in connecting while ICE/peer negotiation
-// completes before it falls back to the Phase 1 CDP stream (RFC #51948 Track B: 4 s ICE timeout). Slice B2.1 ships
-// the reference model only; the timeout is enforced at runtime once a later slice wires the machine into the
-// negotiation owner.
+// completes before it falls back to the Phase 1 CDP stream (RFC #51948 Track B: 4 s ICE timeout). This model is
+// the reference implementation only; the timeout is enforced at runtime once a later slice wires the machine into
+// the negotiation owner.
 const RTCConnectTimeout = 4 * time.Second
 
 // RTCCloseReason is the terminal reason once the transport is closed.
 const RTCCloseReason = "closed"
 
 // RTCState is a preview transport state from the closed set idle, connecting, webrtc, degraded_cdp and closed.
-type RTCState = string
+type RTCState = nodeproto.PreviewRTCState
 
 const (
 	// RTCStateIdle is the initial state before any negotiation starts (or degraded_cdp when the node lacks
 	// PreviewWebRTCV1).
-	RTCStateIdle RTCState = "idle"
+	RTCStateIdle = nodeproto.PreviewRTCStateIdle
 	// RTCStateConnecting is waiting for ICE/peer negotiation, bounded by the connect timeout.
-	RTCStateConnecting RTCState = "connecting"
+	RTCStateConnecting = nodeproto.PreviewRTCStateConnecting
 	// RTCStateWebRTC is the established WebRTC media/DataChannel transport.
-	RTCStateWebRTC RTCState = "webrtc"
+	RTCStateWebRTC = nodeproto.PreviewRTCStateWebRTC
 	// RTCStateDegradedCDP is the permanent fallback to the Phase 1 CDP screencast stream.
-	RTCStateDegradedCDP RTCState = "degraded_cdp"
+	RTCStateDegradedCDP = nodeproto.PreviewRTCStateDegradedCDP
 	// RTCStateClosed is the terminal closed state.
-	RTCStateClosed RTCState = "closed"
+	RTCStateClosed = nodeproto.PreviewRTCStateClosed
 )
 
 // rtcEventConnected is the internal event that the peer connection became established.
@@ -73,8 +75,8 @@ type rtcSnapshot struct {
 // RTCSnapshot is an atomic read of the machine state.
 type RTCSnapshot = rtcSnapshot
 
-// rtcMachine is the pure, event-driven WebRTC transport/fallback reference state machine delivered in slice B2.1
-// and verified by property tests. The Hub runtime does not instantiate it yet: previewRTCSignal is a stateless
+// rtcMachine is the pure, event-driven WebRTC transport/fallback reference state machine verified by property
+// tests. The Hub runtime does not instantiate it yet: previewRTCSignal is a stateless
 // validation and capability-routing relay, so the 4 s timeout and stale-signal rejection take effect only once a
 // later slice wires this machine into the negotiation owner. It has no timers, goroutines or channels of its own:
 // time is injected, a caller arms its timer from Deadline() and calls Tick at the deadline, every operation is
@@ -94,8 +96,8 @@ type rtcMachine struct {
 	hasTime    bool
 }
 
-// RTCMachine is the property-tested reference WebRTC transport/fallback state machine. Slice B2.1 delivers the
-// model; runtime wiring into the Hub or node negotiation owner lands in a later slice.
+// RTCMachine is the property-tested reference WebRTC transport/fallback state machine. Runtime wiring into the Hub
+// or node negotiation owner lands in a later slice.
 type RTCMachine = rtcMachine
 
 // NewRTCMachine returns a machine in idle when capable (or degraded_cdp with capability_absent when the node does
@@ -108,7 +110,7 @@ func NewRTCMachine(opts RTCOptions) *RTCMachine {
 	m := &rtcMachine{state: RTCStateIdle, timeout: timeout}
 	if !opts.Capable {
 		m.state = RTCStateDegradedCDP
-		m.reason = RTCFallbackCapabilityAbsent
+		m.reason = string(RTCFallbackCapabilityAbsent)
 	}
 	return m
 }
@@ -208,7 +210,7 @@ func (m *rtcMachine) Snapshot() RTCSnapshot {
 	return RTCSnapshot{State: m.state, Reason: m.reason, Epoch: m.epoch, Generation: m.generation}
 }
 
-func (m *rtcMachine) signal(at time.Time, epoch, generation uint64, kind, reason string) RTCStep {
+func (m *rtcMachine) signal(at time.Time, epoch, generation uint64, kind nodeproto.PreviewRTCSignalKind, reason string) RTCStep {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	from := m.state
@@ -235,8 +237,8 @@ func (m *rtcMachine) signal(at time.Time, epoch, generation uint64, kind, reason
 		case RTCSignalDegrade:
 			if m.state != RTCStateDegradedCDP {
 				r := reason
-				if !validRTCFallbackReason(r) {
-					r = RTCFallbackError
+				if !nodeproto.PreviewRTCDegradeReason(r).Valid() {
+					r = string(RTCFallbackError)
 				}
 				m.state = RTCStateDegradedCDP
 				m.reason = r
@@ -257,7 +259,7 @@ func (m *rtcMachine) advanceLocked(at time.Time) {
 	}
 	if m.state == RTCStateConnecting && !m.now.Before(m.deadline) {
 		m.state = RTCStateDegradedCDP
-		m.reason = RTCFallbackICETimeout
+		m.reason = string(RTCFallbackICETimeout)
 		m.deadline = time.Time{}
 	}
 }

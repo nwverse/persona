@@ -86,7 +86,7 @@ func TestInboxReplySuggestionSendGate(t *testing.T) {
 			t.Fatalf("confirmed sender calls = %+v", lark.got)
 		}
 		a := record.SuggestionAttempt(it, 1)
-		if a == nil || a.Status != suggestionSent || a.Text != edited || a.Proposal == nil || a.Proposal.Text != "The original synthetic reply" || replyPolicyTestCategory(a.Proposal) != "ordinary_coordination" || replyPolicyTestRoute(a.Proposal) != "owner_draft" || replyPolicyTestPolicyRevision(a.Proposal) != "test-v1" {
+		if a == nil || a.Status != record.SuggestionSent || a.Text != edited || a.Proposal == nil || a.Proposal.Text != "The original synthetic reply" || replyPolicyTestCategory(a.Proposal) != "ordinary_coordination" || replyPolicyTestRoute(a.Proposal) != "owner_draft" || replyPolicyTestPolicyRevision(a.Proposal) != "test-v1" {
 			t.Fatalf("attempt snapshot = %+v", a)
 		}
 	})
@@ -185,7 +185,7 @@ func TestInboxReplySuggestionSendGate(t *testing.T) {
 			t.Fatalf("configuration outage called sender: %+v", lark.got)
 		}
 		a := record.SuggestionAttempt(it, 1)
-		if a == nil || a.Status != suggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
+		if a == nil || a.Status != record.SuggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
 			t.Fatalf("known-none configuration failure was not retryable: %+v", a)
 		}
 	})
@@ -711,7 +711,7 @@ func TestInboxReplyPolicyMergedContextInvalidatesDraft(t *testing.T) {
 	cfg := replyPolicyTestConfig()
 	for _, revision := range []string{"test-v1", "test-v2"} {
 		cfg.Revision = revision
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" {
 			t.Fatalf("clipped merge was reauthorized under %s: category=%q mode=%q", revision, replyPolicyTestCategory(it), replyPolicyTestRoute(it))
 		}
@@ -738,7 +738,7 @@ func TestInboxReplyPolicyMergePropagatesTruncation(t *testing.T) {
 		}
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("incomplete member text regained owner-draft authorization: category=%q mode=%q calls=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), len(calls()))
 		}
@@ -757,7 +757,7 @@ func TestInboxReplyPolicyMergePropagatesTruncation(t *testing.T) {
 		h.Service.inbox.Release()
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("pre-upgrade clipped row was authorized from its retained prefix: category=%q mode=%q calls=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), len(calls()))
 		}

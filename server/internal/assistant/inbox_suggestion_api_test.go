@@ -18,11 +18,11 @@ import (
 
 // An instruction at version 0 reopens the handling chat's work when the item has no suggestion, whatever it was doing.
 func TestInboxSuggestionInstructWithoutSuggestion(t *testing.T) {
-	for _, state := range []string{record.HandlingWaiting, HandlingFailed, record.HandlingAgent} {
+	for _, state := range []string{record.HandlingWaiting, record.HandlingFailed, record.HandlingAgent} {
 		t.Run(state, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			h.Service.inbox.Hold()
-			if state == HandlingFailed {
+			if state == record.HandlingFailed {
 				h.Service.inbox.FailHandlingLocked(it, "example failure", time.Now())
 			} else {
 				it.SetHandling(state, "", time.Now())
@@ -31,10 +31,10 @@ func TestInboxSuggestionInstructWithoutSuggestion(t *testing.T) {
 
 			code, out := suggestionCall(t, h, it.ID, `{"version":0,"action":"instruct","text":"Check the current state and try again"}`)
 			handling, _ := out["handling"].(map[string]any)
-			if code != 200 || out["suggestion"] != nil || handling["state"] != record.HandlingLooking || out["status"] != StatusWorking {
+			if code != 200 || out["suggestion"] != nil || handling["state"] != record.HandlingLooking || out["status"] != record.StatusWorking {
 				t.Fatalf("instruct from %s: %d %v", state, code, out)
 			}
-			if e := lastChain(h, it); e.Kind != ChainInstructed || e.Detail != "Check the current state and try again" {
+			if e := lastChain(h, it); e.Kind != record.ChainInstructed || e.Detail != "Check the current state and try again" {
 				t.Fatalf("chain from %s: %+v", state, e)
 			}
 			toldConv(t, h, "Check the current state and try again")
@@ -96,7 +96,7 @@ func TestInboxSuggestionInstructWithoutConversation(t *testing.T) {
 					it.Handling.State != record.HandlingLooking || len(it.Agent.Pending) != 0 {
 					t.Fatalf("started handling: %+v %+v", it.Agent, it.Handling)
 				}
-				if e := it.Chain[len(it.Chain)-1]; e.Kind != ChainInstructed || e.Detail != "Start fresh and check the request" {
+				if e := it.Chain[len(it.Chain)-1]; e.Kind != record.ChainInstructed || e.Detail != "Start fresh and check the request" {
 					t.Fatalf("chain: %+v", e)
 				}
 			})
@@ -198,7 +198,7 @@ func TestInboxSuggestionInstructWithoutSuggestionDisabled(t *testing.T) {
 	}
 	checkTwinReleased(t, &out, i18n.Default)
 	checkTwinReleased(t, it, i18n.Default)
-	if len(out.Chain) < 2 || out.Chain[len(out.Chain)-2].Kind != ChainInstructed || out.Chain[len(out.Chain)-2].Detail != words {
+	if len(out.Chain) < 2 || out.Chain[len(out.Chain)-2].Kind != record.ChainInstructed || out.Chain[len(out.Chain)-2].Detail != words {
 		t.Fatalf("the instruction was not recorded: %+v", out.Chain)
 	}
 	checkNoTwinWork(t, h)

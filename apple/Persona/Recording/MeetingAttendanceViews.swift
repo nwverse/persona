@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 // Persona in a recorded meeting (#2981, docs/apple/recording.md「Persona in meetings」): the session that attends, picked as

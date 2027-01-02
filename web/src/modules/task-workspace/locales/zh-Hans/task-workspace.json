@@ -370,6 +370,8 @@
   "kanban_nesting_switch_to_auto": "已按父任务聚合，点击恢复自动展平单一总父任务列",
   "kanban_umbrella_open_label": "打开总父任务「{title}」（{done}/{total}）",
   "okr_section_heading": "方向目标",
+  "okr_overview_heading": "全部方向目标",
+  "okr_overview_legacy_hint": "该方向的旧版历史数据有变更。",
   "okr_not_enabled": "该方向尚未开启 OKR。",
   "okr_closed": "该方向的 OKR 已关闭。",
   "okr_load_error": "暂时无法读取方向目标。",

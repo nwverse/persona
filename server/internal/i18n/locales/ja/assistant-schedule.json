@@ -68,6 +68,8 @@
   "waiting_skipped_blocking_tool_target": "ブロック中の承認：{tool}（{target}）",
   "waiting_skipped_blocking_question": "ブロック中の質問：{question}",
   "waiting_skipped_open_link": "開いて対応し、次回以降の実行を再開：{url}",
+  "waiting_permission_rerun": "「{name}」の前回の許可カードがまだ待機中のため、今回は新しい会話で実行しました",
+  "waiting_permission_body": "前回の実行は未回答の承認カードで停止しています。カードは元の会話に残ったままで、代わりに回答・承認はされていません。今回は新しい会話で続行しました。カードを開いて対応してください。",
   "cron_empty": "cron 式を入力してください（例：0 9 * * 1-5、分 時 日 月 曜日）",
   "cron_zone": "{cron} にタイムゾーンが含まれています。TZ= / CRON_TZ= は外してください。cron タスクはあなたのタイムゾーンで実行されます。",
   "cron_every": "@every は cron のスケジュールではありません。N 分ごと（{min} 分以上）に繰り返すには「間隔」を使ってください。",

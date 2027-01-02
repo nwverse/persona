@@ -433,7 +433,7 @@ func RunDiscover(ctx context.Context, deps DiscoverDeps) (*DiscoverReport, error
 			rep.RotationChats++
 		}
 		// Filter on the list-projected source before spending any kb.get. This
-		// prevents a deployment with sources=["openwechat"] from burning the 400-get
+		// prevents a deployment with sources=["whatsapp"] from burning the 400-get
 		// cap on hundreds of github/lark/mail chats every night.
 		if c.Source != "" && !cfg.SourceAllowed(c.Source) {
 			markSourceSkip(c.ID, c.Source)

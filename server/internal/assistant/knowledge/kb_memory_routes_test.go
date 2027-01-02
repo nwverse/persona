@@ -276,7 +276,7 @@ func TestKBProjectMemoryRouteReadOnlyReferenceOnlyAndHiddenProject(t *testing.T)
 
 func TestKBProjectMemoryRouteEmitsMemoryChangeOnce(t *testing.T) {
 	f := &kbEventTestHub{fakeHub: newFakeHub()}
-	s := newComponent(t, f, nil, Options{Dir: t.TempDir()})
+	s := newComponent(t, f, nil, Options{Dir: t.TempDir(), EventPublisher: func() EventPublisher { return f }})
 	e := kbEng(t, s)
 	if err := e.Store.PutProject(&kb.Project{Slug: "persona", Name: "Persona", Status: "active"}); err != nil {
 		t.Fatal(err)

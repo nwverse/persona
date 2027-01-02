@@ -185,7 +185,7 @@ func TestRTCRollingUpgradeFixtures(t *testing.T) {
 	for _, tc := range fixture.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			decision := previeworigin.NegotiateRTCTransport(tc.HubSupportsRTC, tc.NodeCapabilities)
-			if decision.Transport != tc.Negotiated || decision.Fallback != tc.Fallback || decision.Routed != tc.Routed {
+			if string(decision.Transport) != tc.Negotiated || string(decision.Fallback) != tc.Fallback || decision.Routed != tc.Routed {
 				t.Fatalf("negotiation = %+v, want transport %q fallback %q routed %v", decision, tc.Negotiated, tc.Fallback, tc.Routed)
 			}
 			if tc.SignalRoute == "absent" {
@@ -218,7 +218,7 @@ func TestRTCRollingUpgradeFixtures(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 				t.Fatalf("response %s: %v", rec.Body.String(), err)
 			}
-			if !got.OK || got.Transport != tc.Negotiated || got.Fallback != tc.Fallback || got.Routed != tc.Routed {
+			if !got.OK || string(got.Transport) != tc.Negotiated || string(got.Fallback) != tc.Fallback || got.Routed != tc.Routed {
 				t.Fatalf("response = %+v, want transport %q fallback %q routed %v", got, tc.Negotiated, tc.Fallback, tc.Routed)
 			}
 			if len(node.calls) != tc.NodeCalls {

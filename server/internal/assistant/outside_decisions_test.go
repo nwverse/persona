@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -295,7 +296,7 @@ func TestOutsideDecisionOwnerCloseAndDeleteWithdraws(t *testing.T) {
 		if w := e.do("DELETE", "/api/v1/todos/"+string(d.AskTodoID), ""); w.Code != http.StatusOK {
 			t.Fatalf("owner DELETE: %d %s", w.Code, w.Body)
 		}
-		if _, ok := e.s.todoNow(string(d.AskTodoID)); ok {
+		if _, ok := e.s.book().Now(string(d.AskTodoID)); ok {
 			t.Fatal("deleted backing row still exists")
 		}
 		got := pollOutside(t, e, "nightly", d.ID)
@@ -345,7 +346,7 @@ func TestOutsideDecisionOwnerCloseAndDeleteWithdraws(t *testing.T) {
 			}
 		}
 		st.failing(false)
-		if backing, ok := e.s.todoNow(string(d.AskTodoID)); !ok || backing.DoneAt != nil {
+		if backing, ok := e.s.book().Now(string(d.AskTodoID)); !ok || backing.DoneAt != nil {
 			t.Fatalf("backing row mutated despite store failure: ok=%v %+v", ok, backing)
 		}
 		if got := pollOutside(t, e, "nightly", d.ID); got.State != assistantwire.OutsideDecisionPending {
@@ -384,7 +385,7 @@ func TestOutsideDecisionAttachedAndAnswerForms(t *testing.T) {
 		t.Fatalf("alternate answer: %+v", answered)
 	}
 
-	for _, response := range []string{respondDecideYourself, respondNotAsked, respondExplainFirst} {
+	for _, response := range []string{respondDecideYourself, respondNotAsked, todobook.RespondExplainFirst} {
 		t.Run(response, func(t *testing.T) {
 			modelCalls := len(e.f.modelCalls())
 			in.Ref = "fixed-" + response
@@ -401,7 +402,7 @@ func TestOutsideDecisionAttachedAndAnswerForms(t *testing.T) {
 				t.Fatal("the assistant answered an outside decision on the owner's behalf")
 			}
 			wantState := assistantwire.OutsideDecisionAnswered
-			if response == respondExplainFirst {
+			if response == todobook.RespondExplainFirst {
 				wantState = assistantwire.OutsideDecisionPending
 				if got.Default != defaultNever || listedAsk(t, e.s, string(d.AskTodoID)) == nil {
 					t.Fatalf("explain_first did not stay pending without a default: %+v", got)
@@ -414,7 +415,7 @@ func TestOutsideDecisionAttachedAndAnswerForms(t *testing.T) {
 					t.Fatalf("final answer after explain_first: %+v", got)
 				}
 			}
-			if got.State != wantState && response != respondExplainFirst {
+			if got.State != wantState && response != todobook.RespondExplainFirst {
 				t.Fatalf("state %q, want %q", got.State, wantState)
 			}
 		})

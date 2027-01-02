@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
@@ -26,7 +27,7 @@ type runtimeUsageReport struct {
 	Reasoning  int64     `json:"reasoning"`
 }
 
-func (n *Node) runtimeUsageReport(h *runtimeConn, params json.RawMessage, now time.Time) {
+func (n *Node) runtimeUsageReport(h *runtimeowner.Conn, params json.RawMessage, now time.Time) {
 	var p runtimeUsageReport
 	if json.Unmarshal(params, &p) != nil || n.peer == nil || n.runtimes == nil {
 		return
@@ -46,8 +47,8 @@ func (n *Node) runtimeUsageReport(h *runtimeConn, params json.RawMessage, now ti
 	if total == 0 || p.Reasoning < 0 || p.Reasoning > p.Output {
 		return
 	}
-	agent := n.runtimes.usageAgent(h, p.SessionID)
-	if !runtimeIDRe.MatchString(agent) || usagemeter.FileMetered(agent) {
+	agent := n.runtimes.UsageAgent(h, p.SessionID)
+	if !runtimeowner.ValidID(agent) || usagemeter.FileMetered(agent) {
 		return
 	}
 	st, _ := n.state.Get(p.SessionID)
@@ -55,14 +56,14 @@ func (n *Node) runtimeUsageReport(h *runtimeConn, params json.RawMessage, now ti
 	if dirs := n.usageDirs.Load(); dirs != nil { // a manager that keeps directories (usage_dirs.go)
 		cwd := st.Cwd()
 		if cwd == "" && n.runtimes != nil {
-			if row, _, ok := n.runtimes.rowOf(p.SessionID); ok {
+			if row, _, ok := n.runtimes.RowOf(p.SessionID); ok {
 				cwd = row.Cwd
 			}
 		}
 		dir = usageledger.DirKey(cwd, n.home, dirs.Temps)
 		dirs.Want(dir)
 	}
-	n.runtimeUsage.Record(h.serial, p.SessionID, p.RequestID, now, p.TS, proto.UsageBucket{
+	n.runtimeUsage.Record(h.Serial(), p.SessionID, p.RequestID, now, p.TS, proto.UsageBucket{
 		Minute: minute.Unix(), Model: p.Model, Launcher: st.Launcher(), Agent: agent, Dir: dir,
 		Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, Requests: 1,
 	})
@@ -79,30 +80,3 @@ func (n *Node) flushRuntimeUsage() {
 }
 
 // Resolve ownership, the listed row and its authorized attribution at one registry snapshot.
-func (b *runtimeRegistry) usageAgent(h *runtimeConn, id string) string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.owner[id] != h {
-		return ""
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	defaultAgent := h.hello.Agent
-	if defaultAgent == "" {
-		defaultAgent = h.hello.Runtime
-	}
-	for _, row := range h.sessions {
-		if row.SessionID != id {
-			continue
-		}
-		if row.Agent == defaultAgent {
-			return row.Agent
-		}
-		for _, launcher := range h.hello.Launchers {
-			if launcher.Agent == row.Agent {
-				return row.Agent
-			}
-		}
-	}
-	return ""
-}

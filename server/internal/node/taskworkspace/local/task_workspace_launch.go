@@ -64,7 +64,7 @@ func (b *Launch) NotDispatched(err error) error {
 // KeepRefused records session id as a fresh start's although the start is refused, as it may still run: the use stays taken
 // until the session has stopped, and the refusal goes to the caller as it is.
 func (b *Launch) KeepRefused(id string) error {
-	if !b.Fresh() {
+	if b == nil || !b.Fresh() { // nil: the start is no task workspace's
 		return nil
 	}
 	b.refused = true
@@ -109,7 +109,6 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 		Workspace string `json:"workspace_id"`
 		InPane    string `json:"in_pane"`
 		Task      string `json:"task_id"`
-		Launcher  string `json:"launcher"`
 		Async     bool   `json:"async"`
 		Readonly  bool   `json:"enforce_readonly"`
 	}
@@ -145,12 +144,12 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 			return taskworkspace.Record{Error: taskworkspace.Failure(code, "start", j.OperationID, repo.RepoID, repo.Path)}, nil
 		}
 	}
-	if !req.TaskDispatch && e.n.host.DesktopLauncher(in.Launcher) {
+	if e.n.starter == nil {
 		return problem("unsupported")
 	}
 	b := &Launch{executor: e, use: req.UseID, taskDispatch: req.TaskDispatch}
 	ctx = b.Context(ctx)
-	s, out, err := e.n.host.StartSession(ctx, params)
+	s, out, err := e.n.starter.StartSession(ctx, params)
 	if err != nil {
 		if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
 			return taskworkspace.Record{Error: p}, nil
@@ -161,7 +160,7 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 		if b.refused || b.taskDispatch && j.Launch != nil && j.Launch.SessionID != "" {
 			return nil, err // Desktop creation can succeed before its prompt is accepted.
 		}
-		if j.Launch != nil && (e.n.host.StartFailed(err) || rpcCode(err) == "backend_workspace_start_refused") {
+		if j.Launch != nil && (taskworkspace.StartFailedForSure(err) || rpcCode(err) == "backend_workspace_start_refused") {
 			j.Launch = nil
 			if saveErr := e.save(); saveErr != nil {
 				return nil, saveErr
@@ -264,7 +263,7 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 			return nil
 		}
 		var match *proto.Session
-		for _, row := range e.n.host.Sessions(ctx) {
+		for _, row := range e.n.sessions.Sessions(ctx, true) {
 			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
 				continue
 			}
@@ -291,12 +290,12 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 		}
 		return nil
 	}
-	for _, row := range e.n.host.Sessions(ctx) {
+	for _, row := range e.n.sessions.Sessions(ctx, true) {
 		if row.SessionID != id || row.Starting || row.Archived || row.StartError != "" {
 			continue
 		}
 		if host.ParsePane(row.PaneID).Kind == host.Orca {
-			cwd, live := e.n.host.AgentCwd(ctx, id, row.PaneID)
+			cwd, live := e.n.sessions.AgentCwd(ctx, id, row.PaneID)
 			if !live {
 				continue
 			}
@@ -342,7 +341,7 @@ func (e *Executor) launchStopped(ctx context.Context, releasing bool) bool {
 	if id == "" {
 		return false
 	}
-	return e.n.host.LaunchStopped(ctx, e.journal.Plan.RootPath, id, confirmedStarted, releasing && l.TaskDispatch)
+	return e.n.LaunchStopped(ctx, e.journal.Plan.RootPath, id, confirmedStarted, releasing && l.TaskDispatch)
 }
 
 func rpcCode(err error) string {

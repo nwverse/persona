@@ -79,13 +79,15 @@ type Message struct {
 	MeshHubs      int        `json:"mesh_hubs,omitempty"`
 	PingMS        int        `json:"ping_ms,omitempty"` // Omitted heartbeat fields retain the local defaults
 	PingTimeoutMS int        `json:"ping_timeout_ms,omitempty"`
-	Pending       bool       `json:"pending,omitempty"`      // cleared when the hub confirms this computer
-	MachineName   string     `json:"machine_name,omitempty"` // Endpoints and rename responses supply the display name. A rename request may clear it
-	Code          string     `json:"code,omitempty"`         // renamed: why the hub did not take the name, as a code (RenameCode*)
-	Online        bool       `json:"online,omitempty"`       // node (hub → persona-link): whether the hub got through to the resident node
-	ID            string     `json:"id,omitempty"`           // correlates stream opens and renames with their replies
-	Error         string     `json:"error,omitempty"`        // open_failed, node, renamed: why not
-	Active        bool       `json:"active,omitempty"`       // Presence TTL is the remaining validity of an active report in milliseconds
+	Pending       bool       `json:"pending,omitempty"`        // cleared when the hub confirms this computer
+	MachineName   string     `json:"machine_name,omitempty"`   // Endpoints and rename responses supply the display name. A rename request may clear it
+	Code          string     `json:"code,omitempty"`           // renamed: why the hub did not take the name, as a code (RenameCode*)
+	Online        bool       `json:"online,omitempty"`         // node (hub → persona-link): whether the hub got through to the resident node
+	ID            string     `json:"id,omitempty"`             // correlates stream opens and renames with their replies
+	Error         string     `json:"error,omitempty"`          // open_failed, node, renamed: why not
+	Retryable     bool       `json:"retryable,omitempty"`      // open_failed: a transient stream handshake failure the manager may retry
+	RetryAfterMS  int64      `json:"retry_after_ms,omitempty"` // open_failed: server-requested delay before retrying
+	Active        bool       `json:"active,omitempty"`         // Presence TTL is the remaining validity of an active report in milliseconds
 	Notifies      bool       `json:"notifies,omitempty"`
 	TTLMS         int64      `json:"ttl_ms,omitempty"`
 	InteractionID string     `json:"interaction_id,omitempty"` // The app acknowledges delivery using the advertised interaction ID

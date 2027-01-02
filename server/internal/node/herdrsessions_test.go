@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -24,7 +26,7 @@ func testHerdrNode(dir string) *Node {
 		home:   dir,
 		logger: log.New(io.Discard, "", 0),
 		panes:  panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		hooks:  newHookTurns(),
+		flow:   hooks.NewState(hooks.NewTurns(canBypassHook)),
 		state:  newRecords(),
 	}
 }
@@ -85,7 +87,7 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 
 	// Reload on a fresh node preserves both blocked session names and remembered session IDs.
 	again := testHerdrNode(dir)
-	again.loadBlockedHerdrSessions()
+	again.namedSessions.At(again.dir, again.logger).Load()
 	if !again.herdrSessionBlocked("agent") || !again.herdrSessionIDBlocked(sid) {
 		t.Fatal("reloaded node lost blocked herdr sessions or session IDs")
 	}
@@ -106,13 +108,13 @@ func TestBlockedHerdrSessionSkipsHooksAndOutsideClaudes(t *testing.T) {
 
 	// Hook from @agent:w1:p1 returns nil (passthrough) and remembers the session ID.
 	sid := "0e000000-0000-4000-8000-0000000000dd"
-	in, _ := json.Marshal(hookInput{
+	in, _ := json.Marshal(hookwire.Input{
 		HookEventName: "PermissionRequest",
 		SessionID:     wireids.SessionID(sid),
 		Cwd:           "/work/repo",
 		ToolName:      "Bash",
 	})
-	out, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "@agent:w1:p1", Input: in})
+	out, err := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "@agent:w1:p1", Input: in}, nil, nil)
 	if err != nil || out != nil {
 		t.Fatalf("blocked hook = %v, %v, want nil, nil", out, err)
 	}

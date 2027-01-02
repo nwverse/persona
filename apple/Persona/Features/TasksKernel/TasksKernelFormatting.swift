@@ -89,6 +89,34 @@ nonisolated enum TasksKernelRouting {
     static func effectiveCoreViewMode(_ requested: CoreTasksViewMode, workspaceAvailable: Bool) -> CoreTasksViewMode {
         workspaceAvailable ? requested : .list
     }
+
+    /// Whether `TasksKernelPlacePage` disappearing is caused by pushing a detail view onto the enclosing
+    /// `NavigationStack` rather than truly leaving the Tasks page (P9, P11).
+    ///
+    /// Side-by-side `DuoMasterDetail` is active only when `horizontalSizeClass == .regular`, `isSideBySideSplit` is
+    /// true (`width >= minSplitWidth`), and Core Tasks is not in full-width Board mode. In every other posture
+    /// (compact iPhone, folded Duo outer screen, unfolded Duo landscape/portrait beside an expanded sidebar, narrow
+    /// iPad Split View, or regular-width Board mode), opening a detail pushes onto the `NavigationStack`, so tearing
+    /// down `TasksKernelSession` on `onDisappear` would clear both the pushed detail and the cached task list.
+    static func keepsSessionOnDisappear(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        isSideBySideSplit: Bool,
+        effectiveSurface: TasksKernelSurface,
+        effectiveCoreMode: CoreTasksViewMode,
+        hasPushedCoreTask: Bool,
+        hasPushedPersonalTodo: Bool,
+        hasNestedStackPush: Bool = false
+    ) -> Bool {
+        if hasNestedStackPush { return true }
+        switch effectiveSurface {
+        case .core:
+            let sideBySide = horizontalSizeClass == .regular && effectiveCoreMode != .board && isSideBySideSplit
+            return !sideBySide && hasPushedCoreTask
+        case .personal:
+            let sideBySide = horizontalSizeClass == .regular && isSideBySideSplit
+            return !sideBySide && hasPushedPersonalTodo
+        }
+    }
 }
 
 /// View mode for Core Tasks when Task Workspace is available on the active manager.

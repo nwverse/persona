@@ -39,7 +39,7 @@ func (n *Node) probeRecoveryModel(ctx context.Context, launcher, model string) b
 		return false
 	}
 	if list, err := assistantRecoveryModels(ctx, n, launcher); err == nil {
-		model = nodeassistant.W122ResolvedModel(list, model)
+		model = nodeassistant.ResolvedModel(list, model)
 	}
 	return nodeassistant.ProbeGateway(ctx, base, key, model, headers)
 }
@@ -61,7 +61,7 @@ func (n *Node) launcherGateway(ctx context.Context, launcher string) (base, key,
 	if s, err := launchers.ReadSettings(filepath.Join(dir, "settings.json"), n.home, n.home); err == nil {
 		user = assistantrecovery.SettingsEnv(s)
 	}
-	return nodeassistant.W122GatewayEnv(p.Env, flag, user)
+	return nodeassistant.GatewayEnv(p.Env, flag, user)
 }
 
 // The transcript cache and launcher command both belong to the connection.

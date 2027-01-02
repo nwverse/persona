@@ -43,7 +43,7 @@ func TestFrontWaitSaysWhatItWaitsForWithoutFlooding(t *testing.T) {
 			l.try("studio", "native_idle_proof_missing")
 			<-time.After(30 * time.Second)
 		}
-		if len(l.lines) != 3 || !strings.Contains(l.lines[0], "computer <studio> does not confirm that it is idle: native_idle_proof_missing") {
+		if len(l.lines) != 3 || !strings.Contains(l.lines[0], "computer <studio>, which does not confirm that it is idle: native_idle_proof_missing") {
 			t.Fatalf("three hours for one reason: %q", l.lines)
 		}
 		l.try("laptop", "device_offline")
@@ -154,17 +154,26 @@ func TestResumedWaitNamesTheComputer(t *testing.T) {
 	})
 }
 
-type fakeSlot struct{ idle, release func() error }
+type fakeSlot struct {
+	idle, release func() error
+	refresh       func(reserve bool) error
+}
 
-func (s *fakeSlot) SetIdle(f func() error)         { s.idle = f }
-func (s *fakeSlot) SetReleaseCheck(f func() error) { s.release = f }
+func (s *fakeSlot) SetIdle(f func() error)                     { s.idle = f }
+func (s *fakeSlot) SetReleaseCheck(f func() error)             { s.release = f }
+func (s *fakeSlot) SetRefreshCheck(f func(reserve bool) error) { s.refresh = f }
 
-func TestWatchSlotRemembersBothChecks(t *testing.T) {
-	for _, which := range []string{"idle", "release"} {
+func TestWatchSlotRemembersItsChecks(t *testing.T) {
+	for _, which := range []string{"idle", "release", "refresh"} {
 		l, slot := newFrontLog(), &fakeSlot{}
-		fail := func(reason string) func() error { return func() error { return IdleRefusal("studio", reason) } }
-		l.WatchSlot(slot, fail("idle"), fail("release"))
-		err := map[string]func() error{"idle": slot.idle, "release": slot.release}[which]()
+		l.WatchSlot(slot, func(reserve bool) error {
+			if reserve {
+				return IdleRefusal("studio", "release")
+			}
+			return IdleRefusal("studio", "idle")
+		}, func(reserve bool) error { return IdleRefusal("studio", "refresh") })
+		err := map[string]func() error{"idle": slot.idle, "release": slot.release,
+			"refresh": func() error { return slot.refresh(true) }}[which]()
 		l.refused(fmt.Errorf("%w: %s", hubedge.ErrBusy, err))
 		if v := l.View(); v.MachineID != "studio" || v.Reason != which {
 			t.Errorf("%s: %+v", which, v)
@@ -183,12 +192,19 @@ func TestHandoverSaysWhatRefused(t *testing.T) {
 		"a check without one": {errors.New("closed"), busy, nil},
 		"it switched":         {refusal, nil, nil},
 	} {
-		got, err := w.Handover(func() error {
+		until := time.Now().Add(time.Minute)
+		got, err := w.Handover(until, func() error {
+			if w.Deadline() != until {
+				t.Error("slot did not see the update deadline")
+			}
 			if tc.answer != nil {
 				_ = w.Watch(func() error { return tc.answer })()
 			}
 			return tc.err
 		})
+		if !w.Deadline().IsZero() {
+			t.Error("update deadline leaked into a later refresh")
+		}
 		if err != tc.err || got != tc.want {
 			t.Errorf("%s: %v, %v", name, got, err)
 		}
@@ -244,7 +260,7 @@ func TestDoctorSaysWhatTheFrontProcessWaitsFor(t *testing.T) {
 		want   []string
 	}{
 		"a computer": {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_rpc_failed"`),
-			[]string{"Front process", "after waiting 2h 5m. It now waits for Studio", "Not responding to the idle check"}},
+			[]string{"Front process", "after waiting 2h 5m. Replacing it now could interrupt sessions on Studio", "Not responding to the idle check"}},
 		"no name":              {200, wait(`"machine_id":"m1","reason":"device_offline"`), []string{"m1", "Offline or reconnecting"}},
 		"work":                 {200, wait(`"machine_id":"m1","machine":"Studio","reason":"conversation_turn"`), []string{"Work in progress"}},
 		"an old Persona":       {200, wait(`"machine_id":"m1","machine":"Studio","reason":"native_idle_unsupported"`), []string{"Studio", "too old"}},

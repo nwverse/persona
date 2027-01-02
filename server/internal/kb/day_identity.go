@@ -61,7 +61,7 @@ func (e *Engine) DayWithIdentity(chatID, day string) (msgs []DayMessage, prev, n
 	}
 	var c Chat
 	var ok bool
-	if ok, err = readJSON(s.entityPath(KindChat, chatID), &c); err != nil {
+	if ok, err = s.readCodecJSON(s.entityPath(KindChat, chatID), &c); err != nil {
 		return
 	}
 	if !ok {

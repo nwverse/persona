@@ -7,7 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 )
 
@@ -17,13 +18,13 @@ import (
 // and only when the other side says the message is gone, recalled_at. Who may ask, and whether the user is asked first
 // (a card, their own device), is the caller's: it passes how the user agreed.
 
-// recallStore reads one row of the ledger and marks it recalled (db.SentAsUserByID…).
+// recallStore reads one row of the ledger and marks it recalled (sentstore.Store).
 type recallStore interface {
-	SentAsUserByID(ctx context.Context, id int64) (db.SentAsUser, bool, error)
+	SentAsUserByID(ctx context.Context, id int64) (connectorwire.SentAsUser, bool, error)
 	MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time) (bool, error)
 }
 
-var _ recallStore = (*db.DB)(nil)
+var _ recallStore = (*sentstore.Store)(nil)
 
 const (
 	sentRecallHours = 24             // how long after a send it can be taken back unless manager.json sent_recall_hours says otherwise
@@ -59,7 +60,7 @@ func recallErr(code, why string) *RecallError { return &RecallError{Code: code, 
 
 // RecallConfirm is how the caller made sure the user agrees to take this message back: it runs once every check has
 // passed and before the connector is asked, and an error from it stops the recall and is returned as it is.
-type RecallConfirm func(ctx context.Context, row db.SentAsUser) error
+type RecallConfirm func(ctx context.Context, row connectorwire.SentAsUser) error
 
 // recallWindow is how long after a send it can be taken back (sent_recall_hours: 24 hours when omitted or 0, no limit
 // below 0); the connector's own limit (CanRecall) counts as well, the stricter of the two.
@@ -77,7 +78,7 @@ func (h *Manager) recallWindow() (limit time.Duration, limited bool) {
 // recallCheck says why row's message cannot be taken back at now, nil and the connector that would do it when it can.
 // It is everything but whether the other side agrees, and answers from memory, so a page of the ledger can say which of
 // its rows offer a recall with the same answer RecallSent acts on.
-func (h *Manager) recallCheck(ctx context.Context, row db.SentAsUser, now time.Time) (connector.Recaller, *RecallError) {
+func (h *Manager) recallCheck(ctx context.Context, row connectorwire.SentAsUser, now time.Time) (connector.Recaller, *RecallError) {
 	if row.RecalledAt != nil {
 		return nil, recallErr(RecallAlreadyRecalled, "this message was taken back already")
 	}
@@ -125,20 +126,20 @@ func (h *Manager) recallCheck(ctx context.Context, row db.SentAsUser, now time.T
 // The age is judged when the request comes, not after confirm (a card can wait). The mark is written even when the
 // request has gone away meanwhile, as the message is gone; two recalls of one row at once both reach the connector
 // (which allows repeats) but only the first marks it, the other gets RecallAlreadyRecalled.
-func (h *Manager) RecallSent(ctx context.Context, id int64, confirm RecallConfirm) (db.SentAsUser, error) {
+func (h *Manager) RecallSent(ctx context.Context, id int64, confirm RecallConfirm) (connectorwire.SentAsUser, error) {
 	if confirm == nil {
-		return db.SentAsUser{}, errors.New("a recall needs the caller to say how the user agreed")
+		return connectorwire.SentAsUser{}, errors.New("a recall needs the caller to say how the user agreed")
 	}
-	st, _ := h.store.(recallStore)
+	st, _ := h.sentLedgerStore().(recallStore)
 	if st == nil {
-		return db.SentAsUser{}, recallErr(RecallNoDatabase, "no database: there is no ledger")
+		return connectorwire.SentAsUser{}, recallErr(RecallNoDatabase, "no database: there is no ledger")
 	}
 	row, found, err := st.SentAsUserByID(ctx, id)
 	switch {
 	case err != nil:
-		return db.SentAsUser{}, err
+		return connectorwire.SentAsUser{}, err
 	case !found:
-		return db.SentAsUser{}, recallErr(RecallNotFound, "no such row in the ledger")
+		return connectorwire.SentAsUser{}, recallErr(RecallNotFound, "no such row in the ledger")
 	}
 	rc, rerr := h.recallCheck(ctx, row, sentLedgerNow())
 	if rerr != nil {

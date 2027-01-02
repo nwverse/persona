@@ -32,16 +32,16 @@ func TestAssistantDirectoriesAreTheMachinesManagers(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	})
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	info := proto.NodeInfo{Home: "/home/me"}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}, Info: info})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}, Info: info})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
-	ma, mb := h.localMachine("ma"), h.localMachine("mb")
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
+	ma, mb := h.reg().MachineByID("ma"), h.reg().MachineByID("mb")
 	// Each machine's manager's directory on it.
-	cwdA, cwdB := ma.assistantCwdOf(h.machineOwner("ma")), mb.assistantCwdOf(h.machineOwner("mb"))
+	cwdA, cwdB := ma.assistantCwdOf(h.reg().MachineOwner("ma")), mb.assistantCwdOf(h.reg().MachineOwner("mb"))
 	if cwdA != "/home/me/.persona/assistant" || cwdB != "/home/me/.persona/assistant-m-0b0b0b" {
 		t.Fatalf("directories: %q %q", cwdA, cwdB)
 	}
@@ -152,12 +152,12 @@ func TestAnExtensionsTokenOnlyOnItsManagersThings(t *testing.T) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer("a", false))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("b", true))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3"}}})
 	for _, f := range []struct {
 		g  *guardManager
@@ -245,13 +245,13 @@ func TestHealthUploadsWithTwoManagers(t *testing.T) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, node)
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", node)
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	info := proto.NodeInfo{Home: "/home/me", Version: "v1", Protocol: nodeproto.Version, Capabilities: nodeproto.Announced}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}, Info: info})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}, Info: info})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	post := func(mid string) {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/machines/"+mid+"/files?name=report.pdf&dest=health", strings.NewReader("pdf"))

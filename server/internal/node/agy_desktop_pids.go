@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,12 +24,8 @@ func (n *Node) agyDesktopHostPIDs() []int {
 	return agyDesktopHubPIDsOf(n.home)
 }
 
-func agyDesktopFileOwnedByCurrentUser(info os.FileInfo) bool {
-	return agy.DesktopFileOwnedByCurrentUser(info)
-}
-
 func readAgyDesktopHubPIDs(home string) []int {
-	return agy.ReadDesktopHubPIDs(home, agyDesktopHubAlive)
+	return agy.ReadDesktopHubPIDs(home, companions.DesktopHubAlive)
 }
 
 // boundQuietAgyAssistantsIn drops from rows the Antigravity assistant conversations that are quiet (a compaction in
@@ -38,7 +35,7 @@ func readAgyDesktopHubPIDs(home string) []int {
 func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
 	kept := n.listPolicy.KeepSnapshot()
 	return agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
-		return !kept[s.SessionID] && n.runtimes.activeCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
+		return !kept[s.SessionID] && n.runtimes.ActiveCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
 	}, n.agySwarmWorks)
 }
 

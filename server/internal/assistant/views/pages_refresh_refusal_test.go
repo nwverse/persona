@@ -71,7 +71,7 @@ func refusalKey(t *testing.T, err error) string {
 func TestPageRefreshNothingToUpdate(t *testing.T) {
 	_, host, database := pagesTestService(t)
 	page := keptRoutinePage(t, database, nothingToUpdateView, "")
-	service := New(slotHost{host, page.ID})
+	service := (slotHost{host, page.ID}).newComponent()
 	defer service.cancelPageRefresh(page.ID)
 
 	v := mustPage(t, service, page.ID, wire.UIRequest{}).View
@@ -114,7 +114,7 @@ func TestPageRefreshKeylessPage(t *testing.T) {
 	if err != nil || len(slots.Items) != 2 || !slices.Equal(kinds, []string{"stat_grid", "chart"}) || slots.Items[keys[0]] != "stat_grid" || slots.Items[keys[1]] != "chart" {
 		t.Fatalf("Keep granted %s: %+v, %v", grants[0].Slots, slots, err)
 	}
-	service := New(slotHost{host, page.ID})
+	service := (slotHost{host, page.ID}).newComponent()
 	defer service.cancelPageRefresh(page.ID)
 	v := mustPage(t, service, page.ID, wire.UIRequest{}).View
 	if b := pageItem(v, "persona.refresh"); b.Type != wire.ComponentButton || pageItem(v, "persona.refresh_note").Type != "" {
@@ -130,7 +130,7 @@ func TestPageRefreshNotAllowed(t *testing.T) {
 	if _, err := database.RevokeAssistantPageData(context.Background(), page.ID, db.AssistantPageGrantRoutine, "routine"); err != nil {
 		t.Fatal(err)
 	}
-	service := New(slotHost{host, page.ID})
+	service := (slotHost{host, page.ID}).newComponent()
 	defer service.cancelPageRefresh(page.ID)
 
 	v := mustPage(t, service, page.ID, wire.UIRequest{}).View

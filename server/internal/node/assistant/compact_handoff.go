@@ -1,11 +1,13 @@
 package assistant
 
 import (
+	"context"
 	"os"
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -23,7 +25,7 @@ const compactGoneMessage = "\u8fd9\u4e2a\u5bf9\u8bdd\u7684\u8bb0\u5f55\u5df2\u7e
 // compaction summary and the messages after it, the newest last. Without the
 // recent messages of its background rounds when skipBackground
 // (assistant.main_handoff_skips_background).
-func FileHandoff(d CompactSource, id, path string, skipBackground bool) (sessionassistant.Handoff, error) {
+func FileHandoff(d CompactSource, id, path string, skipBackground, summaryOnly bool) (sessionassistant.Handoff, error) {
 	if path == "" {
 		return sessionassistant.Handoff{}, Refusal("gone", compactGoneMessage, "")
 	}
@@ -33,39 +35,57 @@ func FileHandoff(d CompactSource, id, path string, skipBackground bool) (session
 	}
 	summary, at := compaction.LastSummary(r)
 	_ = r.Close()
+	handoff := sessionassistant.Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes)}
+	if summaryOnly {
+		return handoff, nil
+	}
 	f, err := d.Transcript(id)
 	if err != nil {
 		return sessionassistant.Handoff{}, err
 	}
 	_ = d.Refresh(id, f)
 	page, _, _ := f.Page(0, HandoffPageLimit)
-	return sessionassistant.Handoff{
-		Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes),
-		Recent:  sessionassistant.RecentTurns(page, at, skipBackground),
-	}, nil
+	handoff.Recent = sessionassistant.RecentTurns(page, at, skipBackground)
+	return handoff, nil
+}
+
+func ReadHandoffItems(ctx context.Context, peer *rpc.Peer, id string, summaryOnly bool) ([]proto.Item, error) {
+	if summaryOnly {
+		return nil, nil
+	}
+	var page struct {
+		Items []proto.Item `json:"items"`
+	}
+	args := struct {
+		SessionID string `json:"session_id"`
+		Limit     int    `json:"limit"`
+	}{id, HandoffPageLimit}
+	err := peer.Call(ctx, "session.items", args, &page)
+	return page.Items, err
 }
 
 // RuntimeHandoff keeps the items after the latest local checkpoint.
-func RuntimeHandoff(items []proto.Item, h CompactHistory, skipBackground bool) sessionassistant.Handoff {
-	var summary string
-	var after int
+func RuntimeHandoff(items []proto.Item, h CompactHistory, skipBackground, summaryOnly bool) sessionassistant.Handoff {
+	var handoff sessionassistant.Handoff
 	if h != nil {
-		summary = textfmt.ClipHandoffSummaryBytes(h.CheckpointSummary(), textfmt.HandoffSummaryMaxBytes)
-		if summary != "" {
-			after = h.CheckpointSeq()
-			if h.CheckpointSeqLatest() {
-				for _, it := range items {
-					if it.Compact != nil || (it.Kind == proto.KindNotice && it.Text == transcript.CompactedNotice) {
-						after = max(after, it.Seq)
-					}
+		handoff.Summary = textfmt.ClipHandoffSummaryBytes(h.CheckpointSummary(), textfmt.HandoffSummaryMaxBytes)
+	}
+	if summaryOnly {
+		return handoff
+	}
+	var after int
+	if handoff.Summary != "" {
+		after = h.CheckpointSeq()
+		if h.CheckpointSeqLatest() {
+			for _, it := range items {
+				if it.Compact != nil || (it.Kind == proto.KindNotice && it.Text == transcript.CompactedNotice) {
+					after = max(after, it.Seq)
 				}
 			}
 		}
 	}
-	return sessionassistant.Handoff{
-		Summary: summary,
-		Recent:  sessionassistant.RecentTurns(items, after, skipBackground),
-	}
+	handoff.Recent = sessionassistant.RecentTurns(items, after, skipBackground)
+	return handoff
 }
 
 type CompactHistory interface {

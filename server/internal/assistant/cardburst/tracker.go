@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,13 +13,13 @@ import (
 const (
 	// DefaultWindow is the sliding window over which repeated similar cards are counted.
 	DefaultWindow = 5 * time.Minute
-	// DefaultCooldown is how long an open pattern circuit breaker stays tripped before resetting.
+	// DefaultCooldown is how long a burst pattern stays in its noticed/cooldown cycle before resetting.
 	DefaultCooldown = 3 * time.Minute
 	// DefaultCoalesceAt is the hit count within the window at which redundant notifications and
 	// supervisor wakes are coalesced while keeping the card visible in apps.
 	DefaultCoalesceAt = 3
-	// DefaultBreakerAt is the hit count within the window at which the fail-closed circuit breaker opens.
-	DefaultBreakerAt = 6
+	// DefaultNoticeAt is the hit count within the window at which the supervisor is notified once per cycle.
+	DefaultNoticeAt = 6
 	// DefaultMaxBuckets bounds in-memory burst state across long-running hub processes.
 	DefaultMaxBuckets = 512
 	// DefaultMaxTrackedIDs bounds per-interaction verdict entries kept for notification suppression
@@ -49,8 +47,8 @@ type bucket struct {
 type Verdict struct {
 	tracked           bool
 	coalesced         bool
-	tripped           bool
-	justTripped       bool
+	noticeOpen        bool
+	justNoticed       bool
 	scope             string
 	fingerprint       string
 	label             string
@@ -62,22 +60,26 @@ type Verdict struct {
 }
 
 // AllowNormal reports whether the card should be announced and routed without burst suppression.
-func (v Verdict) AllowNormal() bool { return !v.coalesced && !v.tripped }
+func (v Verdict) AllowNormal() bool { return !v.coalesced }
 
 // Coalesced reports whether redundant user pushes and supervisor wakes should be suppressed while
 // keeping the card visible for manual review (never auto-allowed).
-func (v Verdict) Coalesced() bool { return v.coalesced && !v.tripped }
+func (v Verdict) Coalesced() bool { return v.coalesced }
 
-// Tripped reports whether the short-window circuit breaker is open for this pattern.
-func (v Verdict) Tripped() bool { return v.tripped }
+// NoticeOpen reports whether the burst threshold cycle is open for this pattern: similar cards are merged
+// and duplicate alerts folded while the supervisor has been notified once.
+func (v Verdict) NoticeOpen() bool { return v.noticeOpen }
 
-// JustTripped reports whether this exact observation opened the circuit breaker (true at most once
-// per open window so callers emit a single summary alert instead of a storm).
-func (v Verdict) JustTripped() bool { return v.justTripped }
+// JustNoticed reports whether this exact observation crossed the notice threshold (true at most once per
+// cycle), so callers relay the supervisor notification a single time instead of for every duplicate.
+func (v Verdict) JustNoticed() bool { return v.justNoticed }
 
 // SuppressNotification reports whether individual phone pushes, channel alerts, and repeated
 // supervisor wakes should be suppressed for this card.
-func (v Verdict) SuppressNotification() bool { return v.coalesced || v.tripped }
+func (v Verdict) SuppressNotification() bool { return v.coalesced }
+
+// CooldownRemaining is how long the notice cycle stays open.
+func (v Verdict) CooldownRemaining() time.Duration { return v.cooldownRemaining }
 
 // Scope is the canonical task or session scope key.
 func (v Verdict) Scope() string { return v.scope }
@@ -94,11 +96,8 @@ func (v Verdict) Sample() string { return v.sample }
 // Count is the total number of matching requests seen in the current burst or open breaker cycle.
 func (v Verdict) Count() int { return v.count }
 
-// Suppressed is how many matching requests have been coalesced or breaker-denied in this cycle.
+// Suppressed is how many matching requests have been coalesced (duplicate pushes/relays folded) in this cycle.
 func (v Verdict) Suppressed() int { return v.suppressed }
-
-// CooldownRemaining is the time remaining before an open breaker resets automatically.
-func (v Verdict) CooldownRemaining() time.Duration { return v.cooldownRemaining }
 
 // CoalesceNote returns a concise suffix describing the coalesced burst for display on the card.
 func (v Verdict) CoalesceNote() string {
@@ -106,51 +105,6 @@ func (v Verdict) CoalesceNote() string {
 		return ""
 	}
 	return fmt.Sprintf("[similar request repeated %dx within %s; duplicate alerts coalesced]", v.count, formatShortDuration(v.window))
-}
-
-// DenialMessage builds a clear fail-closed refusal message explaining why the breaker denied the call.
-func (v Verdict) DenialMessage() string {
-	cd := v.cooldownRemaining.Round(time.Second)
-	if cd < time.Second {
-		cd = time.Second
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Burst circuit breaker active: %s repeated %d times within %s", v.label, v.count, formatShortDuration(v.window))
-	if v.sample != "" {
-		fmt.Fprintf(&b, " (latest: %s)", v.sample)
-	}
-	fmt.Fprintf(&b, ". Denied fail-closed without auto-approving to prevent an approval card storm; stop retrying this pattern and wait for user or supervisor review (resets after approval or in %s).", formatShortDuration(cd))
-	return b.String()
-}
-
-// FailClosedResolution returns a strict fail-closed denial resolution when the breaker is open for an
-// interaction kind that supports deterministic refusal (permissions and plans). It never returns an
-// Allow=true or Approve=true resolution. A shared Codex's card stays for its owner, without another alert: its node passes on
-// nobody else's answer, and that Codex waits with its next request until this one is answered.
-func (v Verdict) FailClosedResolution(ix proto.Interaction) (proto.Resolution, bool) {
-	if !v.tripped || cardpolicy.CodexObserverCard(ix) {
-		return proto.Resolution{}, false
-	}
-	switch ix.Kind {
-	case proto.IxPermission:
-		allow := false
-		return proto.Resolution{
-			Allow:      &allow,
-			Message:    v.DenialMessage(),
-			AnsweredBy: proto.AnsweredByAssistant,
-			Reason:     "card_burst_circuit_breaker",
-		}, true
-	case proto.IxPlan:
-		approve := false
-		return proto.Resolution{
-			Approve:    &approve,
-			Feedback:   v.DenialMessage(),
-			AnsweredBy: proto.AnsweredByAssistant,
-			Reason:     "card_burst_circuit_breaker",
-		}, true
-	default:
-		return proto.Resolution{}, false
-	}
 }
 
 func formatShortDuration(d time.Duration) string {
@@ -177,14 +131,14 @@ type trackedID struct {
 	seenAt  time.Time
 }
 
-// Tracker maintains bounded in-memory sliding-window burst counts and short-window fail-closed
-// circuit breakers per (scope, normalized pattern). It is safe for concurrent use.
+// Tracker maintains bounded in-memory sliding-window burst counts and short-window coalescing/notice
+// cooldowns per (scope, normalized pattern). It never denies a card. It is safe for concurrent use.
 type Tracker struct {
 	mu            sync.Mutex
 	window        time.Duration
 	cooldown      time.Duration
 	coalesceAt    int
-	breakerAt     int
+	noticeAt      int
 	maxBuckets    int
 	maxTrackedIDs int
 	now           func() time.Time
@@ -194,12 +148,12 @@ type Tracker struct {
 
 // New creates a Tracker with default burst thresholds and wall-clock time.
 func New() *Tracker {
-	return NewWith(DefaultWindow, DefaultCooldown, DefaultCoalesceAt, DefaultBreakerAt, time.Now)
+	return NewWith(DefaultWindow, DefaultCooldown, DefaultCoalesceAt, DefaultNoticeAt, time.Now)
 }
 
 // NewWith creates a Tracker with explicit thresholds and clock (intended for tests or custom tuning).
-// Non-positive values fall back to safe defaults; breakerAt is always kept >= coalesceAt.
-func NewWith(window, cooldown time.Duration, coalesceAt, breakerAt int, now func() time.Time) *Tracker {
+// Non-positive values fall back to safe defaults; noticeAt is always kept >= coalesceAt.
+func NewWith(window, cooldown time.Duration, coalesceAt, noticeAt int, now func() time.Time) *Tracker {
 	if window <= 0 {
 		window = DefaultWindow
 	}
@@ -209,8 +163,8 @@ func NewWith(window, cooldown time.Duration, coalesceAt, breakerAt int, now func
 	if coalesceAt <= 1 {
 		coalesceAt = DefaultCoalesceAt
 	}
-	if breakerAt <= coalesceAt {
-		breakerAt = max(DefaultBreakerAt, coalesceAt+1)
+	if noticeAt <= coalesceAt {
+		noticeAt = max(DefaultNoticeAt, coalesceAt+1)
 	}
 	if now == nil {
 		now = time.Now
@@ -219,7 +173,7 @@ func NewWith(window, cooldown time.Duration, coalesceAt, breakerAt int, now func
 		window:        window,
 		cooldown:      cooldown,
 		coalesceAt:    coalesceAt,
-		breakerAt:     breakerAt,
+		noticeAt:      noticeAt,
 		maxBuckets:    DefaultMaxBuckets,
 		maxTrackedIDs: DefaultMaxTrackedIDs,
 		now:           now,
@@ -228,15 +182,7 @@ func NewWith(window, cooldown time.Duration, coalesceAt, breakerAt int, now func
 	}
 }
 
-// ownerDecides reports whether ix is a permission or plan card only the owner may allow (ownercard.Approval: it
-// sends, replies or comments in their name, spends money, deletes, is an owner action or asks for a form or a
-// secret). The breaker never refuses such a card on the owner's behalf; past the breaker threshold it stays
-// coalesced, shown with its repeat note while duplicate alerts are folded (#23403).
-func ownerDecides(ix proto.Interaction) bool {
-	return (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) && ownercard.Approval(ix) != ""
-}
-
-// Observe records a newly arriving interaction in scope and returns its coalescing/breaker verdict.
+// Observe records a newly arriving interaction in scope and returns its coalescing/notice verdict.
 // Observing the exact same interaction ID a second time is idempotent and returns its stored verdict
 // without double-counting (so resumable reconnects and multi-stage announce hooks never inflate counts).
 func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
@@ -244,7 +190,6 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		return Verdict{}
 	}
 	fp, label, sample := Pattern(ix)
-	owner := ownerDecides(ix)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ensureMapsLocked()
@@ -268,7 +213,7 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 	b.latestSample = sample
 	b.lastSeen = now
 
-	// If a previous breaker cooldown expired, reset cleanly before counting this fresh request.
+	// A previous notice cycle expired: reset its counts before counting this fresh request.
 	if !b.openUntil.IsZero() && !now.Before(b.openUntil) {
 		b.openUntil = time.Time{}
 		b.hits = nil
@@ -279,15 +224,14 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		b.openUntil = now.Add(t.cooldown)
 	}
 
-	// Breaker is already open: fail-closed immediately without extending cooldown indefinitely. A card only the owner
-	// may decide is never refused on their behalf: it is counted below and stays coalesced.
-	if !owner && !b.openUntil.IsZero() && now.Before(b.openUntil) {
+	// Notice cycle already open: the card is still displayed and merged; no second supervisor wake.
+	if !b.openUntil.IsZero() && now.Before(b.openUntil) {
 		b.totalInCycle++
 		b.suppressed++
 		v := Verdict{
 			tracked:           true,
-			tripped:           true,
-			justTripped:       false,
+			coalesced:         true,
+			noticeOpen:        true,
 			scope:             scope,
 			fingerprint:       fp,
 			label:             b.label,
@@ -317,40 +261,27 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		b.totalInCycle = len(b.hits)
 	}
 
-	if !owner && len(b.hits) >= t.breakerAt {
+	coalesced := len(b.hits) >= t.coalesceAt
+	crossed := len(b.hits) >= t.noticeAt
+	if crossed {
 		b.openUntil = now.Add(t.cooldown)
 		b.suppressed++
-		v := Verdict{
-			tracked:           true,
-			tripped:           true,
-			justTripped:       true,
-			scope:             scope,
-			fingerprint:       fp,
-			label:             b.label,
-			sample:            b.latestSample,
-			count:             b.totalInCycle,
-			suppressed:        b.suppressed,
-			window:            t.window,
-			cooldownRemaining: t.cooldown,
-		}
-		t.recordIDLocked(ix.ID, key, v, now)
-		return v
-	}
-
-	coalesced := len(b.hits) >= t.coalesceAt
-	if coalesced {
+	} else if coalesced {
 		b.suppressed++
 	}
 	v := Verdict{
-		tracked:     true,
-		coalesced:   coalesced,
-		scope:       scope,
-		fingerprint: fp,
-		label:       b.label,
-		sample:      b.latestSample,
-		count:       b.totalInCycle,
-		suppressed:  b.suppressed,
-		window:      t.window,
+		tracked:           true,
+		coalesced:         coalesced || crossed,
+		noticeOpen:        crossed,
+		justNoticed:       crossed,
+		scope:             scope,
+		fingerprint:       fp,
+		label:             b.label,
+		sample:            b.latestSample,
+		count:             b.totalInCycle,
+		suppressed:        b.suppressed,
+		window:            t.window,
+		cooldownRemaining: t.cooldown,
 	}
 	t.recordIDLocked(ix.ID, key, v, now)
 	return v
@@ -372,21 +303,29 @@ func (t *Tracker) ShouldSuppressNotification(ixID string) (Verdict, bool) {
 }
 
 // ShouldSuppressNonOwnerRelay reports whether a non-owner internal reviewer relay should be
-// suppressed for ixID. A tripped circuit breaker always suppresses duplicate wakes. A coalesced
+// suppressed for ixID. The noticed/cooldown cycle suppresses duplicate wakes. A coalesced
 // verdict suppresses wakes only when the internal route can still fall back before expiry; routes
 // held through expiry (such as unattended Inbox or scheduled permissions with standaloneUntil ==
 // ExpiresAt) have no owner-fallback release path, so skipping their reviewer relay would deadlock
 // the caller until expiry or timeout.
 func (t *Tracker) ShouldSuppressNonOwnerRelay(ixID string, heldThroughExpiry bool) (Verdict, bool) {
 	v, suppressed := t.ShouldSuppressNotification(ixID)
-	if !suppressed || (heldThroughExpiry && !v.Tripped()) {
+	if !suppressed {
+		return Verdict{}, false
+	}
+	// The threshold card itself is routed to the supervisor once even though owner pushes fold.
+	if v.JustNoticed() {
+		return Verdict{}, false
+	}
+	// Routes held through expiry have no owner-fallback release path; folding their relay could deadlock.
+	if heldThroughExpiry {
 		return Verdict{}, false
 	}
 	return v, true
 }
 
 // OnResolved updates burst state when ix resolves with resolution r and status.
-// Positive resolutions (approved/answered) cleanly reset the pattern's burst window and breaker.
+// Positive resolutions (approved/answered) cleanly reset the pattern's burst window and cooldown.
 // Denials, dismissals, cancellations, and expirations clear only the interaction-ID mapping while
 // preserving burst history so repeated retries of denied commands still coalesce and trip.
 func (t *Tracker) OnResolved(scope string, ix proto.Interaction, r proto.Resolution, status string) bool {
@@ -450,7 +389,7 @@ func (t *Tracker) ResetPattern(scope string, ix proto.Interaction) {
 	t.deleteBucketIDsLocked(key)
 }
 
-// ResetScope clears all burst buckets and open breakers for a scope (for example when a task closes).
+// ResetScope clears all burst buckets and cooldown cycles for a scope (for example when a task closes).
 func (t *Tracker) ResetScope(scope string) {
 	if t == nil || strings.TrimSpace(scope) == "" {
 		return
@@ -485,8 +424,8 @@ func (t *Tracker) ensureMapsLocked() {
 	if t.coalesceAt <= 1 {
 		t.coalesceAt = DefaultCoalesceAt
 	}
-	if t.breakerAt <= t.coalesceAt {
-		t.breakerAt = max(DefaultBreakerAt, t.coalesceAt+1)
+	if t.noticeAt <= t.coalesceAt {
+		t.noticeAt = max(DefaultNoticeAt, t.coalesceAt+1)
 	}
 	if t.maxBuckets <= 0 {
 		t.maxBuckets = DefaultMaxBuckets
@@ -582,7 +521,7 @@ func (t *Tracker) evictOldestIDLocked() {
 	}
 }
 
-// BreakerSnapshots returns read-only snapshots of active card-burst circuit breakers.
+// BreakerSnapshots returns read-only snapshots of active card-burst cooldown cycles (the breakerreg display).
 func (t *Tracker) BreakerSnapshots(now time.Time) []breakerreg.Snapshot {
 	if t == nil {
 		return breakerreg.SummarizeClosed("assistant.card_burst", nil, breakerreg.DefaultMaxActive)

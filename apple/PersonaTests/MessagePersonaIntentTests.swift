@@ -2,6 +2,7 @@ import AppIntents
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Message Persona (#17789): the Action button's, the control's and Shortcuts' way into the main chat with the keyboard
 /// up, with no network beyond `FakeHub`.

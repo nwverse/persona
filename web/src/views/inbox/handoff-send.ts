@@ -3,7 +3,7 @@
 // sent at once, and staying on the page. A current detail supplies the context and the manager's preset words.
 import { api, ApiError, errorText } from "../../lib/api";
 import { startConversation } from "../../lib/assistant-start";
-import { enqueueInboxTurn } from "../../lib/assistant-turn";
+import { enqueueInboxTurn, isInboxHandoffRouteAbsent } from "../../lib/assistant-turn";
 import type { DraftImage } from "../../lib/drafts";
 import { baseName, uuid } from "../../lib/format";
 import { handOffSourceKey, recallHandOff, rememberHandOff, storedAgentPath, storedConversationPath } from "../../lib/handoff-memory";
@@ -50,7 +50,8 @@ function settleJobImages(id: number, restore: boolean) {
 }
 
 /** Keep the attempt when the hub may have taken it without a reply. */
-const mayHaveGone = (e: unknown) => isTransient(e) || (e instanceof ApiError && (e.code === "assistant_in_doubt" || e.code === "assistant_offline"));
+const mayHaveGone = (e: unknown) => isTransient(e) || (e instanceof ApiError &&
+  (e.code === "assistant_in_doubt" || e.code === "assistant_offline" || e.body.delivered === "unknown"));
 
 async function validateConversation(item: InboxItem, target: Place) {
   const { choices, unavailable } = await readHandoffConversations(item, "send");
@@ -187,7 +188,7 @@ async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
     try {
       to = await (images ? handOffToMain(item, text, id, false, images) : handOffToMain(item, text, id));
     } catch (e) {
-      if (!alreadyTried && e instanceof ApiError && (e.status === 404 || e.status === 405)) {
+      if (!alreadyTried && isInboxHandoffRouteAbsent(e)) {
         // An older hub or manager: the text goes to the main conversation as a plain message, which opens, as Hand to
         // AI always did there; nothing to write back to. A failure after it opens shows there with Retry.
         attempts.delete(job.id);

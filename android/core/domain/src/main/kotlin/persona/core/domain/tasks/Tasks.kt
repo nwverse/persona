@@ -476,6 +476,8 @@ object AssistantLines {
         is ChatLine.Extra -> when (val payload = line.payload) {
             is AssistantExtra.Feed -> time(payload.item.at)
             is BackgroundRound -> payload.lines.asReversed().firstNotNullOfOrNull(::backgroundLineTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.asReversed().firstNotNullOfOrNull(::memberLineTime)
             else -> null
         }
         else -> null
@@ -503,18 +505,40 @@ object AssistantLines {
     private fun inputTime(line: ChatLine): Instant? = when (line) {
         is ChatLine.Row -> if (line.row.type == "user") line.row.start else null
         is ChatLine.UserImages -> line.images.firstOrNull()?.time
-        // A folded background round (#4314) stands where its first input is: what came before it stays before it.
-        is ChatLine.Extra -> (line.payload as? BackgroundRound)?.lines?.firstNotNullOfOrNull(::inputTime)
+        // A folded background round or unified group (#4314, #52315) stands where its first input is: what came before it stays before it.
+        is ChatLine.Extra -> when (val payload = line.payload) {
+            is BackgroundRound -> payload.lines.firstNotNullOfOrNull(::inputTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.firstNotNullOfOrNull(::memberInputTime)
+            else -> null
+        }
         else -> null
+    }
+
+    private fun memberInputTime(member: UnifiedFoldMember): Instant? = when (member) {
+        is UnifiedFoldMember.Round -> member.round.lines.firstNotNullOfOrNull(::inputTime)
+        is UnifiedFoldMember.ServerFold -> time(member.foldItem.ts)
+        is UnifiedFoldMember.Feed -> time(member.item.at)
     }
 
     private fun lineTime(line: ChatLine): Instant? = when (line) {
         is ChatLine.Row -> line.row.start
         is ChatLine.Work -> line.start
         is ChatLine.ApiError -> line.item.time
-        is ChatLine.Extra -> (line.payload as? AssistantExtra.Feed)?.item?.at?.let(::time)
-            ?: (line.payload as? BackgroundRound)?.lines?.firstNotNullOfOrNull(::lineTime)
+        is ChatLine.Extra -> when (val payload = line.payload) {
+            is AssistantExtra.Feed -> payload.item.at?.let(::time)
+            is BackgroundRound -> payload.lines.firstNotNullOfOrNull(::lineTime)
+            is UnifiedFoldMember.ServerFold -> time(payload.foldItem.ts)
+            is UnifiedBackgroundGroup -> payload.members.firstNotNullOfOrNull(::memberLineTime)
+            else -> null
+        }
         else -> null
+    }
+
+    private fun memberLineTime(member: UnifiedFoldMember): Instant? = when (member) {
+        is UnifiedFoldMember.Round -> member.round.lines.firstNotNullOfOrNull(::lineTime)
+        is UnifiedFoldMember.ServerFold -> time(member.foldItem.ts)
+        is UnifiedFoldMember.Feed -> time(member.item.at)
     }
 
     fun time(iso: String?): Instant? = parseTime(iso)

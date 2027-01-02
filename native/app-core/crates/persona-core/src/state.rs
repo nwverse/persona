@@ -69,7 +69,7 @@ pub fn project_fixture(input: &FixtureInput) -> Result<Value, String> {
 }
 
 /// A state known to every client. A future wire value decodes as `Unknown`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
     #[serde(rename = "needs_you")]
@@ -79,6 +79,7 @@ pub enum AgentState {
     Idle,
     Offline,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -305,12 +306,18 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
     if b.len() < 20 {
         return None;
     }
-    let number = |start: usize, len: usize| -> Option<i128> {
-        let bytes = b.get(start..start + len)?;
-        if !bytes.iter().all(u8::is_ascii_digit) {
-            return None;
+    // Four-digit years bound the day count and UTC seconds (including the
+    // offset) to well within i64. Only the final nanosecond result needs i128.
+    let number = |start: usize, len: usize| -> Option<i64> {
+        let mut n = 0;
+        for &byte in b.get(start..start + len)? {
+            let digit = byte.wrapping_sub(b'0');
+            if digit >= 10 {
+                return None;
+            }
+            n = n * 10 + i64::from(digit);
         }
-        Some(bytes.iter().fold(0_i128, |n, digit| n * 10 + i128::from(digit - b'0')))
+        Some(n)
     };
     if b.get(4) != Some(&b'-')
         || b.get(7) != Some(&b'-')
@@ -328,7 +335,7 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
     let second = number(17, 2)?;
     if !(1..=12).contains(&month)
         || day < 1
-        || day > i128::from(days_in_month(year, month))
+        || day > i64::from(days_in_month(year, month))
         || hour >= 24
         || minute >= 60
         || second >= 60
@@ -341,7 +348,7 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
             return None;
         }
         let precision = digits.min(9);
-        (20 + digits, number(20, precision)? * 10_i128.pow(9 - precision as u32))
+        (20 + digits, number(20, precision)? * 10_i64.pow(9 - precision as u32))
     } else {
         (19, 0)
     };
@@ -359,10 +366,10 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
         _ => return None,
     };
     let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
-    Some((local - offset) * 1_000_000_000 + fraction)
+    Some(i128::from(local - offset) * 1_000_000_000 + i128::from(fraction))
 }
 
-fn days_in_month(year: i128, month: i128) -> u8 {
+pub(crate) fn days_in_month(year: i64, month: i64) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -373,8 +380,8 @@ fn days_in_month(year: i128, month: i128) -> u8 {
 }
 
 // Howard Hinnant's proleptic-Gregorian days_from_civil, with 1970-01-01 as day zero.
-fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
-    let year = year - i128::from(month <= 2);
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
     let shifted_month = month + if month > 2 { -3 } else { 9 };
@@ -498,10 +505,14 @@ pub(crate) enum CardOwner {
 
 impl CardOwner {
     pub(crate) fn of(kind: &str, delegating: bool) -> Self {
-        match (delegating, kind) {
+        Self::from_delegation(kind == "question", delegating)
+    }
+
+    pub(crate) fn from_delegation(question: bool, delegating: bool) -> Self {
+        match (delegating, question) {
             (false, _) => Self::User,
-            (true, "question") => Self::Assistant,
-            (true, _) => Self::Supervisor,
+            (true, true) => Self::Assistant,
+            (true, false) => Self::Supervisor,
         }
     }
 }

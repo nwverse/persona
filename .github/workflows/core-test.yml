@@ -16,6 +16,7 @@ jobs:
         # Three disjoint parallel lanes (scripts/ci/core.sh --lane): host lints/tests/typegen, HarmonyOS target/NAPI/ArkTS host suite, and release FFI + C ABI smoke.
         lane: [host, harmony, release]
     env:
+      CARGO_INCREMENTAL: '0'
       PERSONA_HARMONY_HOST_CONCURRENCY: '12'
     steps:
       - uses: actions/checkout@v4
@@ -31,16 +32,17 @@ jobs:
       - name: Restore Cargo caches
         id: cargo-cache
         # Only main runs (workflow_dispatch or push) save (below); other refs restore main's entries and never write their own.
+        # Key solely on Cargo.lock + rust-toolchain.toml (plus runner OS/arch and lane) and trim workspace artifacts before saving:
+        # actions/checkout@v4 resets workspace mtimes so workspace crates rebuild anyway, while compiled third-party dependencies stay small and invariant (#52959).
         uses: actions/cache/restore@v4
         with:
           path: |
             ${{ steps.cargo-env.outputs.cargo_home }}/registry/index
             ${{ steps.cargo-env.outputs.cargo_home }}/registry/cache
             native/app-core/target
-          key: core-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('native/app-core/Cargo.lock', 'native/app-core/rust-toolchain.toml') }}-${{ hashFiles('native/app-core/crates/**') }}
+          key: core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('native/app-core/Cargo.lock', 'native/app-core/rust-toolchain.toml') }}
           restore-keys: |
-            core-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('native/app-core/Cargo.lock', 'native/app-core/rust-toolchain.toml') }}-
-            core-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-
+            core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-
       - uses: actions/setup-node@v4
         if: matrix.lane == 'harmony'
         with:
@@ -48,6 +50,9 @@ jobs:
           node-version: 24
       - name: Rust core checks
         run: scripts/ci/core.sh --lane '${{ matrix.lane }}'
+      - name: Trim Cargo target cache
+        if: success() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: python3 -I scripts/ci/trim-cargo-cache.py --workspace native/app-core --target-dir native/app-core/target
       - name: Save Cargo caches
         if: success() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
