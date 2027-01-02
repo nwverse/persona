@@ -122,10 +122,19 @@ func cardGatedWriteTool(name string) bool {
 	return false
 }
 
+// supervisorReportTool reports whether name is the built-in worker-to-supervisor status reporting tool.
+// report_to_supervisor only delivers a structured status/artifact report back to the worker's own assigned
+// supervisor (which independently verifies external state and applies its own autonomy gates); it does not
+// mutate external systems or send outbound messages, and any nested watch request still runs its own gate.
+func supervisorReportTool(name string) bool {
+	return compat.MCPToolIdentity(name) == "report_to_supervisor"
+}
+
 // LiveToolRefusal is the runtime capability and untrusted-external ceiling gate called before every dispatch branch.
 // An unregistered tool fails closed. Under untrusted external provenance every non-read capability is evaluated
 // through permissionmodel.EvaluateTool, so untrusted external content cannot silently authorize write, outward,
-// spending, credential or high-risk actions. Card-gated write tools continue to their autonomy card gate.
+// spending, credential or high-risk actions. Card-gated write tools continue to their autonomy card gate, and the
+// built-in worker status report tool (report_to_supervisor) continues to its supervisor-bound dispatch handler.
 func LiveToolRefusal(owner any, name string, caller func() TrustDecision) (proto.ToolResult, bool) {
 	cap, ok := exttools.ToolCapability(owner, name)
 	if !ok {
@@ -139,7 +148,8 @@ func LiveToolRefusal(owner any, name string, caller func() TrustDecision) (proto
 		(d.OriginTaint() == "" && d.Reason() != "external_data_turn") {
 		return proto.ToolResult{}, false
 	}
-	if cap.Descriptor.SideEffect == modelwire.SideEffectWrite && cardGatedWriteTool(name) {
+	if cap.Source == permissionmodel.ToolSourceBuiltin && cap.Descriptor.SideEffect == modelwire.SideEffectWrite &&
+		(cardGatedWriteTool(name) || supervisorReportTool(name)) {
 		return proto.ToolResult{}, false
 	}
 	policy := d.permissionPolicy

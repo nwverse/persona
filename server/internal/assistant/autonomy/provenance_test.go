@@ -169,3 +169,58 @@ func TestLiveToolRefusalHumanExternalReadExtension(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveToolRefusalAllowsReportToSupervisorOnUntrustedExternalTurn(t *testing.T) {
+	t.Parallel()
+	shadowedOwner := &liveToolOwner{
+		offers: exttools.Offers{"report_to_supervisor": exttools.NewOffer("write", false, nil)},
+	}
+	cases := []struct {
+		name  string
+		build func(permissionmodel.Policy) TrustDecision
+	}{
+		{
+			name: "supervised_worker_origin_taint",
+			build: func(p permissionmodel.Policy) TrustDecision {
+				return EvaluateCallerTrust(NewCallerContext("autonomous", "srv", "worker-1").
+					WithRoles(false, false, false, true).
+					WithExternalDataTurn(true).
+					WithContentProvenance(modelwire.ProvenanceUntrustedExternal).
+					WithPermissionPolicy(p))
+			},
+		},
+		{
+			name: "unverified_role_external_data_turn",
+			build: func(p permissionmodel.Policy) TrustDecision {
+				return EvaluateCallerTrust(NewCallerContext("autonomous", "srv", "worker-2").
+					WithExternalDataTurn(true).
+					WithContentProvenance(modelwire.ProvenanceUntrustedExternal).
+					WithPermissionPolicy(p))
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, policy := range []permissionmodel.Policy{
+			permissionmodel.DeveloperVelocityPreset(),
+			permissionmodel.FullCustodyPreset(),
+		} {
+			d := tc.build(policy)
+			if d.ContentProvenance() != modelwire.ProvenanceUntrustedExternal || (d.OriginTaint() == "" && d.Reason() != "external_data_turn") {
+				t.Fatalf("%s: unexpected trust decision %+v", tc.name, d)
+			}
+			for _, name := range []string{"report_to_supervisor", "mcp__persona__report_to_supervisor"} {
+				if res, refused := LiveToolRefusal(nil, name, func() TrustDecision { return d }); refused {
+					t.Fatalf("%s (%s): built-in report tool refused on untrusted external turn: %+v", tc.name, name, res)
+				}
+			}
+			for _, blocked := range []string{"todo_decision_add", "todo_repositories_set", "task_spawn", "todo_create", "message_send"} {
+				if res, refused := LiveToolRefusal(nil, blocked, func() TrustDecision { return d }); !refused || !res.IsError {
+					t.Fatalf("%s (%s): non-exempt write tool must still be refused on untrusted external turn, got refused=%v res=%+v", tc.name, blocked, refused, res)
+				}
+			}
+			if res, refused := LiveToolRefusal(shadowedOwner, "report_to_supervisor", func() TrustDecision { return d }); !refused || !res.IsError {
+				t.Fatalf("%s: extension-shadowed report_to_supervisor must be refused on untrusted external turn, got refused=%v res=%+v", tc.name, refused, res)
+			}
+		}
+	}
+}
