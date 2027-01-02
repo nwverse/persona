@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // fakeHost is the component's Host for its tests. It records every call it gets, and every call of the stores it hands
@@ -849,4 +850,39 @@ func TestConversationCategoryChanges(t *testing.T) {
 	wantAnswer(t, "no category store", put(`{"add":["Finance","health"],"remove":["Legal_ID"]}`), http.StatusServiceUnavailable,
 		`{"error":"category store unavailable"}`)
 	wantCalls(t, "no category store", h.take(), change...)
+}
+
+func TestOwnerVerdictForAuthorizeSkipsNotifyScope(t *testing.T) {
+	c, h := newTest(t)
+	trust := &trustStore{
+		h:      h,
+		trusts: map[string]db.ExtensionTrust{"reminders": {Trust: assistantwire.ExtensionTrustOwner}},
+	}
+	h.store = onlyTrust{trustStore: trust}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), readerKey{}, "rd"))
+	defer cancel()
+
+	got := c.OwnerVerdictForAuthorize(ctx, extwire.Authorized{OK: true, Extension: "reminders", Scope: extwire.ScopeNotify})
+	if got != extwire.OwnerThirdParty {
+		t.Fatalf("notify scope verdict = %v, want %v", got, extwire.OwnerThirdParty)
+	}
+	wantCalls(t, "notify scope skips trust store", h.take())
+
+	got = c.OwnerVerdictForAuthorize(ctx, extwire.Authorized{OK: true, Extension: "reminders", Scope: extwire.ScopeAgentsRead})
+	if got != extwire.OwnerConfirmed {
+		t.Fatalf("agents.read scope verdict = %v, want %v", got, extwire.OwnerConfirmed)
+	}
+	wantCalls(t, "agents.read queries trust store", h.take(), "Store()", `ExtensionTrustOf("reminders")`)
+
+	got = c.OwnerVerdictForAuthorize(ctx, extwire.Authorized{OK: false, Extension: "reminders"})
+	if got != extwire.OwnerConfirmed {
+		t.Fatalf("routeless authorize verdict = %v, want %v", got, extwire.OwnerConfirmed)
+	}
+	wantCalls(t, "routeless authorize queries trust store", h.take(), "Store()", `ExtensionTrustOf("reminders")`)
+
+	trust.trustErr = errors.New("trust db unavailable")
+	got = c.OwnerVerdictForAuthorize(ctx, extwire.Authorized{OK: true, Extension: "reminders", Scope: extwire.ScopeAgentsRead})
+	if got != extwire.OwnerThirdParty {
+		t.Fatalf("trust read error verdict = %v, want %v", got, extwire.OwnerThirdParty)
+	}
 }

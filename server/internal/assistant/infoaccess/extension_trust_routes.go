@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // Store keeps the trusts and grants (assistant_extension_trust, assistant_extension_grants).
@@ -38,6 +39,19 @@ func (c *Component) ExtensionIsOwner(ctx context.Context, extension string) bool
 		return false
 	}
 	return trust == assistantwire.ExtensionTrustOwner
+}
+
+// OwnerVerdictForAuthorize resolves the owner-extension verdict for an extensions.authorize reply.
+// Notify-scoped routes never inspect owner-extension visibility, so they stay fail-closed as
+// OwnerThirdParty without querying assistant_extension_trust on every alert handoff.
+func (c *Component) OwnerVerdictForAuthorize(ctx context.Context, a extwire.Authorized) extwire.OwnerVerdict {
+	if a.Extension == "" || a.Scope == extwire.ScopeNotify {
+		return extwire.OwnerThirdParty
+	}
+	if c.ExtensionIsOwner(ctx, a.Extension) {
+		return extwire.OwnerConfirmed
+	}
+	return extwire.OwnerThirdParty
 }
 
 // OwnerCache keeps ExtensionOwners between writes: the profile is built on every publish, and the owners change

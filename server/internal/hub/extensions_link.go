@@ -1096,7 +1096,7 @@ const (
 
 // Bind a verdict to the exact connection that returned it, including the legacy owner snapshot.
 func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Request) (p principal, ok, opens bool, scope string, sure bool) {
-	lookup := httpauth.ExtensionLookup[busConn]{Mux: h.apiMux, Managers: h.lists().Managers, Connection: h.busConnOf, Hash: hashToken, Offline: errBusOffline, Call: func(ctx context.Context, c *busConn, q extwire.Authorize) (extwire.Authorized, error) {
+	lookup := httpauth.ExtensionLookup[busConn]{Mux: h.apiMux, Managers: func(context.Context) []string { return h.lists().ConnectedManagers(h.lastDefaultOwner) }, Connection: h.busConnOf, Hash: hashToken, Offline: errBusOffline, Call: func(ctx context.Context, c *busConn, q extwire.Authorize) (extwire.Authorized, error) {
 		return buswire.Call(ctx, c, extwire.AuthorizeMethod, q)
 	}}
 	a, id, hash, asked, c, sure := lookup.Resolve(ctx, tok, r)

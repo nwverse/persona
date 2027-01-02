@@ -2,6 +2,7 @@ package lists
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -435,4 +436,52 @@ func TestMergeListOneManager(t *testing.T) {
 	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "assistant_offline") {
 		t.Fatalf("offline: %d %s", rec.Code, rec.Body.String())
 	}
+}
+
+type connectedOnlyHost struct {
+	Host
+	connected    []string
+	defaultCalls int
+}
+
+func (h *connectedOnlyHost) Connected() []string { return h.connected }
+func (h *connectedOnlyHost) DefaultOwner(context.Context) string {
+	h.defaultCalls++
+	return "should-not-be-called"
+}
+
+func TestConnectedManagersAvoidsDefaultOwnerLookup(t *testing.T) {
+	t.Run("zero or one connected manager skips preferred and default lookup", func(t *testing.T) {
+		for _, connected := range [][]string{nil, {assistantwire.AssistantID}, {"m-0b0b0b"}} {
+			host := &connectedOnlyHost{connected: connected}
+			prefCalls := 0
+			got := (Reader{host: host}).ConnectedManagers(func() string {
+				prefCalls++
+				return assistantwire.AssistantID
+			})
+			if !slices.Equal(got, connected) {
+				t.Fatalf("ConnectedManagers(%v) = %v, want %v", connected, got, connected)
+			}
+			if host.defaultCalls != 0 || prefCalls != 0 {
+				t.Fatalf("connected=%v: defaultCalls=%d prefCalls=%d, want 0", connected, host.defaultCalls, prefCalls)
+			}
+		}
+	})
+
+	t.Run("multiple connected managers prefer last default without calling DefaultOwner", func(t *testing.T) {
+		host := &connectedOnlyHost{connected: []string{"m-0c0c0c", assistantwire.AssistantID, "m-0b0b0b"}}
+		r := Reader{host: host}
+		if got := r.ConnectedManagers(func() string { return "m-0b0b0b" }); !slices.Equal(got, []string{"m-0b0b0b", assistantwire.AssistantID, "m-0c0c0c"}) {
+			t.Fatalf("preferred connected manager = %v", got)
+		}
+		if got := r.ConnectedManagers(func() string { return "" }); !slices.Equal(got, []string{assistantwire.AssistantID, "m-0b0b0b", "m-0c0c0c"}) {
+			t.Fatalf("empty preferred fallback = %v", got)
+		}
+		if got := r.ConnectedManagers(func() string { return "m-offline" }); !slices.Equal(got, []string{assistantwire.AssistantID, "m-0b0b0b", "m-0c0c0c"}) {
+			t.Fatalf("offline preferred manager = %v", got)
+		}
+		if host.defaultCalls != 0 {
+			t.Fatalf("DefaultOwner called %d times, want 0", host.defaultCalls)
+		}
+	})
 }
