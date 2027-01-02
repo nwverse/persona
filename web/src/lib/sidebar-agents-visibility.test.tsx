@@ -105,4 +105,13 @@ describe("sidebar-agents-visibility", () => {
     act(() => endPlacementDrag());
     expect(latest.showSection).toBe(false);
   });
+
+  it("says when only the default hides the section, never when the layout does", () => {
+    expect(renderProbe().defaultHidden).toBe(true);
+    expect(renderProbe({ ...DEFAULT_SIDEBAR_AGENTS, showSection: false }).defaultHidden).toBeUndefined();
+    expect(renderProbe({ ...DEFAULT_SIDEBAR_AGENTS, explicitPinned: true }).defaultHidden).toBeUndefined();
+    renderProbe();
+    act(() => setAlwaysShowSidebarAgents(true));
+    expect(latest.defaultHidden).toBeUndefined();
+  });
 });

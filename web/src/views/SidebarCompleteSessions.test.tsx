@@ -31,6 +31,7 @@ const row = (session_id: string, title: string): Session => ({
 });
 const summary = row("first", "First page Agent");
 const tail = row("tail", "Beyond the first page");
+const slashed = row("team/s-b", "Beyond it too");
 const baseline = "?summary=0&limit=200";
 const cursor = `${baseline}&cursor=next`;
 const main: Route = { name: "persona" };
@@ -87,7 +88,7 @@ async function reconnect(features: string[]) {
 }
 
 function hub({ several = false, pinned = false, mainItems, roster }: {
-  several?: boolean; pinned?: boolean; mainItems?: Promise<void>; roster?: () => ManagerList;
+  several?: boolean; pinned?: boolean | string[]; mainItems?: Promise<void>; roster?: () => ManagerList;
 } = {}) {
   const completeReads = reads;
   const lastPage = tailPending;
@@ -103,7 +104,7 @@ function hub({ several = false, pinned = false, mainItems, roster }: {
         if (q.has("since")) return Response.json({ ...page, sessions: [], has_more: false });
         if (q.has("cursor")) {
           if (complete) await lastPage;
-          return Response.json({ ...page, sessions: [tail], has_more: false });
+          return Response.json({ ...page, sessions: Array.isArray(pinned) && pinned.includes("computer/team/s-b") ? [tail, slashed] : [tail], has_more: false });
         }
         return Response.json({ ...page, sessions: [summary], has_more: true, next_cursor: "next" });
       }
@@ -124,7 +125,7 @@ function hub({ several = false, pinned = false, mainItems, roster }: {
       case "/api/v1/machines/computer/metrics":
         return Response.json({ metrics: { points: [] } });
       case "/api/v1/pins":
-        return Response.json({ sessions: pinned ? ["computer/first", "computer/tail"] : [], spaces: [] });
+        return Response.json({ sessions: Array.isArray(pinned) ? pinned : pinned ? ["computer/first", "computer/tail"] : [], spaces: [] });
       case "/api/v1/todos":
         return Response.json({ todos: [] });
       default:
@@ -588,5 +589,65 @@ describe("the pinned Agents' button in the Labs sidebar layout (#39431)", () => 
     await flush();
     const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent);
     expect(items).toEqual([expect.stringContaining(summary.title), expect.stringContaining(tail.title)]);
+  });
+});
+
+describe("the pinned Agents alone, with the Agents section hidden by default (#52237)", () => {
+  const pinned = () => [...host.querySelectorAll("[data-sidebar-pinned-agents] a[href^='/s/']")].map((a) => a.getAttribute("href"));
+
+  async function atMainChat(pins: string[], derived = false) {
+    localStorage.removeItem("sidebar.agents.always_show");
+    writeSidebarDerivedNav(derived);
+    hub({ pinned: pins });
+    await mountSidebar();
+    await hello(pagingFeatures);
+  }
+
+  it("never reads the complete list without a pinned Agent", async () => {
+    await atMainChat([]);
+    await act(async () => gate.openFirstScreenGate());
+    await advance(3_000);
+    await flush();
+    expect(pinned()).toEqual([]);
+    expect(reads).toEqual([]);
+  });
+
+  it.each([["the sidebar", false], ["the Labs layout", true]])("finds a pin past the first page once the first screen is in, and lists no other Agent, in %s", async (_name, derived) => {
+    await atMainChat(["computer/tail"], derived);
+    expect(pinned()).toEqual([]);
+    expect(reads).toEqual([]);
+
+    await act(async () => gate.openFirstScreenGate());
+    await flush();
+    expect(reads).toEqual([baseline, cursor]);
+    expect(pinned()).toEqual(["/s/computer/tail"]);
+    expect(host.textContent).not.toContain(summary.title);
+  });
+
+  it.each([["the sidebar", "tail", false], ["the Labs layout", "tail", true], ["the sidebar, its id with a slash", "team/s-b", false], ["the Labs layout, its id with a slash", "team/s-b", true]])("keeps a locate for a pin past the first page until the complete list is in, in %s", async (_name, sid, derived) => {
+    const { clearSidebarLocate, getPendingSidebarLocate, locateInSidebar, sidebarLocateTarget } = await import("../lib/sidebar-api");
+    const locate = (sid: string) => act(() => void locateInSidebar(sidebarLocateTarget({ mid: "computer", sid })));
+    await atMainChat([`computer/${sid}`, "computer/gone"], derived);
+    locate(sid);
+    await flush();
+    expect(getPendingSidebarLocate()).not.toBeNull();
+    await act(async () => gate.openFirstScreenGate());
+    await flush();
+    expect(pinned()).toEqual([`/s/computer/${encodeURIComponent(sid)}`]);
+    expect(getPendingSidebarLocate()).not.toBeNull(); // jsdom lays nothing out, so nothing is scrolled to
+    clearSidebarLocate();
+    locate("gone");
+    await flush();
+    expect(getPendingSidebarLocate()).toBeNull();
+  });
+
+  it("shows a pin on the first page while the complete list is still out", async () => {
+    await atMainChat(["computer/tail", "computer/first"]);
+    expect(pinned()).toEqual(["/s/computer/first"]);
+    expect(reads).toEqual([]);
+
+    await act(async () => gate.openFirstScreenGate());
+    await flush();
+    expect(pinned()).toEqual(["/s/computer/tail", "/s/computer/first"]);
   });
 });

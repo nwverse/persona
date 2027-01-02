@@ -9,8 +9,6 @@ import { storedValue, storeValue } from "../../../lib/compatibility";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
-import { reportBoundary } from "../../../lib/error-hook";
-import { isChunkError } from "../../PageBoundary";
 import { isOmittedBotHome, omitListedBotHomes } from "../../../lib/agent-bot";
 import { isBotmux } from "../../../lib/agent-filter";
 import { isExtensionPageGroupId, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
@@ -58,8 +56,10 @@ import { StateTally } from "../../../ui/StatusMark";
 import { HubNoticeLine as HubNoticeLineContent } from "../../agents/HubNoticeRow";
 import { useShellEntry } from "../../../lib/shell-entry";
 import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
+import { SidebarPinnedAgentsSlot } from "../../SidebarPinnedAgentsSlot";
 import { lazyDialog } from "../../LazyOverlay";
-import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
+import { lazyPage } from "../../../lib/lazy-page";
+import { drawnWhenIn } from "../../drawn-when-in";
 import { LocateGeneration, useFolded } from "../../../lib/use-folded";
 import { SidebarLocateContext, useSidebarLocate } from "../../../lib/sidebar-locate";
 import { jumpHint, useBindings } from "../../../lib/shortcuts";
@@ -117,24 +117,6 @@ import {
 import { SidebarFullscreenButton, SidebarThemeButton } from "../../SidebarFullscreenButton";
 
 // Secondary derived sidebar helpers are lazy-loaded when the Labs flag is active.
-/** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
-function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
-  return memo(function DrawnWhenIn(props: P) {
-    const [ready, setReady] = useState(Content.ready);
-    useEffect(() => {
-      if (ready) return;
-      let live = true;
-      Content.preload().then(
-        () => live && setReady(true),
-        (error: unknown) => reportBoundary(error, report, isChunkError(error)),
-      );
-      return () => {
-        live = false;
-      };
-    }, [ready]);
-    return ready ? <Content {...props} /> : null;
-  });
-}
 const HubNoticeLine = memo(HubNoticeLineContent);
 const SidebarSpacesLazy = drawnWhenIn(lazyPage(() => import("../../SidebarSpaces").then((m) => m.SidebarSpaces)), "sidebar_spaces");
 const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
@@ -578,6 +560,8 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     }
   }, [hasDimFilter]);
   const showWorkTabs = active && agentsPlacement.showSection && !(narrow && route.name === "agent-list");
+  // Hidden only by default, the Agents section leaves its pinned Agents, which answer a locate (SidebarPinnedAgentsSlot).
+  const pinnedOnly = active && Boolean(agentsPlacement.defaultHidden) && !(narrow && route.name === "agent-list");
   const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
     ? (todosSupported === false ? "local" : "dispatched")
     : !showWorkTabs && chats
@@ -682,6 +666,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       locate.contextValue.report(req.id, "hidden-by-filter");
       return;
     }
+    if (pinnedOnly) return;
     if (!showWorkTabs) {
       locate.contextValue.report(req.id, "missing");
       return;
@@ -689,7 +674,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     if (target && (target.hidden_by_directory || target.hidden_in_agents || target.archived)) {
       locate.contextValue.report(req.id, botmuxHidden || hasDimFilter ? "hidden-by-filter" : "missing");
     }
-  }, [locate.request, locate.contextValue, botmuxHidden, showWorkTabs, hasDimFilter]);
+  }, [locate.request, locate.contextValue, botmuxHidden, pinnedOnly, showWorkTabs, hasDimFilter]);
   const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
   const canCreateDirection = convPlacement.showCreateDirection && !readOnlySession && !hubUnreachable;
@@ -1255,6 +1240,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
         <PersonalAgents reg={reg} hover={hover} activeKey={activeKey} go={go} />
 
         {active && workBrowserReady && agentsPlacement.showSection && <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} />}
+        <SidebarPinnedAgentsSlot shown={pinnedOnly} reg={reg} hover={hover} activeKey={revealKey} go={go} />
         {active && workBrowserReady && !agentsPlacement.showSection && (
           <>
             {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}
