@@ -9,6 +9,7 @@ import (
 	"time"
 
 	sdk "github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -56,13 +57,14 @@ func putRecoveryRuntimeGeneration(t *testing.T, store *db.DB, at time.Time) exte
 func TestRecoveryRuntimeReloadsOnlyNameFromScopedStore(t *testing.T) {
 	ctx := t.Context()
 	store := recoveryStore(t)
+	mailStore := accountstore.NewFromDB(store)
 	dir := t.TempDir()
 	box := secretkey.NewWithFallback(dir + "/secret.key")
 
 	firstAt := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	first := putRecoveryRuntimeGeneration(t, store, firstAt)
 	firstScope := db.ExtensionInstallationScope(first.StorageKey(), firstAt)
-	firstStore, err := store.ForInstallation(firstScope)
+	firstStore, err := mailStore.ForInstallation(firstScope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +83,7 @@ func TestRecoveryRuntimeReloadsOnlyNameFromScopedStore(t *testing.T) {
 	currentAt := firstAt.Add(time.Hour)
 	current := putRecoveryRuntimeGeneration(t, store, currentAt)
 	currentScope := db.ExtensionInstallationScope(current.StorageKey(), currentAt)
-	currentStore, err := store.ForInstallation(currentScope)
+	currentStore, err := mailStore.ForInstallation(currentScope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +122,7 @@ func TestRecoveryRuntimeReloadsOnlyNameFromScopedStore(t *testing.T) {
 	if got := loadName(); got != "Old Display Name" {
 		t.Fatalf("reloaded runtime name = %q", got)
 	}
-	rows, err := store.MailAccountsScoped(ctx, currentScope)
+	rows, err := mailStore.MailAccountsScoped(ctx, currentScope)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("current account rows after restore: %+v %v", rows, err)
 	}

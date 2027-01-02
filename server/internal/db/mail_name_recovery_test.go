@@ -11,7 +11,7 @@ import (
 
 // mailNameStatusRow builds a current account row. A nil status omits the data.status field,
 // mirroring rows written by Mail versions that predate the status normalization.
-func mailNameStatusRow(t *testing.T, id, email, provider, name, secret string, status *string) MailAccountRow {
+func mailNameStatusRow(t *testing.T, id, email, provider, name, secret string, status *string) testMailAccountRow {
 	t.Helper()
 	data := map[string]any{
 		"id": id, "email": email, "name": name, "provider": provider, "auth": "password",
@@ -25,7 +25,7 @@ func mailNameStatusRow(t *testing.T, id, email, provider, name, secret string, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	return MailAccountRow{ID: id, Email: email, Data: raw, PasswordEnc: secret}
+	return testMailAccountRow{ID: id, Email: email, Data: raw, PasswordEnc: secret}
 }
 
 func mailNameStatusPtr(status string) *string { return &status }
@@ -33,7 +33,7 @@ func mailNameStatusPtr(status string) *string { return &status }
 // setupMailNameStatusRecovery keeps one older generation with a retained display name and a
 // fresh current generation whose single account carries the given data.status representation.
 func setupMailNameStatusRecovery(t *testing.T, status *string) (
-	d *DB, current extension.Record, scope string, currentRow MailAccountRow, oldAt time.Time,
+	d *DB, current extension.Record, scope string, currentRow testMailAccountRow, oldAt time.Time,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -44,7 +44,7 @@ func setupMailNameStatusRecovery(t *testing.T, status *string) (
 	oldScope := ExtensionInstallationScope(purgeMailID, oldAt)
 	oldRow := mailNameStatusRow(t, "old-me", "me@example.com", "imap", "Old Me", "old-me-secret",
 		mailNameStatusPtr(mailNameRecoveryStatusOK))
-	if err := d.ReplaceMailAccountsScoped(ctx, oldScope, []MailAccountRow{oldRow}); err != nil {
+	if err := testReplaceMailAccountsScoped(ctx, d, oldScope, []testMailAccountRow{oldRow}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DeleteExtensionRecordRetainingData(ctx, old, true); err != nil {
@@ -55,7 +55,7 @@ func setupMailNameStatusRecovery(t *testing.T, status *string) (
 	current, _ = StorageFixtureAt(t, d, purgeMailID, currentAt)
 	scope = ExtensionInstallationScope(purgeMailID, currentAt)
 	currentRow = mailNameStatusRow(t, "new-me", "me@example.com", "imap", "Current Me", "current-me-secret", status)
-	if err := d.ReplaceMailAccountsScoped(ctx, scope, []MailAccountRow{currentRow}); err != nil {
+	if err := testReplaceMailAccountsScoped(ctx, d, scope, []testMailAccountRow{currentRow}); err != nil {
 		t.Fatal(err)
 	}
 	return d, current, scope, currentRow, oldAt
