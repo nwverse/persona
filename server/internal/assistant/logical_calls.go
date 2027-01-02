@@ -893,20 +893,18 @@ func (s *Service) segmentsEnabled(ctx context.Context) bool {
 // also for a Service a test builds as a literal.
 func (s *Service) larkAgentModel() *larkagentmodel.Component {
 	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
-		ConversationSwitchResolver: s.conversationSwitchResolver,
-		Convswitch:                 s.convswitch,
-		HistoryWake:                s.historyWake,
-		LarkAgentConversation:      s.larkAgentConversation,
-		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
-		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
-		LogicalEngine:              s.logicalEngine,
+		LarkAgentConversation: s.larkAgentConversation,
+		LarkxChannelOrigin:    s.larkAgentChannelOrigin,
+		LogicalEngine:         s.logicalEngine,
 		LogicalSendModel: func(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
 			return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
 		},
-		Models:             s.models,
-		SegmentsEnabled:    s.segmentsEnabled,
-		SessionEngineAgent: proto.SessionEngineAgent,
-	})
+	}, larkagentmodel.WithCollaborators(
+		s.convswitch,
+		s.models,
+		func() larkagentmodel.HistoryWaker { return s.durableHistory() },
+		func() larkagentmodel.LogicalObserver { return s.logicalHistory() },
+	))
 }
 
 // convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.

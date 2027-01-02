@@ -1064,31 +1064,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewLarkAgentModel", func(t *testing.T) {
 		full := LarkAgentModelPorts{
-			ConversationSwitchResolver: func(string) convswitch.Resolver { return nil },
-			Convswitch:                 func() *convswitch.Component { return nil },
-			HistoryWake:                func() {},
-			LarkAgentConversation:      func(context.Context, string, string) bool { return false },
-			LarkxChannelOrigin:         func(context.Context, string, string) bool { return false },
-			LogicalChanged:             func() {},
-			LogicalEngine:              func(context.Context, string, string) (string, bool, error) { return "", false, nil },
-			LogicalSendModel:           func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
-			Models:                     func() *models.Component { return nil },
-			SegmentsEnabled:            func(context.Context) bool { return true },
-			SessionEngineAgent:         func(proto.Session) string { return "claude" },
+			LarkAgentConversation: func(context.Context, string, string) bool { return false },
+			LarkxChannelOrigin:    func(context.Context, string, string) bool { return false },
+			LogicalEngine:         func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			LogicalSendModel:      func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewLarkAgentModel(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[LarkAgentModelPorts]{
-			{"ConversationSwitchResolver", func(p *LarkAgentModelPorts) { p.ConversationSwitchResolver = nil }},
-			{"Convswitch", func(p *LarkAgentModelPorts) { p.Convswitch = nil }},
-			{"HistoryWake", func(p *LarkAgentModelPorts) { p.HistoryWake = nil }},
 			{"LarkAgentConversation", func(p *LarkAgentModelPorts) { p.LarkAgentConversation = nil }},
 			{"LarkxChannelOrigin", func(p *LarkAgentModelPorts) { p.LarkxChannelOrigin = nil }},
-			{"LogicalChanged", func(p *LarkAgentModelPorts) { p.LogicalChanged = nil }},
 			{"LogicalEngine", func(p *LarkAgentModelPorts) { p.LogicalEngine = nil }},
 			{"LogicalSendModel", func(p *LarkAgentModelPorts) { p.LogicalSendModel = nil }},
-			{"Models", func(p *LarkAgentModelPorts) { p.Models = nil }},
-			{"SegmentsEnabled", func(p *LarkAgentModelPorts) { p.SegmentsEnabled = nil }},
-			{"SessionEngineAgent", func(p *LarkAgentModelPorts) { p.SessionEngineAgent = nil }},
 		}, func(p LarkAgentModelPorts) { NewLarkAgentModel(nonNilBase, p) })
 		if NewLarkAgentModel(nonNilBase, full) == nil {
 			t.Fatal("NewLarkAgentModel returned nil")
