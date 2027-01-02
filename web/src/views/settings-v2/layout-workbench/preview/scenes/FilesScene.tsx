@@ -35,7 +35,8 @@ const SAMPLE_SEGMENTS = [
 
 const SAMPLE_FILE_NAME = "release-plan.md";
 
-// Operations drawn in each file row's own menu (`FileOps.rowItems`), never in the browser toolbar's More menu.
+// Operations drawn in each file row's own menu (`FileOps.rowItems`).
+// `core/files.copy-path` is also listed in the browser toolbar's More menu whenever not hidden (`FilesPanel.tsx`).
 const FILE_ROW_ACTION_IDS = new Set<string>([
   FILE_BROWSER_OPEN,
   FILE_BROWSER_DOWNLOAD,
@@ -78,9 +79,12 @@ export function FilesScene({
     showHidden,
     fileBrowserRegion.limit,
   );
+  const copyPathEntry = fileBrowserRegion.items.find(
+    (entry) => entry.item.id === FILE_BROWSER_COPY_PATH && (entry.visibility !== "hidden" || showHidden),
+  );
   const fileBrowserToolbarMoreItems = makeMenuItems(
     "core/files.browser-toolbar",
-    fileBrowserSplit.overflow,
+    copyPathEntry ? [...fileBrowserSplit.overflow, copyPathEntry] : fileBrowserSplit.overflow,
     onSelectItem,
     fileBrowserMoreMenu.anchor,
   );

@@ -553,10 +553,18 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
     expect(host.querySelector('[data-conv-variant="three-column"] [data-preview-three-column-tabs="true"]')).not.toBeNull();
   });
 
-  it("draws file row operations in the file row menu and not in the browser toolbar or its More menu", async () => {
+  it("draws file row operations in the file row menu and keeps only copy-path in the browser More menu", async () => {
     const regionsById = buildEmptyRegions();
     const onSelectZone = vi.fn();
     const onSelectItem = vi.fn();
+    const fileRowOnlyIds = [
+      FILE_BROWSER_OPEN,
+      FILE_BROWSER_DOWNLOAD,
+      FILE_BROWSER_RENAME,
+      FILE_BROWSER_MOVE,
+      FILE_BROWSER_COPY_TO,
+      FILE_BROWSER_DELETE,
+    ];
     const fileRowIds = [
       FILE_BROWSER_OPEN,
       FILE_BROWSER_DOWNLOAD,
@@ -567,7 +575,9 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
       FILE_BROWSER_DELETE,
     ];
     const browserItems = WORKBENCH_REGIONS.find((r) => r.id === FILE_BROWSER_TOOLBAR_REGION)!.items;
+    const expectedRowOnlyLabels = fileRowOnlyIds.map((id) => t(browserItems.find((item) => item.id === id)!.titleKey));
     const expectedRowLabels = fileRowIds.map((id) => t(browserItems.find((item) => item.id === id)!.titleKey));
+    const copyPathLabel = t(browserItems.find((item) => item.id === FILE_BROWSER_COPY_PATH)!.titleKey);
 
     act(() => {
       root.render(
@@ -589,15 +599,16 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
       expect(browserZone.querySelector(`[data-ui-placement="${id}"]`)).toBeNull();
     }
 
-    // Open the browser toolbar's More menu: none of the 7 row operations should appear there.
+    // Open the browser toolbar's More menu: the 6 row-only operations are absent, while copy-path is listed (FilesPanel.tsx).
     const toolbarMoreBtn = browserZone.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
     expect(toolbarMoreBtn).not.toBeNull();
     await act(async () => toolbarMoreBtn.click());
     const toolbarMoreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
     expect(toolbarMoreLabels.length).toBeGreaterThan(0);
-    for (const label of expectedRowLabels) {
+    for (const label of expectedRowOnlyLabels) {
       expect(toolbarMoreLabels).not.toContain(label);
     }
+    expect(toolbarMoreLabels).toContain(copyPathLabel);
     await act(async () => toolbarMoreBtn.click());
 
     // Open the active file row's own menu: all 7 file row operations appear and select their placement entry.
@@ -638,6 +649,115 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
     const filteredLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
     expect(filteredLabels).not.toContain(t("settings-ui-layout.item_file_rename"));
     await act(async () => rowMenuBtn2.click());
+  });
+
+  it("shows copy-path in both browser More and file row menus for pinned and more, omits it when hidden, and never spends toolbar limit", async () => {
+    const baseRegions = buildEmptyRegions();
+    const baseRegion = baseRegions.get(FILE_BROWSER_TOOLBAR_REGION)!;
+    const copyPathLabel = t("settings-ui-layout.item_file_copy_path");
+    const withCopyPath = (visibility: "pinned" | "more" | "hidden", limit = 1) => {
+      const next = new Map(baseRegions);
+      next.set(FILE_BROWSER_TOOLBAR_REGION, {
+        ...baseRegion,
+        limit,
+        items: baseRegion.items.map((e) => (e.item.id === FILE_BROWSER_COPY_PATH ? { ...e, visibility } : e)),
+      });
+      return next;
+    };
+
+    for (const visibility of ["pinned", "more"] as const) {
+      const onSelectItem = vi.fn();
+      act(() => {
+        root.render(
+          <FilesScene
+            formFactor="regular"
+            regionsById={withCopyPath(visibility, 1)}
+            activeRegionId={FILE_BROWSER_TOOLBAR_REGION}
+            focusedItemId={null}
+            showHidden={false}
+            onSelectZone={vi.fn()}
+            onSelectItem={onSelectItem}
+          />,
+        );
+      });
+
+      const browserZone = host.querySelector<HTMLElement>(`[data-uil-slot="${FILE_BROWSER_TOOLBAR_REGION}"]`)!;
+      // Never rendered as an exposed toolbar button, and never consumes the 1-slot toolbar limit (upload stays exposed).
+      expect(browserZone.querySelector(`[data-ui-placement="${FILE_BROWSER_COPY_PATH}"]`)).toBeNull();
+      expect(browserZone.querySelector('[data-ui-placement="core/files.upload"]')).not.toBeNull();
+
+      // Listed in browser toolbar More menu and forwards selection.
+      const toolbarMoreBtn = browserZone.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
+      await act(async () => toolbarMoreBtn.click());
+      const toolbarMenuItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+      const toolbarCopyPath = toolbarMenuItems.find((el) => el.textContent === copyPathLabel);
+      expect(toolbarCopyPath).toBeTruthy();
+      await act(async () => toolbarCopyPath!.click());
+      expect(onSelectItem).toHaveBeenCalledWith(FILE_BROWSER_TOOLBAR_REGION, FILE_BROWSER_COPY_PATH, toolbarMoreBtn);
+
+      // Also listed in the active file row's own menu.
+      const rowMenuBtn = host.querySelector<HTMLButtonElement>(
+        `button[aria-label="${t("files-ops.row_more", { name: "release-plan.md" })}"]`,
+      )!;
+      await act(async () => rowMenuBtn.click());
+      const rowMenuLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+      expect(rowMenuLabels).toContain(copyPathLabel);
+      await act(async () => rowMenuBtn.click());
+    }
+
+    // Hidden with showHidden=false: absent from toolbar, browser More menu, and file row menu.
+    act(() => {
+      root.render(
+        <FilesScene
+          formFactor="regular"
+          regionsById={withCopyPath("hidden", 1)}
+          activeRegionId={FILE_BROWSER_TOOLBAR_REGION}
+          focusedItemId={null}
+          showHidden={false}
+          onSelectZone={vi.fn()}
+          onSelectItem={vi.fn()}
+        />,
+      );
+    });
+    const browserZoneHidden = host.querySelector<HTMLElement>(`[data-uil-slot="${FILE_BROWSER_TOOLBAR_REGION}"]`)!;
+    expect(browserZoneHidden.querySelector(`[data-ui-placement="${FILE_BROWSER_COPY_PATH}"]`)).toBeNull();
+    const toolbarMoreHidden = browserZoneHidden.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
+    await act(async () => toolbarMoreHidden.click());
+    expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent)).not.toContain(copyPathLabel);
+    await act(async () => toolbarMoreHidden.click());
+    const rowMenuHidden = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("files-ops.row_more", { name: "release-plan.md" })}"]`,
+    )!;
+    await act(async () => rowMenuHidden.click());
+    expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent)).not.toContain(copyPathLabel);
+    await act(async () => rowMenuHidden.click());
+
+    // Hidden with showHidden=true: follows showHidden in both menus without becoming an exposed toolbar button.
+    act(() => {
+      root.render(
+        <FilesScene
+          formFactor="regular"
+          regionsById={withCopyPath("hidden", 1)}
+          activeRegionId={FILE_BROWSER_TOOLBAR_REGION}
+          focusedItemId={null}
+          showHidden={true}
+          onSelectZone={vi.fn()}
+          onSelectItem={vi.fn()}
+        />,
+      );
+    });
+    const browserZoneXRay = host.querySelector<HTMLElement>(`[data-uil-slot="${FILE_BROWSER_TOOLBAR_REGION}"]`)!;
+    expect(browserZoneXRay.querySelector(`[data-ui-placement="${FILE_BROWSER_COPY_PATH}"]`)).toBeNull();
+    const toolbarMoreXRay = browserZoneXRay.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
+    await act(async () => toolbarMoreXRay.click());
+    expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent)).toContain(copyPathLabel);
+    await act(async () => toolbarMoreXRay.click());
+    const rowMenuXRay = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("files-ops.row_more", { name: "release-plan.md" })}"]`,
+    )!;
+    await act(async () => rowMenuXRay.click());
+    expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent)).toContain(copyPathLabel);
+    await act(async () => rowMenuXRay.click());
   });
 
   it("draws terminal rename/close tab actions in the tab menu and not in the toolbar or its More menu", async () => {
