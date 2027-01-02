@@ -200,7 +200,7 @@ class SidebarSearchFilesProjectionTest {
                 icon("a.csv", chip, if (chip) "file-text" else "file", if (chip) match else skip)
                 icon("a.avif", chip, if (chip) "image" else "file", if (chip) match else skip)
                 for (name in listOf("a.tiff", "a.docx", "a.mjs", "a.sqlite", "a.jar", "a.mp4", "a.mp3", "a.ttf", "a.pptx",
-                    "a.xlsx", "a.htm", "a.bash", "a.ini", ".jpg", ".tar.gz", "x/", "a.zip ", "a.\ud800", "a.Kt", "C:\\a.png")) {
+                    "a.xlsx", "a.htm", "a.bash", "a.ini", ".jpg", ".tar.gz", "x/", "a.zip ", "a.\ud800", "C:\\a.png")) {
                     icon(name, chip, "file", skip)
                 }
                 icon("a.jpg", chip, "file", ProjectionRule.FileIcon)
@@ -212,6 +212,33 @@ class SidebarSearchFilesProjectionTest {
             adapter.sample("private-name.kt", true, "image"); worker.expect(ProjectionRule.FileIcon)
             assertEquals(3, worker.last?.mismatches)
             assertFalse(events.toString().contains("private"))
+        }
+    }
+
+    @Test fun onlyAsciiKReachesJniEvenThoughTheKelvinSignAlsoLowercasesToK() {
+        var calls = 0
+        ShadowProjectionWorker {}.use { worker ->
+            val adapter = ShadowFileKindsAdapter(worker) { raw ->
+                calls++
+                RustCoreProjections.fileKinds(raw)
+            }
+            for (chip in listOf(false, true)) {
+                // U+212A is the Kelvin sign, not ASCII K (U+004B). Check before lowercasing.
+                val before = calls
+                for (slot in listOf("file", "code")) {
+                    adapter.observe("a.\u212At", chip, slot)
+                    worker.expect(ProjectionRule.Unsupported)
+                }
+                assertEquals(before, calls)
+                adapter.observe("a.Kt", chip, "code")
+                worker.expect(ProjectionRule.Match)
+                adapter.observe("a.Kt", chip, "file")
+                worker.expect(ProjectionRule.FileIcon)
+                assertEquals(before + 2, calls)
+            }
+            assertEquals(4, worker.last?.skipped)
+            assertEquals(2, worker.last?.mismatches)
+            assertEquals(0, worker.last?.failures)
         }
     }
 
