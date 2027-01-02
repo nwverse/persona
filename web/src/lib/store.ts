@@ -300,6 +300,9 @@ let notifyFrame: number | undefined;
 let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 // a hidden tab runs no animation frames: the timer tells the views in the end anyway
 const NOTIFY_FALLBACK_MS = 100;
+// A hidden tab's views are told at most this often: nobody sees them, and each telling rendered the page for every
+// pushed frame (web/e2e/energy-profile.mjs, #53206). Shown again, they are told at once.
+export const HIDDEN_NOTIFY_MS = 3_000;
 
 // Derived passes deferred during WebSocket bursts (`pushing === true`) and drained once per frame
 // right before `notify()`, or immediately on any state/seen-visit read, non-pushing `set()`, `hello`, or `error`.
@@ -389,8 +392,14 @@ function notify() {
   listeners.forEach((l) => l());
 }
 
+const pageHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+
 function notifySoon() {
   if (notifyTimer !== undefined) return;
+  if (pageHidden()) {
+    notifyTimer = setTimeout(notify, HIDDEN_NOTIFY_MS);
+    return;
+  }
   notifyTimer = setTimeout(notify, NOTIFY_FALLBACK_MS);
   if (typeof requestAnimationFrame === "function") notifyFrame = requestAnimationFrame(notify);
 }
@@ -1902,6 +1911,7 @@ export function checkSocket() {
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
+    if (notifyTimer !== undefined) notify(); // what the hidden tab held back, before anything else reads the page
     // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.

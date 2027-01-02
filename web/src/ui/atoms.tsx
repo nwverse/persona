@@ -88,12 +88,30 @@ export function PixelGrid({ className = "" }: { className?: string }) {
   );
 }
 
+/** Now, moved on every `every` ms while `on`. A hidden page's clocks stop: nobody reads them, and each tick woke the
+ *  page and rendered its component (web/e2e/energy-profile.mjs, #53206). Shown again, they move on at once. */
 export function useNow(every = 1000, on = true) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!on) return;
-    const t = setInterval(() => setNow(Date.now()), every);
-    return () => clearInterval(t);
+    let t: ReturnType<typeof setInterval> | undefined;
+    const hidden = () => document.visibilityState === "hidden";
+    const run = () => {
+      clearInterval(t);
+      t = undefined;
+      if (hidden()) return;
+      t = setInterval(() => setNow(Date.now()), every);
+    };
+    const change = () => {
+      if (!hidden()) setNow(Date.now());
+      run();
+    };
+    run();
+    document.addEventListener("visibilitychange", change);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", change);
+    };
   }, [every, on]);
   return now;
 }

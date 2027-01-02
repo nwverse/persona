@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { whenFirstMessages, whenStartupSidebar } from "./lib/first-screen-gate";
 import { dataSaverEnabled } from "./lib/lazy-page";
 import { startLanguageSync } from "./lib/language-sync";
+import { startMotionRest } from "./lib/motion-rest";
 import { startCompatGuard, startNewVersion } from "./lib/new-version";
 import { startBrowserTimezoneSync } from "./lib/user-timezone";
 import type { DevicePrefReady } from "./lib/settings/device-prefs-wire";
@@ -30,6 +31,8 @@ startCompatGuard({
   },
 });
 startLanguageSync();
+// Loop animations pause while nobody watches the page (lib/motion-rest.ts): the display frame loop is the battery drain.
+startMotionRest();
 // Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
 whenStartupSidebar(startBrowserTimezoneSync);
 // Show the what's-new card after a Hub/frontend upgrade (#26677).
