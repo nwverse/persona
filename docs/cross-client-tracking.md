@@ -428,14 +428,14 @@
 3. **Rollout**: Update Web and the node together. A guarded Codex node refreshes and refuses an unversioned Send now request.
 4. **Client status**:
    - **Server** (`experiment`): Renew live projections, report uncertainty and compare a click with the ordered submission IDs under the write lock.
-   - **Web** (`experiment`): Preserve the displayed revision and keep claimed rows through an unverified full snapshot.
+   - **Web** (`experiment`): Preserve the displayed revision, also when a list summary names a newer queue (#53353), and keep claimed rows through an unverified full snapshot.
    - **iOS** (`gap`): Send Now returns the displayed revision, also through its confirmation, and is not offered while the queue is unverified (#53353). Keeping claimed receipts through a failed read is open.
    - **Android** (`gap`): Phone and PICO Space Pro return the displayed revision on Send now and do not offer it while the queue is unverified (#53353). Keeping claimed receipts through a failed read is open.
    - **Harmony** (`gap`): Send now returns the displayed revision and is not offered while the queue is unverified (#53353). Keeping claimed receipts through a failed read is open.
 5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
 6. **Evidence**:
    - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262), [#53353](https://github.com/nwverse/persona/issues/53353)
-   - Paths: `server/internal/proto/codex.go`, `server/internal/node/agentexec/codex/codexcache/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`, `spec/fixtures/queue-send-now/cases.json`, `apple/PersonaTests/QueueSendNowTests.swift`, `android/core/hub/src/test/kotlin/persona/core/hub/QueueSendNowFixtureTest.kt`, `android/feature/chat/src/test/kotlin/persona/feature/chat/QueueSendNowOfferTest.kt`
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/agentexec/codex/codexcache/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/ChatView.queue-revision.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`, `spec/fixtures/queue-send-now/cases.json`, `apple/PersonaTests/QueueSendNowTests.swift`, `android/core/hub/src/test/kotlin/persona/core/hub/QueueSendNowFixtureTest.kt`, `android/feature/chat/src/test/kotlin/persona/feature/chat/QueueSendNowOfferTest.kt`
 
 ### quiet-relay-deliver-now
 

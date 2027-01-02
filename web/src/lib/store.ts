@@ -43,7 +43,7 @@ import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
 import { holdNotedSeen, onSeenVisitAccess, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
 import type { TodoBoardProjection, TodoBoardRead, TodoClosedCursor, TodoReadMetadata, TodoWriteDelta } from "./todo-board-wire";
-import { isBlockingBackground, type AssistantInfo, type ConversationPin, type Interaction, type Item, type Machine, type MeshHub, type Session } from "./types";
+import { isBlockingBackground, type AssistantInfo, type ConversationPin, type Interaction, type Item, type Machine, type MeshHub, type Session, type SessionCapabilities } from "./types";
 import type { Resolution } from "./answered";
 import type { DelegatedAnswer, Reanswer } from "./delegate";
 import { answersIn } from "./delegate-reads";
@@ -716,12 +716,26 @@ function clearUnlistedFallback(next: Session, src: Session, incoming: Session) {
   }
 }
 
+/** A summary's capabilities beside the messages `row` keeps. A summary leaves the queue out yet names the one that waits
+ *  now, and Send now, Edit and Delete name the queue on the page: a newer name would vouch for a message nobody here has
+ *  seen (#53353). So kept messages keep the name they came with, and ones the node could not read count as read again
+ *  only when it names that same queue. */
+function keepQueueName(listed: SessionCapabilities, row: Session): SessionCapabilities {
+  if (!row.queued?.length) return listed;
+  const name = row.capabilities?.queue_revision;
+  const unread = row.capabilities?.queue_unverified === true && (!name || listed.queue_revision !== name);
+  if (!unread && listed.queue_revision === name) return listed;
+  const { queue_revision: _newest, ...rest } = listed;
+  return { ...rest, ...(name ? { queue_revision: name } : {}), ...(unread ? { queue_unverified: true } : {}) };
+}
+
 /** `row` as a changed list row says it is now: a complete row is the row; a summary row goes over the fields it
  *  carries (state, last words, markers) and drops stale blocking background tasks when its counts say none remain,
- *  while details it never carries (queued) stay. */
+ *  while details it never carries (queued) stay, the queue under its own name. */
 export function listedOver(row: Session, listed: Session): Session {
   if (typeof listed.waiting !== "boolean") return sameValue(listed, row) ? row : listed;
   const next: Session = { ...row, ...listed };
+  if (listed.capabilities && listed.queued === undefined) next.capabilities = keepQueueName(listed.capabilities, row);
   clearUnlistedFallback(next, row, listed);
   for (const key of SUMMARY_FLAGS) if (listed[key] === undefined) delete next[key];
   const background = pruneSummaryBackground(next.background, listed);
@@ -2585,6 +2599,7 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.updates_paused_count = s.updates_paused_count;
       syncQueuedFields(merged, s);
     } else {
+      if (s.capabilities && s.queued === undefined) merged.capabilities = keepQueueName(s.capabilities, x);
       // A summary is a complete projection: omitted zero counts and a disappeared run clear the previous one.
       merged.background_count = s.background_count ?? 0;
       merged.running_subagents = s.running_subagents ?? 0;
