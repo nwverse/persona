@@ -20,12 +20,7 @@ import (
 func (n *Node) detachAssistantForRestart(p *nodeassistant.Process, tasksRevision *uint64, recovering bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.processes.DetachForRestart(p, tasksRevision, recovering) {
-		return false
-	}
-	p.KeepLaunch(n.commands.Policy())
-	n.seat().Forget(p, true) // replacement: retire session only, keep the chain for the successor rebind (#33387 P1)
-	return true
+	return n.seat().DetachForReplacement(p, tasksRevision, recovering, n.commands.Policy())
 }
 
 func (n *Node) codexDecider(c *nodeassistant.CodexConn) nodeassistant.CodexDecider {

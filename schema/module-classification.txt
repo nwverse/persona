@@ -137,6 +137,7 @@ go server/internal/assistant/answerlang core
 go server/internal/assistant/appointments core
 go server/internal/assistant/appointments/appointmenttest core
 go server/internal/assistant/approvaldurable core
+go server/internal/assistant/approvaldurable/approvalstore core
 go server/internal/assistant/agentview core
 go server/internal/assistant/agentwait core
 go server/internal/assistant/agentcomm core
@@ -752,6 +753,7 @@ go server/internal/botport core
 go server/internal/breakerreg core
 go server/internal/browsercookies core
 go server/internal/browsercookieswire core
+go server/internal/browserhost core
 go server/internal/browsersite core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core

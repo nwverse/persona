@@ -115,10 +115,9 @@ func (n *Node) runAssistantRecovery(p *nodeassistant.Process, attempt *nodeassis
 		n.finishAssistantRecovery(p, r, attempt.End)
 		return
 	}
-	restart := attempt.Switches() || n.toolSearchStale(p) || n.categoriesStale(p, cwd)
+	restart := attempt.NeedsProcessRestart(n.toolSearchStale(p), n.categoriesStale(p, cwd))
 	execution := executionOf(p, attempt.Execution())
-	execution.OriginDecisionRequired = true
-	ctx = nodeassistant.WithRecovery(ctx, r, restart)
+	ctx, execution.Execution = r.SendContext(ctx, restart, execution.Execution)
 	if execution.Supervision {
 		ctx = sessionassistant.WithSupervision(ctx)
 	}

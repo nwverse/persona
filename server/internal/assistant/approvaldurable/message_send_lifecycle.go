@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -55,18 +56,18 @@ var (
 
 type preparedApprovalLifecycleStore interface {
 	preparedApprovalStore
-	SavePreparedApprovalTracked(ctx context.Context, rec db.PreparedApprovalLifecycle) error
-	ReservePreparedApprovalComposing(ctx context.Context, rec db.PreparedApprovalLifecycle) error
+	SavePreparedApprovalTracked(ctx context.Context, rec approvalstore.PreparedApprovalLifecycle) error
+	ReservePreparedApprovalComposing(ctx context.Context, rec approvalstore.PreparedApprovalLifecycle) error
 	CancelComposingPreparedApproval(ctx context.Context, interactionID string, createdAt time.Time) (bool, error)
 	PromotePreparedApprovalFromComposing(ctx context.Context, interactionID string, createdAt, expiresAt time.Time, envelope []byte) (promoted bool, state string, err error)
-	WithdrawPreparedApproval(ctx context.Context, interactionID, reason string, now time.Time) (withdrawn bool, row db.PreparedApprovalLifecycle, found bool, err error)
-	GetPreparedApprovalLifecycle(ctx context.Context, interactionID string) (db.PreparedApprovalLifecycle, bool, error)
-	FindActiveMessageSendByOrigin(ctx context.Context, logicalMachines []string, logicalSession, targetKey, draftPayloadHash, sendID string, now time.Time) (bySendID *db.PreparedApprovalLifecycle, byHash *db.PreparedApprovalLifecycle, err error)
-	ListActiveMessageSendApprovalsForOrigin(ctx context.Context, logicalMachines []string, logicalSession string, now time.Time, limit int) ([]db.PreparedApprovalLifecycle, error)
+	WithdrawPreparedApproval(ctx context.Context, interactionID, reason string, now time.Time) (withdrawn bool, row approvalstore.PreparedApprovalLifecycle, found bool, err error)
+	GetPreparedApprovalLifecycle(ctx context.Context, interactionID string) (approvalstore.PreparedApprovalLifecycle, bool, error)
+	FindActiveMessageSendByOrigin(ctx context.Context, logicalMachines []string, logicalSession, targetKey, draftPayloadHash, sendID string, now time.Time) (bySendID *approvalstore.PreparedApprovalLifecycle, byHash *approvalstore.PreparedApprovalLifecycle, err error)
+	ListActiveMessageSendApprovalsForOrigin(ctx context.Context, logicalMachines []string, logicalSession string, now time.Time, limit int) ([]approvalstore.PreparedApprovalLifecycle, error)
 }
 
 type preparedApprovalCheckedReserveStore interface {
-	ReservePreparedApprovalComposingChecked(ctx context.Context, rec db.PreparedApprovalLifecycle, logicalMachines []string, allowReplaceID string, now time.Time) (bySendID *db.PreparedApprovalLifecycle, byHash *db.PreparedApprovalLifecycle, reserved bool, err error)
+	ReservePreparedApprovalComposingChecked(ctx context.Context, rec approvalstore.PreparedApprovalLifecycle, logicalMachines []string, allowReplaceID string, now time.Time) (bySendID *approvalstore.PreparedApprovalLifecycle, byHash *approvalstore.PreparedApprovalLifecycle, reserved bool, err error)
 }
 
 type originLockEntry struct {
@@ -158,7 +159,7 @@ func MessageSendOwnCard(ix proto.Interaction) bool {
 }
 
 // MessageSendDurableRow reports whether a prepared_approvals row is a whitelisted message_send card.
-func MessageSendDurableRow(row db.PreparedApprovalLifecycle) bool {
+func MessageSendDurableRow(row approvalstore.PreparedApprovalLifecycle) bool {
 	return row.Family == approvalops.FamilyMessageSend && row.ToolName == "message_send"
 }
 
@@ -244,7 +245,7 @@ func ClassifyPreparedApplyError(
 	case errors.Is(applyErr, approvalops.ErrStale):
 		return "cancelled", "stale", proto.Resolution{Dismiss: true, Reason: "stale"},
 			fmt.Sprintf("The setting or resource changed after this card was prepared. Nothing was applied; a fresh approval card is required. (%v)", applyErr),
-			"approval_stale", "stale", endedError(applyErr, "assistant-answered.ended_stale"), db.PreparedApprovalCancelled, nil
+			"approval_stale", "stale", endedError(applyErr, "assistant-answered.ended_stale"), approvalstore.PreparedApprovalCancelled, nil
 	case errors.Is(applyErr, ErrWithdrawn):
 		return "cancelled", "cancelled", proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn},
 			"The approval card was withdrawn before the owner answered; nothing was applied.",
@@ -252,11 +253,11 @@ func ClassifyPreparedApplyError(
 	case errors.Is(applyErr, approvalops.ErrNotApplied):
 		return "cancelled", "cancelled", proto.Resolution{Dismiss: true, Reason: "not_applied"},
 			fmt.Sprintf("The approved change was not started: %v. Nothing was applied; correct the request or ask for a fresh approval before retrying.", applyErr),
-			"approval_not_applied", "not_applied", endedError(applyErr, "assistant-answered.ended_not_applied"), db.PreparedApprovalCancelled, nil
+			"approval_not_applied", "not_applied", endedError(applyErr, "assistant-answered.ended_not_applied"), approvalstore.PreparedApprovalCancelled, nil
 	default:
 		return "failed", "failed", orig,
 			fmt.Sprintf("The owner allowed the change, but its execution outcome is uncertain: %v. Check the current state before retrying; do not assume it applied or that nothing changed.", applyErr),
-			"", "", nil, db.PreparedApprovalFailed, applyErr
+			"", "", nil, approvalstore.PreparedApprovalFailed, applyErr
 	}
 }
 
@@ -477,7 +478,7 @@ func SameLogicalOrigin(callerLM, callerLS, cardLM, cardLS string, aliases func(s
 
 // HasLifecycleStore reports whether the configured store supports Postgres CAS lifecycle rows.
 func (c *Component) HasLifecycleStore() bool {
-	_, ok := c.host.Store().(preparedApprovalLifecycleStore)
+	_, ok := c.lifecycleStore()
 	return ok
 }
 
@@ -565,7 +566,7 @@ func (c *Component) ReserveComposing(
 	ix proto.Interaction,
 	logicalMachine, logicalSession, targetKey, draftPayloadHash, outboundEventID, sendID string,
 ) error {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+	st, ok := c.lifecycleStore()
 	if !ok {
 		return nil
 	}
@@ -580,7 +581,7 @@ func (c *Component) ReserveComposing(
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
-	if err := st.ReservePreparedApprovalComposing(writeCtx, db.PreparedApprovalLifecycle{
+	if err := st.ReservePreparedApprovalComposing(writeCtx, approvalstore.PreparedApprovalLifecycle{
 		InteractionID:    ix.ID,
 		CreatedAt:        ix.CreatedAt,
 		ExpiresAt:        expiresAt,
@@ -611,25 +612,25 @@ func (c *Component) CancelComposing(ctx context.Context, id string, createdAt ti
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
-	if lst, ok := c.host.Store().(preparedApprovalLifecycleStore); ok {
+	if lst, ok := c.lifecycleStore(); ok {
 		_, _ = lst.CancelComposingPreparedApproval(writeCtx, id, createdAt)
 		return
 	}
-	if st, ok := c.host.Store().(preparedApprovalStore); ok {
-		_ = st.FinishPreparedApproval(writeCtx, id, createdAt, db.PreparedApprovalCancelled)
+	if st, ok := c.preparedStore(); ok {
+		_ = st.FinishPreparedApproval(writeCtx, id, createdAt, approvalstore.PreparedApprovalCancelled)
 	}
 }
 
 // IsWithdrawn reports whether id's durable row is already in terminal 'withdrawn' state.
 func (c *Component) IsWithdrawn(ctx context.Context, id string) bool {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+	st, ok := c.lifecycleStore()
 	if !ok || id == "" {
 		return false
 	}
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	rec, found, err := st.GetPreparedApprovalLifecycle(readCtx, id)
-	return err == nil && found && rec.State == db.PreparedApprovalWithdrawn
+	return err == nil && found && rec.State == approvalstore.PreparedApprovalWithdrawn
 }
 
 func (c *Component) prepareDurableEnvelope(ix proto.Interaction, op approvalops.Operation) (approvalops.Durable, []byte, bool) {
@@ -690,7 +691,7 @@ func extractMessageSendTracking(d approvalops.Durable) (targetKey, draftPayloadH
 // PersistTracked persists a durable prepared approval descriptor together with its
 // message_send tracking metadata when supported by the store.
 func (c *Component) PersistTracked(ctx context.Context, ix proto.Interaction, op approvalops.Operation, aliases func(string) []string) (*approvalops.Durable, bool) {
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return nil, false
 	}
@@ -706,7 +707,7 @@ func (c *Component) PersistTracked(ctx context.Context, ix proto.Interaction, op
 			lm, ls = d.MachineID(), d.SessionID()
 		}
 		targetKey, draftHash, eventID, sendID := extractMessageSendTracking(d)
-		if err := lst.SavePreparedApprovalTracked(writeCtx, db.PreparedApprovalLifecycle{
+		if err := lst.SavePreparedApprovalTracked(writeCtx, approvalstore.PreparedApprovalLifecycle{
 			InteractionID:    ix.ID,
 			CreatedAt:        ix.CreatedAt,
 			ExpiresAt:        ix.ExpiresAt,
@@ -746,7 +747,7 @@ func (c *Component) PromoteOrPersist(ctx context.Context, ix proto.Interaction, 
 		c.clearComposing(ix.ID)
 		return nil, false, nil
 	}
-	lst, hasLC := c.host.Store().(preparedApprovalLifecycleStore)
+	lst, hasLC := c.lifecycleStore()
 	if hasLC && d.Family() == approvalops.FamilyMessageSend {
 		writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 		promoted, state, err := lst.PromotePreparedApprovalFromComposing(writeCtx, ix.ID, ix.CreatedAt, ix.ExpiresAt, envelope)
@@ -758,7 +759,7 @@ func (c *Component) PromoteOrPersist(ctx context.Context, ix proto.Interaction, 
 		if promoted {
 			return &d, true, nil
 		}
-		if state == db.PreparedApprovalWithdrawn {
+		if state == approvalstore.PreparedApprovalWithdrawn {
 			c.clearComposing(ix.ID)
 			return nil, false, ErrWithdrawn
 		}
@@ -775,15 +776,15 @@ func (c *Component) PromoteOrPersist(ctx context.Context, ix proto.Interaction, 
 }
 
 // WithdrawCAS runs the Postgres CAS withdrawal on a composing or unexpired pending row.
-func (c *Component) WithdrawCAS(ctx context.Context, id, reason string, now time.Time) (bool, db.PreparedApprovalLifecycle, bool, error) {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+func (c *Component) WithdrawCAS(ctx context.Context, id, reason string, now time.Time) (bool, approvalstore.PreparedApprovalLifecycle, bool, error) {
+	st, ok := c.lifecycleStore()
 	if !ok {
-		return false, db.PreparedApprovalLifecycle{}, false, nil
+		return false, approvalstore.PreparedApprovalLifecycle{}, false, nil
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	won, row, found, err := st.WithdrawPreparedApproval(writeCtx, id, reason, now)
-	if err == nil && (won || (found && row.State != db.PreparedApprovalComposing)) {
+	if err == nil && (won || (found && row.State != approvalstore.PreparedApprovalComposing)) {
 		c.clearComposing(id)
 	}
 	return won, row, found, err
@@ -791,36 +792,36 @@ func (c *Component) WithdrawCAS(ctx context.Context, id, reason string, now time
 
 // WithdrawLive performs the durable CAS withdrawal for a live in-memory message_send card,
 // falling back gracefully for legacy or non-durable stores without WithdrawPreparedApproval.
-func (c *Component) WithdrawLive(ctx context.Context, id string, ix proto.Interaction, hasDurable bool, reason string, now time.Time) (bool, db.PreparedApprovalLifecycle, bool, error) {
+func (c *Component) WithdrawLive(ctx context.Context, id string, ix proto.Interaction, hasDurable bool, reason string, now time.Time) (bool, approvalstore.PreparedApprovalLifecycle, bool, error) {
 	if hasDurable && c.HasLifecycleStore() {
 		return c.WithdrawCAS(ctx, id, reason, now)
 	}
 	if !ix.ExpiresAt.IsZero() && !ix.ExpiresAt.After(now) {
-		return false, db.PreparedApprovalLifecycle{InteractionID: id, State: db.PreparedApprovalExpired}, true, nil
+		return false, approvalstore.PreparedApprovalLifecycle{InteractionID: id, State: approvalstore.PreparedApprovalExpired}, true, nil
 	}
 	if hasDurable {
-		if st, ok := c.host.Store().(preparedApprovalStore); ok {
+		if st, ok := c.preparedStore(); ok {
 			readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 			state, createdAt, expiresAt, env, found, err := st.GetPreparedApproval(readCtx, id)
 			cancel()
 			if err != nil {
-				return false, db.PreparedApprovalLifecycle{}, false, err
+				return false, approvalstore.PreparedApprovalLifecycle{}, false, err
 			}
 			sameOcc := ix.CreatedAt.IsZero() || sameTimestampMicro(createdAt, ix.CreatedAt)
 			if found && sameOcc {
-				if state != db.PreparedApprovalPending || (!expiresAt.IsZero() && !expiresAt.After(now)) {
-					return false, db.PreparedApprovalLifecycle{InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, State: state, Envelope: env}, true, nil
+				if state != approvalstore.PreparedApprovalPending || (!expiresAt.IsZero() && !expiresAt.After(now)) {
+					return false, approvalstore.PreparedApprovalLifecycle{InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, State: state, Envelope: env}, true, nil
 				}
 				writeCtx, wCancel := context.WithTimeout(ctx, c.historyTimeout())
-				finErr := st.FinishPreparedApproval(writeCtx, id, createdAt, db.PreparedApprovalCancelled)
+				finErr := st.FinishPreparedApproval(writeCtx, id, createdAt, approvalstore.PreparedApprovalCancelled)
 				wCancel()
 				if finErr != nil {
-					return false, db.PreparedApprovalLifecycle{}, false, finErr
+					return false, approvalstore.PreparedApprovalLifecycle{}, false, finErr
 				}
 			}
 		}
 	}
-	return true, db.PreparedApprovalLifecycle{InteractionID: id, State: db.PreparedApprovalWithdrawn, WithdrawReason: reason}, false, nil
+	return true, approvalstore.PreparedApprovalLifecycle{InteractionID: id, State: approvalstore.PreparedApprovalWithdrawn, WithdrawReason: reason}, false, nil
 }
 
 // AuthorizeMessageSendWithdraw enforces the strict security ordering for message_send
@@ -831,29 +832,29 @@ func (c *Component) AuthorizeMessageSendWithdraw(
 	id, physMachine, physSession, reason string,
 	liveIx *proto.Interaction,
 	aliases func(string) []string,
-) (row db.PreparedApprovalLifecycle, hasRow bool, rec *db.InteractionRecord, err error) {
+) (row approvalstore.PreparedApprovalLifecycle, hasRow bool, rec *db.InteractionRecord, err error) {
 	row, hasRow, err = c.GetLifecycle(ctx, id)
 	if err != nil {
-		return db.PreparedApprovalLifecycle{}, false, nil, err
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, err
 	}
 	if hasRow && !MessageSendDurableRow(row) {
-		return db.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
 	}
 	if liveIx != nil && !MessageSendOwnCard(*liveIx) {
-		return db.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
 	}
 	if liveIx == nil && !hasRow {
 		rec, err = c.readInteractionRecord(ctx, id)
 		if err != nil {
-			return db.PreparedApprovalLifecycle{}, false, nil, err
+			return approvalstore.PreparedApprovalLifecycle{}, false, nil, err
 		}
 		if rec == nil || !MessageSendOwnCard(rec.Interaction) {
-			return db.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not a withdrawable message_send card", id)
+			return approvalstore.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not a withdrawable message_send card", id)
 		}
 	}
 	callerLM, callerLS, callerOK := c.ResolveCallerLogicalOrigin(ctx, physMachine, physSession, aliases)
 	if !callerOK {
-		return db.PreparedApprovalLifecycle{}, false, nil, NotOwnerError(id)
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, NotOwnerError(id)
 	}
 	var cardM, cardS, storedLM, storedLS string
 	switch {
@@ -866,10 +867,10 @@ func (c *Component) AuthorizeMessageSendWithdraw(
 	}
 	cardLM, cardLS, cardOK := c.ResolveCardLogicalOrigin(ctx, cardM, cardS, storedLM, storedLS, aliases)
 	if !cardOK || !SameLogicalOrigin(callerLM, callerLS, cardLM, cardLS, aliases) {
-		return db.PreparedApprovalLifecycle{}, false, nil, NotOwnerError(id)
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, NotOwnerError(id)
 	}
 	if strings.TrimSpace(reason) == "" {
-		return db.PreparedApprovalLifecycle{}, false, nil, ErrReasonRequired
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil, ErrReasonRequired
 	}
 	return row, hasRow, rec, nil
 }
@@ -1099,10 +1100,10 @@ func (c *Component) WithdrawMessageSend(
 			if lcErr != nil {
 				return "", lcErr
 			}
-			if !settled && (!hasRow || row.State == db.PreparedApprovalExecuting || row.State == db.PreparedApprovalPending) {
+			if !settled && (!hasRow || row.State == approvalstore.PreparedApprovalExecuting || row.State == approvalstore.PreparedApprovalPending) {
 				return FormatWithdrawOutcome(id, WithdrawStatusExecutionInProgress, "", "", false), nil
 			}
-			var rowPtr *db.PreparedApprovalLifecycle
+			var rowPtr *approvalstore.PreparedApprovalLifecycle
 			if hasRow {
 				rowPtr = &row
 			}
@@ -1122,7 +1123,7 @@ func (c *Component) WithdrawMessageSend(
 				if casErr != nil {
 					return "", casErr
 				}
-				var rowPtr *db.PreparedApprovalLifecycle
+				var rowPtr *approvalstore.PreparedApprovalLifecycle
 				if casFound {
 					rowPtr = &casRow
 				}
@@ -1255,7 +1256,7 @@ func (c *Component) ReserveComposingWithJournal(
 	hasClarifyReplace func(string) bool,
 	startJournal func(context.Context, proto.Interaction) error,
 ) (coalescedID string, err error) {
-	if checkedStore, ok := c.host.Store().(preparedApprovalCheckedReserveStore); ok && lm != "" && ls != "" {
+	if checkedStore, ok := c.checkedReserveStore(); ok && lm != "" && ls != "" {
 		c.markComposing(ix.ID, ix.CreatedAt)
 		token := sendID + ":" + ix.ID
 		if sendID == "" {
@@ -1266,7 +1267,7 @@ func (c *Component) ReserveComposingWithJournal(
 			expiresAt = ix.CreatedAt.Add(cmp.Or(c.approvalWaitingWindow(), 24*time.Hour)).UTC()
 		}
 		now := time.Now().UTC()
-		reserveRec := db.PreparedApprovalLifecycle{
+		reserveRec := approvalstore.PreparedApprovalLifecycle{
 			InteractionID: ix.ID, CreatedAt: ix.CreatedAt, ExpiresAt: expiresAt,
 			Family: approvalops.FamilyMessageSend, ToolName: "message_send",
 			MachineID: ix.MachineID, SessionID: ix.SessionID,
@@ -1482,10 +1483,10 @@ func (c *Component) LookupNonLiveWithdraw(
 }
 
 // GetLifecycle loads a prepared_approvals lifecycle row when supported by the store.
-func (c *Component) GetLifecycle(ctx context.Context, id string) (db.PreparedApprovalLifecycle, bool, error) {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+func (c *Component) GetLifecycle(ctx context.Context, id string) (approvalstore.PreparedApprovalLifecycle, bool, error) {
+	st, ok := c.lifecycleStore()
 	if !ok {
-		return db.PreparedApprovalLifecycle{}, false, nil
+		return approvalstore.PreparedApprovalLifecycle{}, false, nil
 	}
 	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
@@ -1495,29 +1496,29 @@ func (c *Component) GetLifecycle(ctx context.Context, id string) (db.PreparedApp
 // ClassifyEndedMessageSend turns a terminal or in-flight prepared_approvals row and/or
 // InteractionRecord into the truthful JSON withdrawal status (including outbound_event_id
 // for already_sent). Store read errors are propagated rather than downgraded to "cancelled".
-func (c *Component) ClassifyEndedMessageSend(ctx context.Context, id string, row *db.PreparedApprovalLifecycle, rec *db.InteractionRecord, now time.Time) (string, error) {
+func (c *Component) ClassifyEndedMessageSend(ctx context.Context, id string, row *approvalstore.PreparedApprovalLifecycle, rec *db.InteractionRecord, now time.Time) (string, error) {
 	if row != nil && !row.DBNow.IsZero() {
 		now = row.DBNow
 	}
 	if row != nil && row.State != "" {
 		switch row.State {
-		case db.PreparedApprovalWithdrawn:
+		case approvalstore.PreparedApprovalWithdrawn:
 			return FormatWithdrawOutcome(id, WithdrawStatusWithdrawn, row.WithdrawReason, "", true), nil
-		case db.PreparedApprovalCompleted:
+		case approvalstore.PreparedApprovalCompleted:
 			return FormatWithdrawOutcome(id, WithdrawStatusAlreadySent, "", c.lookupOutboundEventID(ctx, id, row, now), false), nil
-		case db.PreparedApprovalExecuting:
+		case approvalstore.PreparedApprovalExecuting:
 			return FormatWithdrawOutcome(id, WithdrawStatusExecutionInProgress, "", "", false), nil
-		case db.PreparedApprovalFailed, db.PreparedApprovalUncertain:
+		case approvalstore.PreparedApprovalFailed, approvalstore.PreparedApprovalUncertain:
 			return FormatWithdrawOutcome(id, WithdrawStatusExecutionUncertain, "", "", false), nil
-		case db.PreparedApprovalDenied:
+		case approvalstore.PreparedApprovalDenied:
 			return FormatWithdrawOutcome(id, WithdrawStatusAlreadyDenied, "", "", false), nil
-		case db.PreparedApprovalExpired:
+		case approvalstore.PreparedApprovalExpired:
 			return FormatWithdrawOutcome(id, WithdrawStatusExpired, "", "", false), nil
-		case db.PreparedApprovalPending:
+		case approvalstore.PreparedApprovalPending:
 			if !row.ExpiresAt.IsZero() && !row.ExpiresAt.After(now) {
 				return FormatWithdrawOutcome(id, WithdrawStatusExpired, "", "", false), nil
 			}
-		case db.PreparedApprovalCancelled:
+		case approvalstore.PreparedApprovalCancelled:
 			if rec == nil {
 				var recErr error
 				rec, recErr = c.readInteractionRecord(ctx, id)
@@ -1570,7 +1571,7 @@ func (c *Component) ClassifyEndedMessageSend(ctx context.Context, id string, row
 			return FormatWithdrawOutcome(id, WithdrawStatusCancelled, reason, "", false), nil
 		}
 	}
-	if row != nil && row.State == db.PreparedApprovalPending && (row.ExpiresAt.IsZero() || row.ExpiresAt.After(now)) {
+	if row != nil && row.State == approvalstore.PreparedApprovalPending && (row.ExpiresAt.IsZero() || row.ExpiresAt.After(now)) {
 		return FormatWithdrawOutcome(id, WithdrawStatusExecutionInProgress, "", "", false), nil
 	}
 	return FormatWithdrawOutcome(id, WithdrawStatusCancelled, "", "", false), nil
@@ -1586,7 +1587,7 @@ func (c *Component) readInteractionRecord(ctx context.Context, id string) (*db.I
 	return recStore.InteractionRecord(readCtx, id)
 }
 
-func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *db.PreparedApprovalLifecycle, now time.Time) string {
+func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *approvalstore.PreparedApprovalLifecycle, now time.Time) string {
 	if row != nil {
 		if row.OutboundEventID != "" {
 			return row.OutboundEventID
@@ -1626,12 +1627,12 @@ func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *d
 }
 
 func evaluateMessageSendCoalesce(
-	bySendID, byHash *db.PreparedApprovalLifecycle,
+	bySendID, byHash *approvalstore.PreparedApprovalLifecycle,
 	targetKey, draftPayloadHash string,
 	now time.Time,
 	hasClarifyReplace func(id string) bool,
 ) (string, error) {
-	isActive := func(r *db.PreparedApprovalLifecycle) bool {
+	isActive := func(r *approvalstore.PreparedApprovalLifecycle) bool {
 		if r == nil {
 			return false
 		}
@@ -1639,7 +1640,7 @@ func evaluateMessageSendCoalesce(
 		if !r.DBNow.IsZero() {
 			ref = r.DBNow
 		}
-		return r.State == db.PreparedApprovalComposing || (r.State == db.PreparedApprovalPending && r.ExpiresAt.After(ref))
+		return r.State == approvalstore.PreparedApprovalComposing || (r.State == approvalstore.PreparedApprovalPending && r.ExpiresAt.After(ref))
 	}
 	if bySendID != nil {
 		samePayload := bySendID.TargetKey != "" && bySendID.DraftPayloadHash != "" &&
@@ -1653,12 +1654,12 @@ func evaluateMessageSendCoalesce(
 				return "", nil
 			}
 			return "", fmt.Errorf("%w: idempotency_key conflict: active message_send approval %s already exists with different target or payload; withdraw %s with ask_user_withdraw or use a new idempotency_key", ErrMessageSendConflict, bySendID.InteractionID, bySendID.InteractionID)
-		case bySendID.State == db.PreparedApprovalCompleted:
+		case bySendID.State == approvalstore.PreparedApprovalCompleted:
 			if samePayload {
 				return "", ErrAlreadyAttempted
 			}
 			return "", fmt.Errorf("%w: idempotency_key conflict: message_send approval %s was already completed with different target or payload; use a new idempotency_key", ErrMessageSendConflict, bySendID.InteractionID)
-		case bySendID.State == db.PreparedApprovalExecuting || bySendID.State == db.PreparedApprovalFailed || bySendID.State == db.PreparedApprovalUncertain:
+		case bySendID.State == approvalstore.PreparedApprovalExecuting || bySendID.State == approvalstore.PreparedApprovalFailed || bySendID.State == approvalstore.PreparedApprovalUncertain:
 			return "", fmt.Errorf("%w: message_send approval %s is already %s; inspect current state before retrying", ErrMessageSendConflict, bySendID.InteractionID, bySendID.State)
 		}
 		// Terminal withdrawn/denied/expired/cancelled: allow fresh card (unless another active same-payload card exists via byHash).
@@ -1682,7 +1683,7 @@ func (c *Component) CheckMessageSendCoalesce(
 	aliases func(string) []string,
 	hasClarifyReplace func(id string) bool,
 ) (string, error) {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+	st, ok := c.lifecycleStore()
 	if !ok || logicalMachine == "" || logicalSession == "" {
 		return "", nil
 	}
@@ -1695,8 +1696,8 @@ func (c *Component) CheckMessageSendCoalesce(
 	return evaluateMessageSendCoalesce(bySendID, byHash, targetKey, draftPayloadHash, now, hasClarifyReplace)
 }
 
-func (c *Component) listOwnPendingMessageSends(ctx context.Context, machine, session string, aliases func(string) []string) []db.PreparedApprovalLifecycle {
-	st, ok := c.host.Store().(preparedApprovalLifecycleStore)
+func (c *Component) listOwnPendingMessageSends(ctx context.Context, machine, session string, aliases func(string) []string) []approvalstore.PreparedApprovalLifecycle {
+	st, ok := c.lifecycleStore()
 	if !ok || strings.TrimSpace(session) == "" {
 		return nil
 	}
@@ -1783,7 +1784,7 @@ func (c *Component) reconcileComposingRows(ctx context.Context, st preparedAppro
 	}
 	var rows []composingRow
 	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
-	err := st.ScanPreparedApprovalsByState(readCtx, db.PreparedApprovalComposing, func(id string, createdAt, _ time.Time, envelope []byte) error {
+	err := st.ScanPreparedApprovalsByState(readCtx, approvalstore.PreparedApprovalComposing, func(id string, createdAt, _ time.Time, envelope []byte) error {
 		rows = append(rows, composingRow{id: id, createdAt: createdAt, envelope: append([]byte(nil), envelope...)})
 		return nil
 	})
@@ -1799,7 +1800,7 @@ func (c *Component) reconcileComposingRows(ctx context.Context, st preparedAppro
 		if liveAt, live := c.livePreparedCreatedAt(row.id); live && sameTimestampMicro(liveAt, row.createdAt) {
 			continue
 		}
-		var lc db.PreparedApprovalLifecycle
+		var lc approvalstore.PreparedApprovalLifecycle
 		hasLC := false
 		if lst, ok := st.(preparedApprovalLifecycleStore); ok {
 			lcCtx, lcCancel := context.WithTimeout(ctx, c.historyTimeout())
@@ -1812,7 +1813,7 @@ func (c *Component) reconcileComposingRows(ctx context.Context, st preparedAppro
 		if lst, ok := st.(preparedApprovalLifecycleStore); ok {
 			cancelled, finErr = lst.CancelComposingPreparedApproval(writeCtx, row.id, row.createdAt)
 		} else {
-			finErr = st.FinishPreparedApproval(writeCtx, row.id, row.createdAt, db.PreparedApprovalCancelled)
+			finErr = st.FinishPreparedApproval(writeCtx, row.id, row.createdAt, approvalstore.PreparedApprovalCancelled)
 			cancelled = finErr == nil
 		}
 		wCancel()

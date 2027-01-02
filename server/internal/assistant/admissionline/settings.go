@@ -224,6 +224,16 @@ func SpillMode(cfg assistantwire.AdmissionSettings) string {
 	}
 }
 
+// NewAdmissionView starts the read model with the stored settings and built-in defaults.
+func NewAdmissionView(cfg assistantwire.AdmissionSettings) assistantwire.AdmissionView {
+	return assistantwire.AdmissionView{
+		Revision: cfg.Revision,
+		Settings: cfg,
+		Defaults: DefaultAdmissionDefaults(),
+		Machines: []assistantwire.AdmissionMachineView{},
+	}
+}
+
 // DefaultAdmissionDefaults returns the built-in default admission limits exposed by the settings API.
 func DefaultAdmissionDefaults() assistantwire.AdmissionDefaults {
 	return assistantwire.AdmissionDefaults{

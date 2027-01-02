@@ -76,6 +76,50 @@ import PersonaWire
                 "the \(page) page's first render reached \(bytes / 1024) KB of stack (limit \(limit / 1024) KB; an iPhone's main thread has about 1 MB)")
     }
 
+    /// A chat with real transcript rows renders `stackRowView` → `lineView` → `rowView` → `userRow` inside
+    /// `ForEach(stackRows)`, which an empty `Page.session` never evaluates. Measure both the main assistant chat and a dev
+    /// session with populated user/assistant/tool items so Debug row-builder frames stay well inside an iPhone's 1 MB stack.
+    @Test(arguments: [ChatStyle.assistant, ChatStyle.dev])
+    func aChatWithTranscriptRowsFitsAPhonesMainThreadStack(_ style: ChatStyle) throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "stack-rows-\(style)-" + UUID().uuidString))
+        let key = SessionKey(machineID: "box", sessionID: "stack-rows-\(style)")
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = model.chat(key)
+        let items = [
+            Item(id: "1#0", seq: 1, ts: base, role: "user", kind: .text, text: "Check the main chat crash",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+            Item(id: "2#0", seq: 2, ts: base.addingTimeInterval(1), role: "assistant", kind: .toolUse, text: nil,
+                 toolUseID: "tool-1", toolName: "Read", toolInput: "{\"file_path\":\"ChatView.swift\"}",
+                 isError: nil, image: nil),
+            Item(id: "3#0", seq: 3, ts: base.addingTimeInterval(2), role: "assistant", kind: .toolResult, text: "ok",
+                 toolUseID: "tool-1", toolName: "Read", toolInput: nil, isError: false, image: nil),
+            Item(id: "4#0", seq: 4, ts: base.addingTimeInterval(3), role: "assistant", kind: .text,
+                 text: "Found the Debug stack overflow in `ChatView` row rendering.",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+        ]
+        let rebuilt = ChatStore.rebuildWithDerived(items, settled: nil)
+        store.items = items
+        store.rows = rebuilt.rows
+        store.blocks = rebuilt.blocks
+        store.applyDerived(rebuilt.derived)
+        store.loadedOnce = true
+        store.blocksWindow.loadedOnce = true
+        store.version &+= 1
+        #expect(!store.blocks.isEmpty, "populated chat fixture must produce transcript blocks so stackRowView renders")
+        // Also arm a pending messageJump so `appeared()` exercises `takeMessageJump()` → `model.messageJump = nil`
+        // (the exact path that flushed `ForEachChild.updateValue()` synchronously on the phone).
+        model.messageJump = MessageJump(key: key, item: "1#0")
+
+        let root = AnyView(NavigationStack { ChatView(key: key, style: style) })
+        let (bytes, window) = StackPeak.render(root.environment(model), in: scene)
+        defer { window.isHidden = true }
+        let limit = StackPeak.pageBudget
+        print("MainPagesStackTests: populated-\(style) \(bytes / 1024) KB (limit \(limit / 1024) KB)")
+        #expect(bytes < limit,
+                "a populated \(style) chat's first render reached \(bytes / 1024) KB of stack (limit \(limit / 1024) KB; an iPhone's main thread has about 1 MB)")
+    }
+
     /// The measure itself: a page known to be shallow stays far under the budget, so a failure above is the page's.
     @Test func aPlainListIsFarUnderTheBudget() throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)

@@ -366,73 +366,111 @@ struct UserBubble: View, Equatable {
         let images = d.images
         let hasExternalSource = ChannelSource.possible(item.clientMsgID) || external != nil
         let presentation = CardReplyPlacement.presentation(row: d, place: cardReplyPlace, hasExternalSource: hasExternalSource)
-        Group {
-            switch presentation {
-            case .attached(let source):
-                VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: true, cardLineID: nil)
-                    if let note = d.side { SideRequestLine(note: note, key: key) }
-                    if let branchSwitcher, let onBranchPrev, let onBranchNext {
-                        BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            case .receipt(let source, let cardLineID):
-                VStack(alignment: .trailing, spacing: Theme.Space.sm) {
-                    if !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: item.id) }
-                    if !images.isEmpty, let loadImage {
-                        AttachedImages(paths: images, load: loadImage.load)
-                    }
-                    if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
-                    if let openFile, !d.chips.isEmpty { FileChips(paths: d.chips, open: openFile.open) }
-                    CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: false, cardLineID: cardLineID)
-                    if let note = d.side { SideRequestLine(note: note, key: key) }
-                    if let branchSwitcher, let onBranchPrev, let onBranchNext {
-                        BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            case .bubble:
-                // What the user picked to go with it opens the bubble as quotes; the hub's own context folds above it.
-                let quotes = ContextRef.quotes(parsed.refs) ?? []
-                VStack(alignment: .trailing, spacing: Theme.Space.sm) {
-                    if quotes.isEmpty, !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: item.id) }
-                    if !images.isEmpty, let loadImage {
-                        AttachedImages(paths: images, load: loadImage.load)
-                    }
-                    if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
-                    if !shown.isEmpty || !quotes.isEmpty {
-                        UserBubbleGutterLayout {
-                            let fold = BubbleFoldKey(id: item.id)
-                            UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead, fold: fold)
-                                .environment(\.pressesLinks, d.pressesLinks) // #26211
-                                .messageLongPress(id: item.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
-                                    UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead)
-                                }
-                        }
-                    }
-                    if let openFile { FileChips(paths: d.chips, open: openFile.open) }
-                    // Came in from a channel (WeChat, the Feishu bot…): 「来自 微信」 under it; an extension opened the conversation
-                    // with it: 「来自 飞书 /agent」.
-                    if ChannelSource.possible(item.clientMsgID) {
-                        ChannelSourceLine(clientMsgID: item.clientMsgID)
-                    } else if let external {
-                        ExternalSourceLine(source: external, opener: opener)
-                    }
-                    if d.cardSource != nil {
-                        Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                            .accessibilityIdentifier("assistant-card-source")
-                    }
-                    if let note = d.side { SideRequestLine(note: note, key: key) }
-                    if let branchSwitcher, let onBranchPrev, let onBranchNext {
-                        BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
+        presentationView(presentation, key: key, d: d, parsed: parsed, shown: shown, images: images)
+            .lookUpFiles(d.asked)
+            .messageActionBar(id: item.id, text: shown, isUser: true, date: item.ts, starItem: item)
+    }
+
+    private func presentationView(
+        _ presentation: CardReplyPresentation,
+        key: String,
+        d: UserRowText,
+        parsed: (refs: [ContextRef], rest: String),
+        shown: String,
+        images: [String]
+    ) -> AnyView {
+        switch presentation {
+        case .attached(let source):
+            return attachedPresentation(source: source, key: key, d: d, shown: shown)
+        case .receipt(let source, let cardLineID):
+            return receiptPresentation(source: source, cardLineID: cardLineID, key: key, d: d, parsed: parsed, shown: shown, images: images)
+        case .bubble:
+            return bubblePresentation(key: key, d: d, parsed: parsed, shown: shown, images: images)
+        }
+    }
+
+    private func attachedPresentation(source: AssistantActionSource.Parsed, key: String, d: UserRowText, shown: String) -> AnyView {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: true, cardLineID: nil)
+            if let note = d.side { SideRequestLine(note: note, key: key) }
+            if let branchSwitcher, let onBranchPrev, let onBranchNext {
+                BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
             }
         }
-        .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: shown, isUser: true, date: item.ts, starItem: item)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .stackSegment()
+    }
+
+    private func receiptPresentation(
+        source: AssistantActionSource.Parsed,
+        cardLineID: String?,
+        key: String,
+        d: UserRowText,
+        parsed: (refs: [ContextRef], rest: String),
+        shown: String,
+        images: [String]
+    ) -> AnyView {
+        VStack(alignment: .trailing, spacing: Theme.Space.sm) {
+            if !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: item.id) }
+            if !images.isEmpty, let loadImage {
+                AttachedImages(paths: images, load: loadImage.load)
+            }
+            if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
+            if let openFile, !d.chips.isEmpty { FileChips(paths: d.chips, open: openFile.open) }
+            CardReplyNote(id: item.id, text: shown, source: source, pathRefs: d.pathRefs, attached: false, cardLineID: cardLineID)
+            if let note = d.side { SideRequestLine(note: note, key: key) }
+            if let branchSwitcher, let onBranchPrev, let onBranchNext {
+                BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .stackSegment()
+    }
+
+    private func bubblePresentation(
+        key: String,
+        d: UserRowText,
+        parsed: (refs: [ContextRef], rest: String),
+        shown: String,
+        images: [String]
+    ) -> AnyView {
+        // What the user picked to go with it opens the bubble as quotes; the hub's own context folds above it.
+        let quotes = ContextRef.quotes(parsed.refs) ?? []
+        return VStack(alignment: .trailing, spacing: Theme.Space.sm) {
+            if quotes.isEmpty, !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: item.id) }
+            if !images.isEmpty, let loadImage {
+                AttachedImages(paths: images, load: loadImage.load)
+            }
+            if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
+            if !shown.isEmpty || !quotes.isEmpty {
+                UserBubbleGutterLayout {
+                    let fold = BubbleFoldKey(id: item.id)
+                    UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead, fold: fold)
+                        .environment(\.pressesLinks, d.pressesLinks) // #26211
+                        .messageLongPress(id: item.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
+                            UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead)
+                        }
+                }
+            }
+            if let openFile { FileChips(paths: d.chips, open: openFile.open) }
+            // Came in from a channel (WeChat, the Feishu bot…): 「来自 微信」 under it; an extension opened the conversation
+            // with it: 「来自 飞书 /agent」.
+            if ChannelSource.possible(item.clientMsgID) {
+                ChannelSourceLine(clientMsgID: item.clientMsgID)
+            } else if let external {
+                ExternalSourceLine(source: external, opener: opener)
+            }
+            if d.cardSource != nil {
+                Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityIdentifier("assistant-card-source")
+            }
+            if let note = d.side { SideRequestLine(note: note, key: key) }
+            if let branchSwitcher, let onBranchPrev, let onBranchNext {
+                BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .stackSegment()
     }
 }
 

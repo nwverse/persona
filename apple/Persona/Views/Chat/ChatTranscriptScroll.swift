@@ -1826,76 +1826,13 @@ extension ChatView {
             // The first message of a conversation, not in the transcript yet: its day over it, as the new-conversation
             // page drew it (`FirstMessagePending`) and the transcript's lines will (#1911).
             if style == .assistant, lines.isEmpty, !pending.isEmpty { DayLine(date: .now).flippedBack() }
-            switch ChatLines.placeholder(lines: lines, hasTranscript: !backgroundActivity && (!rows.isEmpty || !store.tailBranches.isEmpty || editBranches.viewingHistory),
-                                         hasPending: !kept.isEmpty || !pending.isEmpty || !store.pending.isEmpty || !store.arriving.isEmpty,
-                                         hasLiveText: hasLiveTail,
-                                         loadedOnce: store.blocksWindow.loadedOnce || store.blocksWindow.anchored, historyNotFound: store.historyNotFound) {
-            case .loading:
-                ChatSkeleton().flippedBack().accessibilityIdentifier("chat-loading-placeholder")
-            case .empty:
-                if backgroundActivity {
-                    EmptyStateView(symbol: Theme.Icon.recent, title: String(localized: "No background activity"),
-                                   message: String(localized: "Completed quiet rounds stay here for you to inspect."))
-                        .flippedBack().accessibilityIdentifier("background-activity-empty")
-                } else if model.session(key)?.isStopped == true, !canAutoResumeStopped() { // read-only (#4754): nothing to start from here
-                    EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages"),
-                                   message: String(localized: "This Agent stopped before it left any messages."))
-                        .flippedBack().accessibilityIdentifier("chat-empty-placeholder")
-                } else if model.session(key)?.awaitingFirstMessage == true {
-                    // A Codex opened with no first message (docs/integrations/codex.md「Standalone TUI takeover」):
-                    // it waits for one, sent from here or typed in its terminal. Said once, here, as the web's note.
-                    let computer = model.machine(key.machineRef)?.title ?? key.machineID
-                    EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages yet"),
-                                   message: String(localized: "Codex is open on \(computer). Send its first message below, or type it in its terminal."))
-                        .flippedBack().accessibilityIdentifier("chat.codexWaiting")
-                } else {
-                    EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages yet"), message: String(localized: "Send a message to get started."))
-                        .flippedBack().accessibilityIdentifier("chat-empty-placeholder")
-                }
-            case .historyNotFound:
-                ItemsLoadErrorHintView(
-                    canCompose: canComposeHistoryNotFound,
-                    retrying: store.retryingItems,
-                    onRetry: { model.retryLoadItems(shownKey) }
-                )
-                .flippedBack()
-            case .none: EmptyView()
-            }
-            #if canImport(PersonaAgentSwitch)
-            let nextEngineWindow = scratch.nextEngineWindow
-            let hasLoadingEarlierLeg = nextEngineWindow != nil
-                && nextEngineWindow?.session.sessionID.rawValue != shownKey.sessionID
-                && !engineHistory.isFailed(nextEngineWindow!.session.sessionID.rawValue)
-            let earlierLegTaskKey = nextEngineWindow.map { "\($0.index):\($0.session.sessionID.rawValue):\(engineHistory.version)" } ?? ""
-            #else
-            let hasLoadingEarlierLeg = false
-            let earlierLegTaskKey = ""
-            #endif
-            if store.hasMore || hasLoadingEarlierLeg || (store.showingEarlierHistory && store.earlierBefore != nil) {
-                // Reaching the far (oldest) end loads the page before it — only once the user has dragged the list.
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, Theme.Space.sm)
-                    .task(id: "\(rows.first?.id ?? "")|\(store.earlierBefore ?? 0)|\(earlierLegTaskKey)|\(userScrolled)") {
-                        guard userScrolled else { return }
-                        if store.hasMore {
-                            guard scratch.olderPaging.begin(hasMore: store.hasMore, loading: store.isLoadingOlder) else { return }
-                            defer { scratch.olderPaging.finish() }
-                            await model.loadOlder(shownKey, turns: Self.olderPageTurns(for: lines))
-                        } else if store.showingEarlierHistory && store.earlierBefore != nil {
-                            await model.loadOlder(shownKey, turns: Self.olderPageTurns(for: lines))
-                        } else {
-                            #if canImport(PersonaAgentSwitch)
-                            if let next = scratch.nextEngineWindow,
-                               next.session.sessionID.rawValue != shownKey.sessionID,
-                               !engineHistory.isFailed(next.session.sessionID.rawValue) {
-                                await engineHistory.loadNext(window: next, machineRef: shownKey.machineRef, api: model.api(shownKey.group))
-                            }
-                            #endif
-                        }
-                    }
-            }
+            chatPlaceholderRow(
+                lines: lines,
+                hasTranscript: !backgroundActivity && (!rows.isEmpty || !store.tailBranches.isEmpty || editBranches.viewingHistory),
+                hasPending: !kept.isEmpty || !pending.isEmpty || !store.pending.isEmpty || !store.arriving.isEmpty,
+                store: store
+            )
+            chatOlderPagingRow(store: store, lines: lines, firstRowID: rows.first?.id ?? "")
             #if os(iOS)
             earlierHistoryFooter
             #endif
@@ -1903,6 +1840,89 @@ extension ChatView {
         .scrollTargetLayout()
         .coordinateSpace(.named(ChatPin.space))
         .background { ChatPin.Finder(pin: pin) }
+    }
+
+    /// Erased placeholder row so `chatRows`'s `LazyVStack` closure does not reserve Debug stack slots for all six
+    /// empty/loading/error branches on every render (`MainPagesStackTests`, #6735).
+    private func chatPlaceholderRow(lines: [ChatLine], hasTranscript: Bool, hasPending: Bool, store: ChatStore) -> AnyView {
+        switch ChatLines.placeholder(lines: lines, hasTranscript: hasTranscript, hasPending: hasPending,
+                                     hasLiveText: hasLiveTail,
+                                     loadedOnce: store.blocksWindow.loadedOnce || store.blocksWindow.anchored,
+                                     historyNotFound: store.historyNotFound) {
+        case .loading:
+            return ChatSkeleton().flippedBack().accessibilityIdentifier("chat-loading-placeholder").stackSegment()
+        case .empty:
+            if backgroundActivity {
+                return EmptyStateView(symbol: Theme.Icon.recent, title: String(localized: "No background activity"),
+                                      message: String(localized: "Completed quiet rounds stay here for you to inspect."))
+                    .flippedBack().accessibilityIdentifier("background-activity-empty").stackSegment()
+            } else if model.session(key)?.isStopped == true, !canAutoResumeStopped() { // read-only (#4754): nothing to start from here
+                return EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages"),
+                                      message: String(localized: "This Agent stopped before it left any messages."))
+                    .flippedBack().accessibilityIdentifier("chat-empty-placeholder").stackSegment()
+            } else if model.session(key)?.awaitingFirstMessage == true {
+                // A Codex opened with no first message (docs/integrations/codex.md「Standalone TUI takeover」):
+                // it waits for one, sent from here or typed in its terminal. Said once, here, as the web's note.
+                let computer = model.machine(key.machineRef)?.title ?? key.machineID
+                return EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages yet"),
+                                      message: String(localized: "Codex is open on \(computer). Send its first message below, or type it in its terminal."))
+                    .flippedBack().accessibilityIdentifier("chat.codexWaiting").stackSegment()
+            } else {
+                return EmptyStateView(symbol: Theme.Icon.conversation, title: String(localized: "No messages yet"),
+                                      message: String(localized: "Send a message to get started."))
+                    .flippedBack().accessibilityIdentifier("chat-empty-placeholder").stackSegment()
+            }
+        case .historyNotFound:
+            return ItemsLoadErrorHintView(
+                canCompose: canComposeHistoryNotFound,
+                retrying: store.retryingItems,
+                onRetry: { model.retryLoadItems(shownKey) }
+            )
+            .flippedBack()
+            .stackSegment()
+        case .none:
+            return EmptyView().stackSegment()
+        }
+    }
+
+    private func chatOlderPagingRow(store: ChatStore, lines: [ChatLine], firstRowID: String) -> AnyView {
+        #if canImport(PersonaAgentSwitch)
+        let nextEngineWindow = scratch.nextEngineWindow
+        let hasLoadingEarlierLeg = nextEngineWindow != nil
+            && nextEngineWindow?.session.sessionID.rawValue != shownKey.sessionID
+            && !engineHistory.isFailed(nextEngineWindow!.session.sessionID.rawValue)
+        let earlierLegTaskKey = nextEngineWindow.map { "\($0.index):\($0.session.sessionID.rawValue):\(engineHistory.version)" } ?? ""
+        #else
+        let hasLoadingEarlierLeg = false
+        let earlierLegTaskKey = ""
+        #endif
+        guard store.hasMore || hasLoadingEarlierLeg || (store.showingEarlierHistory && store.earlierBefore != nil) else {
+            return EmptyView().stackSegment()
+        }
+        // Reaching the far (oldest) end loads the page before it — only once the user has dragged the list.
+        return ProgressView()
+            .controlSize(.small)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Theme.Space.sm)
+            .task(id: "\(firstRowID)|\(store.earlierBefore ?? 0)|\(earlierLegTaskKey)|\(userScrolled)") {
+                guard userScrolled else { return }
+                if store.hasMore {
+                    guard scratch.olderPaging.begin(hasMore: store.hasMore, loading: store.isLoadingOlder) else { return }
+                    defer { scratch.olderPaging.finish() }
+                    await model.loadOlder(shownKey, turns: Self.olderPageTurns(for: lines))
+                } else if store.showingEarlierHistory && store.earlierBefore != nil {
+                    await model.loadOlder(shownKey, turns: Self.olderPageTurns(for: lines))
+                } else {
+                    #if canImport(PersonaAgentSwitch)
+                    if let next = scratch.nextEngineWindow,
+                       next.session.sessionID.rawValue != shownKey.sessionID,
+                       !engineHistory.isFailed(next.session.sessionID.rawValue) {
+                        await engineHistory.loadNext(window: next, machineRef: shownKey.machineRef, api: model.api(shownKey.group))
+                    }
+                    #endif
+                }
+            }
+            .stackSegment()
     }
 
     var assistantRetryLabel: String? {
@@ -1957,39 +1977,46 @@ extension ChatView {
 
     /// One direct row inside the flipped transcript `LazyVStack`. Split out of `chatRows` to keep `chatRows` small
     /// for Swift type-checking and Debug stack depth (`MainPagesStackTests`).
-    @ViewBuilder func stackRowView(
+    /// Erases each stack-row branch and cuts the `.line` modifier chain with `.stackSegment()` so Debug (`-Onone`) builds do
+    /// not accumulate nested opaque View intermediates across `stackRowView` → `lineView` → `rowView` → `userRow`
+    /// (`MainPagesStackTests`, #6735).
+    func stackRowView(
         _ row: ChatStackRow,
         openRecap: ChatLines.OpenRecap?,
         newestID: String?,
         beforeNewestID: String?,
         lastLineID: String?,
         questionLayout: ChatQuestionReadLayout?
-    ) -> some View {
+    ) -> AnyView {
         switch row {
         case .live:
             if showsMinimalReplyProgress {
-                TypingIndicator(text: String(localized: "Working…"), compact: true)
+                return TypingIndicator(text: String(localized: "Working…"), compact: true)
                     .accessibilityIdentifier("assistant-reply-progress")
                     .flippedBack()
-            } else {
-                ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
+                    .stackSegment()
             }
+            return ChatLiveText(store: store, held: frozen?.text, hidesBotmuxSentinel: isBotmuxSession && botmuxMode == .decoded)
+                .stackSegment()
         case .retry(let label):
-            TypingIndicator(text: label, compact: minimalReplies)
+            return TypingIndicator(text: label, compact: minimalReplies)
                 .minimumScaleFactor(0.5)
                 .flippedBack()
+                .stackSegment()
         case .sendFeedback(let phase):
-            TypingIndicator(text: phase.label)
+            return TypingIndicator(text: phase.label)
                 .flippedBack()
                 #if DEBUG
                 .onAppear { store.traceSendFeedback(phase) }
                 .onChange(of: phase) { _, phase in store.traceSendFeedback(phase) }
                 #endif
+                .stackSegment()
         case .startingTurn:
-            TypingIndicator(text: String(localized: "\(style == .assistant ? model.assistantShownName : (session?.agentLabel ?? "Claude")) is getting ready…"))
+            return TypingIndicator(text: String(localized: "\(style == .assistant ? model.assistantShownName : (session?.agentLabel ?? "Claude")) is getting ready…"))
                 .flippedBack()
+                .stackSegment()
         case .pending(let msg):
-            pendingBubble(msg)
+            return pendingBubble(msg)
                 #if os(iOS)
                 .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
                 #endif
@@ -1998,8 +2025,9 @@ extension ChatView {
                         rowSpanProbe(id: row.id, onSpan: beforeNewestPlaced)
                     }
                 }
+                .stackSegment()
         case .undelivered(let m):
-            undeliveredBubble(m)
+            return undeliveredBubble(m)
                 #if os(iOS)
                 .allowsHitTesting(!pick.on) // not sent yet: never picked, and quiet while selecting
                 #endif
@@ -2008,55 +2036,71 @@ extension ChatView {
                         rowSpanProbe(id: row.id, onSpan: beforeNewestPlaced)
                     }
                 }
+                .stackSegment()
         case .line(let line):
-            Group {
-                if let openRecap, openRecap.line == line.id {
-                    recapInFlow(openRecap)
-                } else if let slice = line.processSlice, let owner = line.processParentID {
-                    lineView(line, lastLineID: lastLineID)
-                        .padding(.leading, WorkCardSlice.contentLeading(typeSize))
-                        .padding(.trailing, WorkCardSlice.inset)
-                        .workStepSlice(slice)
-                        .unfolding(stepUnfolding(owner))
-                } else {
-                    lineView(line, lastLineID: lastLineID)
+            return lineStackRowView(line, openRecap: openRecap, newestID: newestID,
+                                    lastLineID: lastLineID, questionLayout: questionLayout)
+        }
+    }
+
+    private func lineStackRowView(
+        _ line: ChatLine,
+        openRecap: ChatLines.OpenRecap?,
+        newestID: String?,
+        lastLineID: String?,
+        questionLayout: ChatQuestionReadLayout?
+    ) -> AnyView {
+        let base: AnyView
+        if let openRecap, openRecap.line == line.id {
+            base = recapInFlow(openRecap).stackSegment()
+        } else if let slice = line.processSlice, let owner = line.processParentID {
+            base = lineView(line, lastLineID: lastLineID)
+                .padding(.leading, WorkCardSlice.contentLeading(typeSize))
+                .padding(.trailing, WorkCardSlice.inset)
+                .workStepSlice(slice)
+                .unfolding(stepUnfolding(owner))
+                .stackSegment()
+        } else {
+            base = lineView(line, lastLineID: lastLineID)
+        }
+        let stage1 = base
+            .transformEnvironment(\.openFold) { open in
+                guard let parent = line.backgroundFoldParentID else { return }
+                open = { [model, shownKey] inner in
+                    if !(await model.expandBackgroundInnerFold(shownKey, parentID: parent, fold: inner)) {
+                        throw CancellationError()
+                    }
                 }
             }
-                .transformEnvironment(\.openFold) { open in
-                    guard let parent = line.backgroundFoldParentID else { return }
-                    open = { [model, shownKey] inner in
-                        if !(await model.expandBackgroundInnerFold(shownKey, parentID: parent, fold: inner)) {
-                            throw CancellationError()
-                        }
-                    }
+            #if os(iOS)
+            .pickable(Self.pickBar(line), mark: Self.pickMark(line), pick: pick, selecting: pick.on, refused: pickRefused)
+            #endif
+            .background { if let flash = quoteFlash, flash.line == line.id { QuoteFlash(hold: flash.hold).id(flash.id) } }
+            .flippedBack()
+            .stackSegment()
+        return stage1
+            .debugLineY(line.id, scratch)
+            #if DEBUG
+            .background {
+                if let fixture = streamScrollFixture { ScrollTrace.RowProbe(handoff: fixture.handoff, id: line.id) }
+            }
+            #endif
+            // In the list's content, which scrolling does not change: reported only on the newest line when laid out.
+            .background {
+                if line.id == newestID {
+                    rowSpanProbe(id: line.id, onSpan: newestPlaced)
                 }
-                #if os(iOS)
-                .pickable(Self.pickBar(line), mark: Self.pickMark(line), pick: pick, selecting: pick.on, refused: pickRefused)
-                #endif
-                .background { if let flash = quoteFlash, flash.line == line.id { QuoteFlash(hold: flash.hold).id(flash.id) } }
-                .flippedBack()
-                .debugLineY(line.id, scratch)
-                #if DEBUG
-                .background {
-                    if let fixture = streamScrollFixture { ScrollTrace.RowProbe(handoff: fixture.handoff, id: line.id) }
+            }
+            #if os(iOS)
+            .background {
+                if let questionLayout, let part = line.questionReadPart {
+                    ChatQuestionReadBounds(layout: questionLayout, id: line.id, part: part)
                 }
-                #endif
-                // In the list's content, which scrolling does not change: reported only on the newest line when laid out.
-                .background {
-                    if line.id == newestID {
-                        rowSpanProbe(id: line.id, onSpan: newestPlaced)
-                    }
-                }
-                #if os(iOS)
-                .background {
-                    if let questionLayout, let part = line.questionReadPart {
-                        ChatQuestionReadBounds(layout: questionLayout, id: line.id, part: part)
-                    }
-                }
-                #endif
-                .landingFrame(line.id == landing, scratch)
-                .zIndex(menu.selected != nil && line.holds(menu.selected) ? 1 : 0)
-        }
+            }
+            #endif
+            .landingFrame(line.id == landing, scratch)
+            .zIndex(menu.selected != nil && line.holds(menu.selected) ? 1 : 0)
+            .stackSegment()
     }
 
     /// Zero-draw content-space span observer placed in a row's `.background` so only boundary rows (`newestID` and
@@ -3106,77 +3150,92 @@ extension ChatView {
     }
 
     /// A user's line: a bubble, or what stands for it (a message from a source, one Persona injected, a loop's tick, a peer's).
-    @ViewBuilder func userRow(_ i: Item, showsSource: Bool, hidesPrompt: Bool, compactSourceLabel: String?) -> some View {
+    /// Returns an erased `AnyView` and delegates the heavy edit/bubble branches to small helpers so Debug builds (`-Onone`) do
+    /// not reserve stack slots for every branch on entry (`MainPagesStackTests`, #6735).
+    func userRow(_ i: Item, showsSource: Bool, hidesPrompt: Bool, compactSourceLabel: String?) -> AnyView {
         if botmuxMode == .decoded, i.botmux?.isInbound == true {
-            BotmuxMessagesView(item: i).equatable()
-        } else if let source = MessageSource.of(i) {
-            SourceMessage(item: i, source: source, showsSource: showsSource, hidesPrompt: hidesPrompt,
-                          compactLabel: compactSourceLabel).equatable()
-        } else if let n = Injected.of(i) {
-            // Persona's message for the model: one line in its place, never its words (docs/protocol/protocol.md「Messages injected by Persona」).
-            InjectedLine(item: i, injected: n, conversation: style == .assistant ? shownKey.sessionID : nil)
-        } else if (i.text ?? "").hasPrefix("/loop") {
-            LoopTickRow(item: i)
-        } else if let from = i.from {
-            PeerMessage(item: i, from: from)
-        } else if let edit = editBranches.activeEdit, edit.itemID == i.id {
-            InPlaceEditBubble(
-                text: Binding(
-                    get: { editBranches.activeEdit?.draftText ?? edit.draftText },
-                    set: { editBranches.activeEdit?.draftText = $0 }
-                ),
-                quotes: edit.payload.quotes,
-                confirmNotice: edit.confirmNotice,
-                turnsAfter: edit.turnsAfter,
-                backgroundTurnsAfter: edit.backgroundTurnsAfter,
-                hasImages: edit.payload.hasImages,
-                branchChanged: edit.branchChanged,
-                submitting: edit.submitting,
-                error: edit.error,
-                canSubmit: edit.canSubmit,
-                onCancel: { editBranches.cancelEdit() },
-                onSubmit: {
-                    Task {
-                        await editBranches.submitEdit(
-                            model: model,
-                            items: store.itemsWithBranchGroups,
-                            currentHistory: store.history,
-                            currentTailID: store.items.last?.id
-                        )
-                    }
-                }
-            )
-        } else {
-            let opening = externalOpening(i)
-            let switcher = branchProjection.switchers[i.id]
-            let group = switcher.flatMap { s in
-                store.itemsWithBranchGroups.first(where: { $0.branchGroup?.groupID == s.groupID })?.branchGroup
-            }
-            UserBubble(
-                item: i,
-                external: opening?.source,
-                opener: opening?.opener,
-                branchSwitcher: switcher,
-                onBranchPrev: group.map { g in
-                    { invalidateScrollWork(); editBranches.navigateVersion(group: g, delta: -1, key: shownKey, model: model) }
-                },
-                onBranchNext: group.map { g in
-                    { invalidateScrollWork(); editBranches.navigateVersion(group: g, delta: 1, key: shownKey, model: model) }
-                },
-                cardReplyPlace: scratch.cardReplyPlaces[i.id]
-            ).equatable()
+            return BotmuxMessagesView(item: i).equatable().stackSegment()
         }
+        if let source = MessageSource.of(i) {
+            return SourceMessage(item: i, source: source, showsSource: showsSource, hidesPrompt: hidesPrompt,
+                                 compactLabel: compactSourceLabel).equatable().stackSegment()
+        }
+        if let n = Injected.of(i) {
+            // Persona's message for the model: one line in its place, never its words (docs/protocol/protocol.md「Messages injected by Persona」).
+            return InjectedLine(item: i, injected: n, conversation: style == .assistant ? shownKey.sessionID : nil).stackSegment()
+        }
+        if (i.text ?? "").hasPrefix("/loop") {
+            return LoopTickRow(item: i).stackSegment()
+        }
+        if let from = i.from {
+            return PeerMessage(item: i, from: from).stackSegment()
+        }
+        if let edit = editBranches.activeEdit, edit.itemID == i.id {
+            return inPlaceEditUserRow(edit)
+        }
+        return userBubbleRow(i)
     }
 
-    @ViewBuilder func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true,
-                                     hidesPrompt: Bool = false, compactSourceLabel: String? = nil,
-                                     replyModel: ReplyModel? = nil, showsPageShortcuts: Bool = true) -> some View {
+    private func inPlaceEditUserRow(_ edit: ChatRewindEditController.ActiveEdit) -> AnyView {
+        InPlaceEditBubble(
+            text: Binding(
+                get: { editBranches.activeEdit?.draftText ?? edit.draftText },
+                set: { editBranches.activeEdit?.draftText = $0 }
+            ),
+            quotes: edit.payload.quotes,
+            confirmNotice: edit.confirmNotice,
+            turnsAfter: edit.turnsAfter,
+            backgroundTurnsAfter: edit.backgroundTurnsAfter,
+            hasImages: edit.payload.hasImages,
+            branchChanged: edit.branchChanged,
+            submitting: edit.submitting,
+            error: edit.error,
+            canSubmit: edit.canSubmit,
+            onCancel: { editBranches.cancelEdit() },
+            onSubmit: {
+                Task {
+                    await editBranches.submitEdit(
+                        model: model,
+                        items: store.itemsWithBranchGroups,
+                        currentHistory: store.history,
+                        currentTailID: store.items.last?.id
+                    )
+                }
+            }
+        ).stackSegment()
+    }
+
+    private func userBubbleRow(_ i: Item) -> AnyView {
+        let opening = externalOpening(i)
+        let switcher = branchProjection.switchers[i.id]
+        let group = switcher.flatMap { s in
+            store.itemsWithBranchGroups.first(where: { $0.branchGroup?.groupID == s.groupID })?.branchGroup
+        }
+        return UserBubble(
+            item: i,
+            external: opening?.source,
+            opener: opening?.opener,
+            branchSwitcher: switcher,
+            onBranchPrev: group.map { g in
+                { invalidateScrollWork(); editBranches.navigateVersion(group: g, delta: -1, key: shownKey, model: model) }
+            },
+            onBranchNext: group.map { g in
+                { invalidateScrollWork(); editBranches.navigateVersion(group: g, delta: 1, key: shownKey, model: model) }
+            },
+            cardReplyPlace: scratch.cardReplyPlaces[i.id]
+        ).equatable().stackSegment()
+    }
+
+    func rowView(_ row: ChatRow, isLatest: Bool, live: Bool, showsSource: Bool = true,
+                 hidesPrompt: Bool = false, compactSourceLabel: String? = nil,
+                 replyModel: ReplyModel? = nil, showsPageShortcuts: Bool = true) -> AnyView {
         switch row {
         case .user(let i):
-            userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt, compactSourceLabel: compactSourceLabel)
+            return userRow(i, showsSource: showsSource, hidesPrompt: hidesPrompt, compactSourceLabel: compactSourceLabel)
                 .chatMark("chat.user." + i.id)
+                .stackSegment()
         case .assistant(let i):
-            VStack(alignment: .leading, spacing: 0) {
+            return VStack(alignment: .leading, spacing: 0) {
                 if botmuxMode == .decoded, i.botmux?.kind == "reply" {
                     BotmuxMessagesView(item: i).equatable().chatMark("chat.answer." + i.id)
                 } else {
@@ -3184,33 +3243,36 @@ extension ChatView {
                 }
                 if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
                 ReplyUsageFooter(item: i)
-            }
+            }.stackSegment()
         case .thinking(let i):
-            if style == .dev && live { ThinkingRow(item: i) }
+            guard style == .dev && live else { return EmptyView().stackSegment() }
+            return ThinkingRow(item: i).stackSegment()
         case .tools(let steps):
             // Only a linked message's rows (`linkedDirectionMessage`, never live) reach here with tools: a chat's tool
             // rows are always in a turn's work line (`ChatBlock.build`).
-            AssistantToolsRow(steps: steps)
-        case .notice(let i): NoticeRow(item: i)
-        case .recap(let i): RecapCard(item: i)
+            return AssistantToolsRow(steps: steps).stackSegment()
+        case .notice(let i):
+            return NoticeRow(item: i).stackSegment()
+        case .recap(let i):
+            return RecapCard(item: i).stackSegment()
         case .page(let i):
-            VStack(alignment: .leading, spacing: Theme.Space.flush) {
+            return VStack(alignment: .leading, spacing: Theme.Space.flush) {
                 ReplyPageCard(item: i, showsShortcuts: showsPageShortcuts).equatable().chatMark("chat.answer." + i.id)
                 if let replyModel { ReplyModelLabel(model: replyModel, itemID: i.id).equatable() }
                 ReplyUsageFooter(item: i)
-            }
-        case .backgroundFold: EmptyView()
+            }.stackSegment()
+        case .backgroundFold:
+            return EmptyView().stackSegment()
         case .image(let i):
-            if let p = i.image {
-                if i.role == "user" {
-                    let row = HStack { Spacer(minLength: 60); Base64Image(payload: p).scaledFrame(maxWidth: Theme.Size.box240) }
-                    row
-                        .messageLongPress(id: i.id) { row }
-                        .messageActionBar(id: i.id, text: "", isUser: true, date: i.ts, starItem: i)
-                } else {
-                    HStack { Base64Image(payload: p).scaledFrame(maxWidth: Theme.Size.box240) }
-                }
+            guard let p = i.image else { return EmptyView().stackSegment() }
+            if i.role == "user" {
+                let row = HStack { Spacer(minLength: 60); Base64Image(payload: p).scaledFrame(maxWidth: Theme.Size.box240) }
+                return row
+                    .messageLongPress(id: i.id) { row }
+                    .messageActionBar(id: i.id, text: "", isUser: true, date: i.ts, starItem: i)
+                    .stackSegment()
             }
+            return HStack { Base64Image(payload: p).scaledFrame(maxWidth: Theme.Size.box240) }.stackSegment()
         }
     }
 }
