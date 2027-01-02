@@ -21,10 +21,12 @@ import (
 
 const agentModesWait = 90 * time.Second
 
-// checkModeChangeCaller refuses a mode change from a guest, Inbox/external-source or unverifiable caller.
-func (s *Service) checkModeChangeCaller(ctx context.Context, callerMachine, self string) error {
-	r := s.callerRestrictions(ctx, s.canonical(callerMachine), self)
-	return permconfirm.ModeChangeCallerError(r.guest, r.waking, r.external, r.tainted, r.failed)
+// directModeChange reports whether permission mode may be written to c without the owner's card, and the caller's
+// ceiling that admits it.
+func (s *Service) directModeChange(ctx context.Context, callerMachine, self, targetMachine string, c proto.Session, mode string) (string, bool) {
+	restricted := s.callerRestrictions(ctx, s.canonical(callerMachine), self) != (callerRestrictions{})
+	ceiling, _ := s.callerCapabilityCeiling(ctx, callerMachine, self, true)
+	return ceiling, permconfirm.DirectModeChangeAllowed(restricted, ceiling, c.PermissionMode, mode, s.trustsSessionTask(ctx, targetMachine, c.SessionID))
 }
 
 type agentModesArgs struct{ Machine, SessionID, Model, Effort, PermissionMode string }
@@ -54,26 +56,17 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 	}
 
 	changesSummary := agentwait.FormatAgentModesChanges(approvedFrom, a.Model, a.Effort, effPerm)
-	directWithinCeiling := false
-	callerCeiling := ""
+	callerCeiling, direct := "", false
 	if effPerm != "" {
-		// Guests, Inbox, external turns and unverifiable callers cannot change permissions, even below the ceiling.
-		if err := s.checkModeChangeCaller(ctx, machine, self); err != nil {
+		callerCeiling, direct = s.directModeChange(ctx, machine, self, am.ID, c, effPerm)
+	}
+	if effPerm != "" && !direct {
+		resText, allowed, err := s.confirmAgentPermissionMode(ctx, machine, self, am, c, approvedFrom, effPerm, changesSummary, approvalInput)
+		if err != nil {
 			return "", err
 		}
-		callerCeiling, _ = s.callerCapabilityCeiling(ctx, machine, self, true)
-		if permconfirm.DirectModeChangeAllowed(callerCeiling, c.PermissionMode, effPerm, c.StartedByPersona) {
-			// Within the supervisor's verified authority: apply directly. The session_mode_changes row and the work
-			// event below keep the record; only a wider mode asks the owner.
-			directWithinCeiling = true
-		} else {
-			resText, allowed, err := s.confirmAgentPermissionMode(ctx, machine, self, am, c, approvedFrom, effPerm, changesSummary, approvalInput)
-			if err != nil {
-				return "", err
-			}
-			if !allowed {
-				return resText, nil
-			}
+		if !allowed {
+			return resText, nil
 		}
 	} else {
 		summary := agentLabel(c) + " · " + am.Name + "\n\n" + changesSummary
@@ -99,16 +92,10 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 	if noop {
 		return fmt.Sprintf("%s on %s is already in permission_mode %s: nothing changed.", agentLabel(c), am.Name, c.PermissionMode), nil
 	}
-	// A direct change had no wait; re-verify source and ceiling right before writing in case authority narrowed.
-	if directWithinCeiling && effPerm != "" {
-		if err := s.checkModeChangeCaller(ctx, machine, self); err != nil {
-			return "", err
+	if direct && effPerm != "" {
+		if callerCeiling, direct = s.directModeChange(ctx, machine, self, am.ID, c, effPerm); !direct {
+			return "", fmt.Errorf("setting permission_mode %s on %s now needs the owner's confirmation: this conversation's source or ceiling, the Agent's mode or its task's source changed meanwhile. Nothing changed; call agent_modes again to ask the owner", effPerm, agentLabel(c))
 		}
-		level, _ := s.callerCapabilityCeiling(ctx, machine, self, true)
-		if err := permconfirm.ModeChangeCeilingError(level, c.PermissionMode, effPerm, c.StartedByPersona); err != nil {
-			return "", err
-		}
-		callerCeiling = level
 	}
 
 	params := map[string]any{"session_id": c.SessionID}
@@ -132,14 +119,11 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 
 	appliedChanges := agentwait.FormatAgentModesChanges(c.PermissionMode, a.Model, a.Effort, effPerm)
 	s.logf("agent_modes %s on %s: %s (from %s)", short(c.SessionID), am.ID, appliedChanges, short(self))
-	if directWithinCeiling {
-		if _, changingPerm := params["permission_mode"]; changingPerm {
-			// The change was admitted inside the caller's own ceiling, so no owner card existed; keep the audit trail
-			// the owner-answered card path writes ("ask_supervisor_answered"). The node additionally records the
-			// session_mode_changes row with the assistant actor.
-			s.workEvent(machine, self, permconfirm.WorkEventModeWithinCeiling,
-				permconfirm.WithinCeilingEventPayload("agent_modes", am.ID, c.SessionID, c.PermissionMode, effPerm, callerCeiling))
-		}
+	if direct && effPerm != "" {
+		// No owner card existed, so this event keeps the audit trail the owner-answered card path writes
+		// ("ask_supervisor_answered"). The node additionally records the session_mode_changes row with the assistant actor.
+		s.workEvent(machine, self, permconfirm.WorkEventModeWithinCeiling,
+			permconfirm.WithinCeilingEventPayload("agent_modes", am.ID, c.SessionID, c.PermissionMode, effPerm, callerCeiling))
 	}
 	if reply.Changed != nil && !*reply.Changed && reply.Applied != "restart" && reply.Applied != "queued" && reply.PendingEffort == "" && !reply.Queued {
 		return fmt.Sprintf("%s on %s already matched (%s): nothing changed.", agentLabel(c), am.Name, appliedChanges), nil

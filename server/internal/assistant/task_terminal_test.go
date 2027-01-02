@@ -155,7 +155,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 }
 
 // close_tab_on_accept and the terminal-cleanup receipt fields are hub-owned input: task_plan strips them before the
-// gate evaluation and they must not hold an otherwise releasable plan at the owner Start card (PR8 item 5).
+// gate evaluation and they must not hold an otherwise releasable plan at the owner Start card.
 func TestTaskTerminalCleanupFieldsDoNotHoldAutoStart(t *testing.T) {
 	s, f := newTaskService(t)
 	var in map[string]any

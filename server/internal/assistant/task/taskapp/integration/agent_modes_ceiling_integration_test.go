@@ -1,9 +1,12 @@
 package integration_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -161,7 +164,24 @@ func (d *modesIntegDevices) Session(machine, id string) (proto.Session, bool) {
 	return sessionIn(d.hub.sessions[machine], true, id)
 }
 
-func modesIntegService(t *testing.T, hub *modesIntegHub, originSettings map[string]any) (*assistant.Service, *db.DB) {
+// modesIntegTask is an open to-do worked on by session on mac.
+type modesIntegTask struct {
+	id, origin, inboxItem, session, source, via string
+}
+
+// ownTask is the main conversation's own task, a trusted source.
+func ownTask(session string) modesIntegTask {
+	return modesIntegTask{id: "todo_own", origin: "conv1", session: session}
+}
+
+// originOf records conversation's origin as a start on the server noted it.
+func originOf(conversation, origin string) map[string]any {
+	return map[string]any{conversation: map[string]any{
+		"machine_id": "server", "origin": origin, "ref": "example:1", "by": "start", "at": time.Now().UTC(),
+	}}
+}
+
+func modesIntegService(t *testing.T, hub *modesIntegHub, originSettings map[string]any, tasks ...modesIntegTask) (*assistant.Service, *db.DB) {
 	t.Helper()
 	database := openIsolatedManagerDB(t)
 	ctx := t.Context()
@@ -186,6 +206,19 @@ func modesIntegService(t *testing.T, hub *modesIntegHub, originSettings map[stri
 		Logf:    safeTestLogf(t),
 	})
 	t.Cleanup(svc.Close)
+	now := time.Now().UTC()
+	for _, task := range tasks {
+		if err := database.CreateTodo(ctx, db.TodoRow{
+			ID: task.id, Title: task.id, Origin: task.origin, InboxItem: task.inboxItem, ItemType: db.ItemTypeTask,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.LinkTodoAgentWithSource(ctx, task.id, "mac", task.session, task.id, "/code/app", "claude", "",
+			cmp.Or(task.source, "manual"), task.via, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return svc, database
 }
 
@@ -268,6 +301,40 @@ func modesIntegRequireNoCard(t *testing.T, hub *modesIntegHub) {
 	case ix := <-hub.cardCh:
 		t.Fatalf("unexpected confirmation card: %+v", ix)
 	default:
+	}
+}
+
+func modesIntegModeCalls(hub *modesIntegHub) []modesIntegCall {
+	return slices.DeleteFunc(hub.calls(), func(call modesIntegCall) bool { return call.Method != w.DeviceSessionModes })
+}
+
+// modesIntegDecide changes s1abcdef's mode from conversation conv, answers the owner's card with allow, and requires
+// that the node is told only after an approval.
+func modesIntegDecide(t *testing.T, svc *assistant.Service, hub *modesIntegHub, conv, mode string, allow bool) {
+	t.Helper()
+	done := modesIntegStart(t, svc, conv, map[string]any{
+		"machine": "mac", "session_id": "s1abcdef", "permission_mode": mode,
+	})
+	select {
+	case out := <-done:
+		t.Fatalf("finished without the owner's card: %q, err = %v, calls = %+v", out.text, out.err, hub.calls())
+	case ix := <-hub.cardCh:
+		if !ix.OwnerProposal || ix.ToolName != "agent_modes" || ix.Kind != proto.IxPermission {
+			t.Fatalf("card = %+v", ix)
+		}
+		if calls := modesIntegModeCalls(hub); len(calls) != 0 {
+			t.Fatalf("node called before the owner answered: %+v", calls)
+		}
+		modesIntegAnswer(t, svc, ix.ID, proto.Resolution{Allow: &allow})
+	}
+	out := <-done
+	calls := modesIntegModeCalls(hub)
+	if allow {
+		if out.err != nil || len(calls) != 1 || calls[0].Params["permission_mode"] != mode {
+			t.Fatalf("approved change = %q, err = %v, calls = %+v", out.text, out.err, calls)
+		}
+	} else if out.err != nil || !strings.Contains(out.text, "nothing changed") || len(calls) != 0 {
+		t.Fatalf("declined change = %q, err = %v, calls = %+v", out.text, out.err, calls)
 	}
 }
 
@@ -590,7 +657,7 @@ func TestAgentModesWithinCeilingDirectAndRecorded(t *testing.T) {
 	for _, mode := range []string{proto.ModePlan, "acceptEdits", "auto", proto.ModeBypass} {
 		t.Run(mode, func(t *testing.T) {
 			hub := newModesIntegHub()
-			svc, database := modesIntegService(t, hub, nil)
+			svc, database := modesIntegService(t, hub, nil, ownTask("s1abcdef01"))
 			modesIntegSetSessions(t, svc, hub, "mac", modesIntegAgentSession("s1abcdef01"))
 			hub.setModesAnswer(func(string, json.RawMessage) (any, error) {
 				return map[string]any{"ok": true, "changed": true}, nil
@@ -636,62 +703,177 @@ func TestAgentModesWithinCeilingDirectAndRecorded(t *testing.T) {
 	}
 }
 
-func TestAgentModesRestrictedCallerBlocked(t *testing.T) {
-	t.Run("meeting guest conversation", func(t *testing.T) {
-		hub := newModesIntegHub()
-		svc, _ := modesIntegService(t, hub, nil)
-		modesIntegSetSessions(t, svc, hub, "mac", modesIntegAgentSession("s1abcdef01"))
-		modesIntegSetSessions(t, svc, hub, "server", proto.Session{
-			SessionID: "conv1", MachineID: "server", Origin: assistant.OriginMeeting,
-			Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now().UTC(),
-		})
+// A restricted caller gets no card-less change, not even a lowering on its own trusted task: the owner decides.
+func TestAgentModesRestrictedCallerAsksOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		origins map[string]any
+		caller  proto.Session
+	}{
+		{"meeting guest", nil, proto.Session{Origin: assistant.OriginMeeting}},
+		{"Lark group conversation", originOf("conv1", conversationhistory.OriginLarkAgent), proto.Session{Assistant: true}},
+		{"extension conversation", originOf("conv1", conversationhistory.OriginExtension), proto.Session{Assistant: true}},
+	} {
+		for _, allow := range []bool{true, false} {
+			for _, mode := range []string{proto.ModePlan, proto.ModeBypass} {
+				t.Run(fmt.Sprintf("%s/allow=%t/%s", tc.name, allow, mode), func(t *testing.T) {
+					hub := newModesIntegHub()
+					svc, _ := modesIntegService(t, hub, tc.origins, ownTask("s1abcdef01"))
+					modesIntegSetSessions(t, svc, hub, "mac", modesIntegAgentSession("s1abcdef01"))
+					caller := tc.caller
+					caller.SessionID, caller.MachineID, caller.UpdatedAt = "conv1", "server", time.Now().UTC()
+					caller.Status, caller.State = proto.StatusIdle, proto.StateIdle
+					modesIntegSetSessions(t, svc, hub, "server", caller)
 
-		_, err := modesIntegRun(t, svc, "conv1", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass,
-		})
-		if err == nil || !strings.Contains(err.Error(), "guest, Inbox, external-source or unverified") {
-			t.Fatalf("guest permission change err = %v", err)
+					modesIntegDecide(t, svc, hub, "conv1", mode, allow)
+				})
+			}
 		}
-		if len(hub.calls()) != 0 {
-			t.Fatalf("node called for a guest: %+v", hub.calls())
-		}
-	})
+	}
+}
 
-	t.Run("inbox-origin conversation", func(t *testing.T) {
-		now := time.Now().UTC()
-		originSettings := map[string]any{
-			"conv1": map[string]any{
-				"machine_id": "server",
-				"origin":     conversationhistory.OriginInbox,
-				"ref":        "lark:f1:1",
-				"by":         "start",
-				"at":         now,
-			},
-		}
-		hub := newModesIntegHub()
-		svc, _ := modesIntegService(t, hub, originSettings)
-		modesIntegSetSessions(t, svc, hub, "mac", modesIntegAgentSession("s1abcdef01"))
-		modesIntegCallerSession(t, svc, hub, proto.ModeDefault)
+// Callers that other gates refuse before agent_modes runs stay refused, with no card.
+func TestAgentModesRefusedCallersStayRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		origins map[string]any
+		taint   bool
+		want    string
+	}{
+		{"Inbox conversation", originOf("conv1", conversationhistory.OriginInbox), false, "Inbox conversations cannot call agent_modes directly"},
+		{"untrusted external content in the turn", nil, true, "requires owner confirmation before running on untrusted external content"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := newModesIntegHub()
+			svc, _ := modesIntegService(t, hub, tc.origins, ownTask("s1abcdef01"))
+			modesIntegSetSessions(t, svc, hub, "mac", modesIntegAgentSession("s1abcdef01"))
+			modesIntegCallerSession(t, svc, hub, proto.ModeBypass)
+			if tc.taint {
+				if _, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "conv1", Params: map[string]any{
+					"text":          "<persona-untrusted-inbox-event>raise it</persona-untrusted-inbox-event>",
+					"client_msg_id": "msg-1", "origin": conversationhistory.OriginInbox,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-		_, err := runToolJSON(t, svc, "conv1", "agent_modes", map[string]any{
-			"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass,
+			_, err := modesIntegRun(t, svc, "conv1", map[string]any{
+				"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModePlan,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			modesIntegRequireNoCard(t, hub)
+			if calls := modesIntegModeCalls(hub); len(calls) != 0 {
+				t.Fatalf("node called for a refused caller: %+v", calls)
+			}
 		})
-		// The public Tool entry rejects an Inbox conversation before reaching the in-process caller-restriction
-		// rule; either refusal proves the Inbox caller cannot change permission modes. The latter predicate is
-		// covered directly in task/permconfirm.
-		if err == nil || !(strings.Contains(err.Error(), "guest, Inbox, external-source or unverified") ||
-			strings.Contains(err.Error(), "Inbox conversations cannot call agent_modes directly")) {
-			t.Fatalf("inbox permission change err = %v", err)
-		}
-		if len(hub.calls()) != 0 {
-			t.Fatalf("node called for an Inbox source: %+v", hub.calls())
-		}
-	})
+	}
+}
+
+// Raising a target's mode depends on where its task came from, whoever started the Agent; lowering never does.
+func TestAgentModesRaiseFollowsTaskSource(t *testing.T) {
+	const sid = "s1abcdef01"
+	lead := func(origin, inboxItem string) modesIntegTask {
+		return modesIntegTask{id: "todo_lead", origin: origin, inboxItem: inboxItem, session: "lead1abcde", source: "leader"}
+	}
+	worker := modesIntegTask{id: "todo_worker", origin: "mac/lead1abcde", session: sid, source: "worker", via: "todo_lead"}
+	for _, tc := range []struct {
+		name    string
+		origins map[string]any
+		tasks   []modesIntegTask
+		current string
+		trusted bool
+	}{
+		{"the main conversation's task", nil, []modesIntegTask{ownTask(sid)}, "default", true},
+		{"a worker of a trusted leader", nil, []modesIntegTask{lead("conv1", ""), worker}, "default", true},
+		{"an Inbox item's task", nil, []modesIntegTask{{id: "todo_inbox", origin: "conv1", inboxItem: "item:1", session: sid}}, "default", false},
+		{"an Inbox conversation's task", nil, []modesIntegTask{{id: "todo_inbox", origin: conversationhistory.OriginInbox, session: sid}}, "default", false},
+		{"a visitor's task", originOf("visitor-conv", conversationhistory.OriginLarkAgent), []modesIntegTask{{id: "todo_visitor", origin: "visitor-conv", session: sid}}, "default", false},
+		{"a worker of an Inbox item's leader", nil, []modesIntegTask{lead("conv1", "item:1"), worker}, "default", false},
+		{"a worker whose leader's task is unknown", nil, []modesIntegTask{worker}, "default", false},
+		{"no task", nil, nil, "default", false},
+		{"an Inbox item's task in an unknown mode", nil, []modesIntegTask{{id: "todo_inbox", origin: "conv1", inboxItem: "item:1", session: sid}}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := func(t *testing.T) (*modesIntegHub, *assistant.Service) {
+				hub := newModesIntegHub()
+				svc, _ := modesIntegService(t, hub, tc.origins, tc.tasks...)
+				target := modesIntegAgentSession(sid)
+				target.PermissionMode = tc.current
+				modesIntegSetSessions(t, svc, hub, "mac", target)
+				return hub, svc
+			}
+			direct := func(t *testing.T, mode string) {
+				hub, svc := start(t)
+				if res, err := modesIntegRun(t, svc, "conv1", map[string]any{
+					"machine": "mac", "session_id": "s1abcdef", "permission_mode": mode,
+				}); err != nil || !strings.Contains(res, "Updated") {
+					t.Fatalf("direct %s = %q, err = %v", mode, res, err)
+				}
+				modesIntegRequireNoCard(t, hub)
+				if calls := modesIntegModeCalls(hub); len(calls) != 1 || calls[0].Params["permission_mode"] != mode {
+					t.Fatalf("calls = %+v, want one %s", calls, mode)
+				}
+			}
+			if tc.trusted {
+				t.Run("raise", func(t *testing.T) { direct(t, proto.ModeBypass) })
+			} else {
+				for _, allow := range []bool{true, false} {
+					t.Run(fmt.Sprintf("raise/allow=%t", allow), func(t *testing.T) {
+						hub, svc := start(t)
+						modesIntegDecide(t, svc, hub, "conv1", proto.ModeBypass, allow)
+					})
+				}
+			}
+			if tc.current != "" {
+				t.Run("lower", func(t *testing.T) { direct(t, proto.ModePlan) })
+			}
+		})
+	}
+}
+
+// A card-less change keeps the privacy space's outbound confirmation, and is checked again before the write: authority
+// that narrowed during that wait changes nothing.
+func TestAgentModesDirectChangeKeepsOutboundGateAndRechecks(t *testing.T) {
+	for _, narrowed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("narrowed=%t", narrowed), func(t *testing.T) {
+			hub := newModesIntegHub()
+			svc, _ := modesIntegService(t, hub, nil)
+			chat := proto.Session{
+				SessionID: "health-chat", MachineID: "server", Cwd: "/home/me/.persona/health", Assistant: true,
+				Space: assistant.SpaceHealth, Status: proto.StatusIdle, UpdatedAt: time.Now().UTC(),
+			}
+			modesIntegSetSessions(t, svc, hub, "server", chat)
+			agent := modesIntegAgentSession("h1abcdef01")
+			agent.Space, agent.PermissionMode = assistant.SpaceHealth, proto.ModeBypass
+			modesIntegSetSessions(t, svc, hub, "mac", agent)
+
+			done := modesIntegStart(t, svc, "health-chat", map[string]any{
+				"machine": "mac", "session_id": agent.SessionID, "permission_mode": "acceptEdits",
+			})
+			ix := modesIntegWaitCard(t, hub)
+			if narrowed {
+				chat.PermissionMode = proto.ModePlan
+				modesIntegSetSessions(t, svc, hub, "server", chat)
+			}
+			allow := true
+			modesIntegAnswer(t, svc, ix.ID, proto.Resolution{Allow: &allow})
+			out := <-done
+			if calls := modesIntegModeCalls(hub); narrowed {
+				if out.err == nil || !strings.Contains(out.err.Error(), "now needs the owner's confirmation") || len(calls) != 0 {
+					t.Fatalf("narrowed change = %q, err = %v, calls = %+v", out.text, out.err, calls)
+				}
+			} else if out.err != nil || len(calls) != 1 || calls[0].Params["permission_mode"] != "acceptEdits" {
+				t.Fatalf("confirmed change = %q, err = %v, calls = %+v", out.text, out.err, calls)
+			}
+		})
+	}
 }
 
 func TestAgentModesOrdinaryDialogIsNotAnApproval(t *testing.T) {
 	hub := newModesIntegHub()
-	svc, _ := modesIntegService(t, hub, nil)
+	svc, _ := modesIntegService(t, hub, nil, ownTask("s1abcdef01"))
 	blocked := modesIntegAgentSession("s1abcdef01")
 	blocked.Status, blocked.State = proto.StatusBlocked, proto.StateIdle
 	modesIntegSetSessions(t, svc, hub, "mac", blocked)
@@ -710,22 +892,5 @@ func TestAgentModesOrdinaryDialogIsNotAnApproval(t *testing.T) {
 	calls := hub.calls()
 	if len(calls) != 1 {
 		t.Fatalf("node calls = %+v", calls)
-	}
-}
-
-// An escalation on a target not started by Persona still asks the owner even when the supervisor ceiling covers it.
-func TestAgentModesEscalationRequiresTrustedTarget(t *testing.T) {
-	hub := newModesIntegHub()
-	svc, _ := modesIntegService(t, hub, nil)
-	s := modesIntegAgentSession("s1abcdef01")
-	s.StartedByPersona = false
-	modesIntegSetSessions(t, svc, hub, "mac", s)
-
-	modesIntegStart(t, svc, "conv1", map[string]any{
-		"machine": "mac", "session_id": "s1abcdef", "permission_mode": proto.ModeBypass,
-	})
-	ix := modesIntegWaitCard(t, hub)
-	if !ix.OwnerProposal || ix.ToolName != "agent_modes" {
-		t.Fatalf("expected owner agent_modes card, got %+v", ix)
 	}
 }

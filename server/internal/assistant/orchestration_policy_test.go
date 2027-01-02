@@ -365,7 +365,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			}
 		}
 
-		// otherWork: different title on own active task refused in guided, allowed with advisory in model_led.
+		// otherWork: a different title on its own active task is sent with an advisory in both tiers.
 		for _, policy := range []string{permissions.OrchestrationGuided, permissions.OrchestrationAutonomous} {
 			s, f, todo := newSupervisedService(t)
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
@@ -374,21 +374,15 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			sess := proto.Session{SessionID: ag.SessionID, Title: "Agent", Status: proto.StatusIdle}
 			f.setSessions(ag.MachineID, sess)
 			err := s.sendTaskAllowed(ctx, "conv1", am, sess, sendTask{Title: "Completely different title"}, "Continue work")
-			if policy == permissions.OrchestrationGuided {
-				if err == nil {
-					t.Fatal("guided allowed otherWork title mismatch")
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("model_led refused otherWork on own task: %v", err)
-				}
-				handed, hErr := s.handTask(ctx, "conv1", am, sess, sendTask{Title: "Completely different title"}, "Continue work", nil)
-				if hErr != nil {
-					t.Fatalf("model_led handTask failed: %v", hErr)
-				}
-				if !strings.Contains(handed.otherWorkNote, "already working on your task") {
-					t.Fatalf("model_led handTask missing otherWork advisory: %+v", handed)
-				}
+			if err != nil {
+				t.Fatalf("%s refused otherWork on own task: %v", policy, err)
+			}
+			handed, hErr := s.handTask(ctx, "conv1", am, sess, sendTask{Title: "Completely different title"}, "Continue work", nil)
+			if hErr != nil {
+				t.Fatalf("%s handTask failed: %v", policy, hErr)
+			}
+			if !strings.Contains(handed.otherWorkNote, "already working on your task") {
+				t.Fatalf("%s handTask missing otherWork advisory: %+v", policy, handed)
 			}
 		}
 	})

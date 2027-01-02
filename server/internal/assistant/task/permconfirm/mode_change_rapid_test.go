@@ -7,52 +7,27 @@ import (
 	"pgregory.net/rapid"
 )
 
-// A direct mode change is allowed only for an unrestricted caller inside the ceiling, and either lowers the mode or
-// targets a Persona-started trusted session. The property checks both directions against the rank oracle.
+// A mode change goes without an owner card exactly when the caller is unrestricted, the ceiling covers the requested
+// mode, and the change does not raise a known current mode or its task's source is trusted.
 func TestRapidDirectModeChangeAllowedInvariant(t *testing.T) {
+	modes := []string{"", "unknown", "plan", "default", "acceptEdits", "auto", "bypassPermissions"}
 	rapid.Check(t, func(t *rapid.T) {
-		ceiling := rapid.OneOf(rapid.SampledFrom([]string{"readonly", "workspace", "full"})).Draw(t, "ceiling")
-		current := rapid.OneOf(rapid.SampledFrom([]string{"", "plan", "default", "acceptEdits", "auto", "bypassPermissions"})).Draw(t, "current")
-		requested := rapid.OneOf(rapid.SampledFrom([]string{"plan", "default", "acceptEdits", "auto", "bypassPermissions"})).Draw(t, "requested")
-		trusted := rapid.Bool().Draw(t, "trusted")
+		restricted := rapid.Bool().Draw(t, "restricted")
+		ceiling := rapid.SampledFrom([]string{"", "unknown", "readonly", "workspace", "full"}).Draw(t, "ceiling")
 
-		got := DirectModeChangeAllowed(ceiling, current, requested, trusted)
-		reqRank, reqKnown := dispatchcap.PermissionModeRank(requested)
-		if !reqKnown || !dispatchcap.ModeWithinCeiling(requested, ceiling) {
-			if got {
-				t.Fatalf("unknown or over-ceiling requested mode must not be allowed: ceiling=%q requested=%q", ceiling, requested)
+		for _, current := range modes {
+			for _, requested := range modes {
+				for _, trusted := range []bool{false, true} {
+					currentRank, known := dispatchcap.PermissionModeRank(current)
+					requestedRank, _ := dispatchcap.PermissionModeRank(requested)
+					raises := !known || requestedRank > currentRank
+					want := !restricted && dispatchcap.ModeWithinCeiling(requested, ceiling) && (!raises || trusted)
+					if got := DirectModeChangeAllowed(restricted, ceiling, current, requested, trusted); got != want {
+						t.Fatalf("direct = %v, want %v (restricted=%v ceiling=%q current=%q requested=%q trusted=%v)",
+							got, want, restricted, ceiling, current, requested, trusted)
+					}
+				}
 			}
-			return
-		}
-		curRank, curKnown := dispatchcap.PermissionModeRank(current)
-		lowering := curKnown && reqRank <= curRank
-		want := lowering || trusted
-		if got != want {
-			t.Fatalf("allowed=%v want=%v (ceiling=%q current=%q requested=%q trusted=%v)", got, want, ceiling, current, requested, trusted)
-		}
-	})
-}
-
-// The caller gate is independent of the ceiling: any restriction blocks the change, and only the all-clear caller
-// reaches the direct/ceiling decision.
-func TestRapidModeChangeCallerGateInvariant(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		guest := rapid.Bool().Draw(t, "guest")
-		waking := rapid.Bool().Draw(t, "waking")
-		external := rapid.Bool().Draw(t, "external")
-		tainted := rapid.Bool().Draw(t, "tainted")
-		failed := rapid.Bool().Draw(t, "failed")
-
-		wantRestricted := guest || waking || external || tainted || failed
-		if got := ModeChangeCallerRestricted(guest, waking, external, tainted, failed); got != wantRestricted {
-			t.Fatalf("restricted=%v want=%v", got, wantRestricted)
-		}
-		err := ModeChangeCallerError(guest, waking, external, tainted, failed)
-		if wantRestricted && err == nil {
-			t.Fatal("restricted caller must be refused with an error")
-		}
-		if !wantRestricted && err != nil {
-			t.Fatalf("unrestricted caller must pass the caller gate: %v", err)
 		}
 	})
 }

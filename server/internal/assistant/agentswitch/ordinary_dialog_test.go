@@ -89,3 +89,16 @@ func TestQueueDropsABlockedSessionWithoutACard(t *testing.T) {
 		})
 	})
 }
+
+// A batch switch does not refuse an agent at a dialog without a card: it waits in the queue and reaches no node.
+func TestBatchSwitchQueuesABlockedAgentWithoutACard(t *testing.T) {
+	h := newHost(t)
+	blocked := agent("s1", "sub", proto.StatusBlocked)
+	blocked.State = proto.StateNeedsYou
+	h.SetSessions("mac", blocked)
+	in := args(t, map[string]any{"launcher": "work", "agents": []map[string]any{{"machine": "mac", "session_id": "s1"}}})
+	got, err := newComponent(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1", in)
+	if err != nil || !strings.Contains(got, "1 queued") || len(h.nodeCalls()) != 0 {
+		t.Fatalf("batch switch = %q, err = %v, calls = %+v", got, err, h.nodeCalls())
+	}
+}

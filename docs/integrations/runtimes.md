@@ -990,8 +990,9 @@ A row says `modes: false`, and a change is refused with its reason, where Deskto
 `enable-conversation-scoped-permissions` flags on (`desktop_modes_outdated`) or an organization locks or caps the preset
 below Turbo (`desktop_modes_managed`), and for sub-agents, which the row and the change tell by the same rule. A change is
 also refused for a conversation archived in Desktop and when Desktop moves to another profile meanwhile. Persona's guards
-are the same as for any runtime: an Agent's `agent_modes` needs the owner's approval, and a read-only dispatch or a visitor
-is refused before Desktop is asked.
+are the same as for any runtime: an Agent's `agent_modes` needs the owner's approval unless the change is clearly safe
+([unified-entry.md](../assistant/unified-entry.md), caller ceilings), and a read-only dispatch or a visitor is refused before
+Desktop is asked.
 
 The desktop runtime implements `listHistory` and advertises `caps.history`: it enumerates every
 `brain/<uuid>` directory on disk as the uncapped catalog (the live list asks the hub for at most 200

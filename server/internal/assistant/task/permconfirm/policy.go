@@ -1055,51 +1055,16 @@ func PredecessorPermission(hasSess bool, sess proto.Session, planPerm string, pl
 	return ""
 }
 
-// ModeChangeCallerDenied is the refusal for a caller whose provenance or source restricts permission changes.
-const ModeChangeCallerDenied = "this conversation is a guest, Inbox, external-source or unverified caller and cannot change an Agent's permission mode; nothing changed"
-
-// ModeChangeCallerRestricted reports whether a caller carries any guest, external-watch-wake, external/inbox origin,
-// external data-turn or failed-provenance restriction. Such callers never gain write authority, even for a mode
-// inside their reported range. The booleans are the root's callerRestrictions fields.
-func ModeChangeCallerRestricted(guest, waking, external, tainted, failed bool) bool {
-	return guest || waking || external || tainted || failed
-}
-
-// DirectModeChangeAllowed reports whether a permission-mode change may be applied without an owner card. The
-// caller's verified ceiling must cover the requested mode. A lowering (or equal mode) is safe for any target that
-// already passed the target/custody checks; an escalation, or a change from an unknown current mode, additionally
-// requires a Persona-started trusted target.
-func DirectModeChangeAllowed(ceiling, currentMode, requestedMode string, trustedTarget bool) bool {
-	if !dispatchcap.ModeWithinCeiling(requestedMode, ceiling) {
+// DirectModeChangeAllowed reports whether a permission-mode change may be applied without an owner card: the caller
+// carries no source restriction, its verified ceiling covers the requested mode, and the change either does not raise
+// the target's mode or lands on a task from a trusted source. An unknown current mode counts as raising it.
+func DirectModeChangeAllowed(callerRestricted bool, ceiling, currentMode, requestedMode string, trustedSource bool) bool {
+	if callerRestricted || !dispatchcap.ModeWithinCeiling(requestedMode, ceiling) {
 		return false
 	}
-	reqRank, reqKnown := dispatchcap.PermissionModeRank(requestedMode)
-	if !reqKnown {
-		return false
-	}
-	curRank, curKnown := dispatchcap.PermissionModeRank(currentMode)
-	if curKnown && reqRank <= curRank {
-		return true
-	}
-	return trustedTarget
-}
-
-// ModeChangeCallerError returns the refusal for a restricted caller, or nil when the caller may change modes. Such
-// callers never gain write authority, even for a mode inside their reported range.
-func ModeChangeCallerError(guest, waking, external, tainted, failed bool) error {
-	if ModeChangeCallerRestricted(guest, waking, external, tainted, failed) {
-		return errors.New(ModeChangeCallerDenied)
-	}
-	return nil
-}
-
-// ModeChangeCeilingError re-verifies the caller's ceiling immediately before a card-less mode change is written, and
-// returns the refusal when authority narrowed in the meantime.
-func ModeChangeCeilingError(ceiling, currentMode, requestedMode string, trustedTarget bool) error {
-	if DirectModeChangeAllowed(ceiling, currentMode, requestedMode, trustedTarget) {
-		return nil
-	}
-	return fmt.Errorf("the caller's permission ceiling no longer permits %s on this target: nothing changed", requestedMode)
+	requested, _ := dispatchcap.PermissionModeRank(requestedMode)
+	current, known := dispatchcap.PermissionModeRank(currentMode)
+	return known && requested <= current || trustedSource
 }
 
 // WorkEventModeWithinCeiling is the audit-event key for a mode change the assistant applied without an owner card

@@ -250,18 +250,14 @@ func requestTestPlanTasks(t *testing.T, service *Service, tasks ...PlanTask) *Ta
 	return readonlyFeedPlan(t, service, "conv1")
 }
 
-func requestGateTask(piece todobook.Todo, mutate func(*PlanTask)) PlanTask {
+func requestGateTask(piece todobook.Todo, ownerStep string) PlanTask {
 	task := readonlyTestTask("")
-	task.Machine, task.Title, task.ReuseTodo = "server", piece.Title, piece.ID
-	if mutate != nil {
-		mutate(&task)
-	}
+	task.Machine, task.Title, task.ReuseTodo, task.OwnerStep = "server", piece.Title, piece.ID, ownerStep
 	return task
 }
 
-// TestRequestPrerequisitesRiskGatesWaitForStart checks that spending, outbound confirmation, irreversible work and
-// visitor/inbox sources keep the plan on its Start card even when the request gate itself no longer does. The owner
-// POST then releases the plan and the gated task still waits for its prerequisite.
+// Spending, outbound confirmation, irreversible work and visitor or Inbox sources keep the plan on its Start card. The
+// owner's POST then releases it, and the gated task still waits for its prerequisite.
 func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 	todoStores(t, func(t *testing.T, _ *todoEnv, database *db.DB) {
 		var store Store
@@ -269,12 +265,8 @@ func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 			store = database
 		}
 		for _, tc := range []struct {
-			name     string
-			step     string
-			outbound bool
-			inbox    bool
-			guest    bool
-			writable bool
+			name, step                       string
+			outbound, inbox, guest, writable bool
 		}{
 			{name: "money", step: ownerStepMoney},
 			{name: "irreversible", step: ownerStepIrreversible},
@@ -288,9 +280,8 @@ func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 				ctx := context.Background()
 				root := requestTestSetup(t, env)
 				env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
-				tag := strings.NewReplacer(" ", "_", "/", "_").Replace(tc.name)
-				first := requestTestPiece(t, env.s, root, "API "+tag)
-				dependent := requestTestPiece(t, env.s, root, "Integration "+tag, first.ID)
+				first := requestTestPiece(t, env.s, root, "API "+tc.name)
+				dependent := requestTestPiece(t, env.s, root, "Integration "+tc.name, first.ID)
 				if tc.inbox {
 					env.s.originSet(ctx, "server", "conv1", conversationhistory.OriginInbox, "prerequisite-inbox", "")
 				}
@@ -307,14 +298,8 @@ func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 					env.s.noInfoTag = false
 					env.f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Space: "qa-unknown"})
 				}
-				task := requestGateTask(dependent, func(task *PlanTask) {
-					if tc.step != "" {
-						task.OwnerStep = tc.step
-					}
-					if tc.writable {
-						task.Readonly = false
-					}
-				})
+				task := requestGateTask(dependent, tc.step)
+				task.Readonly = !tc.writable
 				plan := requestTestPlanTasks(t, env.s, task)
 				if plan.State != planOpen {
 					t.Fatalf("risky plan must wait for Start, state=%s", plan.State)
@@ -356,32 +341,24 @@ func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 	})
 }
 
-// TestRequestPrerequisitesLegacyQueueRestart replays request-gate queues written by the previous release (both
-// OwnerStarted values) against a restarted service: unmet prerequisites never start early, and after acceptance the
-// dependent launches exactly once across recovery and repeated sweeps.
+// A persisted request-gate queue (either OwnerStarted value) never starts early on a restarted service, and launches the
+// dependent exactly once after acceptance, across recovery and repeated sweeps.
 func TestRequestPrerequisitesLegacyQueueRestart(t *testing.T) {
 	database := todoTestDB(t)
 	ctx := context.Background()
 	for _, ownerStarted := range []bool{true, false} {
-		name := "automatic"
-		if ownerStarted {
-			name = "owner_started"
-		}
+		name := map[bool]string{true: "owner_started", false: "automatic"}[ownerStarted]
 		t.Run(name, func(t *testing.T) {
 			env := newTodoEnv(t, database)
 			root := requestTestSetup(t, env)
 			env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
 			first := requestTestPiece(t, env.s, root, "API "+name)
 			dependent := requestTestPiece(t, env.s, root, "Integration tests "+name, first.ID)
-			firstTask := requestGateTask(first, nil)
-			dependentTask := requestGateTask(dependent, func(task *PlanTask) {
-				if ownerStarted {
-					// An explicit outward step keeps the old-style owner Start card, which writes OwnerStarted=true.
-					task.OwnerStep = ownerStepOutward
-					firstTask.OwnerStep = ownerStepOutward
-				}
-			})
-			plan := requestTestPlanTasks(t, env.s, firstTask, dependentTask)
+			step := ""
+			if ownerStarted {
+				step = ownerStepOutward // keeps the owner Start card, which writes OwnerStarted=true
+			}
+			plan := requestTestPlanTasks(t, env.s, requestGateTask(first, step), requestGateTask(dependent, step))
 			if ownerStarted {
 				if plan.State != planOpen {
 					t.Fatalf("owner-step plan must wait, state=%s", plan.State)

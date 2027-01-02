@@ -1261,6 +1261,11 @@ func startPlanTask(t *testing.T, s *Service, args json.RawMessage) todobook.Todo
 	return onlyTodo(s)
 }
 
+func dispatchTerminalTask(t *testing.T, optIn, receipt bool) (*Service, *fakeHub, todobook.Todo) {
+	t.Helper()
+	return dispatchTerminalTaskOn(t, nil, optIn, receipt)
+}
+
 func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
@@ -1298,9 +1303,6 @@ func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Se
 	if p.Tasks[0].CloseTabOnAccept || p.Tasks[0].TerminalCleanup != "" || p.Tasks[0].TerminalTarget.Machine != "" {
 		t.Fatal("tool arguments supplied owner consent or a terminal receipt")
 	}
-	// This harness has no verified interactive turn, so the writable plan still waits for the owner Start below; the
-	// ignored cleanup fields themselves no longer gate it. Automatic release with these fields is covered by
-	// TestTaskTerminalCleanupFieldsDoNotHoldAutoStart.
 	body := `{}`
 	if optIn {
 		body = `{"tasks":[{"close_tab_on_accept":true}]}`
@@ -1315,13 +1317,6 @@ func dispatchTerminalTaskOn(t *testing.T, store Store, optIn, receipt bool) (*Se
 		t.Fatalf("saved consent and receipt = %+v, %v", pt, err)
 	}
 	return s, f, task
-}
-
-// dispatchTerminalTask is shared by every assistant test shard (the acceptance shard calls it from
-// acceptance_user_check_review_test.go), so it stays in the always-compiled testkit rather than a shard-tagged file.
-func dispatchTerminalTask(t *testing.T, optIn, receipt bool) (*Service, *fakeHub, todobook.Todo) {
-	t.Helper()
-	return dispatchTerminalTaskOn(t, nil, optIn, receipt)
 }
 
 // repoMachine has the fake's machines answer worktree.status as a computer with two repositories: /code/app with its

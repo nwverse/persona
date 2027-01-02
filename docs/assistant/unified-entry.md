@@ -1645,7 +1645,16 @@ every way the Agent was started (the unified dispatch and supervision design, se
    proven pre-execution or sandbox enforcement mechanism fail closed for a dispatch readonly start. Neither becomes a
    card. A session no party started (the owner's own) has no resolved level and keeps its cards.
    Caller ceilings for `a2a_send`, `agent_start`, `task_plan` and `agent_modes` come from the same Custody-first function; an
-   over-ceiling refusal names the record or live evidence that set it. For `agent_modes`, a permission mode within the verified ceiling applies directly without an owner card when it is equal to or lower than the current mode, or when the target is a Persona-started trusted session for an escalation (also required when the current mode is unknown); the node writes the `session_mode_changes` row with the assistant actor and a work event keeps the caller, from/to modes and ceiling. A wider mode still raises the owner card, and a guest, Inbox, external-source or unverified caller is refused at the action boundary even below the ceiling.
+   over-ceiling refusal names the record or live evidence that set it. For `agent_modes`, a permission mode
+   applies without an owner card only when all three hold: the caller is not a guest, Inbox, external-source or
+   unverified conversation; the mode is within its verified ceiling; and the mode does not raise the target's current
+   one, or the target's task comes from a trusted source. The task's source is judged as for its reviews
+   (`trustsReviews`), a task leader's worker also by its leader's task; a target with no open task, an unknown source or
+   an unknown current mode counts as an untrusted raise. They are checked again right before the write, and a change that
+   no longer qualifies is not made. Any other mode change raises the owner card, for a restricted caller too; callers
+   refused before the tool runs (an Inbox conversation, a turn that reads untrusted external content) stay refused. The
+   node writes the `session_mode_changes` row with the assistant actor, and for a change without a card a work event keeps
+   the caller, from/to modes and ceiling.
    Standing authorizations answer next.
 2. **The owner's own card goes to the owner**: direction and goals, what only the owner knows, acting in the owner's
    name, spending, what cannot be undone, the owner's own action, and an owner proposal. Stopping or closing an agent
