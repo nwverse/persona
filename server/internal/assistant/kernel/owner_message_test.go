@@ -12,6 +12,9 @@ type routingModule struct{ silentModule }
 func (routingModule) RouteOwnerMessage(context.Context, modapi.OwnerMessage) modapi.OwnerMessageRoute {
 	return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: "test"}
 }
+func (routingModule) AnswerOwnerMessage(context.Context, modapi.OwnerMessage) string { return "" }
+
+var _ modapi.OwnerMessageRouter = routingModule{}
 
 type silentModule struct{}
 
