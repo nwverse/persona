@@ -33,6 +33,7 @@ internal fun SpaceScreen(
     busy: Boolean, canStart: Boolean, toast: JToastState, now: Instant,
     onDismiss: () -> Unit, onOpen: (AgentSession) -> Unit, onNewTab: (AgentSpace) -> Unit,
     spaceMenu: @Composable (AgentSpace) -> Unit, sessionMenu: @Composable (AgentSession) -> List<JAction>,
+    sessionMenuLayout: (@Composable (AgentSession) -> persona.feature.chat.AgentMenuPartition)? = null,
     /** The swipe that closes a row's agent, when it can be closed (as in the list). */
     onClose: (AgentSession) -> (() -> Unit)? = { null },
     /** The name to show before the sessions are read; until then ([loaded] false) the page shows no empty state. */
@@ -69,7 +70,7 @@ internal fun SpaceScreen(
                     JEmptyState(stringResource(R.string.agents_space_empty), stringResource(R.string.agents_space_empty_hint), icon = PhIcons.Robot)
                 }
             } else if (grid) {
-                spaceCards(space, machine, pending, cards, preferences, busy, directNew, now, onOpen, onNewTab, sessionMenu, onMachine)
+                spaceCards(space, machine, pending, cards, preferences, busy, directNew, now, onOpen, onNewTab, sessionMenu, onMachine, sessionMenuLayout)
             } else {
                 item("location") {
                     JRow(stringResource(R.string.agents_directory), subtitle = space.cwd, leadingIcon = PhIcons.FolderSimple)
@@ -87,7 +88,8 @@ internal fun SpaceScreen(
                         AgentRowMetadata(), now, false, row.id in preferences.pins.sessions, preferences.mutes.mutes(row),
                         depth = if (branch) 1 else 0, position = GroupPosition.of(index, space.members.size), located = false,
                         launcher = tab?.launcher?.id == row.id, branch = branch,
-                        onOpen = { onOpen(row) }, menuItems = { sessionMenu(row) },
+                        onOpen = { onOpen(row) }, menuItems = if (sessionMenuLayout == null) ({ sessionMenu(row) }) else null,
+                        menuLayout = sessionMenuLayout?.let { provider -> ({ provider(row) }) },
                         slotLabel = row.session.slotName?.takeIf { it.isNotBlank() && it != row.session.displayTitle }
                             // herdr's default tab names are numbers; a bare "1" reads as a count, so say #1.
                             ?.let { if (it.all(Char::isDigit)) "#$it" else it }
@@ -114,6 +116,7 @@ private fun LazyListScope.spaceCards(
     preferences: AgentsPreferencesSnapshot, busy: Boolean, canStart: Boolean, now: Instant,
     onOpen: (AgentSession) -> Unit, onNewTab: (AgentSpace) -> Unit, sessionMenu: @Composable (AgentSession) -> List<JAction>,
     onMachine: ((String) -> Unit)?,
+    sessionMenuLayout: (@Composable (AgentSession) -> persona.feature.chat.AgentMenuPartition)? = null,
 ) {
     item("location") {
         AgentSpaceLocation(machine?.displayName ?: space.machineId, shortPath(space.cwd, machine?.home),
@@ -130,6 +133,7 @@ private fun LazyListScope.spaceCards(
                 if (row == null) AgentNewTabCard(stringResource(R.string.agents_space_new_tab_card), { onNewTab(space) }, Modifier.fillMaxHeight(), enabled = !busy)
                 else SpaceCard(row, row.session.tabKey?.let(tabs::get), pending.count { it.sessionKey == row.session.key }, cards[row.session.key],
                     preferences.mutes.mutes(row), now, { onOpen(row) }, sessionMenu,
+                    sessionMenuLayout = sessionMenuLayout,
                     preferHerdrTabName = preferences.prefersHerdrTabName(row.session))
             }
             AgentCardRow(Modifier.padding(top = if (index == 0) Tokens.Space.l else Tokens.Space.m),
@@ -143,9 +147,11 @@ private fun LazyListScope.spaceCards(
 private fun SpaceCard(
     row: AgentSession, tab: AgentTab?, requests: Int, card: Interaction?, muted: Boolean, now: Instant,
     onOpen: () -> Unit, sessionMenu: @Composable (AgentSession) -> List<JAction>,
+    sessionMenuLayout: (@Composable (AgentSession) -> persona.feature.chat.AgentMenuPartition)? = null,
     preferHerdrTabName: Boolean = false,
 ) {
     var menu by remember { mutableStateOf(false) }
+    var moreMenu by remember(row.id) { mutableStateOf(false) }
     val session = row.session
     val primaryTab = session.displayTabName(preferHerdrTabName)
     val title = session.displayTitle(preferHerdrTabName)
@@ -155,6 +161,18 @@ private fun SpaceCard(
         stateTone = row.rowStatus(muted), tab = if (primaryTab != null) session.displayTitleDetail(preferHerdrTabName) else session.slotLabel,
         pane = tab?.paneName(row), agent = session.agentLabel,
         starter = tab?.launcher?.id == row.id, pending = requests, preview = session.rowLine(card, now, muted)?.text(),
-        model = modelShortName(session.model).ifEmpty { null }, waiting = row.waitsInBackground, onLongClick = { menu = true })
-    if (menu) JActionSheet(sessionMenu(row), { menu = false }, title = title)
+        model = modelShortName(session.model).ifEmpty { null }, waiting = row.waitsInBackground, onLongClick = { moreMenu = false; menu = true })
+    if (menu || moreMenu) {
+        val layout = sessionMenuLayout?.invoke(row) ?: persona.feature.chat.AgentMenuPartition(
+            top = sessionMenu(row),
+            more = emptyList(),
+        )
+        AgentSessionMenuSheet(
+            layout = layout,
+            showingMore = moreMenu,
+            title = title,
+            onExpand = { moreMenu = true },
+            onDismiss = { menu = false; moreMenu = false },
+        )
+    }
 }

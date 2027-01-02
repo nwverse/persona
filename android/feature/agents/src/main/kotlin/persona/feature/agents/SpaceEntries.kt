@@ -183,7 +183,7 @@ private fun SpacePage(route: SpaceRoute, model: AgentsViewModel, navigator: Navi
         toast.show(persona.core.designsystem.FeedbackNotice(msg, style = persona.core.designsystem.FeedbackStyle.Error))
     }
     val rowPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
-    val rowMenu: @Composable (AgentSession) -> List<JAction> = { row ->
+    val rowMenu: @Composable (AgentSession) -> persona.feature.chat.AgentMenuPartition = { row ->
         val hubOnlineForRow = groups.stateFor(row.session.machineId, connection) == ConnectionState.Online
         val onlineForRow = hubOnlineForRow &&
             page.machines.firstOrNull { it.id == row.session.machineId }?.online != false
@@ -232,7 +232,7 @@ private fun SpacePage(route: SpaceRoute, model: AgentsViewModel, navigator: Navi
                     extra = listOfNotNull(worktreeAction),
                     onCloseSpace = closeTarget?.let { target -> { closeSpace.open(target) } })
             },
-            sessionMenu = rowMenu, title = route.title,
+            sessionMenu = { emptyList() }, sessionMenuLayout = rowMenu, title = route.title,
             onMachine = { navigator.navigate(MachineSpacesRoute(it)) },
             // The page's list arrives a moment after it opens: no "No running agents" flash before that.
             loaded = page.sessions.isNotEmpty() || page.machines.isNotEmpty(),

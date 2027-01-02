@@ -117,6 +117,8 @@ class ResumeInTerminalShotsTest {
             rule.waitForIdle()
             rule.onNodeWithContentDescription("More actions").performClick()
             rule.waitForIdle()
+            rule.onNodeWithText("More").performClick()
+            rule.waitForIdle()
             repeat(4) { rule.mainClock.advanceTimeByFrame(); rule.waitForIdle() }
             rule.onNodeWithText("Resume in Terminal").assertExists()
             if (variant) rule.onNodeWithText("No terminal engine on Mac mini").assertExists()

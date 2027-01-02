@@ -384,7 +384,7 @@ internal fun AgentsScreen(
     val shareController = rememberAgentRowShareController { msg ->
         if (feedback?.notice(msg, FeedbackStyle.Error) != true) toast.show(FeedbackNotice(msg, style = FeedbackStyle.Error))
     }
-    val rowMenu: @Composable (AgentSession, Boolean) -> List<JAction> = { row, nested ->
+    val rowMenu: @Composable (AgentSession, Boolean) -> persona.feature.chat.AgentMenuPartition = { row, nested ->
         val archiveAction = if (rowPlacement.shown(AgentArchive) && archives?.api?.supports(row.session.key) == true && row.session.canArchiveAgent &&
             everyRequest.none { it.sessionKey == row.session.key }) JAction(stringResource(R.string.agents_action_archive),
                 icon = PhIcons.Archive, enabled = archiveState.busy == null && !archiveState.loading && !operations.busy) { archiveTarget = row.session } else null
@@ -886,7 +886,7 @@ internal fun AgentsScreen(
                                 row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row),
                                 depth = slot?.level ?: entry.depth, position = if (slot != null) GroupPosition(true, entry.last) else GroupPosition(entry.first, entry.last),
                                 located = entry.located || page.preferences.grouping == AgentGrouping.Recent,
-                                onOpen = { openRow(row) }, menuItems = { rowMenu(row, entry.nested) },
+                                onOpen = { openRow(row) }, menuItems = null, menuLayout = { rowMenu(row, entry.nested) },
                                 onClose = closeSwipe(row, operations.busy) { operationDialog = AgentOperationDialog.Close(row.session) },
                                 launcher = entry.launcher, branch = entry.branch, hideState = entry.inStateSection,
                                 requestCount = cardCounts[row.session.key] ?: 0, card = requestCards[row.session.key],
@@ -1141,12 +1141,13 @@ internal fun agentStoppedSessionMenuItems(
     showDelete: Boolean,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
-): List<JAction> {
+): persona.feature.chat.AgentMenuPartition {
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
     // A stopped session must still open even when every optional tool is hidden.
     val openReadOnly = JAction(stringResource(R.string.agents_action_open_read_only), onClick = onOpen)
-    if (row.session.unlisted) return listOf(openReadOnly)
-    return placement.menu(buildList {
+    if (row.session.unlisted) return persona.feature.chat.AgentMenuPartition(top = listOf(openReadOnly), more = emptyList())
+    val labels = rememberAgentRowMenuLabels(placement)
+    val items = placement.menu(buildList {
         shareAction?.let { add(placement.bind(AgentShare, agentShareAction(enabled = !busy && hubOnline, onClick = it))) }
         add(null to openReadOnly)
         takeoverActions.forEach { add(null to it) }
@@ -1159,6 +1160,7 @@ internal fun agentStoppedSessionMenuItems(
             add(placement.bind(AgentDelete, JAction(stringResource(R.string.agents_action_delete_chat), destructive = true, onClick = onDelete)))
         }
     })
+    return partitionAgentRowMenu(items, labels)
 }
 
 @Composable
@@ -1652,6 +1654,8 @@ internal fun SlotRow(
     depth: Int, position: GroupPosition, located: Boolean, onOpen: () -> Unit,
     /** What a long press offers; null: nothing (a computer's projects page lists its agents outside any space as iOS does, with no menu). */
     menuItems: (@Composable () -> List<JAction>)?,
+    /** Two-level single-Agent menu (#13396); takes precedence over [menuItems] when supplied. */
+    menuLayout: (@Composable () -> persona.feature.chat.AgentMenuPartition)? = null,
     slotLabel: String? = null, requestCount: Int = 0,
     /** Swiping the row left offers "Close" (iOS); null where the agent cannot be closed from here ([closeSwipe]). */
     onClose: (() -> Unit)? = null,
@@ -1682,6 +1686,8 @@ internal fun SlotRow(
     highlightReason: String? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
+    var moreMenu by remember(row.id) { mutableStateOf(false) }
+    val hasMenu = menuLayout != null || menuItems != null
     val session = row.session
     val primaryTab = session.displayTabName(preferHerdrTabName)
     val rowTitle = session.displayTitle(preferHerdrTabName)
@@ -1712,7 +1718,7 @@ internal fun SlotRow(
     JSwipeActions(end = onClose?.let { SwipeAction(stringResource(R.string.agents_close), PhIcons.X, Status.NeedsYou, it, destructive = true) }) {
     AgentRow(
         title = rowTitle, status = row.rowStatus(muted), depth = depth, position = position,
-        onClick = onOpen, onLongClick = menuItems?.let { { menu = true } }, compact = compact, muted = muted,
+        onClick = onOpen, onLongClick = if (hasMenu) ({ moreMenu = false; menu = true }) else null, compact = compact, muted = muted,
         selected = isSessionSelected(LocalDetailKey.current, session.key),
         // What its card asks while it needs you, else why its host says it waits or stopped, where its work stands, its last words.
         // When only folded side sessions are unread, omit the parent's own already-seen preview so the side line stands in its place (#13524).
@@ -1801,9 +1807,18 @@ internal fun SlotRow(
         note = WorkflowSummary.lineFields(session, now)?.let { RowNote(it, WorkflowIcon) },
     )
     }
-    if (menu && menuItems != null) {
-        val actions = menuItems()
-        if (actions.isNotEmpty()) JActionSheet(actions, { menu = false }, title = rowTitle)
+    if ((menu || moreMenu) && hasMenu) {
+        val layout = menuLayout?.invoke() ?: persona.feature.chat.AgentMenuPartition(
+            top = menuItems?.invoke().orEmpty(),
+            more = emptyList(),
+        )
+        AgentSessionMenuSheet(
+            layout = layout,
+            showingMore = moreMenu,
+            title = rowTitle,
+            onExpand = { moreMenu = true },
+            onDismiss = { menu = false; moreMenu = false },
+        )
     }
 }
 
@@ -1898,8 +1913,8 @@ internal fun AgentSessionMenuItems(
     onDelete: (() -> Unit)? = null,
     nested: Boolean = false,
     archive: JAction? = null,
-): List<JAction> {
-    if (row.session.unlisted) return emptyList()
+): persona.feature.chat.AgentMenuPartition {
+    if (row.session.unlisted) return persona.feature.chat.AgentMenuPartition.Empty
     val copy = rememberCopy()
     val session = row.session
     val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current
@@ -1910,13 +1925,17 @@ internal fun AgentSessionMenuItems(
     val openCompare = persona.feature.agents.compareruns.LocalCompareRunsOpen.current
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
     val history = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentHistory)
-    return placement.menu(buildList {
+    val labels = rememberAgentRowMenuLabels(placement)
+    val items = placement.menu(buildList {
+        // Frequent actions in canonical #13396 order (Interrupt, Mark as seen, Rename, Pin), then Share first in More.
+        if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
+            add(null to JAction(stringResource(R.string.agents_action_interrupt), PersonaIcons.interrupt, enabled = !busy, onClick = onInterrupt))
+        if (row.unseen) add(AgentSeen to JAction(stringResource(R.string.agents_action_mark_read), PhIcons.Check, onClick = onRead))
+        if (session.canRename) add(AgentRename to JAction(stringResource(R.string.agents_action_rename), PhIcons.NotePencil, enabled = !busy, onClick = onRename))
+        if (pinned || !nested) add(AgentPin to JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
         onShare?.let {
             add(placement.bind(AgentShare, agentShareAction(enabled = !busy && shareOnline, onClick = it)))
         }
-        if (pinned || !nested) add(AgentPin to JAction(stringResource(if (pinned) R.string.agents_action_unpin else R.string.agents_action_pin), PhIcons.PushPin, enabled = !busy, onClick = onPin))
-        if (onInterrupt != null && (row.state == AgentState.Working || row.state == AgentState.NeedsYou) && session.canInterrupt)
-            add(null to JAction(stringResource(R.string.agents_action_interrupt), PersonaIcons.interrupt, enabled = !busy, onClick = onInterrupt))
         add(AgentMute to JAction(stringResource(if (muted) R.string.agents_action_unmute else R.string.agents_action_mute), PhIcons.Prohibit, enabled = !busy, onClick = onMute))
         if (session.todo != null && onUnlinkTodo != null) {
             // The same picker moves it to another todo: the hub releases the old link (#2348).
@@ -1938,10 +1957,8 @@ internal fun AgentSessionMenuItems(
         }
         // Renaming changes the terminal tab and Claude's /rename; a session without a terminal renames where its node says it
         // can (a runtime's title, #6294).
-        if (session.canRename) add(AgentRename to JAction(stringResource(R.string.agents_action_rename), PhIcons.NotePencil, enabled = !busy, onClick = onRename))
         if (session.loop != null && session.canSend) add(null to JAction(stringResource(R.string.agents_action_stop_loop), enabled = !busy, onClick = onStopLoop))
         add(AgentHandOff to JAction(stringResource(R.string.agents_action_handoff), onClick = onHandoff))
-        if (row.unseen) add(AgentSeen to JAction(stringResource(R.string.agents_action_mark_read), PhIcons.Check, onClick = onRead))
         // Only a session in a terminal resumes there; a Codex thread by its own thread id.
         session.resumeCommand()?.let { command -> add(AgentCopyResume to JAction(stringResource(R.string.agents_action_copy_resume), onClick = { copy(command, null) })) }
         if (takeoverActions.isNotEmpty()) addAll(takeoverActions.map { null to it })
@@ -1951,11 +1968,12 @@ internal fun AgentSessionMenuItems(
                 onClick = { openCompare(compareGroup.id) }))
         }
         add(null to JAction(stringResource(R.string.agents_action_open_session), onClick = onOpen))
+        archive?.let { add(AgentArchive to it) }
         // Its pane quits, or a runtime's session ends where its node says it can (#6294).
         if (session.isLive && session.canClose) add(AgentClose to JAction(stringResource(R.string.agents_action_close_agent), destructive = true, enabled = !busy, onClick = onClose))
         if (session.canDelete && onDelete != null) add(AgentDelete to JAction(stringResource(R.string.agents_action_delete_chat), destructive = true, enabled = !busy, onClick = onDelete))
-        archive?.let { add(AgentArchive to it) }
     })
+    return partitionAgentRowMenu(items, labels)
 }
 
 private val ConnectionState.title: String @Composable get() = when (this) {

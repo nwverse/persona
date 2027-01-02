@@ -43,7 +43,9 @@ class UnlistedSessionTest {
             rule.onNodeWithText(label).assertDoesNotExist()
         }
         rule.runOnIdle { session = history.copy(unlisted = false, capabilities = SessionCapabilities(read = true, terminal = true)) }
-        for (label in listOf("Delete chat", "Mute notifications", "Resume in Terminal", "No terminal engine on Desk", "Share conversation")) {
+        rule.onNodeWithText("Delete chat").assertExists()
+        rule.onNodeWithText("More").performClick()
+        for (label in listOf("Mute notifications", "Resume in Terminal", "No terminal engine on Desk", "Share conversation")) {
             rule.onNodeWithText(label).assertExists()
         }
     }

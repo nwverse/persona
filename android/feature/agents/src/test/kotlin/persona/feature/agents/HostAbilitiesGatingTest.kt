@@ -59,6 +59,7 @@ import persona.core.domain.engines.HostAbilitiesSnapshot
 import persona.core.domain.engines.canRenameTab
 import persona.core.domain.sort.AgentSession
 import persona.core.domain.sort.SessionRename
+import persona.feature.chat.AgentMenuPartition
 import persona.feature.chat.LocalHostAbilities
 
 @RunWith(AndroidJUnit4::class)
@@ -87,12 +88,12 @@ class HostAbilitiesGatingTest {
 
         var currentSession by mutableStateOf(herdr)
         var currentAbilities by mutableStateOf(HostAbilitiesSnapshot.EMPTY)
-        var items: List<JAction> = emptyList()
+        var partition = AgentMenuPartition.Empty
 
         rule.setContent {
             PersonaTheme {
                 CompositionLocalProvider(LocalHostAbilities provides currentAbilities) {
-                    items = AgentSessionMenuItems(
+                    partition = AgentSessionMenuItems(
                         row = AgentSession(currentSession),
                         pinned = false,
                         muted = false,
@@ -116,16 +117,22 @@ class HostAbilitiesGatingTest {
                 currentAbilities = abilities
             }
             rule.waitForIdle()
-            return items.map { it.label }
+            return partition.top.map { it.label } + partition.more.map { it.label } + listOfNotNull(partition.last?.label)
         }
 
         // Session-level close (`POST sessions/{id}/close`) stays enabled for all terminal hosts on older nodes
         // omitting `abilities`, even when pane-level `closePane` is false (matching Web `sessionCan` and iOS `canClose`).
+        val copyResumeLabel = context.getString(R.string.agents_action_copy_resume)
         for (terminalSession in listOf(herdr, orca, herdrCore, tern, rex, botmux)) {
-            assertTrue(closeLabel in labelsFor(terminalSession))
+            val all = labelsFor(terminalSession)
+            assertTrue(closeLabel in all)
+            assertTrue(copyResumeLabel in all)
+            assertTrue(copyResumeLabel in partition.more.map { it.label })
             assertNotNull(closeSwipe(AgentSession(terminalSession), busy = false) {})
         }
-        assertTrue(closeLabel in labelsFor(paseo))
+        val paseoLabels = labelsFor(paseo)
+        assertTrue(closeLabel in paseoLabels)
+        assertFalse(copyResumeLabel in paseoLabels)
         assertNotNull(closeSwipe(AgentSession(paseo), busy = false) {})
         assertFalse(closeLabel in labelsFor(nonClosable))
         assertNull(closeSwipe(AgentSession(nonClosable), busy = false) {})

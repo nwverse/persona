@@ -210,6 +210,8 @@ class RuntimeSessionActionsShotsTest {
             save(rule.onNodeWithTag("header").captureToImage().asAndroidBitmap(), "placements-header-$look")
             rule.onNodeWithContentDescription("Files").performClick()
             openMenu()
+            rule.onNodeWithText("More").performClick()
+            settle()
             rule.onNodeWithText("Files").assertDoesNotExist()
             rule.onNodeWithText("Search").assertDoesNotExist()
             rule.onNodeWithText("Session overview").assertHasClickAction()
@@ -270,6 +272,8 @@ class RuntimeSessionActionsShotsTest {
             val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale}x"
             rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
             openMenu()
+            rule.onNodeWithText("More").performClick()
+            settle()
             save(rule.onNode(isDialog()).captureToImage().asAndroidBitmap(), "search-menu-$look")
             rule.onNodeWithText("Search").performClick()
             settle()
@@ -285,6 +289,8 @@ class RuntimeSessionActionsShotsTest {
         settle()
         rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
         openMenu()
+        rule.onNodeWithText("More").performClick()
+        settle()
         rule.onNodeWithText("Search").performClick()
         settle()
 
@@ -292,6 +298,8 @@ class RuntimeSessionActionsShotsTest {
         settle()
         rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
         openMenu()
+        rule.onNodeWithText("More").performClick()
+        settle()
         rule.onAllNodesWithText("Search").assertCountEquals(0)
         rule.onNodeWithText("Session overview").assertHasClickAction()
     }

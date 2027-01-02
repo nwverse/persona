@@ -11,6 +11,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -145,6 +146,8 @@ internal fun ChatHeader(
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     var menu by menuOpen
+    var moreMenu by remember(session?.key) { mutableStateOf(false) }
+    LaunchedEffect(menu) { if (menu) moreMenu = false }
     var developerMenu by remember { mutableStateOf(false) }
     var sharing by remember(session?.key, session?.unlisted, agentShares) { mutableStateOf<AgentShares?>(null) }
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
@@ -198,12 +201,12 @@ internal fun ChatHeader(
     // Renaming changes the terminal tab and Claude's /rename; a session without a terminal renames where its node says it
     // can (a runtime's title, #6294).
     val canRename = state.canRename && online && machine?.online != false && !readOnly && session != null && session.canRename
-    LaunchedEffect(session?.key, menu) { if (session != null && menu) state.loadMute(session) }
-    val reviewController = rememberSessionReviewMenuController(session, reviewApi, menu, connection, pendingInteractions, readOnly)
+    LaunchedEffect(session?.key, menu || moreMenu) { if (session != null && (menu || moreMenu)) state.loadMute(session) }
+    val reviewController = rememberSessionReviewMenuController(session, reviewApi, menu || moreMenu, connection, pendingInteractions, readOnly)
     var reviewPickerOpen by remember(session?.key) { mutableStateOf(false) }
     var modeOverlay by remember { mutableStateOf(false) }
-    LaunchedEffect(menu, developerMenu, dialog, sharing, modeOverlay, reviewPickerOpen) {
-        onOverlay(menu || developerMenu || dialog != null || sharing != null || modeOverlay || reviewPickerOpen)
+    LaunchedEffect(menu, moreMenu, developerMenu, dialog, sharing, modeOverlay, reviewPickerOpen) {
+        onOverlay(menu || moreMenu || developerMenu || dialog != null || sharing != null || modeOverlay || reviewPickerOpen)
     }
     DisposableEffect(Unit) { onDispose { onOverlay(false) } }
     val line = resolveStatusLine(statusState)
@@ -345,10 +348,37 @@ internal fun ChatHeader(
             optional[action]?.let { JIconButton(it.icon ?: action.icon, it.label, it.onClick, enabled = it.enabled) }
         }
         // Permission mode lives in the composer across every style (S-09); no duplicate top-bar button.
-        JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_chrome_more), { menu = true })
+        JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_chrome_more), { moreMenu = false; menu = true })
     }
     val developerActions = chatDeveloperActions(session, readOnly, copy, onDetails)
-    if (menu) ChatActionsSheet(title = stringResource(R.string.chat_chrome_actions_title), onDismiss = { menu = false }, actions = buildList {
+    val agentMenuConfig = if (session?.assistant != true && (menu || moreMenu)) AgentChatMenuConfig(
+        moreTitle = stringResource(persona.core.designsystem.R.string.designsystem_more),
+        showMoreSheet = moreMenu,
+        onExpand = { moreMenu = true },
+        shareLabel = stringResource(HeaderAction.Share.label),
+        interruptLabel = stringResource(R.string.chat_chrome_interrupt),
+        renameLabel = stringResource(HeaderAction.Rename.label),
+        closeLabel = stringResource(R.string.chat_chrome_close_agent),
+        deleteLabel = stringResource(R.string.chat_chrome_delete_chat),
+        preferDelete = session?.isLive == false,
+        pinnedLabels = buildSet {
+            if (overflow.pinned(SecondaryAction.OverflowTodo)) session?.todo?.let { add(stringResource(R.string.chat_chrome_todo, it.title)) }
+            if (overflow.pinned(SecondaryAction.ResumeTerminal)) add(stringResource(R.string.chat_chrome_resume_in_terminal))
+            if (overflow.pinned(SecondaryAction.TakeOver)) add(stringResource(R.string.chat_takeover_action))
+            if (overflow.pinned(SecondaryAction.ContinueTakeover)) add(stringResource(R.string.chat_takeover_continue_long))
+            if (overflow.pinned(SecondaryAction.ReviewSession)) add(stringResource(R.string.chat_session_review_this_work))
+            if (overflow.pinned(SecondaryAction.ReviewSessionWith)) add(stringResource(R.string.chat_session_review_with))
+            if (overflow.pinned(SecondaryAction.AttachLive)) add(stringResource(R.string.chat_chrome_attach))
+            if (overflow.pinned(SecondaryAction.Peers)) add(pluralStringResource(R.plurals.chat_chrome_peers, peers.size, peers.size))
+            if (overflow.pinned(SecondaryAction.SideSessionsMenu)) add(stringResource(R.string.chat_side_sessions_count, sideRollup.count))
+            if (overflow.pinned(SecondaryAction.ForkSession)) add(stringResource(R.string.chat_menu_fork))
+        },
+    ) else null
+    if (menu || moreMenu) ChatActionsSheet(
+        title = stringResource(if (moreMenu) persona.core.designsystem.R.string.designsystem_more else R.string.chat_chrome_actions_title),
+        onDismiss = { menu = false; moreMenu = false },
+        agentMenu = agentMenuConfig,
+        actions = buildList {
         more(HeaderAction.Share)?.let(::add)
         if (overflow.shown(SecondaryAction.OverflowTodo)) session?.todo?.let { todo ->
             add(JAction(stringResource(R.string.chat_chrome_todo, todo.title), PhIcons.ListChecks) { onOpenTodo?.invoke(todo.id) })
@@ -758,17 +788,32 @@ internal fun chatDeveloperActions(
 
 /** A scrollable sheet until JActionSheet supports long action lists. */
 @Composable
-internal fun ChatActionsSheet(actions: List<JAction>, onDismiss: () -> Unit, title: String) {
+internal fun ChatActionsSheet(
+    actions: List<JAction>,
+    onDismiss: () -> Unit,
+    title: String,
+    agentMenu: AgentChatMenuConfig? = null,
+) {
+    val (displayed, moreAction) = agentMenu?.resolve(actions) ?: (actions to null)
+    val emptyAgentSheet = agentMenu != null && displayed.isEmpty()
+    LaunchedEffect(emptyAgentSheet) {
+        if (emptyAgentSheet) onDismiss()
+    }
+    if (displayed.isEmpty()) return
     // Actions without an icon keep the icon's place (its 22dp and the 16dp after it, less the 14dp JRow puts after a
     // leading slot), so every label starts in one column.
-    val iconColumn = actions.any { it.icon != null }
-    JSheet(onDismiss = onDismiss, title = title) {
-        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
-            items(actions) { action ->
-                JRow(action.label, leadingIcon = action.icon, enabled = action.enabled, destructive = action.destructive,
-                    subtitle = action.subtitle, titleLines = 2,
-                    leading = if (action.icon == null && iconColumn) ({ Spacer(Modifier.width(24.dp.dense)) }) else null,
-                    chevron = false, onClick = if (action.enabled) ({ onDismiss(); action.onClick() }) else null)
+    val iconColumn = displayed.any { it.icon != null }
+    key(agentMenu?.showMoreSheet == true) {
+        JSheet(onDismiss = onDismiss, title = title) {
+            LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
+                itemsIndexed(displayed) { index, action ->
+                    if (agentMenu != null && action.separatorBefore && index > 0) JDivider(Modifier.padding(vertical = Tokens.Space.sm))
+                    val isMore = moreAction != null && action === moreAction
+                    JRow(action.label, leadingIcon = action.icon, enabled = action.enabled, destructive = action.destructive,
+                        subtitle = action.subtitle, titleLines = 2,
+                        leading = if (action.icon == null && iconColumn) ({ Spacer(Modifier.width(24.dp.dense)) }) else null,
+                        chevron = isMore, onClick = if (action.enabled) ({ onDismiss(); action.onClick() }) else null)
+                }
             }
         }
     }
