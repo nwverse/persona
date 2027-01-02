@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PersonaClientInfo
 import PersonaWire
 
@@ -260,21 +261,95 @@ extension Set where Element == String {
     nonisolated func hasExtensionFeature(_ name: String) -> Bool { contains("extension_" + name) || contains("plugin_" + name) }
 }
 
+/// Managed `URLSession` pool for live hub REST traffic. Keeps the standard 6-connection per-host cap (avoiding SYN
+/// bursts on high-latency tunnels), disables indefinite connectivity waits, and supports rotation across network
+/// switches and background resumes so stale pooled TCP connections are never reused. Maintains a paired uncached
+/// session so conditional GETs (`304 Not Modified`), chat images, and resumable downloads never cache into
+/// `URLCache.shared` (docs/apple/performance.md P11).
+nonisolated final class HubHTTPPool: Sendable {
+    static let shared = HubHTTPPool()
+    private let lock = OSAllocatedUnfairLock<(cached: URLSession?, uncached: URLSession?)>(initialState: (nil, nil))
+
+    var session: URLSession {
+        lock.withLock { state in
+            if let cached = state.cached { return cached }
+            let created = Self.makeSession(uncached: false)
+            state.cached = created
+            return created
+        }
+    }
+
+    var uncachedSession: URLSession {
+        lock.withLock { state in
+            if let uncached = state.uncached { return uncached }
+            let created = Self.makeSession(uncached: true)
+            state.uncached = created
+            return created
+        }
+    }
+
+    /// Replaces shared REST sessions (including SPKI-pinned hub sessions) with fresh pools and finishes/invalidates
+    /// the previous ones after a short grace delay so concurrent callers that just read a session before `reset()`
+    /// finish creating their `URLSessionTask` without hitting `NSGenericException` on an already-invalidated session,
+    /// while all subsequent lookups immediately use the fresh pools.
+    func reset() {
+        if self === Self.shared {
+            HubPinSessionPool.reset()
+        }
+        let previous = lock.withLock { state -> (URLSession?, URLSession?) in
+            let old = (state.cached, state.uncached)
+            state.cached = nil
+            state.uncached = nil
+            return old
+        }
+        let retired = [previous.0, previous.1].compactMap { $0 }
+        guard !retired.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            for session in retired { session.finishTasksAndInvalidate() }
+        }
+    }
+
+    private static func makeSession(uncached: Bool) -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 6
+        config.waitsForConnectivity = false
+        if uncached {
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        }
+        return URLSession(configuration: config)
+    }
+}
+
 /// REST client for the hub. All endpoints return JSON objects; errors are `{"error": "..."}`.
 nonisolated struct APIClient: Sendable {
     typealias Transport = @Sendable (LocalRequest) async throws -> Data
 
     var config: ServerConfig
     var session: URLSession = .shared
+    /// Opt-in flag for live hub links: resolves the current `HubHTTPPool.shared` session dynamically per request so
+    /// retained `APIClient` copies never touch an invalidated `URLSession` after `HubHTTPPool.shared.reset()`.
+    /// Explicit custom `session` overrides (e.g. test URLProtocol sessions) always take precedence.
+    var useHubHTTPPool = false
     var pairing = false
     var sameOriginOnly: Bool { pairing || config.spkiPin != nil }
     var redirects: HubRedirects { sameOriginOnly ? HubOriginRedirects.strict : .shared }
     var imageRedirects: HubRedirects { sameOriginOnly ? SameOriginAuthRedirects.strict : .standard }
 
+    /// Live session resolved per request: honors explicit non-shared `session` overrides, else reads the active
+    /// `HubHTTPPool.shared.session` when `useHubHTTPPool` is enabled, else `URLSession.shared`.
+    var effectiveSession: URLSession {
+        Self.resolveSession(session, useHubHTTPPool: useHubHTTPPool)
+    }
+
+    static func resolveSession(_ session: URLSession, useHubHTTPPool: Bool) -> URLSession {
+        session === URLSession.shared && useHubHTTPPool ? HubHTTPPool.shared.session : session
+    }
+
     /// Opens a WebSocket task on the pinned TLS session when targeting the pinned hub origin, attaching strict
     /// same-origin redirect handling when pinned.
     func webSocketTask(with request: URLRequest) -> URLSessionWebSocketTask {
-        let task = config.session(for: request.url, otherwise: session).webSocketTask(with: request)
+        let task = config.session(for: request.url, otherwise: effectiveSession).webSocketTask(with: request)
         task.delegate = redirects
         return task
     }
@@ -601,8 +676,13 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
-    /// Uses `Self.uncachedSession` when talking over the default shared session, while preserving custom test sessions.
-    var uncachedClientSession: URLSession { session === URLSession.shared ? Self.uncachedSession : session }
+    /// Uses a rotatable uncached session for live hub clients, `Self.uncachedSession` for `URLSession.shared` clients,
+    /// and preserves custom test sessions.
+    var uncachedClientSession: URLSession {
+        session === URLSession.shared
+            ? (useHubHTTPPool ? HubHTTPPool.shared.uncachedSession : Self.uncachedSession)
+            : session
+    }
 
     private nonisolated static func hasHeader(_ name: String, in headers: [String: String]) -> Bool {
         headers.keys.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
@@ -728,7 +808,7 @@ nonisolated struct APIClient: Sendable {
             body: encodedBody, contentType: encodedBody != nil ? "application/json" : nil
         )
         let delegate: URLSessionTaskDelegate = followRedirects ? redirects : HubRedirectPolicyDelegate.blockAll
-        let connection = config.session(for: req, otherwise: session)
+        let connection = config.session(for: req, otherwise: effectiveSession)
         let (data, resp): (Data, URLResponse)
         if let maxResponseBytes {
             let (stream, response) = try await connection.bytes(for: req, delegate: delegate)
@@ -834,7 +914,7 @@ nonisolated struct APIClient: Sendable {
             "POST", path, query: query, timeout: timeout, opID: opID, extraHeaders: extraHeaders,
             body: payload, contentType: "application/json"
         )
-        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
+        let (data, resp) = try await config.session(for: req, otherwise: effectiveSession).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if status == 409 || status == 403 {
@@ -875,7 +955,7 @@ nonisolated struct APIClient: Sendable {
             body: body, contentType: "application/x-sentry-envelope",
             includeAcceptLanguage: false, includeTraceparent: false
         )
-        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
+        let (data, resp) = try await config.session(for: req, otherwise: effectiveSession).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let http = resp as? HTTPURLResponse
         return (http?.statusCode ?? 0, responseHeaders(http, names: ["Retry-After", "X-Sentry-Rate-Limits"]))
@@ -959,7 +1039,7 @@ nonisolated struct APIClient: Sendable {
             method, path, query: query, timeout: timeout,
             body: encodedBody, contentType: encodedBody != nil ? "application/json" : nil
         )
-        let (bytes, resp) = try await config.session(for: req, otherwise: session).bytes(for: req, delegate: redirects)
+        let (bytes, resp) = try await config.session(for: req, otherwise: effectiveSession).bytes(for: req, delegate: redirects)
         let http = try await checkStreamingStatus(bytes, resp, requestID: requestID, path: path)
         return (http, bytes)
     }
@@ -1057,7 +1137,7 @@ nonisolated struct APIClient: Sendable {
         }
         var (req, requestID) = prepareURLRequest("PUT", path, query: query, timeout: timeout, contentType: "application/octet-stream")
         req.keepOnWiFi(wifiOnly, allowConstrained: allowConstrained)
-        let (body, response) = try await config.session(for: req, otherwise: session).upload(for: req, from: data, delegate: redirects)
+        let (body, response) = try await config.session(for: req, otherwise: effectiveSession).upload(for: req, from: data, delegate: redirects)
         return try checked(body, response, requestID: requestID, path: path)
     }
 
@@ -1077,7 +1157,7 @@ nonisolated struct APIClient: Sendable {
                                                     headers: headers, timeout: timeout))
         }
         let (req, requestID) = prepareURLRequest("POST", path, query: query, timeout: timeout, contentType: contentType)
-        let (data, response) = try await config.session(for: req, otherwise: session).upload(for: req, fromFile: file, delegate: redirects)
+        let (data, response) = try await config.session(for: req, otherwise: effectiveSession).upload(for: req, fromFile: file, delegate: redirects)
         return try checked(data, response, requestID: requestID, path: path)
     }
 

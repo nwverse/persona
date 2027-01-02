@@ -53,6 +53,9 @@ final class ConnectionStatus {
     #if DEBUG
     /// Told of each new `shown` too, for the open chats' traces in DEBUG and UI test builds (`AppModel.traceLink`, #25684).
     @ObservationIgnored var traceShown: ((Phase) -> Void)?
+    /// Fires with catch-up start/completion/timeout milestones in debug builds (`ChatTrace`).
+    @ObservationIgnored var traceCatchUp: ((String) -> Void)?
+    @ObservationIgnored private var catchUpStartedAt: [String: Date] = [:]
     #endif
     private(set) var networkUp = true
     private(set) var catchingUp = false
@@ -72,6 +75,7 @@ final class ConnectionStatus {
     @ObservationIgnored var onPathChange: (() -> Void)?
     @ObservationIgnored private(set) var routeTransport: HubRoute.Transport = .other
     @ObservationIgnored private(set) var pathGeneration = 0
+    @ObservationIgnored private var initialPathWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// The last path a change was taken from: an update with the same one is not a change (#41143).
     @ObservationIgnored private var lastPath: PathSignature?
     @ObservationIgnored private let monitor = NWPathMonitor()
@@ -107,7 +111,7 @@ final class ConnectionStatus {
     @ObservationIgnored private let offline = UserDefaults.standard.bool(forKey: "simulateOffline")
     #endif
 
-    init() {
+    init(startMonitor: Bool = true) {
         #if DEBUG
         if let forced { shown = forced }
         if offline { networkUp = false }
@@ -122,6 +126,7 @@ final class ConnectionStatus {
             }
         }
         #endif
+        guard startMonitor else { return }
         monitor.pathUpdateHandler = { [weak self] path in
             let up = path.status == .satisfied
             let interface = path.availableInterfaces.first(where: { path.usesInterfaceType($0.type) })?.type
@@ -252,14 +257,53 @@ final class ConnectionStatus {
         for live in lives() { live.probe() }
     }
 
+    /// Waits briefly on cold start for `NWPathMonitor` to deliver its initial path so multi-address route selection
+    /// reads the real transport (Wi-Fi / cellular) and records its result on the same `pathGeneration`.
+    func waitForInitialPath(timeout: Duration = .milliseconds(80)) async {
+        guard pathGeneration == 0, !Task.isCancelled else { return }
+        let id = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.initialPathWaiters.removeValue(forKey: id)?.resume()
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if pathGeneration > 0 || Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                initialPathWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.initialPathWaiters.removeValue(forKey: id)?.resume()
+            }
+        }
+        timeoutTask.cancel()
+    }
+
+    private func resumeInitialPathWaiters() {
+        guard !initialPathWaiters.isEmpty else { return }
+        let waiters = initialPathWaiters
+        initialPathWaiters.removeAll()
+        for continuation in waiters.values { continuation.resume() }
+    }
+
     private func pathChanged(_ up: Bool, transport: HubRoute.Transport) {
         #if DEBUG
-        if offline { return }
+        if offline {
+            resumeInitialPathWaiters()
+            return
+        }
         #endif
         let was = networkUp
         routeTransport = transport
         pathGeneration += 1
         networkUp = up
+        resumeInitialPathWaiters()
+        if up && pathGeneration > 1 {
+            HubHTTPPool.shared.reset()
+        }
         for live in lives() where up {
             // A socket can still look connected after an interval without a path.
             // Give that SSH route the same bounded probe as a direct interface switch.
@@ -270,7 +314,10 @@ final class ConnectionStatus {
                     recover()
                     return true
                 }
-            } else if !was || (live.route != nil && live.state == .connecting && pathGeneration > 1) {
+            } else if !was || (pathGeneration > 1 && live.state != .connected && live.state != .idle) {
+                // Preserve the 60-second rejected-credential retry floor (docs/lessons/ios.md) so repeated
+                // VPN/interface flaps do not spam authenticated handshakes after a 401.
+                guard !live.rejected else { continue }
                 live.reconnectNow() // the backoff may be at 20 s: Telegram reconnects the moment the network is back
             } else {
                 // Another interface (e.g. Wi-Fi ↔ cellular): a socket on the old path can go silently dead, so replace
@@ -288,11 +335,22 @@ final class ConnectionStatus {
         let id = catchUpIDs[group]!
         awaiting[group] = parts.isEmpty ? nil : Set(parts)
         catchingUp = !awaiting.isEmpty
+        #if DEBUG
+        if !parts.isEmpty {
+            catchUpStartedAt[group] = Date()
+            traceCatchUp?("catchUp start [\(parts.sorted().joined(separator: ","))]")
+        }
+        #endif
         update()
         guard awaiting[group] != nil else { onCaughtUp?(); return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.catchUpLimit)
-            guard let self, self.catchUpIDs[group] == id, self.awaiting[group] != nil else { return }
+            guard let self, self.catchUpIDs[group] == id, let pending = self.awaiting[group] else { return }
+            #if DEBUG
+            let ms = self.catchUpStartedAt[group].map { max(0, Int((Date.now.timeIntervalSince($0) * 1000).rounded())) } ?? 0
+            self.traceCatchUp?("catchUp timeout +\(ms)ms remaining=[\(pending.sorted().joined(separator: ","))]")
+            self.catchUpStartedAt[group] = nil
+            #endif
             self.awaiting[group] = nil
             self.finishCatchUp()
         }
@@ -301,7 +359,15 @@ final class ConnectionStatus {
     func caughtUp(_ part: String) {
         guard catchingUp, let group = awaiting.first(where: { $0.value.contains(part) })?.key else { return }
         awaiting[group]?.remove(part)
+        #if DEBUG
+        let left = awaiting[group]?.count ?? 0
+        let ms = catchUpStartedAt[group].map { max(0, Int((Date.now.timeIntervalSince($0) * 1000).rounded())) } ?? 0
+        traceCatchUp?("catchUp done \(part) +\(ms)ms left=\(left)")
+        #endif
         guard awaiting[group]?.isEmpty == true else { return }
+        #if DEBUG
+        catchUpStartedAt[group] = nil
+        #endif
         awaiting[group] = nil
         finishCatchUp()
     }

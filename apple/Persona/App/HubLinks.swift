@@ -232,6 +232,7 @@ final class HubLink: Identifiable {
     var allowsPhoneHealth: Bool { currentFeatures.allowsPhoneHealth }
     var api: APIClient {
         var c = APIClient(config: config, group: group)
+        c.useHubHTTPPool = true
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
         c.extensionsAPI = hello.features.isEmpty ? Self.remembersExtensions(group) : features.contains("extensions")
         if hasCurrentHello { c.helloTaskRouteFeatures = TaskRouteFeatures(features) }
@@ -565,7 +566,7 @@ extension AppModel {
                 if !link.isDemo, link.live.stalled { allHealthy = false }
             } else {
                 if !link.isDemo { allHealthy = false }
-                link.live.ensureConnected()
+                link.live.ensureConnected(replacingStaleAfter: LiveConnection.staleConnectingAge)
             }
             watchRoutes(link)
         }
@@ -574,6 +575,7 @@ extension AppModel {
 
     /// Back in the app: every group's socket opens again.
     func resumeLinks() {
+        let hadSuspendedLinks = linksSuspendedAt != nil
         recordForegroundReturn()
         let clearBackoff = RouteBackoffResumePolicy().shouldClear(
             suspendedAt: linksSuspendedAt,
@@ -583,6 +585,7 @@ extension AppModel {
         )
         linksSuspendedAt = nil
         linksSuspendedPathGeneration = nil
+        if hadSuspendedLinks { HubHTTPPool.shared.reset() }
         addressBoard.cameToFront(at: .now) // probes from now on say what they came to (#11390)
         reportGroups() // a period in front begins for Developing Persona's connection tally
         for link in links {
@@ -590,7 +593,7 @@ extension AppModel {
             if clearBackoff {
                 link.routeBackoff.clear() // long absence or network switch: every address may answer again (#41143)
             }
-            link.live.ensureConnected()
+            link.live.ensureConnected(replacingStaleAfter: LiveConnection.staleConnectingAge)
             watchRoutes(link)
         }
     }
@@ -829,8 +832,13 @@ extension AppModel {
     func selectDirectRoute(_ group: String, _ candidates: [HubRoute.Candidate])
         async -> (winner: HubRoute.Candidate?, tried: [HubRoute.Tried]) {
         let link = link(group)
+        await connection.waitForInitialPath()
+        guard !Task.isCancelled else { return (nil, []) }
         let transport = connection.routeTransport
         let path = connection.pathGeneration
+        if let link, candidates.count > 1, !HubRoute.usesManualOrder(candidates) {
+            link.routeDial = (link.live.generation, path)
+        }
         await link?.routePreferences.warmPersistedHints()
         let ordered = link?.routePreferences.order(candidates, on: transport) ?? candidates
         let deferred = HubRoute.usesManualOrder(candidates) ? [] : ordered.filter {

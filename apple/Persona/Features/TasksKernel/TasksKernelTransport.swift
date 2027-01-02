@@ -40,7 +40,8 @@ nonisolated enum TasksKernelTransportAdapter {
         rawSend: RawSend? = nil
     ) -> TaskTransport {
         let baseConfig = api.config
-        let session = api.session
+        let explicitSession = api.session
+        let useHubHTTPPool = api.useHubHTTPPool
         let requestRoute = api.requestRoute
         let clientMetadata = api.clientMetadata
         let language = LanguageStore.shared.launched
@@ -59,7 +60,13 @@ nonisolated enum TasksKernelTransportAdapter {
 
             // Preserve X-Persona-Manager exactly as supplied by TasksKernel / PersonalTodos.
             let sender: RawSend = rawSend ?? { req in
-                try await config.session(for: req, otherwise: session)
+                let activeSession = Self.resolveSession(
+                    for: req,
+                    config: config,
+                    session: explicitSession,
+                    useHubHTTPPool: useHubHTTPPool
+                )
+                return try await activeSession
                     .data(for: req, delegate: config.spkiPin != nil ? HubOriginRedirects.strict : HubRedirects.shared)
             }
             if request.timeoutInterval <= 0 {
@@ -73,6 +80,18 @@ nonisolated enum TasksKernelTransportAdapter {
             }
             return (data, http)
         }
+    }
+
+    /// Resolves the live `URLSession` per request so long-lived `TaskTransport` instances follow `HubHTTPPool.shared`
+    /// rotations across network switches while preserving explicit custom test sessions and SPKI-pinned sessions.
+    static func resolveSession(
+        for request: URLRequest,
+        config: ServerConfig,
+        session: URLSession,
+        useHubHTTPPool: Bool
+    ) -> URLSession {
+        let fallback = APIClient.resolveSession(session, useHubHTTPPool: useHubHTTPPool)
+        return config.session(for: request, otherwise: fallback)
     }
 
     /// Rewrites origin for the active route/tunnel and attaches Hub credentials + diagnostics

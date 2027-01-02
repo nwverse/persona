@@ -105,6 +105,7 @@ nonisolated enum CountsReadiness {
                     CacheWrites.enqueue {
                         continuation.resume(returning: StateCache.load(Self.cacheName, in: folder) ?? [:])
                     }
+                    CacheWrites.hurry()
                 }
             }
         }

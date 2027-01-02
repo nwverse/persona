@@ -43,6 +43,7 @@ extension HubRoute {
         /// Awaits completion of the one-time background `StateCache` load without blocking the caller's thread.
         func waitUntilLoaded() async {
             if state.withLock({ $0.loaded }) { return }
+            CacheWrites.hurry()
             await withCheckedContinuation { continuation in
                 let resumeNow = state.withLock { s -> Bool in
                     if s.loaded { return true }

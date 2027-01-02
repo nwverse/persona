@@ -99,18 +99,15 @@ nonisolated struct VideoFileSource: Sendable {
                           query: ["path": file.path, "cwd": ref.cwd ?? ""])
         let config = api.config
         let clientMetadata = api.clientMetadata
-        let activeSession: URLSession
+        let fallbackSession = api.session
         let ownedSession: URLSession?
         if config.spkiPinSet != nil, CloudflareAccess.sameOrigin(url, config.url) {
-            activeSession = config.session(for: url, otherwise: api.session)
             ownedSession = nil
         } else {
             let configuration = api.session.configuration
             configuration.urlCache = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let created = URLSession(configuration: configuration)
-            activeSession = created
-            ownedSession = created
+            ownedSession = URLSession(configuration: configuration)
         }
         self = VideoFileSource(read: { range, revision in
             var request = URLRequest(url: url, timeoutInterval: 60)
@@ -120,6 +117,14 @@ nonisolated struct VideoFileSource: Sendable {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             // If-Range would turn a changed file into a complete 200 response instead of rejecting it.
             if let revision { request.setValue(revision, forHTTPHeaderField: "If-Match") }
+            // Resolve the pinned session per chunk read so an open video viewer survives `HubHTTPPool.reset()`
+            // rotations without reusing an invalidated `URLSession`.
+            let activeSession = Self.resolveSession(
+                for: url,
+                config: config,
+                ownedSession: ownedSession,
+                fallbackSession: fallbackSession
+            )
             let (bytes, response) = try await activeSession.bytes(for: request, delegate: HubRedirectPolicyDelegate.blockAll)
             defer { bytes.task.cancel() }
             return try await withTaskCancellationHandler {
@@ -151,6 +156,19 @@ nonisolated struct VideoFileSource: Sendable {
                                       mime: metadata.mime, data: data)
             } onCancel: { bytes.task.cancel() }
         }, close: { ownedSession?.invalidateAndCancel() }).retrying(retry)
+    }
+
+    /// Resolves the live `URLSession` for one video range read: unpinned viewers use their private owned session,
+    /// while SPKI-pinned viewers look up the current `HubPinSessionPool` session per read so pool rotations never
+    /// strand an open viewer on an invalidated session.
+    static func resolveSession(
+        for url: URL,
+        config: ServerConfig,
+        ownedSession: URLSession?,
+        fallbackSession: URLSession
+    ) -> URLSession {
+        if let ownedSession { return ownedSession }
+        return config.session(for: url, otherwise: fallbackSession)
     }
 
     static var invalidResponse: APIError { APIError(status: 0, message: String(localized: "Couldn't read the whole video segment, or the server doesn't support streaming. Try again or update the hub.")) }

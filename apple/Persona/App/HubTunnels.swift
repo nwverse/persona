@@ -374,12 +374,18 @@ extension AppModel {
                 direct = asked.winner
                 seen.direct = direct != nil
                 if let warming {
-                    let tried = await withTaskCancellationHandler {
-                        await warming.value
-                    } onCancel: {
+                    if seen.direct == true {
+                        // A direct address already answered; cancel any warming tunnel immediately instead of
+                        // blocking up to the tunnel connect timeout before `case .direct` closes it.
                         warming.cancel()
+                    } else {
+                        let tried = await withTaskCancellationHandler {
+                            await warming.value
+                        } onCancel: {
+                            warming.cancel()
+                        }
+                        seen.opened.merge(tried) { $1 }
                     }
-                    seen.opened.merge(tried) { $1 }
                 }
             case .direct:
                 for t in tunnels { t.close() }

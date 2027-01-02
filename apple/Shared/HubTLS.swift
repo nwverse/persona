@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PersonaWire
 
 /// A trusted pairing code's SHA-256 of the hub leaf certificate's DER SubjectPublicKeyInfo, backed by `PersonaWire.SPKIPin`.
@@ -30,15 +31,30 @@ nonisolated struct HubTLSPin: Codable, Hashable, Sendable {
 }
 
 nonisolated enum HubPinSessionPool {
-    private static let cache = SPKIPinSessionCache()
+    private static let cache = OSAllocatedUnfairLock<SPKIPinSessionCache>(initialState: SPKIPinSessionCache())
 
     static func session(for origin: URL, pinSet: SPKIPinSet) -> URLSession {
-        cache.session(for: origin, pinSet: pinSet) { origin, pinSet in
+        cache.withLock { $0 }.session(for: origin, pinSet: pinSet) { origin, pinSet in
             let configuration = URLSessionConfiguration.ephemeral
             configuration.urlCache = nil
             configuration.httpMaximumConnectionsPerHost = 64
             let delegate = HubPinnedRedirectDelegate(policy: .sameOrigin, origin: origin, pinSet: pinSet)
             return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        }
+    }
+
+    /// Replaces the cached pinned sessions with a fresh cache so subsequent requests open new TLS connections after
+    /// a network switch or resume. Retains the previous cache briefly so concurrent callers that just looked up a
+    /// session finish creating their `URLSessionTask` before `SPKIPinSessionCache.deinit` invokes
+    /// `finishTasksAndInvalidate()`.
+    static func reset() {
+        let previous = cache.withLock { current -> SPKIPinSessionCache in
+            let old = current
+            current = SPKIPinSessionCache()
+            return old
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            withExtendedLifetime(previous) {}
         }
     }
 }
