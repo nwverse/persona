@@ -39,6 +39,9 @@ final class FailedStart {
         /// page alone shows it and sends it again.
         var manager: String? = nil
         var choice: Choice? = nil
+        /// Set while the start's request has not settled yet: written to disk before the first request leaves, cleared
+        /// once it settles, and turned into a failed message at the next launch if the app ends meanwhile (#42382).
+        var starting: Bool? = nil
 
         func samePage(_ o: Message) -> Bool { space == o.space && (space != nil || manager == o.manager) }
 
@@ -55,14 +58,71 @@ final class FailedStart {
     }
 
     private static let name = "assistant-failed-start"
+    private let folder: URL?
     /// Oldest first.
     private(set) var messages: [Message]
+    /// Starts whose request has not settled yet: kept off `messages` so the page shows the sending bubble while the
+    /// request runs, written beside `messages` on disk, and turned into failed messages at the next launch (#42382).
+    @ObservationIgnored private var inFlight: [Message] = []
 
-    private init() { messages = StateCache.load(Self.name, as: [Message].self) ?? [] }
+    init(folder: URL? = nil) {
+        self.folder = folder
+        let stored = StateCache.load(Self.name, as: [Message].self, in: folder) ?? []
+        var restored = stored.filter { $0.starting != true }
+        var recovered = false
+        for var m in stored where m.starting == true {
+            m.starting = nil
+            m.mayHaveStarted = true
+            restored.removeAll { $0.samePage(m) }
+            restored.append(m)
+            recovered = true
+        }
+        messages = restored
+        if recovered {
+            StateCache.save(Self.name, restored, in: folder)
+        }
+    }
+
+    /// Saves `m` on disk before its first request leaves, under the same op id (#42382). Callers wait for
+    /// `CacheWrites.drain()` before sending so ending the app at any point afterwards keeps the message.
+    func begin(_ m: Message) {
+        var started = m
+        started.starting = true
+        started.mayHaveStarted = true
+        inFlight = inFlight.filter { $0.op != started.op && !$0.samePage(started) } + [started]
+        save(hurry: true)
+    }
+
+    /// Drops an in-flight start once it has settled without recording a failure (success or a stale completion).
+    func settle(op: UUID) {
+        guard inFlight.contains(where: { $0.op == op }) else { return }
+        inFlight.removeAll { $0.op == op }
+        save(hurry: true)
+    }
+
+    /// Drops an in-flight start and clears any matching failed message in one disk write.
+    func settle(op: UUID, clearing gone: (Message) -> Bool) {
+        let droppedInFlight = inFlight.contains { $0.op == op }
+        if droppedInFlight { inFlight.removeAll { $0.op == op } }
+        let droppedFailed = messages.contains(where: gone)
+        if droppedFailed { messages.removeAll(where: gone) }
+        if droppedInFlight || droppedFailed { save(hurry: true) }
+    }
 
     /// Holds `m` in place of the one from its page.
-    func fail(_ m: Message) { set(messages.filter { !$0.samePage(m) } + [m]) }
-    func clear(where gone: (Message) -> Bool) { if messages.contains(where: gone) { set(messages.filter { !gone($0) }) } }
+    func fail(_ m: Message) {
+        var failed = m
+        failed.starting = nil
+        inFlight.removeAll { $0.op == failed.op }
+        messages = messages.filter { !$0.samePage(failed) } + [failed]
+        save(hurry: true)
+    }
+
+    func clear(where gone: (Message) -> Bool) {
+        guard messages.contains(where: gone) else { return }
+        messages.removeAll(where: gone)
+        save()
+    }
 
     /// The failed first message of a space's page (Health's, a domain space's, #19500): its own, whichever manager was
     /// shown. The page draws it over its composer, and only it, or a start under way, holds that composer; another page's
@@ -71,9 +131,9 @@ final class FailedStart {
 
     nonisolated static func own(_ messages: [Message], space: String) -> Message? { messages.last { $0.space == space } }
 
-    private func set(_ ms: [Message]) {
-        messages = ms
-        StateCache.save(Self.name, ms) // saved, not removed: two writes stay in order of arrival
+    private func save(hurry: Bool = false) {
+        StateCache.save(Self.name, messages + inFlight, in: folder) // saved, not removed: two writes stay in order of arrival
+        if hurry { CacheWrites.hurry() }
     }
 
     /// Whether `error` leaves the start possibly done: the hub may have started it though the app was told otherwise.

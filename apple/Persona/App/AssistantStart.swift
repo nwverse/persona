@@ -14,6 +14,7 @@ enum AssistantStart {
     /// try after it says stop, nor once the task is cancelled (a call from the new-conversation page that was hung up,
     /// or ran out of time, #31254); the last failure is thrown then.
     static func run(receipts: Bool, op: UUID = UUID(), keepTrying: @escaping () -> Bool = { true },
+                    now: () -> Date = Date.init,
                     restartWait: (Int) async throws -> Void = { try await Task.sleep(for: .seconds(2 * $0)) },
                     gapWait: @escaping (TimeInterval, _ keepTrying: @escaping () -> Bool) async -> Void = { await OpRetry.sleep($0, while: $1) },
                     _ start: (UUID?) async throws -> Session) async throws -> Session {
@@ -22,7 +23,7 @@ enum AssistantStart {
         while true {
             do {
                 guard receipts else { return try await start(nil) }
-                return try await OpRetry.untilDelivered(keepTrying: going, wait: gapWait) { try await start(op) }
+                return try await OpRetry.untilDelivered(now: now, keepTrying: going, wait: gapWait) { try await start(op) }
             } catch {
                 guard CodedFailure.passesBySelf(error), restarts < 3, going() else { throw error }
                 restarts += 1
