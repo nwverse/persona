@@ -2543,6 +2543,38 @@ Apple clients do not draw them as user bubbles or show the model's instructions:
 - Chat-list previews use the assistant's words (`last_text`), which already exclude these messages.
 - `ChatCache` bumped to v9: old cached items lack `injected`.
 
+### Messages answered beside the busy main chat (#52083)
+
+The front lane (`docs/assistant/assistant.md`, "Front lane") can answer a message the owner types while the main chat
+works, or hand it to a direction's lead. Such a message is in no transcript: one `notice` of the chat's feed carries it
+(`front_lane`, `FrontLaneReceipt` in `Shared/FrontLane.swift`), and `FrontLaneLine` draws it where the feed puts it. The
+words and states are the Web's (`web/src/views/assistant/FrontLaneLine.tsx`).
+
+- **What it draws.** The owner's words as their bubble, then either the answer with "Answered while Persona was working",
+  or "Handed to <lead>" with what the lead is doing with it (waiting, with busy or offline; working on it; the result is
+  in this chat; it could not take this). The line opens the lead's conversation while the app lists it. A message taken
+  back is one line, "Taken back from <lead> and sent to Persona". A state this build does not know names the lead alone.
+- **Who declares it.** Only a message typed in the composer of the main conversation, while its manager decided the
+  feature is on (`features`, else the stored `front_lane`), says `front_lane` in `X-Persona-Features`
+  (`AppModel.offerToFrontLane`, `declaresFrontLane`). The iPhone, iPad, Mac and Apple Vision Pro apps share that
+  composer and that feed. The watch, the share sheet, Siri and Shortcuts, a notification's reply, calls, CarPlay, cards
+  and the messages the app writes itself send through paths that declare nothing, so they always go to the main chat.
+  With the switch off, or an older manager, no send changes.
+- **One copy.** The hub answers such a send `{"ok":true,"front_lane":"answer"}`: the bubble leaves the outbox with no
+  error and no retry (`SendOutcome.taken`). The same happens when the feed shows the message first, or the app never
+  heard how its send ended, and at the next launch (`AppModel.frontLaneShown`, `restoreOutbox`). A receipt with a `part`
+  leaves the bubble, because the message itself goes on with the rest of its words.
+- **Written together.** A message typed less than 2 seconds after the previous one in the same conversation, hub and
+  account names it in `front_lane_follows` (`FrontLaneGrouping`). It stays with the message's id, since the hub wants a
+  retry under one operation id to say the same. A message sent again under a new id names none.
+- **Send to Persona instead** shows while the lead waits. It queues the same words as an ordinary outbox message with
+  `front_lane_back` and, for one of two requests, `front_lane_back_part`, both kept on disk, so Retry and a relaunch ask
+  the same (`AppModel.takeBackFromLead`). A second tap sends nothing while the first is on its way. It never resumes
+  or starts a conversation. When the lead has the message by now, the hub answers as above and the app says "The lead
+  may have it already, so it stays there".
+- **Labs.** The two switches are on the Web's Labs page. The app has no switch for a Lab of this stored kind.
+- Tests: `FrontLaneTests`.
+
 ## Briefing card (#2320)
 
 A morning or evening routine with `facts` on writes a `brief` item into its own conversation (`docs/extensions/bots.md`

@@ -412,10 +412,15 @@ nonisolated extension APIClient {
         var approvalReplyCreatedAt: String?
         var editGroupID: String?
         var reuseImagesFromItemID: String?
+        /// The front lane's (#52083, `PendingMessage`); omitted unless the message carries them.
+        var frontLaneFollows: String?
+        var frontLaneBack: String?
+        var frontLaneBackPart: Int?
         enum CodingKeys: String, CodingKey {
             case text, images, launcher, model, via, clientMsgID = "client_msg_id", clearDraft = "clear_draft", todoID = "todo_id"
             case steer, waitForEffort = "wait_for_effort", approvalReplyTo = "approval_reply_to", approvalReplyCreatedAt = "approval_reply_created_at"
             case editGroupID = "edit_group_id", reuseImagesFromItemID = "reuse_images_from_item_id"
+            case frontLaneFollows = "front_lane_follows", frontLaneBack = "front_lane_back", frontLaneBackPart = "front_lane_back_part"
         }
     }
     /// launcher / model switch what a headless (assistant) conversation runs on from this message on. clientMsgID
@@ -442,18 +447,35 @@ nonisolated extension APIClient {
         var undelivered: UndeliveredMessage?
         var approvalReply: Bool?
         var interactionID: String?
+        /// "answer": Persona answered it beside the busy conversation, or a lead has it (#52083). Nothing was delivered
+        /// and no transcript line comes for it: the feed has the message and what became of it (`FrontLaneReceipt`).
+        var frontLane: String?
         var kept: Bool { delivered == "later" }
+        var answeredBeside: Bool { frontLane == "answer" }
         enum CodingKeys: String, CodingKey {
             case waitsOnComputer = "waits_on_computer", delivered, undelivered
             case approvalReply = "approval_reply", interactionID = "interaction_id"
+            case frontLane = "front_lane"
         }
+    }
+
+    /// What a message send declares on its own request (`X-Persona-Features`): that the app shows a message the hub
+    /// holds for an Agent whose computer is away (#10661), and one answered beside a busy main conversation (#52083).
+    /// Only the caller that can show each declares it, so every other send declares nothing.
+    static func sendFeatureHeaders(holdsAgentMessages: Bool, showsFrontLane: Bool) -> [String: String] {
+        var features: [String] = []
+        if holdsAgentMessages { features.append(UndeliveredMessage.agentHoldFeature) }
+        if showsFrontLane { features.append(FrontLaneReceipt.feature) }
+        return features.isEmpty ? [:] : ["X-Persona-Features": features.joined(separator: ", ")]
     }
 
     /// `send`, with the whole answer (`SendReply`).
     func sendReply(_ k: SessionKey, text: String, images: [ImagePayload] = [], launcher: String? = nil, model: String? = nil,
                    clientMsgID: String, clearDraft: String? = nil, todoID: String? = nil, via: MessageVia? = nil, opID: UUID? = nil,
                    holdsAgentMessages: Bool = false, waitForEffort: Bool = false, steer: Bool? = nil,
-                   editGroupID: String? = nil, reuseImagesFromItemID: String? = nil) async throws -> SendReply {
+                   editGroupID: String? = nil, reuseImagesFromItemID: String? = nil,
+                   showsFrontLane: Bool = false, frontLaneFollows: String? = nil,
+                   frontLaneBack: String? = nil, frontLaneBackPart: Int? = nil) async throws -> SendReply {
         let normalizedClientMsgID = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedClientMsgID.isEmpty else {
             throw APIError(status: 400, message: "client_msg_id is required", fields: ["code": "codex_send_guard", "delivered": "none"])
@@ -461,8 +483,11 @@ nonisolated extension APIClient {
         let data = try await post(sp(k) + "/messages", body: SendBody(text: text, images: images.isEmpty ? nil : images, launcher: launcher,
                                                                       model: model, clientMsgID: normalizedClientMsgID, clearDraft: clearDraft, todoID: todoID, via: via,
                                                                       waitForEffort: waitForEffort ? true : nil, steer: steer,
-                                                                      editGroupID: editGroupID, reuseImagesFromItemID: reuseImagesFromItemID),
-                                  timeout: 100, opID: opID, extraHeaders: holdsAgentMessages ? ["X-Persona-Features": UndeliveredMessage.agentHoldFeature] : [:])
+                                                                      editGroupID: editGroupID, reuseImagesFromItemID: reuseImagesFromItemID,
+                                                                      frontLaneFollows: frontLaneFollows, frontLaneBack: frontLaneBack,
+                                                                      frontLaneBackPart: frontLaneBackPart),
+                                  timeout: 100, opID: opID,
+                                  extraHeaders: Self.sendFeatureHeaders(holdsAgentMessages: holdsAgentMessages, showsFrontLane: showsFrontLane))
         return (try? JSON.decoder.decode(SendReply.self, from: data)) ?? SendReply()
     }
 

@@ -665,6 +665,7 @@ final class ComposerDeliveryCoordinator {
         #if canImport(PersonaAgentSwitch)
         _ = model.applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
+        if isOwnerComposer, via == nil { model.offerToFrontLane(&msg, in: key) }
         store.pending.append(msg)
         model.saveSent()
         Haptics.tap()

@@ -22,7 +22,12 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
         var filed = false
     }
     var id = UUID() {
-        didSet { if id != oldValue { delivery = nil } }
+        didSet {
+            if id != oldValue {
+                delivery = nil
+                frontLaneFollows = nil // a new try of a message was not written right after another
+            }
+        }
     }
     var text: String
     var images: [ImagePayload]
@@ -75,11 +80,25 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// A line of the chat with its words and no id came in, and nobody knows whether it is this message (a request left, no
     /// answer came): the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
     var wordsSeen: Bool?
+    /// The owner typed it in the main conversation's composer while its manager's front lane was on (#52083): its send
+    /// declares that this app shows a message answered beside the conversation (`FrontLaneReceipt.feature`). nil for
+    /// every other message, which is then never answered that way.
+    var frontLane: Bool? = nil
+    /// The message this one was written right after in the main conversation (`front_lane_follows`, #52083): whoever
+    /// takes that one takes this one too. It stays with the id, since the hub wants a retry under one id to say the
+    /// same, and goes when the message is sent again under a new one.
+    var frontLaneFollows: String? = nil
+    /// It has the words of the message with this id, which went to a direction's lead: the main conversation takes it
+    /// instead (`front_lane_back`, #52083). Kept with the outbox, so a retry after a relaunch asks the same.
+    var frontLaneBack: String? = nil
+    /// Which of two requests in that message (`FrontLaneReceipt.part`).
+    var frontLaneBackPart: Int? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
         case switchIntent, waitsForSwitch, switchDispatched, dispatched, wordsSeen
+        case frontLane, frontLaneFollows, frontLaneBack, frontLaneBackPart
     }
 
     /// The hub refused it with nothing typed, and answers its id with that refusal from then on: it goes again as a message

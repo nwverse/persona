@@ -9,12 +9,14 @@ import PersonaWire
 nonisolated enum SendOutcome: Equatable, Sendable {
     /// kept: it did not go in, and the assistant keeps it to send by itself (#10194): the bubble left the outbox for the
     /// row's `undelivered`, and the chat's Processing ends as for a failure (nothing runs for it now).
-    case sent, failed, waiting, kept, effortWaiting
+    /// taken: Persona answered it beside the busy main conversation, or a direction's lead has it (#52083). Nothing was
+    /// delivered and no transcript line comes: the bubble left the outbox, and the conversation's feed shows the message.
+    case sent, failed, waiting, kept, effortWaiting, taken
 
     var state: PendingMessage.State {
         switch self {
         case .sent: .sent
-        case .failed, .kept: .failed
+        case .failed, .kept, .taken: .failed
         case .waiting, .effortWaiting: .waiting
         }
     }
@@ -209,7 +211,7 @@ extension AppModel {
         guard let message = echoed[key]?.first(where: { $0.id == id }) else { return nil }
         defer { saveOutbox() }
         let unknown = outcome == .waiting || outcome == .failed && message.mayHaveArrived == true
-        if outcome == .sent || outcome == .kept || unknown && hubKeepsNoReceipts(key.group) {
+        if outcome == .sent || outcome == .kept || outcome == .taken || unknown && hubKeepsNoReceipts(key.group) {
             forgetEchoed(key, id)
             return nil
         }
@@ -452,7 +454,8 @@ extension AppModel {
             }
             let store = chat(e.key)
             guard !store.pending.contains(where: { $0.id == msg.id }),
-                  !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { continue }
+                  !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }),
+                  !frontLaneShows(msg.id, in: e.key.sessionID) else { continue }
             store.pending.append(msg)
             if msg.state == .sent { settleSend(e.key, msg.id, .sent) } // its wait for the copy starts again
         }

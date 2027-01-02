@@ -379,6 +379,9 @@ nonisolated extension APIClient {
         var visualAnswersDensity: String?
         /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
         var intelligentUIV1: Bool?
+        /// The owner's stored choice for answering their messages beside the busy main conversation (#52083); nil while
+        /// none is stored and from an older manager. `frontLaneOn` is what the manager decided.
+        var frontLane: Bool?
         /// Hand off conversations following the defaults when defaults move to another kind of agent (`model-switch-all`).
         /// nil from an older hub that does not expose the setting.
         var followDefaultsAcrossAgents: Bool?
@@ -458,6 +461,7 @@ nonisolated extension APIClient {
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
+            case frontLane = "front_lane"
             case followDefaultsAcrossAgents = "follow_defaults_across_agents"
             case pinnedConversations = "pinned_conversations"
             case conversationPinsSupported = "conversation_pins_supported"
