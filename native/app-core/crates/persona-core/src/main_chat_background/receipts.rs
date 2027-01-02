@@ -61,11 +61,7 @@ fn internal(text: &str, tool: Tool) -> bool {
             (_, "background") => return None,
             (Tool::Climb, "message") if value.starts_with('"') => (),
             (Tool::Climb, _) => return None,
-            (Tool::Review, "error") => {
-                if !serde_json::from_str::<String>(value).ok()?.trim().is_empty() {
-                    return None;
-                }
-            }
+            (Tool::Review, "error") if !serde_json::from_str::<String>(value).ok()?.trim().is_empty() => return None,
             _ => (),
         }
         seen.insert(key).then_some(())
