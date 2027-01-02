@@ -64,6 +64,8 @@ type OwnerReceipts struct {
 const (
 	scopeAny      = "*"
 	scopeRootOnly = "__root_only__"
+	// assistantShareReceiptLimit mirrors the store query LIMIT that caps AssistantShareReceipts.
+	assistantShareReceiptLimit = 10001
 )
 
 // ownerReceiptRow is one durable receipt as the fallback matcher needs it. scope is one of the scope* values or a
@@ -148,7 +150,7 @@ func (r OwnerReceipts) itemRows(it proto.Item) []int {
 	stem := canonicalItemID(it.ID)
 	var out []int
 	for _, ri := range r.itemRowIdx[stem] {
-		if rowScopeAccepts(r.rows[ri].scope, it) {
+		if itemIDRowAccepts(r.rows[ri].scope, it) {
 			out = append(out, ri)
 		}
 	}
@@ -170,6 +172,16 @@ func rowScopeAccepts(scope string, it proto.Item) bool {
 	default:
 		return scope == segID
 	}
+}
+
+// itemIDRowAccepts narrows root-scope item-id matches to the root/first physical segment. A real root-row stem is
+// echoed from seg1; seg2+ items carry a segment prefix and must verify through the physical mirror row instead.
+func itemIDRowAccepts(scope string, it proto.Item) bool {
+	if scope == scopeAny {
+		_, _, prefixed := proto.ParseSegmentItemID(it.ID)
+		return !prefixed
+	}
+	return rowScopeAccepts(scope, it)
 }
 
 // clientRows returns the receipt rows for a client_msg_id.
@@ -292,6 +304,11 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		if err != nil {
 			loadComplete = false
 			return
+		}
+		// The store caps a read at 10001 rows; a capped candidate set can hide a same-digest row and make a
+		// fallback edge falsely unique, so disable fallback claims for this load.
+		if len(got) >= assistantShareReceiptLimit {
+			loadComplete = false
 		}
 		rows = append(rows, got...)
 	}

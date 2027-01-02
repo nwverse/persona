@@ -2,6 +2,7 @@ package sharedelegation
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -149,5 +150,51 @@ func TestSegmentReceiptMirrorClaimsRootLockOnce(t *testing.T) {
 	}
 	if len(other) != 0 {
 		t.Fatalf("mirror after root lock occupied must not insert: %+v", other)
+	}
+}
+
+func TestConversationDeletionRemovesSegmentMirrorReceipts(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx := context.Background()
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const rootM, rootS, physS, cid = "box-del-root", "del-root", "del-phys-2", "cmsg-del-1"
+	if ok := RecordAssistantOwnerText(ctx, store, rootM, rootS, cid, "Delete me too."); !ok {
+		t.Fatal("record root receipt failed")
+	}
+	q := db.NewExecutor(store)
+	if _, err := ClaimSegmentReceiptItemID(ctx, q, rootM, rootS, cid, "line-42", "seg2", rootM, physS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Exec(ctx,
+		`INSERT INTO logical_conversations(machine_id,session_id,history) VALUES($1,$2,'hist')`,
+		rootM, rootS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Exec(ctx,
+		`INSERT INTO conversation_segments(id,logical_machine,logical_session,ordinal,machine_id,session_id,engine,launcher,source_history,seq_offset,state)
+		 VALUES('seg2',$1,$2,2,$1,$3,'claude','cli','hist',0,'active')`,
+		rootM, rootS, physS); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.PutConversationDeletion(ctx, rootM, rootS, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{rootM, rootS}, {rootM, physS}} {
+		rows, err := store.AssistantShareReceipts(ctx, pair[0], pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("receipts for %s/%s survived deletion: %+v", pair[0], pair[1], rows)
+		}
 	}
 }
