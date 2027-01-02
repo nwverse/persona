@@ -150,11 +150,11 @@ func (sc *Schedule) startingOwnLocked(session string, now time.Time) bool {
 	return false
 }
 
-// startedOwnLocked ends what startingOwnLocked reports: from here on the task's RunSessionID says whose session is.
-func (sc *Schedule) startedOwnLocked(machine, session, task string) {
-	for i, r := range sc.rounds[RoundKey(machine, session)] {
-		if r.Task == task {
-			sc.rounds[RoundKey(machine, session)][i].ownStart = false
+// startedOwnLocked ends what startingOwnLocked reports for task: from here on its RunSessionID says whose session is.
+func (sc *Schedule) startedOwnLocked(task string) {
+	for _, rounds := range sc.rounds {
+		for i := range rounds {
+			rounds[i].ownStart = rounds[i].ownStart && rounds[i].Task != task
 		}
 	}
 }
