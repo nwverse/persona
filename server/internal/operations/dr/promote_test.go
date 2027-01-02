@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -776,6 +777,80 @@ func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
 		t.Fatalf("expected fail-closed refusal on 401 HTTP response from configured hub port, got %v", err)
 	}
 
+	// 6b. Ambiguous local hub probe failures (connection reset/EOF or timeout) must fail closed,
+	// whereas a definitive ECONNREFUSED on a closed port confirms the local hub is stopped.
+	resetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetAddr := resetLn.Addr().String()
+	go func() {
+		for {
+			c, aErr := resetLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() { _ = resetLn.Close() })
+	resetHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(resetHome, "hub.json"), []byte(`{"listen":"`+resetAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", resetHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected fail-closed refusal on ambiguous EOF/reset hub probe, got %v", err)
+	}
+
+	// Timeout case: listener accepts TCP connections but never writes an HTTP response.
+	hangLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hangAddr := hangLn.Addr().String()
+	hangStop := make(chan struct{})
+	hangExited := make(chan struct{})
+	go func() {
+		defer close(hangExited)
+		c, aErr := hangLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		<-hangStop
+	}()
+	t.Cleanup(func() {
+		close(hangStop)
+		_ = hangLn.Close()
+		<-hangExited
+	})
+	hangHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hangHome, "hub.json"), []byte(`{"listen":"`+hangAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hangCtx, hangCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer hangCancel()
+	err = Run(hangCtx, []string{"promote", "--in-place", "--home", hangHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected fail-closed refusal on timed-out hub probe, got %v", err)
+	}
+
+	// Definitive ECONNREFUSED on a closed ephemeral port reports stopped (running=false, err=nil).
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	stoppedHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stoppedHome, "hub.json"), []byte(`{"listen":"`+closedAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if running, _, pErr := isLocalHubRunning(t.Context(), stoppedHome); running || pErr != nil {
+		t.Fatalf("expected closed local hub port to report stopped without error, got running=%t err=%v", running, pErr)
+	}
+
 	// 7. Usage documents --in-place and --promote-pg.
 	out.Reset()
 	if err := Run(t.Context(), []string{"--help"}, &out, &errOut); err != nil {
@@ -1447,5 +1522,168 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	provCheck2.Close()
 	if err != nil || !provQ2.Active {
 		t.Fatalf("explicit --manager-database-url target must be quarantined, got %+v err=%v", provQ2, err)
+	}
+
+	// F5. manager.json with moved_to_own_database pointing to a recreated/empty migrated DB (no manager_moved='in')
+	//     must fail closed (aligning with owndb.BuiltinDatabase), rather than fencing the empty DB.
+	recreatedName := "pdr_ip_recreated_" + sfx
+	recreatedURL := replaceDBName(t, baseURL, recreatedName)
+	recreatedT, err := backup.MakeTarget("manager", recreatedURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.CreateDatabase(ctx, recreatedT, recreatedName); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = backup.DropDatabase(cctx, recreatedT, recreatedName)
+	})
+	recreatedDB, err := db.Open(ctx, recreatedURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreatedDB.Close()
+
+	movedMarkerHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(movedMarkerHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(movedMarkerHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(movedMarkerHome, "managers", "assistant", "manager.json"),
+		[]byte(`{"database_name":"`+recreatedName+`","moved_to_own_database":{"at":"2027-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(movedMarkerHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", movedMarkerHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected fail-closed refusal when moved_to_own_database target lacks manager_moved='in', got %v", err)
+	}
+	// Verify recreated empty DB was NOT quarantined.
+	recCheck, err := db.AttachReadOnly(ctx, recreatedURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recQ, err := recCheck.GetDRQuarantineFor(ctx, "manager")
+	recCheck.Close()
+	if err != nil || recQ.Active {
+		t.Fatalf("recreated empty DB without manager_moved='in' must not be quarantined, got %+v err=%v", recQ, err)
+	}
+
+	// F6. Partial move state (owndb.moveData: CopyTables committed manager_moved='in' and/or
+	//     manager.json recorded moved_to_own_database, while MarkMovedOut failed so hub DB has NO
+	//     manager_moved='out' row): explicit --database-url WITHOUT --manager-database-url must fail
+	//     closed instead of treating stale shared manager tables as combined.
+	partialHubName := "pdr_ip_pmove_" + sfx
+	partialMgrName := partialHubName + "_manager"
+	partialHubURL := replaceDBName(t, baseURL, partialHubName)
+	partialMgrURL := replaceDBName(t, baseURL, partialMgrName)
+	partialHubT, err := backup.MakeTarget("hub", partialHubURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialMgrT, err := backup.MakeTarget("manager", partialMgrURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range []struct {
+		t    backup.Target
+		name string
+	}{{partialHubT, partialHubName}, {partialMgrT, partialMgrName}} {
+		if err := backup.CreateDatabase(ctx, pair.t, pair.name); err != nil {
+			t.Fatal(err)
+		}
+		target, name := pair.t, pair.name
+		t.Cleanup(func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ccancel()
+			_ = backup.DropDatabase(cctx, target, name)
+		})
+	}
+	partialHubDB, err := db.Open(ctx, partialHubURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialHubDB.Close()
+
+	// Subcase F6a: manager.json under --home records moved_to_own_database while hub lacks manager_moved='out'
+	// and derived DB lacks manager_moved='in' yet.
+	partialMgrDB, err := db.Open(ctx, partialMgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialMgrDB.Close()
+
+	partialHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialHome, "hub.json"), []byte(`{"database_url":"`+partialHubURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(partialHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialHome, "managers", "assistant", "manager.json"),
+		[]byte(`{"database_name":"`+partialMgrName+`","moved_to_own_database":{"at":"2027-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", partialHome, "--database-url", partialHubURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "moved_to_own_database") {
+		t.Fatalf("expected refusal when --database-url is paired with --home moved_to_own_database, got %v", err)
+	}
+
+	// Subcase F6b: Even WITHOUT --home, if the derived <hub>_manager DB has manager_moved='in'
+	// while hub DB lacks manager_moved='out', explicit --database-url alone must refuse stale shared tables.
+	partialMgrConn, err := backup.Connect(ctx, partialMgrT, partialMgrName, "dr-inplace-partial-in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := partialMgrConn.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', 'hub-shared') ON CONFLICT (direction) DO NOTHING`); err != nil {
+		_ = partialMgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = partialMgrConn.Close(ctx)
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--database-url", partialHubURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected refusal when derived manager DB has manager_moved='in' and hub lacks manager_moved='out', got %v", err)
+	}
+	// Verify partialHubDB was NOT mutated/quarantined on either refusal.
+	pHubCheck, err := db.AttachReadOnly(ctx, partialHubURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pHubQ, err := pHubCheck.GetDRQuarantineFor(ctx, "hub")
+	pMgrQ, mErr := pHubCheck.GetDRQuarantineFor(ctx, "manager")
+	pHubCheck.Close()
+	if err != nil || mErr != nil || pHubQ.Active || pMgrQ.Active {
+		t.Fatalf("partial-move hub DB must remain untouched after refusal, got hubQ=%+v mgrQ=%+v err=%v/%v", pHubQ, pMgrQ, err, mErr)
+	}
+
+	// Once both --home moved_to_own_database and manager_moved='in' match on the separate DB,
+	// --home discovery succeeds and quarantines the real separate manager DB (leaving stale shared tables alone).
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", partialHome, "--operator", "ops-partial-ok", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("expected --home promote to succeed once separate manager DB has manager_moved='in', got %v stderr=%s", err, errOut.String())
+	}
+	pMgrLiveCheck, err := db.AttachReadOnly(ctx, partialMgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pMgrLiveQ, err := pMgrLiveCheck.GetDRQuarantineFor(ctx, "manager")
+	pMgrLiveCheck.Close()
+	if err != nil || !pMgrLiveQ.Active {
+		t.Fatalf("expected real moved-in separate manager DB to be quarantined, got %+v err=%v", pMgrLiveQ, err)
 	}
 }

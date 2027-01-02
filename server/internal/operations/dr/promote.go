@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -435,9 +437,13 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 	ctx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 
-	// Refuse if a local hub process configured for --home is currently running.
+	// Refuse if a local hub process configured for --home is currently running,
+	// or if the local hub health probe cannot definitively confirm it is stopped.
 	if opts.home != "" {
-		running, addr := probeLocalHubRunning(ctx, opts.home)
+		running, addr, probeErr := probeLocalHubRunning(ctx, opts.home)
+		if probeErr != nil {
+			return promoteResult{}, fmt.Errorf("cannot verify that local hub for %s at %s is stopped: %w; stop the hub and confirm nothing is listening on that address before running 'personad dr promote --in-place'", opts.home, addr, probeErr)
+		}
 		if running {
 			return promoteResult{}, fmt.Errorf("local hub for %s is still running at %s; stop it before running 'personad dr promote --in-place'", opts.home, addr)
 		}
@@ -923,10 +929,10 @@ func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrCon
 	return verifyManagerSealingKey(ctx, targetConn, mgrKeyPath, mgrSealingKeyFP)
 }
 
-func isLocalHubRunning(ctx context.Context, home string) (bool, string) {
+func isLocalHubRunning(ctx context.Context, home string) (bool, string, error) {
 	hubURL, token := localHubProbeURL(home)
 	if hubURL == "" {
-		return false, ""
+		return false, "", nil
 	}
 	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -944,19 +950,43 @@ func isLocalHubRunning(ctx context.Context, home string) (bool, string) {
 	}
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(hubURL, "/")+"/api/v1/health", nil)
 	if err != nil {
-		return false, ""
+		return false, hubURL, err
 	}
 	if token != "" {
 		req.Header = managerconf.CLIHubHeaders(req.URL.Path, token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, ""
+		if isDefinitiveLocalHubStoppedErr(err) {
+			return false, "", nil
+		}
+		// Fail closed on ambiguous probe errors (timeout, EOF, connection reset, etc.):
+		// a paused or overloaded local hub could still be alive and race DR fencing.
+		return false, hubURL, err
 	}
 	_ = resp.Body.Close()
 	// Fail closed on any HTTP response (including 401/403/404/500): something is
 	// actively listening on the configured local hub port.
-	return true, hubURL
+	return true, hubURL, nil
+}
+
+// isDefinitiveLocalHubStoppedErr reports whether a probe error proves nothing is
+// accepting connections on the configured local hub socket (connection refused, or a
+// missing Unix domain socket). Ambiguous errors such as timeouts or connection resets
+// return false so the caller fails closed.
+func isDefinitiveLocalHubStoppedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	// Missing Unix domain socket (ENOENT) only when it comes from a dial OpError.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" && errors.Is(opErr.Err, os.ErrNotExist) {
+		return true
+	}
+	return false
 }
 
 func localHubProbeURL(home string) (hubURL, token string) {

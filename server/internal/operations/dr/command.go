@@ -267,8 +267,12 @@ func runUncertainList(ctx context.Context, args []string, stdout, stderr io.Writ
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr uncertain list [--state <state>] [--promote-ref <ref>] [--limit N] [--json]")
+	}
+	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -300,8 +304,12 @@ func runUncertainResolve(ctx context.Context, args []string, stdout, stderr io.W
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr uncertain resolve --seq <N> --state confirmed_sent|discarded|reconciled [--note <text>] [--json]")
+	}
+	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -389,8 +397,12 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &tOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr status [--limit N] [--json] [database options]")
+	}
+	if (tOpts.databaseURL != "" || tOpts.managerDatabaseURL != "") && !tOpts.homeExplicit {
+		tOpts.home = ""
 	}
 	limit = min(max(limit, 1), 200)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
