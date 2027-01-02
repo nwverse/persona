@@ -18,9 +18,11 @@ const ZERO: Time = Time(-62_135_596_800_000_000_000);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    row: Record<Row>,
-    seen_at: String,
+struct Input<'a> {
+    #[serde(borrow)]
+    row: Record<Row<'a>>,
+    #[serde(borrow)]
+    seen_at: Cow<'a, str>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -121,7 +123,7 @@ struct LoopMarker {}
 struct TurnId(String);
 
 #[derive(Deserialize)]
-struct Row {
+struct Row<'a> {
     #[serde(deserialize_with = "word")]
     status: HostStatus,
     // Only interrupted rows consult the prior state. Ignore stale output flags.
@@ -146,12 +148,12 @@ struct Row {
     assistant: bool,
     #[serde(default)]
     pending_interactions: u64,
-    #[serde(default)]
-    last_text: String,
+    #[serde(default, borrow)]
+    last_text: Cow<'a, str>,
     #[serde(default)]
     asks_read: bool,
-    #[serde(default)]
-    asks: String,
+    #[serde(default, borrow)]
+    asks: Cow<'a, str>,
     #[serde(default)]
     turn_error: String,
     #[serde(default)]
@@ -193,7 +195,7 @@ fn seen(updated: Time, receipt: Option<Time>) -> bool {
     receipt.is_some_and(|t| t != ZERO && t.0 >= updated.0 - 2_000_000_000)
 }
 
-impl Row {
+impl Row<'_> {
     fn background(&self) -> Background {
         if self
             .subagents
@@ -274,7 +276,7 @@ impl Row {
         {
             return false;
         }
-        let text = match self.work.as_deref() {
+        let text: &str = match self.work.as_deref() {
             Some(w) if w.phase == Some(Phase::Blocked) => return false,
             Some(w) if w.phase == Some(Phase::Done) && !w.line.is_empty() => &w.line,
             _ => &self.last_text,
@@ -308,7 +310,7 @@ impl Row {
         let asks = if bot.is_some() {
             Cow::Borrowed("")
         } else if self.asks_read || !self.asks.is_empty() || self.last_text.ends_with('…') {
-            Cow::Borrowed(self.asks.as_str())
+            Cow::Borrowed(self.asks.as_ref())
         } else {
             Cow::Owned(asks::extract(&self.last_text))
         };

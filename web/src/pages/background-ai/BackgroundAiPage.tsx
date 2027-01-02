@@ -586,12 +586,10 @@ export function BackgroundAiPage() {
 
   return (
     <div className="text-ink">
-      <p className="text-meta text-ink-3">{t("background-ai.intro")}</p>
-      <div className="mt-5 flex flex-wrap items-center gap-3 rounded-card border border-line bg-surface px-4 py-3 text-meta text-ink-2">
+      <div className="flex flex-wrap items-center gap-3 rounded-card border border-line bg-surface px-4 py-3 text-meta text-ink-2">
           <span>{tRich("background-ai.stats_enabled", { count: <b className="text-ink">{enabledCount}</b> })}</span>
           <span className="text-line-strong">|</span>
           <span>{tRich("background-ai.stats_calls_7d", { calls: <b className="text-ink">{fmt(totalCalls7d)}</b> })}</span>
-          <span className="ml-auto text-submeta text-ink-3">{t("background-ai.usage_attribution_note")}</span>
         </div>
 
         {state.loading ? <div className="mt-8 text-center text-meta text-ink-3">{t("background-ai.loading_model_state")}</div> : null}
@@ -797,10 +795,6 @@ export function BackgroundAiPage() {
               );
             })
           : null}
-
-        <p className="mt-6 text-submeta text-ink-3">
-          {t("background-ai.usage_footer")}
-        </p>
     </div>
   );
 }

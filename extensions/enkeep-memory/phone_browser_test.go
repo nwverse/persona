@@ -139,7 +139,7 @@ func TestPhoneEvidencePagerAndLinks(t *testing.T) {
 	a := v4App(t)
 	ev := make([]entry.Evidence, 45)
 	for i := range ev {
-		ref := "chats/external-1"
+		ref := "asks/2026-12-22"
 		switch i % 4 {
 		case 0:
 			ref = "agents/machine-a/session-1"
@@ -179,7 +179,7 @@ func TestPhoneEvidencePagerAndLinks(t *testing.T) {
 	if !notes {
 		t.Fatal("assistant memory is not distinguished from the user's own words")
 	}
-	if got := evidenceOpenTarget("chats/external-1"); got != "" {
+	if got := evidenceOpenTarget("asks/2026-12-22"); got != "" {
 		t.Fatalf("unsupported source emitted link %q", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,7 +16,7 @@ import (
 
 // agentSwitch returns the Service's agents switch wired with its direct outbound gate and launcher scope checker.
 func (s *Service) agentSwitch() *agentswitch.Component {
-	return agentswitch.New(agentSwitchHost{s}, &s.switchQ,
+	return agentswitch.New(agentSwitchHost{Base: s, SessionLookup: s, s: s}, &s.switchQ,
 		agentswitch.WithOutboundGate(s.outboundGate()),
 		agentswitch.WithLauncherScope(s.models()),
 	)
@@ -27,27 +28,18 @@ func switchStopped(c proto.Session) bool {
 	return stoppedAgent(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted
 }
 
-// agentSwitchHost is the agents switch's Host: the Service it forwards to, held in a field so that the compiler
-// writes the adapter no wrapper for each of the Service's methods.
-type agentSwitchHost struct{ s *Service }
+// agentSwitchHost is the agents switch's Host: platform.Base and platform.SessionLookup from *Service, with *Service
+// held in a field so the compiler writes no wrapper for the Service's other methods.
+type agentSwitchHost struct {
+	platform.Base
+	platform.SessionLookup
+	s *Service
+}
 
 var _ agentswitch.Host = agentSwitchHost{}
 
-func (h agentSwitchHost) Store() Store                    { return h.s.store() }
-func (h agentSwitchHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
-func (h agentSwitchHost) Call(ctx context.Context, device, method string, params, out any) error {
-	return h.s.call(ctx, device, method, params, out)
-}
-func (h agentSwitchHost) Hello(ctx context.Context) Hello         { return h.s.hello(ctx) }
-func (h agentSwitchHost) DeviceList(ctx context.Context) []Device { return h.s.devices(ctx) }
-func (h agentSwitchHost) Sessions(ctx context.Context, machine string) ([]proto.Session, error) {
-	return h.s.sessions(ctx, machine)
-}
 func (h agentSwitchHost) FindAgent(ctx context.Context, machine, id string) (Device, proto.Session, error) {
 	return h.s.findAgent(ctx, machine, id)
-}
-func (h agentSwitchHost) DecoratedSession(machine, sid string) (proto.Session, bool) {
-	return h.s.decoratedSession(machine, sid)
 }
 func (h agentSwitchHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
 

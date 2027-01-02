@@ -4470,6 +4470,7 @@ func (c *Component) AdoptConversation(id string, visitor bool, machine, session,
 			// The conversation already exists. Keep it in memory on a failed save; recordRun retries the write.
 			_ = c.SaveLocked(sc, sc.Tasks)
 		}
+		sc.startedOwnLocked(id)
 		sc.Mu.Unlock()
 	}
 	go c.keepListed(context.Background())

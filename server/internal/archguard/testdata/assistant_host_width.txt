@@ -18,10 +18,10 @@ models                25   # embeds platform.Base, platform.Routes, platform.Ses
 views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
 knowledge             12   # embeds platform.Base
 topics                14   # embeds platform.Base, platform.Routes
-webpublishadapt       15   # embeds nothing
+webpublishadapt       7    # embeds platform.Base
 memorydream           10   # embeds platform.Base, platform.Routes
-agentswitch           11   # embeds nothing
-logicalhistory        22   # embeds platform.Base, platform.Routes
+agentswitch           4    # embeds platform.Base, platform.SessionLookup
+logicalhistory        13   # embeds platform.Base, platform.Routes
 convswitch            5    # embeds platform.Base, platform.Routes
 trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
@@ -39,7 +39,7 @@ rulebooks             5    # embeds platform.Base
 task/records          15   # embeds platform.Base
 undelivered           7    # embeds platform.Base, platform.Routes
 platform.Base         16   # the shared base every component's Host embeds (internal/assistant/platform)
-secondopinionadapt    12   # embeds nothing
+secondopinionadapt    5    # embeds nothing
 platform.Store        14   # the assistant's durable state, the store interface the root once declared itself
 spaceclose            4    # embeds platform.Routes
 autocompact           4    # embeds nothing
@@ -49,8 +49,8 @@ task/workspace        13   # embeds platform.Base, platform.Routes
 entrysources          6    # embeds nothing
 agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup
 larkagentmodel        4    # embeds platform.Base
-aside                 11   # embeds platform.Base, platform.Routes
-mcpdiscovery          11   # embeds nothing
+aside                 4    # embeds platform.Base, platform.Routes
+mcpdiscovery          6    # embeds nothing
 notifygate            10   # embeds platform.Base
 readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base

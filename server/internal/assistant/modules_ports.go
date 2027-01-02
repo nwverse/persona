@@ -327,7 +327,8 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 
 type secondOpinionHost struct{ s *Service }
 
-func (h secondOpinionHost) ReviewSettings() secondopinionadapt.Settings { return h.s.store() }
+// The space-local review's host (spacereview): the setting, an isolated space's own conversation, the owner's turn,
+// plus its model/fleet/lang readers.
 func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire.ModelBinding, ai.Config, string, error) {
 	b, err := h.s.models().ResolveModel(ctx, models.PurposeReviewPlan)
 	if err != nil || b.Provider == "" {
@@ -337,8 +338,6 @@ func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire
 	return b, cfg, h.s.models().ModelBindingFingerprint(ctx, b), err
 }
 func (h secondOpinionHost) AIClient(cfg ai.Config) *ai.Client { return h.s.models().AiClient(cfg) }
-
-// The space-local review's host (spacereview): the setting, an isolated space's own conversation, the owner's turn.
 func (h secondOpinionHost) SpaceReviewOn(ctx context.Context) bool {
 	return settings.BoolOn(h.s.settings(ctx).SpaceLocalReview)
 }
@@ -351,13 +350,12 @@ func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session s
 func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
 	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)
 }
-
 func (h secondOpinionHost) Fleet() isolatedreview.Fleet {
 	return secondopinionadapt.ReviewFleet(h.s.devs, h.s.trustSrc)
 }
+func (h secondOpinionHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
+
 func (h secondOpinionHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
-func (h secondOpinionHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
-func (h secondOpinionHost) Now() time.Time                              { return time.Now() }
 func (h secondOpinionHost) RecordWorkEvent(ctx context.Context, e db.WorkEvent) {
 	h.s.rememberWorkEvent(e)
 	if st, ok := h.s.store().(workStore); ok {
@@ -400,16 +398,6 @@ func (h secondOpinionHost) SessionWorktree(ctx context.Context, machine wireids.
 		}
 	}
 	return assistantwire.SecondOpinionSessionWorktree{}, false
-}
-func (h secondOpinionHost) GitIdentity(ctx context.Context, machine wireids.MachineID, cwd string) (proto.RepositoryIdentity, error) {
-	var out proto.RepositoryIdentity
-	err := h.s.call(ctx, string(machine), proto.MethodGitStatus, proto.GitIdentityParams{Cwd: cwd, IdentityOnly: true}, &out)
-	return out, err
-}
-func (h secondOpinionHost) ReadTrackedFiles(ctx context.Context, machine wireids.MachineID, params proto.WorktreeReadTrackedParams) (proto.WorktreeReadTrackedResult, error) {
-	var out proto.WorktreeReadTrackedResult
-	err := h.s.call(ctx, string(machine), proto.MethodWorktreeReadTracked, params, &out)
-	return out, err
 }
 func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinionPlanInput {
 	in := assistantwire.SecondOpinionPlanInput{PlanID: assistantwire.PlanID(p.ID), Tasks: make([]assistantwire.SecondOpinionPlanTaskInput, len(p.Tasks))}
@@ -609,12 +597,8 @@ type webPublishHost struct {
 	s *Service
 }
 
-func (h webPublishHost) CanonicalMachine(machine string) string { return h.s.canonical(machine) }
 func (h webPublishHost) ConfirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
-}
-func (h webPublishHost) ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string {
-	return h.s.fileTransferCallerMachine(ctx, machine, session, assistant)
 }
 
 func (h webPublishHost) Session(ctx context.Context, machine, id string) (proto.Session, bool) {
@@ -765,12 +749,6 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 	return parentMachine, parentSession, origin, ok && parentSession != "", nil
 }
 
-func (h webPublishHost) ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error) {
-	return h.s.viewsComp().ReadViewHTML(ctx, machine, session, viewID, version)
-}
-func (h webPublishHost) MachineTrust(ctx context.Context, id string) error {
-	return h.s.machineTrust(ctx, id)
-}
 func (h webPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	return h.s.Ask(ctx, ix)
 }

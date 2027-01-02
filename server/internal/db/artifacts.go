@@ -1719,6 +1719,9 @@ func (d *DB) FlushArtifactViewCounts(ctx context.Context, deltas []ArtifactViewD
 	})
 }
 
+// artifactStateAllBytes is one usage row's bytes across every scope.
+const artifactStateAllBytes = `m.mine_bytes + m.public_read_bytes + m.guest_append_bytes`
+
 func (d *DB) AdminListArtifacts(ctx context.Context, issuer string, limit int) ([]AdminArtifactRow, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -2003,6 +2006,17 @@ func (d *DB) RecordArtifactAdminAudit(ctx context.Context, issuer, artifactID, a
 	}
 	_, err := d.pool.Exec(ctx, `INSERT INTO published_artifact_audit(issuer, artifact_id, action, administrator, reason, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6)`, issuer, artifactID, action, administrator, reason, now)
+	return err
+}
+
+// artifactOwnerSessionRetention is how long an expired or revoked session row is kept before the sweep removes it.
+const artifactOwnerSessionRetention = 7 * 24 * time.Hour
+
+func sweepArtifactOwnerSessions(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	_, err := tx.Exec(ctx, `DELETE FROM published_artifact_owner_sessions
+		WHERE (cookie_sid_hash IS NULL AND claim_expires_at <= $1)
+		   OR expires_at <= $2
+		   OR revoked_at <= $2`, now, now.Add(-artifactOwnerSessionRetention))
 	return err
 }
 

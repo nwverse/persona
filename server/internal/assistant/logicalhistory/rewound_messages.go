@@ -166,7 +166,7 @@ func (c *Component) tellsAgain(ctx context.Context, machine, sid string, preview
 	var conv *db.LogicalConversation
 	if st, ok := st.(ports.LogicalConversationStore); ok {
 		var err error
-		if conv, err = c.host.LogicalConversation(ctx, st, machine, sid); err != nil {
+		if conv, err = c.physicalLogicalConversation(ctx, st, machine, sid); err != nil {
 			return false
 		}
 	}
@@ -336,7 +336,7 @@ func (c *Component) goneMessages(ctx context.Context, sid string, r unsettledRew
 	var conv *db.LogicalConversation
 	if st, ok := c.host.Store().(ports.LogicalConversationStore); ok {
 		var err error
-		if conv, err = c.host.LogicalConversation(ctx, st, machine, sid); err != nil {
+		if conv, err = c.physicalLogicalConversation(ctx, st, machine, sid); err != nil {
 			return nil, err
 		}
 		if conv != nil && conv.Deleted {

@@ -13,6 +13,6 @@
 {{end}}{{.Text}}{{if .Files}}{{if not (blank .Text)}}
 
 {{end}}{{if eq .Language "日本語"}}添付ファイル（このコンピューターに保存済み）：{{else if .Language}}Attachments (saved on this computer):{{else}}附件（已存到这台电脑上）：{{end}}{{range .Files}}
-{{.}}{{end}}{{end}}{{if .Unsupported}}{{if or (not (blank .Text)) .Files}}
+{{ctx .}}{{end}}{{end}}{{if .Unsupported}}{{if or (not (blank .Text)) .Files}}
 
-{{end}}{{if eq .Language "日本語"}}（{{.Name}} から次の項目も届きましたが、ボットは転送できません：{{join .Unsupported "、"}}）{{else if .Language}}({{.Name}} also sent these items, which the bot cannot forward: {{join .Unsupported ", "}}){{else}}（{{.Name}}里还发来了这些，机器人还不能转交：{{join .Unsupported "、"}}）{{end}}{{end}}
+{{end}}{{if eq .Language "日本語"}}（{{ctx .Name}} から次の項目も届きましたが、ボットは転送できません：{{ctx (join .Unsupported "、")}}）{{else if .Language}}({{ctx .Name}} also sent these items, which the bot cannot forward: {{ctx (join .Unsupported ", ")}}){{else}}（{{ctx .Name}}里还发来了这些，机器人还不能转交：{{ctx (join .Unsupported "、")}}）{{end}}{{end}}

@@ -28,13 +28,12 @@ func (h *Manager) boundOrcaBots() map[string]orcaBotRef {
 	return bound
 }
 
-// readsOrcaBots: m's bots are read: it is there, its node can say them, and somebody wants them (with discovery off, only
-// an endpoint registered by hand does).
+// readsOrcaBots: m's bots are read when discovery is on, a hand-registered bot_id targets m, or m has blocked-folder rules.
 func (h *Manager) readsOrcaBots(m *Machine) bool {
 	if h.agents == nil || !m.isOnline() || !m.orcaBotsCapable() {
 		return false
 	}
-	if h.orcaBotsOn() {
+	if h.orcaBotsOn() || h.opts.BlocksAgentFolder != nil && h.opts.BlocksAgentFolder(m.cfg.ID, "") {
 		return true
 	}
 	for _, ref := range h.boundOrcaBots() {

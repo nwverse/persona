@@ -81,7 +81,7 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 		return nil, err
 	}
 	if p.Secrets != nil {
-		return nil, errors.New("browser.call: op:// secret fill is only supported on macOS ego lite")
+		return nil, cdpSecretFillRefusal("browser.call")
 	}
 
 	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
@@ -109,6 +109,13 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 		}
 	}
 
+	if p.SitePolicy == "allowlist" {
+		unlockGuard, err := client.acquireSiteGuard(cctx)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockGuard()
+	}
 	guard := newCDPSiteGuard(client, p.SitePolicy, p.AllowedSites)
 	defer guard.cleanup(ctx)
 
@@ -379,6 +386,11 @@ func cdpCaptureScreenshot(ctx context.Context, client *cdpClient, sessionID, sho
 	_ = os.WriteFile(shotPath, imgBytes, 0o600)
 }
 
+// cdpSecretFillRefusal explains why op:// secret fill is refused on Linux CDP and how to complete sign-in.
+func cdpSecretFillRefusal(prefix string) error {
+	return fmt.Errorf("%s: op:// secret fill is only supported on macOS ego lite; on Linux complete the sign-in on the machine's VNC takeover screen at /screen/<mid> when desktop VNC is enabled", prefix)
+}
+
 const maxTrackedDetached = 512
 
 type cdpCallTabs struct {
@@ -481,7 +493,82 @@ func (t *cdpCallTabs) onEvent(ev cdpEvent) {
 		}
 		t.mu.Unlock()
 		cdpSessions.removeTarget(dp.TargetID)
+
+	case "Fetch.authRequired":
+		// Managed Linux CDP answers the loopback policy proxy's Basic challenge with the per-instance credential.
+		// A site's own Server challenge is answered Default so the proxy credential never reaches a site. Only the
+		// logical handle that owns this flattened session answers, so concurrent calls sharing one pipe never answer
+		// each other's proxy challenges.
+		if t.client.proxyAuth == nil || !t.client.ownsManagedSession(ev.SessionID) {
+			return
+		}
+		var p struct {
+			RequestID     string `json:"requestId"`
+			AuthChallenge struct {
+				Source string `json:"source"`
+			} `json:"authChallenge"`
+		}
+		if json.Unmarshal(ev.Params, &p) != nil || p.RequestID == "" {
+			return
+		}
+		response := map[string]any{"response": "Default"}
+		if strings.EqualFold(p.AuthChallenge.Source, "Proxy") {
+			response = map[string]any{
+				"response": "ProvideCredentials",
+				"username": t.client.proxyAuth.Username(),
+				"password": t.client.proxyAuth.Password(),
+			}
+		}
+		client, sessionID := t.client, ev.SessionID
+		go func() {
+			hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = client.call(hctx, sessionID, "Fetch.continueWithAuth", map[string]any{
+				"requestId":             p.RequestID,
+				"authChallengeResponse": response,
+			}, nil)
+		}()
+
+	case "Fetch.requestPaused":
+		// With the site guard disabled, managed tabs still enable Fetch Document interception for proxy auth; let
+		// top-level requests continue. When the site guard is enabled it owns every intercepted request.
+		if t.client.proxyAuth == nil || t.guard.enabled || !t.client.ownsManagedSession(ev.SessionID) {
+			return
+		}
+		var p struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(ev.Params, &p) != nil || p.RequestID == "" {
+			return
+		}
+		client, sessionID := t.client, ev.SessionID
+		go func() {
+			hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = client.call(hctx, sessionID, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil)
+		}()
 	}
+}
+
+func (t *cdpCallTabs) markManagedSession(sessionID string) {
+	t.client.claimManagedSession(sessionID)
+}
+
+// cdpEnableManagedProxyAuth enables Fetch auth challenge handling on a managed tab. The loopback proxy's Basic
+// challenge is answered by tabs.onEvent; without it Chromium's proxy requests would stall on 407.
+func cdpEnableManagedProxyAuth(ctx context.Context, client *cdpClient, sessionID string) error {
+	if client.proxyAuth == nil {
+		return nil
+	}
+	if err := client.call(ctx, sessionID, "Fetch.enable", map[string]any{
+		"patterns": []map[string]any{
+			{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
+		},
+		"handleAuthRequests": true,
+	}, nil); err != nil {
+		return fmt.Errorf("enable managed proxy auth: %w", err)
+	}
+	return nil
 }
 
 func (t *cdpCallTabs) currentSession(alias, fallback string) string {
@@ -580,7 +667,12 @@ func (t *cdpCallTabs) sessionFor(ctx context.Context, alias string) (string, err
 	if t.dlDir != "" {
 		cdpConfigureDownloads(ctx, t.client, sid, t.dlDir)
 	}
+	t.markManagedSession(sid)
 	if err := t.guard.attachTab(ctx, sid); err != nil {
+		t.reapIfDetached(tid, sid)
+		return "", err
+	}
+	if err := cdpEnableManagedProxyAuth(ctx, t.client, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
 	}
@@ -602,7 +694,12 @@ func (t *cdpCallTabs) newPage(ctx context.Context) (string, error) {
 	if t.dlDir != "" {
 		cdpConfigureDownloads(ctx, t.client, sid, t.dlDir)
 	}
+	t.markManagedSession(sid)
 	if err := t.guard.attachTab(ctx, sid); err != nil {
+		t.reapIfDetached(tid, sid)
+		return "", err
+	}
+	if err := cdpEnableManagedProxyAuth(ctx, t.client, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
 	}
@@ -939,7 +1036,7 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 			Secret string `json:"secret"`
 		}
 		if json.Unmarshal(req.Args[1], &secretObj) == nil && strings.TrimSpace(secretObj.Secret) != "" {
-			return nil, errors.New("page.fill: op:// secret fill is only supported on macOS ego lite")
+			return nil, cdpSecretFillRefusal("page.fill")
 		}
 		var val string
 		if err := json.Unmarshal(req.Args[1], &val); err != nil {

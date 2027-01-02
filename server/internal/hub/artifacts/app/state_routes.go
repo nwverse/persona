@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // StateDeps binds the owner page sign-in and page-data routes to the Hub's admission, link and token adapters.
@@ -30,7 +31,7 @@ type stateDeps struct {
 	// RandomHex mirrors the root helper: n random bytes hex-encoded, with the random-source error ignored.
 	RandomHex func(n int) string
 	// StateLimits returns the effective page-data quotas; only the four owner-facing fields are projected.
-	StateLimits func() db.ArtifactStateLimits
+	StateLimits func() statestore.ArtifactStateLimits
 }
 
 // The owner's API for page sign-in and page data (#26565; docs/server/web-publishing.md "Owner API"). Like every
@@ -135,7 +136,7 @@ func (h *stateRoutes) mintOwnerSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := now.Add(ownerClaimTTL)
-	if err := s.CreateArtifactOwnerClaim(ctx, db.ArtifactOwnerClaim{
+	if err := statestore.NewFromDB(s).CreateArtifactOwnerClaim(ctx, statestore.ArtifactOwnerClaim{
 		SessionID:      "aos_" + h.d.RandomHex(16),
 		Issuer:         caller.Issuer,
 		OwnerSubject:   caller.OwnerSubject,
@@ -166,7 +167,7 @@ func (h *stateRoutes) revokeAllOwnerSessions(w http.ResponseWriter, r *http.Requ
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	n, err := s.RevokeAllArtifactOwnerSessions(ctx, caller.Issuer, caller.OwnerSubject, time.Now().UTC())
+	n, err := statestore.NewFromDB(s).RevokeAllArtifactOwnerSessions(ctx, caller.Issuer, caller.OwnerSubject, time.Now().UTC())
 	if err != nil {
 		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
 		return
@@ -179,9 +180,9 @@ func (h *stateRoutes) writeOwnerStateErr(w http.ResponseWriter, r *http.Request,
 	switch {
 	case errors.Is(err, db.ErrArtifactNotFound):
 		h.artifactErr(w, r, http.StatusNotFound, "not_found", "artifacts.not_found")
-	case errors.Is(err, db.ErrArtifactStateConflict):
+	case errors.Is(err, statestore.ErrArtifactStateConflict):
 		h.artifactErr(w, r, http.StatusConflict, "revision_conflict", "artifacts.revision_conflict")
-	case errors.Is(err, db.ErrArtifactStateInvalidKey), errors.Is(err, db.ErrArtifactStateInvalidScope):
+	case errors.Is(err, statestore.ErrArtifactStateInvalidKey), errors.Is(err, statestore.ErrArtifactStateInvalidScope):
 		h.artifactErr(w, r, http.StatusBadRequest, "invalid_request", "artifacts.invalid_request")
 	default:
 		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
@@ -201,7 +202,7 @@ type stateUsageDTO struct {
 	GuestAppendKeys  int   `json:"guest_append_keys"`
 }
 
-func stateUsageOf(u db.ArtifactStateUsage) stateUsageDTO {
+func stateUsageOf(u statestore.ArtifactStateUsage) stateUsageDTO {
 	return stateUsageDTO{MineBytes: u.MineBytes, MineKeys: u.MineKeys, PublicReadBytes: u.PublicReadBytes,
 		PublicReadKeys: u.PublicReadKeys, GuestAppendBytes: u.GuestAppendBytes, GuestAppendKeys: u.GuestAppendKeys}
 }
@@ -230,7 +231,7 @@ func (h *stateRoutes) listState(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	if q.Get("scope") == "" {
-		q.Set("scope", db.ArtifactStateMine)
+		q.Set("scope", statestore.ArtifactStateMine)
 	}
 	scope, okScope := stateScopeParam(q, false)
 	opts, okList := artifactrules.ParseStateList(q)
@@ -246,17 +247,18 @@ func (h *stateRoutes) listState(w http.ResponseWriter, r *http.Request) {
 		h.writeOwnerStateErr(w, r, err)
 		return
 	}
-	page, err := s.ListArtifactState(ctx, caller.Issuer, caller.OwnerSubject, id, scope, opts)
+	ss := statestore.NewFromDB(s)
+	page, err := ss.ListArtifactState(ctx, caller.Issuer, caller.OwnerSubject, id, scope, opts)
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
 	}
-	usage, err := s.ArtifactStateUsageFor(ctx, caller.Issuer, caller.OwnerSubject, id)
+	usage, err := ss.ArtifactStateUsageFor(ctx, caller.Issuer, caller.OwnerSubject, id)
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
 	}
-	ownerBytes, _, err := s.ArtifactStateTotals(ctx, caller.Issuer, caller.OwnerSubject)
+	ownerBytes, _, err := ss.ArtifactStateTotals(ctx, caller.Issuer, caller.OwnerSubject)
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
@@ -285,7 +287,7 @@ func (h *stateRoutes) getStateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	it, found, err := s.GetArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), scope, key)
+	it, found, err := statestore.NewFromDB(s).GetArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), scope, key)
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
@@ -313,8 +315,8 @@ func (h *stateRoutes) deleteStateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	deleted, err := s.DeleteArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), db.ArtifactStateDelete{
-		Scope: scope, Key: key, IfMatch: ifMatch, By: db.ArtifactStateByOwnerApp, Now: time.Now().UTC(),
+	deleted, err := statestore.NewFromDB(s).DeleteArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), statestore.ArtifactStateDelete{
+		Scope: scope, Key: key, IfMatch: ifMatch, By: statestore.ArtifactStateByOwnerApp, Now: time.Now().UTC(),
 	})
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
@@ -337,7 +339,7 @@ func (h *stateRoutes) clearState(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	n, err := s.ClearArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), scope, time.Now().UTC())
+	n, err := statestore.NewFromDB(s).ClearArtifactState(ctx, caller.Issuer, caller.OwnerSubject, r.PathValue("id"), scope, time.Now().UTC())
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
@@ -385,7 +387,7 @@ func (h *stateRoutes) exportState(w http.ResponseWriter, r *http.Request) {
 		h.writeOwnerStateErr(w, r, err)
 		return
 	}
-	items, err := s.ExportArtifactState(ctx, caller.Issuer, caller.OwnerSubject, id, scope)
+	items, err := statestore.NewFromDB(s).ExportArtifactState(ctx, caller.Issuer, caller.OwnerSubject, id, scope)
 	if err != nil {
 		h.writeOwnerStateErr(w, r, err)
 		return
@@ -394,7 +396,7 @@ func (h *stateRoutes) exportState(w http.ResponseWriter, r *http.Request) {
 		Format: stateExportFormat, ArtifactID: art.ArtifactID, Title: art.Title, Version: art.CurrentVersion,
 		ExportedAt: time.Now().UTC(), Scopes: map[string]map[string]stateExportEntry{},
 	}
-	for _, sc := range []string{db.ArtifactStateMine, db.ArtifactStatePublicRead, db.ArtifactStateGuestAppend} {
+	for _, sc := range []string{statestore.ArtifactStateMine, statestore.ArtifactStatePublicRead, statestore.ArtifactStateGuestAppend} {
 		if scope == "" || scope == sc {
 			out.Scopes[sc] = map[string]stateExportEntry{}
 		}

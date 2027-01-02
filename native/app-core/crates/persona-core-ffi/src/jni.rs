@@ -754,11 +754,11 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInputClip<
 }
 
 macro_rules! export_replay {
-    ($entry:ident, $domain:ident) => {
+    ($entry:ident, $($domain:ident)::+) => {
         #[cfg(not(feature = "release-android"))]
         #[unsafe(no_mangle)]
         pub extern "system" fn $entry<'a>(env: JNIEnv<'a>, _class: JClass<'a>, input: JString<'a>) -> JString<'a> {
-            replay_json(env, input, persona_core_domain::$domain::project_json)
+            replay_json(env, input, persona_core_domain::$($domain)::+::project_json)
         }
     };
 }
@@ -790,6 +790,40 @@ export_replay!(
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectScreenLink, screen_link);
 #[cfg(feature = "frame-replay")]
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectScreenVideo, screen_video);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectScreenTierLadder,
+    screen_tiers::ladder
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectScreenTierSignals,
+    screen_tiers::signals
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectScreenTierPolicy,
+    screen_tiers::policy
+);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
+// Only the host test source set declares these methods. The replay macro excludes Android Release.
+#[cfg(feature = "meeting-echo")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho,
+    meeting_echo
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems,
+    meeting_transcription_problems
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix,
+    capability_matrix
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

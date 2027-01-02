@@ -1,7 +1,7 @@
 //! `textlang.count` uses Unicode Script, not blocks or Script_Extensions. Ranges follow the
 //! server's Go Unicode 17.0 tables; in particular ー is Common, not Katakana.
 
-use unicode_general_category::{GeneralCategory, get_general_category};
+pub(super) use crate::go_unicode::{digit, letter};
 
 pub(super) fn han(c: char) -> bool {
     matches!(c as u32,
@@ -29,19 +29,4 @@ pub(super) fn latin(c: char) -> bool {
         0xa78b..=0xa7dc | 0xa7f1..=0xa7ff | 0xab30..=0xab5a | 0xab5c..=0xab64 | 0xab66..=0xab69 |
         0xfb00..=0xfb06 | 0xff21..=0xff3a | 0xff41..=0xff5a | 0x10780..=0x10785 | 0x10787..=0x107b0 |
         0x107b2..=0x107ba | 0x1df00..=0x1df1e | 0x1df25..=0x1df2a)
-}
-
-// The locked general-category table is Unicode 16. Add only the 17.0 L and Nd assignments
-// outside the three scripts above. `is_alphabetic` would count marks and letter numbers too.
-pub(super) fn digit(c: char) -> bool {
-    matches!(c as u32, 0x11de0..=0x11de9) || get_general_category(c) == GeneralCategory::DecimalNumber
-}
-
-pub(super) fn letter(c: char) -> bool {
-    matches!(c as u32,
-        0x088f | 0x0c5c | 0x0cdc | 0x10940..=0x10959 | 0x10ec5..=0x10ec7 | 0x11db0..=0x11ddb |
-        0x16ea0..=0x16eb8 | 0x16ebb..=0x16ed3 | 0x187f8..=0x187ff | 0x18d09..=0x18d1e | 0x18d80..=0x18df2 |
-        0x1e6c0..=0x1e6de | 0x1e6e0..=0x1e6e2 | 0x1e6e4..=0x1e6e5 | 0x1e6e7..=0x1e6ed |
-        0x1e6f0..=0x1e6f4 | 0x1e6fe..=0x1e6ff)
-        || get_general_category(c).abbreviation().starts_with('L')
 }

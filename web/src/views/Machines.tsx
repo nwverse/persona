@@ -14,7 +14,7 @@ import { t as tr } from "../i18n";
 import { canAddComputer, isPending, machineErrorText, neverConnected } from "../lib/add-computer";
 import { api, enc, errorText } from "../lib/api";
 import { readinessChanged } from "../lib/readiness";
-import { bindingOf, readBinding, stateWord, useCloudStore, vendorLabel } from "../lib/cloud-hosts";
+import { bindingOf, cloudStateLine, readBinding, useCloudStore, vendorLabel } from "../lib/cloud-hosts";
 import type { CloudBinding } from "../lib/extension-wire";
 import "./machines/machine-views.css";
 import { ENGINE_SECTION_ID } from "./machines/engine-anchor";
@@ -36,7 +36,7 @@ import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { useFullAgentSessions } from "../lib/sessions";
 import { documentPage, visiblePoll } from "../lib/visible-poll";
 import type { Machine, MachineMetrics, Session } from "../lib/types";
-import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } from "../ui/atoms";
+import { Button, cx, EASE, IconButton, Loading, Menu, toast, useMenu } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
@@ -533,17 +533,14 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
                 tone={timedOut ? "timeout" : undefined}
                 label={m.online ? t("machines.online") : timedOut ? t("node-health.timeout_title") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
               />
-              {cloud && (
-                <span title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}
-                  className="inline-flex min-w-0 shrink">
-                  <Pill size="sm">
-                    <Icon name="cloud" size={11} className="me-1 shrink-0" />
-                    {vendorLabel(cloud)}
-                    {cloud.state && <span className="ms-1 text-ink-3">{stateWord(cloud.state)}</span>}
-                  </Pill>
-                </span>
-              )}
             </div>
+            {/* its own line: beside the name it cut both short on a phone. The state first: a long provider name is what may be cut */}
+            {cloud && (
+              <p className="mt-0.5 flex min-w-0 items-center gap-1 text-submeta text-ink-2" title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}>
+                <Icon name="cloud" size={11} className="shrink-0 text-ink-3" />
+                <span className="min-w-0 truncate">{[cloud.state && cloudStateLine(cloud), cloud.provider_name?.trim() || vendorLabel(cloud)].filter(Boolean).join(" · ")}</span>
+              </p>
+            )}
             <p className="truncate text-[11.5px] text-ink-3">{[m.system?.name || m.os, m.system?.model, m.system?.cpu].filter(Boolean).join(" · ") || m.hostname}</p>
           </a>
           {needsYou !== undefined && needsYou > 0 && (

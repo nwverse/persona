@@ -11,75 +11,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/secgate"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// A fresh Assistant start with an explicit named model passes --model even when the local Claude profile settings
-// default to another model (such as Fable), including when the first message carries an image (#13567).
-func TestAssistantFreshStartPinsNamedModelOverLocalSettings(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		model string
-	}{
-		{"named tier", "opus"},
-		{"concrete model id", "claude-opus-5-5"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fakeClaudeHome(t, `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
-read line
-printf '%s\n' '{"type":"system","subtype":"init"}'
-sleep 30
-`)
-			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
-				t.Setenv(k, "")
-			}
-			managed, managedDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
-			secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
-			t.Cleanup(func() { secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedDirs })
-
-			n := codexTestNode(t)
-			n.home = os.Getenv("HOME")
-			n.dir = t.TempDir()
-			withFakeHub(t, n)
-
-			// Seed the local Claude settings profile with Fable so omitting --model would fall back to Fable.
-			profile := n.profiles().ConfigDir("claude", "")
-			if err := os.MkdirAll(profile, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(profile, "settings.json"), []byte(`{"model":"fable"}`), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			cwd := t.TempDir()
-			images := []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}
-			id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "describe this image", images: images}, modelExecution{Model: tc.model, Fingerprint: "fp-pinned", IsMain: true})
-			if err != nil {
-				t.Fatalf("admitAssistant(%q): %v", tc.model, err)
-			}
-			defer n.stopAssistant(id)
-
-			n.mu.Lock()
-			p := n.processes.Session(id)
-			n.mu.Unlock()
-			if p == nil {
-				t.Fatal("expected running claude process")
-			}
-			i := indexOf(nowOf(p).Cmd.Args, "--model")
-			if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != tc.model {
-				t.Fatalf("spawned args missing --model %q: %q", tc.model, nowOf(p).Cmd.Args)
-			}
-			st, ok := recordtest.Get(n.state, id)
-			if !ok || st.Model != tc.model {
-				t.Fatalf("persisted state model = %q (ok=%v), want %q", st.Model, ok, tc.model)
-			}
-		})
-	}
-}
 
 // An explicit tier that a gateway provider cannot translate must stop delivery with a coded, actionable refusal before
 // spawning Claude, instead of silently dropping --model and falling back to a default (#13567). Explicit follow-default

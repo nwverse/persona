@@ -187,6 +187,27 @@ PersonaCoreBytes persona_core_project_approval_policy(const uint8_t *input, size
 PersonaCoreBytes persona_core_project_screen_link(const uint8_t *input, size_t length);
 // Video (4 MiB): unknown messages keep their body_hex in both directions.
 PersonaCoreBytes persona_core_project_screen_video(const uint8_t *input, size_t length);
+// Offline display projections (512 KiB per JSON request). Free every result with persona_core_bytes_free.
+// {points, pixels, maxSize, bias, capKbps, maxFps, codec?} -> tiers in best-first order.
+PersonaCoreBytes persona_core_project_screen_tier_ladder(const uint8_t *input, size_t length);
+// {steps} (microseconds) -> a snapshot for every take, including null measurements.
+PersonaCoreBytes persona_core_project_screen_tier_signals(const uint8_t *input, size_t length);
+// {init, steps} (seconds) -> {start, changes}; one change or null per non-helper step.
+PersonaCoreBytes persona_core_project_screen_tier_policy(const uint8_t *input, size_t length);
+// Offline {operation, input} replays, at most 512 KiB each. Empty bytes indicate failure.
+// outcome | settle: claimed reply or ordered notifications. JSON null for a plain relay without an op ID.
+PersonaCoreBytes persona_core_project_todo_writes(const uint8_t *input, size_t length);
+// write | read: leading message blocks. JSON null means no leading quote, not failure.
+PersonaCoreBytes persona_core_project_comments(const uint8_t *input, size_t length);
+// descriptor | read_base | gcj02 | from_gcj02 | is_shifted: offline replay only. Never fetch or log a source.
+PersonaCoreBytes persona_core_project_map_tiles(const uint8_t *input, size_t length);
+// Read-only off-thread replays (512 KiB, empty bytes on failure; absent from Android Release).
+// {line: {start, end, text}, spans: [{start, end, text?}]} in seconds -> {echo}.
+PersonaCoreBytes persona_core_project_meeting_echo(const uint8_t *input, size_t length);
+// {extension_code} or {problem} -> {problem, kind}. An unknown problem has a JSON null kind.
+PersonaCoreBytes persona_core_project_meeting_transcription_problems(const uint8_t *input, size_t length);
+// Six readiness booleans -> {version, state, capabilities}. Does not probe the device or the hub.
+PersonaCoreBytes persona_core_project_capability_matrix(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

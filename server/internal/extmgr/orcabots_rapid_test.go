@@ -1,11 +1,6 @@
 package extmgr
 
-// Property tests for the rows of Agents → Bots (orcabots_rows.go), driven through the manager's own reads and lists:
-//   - a computer's last answer has one row for each of its bots, whatever order it lists them in;
-//   - a bot is unavailable exactly while the last look did not find it there, or it has no chat open;
-//   - an app that pulls again only what it is told of shows what the rows say, whatever happens to the bots and their
-//     computer, and is told of nothing that did not change;
-//   - a computer is read once at a time, and what is said of it during a read is read after it.
+// Property tests for Agents → Bots (orcabots_rows.go, orcabots.go).
 
 import (
 	"fmt"
@@ -13,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -59,7 +55,7 @@ func changeOrcaBot(rt *rapid.T, bots []proto.OrcaBot) []proto.OrcaBot {
 }
 
 func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
+	h, peer := orcaBotsManager(t, true, "on")
 	h.cfg.Bots.Endpoints = []agents.BotRegistration{{ID: "mine", Provider: "orca", Title: "Mine", MachineID: "machine-b", BotID: "bot-1"}}
 	h.initAgents()
 	ctx, m, hub := t.Context(), h.machineByID("machine-b"), hubOf(h)
@@ -231,9 +227,8 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 func TestRapidOrcaBotReadsMissNothing(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		var d orcaBotDiscovery
-		said, read := 0, 0           // the last change told of, and the last one a finished read has seen
-		reading, started := false, 0 // whether a read is under way, and the last change told of as it began
-		end := func() bool {         // the read ends; whether it goes on with another
+		said, read, reading, started := 0, 0, false, 0
+		end := func() bool {
 			read = started
 			again := d.readAgain("machine-b", true)
 			if !again {
@@ -246,25 +241,47 @@ func TestRapidOrcaBotReadsMissNothing(t *testing.T) {
 			if !reading || rapid.Bool().Draw(rt, "told") {
 				said++
 				if began := d.beginRead("machine-b"); began == reading {
-					rt.Fatalf("told while a read is under way (%v): another began: %v", reading, began)
+					rt.Fatalf("told while reading=%v: began=%v", reading, began)
 				} else if began {
 					reading, started = true, said
 				}
 			} else if !end() && read != said {
-				rt.Fatalf("the reads ended at change %d of %d", read, said)
+				rt.Fatalf("reads ended at change %d of %d", read, said)
 			}
 		}
-		for n := 0; reading; n++ { // nobody says anything more: one read under way, and one for what came during it
+		for n := 0; reading; n++ {
 			if n == 2 {
 				rt.Fatal("it reads on, though nothing more was said")
 			}
 			end()
 		}
-		if read != said || len(d.reading) != 0 {
-			rt.Fatalf("read %d of %d, still reading %v", read, said, d.reading)
+		if read != said || len(d.reading) != 0 || !d.beginRead("machine-b") || d.beginRead("machine-b") || d.readAgain("machine-b", false) || len(d.reading) != 0 {
+			rt.Fatalf("read %d of %d, reading %v", read, said, d.reading)
 		}
-		if !d.beginRead("machine-b") || d.beginRead("machine-b") || d.readAgain("machine-b", false) || len(d.reading) != 0 {
-			rt.Fatal("a manager that stops reads on")
+	})
+}
+
+func TestRapidOrcaBotDiscoveryGate(t *testing.T) {
+	wantOn := func(raw string) bool { // independent oracle: trim Unicode spaces, then check ASCII 'o'/'O' + 'n'/'N'
+		runes := []rune(raw)
+		for len(runes) > 0 && unicode.IsSpace(runes[0]) {
+			runes = runes[1:]
+		}
+		for len(runes) > 0 && unicode.IsSpace(runes[len(runes)-1]) {
+			runes = runes[:len(runes)-1]
+		}
+		return len(runes) == 2 && (runes[0] == 'o' || runes[0] == 'O') && (runes[1] == 'n' || runes[1] == 'N')
+	}
+	spaces := rapid.SliceOfN(rapid.SampledFrom([]rune{' ', '\t', '\n', '\r', '\u00a0', '\u3000'}), 0, 3)
+	rapid.Check(t, func(rt *rapid.T) {
+		raw := rapid.String().Draw(rt, "raw")
+		if rapid.Bool().Draw(rt, "nearOn") {
+			core := rapid.SampledFrom([]string{"", "o", "n", "on", "oN", "On", "ON", "off", "OFF", "one", "o n", "on!", "true"}).Draw(rt, "core")
+			raw = string(spaces.Draw(rt, "pre")) + core + string(spaces.Draw(rt, "post"))
+		}
+		h := &Manager{cfg: &Config{Bots: BotsConfig{Discovery: raw}}}
+		if got, want := h.orcaBotsOn(), wantOn(raw); got != want {
+			rt.Fatalf("orcaBotsOn(%q) = %v, want %v", raw, got, want)
 		}
 	})
 }

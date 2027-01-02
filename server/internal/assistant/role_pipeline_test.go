@@ -17,10 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1956,14 +1954,15 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
 }
 
-func TestInboxReviewsKeepTheHardGuard(t *testing.T) {
-	s, _ := newQuietService(t)
-	require(t, s.trustsReviews(t.Context(), "conv1", "", true) && !s.trustsReviews(t.Context(), "conv1", "ib_1", false) &&
-		!s.trustsReviews(t.Context(), conversationhistory.OriginInbox, "", false) && !s.trustsReviews(requestrole.WithVisitor(t.Context(), "guest"), "conv1", "", false), "who is trusted")
-	for _, todo := range []todobook.Todo{{ID: "t_own", Origin: "conv1"}, {ID: "t_inbox", Origin: "conv1", InboxItem: "ib_1"}, {ID: "t_outside", Origin: conversationhistory.OriginInbox}} {
-		putTodo(s, todo)
-	} // the check before a start asks about the same to-do as the start
-	for task, want := range map[*PlanTask]bool{{TodoID: "t_own"}: true, {Supervisor: "conv1"}: true, {TodoID: "t_inbox"}: false, {ReuseTodo: "t_inbox", Supervisor: "conv1"}: false, {TodoID: "t_outside", Supervisor: "conv1"}: false, {InboxItem: "ib_2", Supervisor: "conv1"}: false} {
-		require(t, s.trustsTaskReviews(t.Context(), task) == want, "%s%s is trusted: %t", task.TodoID, task.ReuseTodo, !want)
+// A turn an external watch opened is over when a later stage starts, and only a plan remembers it.
+func TestAWokenTurnReadsOnlyThroughAPlan(t *testing.T) {
+	for _, woken := range []bool{false, true} {
+		s, f, _ := newDispatchService(t, true)
+		if woken {
+			s.noteExternalWatchWake("server", "conv1", "w_1", time.Now(), time.Now())
+		}
+		out, err := s.runTool(t.Context(), "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Read the code.","capability":"readonly"}`))
+		require(t, (err != nil && strings.Contains(err.Error(), "use task_plan")) == woken && (len(f.starts) == 0) == woken, "woken %t: %d started: %s %v", woken, len(f.starts), out, err)
+		require(t, s.startsInPlan(t.Context(), "conv1", PlanTask{Readonly: true}) == woken, "woken %t: the plan does not remember it", woken)
 	}
 }

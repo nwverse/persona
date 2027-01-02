@@ -232,7 +232,7 @@ are `CloudError` `{error, code, safety?, detail?, machine_id?}`, the error in th
 | Method | Path | Answer |
 | --- | --- | --- |
 | GET | `/api/v1/extensions/-/cloud` | `CloudProviders`: the enabled providers. No program is asked. |
-| GET | `/api/v1/extensions/-/cloud/instances?refresh=1` | `CloudHosts` `{hosts, problems, partial?}`: every provider's instances, each with its actions and safety levels and the computer bound to it. A provider that failed is in `problems`; the others are still listed. |
+| GET | `/api/v1/extensions/-/cloud/instances?refresh=1` | `CloudHosts` `{hosts, problems, partial?}`: every provider's instances, each with its actions and safety levels and the computer bound to it. A provider that failed is in `problems`, its `error` with the provider's own reason; the others are still listed. One the program did not name in its `initialize` answer's `contributes.cloud_hosts` has nobody's credentials: it is not asked, and its problem's code is `not_configured`. |
 | GET | `/api/v1/extensions/-/cloud/bindings` | `CloudBindings`: every binding with what was last read. No program is asked. |
 | GET | `/api/v1/machines/{mid}/cloud?refresh=1` | `CloudMachine` `{bound, binding?, host?, problem?, recovery?}`. A bound computer's provider is asked `cloud.instance`; when it cannot be asked or fails, the answer is still 200 with the binding and the `problem`. |
 | PUT | `/api/v1/machines/{mid}/cloud` | `CloudBindRequest` `{extension, provider, account, instance}` → `CloudMachine`. 409 `already_bound` (with `machine_id`) when another computer holds the instance. |
@@ -285,13 +285,16 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
 - **A computer's page** (`MachineDetail`, `CloudSection`): a "Cloud server" section, drawn only when the computer has
   a binding or a provider is enabled. Unbound: one line and **Link a cloud server…**, which reads the instances
   (`GET …/-/cloud/instances`) and lists the unbound ones. Bound (`GET …/machines/{mid}/cloud`): the provider and
-  vendor, the status tiles below, the address, place and spec (CPUs, memory, disk), Refresh (with `refresh=1`), and the
+  vendor, the status tiles below, the address (with Copy), place, size and system, a labelled line each, Refresh (with `refresh=1`), and the
   actions the instance offers: Start, Shut down, Restart in the row; Force restart, Power off, Snapshots, custom
   actions, Open console and Unlink in the menu. A `read` action runs at once; a `confirm` one opens a dialog naming the
   computer; a `destructive` one a dialog in the danger tone that says what may be lost and sends the instance's id
   back. The row shows progress and the outcome. The section reads the host again after a write and every 4 seconds
   while the instance is on its way or a recovery runs, not while the page is hidden and for at most 8 minutes (offline, the panel's own limit below). With a
-  `problem` (the provider off or failing) it shows the provider's words. While the computer is offline it shows
+  `problem` (the provider off or failing) it shows the provider's words and, when its settings can mend it, **Open settings**. A server
+  that offers no power action at all (a custom host with only a probe) says that it is view only, with **Open console** beside it.
+  Bound, the section is the first one of Management; unbound, it stays after the configuration.
+  Taking a snapshot asks in the same dialog as every other `confirm` action. While the computer is offline it shows
   the panel below in place of the row's Start, and the page's **Reconnect** leads to it from every view
   (one press, one scroll to it).
 - **The offline sheet** (`AlertOffline`, `CloudOffline`): for a bound computer it reads the computer's host when the
@@ -300,7 +303,7 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
 - **The panel** (`CloudRecovery`, shared by both; the rules are `cloud-recovery.ts`):
   - *Status*: **Power** (what the provider says of the server, and when it was read), **Connection to Persona** (online
     or offline, last seen) and **Credits and rules** (`state_detail` and the lifecycle notes) are three tiles. None
-    stands in for another, and each reads "Unknown" when nobody said: a provider `problem` makes the power unknown, not
+    stands in for another. Power reads "Unknown" when nobody said, and the third tile is left out when the provider said nothing: a provider `problem` makes the power unknown, not
     the state the binding last had.
   - *Next step*: one sentence and one primary button. A server that offers `start`: **Start and reconnect** (the press
     is the confirmation). One that runs: **Reconnect** only, so the retry of a lost connection never starts anything.
@@ -328,9 +331,11 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
     installed and on; the hub answers the same code when no extension offers the provider, which is not taken for it). See
     "Not in this version" for what the core would need to move it at once.
 - **The computers' list** (`Machines`): a bound computer shows a small vendor badge with the state the binding last
-  had, and offline its card's **Reconnect** opens the offline sheet (asking a server that is off to connect does nothing). Pressed before
+  had (and how long ago that was read, past 10 minutes), and offline its card's **Reconnect** opens the offline sheet (asking a server that is off to connect does nothing). Pressed before
   the bindings were first read, here, in the sheet or on the computer's page, Reconnect waits for them; while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
-  computer is bound to, each with **Link…**, which asks which of the computers not linked yet runs on it.
+  computer is bound to, each with **Link…**, which asks which of the computers not linked yet runs on it. Under them, here and in the link
+  picker, each provider that failed says why, and the ones with the code `not_configured` are one quiet line with **Open settings**.
+  With none set up and no failure, the list says what to do first instead.
 
 Loading the list asks `GET …/-/cloud` and `GET …/-/cloud/bindings` once (no program is asked; the list and the
 computer's page share one store of both); the instances are read only when the unbound line or the link picker is
