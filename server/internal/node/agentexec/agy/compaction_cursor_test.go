@@ -116,8 +116,7 @@ func TestCompactionEligibilityAndConversationID(t *testing.T) {
 }
 
 func TestObserveCompactionConcurrentBaselineAndMarkExplicit(t *testing.T) {
-	var mu sync.Mutex
-	var cursors map[string]*agy.CompactionCursor
+	var local agy.Local
 	baseline := []agytranscript.AgyCheckpoint{makeCheckpoint("cp-0", "", false)}
 
 	// Concurrent initial baseline observations must never race or falsely arm recovery.
@@ -129,7 +128,7 @@ func TestObserveCompactionConcurrentBaselineAndMarkExplicit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, compacted := agy.ObserveCompaction(&mu, &cursors, "agy-11111111-2222-4333-8444-555555555555", false, true, baseline, "input-1")
+			_, compacted := local.ObserveCompaction("agy-11111111-2222-4333-8444-555555555555", false, true, baseline, "input-1")
 			if compacted {
 				armed.Add(1)
 			}
@@ -142,14 +141,14 @@ func TestObserveCompactionConcurrentBaselineAndMarkExplicit(t *testing.T) {
 	}
 
 	// Concurrent ObserveCompaction and MarkExplicitPending must be race-free.
-	cursor, _ := agy.ObserveCompaction(&mu, &cursors, "agy-11111111-2222-4333-8444-555555555555", false, true, baseline, "input-1")
+	cursor, _ := local.ObserveCompaction("agy-11111111-2222-4333-8444-555555555555", false, true, baseline, "input-1")
 	for i := range 8 {
 		wg.Add(2)
 		go func(i int) {
 			defer wg.Done()
 			cps := append([]agytranscript.AgyCheckpoint{}, baseline...)
 			cps = append(cps, makeCheckpoint(fmt.Sprintf("cp-exp-%d", i), "input-1", true))
-			agy.ObserveCompaction(&mu, &cursors, "agy-11111111-2222-4333-8444-555555555555", false, true, cps, "input-1")
+			local.ObserveCompaction("agy-11111111-2222-4333-8444-555555555555", false, true, cps, "input-1")
 		}(i)
 		go func() {
 			defer wg.Done()

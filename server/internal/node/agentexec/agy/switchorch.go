@@ -2,29 +2,24 @@ package agy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Live model/effort switching orchestration for running Antigravity CLI
-// terminal sessions (#14870). The node root keeps the catalog cache, Node
-// state and locking; this file holds the algorithm that reads those ports and
-// drives the pane command/poll loop.
-
-// SwitchOrchEntry is the alias shape of one discovered model's effort metadata.
-type SwitchOrchEntry = switchOrchEntry
-
-type switchOrchEntry struct {
-	Efforts       []string
-	DefaultEffort string
-}
+// terminal sessions (#14870). The root entry owns the session write slot, the
+// Node state reads and the terminal adapter; this file owns the validation,
+// ordering and screen rules.
 
 // SwitchOrchPendingModel is the alias shape of a model override waiting for
 // the transcript to settle.
@@ -51,314 +46,376 @@ type switchOrchMode struct {
 	ClearAwaited bool
 }
 
-// SwitchOrchDeps is the alias of the narrow node-local port the switch
-// orchestration needs. Every field is a function or value the root binds;
-// mutable Node state stays behind the closures.
-type SwitchOrchDeps = switchOrchDeps
+// SwitchRejectionKind names a root-bound refusal the switch rules decide.
+type SwitchRejectionKind = string
 
-type switchOrchDeps struct {
-	AgyAgent    string
-	HasNode     bool
-	HasRuntimes bool
-	Home        string
-	PendingTTL  time.Duration
+const (
+	SwitchRejectNoPane           SwitchRejectionKind = "no_pane"
+	SwitchRejectBusy             SwitchRejectionKind = "busy"
+	SwitchRejectDraft            SwitchRejectionKind = "draft"
+	SwitchRejectModesUnsupported SwitchRejectionKind = "modes_unsupported"
+)
 
-	// Candidates mirrors the root's transcriptindex-backed model candidate rule.
-	Candidates func(models ...string) []string
+// SwitchRejection is a refusal whose user-facing error and code the root builds
+// in its own execution layer.
+type SwitchRejection = switchRejectionDTO
 
-	Fingerprint    func(launcher string) string
-	CachedModels   func(key string) ([]proto.AgentModel, bool)
-	RuntimeCatalog func(name, model string) (SwitchOrchEntry, bool)
-
-	GlobalLock   func()
-	GlobalUnlock func()
-	GlobalGet    func(key string) (SwitchOrchEntry, bool)
-	GlobalPut    func(key string, entry SwitchOrchEntry)
-
-	ShownModel         func(id, fromTranscript string) string
-	StateLauncherModel func(id string) (launcher, model string)
-	StateAppMode       func(id string) string
-	Mode               func(id string) (SwitchOrchMode, bool)
-	Agents             func() []host.Agent
-
-	Conversation        func(id, pane string) string
-	RuntimeModel        func(conversation string) (string, bool)
-	TranscriptMetaModel func(conversation string) string
-
-	SwitchingRefusal func(id string) error
-	TakeWrites       func(id string) func()
-	Agent            func(id string) (host.Agent, bool)
-	WorkSentRecent   func(pane string, now time.Time) bool
-	CheckPane        func(ctx context.Context, pane, agent, kind string) error
-	StartNotice      func(text string) bool
-	BusyRefusal      func() error
-	DraftRefusal     func() error
-	UnreadBoxRefusal func() error
-	ModesUnsupported func() error
-	NoPaneForModes   func(id string) error
-
-	HostPrompt      func(ctx context.Context, pane, cmd string) error
-	DeliveryRefusal func(err error) error
-	Uncertain       func(err error) error
-	TypeInput       func(pane, cmd string)
-	Sleep           func(ctx context.Context) bool
-	ReadPane        func(ctx context.Context, pane, source string, lines int) (string, error)
-	SendKeys        func(ctx context.Context, pane, keys string) error
-
-	NoteSwitch         func(id, model, from, effortModel, effort string, setEffort bool)
-	RuntimeModelEffort func(launcher, model, effort string) (string, string)
-	NotifySessions     func()
-	NoteModes          func(id, mode, effort string)
-	PrevEffort         func(id string) string
+type switchRejectionDTO struct {
+	Kind    SwitchRejectionKind
+	Code    string
+	Message string
 }
 
-// SwitchOrchRecordCatalog caches discovered `agy models` effort metadata. It
-// mirrors the node's historical recordAgyModelCatalog exactly.
-func SwitchOrchRecordCatalog(models []proto.AgentModel, d SwitchOrchDeps) bool {
-	if len(models) == 0 {
-		return false
+func (r *switchRejectionDTO) Error() string { return r.Message }
+
+func reject(kind SwitchRejectionKind, message string) error {
+	return &SwitchRejection{Kind: kind, Message: message}
+}
+
+// SwitchRequest is the validated switch request for one session.
+type SwitchRequest = switchRequestDTO
+
+type switchRequestDTO struct {
+	ID     string
+	Model  string
+	Mode   string
+	Effort string
+}
+
+type switchRPCParams struct {
+	Model          string                    `json:"model"`
+	PermissionMode string                    `json:"permission_mode"`
+	Effort         string                    `json:"effort"`
+	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
+}
+
+// PrepareSwitch parses and validates a session.modes request for an agy pane
+// whose permission mode is mode. It does not touch Node state or the terminal.
+func PrepareSwitch(raw json.RawMessage, mode string) (SwitchRequest, error) {
+	var p switchRPCParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return SwitchRequest{}, err
 	}
-	d.GlobalLock()
-	defer d.GlobalUnlock()
-	changed := false
-	put := func(key string, entry switchOrchEntry) {
-		key = strings.ToLower(strings.TrimSpace(key))
-		if key == "" {
-			return
-		}
-		prev, ok := d.GlobalGet(key)
-		if ok && prev.DefaultEffort == entry.DefaultEffort && slices.Equal(prev.Efforts, entry.Efforts) {
-			return
-		}
-		d.GlobalPut(key, switchOrchEntry{
-			Efforts:       slices.Clone(entry.Efforts),
-			DefaultEffort: entry.DefaultEffort,
-		})
-		changed = true
+	if err := p.Orchestrator.Validate(); err != nil {
+		return SwitchRequest{}, &SwitchRejection{Code: "invalid_orchestrator_model", Message: err.Error()}
 	}
-	for _, m := range models {
-		entry := switchOrchEntry{Efforts: m.Efforts, DefaultEffort: m.DefaultEffort}
-		put(m.ID, entry)
-		if proto.IsOrchestratorModelID(m.ID) {
-			continue
+	if !p.Orchestrator.Empty() {
+		return SwitchRequest{}, &SwitchRejection{Code: "orchestrator_override_unsupported", Message: "Live Antigravity terminal sessions do not support per-session Orchestrator Planner/Executor changes; configure defaults in Antigravity Settings (~/.gemini/antigravity-cli/settings.json) or start a new terminal session"}
+	}
+	req := SwitchRequest{
+		Model:  strings.TrimSpace(p.Model),
+		Mode:   strings.TrimSpace(p.PermissionMode),
+		Effort: strings.TrimSpace(p.Effort),
+	}
+	if req.Mode != "" && (req.Mode != proto.ModeDefault && req.Mode != proto.ModePlan || mode == proto.ModeBypass) {
+		return SwitchRequest{}, reject(SwitchRejectModesUnsupported, "permission mode is not supported")
+	}
+	if req.Model != "" {
+		if _, err := ModelCommand(req.Model); err != nil {
+			return SwitchRequest{}, err
 		}
-		if base, _, ok := proto.SplitModelEffortSuffix(proto.TrimModelWindow(m.ID)); ok {
-			if _, exists := d.GlobalGet(strings.ToLower(base)); !exists && len(m.Efforts) > 0 {
-				put(base, switchOrchEntry{Efforts: m.Efforts})
+	}
+	if req.Effort != "" {
+		if _, err := EffortCommand(req.Effort); err != nil {
+			return SwitchRequest{}, err
+		}
+	}
+	return req, nil
+}
+
+// SwitchFacts are the node/terminal results the switch rules need. The root
+// gathers every value outside the owner locks; this struct carries no callback.
+type SwitchFacts = switchFactsDTO
+
+type switchFactsDTO struct {
+	AgentID    string
+	Live       host.Agent
+	LiveOK     bool
+	WorkRecent bool
+
+	// State and settings.
+	StateLauncher string
+	StateModel    string
+	ShownModel    string
+	PrevEffort    string
+
+	// Transcript resolution.
+	RuntimeModel    string
+	HasRuntimeModel bool
+	TranscriptModel string
+
+	// Observed catalog row sets.
+	Catalog CatalogRows
+
+	// First visible screen read before planning.
+	Screen string
+}
+
+// SwitchLiveAllowed applies the live-pane guards after the root has taken the
+// session write slot and re-fetched the agent row.
+func SwitchLiveAllowed(req SwitchRequest, f SwitchFacts) error {
+	if !f.LiveOK || f.Live.Agent != f.AgentID || f.Live.PaneID == "" ||
+		f.Live.AgentStatus == proto.StatusOffline || f.Live.AgentStatus == proto.StatusInterrupted {
+		return reject(SwitchRejectNoPane, "no live Antigravity pane")
+	}
+	if f.Live.AgentStatus == proto.StatusWorking || f.Live.AgentStatus == proto.StatusBlocked || f.WorkRecent {
+		return reject(SwitchRejectBusy, "agent is busy")
+	}
+	return nil
+}
+
+// SwitchPlan is the ordered command sequence and the record writes it commits.
+type SwitchPlan = switchPlanDTO
+
+type switchPlanDTO struct {
+	Request SwitchRequest
+
+	// Before screen and resolved model identity.
+	Before        string
+	Launcher      string
+	CurModel      string
+	FromModel     string
+	Reconciled    string
+	VariantModel  string
+	VariantEffort string
+
+	Steps []SwitchStep
+
+	// Mode is the permission mode to cycle after the model/effort steps.
+	Mode string
+
+	// Catalog rows for effort reconciliation.
+	Catalog CatalogRows
+}
+
+// SwitchStep is one slash command confirmed by newly printed screen lines.
+type SwitchStep = switchStepDTO
+
+type switchStepDTO struct {
+	Kind    SwitchStepKind
+	Value   string
+	Command string
+}
+
+// SwitchStepKind identifies which outcome rule confirms a step.
+type SwitchStepKind = int
+
+const (
+	SwitchStepModel SwitchStepKind = iota
+	SwitchStepEffort
+)
+
+// SwitchChangeKind identifies a record write the root commits.
+type SwitchChangeKind = int
+
+const (
+	SwitchChangeNote SwitchChangeKind = iota
+	SwitchChangeMode
+	SwitchChangeNotify
+)
+
+// SwitchChange is one root-side commit emitted as a step completes.
+type SwitchChange = switchChangeDTO
+
+type switchChangeDTO struct {
+	Kind SwitchChangeKind
+
+	ID          string
+	Model       string
+	From        string
+	EffortModel string
+	Effort      string
+	SetEffort   bool
+	Mode        string
+}
+
+// PlanSwitch validates the current screen and catalog, then builds the command
+// plan without touching the terminal.
+func PlanSwitch(req SwitchRequest, f SwitchFacts) (SwitchPlan, error) {
+	if req.Model == "" && req.Effort == "" && req.Mode == "" {
+		return SwitchPlan{}, nil
+	}
+	if HasDraft(f.Screen) && PaneModeHint(f.Screen) == "" {
+		return SwitchPlan{}, reject(SwitchRejectDraft, "unsent draft")
+	}
+
+	launcher := f.StateLauncher
+	fromTranscript := TranscriptModel(f.RuntimeModel, f.HasRuntimeModel, f.TranscriptModel)
+	curModel := firstNonEmpty(f.ShownModel, f.StateModel)
+	targetModel := firstNonEmpty(req.Model, curModel)
+
+	if req.Effort != "" && targetModel != "" {
+		if entry, found := CatalogFor(f.Catalog, targetModel); found {
+			if len(entry.Efforts) == 0 {
+				return SwitchPlan{}, fmt.Errorf("Antigravity model %q does not support reasoning effort", targetModel)
+			}
+			if !slices.Contains(entry.Efforts, req.Effort) {
+				return SwitchPlan{}, fmt.Errorf("Antigravity model %q does not support effort %q (available: %s)", targetModel, req.Effort, strings.Join(entry.Efforts, ", "))
 			}
 		}
 	}
-	return changed
-}
 
-// SwitchOrchLookupCatalog finds a model's effort metadata in a catalog row set;
-// found is true even when the matched entry advertises no efforts.
-func SwitchOrchLookupCatalog(models []proto.AgentModel, model string, candidates []string) (SwitchOrchEntry, bool) {
-	for _, c := range candidates {
-		target := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(c)))
-		if target == "" {
-			continue
+	plan := SwitchPlan{
+		Request:   req,
+		Before:    f.Screen,
+		Launcher:  launcher,
+		CurModel:  curModel,
+		FromModel: fromTranscript,
+		Catalog:   f.Catalog,
+		Mode:      req.Mode,
+	}
+
+	if req.Model != "" {
+		cmd, err := ModelCommand(req.Model)
+		if err != nil {
+			return SwitchPlan{}, err
 		}
-		for _, m := range models {
-			id := strings.ToLower(strings.TrimSpace(m.ID))
-			if id == target {
-				return SwitchOrchEntry{Efforts: slices.Clone(m.Efforts), DefaultEffort: m.DefaultEffort}, true
-			}
+		plan.Steps = append(plan.Steps, SwitchStep{Kind: SwitchStepModel, Value: req.Model, Command: cmd})
+		plan.Reconciled = ReconcileEffort(f.Catalog, req.Model, f.PrevEffort)
+		if req.Effort != "" && ModelEffort(req.Model) == req.Effort {
+			// The suffix already selects the tier; no separate effort command.
+			req.Effort = ""
 		}
 	}
-	for _, c := range candidates {
-		target := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(c)))
-		if target == "" {
-			continue
+	if req.Effort != "" {
+		cmd, err := EffortCommand(req.Effort)
+		if err != nil {
+			return SwitchPlan{}, err
 		}
-		for _, m := range models {
-			base, _, ok := proto.SplitModelEffortSuffix(proto.TrimModelWindow(m.ID))
-			if ok && strings.EqualFold(base, target) {
-				return SwitchOrchEntry{Efforts: slices.Clone(m.Efforts)}, true
-			}
-		}
+		plan.Steps = append(plan.Steps, SwitchStep{Kind: SwitchStepEffort, Value: req.Effort, Command: cmd})
 	}
-	return SwitchOrchEntry{}, false
+	return plan, nil
 }
 
-// SwitchOrchCatalogFor looks up a model's effort metadata without blocking on
-// CLI execution: launcher cache, runtime catalog, then the global CLI cache.
-func SwitchOrchCatalogFor(d SwitchOrchDeps, launcher, model string) (SwitchOrchEntry, bool) {
-	model = strings.TrimSpace(model)
+// Terminal is the minimal terminal capability the switch loop needs.
+type Terminal interface {
+	Prompt(ctx context.Context, pane, cmd string) error
+	Read(ctx context.Context, pane, source string, lines int) (string, error)
+	Keys(ctx context.Context, pane, keys string) error
+}
+
+// RunSwitch executes the plan and yields record changes in completion order.
+// A change with SwitchChangeNotify is emitted at the historical notification
+// points; the root owns session notification timing.
+func RunSwitch(ctx context.Context, term Terminal, pane string, plan SwitchPlan, interval time.Duration) iter.Seq2[SwitchChange, error] {
+	return func(yield func(SwitchChange, error) bool) {
+		screenNow := plan.Before
+		modelRan := false
+
+		for _, step := range plan.Steps {
+			var err error
+			screenNow, err = RunCommand(ctx, term, pane, step.Command, screenNow, func(delta string) error {
+				if step.Kind == SwitchStepModel {
+					return ModelOutcome(delta, step.Value)
+				}
+				return EffortOutcome(delta, step.Value)
+			}, interval)
+			if err != nil {
+				if step.Kind == SwitchStepEffort && modelRan {
+					if !yield(SwitchChange{Kind: SwitchChangeNotify}, nil) {
+						return
+					}
+				}
+				yield(SwitchChange{}, err)
+				return
+			}
+
+			switch step.Kind {
+			case SwitchStepModel:
+				modelRan = true
+				if !yield(SwitchChange{
+					Kind:        SwitchChangeNote,
+					ID:          plan.Request.ID,
+					Model:       step.Value,
+					From:        plan.FromModel,
+					EffortModel: step.Value,
+					Effort:      plan.Reconciled,
+					SetEffort:   true,
+				}, nil) {
+					return
+				}
+			case SwitchStepEffort:
+				active := firstNonEmpty(plan.Request.Model, plan.CurModel)
+				nextModel, effortModel := "", active
+				if active != "" {
+					if variant, _ := RuntimeModelEffort(plan.Catalog, active, step.Value); variant != active {
+						nextModel = variant
+						effortModel = variant
+					}
+				}
+				plan.VariantModel = nextModel
+				plan.VariantEffort = effortModel
+				if !yield(SwitchChange{
+					Kind:        SwitchChangeNote,
+					ID:          plan.Request.ID,
+					Model:       nextModel,
+					From:        plan.FromModel,
+					EffortModel: effortModel,
+					Effort:      step.Value,
+					SetEffort:   true,
+				}, nil) {
+					return
+				}
+			}
+		}
+
+		// Past the model/effort block the sessions are announced once, after all
+		// that was recorded, also when the permission mode fails.
+		var err error
+		if plan.Mode != "" {
+			if err = SetPermissionMode(ctx, term, pane, plan.Mode, interval); err == nil &&
+				!yield(SwitchChange{Kind: SwitchChangeMode, ID: plan.Request.ID, Mode: plan.Mode}, nil) {
+				return
+			}
+		}
+		if yield(SwitchChange{Kind: SwitchChangeNotify}, nil) && err != nil {
+			yield(SwitchChange{}, err)
+		}
+	}
+}
+
+// RuntimeModelEffort resolves the concrete suffixed variant of model, and the
+// effort still to be sent beside it, from catalog rows.
+func RuntimeModelEffort(rows CatalogRows, model, effort string) (string, string) {
+	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
 	if model == "" {
-		return SwitchOrchEntry{}, false
+		return model, effort
 	}
-	if d.HasNode {
-		name := launcherNameOr(d.AgyAgent, launcher)
-		key := launcherCacheKey(d, name)
-		if models, ok := d.CachedModels(key); ok && len(models) > 0 {
-			if entry, found := SwitchOrchLookupCatalog(models, model, d.Candidates(model)); found {
-				return entry, true
-			}
+	if models := rows.Models(); len(models) > 0 {
+		match := proto.ResolveCatalogModelEffort(models, model, effort, proto.CatalogResolveOptions{AllowDefaultEffort: true})
+		if match.Matched {
+			return match.ConcreteModel, match.WireEffort
 		}
-		if d.HasRuntimes {
-			if entry, found := d.RuntimeCatalog(name, model); found {
-				return entry, true
-			}
-		}
+	} else if resolved, ok := proto.ResolveEffortVariantModel(model, effort); ok {
+		return resolved, ""
 	}
-	d.GlobalLock()
-	var entry SwitchOrchEntry
-	var found bool
-	for _, c := range d.Candidates(model) {
-		key := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(c)))
-		if key == "" {
-			continue
-		}
-		if hit, ok := d.GlobalGet(key); ok {
-			entry = SwitchOrchEntry{Efforts: slices.Clone(hit.Efforts), DefaultEffort: hit.DefaultEffort}
-			found = true
-			break
-		}
-	}
-	d.GlobalUnlock()
-	if found {
-		return entry, true
-	}
-	if d.HasNode && d.HasRuntimes {
-		return d.RuntimeCatalog(d.AgyAgent, model)
-	}
-	return SwitchOrchEntry{}, false
+	return model, effort
 }
 
-func launcherNameOr(agyAgent, launcher string) string {
-	if name := strings.TrimSpace(launcher); name != "" {
-		return name
-	}
-	return agyAgent
-}
+const (
+	// switchOrchModeKeys is how many shift+tab presses one change of mode takes at most.
+	switchOrchModeKeys = 5
+	// switchOrchModeUnseen is how many looks one change of mode spends on a prompt line its last key has not
+	// changed yet: 16 s at the node's 200 ms, as long as Claude Code's terminal gets (modelpool's tuiModeUnseen).
+	switchOrchModeUnseen = 80
+)
 
-func launcherCacheKey(d SwitchOrchDeps, name string) string {
-	return d.Home + "\x00" + name + "\x00" + d.AgyAgent + "\x00" + d.Fingerprint(name)
-}
-
-// SwitchOrchShownEffort reports the live effort override still valid for the
-// active model and transcript.
-func SwitchOrchShownEffort(m SwitchOrchMode, activeModel, fromTranscript string, ttl time.Duration) string {
-	if m.Effort == "" || time.Since(m.EffortAt) > ttl {
-		return ""
+// RunCommand types an agy slash command and polls the pane until check accepts
+// the newly printed transcript, the picker opens, or the command is refused.
+func RunCommand(ctx context.Context, term Terminal, pane, cmd, before string, check func(delta string) error, interval time.Duration) (string, error) {
+	if err := term.Prompt(ctx, pane, cmd); err != nil {
+		return before, err
 	}
-	if m.EffortModel != "" {
-		if activeModel == "" || SameModel(activeModel, m.EffortModel) {
-			return m.Effort
-		}
-		return ""
-	}
-	if m.Model == nil || fromTranscript == m.Model.From || SameModel(fromTranscript, m.Model.Model) {
-		return m.Effort
-	}
-	return ""
-}
-
-// SwitchOrchPaneControls populates live model, effort and permission controls
-// on a terminal agy row.
-func SwitchOrchPaneControls(d SwitchOrchDeps, s *proto.Session, id string) {
-	if s == nil {
-		return
-	}
-	fromTranscript := s.Model
-	s.Model = d.ShownModel(id, fromTranscript)
-
-	stLauncher, stModel := d.StateLauncherModel(id)
-	activeModel := firstNonEmpty(s.Model, stModel)
-	m, hasModes := d.Mode(id)
-	s.PermissionMode = firstNonEmpty(m.Mode, s.PermissionMode)
-	// terminalModesRow pre-populates s.Effort using Claude's unconditional mode rule; recompute it for agy panes
-	// so expired overrides and TUI model switches cannot leak stale effort values.
-	s.Effort = ""
-	if hasModes {
-		s.Effort = SwitchOrchShownEffort(m, activeModel, fromTranscript, d.PendingTTL)
-	}
-	if s.Effort == "" {
-		if e := ModelEffort(activeModel); e != "" {
-			s.Effort = e
-		}
-	}
-
-	if s.Capabilities == nil || !s.Capabilities.Send {
-		return
-	}
-	s.Capabilities.Model = proto.Bool(true)
-	s.Capabilities.Modes = proto.CanModes(s.PermissionMode != proto.ModeBypass)
-	s.Capabilities.PermissionModes = 0
-	if *s.Capabilities.Modes {
-		s.Capabilities.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
-	}
-
-	if entry, ok := SwitchOrchCatalogFor(d, firstNonEmpty(s.Launcher, stLauncher), activeModel); ok && len(entry.Efforts) > 0 {
-		s.Efforts = entry.Efforts
-		if s.Effort == "" && entry.DefaultEffort != "" {
-			s.Effort = entry.DefaultEffort
-		}
-	}
-}
-
-// SwitchOrchHasLivePane reports whether any non-terminal agy agent row exists.
-func SwitchOrchHasLivePane(d SwitchOrchDeps) bool {
-	for _, a := range d.Agents() {
-		if a.Agent == d.AgyAgent && a.PaneID != "" && a.AgentStatus != proto.StatusOffline && a.AgentStatus != proto.StatusInterrupted {
-			return true
-		}
-	}
-	return false
-}
-
-// SwitchOrchTranscriptModel resolves the model agy is writing: a runtime row
-// for the conversation, else the parsed transcript metadata.
-func SwitchOrchTranscriptModel(d SwitchOrchDeps, id, pane string) string {
-	conversation := d.Conversation(id, pane)
-	if conversation == "" {
-		return ""
-	}
-	if model, ok := d.RuntimeModel(d.AgyAgent + "-" + conversation); ok && model != "" {
-		return model
-	}
-	return d.TranscriptMetaModel(conversation)
-}
-
-// SwitchOrchNoteSwitch records a model/effort switch in the mode record.
-func SwitchOrchNoteSwitch(m *SwitchOrchMode, model, from, effortModel, effort string, setEffort bool, now time.Time, ttl time.Duration) {
-	if model != "" {
-		m.Model = &SwitchOrchPendingModel{Model: model, From: from, At: now}
-		m.ClearAwaited = true
-	} else if m.Model != nil && (m.Model.From != from || time.Since(m.Model.At) > ttl) {
-		m.Model = nil
-	}
-	if setEffort {
-		if effort == "" {
-			m.Effort, m.EffortAt, m.EffortModel = "", time.Time{}, ""
-		} else {
-			m.Effort, m.EffortAt, m.EffortModel = effort, now, strings.TrimSpace(proto.TrimModelWindow(effortModel))
-		}
-	}
-}
-
-// SwitchOrchRunCommand types an agy slash command and polls the pane until
-// check accepts the newly printed transcript, the picker opens, or the command
-// is refused.
-func SwitchOrchRunCommand(d SwitchOrchDeps, ctx context.Context, pane, cmd, before string, check func(delta string) error) (string, error) {
-	if err := d.HostPrompt(ctx, pane, cmd); err != nil {
-		if r := d.DeliveryRefusal(err); r != nil {
-			return before, r
-		}
-		return before, d.Uncertain(err)
-	}
-	d.TypeInput(pane, cmd)
 	last := before
 	var lastErr error
 	for range 15 {
 		if ctx.Err() != nil {
 			return last, ctx.Err()
 		}
-		if !d.Sleep(ctx) {
+		if !sleep(ctx, interval) {
 			return last, ctx.Err()
 		}
-		s, err := d.ReadPane(ctx, pane, "visible", 60)
+		s, err := term.Read(ctx, pane, "visible", 60)
 		if err != nil {
 			if ctx.Err() != nil {
 				return last, ctx.Err()
@@ -367,7 +424,7 @@ func SwitchOrchRunCommand(d SwitchOrchDeps, ctx context.Context, pane, cmd, befo
 		}
 		last = s
 		if PickerOpen(s) {
-			_ = d.SendKeys(ctx, pane, "escape")
+			_ = term.Keys(ctx, pane, "escape")
 			return s, fmt.Errorf("Antigravity CLI opened an interactive picker instead of applying %q; cancelled", cmd)
 		}
 		err = check(ScreenDelta(before, s))
@@ -386,154 +443,41 @@ func SwitchOrchRunCommand(d SwitchOrchDeps, ctx context.Context, pane, cmd, befo
 	return last, check(ScreenDelta(before, last))
 }
 
-// SwitchOrchPanePermissionMode reads the cycle-mode hint from the composer
-// box unless a start notice or chooser screen is showing.
-func SwitchOrchPanePermissionMode(text string, startNotice func(string) bool) string {
-	if startNotice(text) || screen.Choosing(text) {
+func sleep(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		d = 200 * time.Millisecond
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// PaneModeHint reads the cycle-mode hint from the composer box unless a start
+// notice or chooser screen is showing.
+func PaneModeHint(text string) string {
+	if panebind.StartNotice(text) || screen.Choosing(text) {
 		return ""
 	}
 	return PanePermissionMode(text)
 }
 
-// SwitchOrchPermissionModeState returns the live mode override or the
-// persisted state mode.
-func SwitchOrchPermissionModeState(d SwitchOrchDeps, id string) string {
-	stMode := d.StateAppMode(id)
-	m, _ := d.Mode(id)
-	return firstNonEmpty(m.Mode, stMode)
-}
-
-// SwitchOrchSetPaneModes switches model, effort or permission mode on a live
-// terminal agy session.
-func SwitchOrchSetPaneModes(d SwitchOrchDeps, ctx context.Context, id, model, mode, effort string) error {
-	model = strings.TrimSpace(model)
-	mode = strings.TrimSpace(mode)
-	effort = strings.TrimSpace(effort)
-
-	if mode != "" && (mode != proto.ModeDefault && mode != proto.ModePlan || SwitchOrchPermissionModeState(d, id) == proto.ModeBypass) {
-		return d.ModesUnsupported()
-	}
-	if model == "" && effort == "" && mode == "" {
-		return nil
-	}
-
-	var modelCmd, effortCmd string
-	var err error
-	if model != "" {
-		if modelCmd, err = ModelCommand(model); err != nil {
-			return err
-		}
-	}
-	if effort != "" {
-		if effortCmd, err = EffortCommand(effort); err != nil {
-			return err
-		}
-	}
-	if err := d.SwitchingRefusal(id); err != nil {
-		return err
-	}
-
-	defer d.TakeWrites(id)()
-
-	live, ok := d.Agent(id)
-	if !ok || live.Agent != d.AgyAgent || live.PaneID == "" || live.AgentStatus == proto.StatusOffline || live.AgentStatus == proto.StatusInterrupted {
-		return d.NoPaneForModes(id)
-	}
-	if live.AgentStatus == proto.StatusWorking || live.AgentStatus == proto.StatusBlocked || d.WorkSentRecent(live.PaneID, time.Now()) {
-		return d.BusyRefusal()
-	}
-	if err := d.CheckPane(ctx, live.PaneID, d.AgyAgent, ""); err != nil {
-		return err
-	}
-	before, err := d.ReadPane(ctx, live.PaneID, "visible", 60)
-	if err != nil {
-		return d.UnreadBoxRefusal()
-	}
-	if HasDraft(before) && SwitchOrchPanePermissionMode(before, d.StartNotice) == "" {
-		return d.DraftRefusal()
-	}
-
-	stLauncher, stModel := d.StateLauncherModel(id)
-	fromTranscript := SwitchOrchTranscriptModel(d, id, live.PaneID)
-	curModel := firstNonEmpty(d.ShownModel(id, fromTranscript), stModel)
-	targetModel := firstNonEmpty(model, curModel)
-
-	if effort != "" && targetModel != "" {
-		if entry, found := SwitchOrchCatalogFor(d, stLauncher, targetModel); found {
-			if len(entry.Efforts) == 0 {
-				return fmt.Errorf("Antigravity model %q does not support reasoning effort", targetModel)
-			}
-			if !slices.Contains(entry.Efforts, effort) {
-				return fmt.Errorf("Antigravity model %q does not support effort %q (available: %s)", targetModel, effort, strings.Join(entry.Efforts, ", "))
-			}
-		}
-	}
-
-	screenNow := before
-	if model != "" {
-		screenNow, err = SwitchOrchRunCommand(d, ctx, live.PaneID, modelCmd, screenNow, func(delta string) error {
-			return ModelOutcome(delta, model)
-		})
-		if err != nil {
-			return err
-		}
-		reconciledEffort := SwitchOrchReconcileEffort(d, id, stLauncher, model)
-		d.NoteSwitch(id, model, fromTranscript, model, reconciledEffort, true)
-		if effort != "" && ModelEffort(model) == effort {
-			effort = ""
-		}
-	}
-
-	if effort != "" {
-		if _, err := SwitchOrchRunCommand(d, ctx, live.PaneID, effortCmd, screenNow, func(delta string) error {
-			return EffortOutcome(delta, effort)
-		}); err != nil {
-			if model != "" {
-				d.NotifySessions()
-			}
-			return err
-		}
-		active := firstNonEmpty(model, curModel)
-		nextModel, effortModel := "", active
-		if active != "" {
-			if variant, _ := d.RuntimeModelEffort(stLauncher, active, effort); variant != active {
-				nextModel = variant
-				effortModel = variant
-			}
-		}
-		d.NoteSwitch(id, nextModel, fromTranscript, effortModel, effort, true)
-	}
-
-	defer d.NotifySessions()
-	if mode != "" {
-		if err := SwitchOrchSetPermissionMode(d, ctx, live.PaneID, mode); err != nil {
-			return err
-		}
-		d.NoteModes(id, mode, "")
-	}
-	return nil
-}
-
-const (
-	// switchOrchModeKeys is how many shift+tab presses one change of mode takes at most.
-	switchOrchModeKeys = 5
-	// switchOrchModeUnseen is how many looks one change of mode spends on a prompt line its last key has not
-	// changed yet: 16 s at the node's 200 ms, as long as Claude Code's terminal gets (modelpool's tuiModeUnseen).
-	switchOrchModeUnseen = 80
-)
-
-// SwitchOrchSetPermissionMode cycles the composer's permission mode until the
-// screen shows the wanted mode or the keys run out. A key goes in only once the
-// effect of the one before it was seen: a screen that did not change is no
-// reason to press again.
-func SwitchOrchSetPermissionMode(d SwitchOrchDeps, ctx context.Context, pane, want string) error {
+// SetPermissionMode cycles the composer's permission mode until the screen
+// shows the wanted mode or the keys run out. A key goes in only once the effect
+// of the one before it was seen: a screen that did not change is no reason to
+// press again.
+func SetPermissionMode(ctx context.Context, term Terminal, pane, want string, interval time.Duration) error {
 	before, unseen := "", switchOrchModeUnseen
 	for keys := 0; ; {
-		text, err := d.ReadPane(ctx, pane, "visible", 60)
+		text, err := term.Read(ctx, pane, "visible", 60)
 		if err != nil {
 			return err
 		}
-		current := SwitchOrchPanePermissionMode(text, d.StartNotice)
+		current := PaneModeHint(text)
 		if current == want {
 			return nil
 		}
@@ -545,7 +489,7 @@ func SwitchOrchSetPermissionMode(d SwitchOrchDeps, ctx context.Context, pane, wa
 			if keys == switchOrchModeKeys {
 				break
 			}
-			if err := d.SendKeys(ctx, pane, "shift+tab"); err != nil {
+			if err := term.Keys(ctx, pane, "shift+tab"); err != nil {
 				return err
 			}
 			before = prompt
@@ -553,24 +497,24 @@ func SwitchOrchSetPermissionMode(d SwitchOrchDeps, ctx context.Context, pane, wa
 		} else if unseen--; unseen < 0 {
 			break
 		}
-		if !d.Sleep(ctx) {
+		if !sleep(ctx, interval) {
 			return ctx.Err()
 		}
 	}
 	return NewSwitchUnconfirmed("permission mode", want)
 }
 
-// SwitchOrchReconcileEffort computes the effective effort after switching to
-// model: a suffixed variant selects its own tier; an unsuffixed model keeps
-// the previous effort only if supported.
-func SwitchOrchReconcileEffort(d SwitchOrchDeps, id, launcher, model string) string {
+// ReconcileEffort computes the effective effort after switching to model: a
+// suffixed variant selects its own tier; an unsuffixed model keeps the previous
+// effort only if supported.
+func ReconcileEffort(rows CatalogRows, model, prevEffort string) string {
 	if proto.IsOrchestratorModelID(model) {
 		return ""
 	}
 	if e := ModelEffort(model); e != "" {
 		return e
 	}
-	entry, found := SwitchOrchCatalogFor(d, launcher, model)
+	entry, found := CatalogFor(rows, model)
 	if found {
 		if len(entry.Efforts) == 0 {
 			return ""
@@ -579,11 +523,117 @@ func SwitchOrchReconcileEffort(d SwitchOrchDeps, id, launcher, model string) str
 			return entry.DefaultEffort
 		}
 	}
-	prev := d.PrevEffort(id)
-	if prev != "" && (!found || slices.Contains(entry.Efforts, prev)) {
-		return prev
+	if prevEffort != "" && (!found || slices.Contains(entry.Efforts, prevEffort)) {
+		return prevEffort
 	}
 	return ""
+}
+
+// HasLivePane reports whether any non-terminal agy agent row exists.
+func HasLivePane(agents []host.Agent, agentID string) bool {
+	for _, a := range agents {
+		if a.Agent == agentID && a.PaneID != "" && a.AgentStatus != proto.StatusOffline && a.AgentStatus != proto.StatusInterrupted {
+			return true
+		}
+	}
+	return false
+}
+
+// TranscriptModel resolves the model agy is writing: a runtime row for the
+// conversation, else the parsed transcript metadata.
+func TranscriptModel(runtimeModel string, hasRuntime bool, transcriptModel string) string {
+	if hasRuntime && runtimeModel != "" {
+		return runtimeModel
+	}
+	return transcriptModel
+}
+
+// NoteSwitch records a model/effort switch in the mode record.
+func SwitchOrchNoteSwitch(m *SwitchOrchMode, model, from, effortModel, effort string, setEffort bool, now time.Time, ttl time.Duration) {
+	if model != "" {
+		m.Model = &SwitchOrchPendingModel{Model: model, From: from, At: now}
+		m.ClearAwaited = true
+	} else if m.Model != nil && (m.Model.From != from || time.Since(m.Model.At) > ttl) {
+		m.Model = nil
+	}
+	if setEffort {
+		if effort == "" {
+			m.Effort, m.EffortAt, m.EffortModel = "", time.Time{}, ""
+		} else {
+			m.Effort, m.EffortAt, m.EffortModel = effort, now, strings.TrimSpace(proto.TrimModelWindow(effortModel))
+		}
+	}
+}
+
+// ShownEffort reports the live effort override still valid for the active
+// model and transcript.
+func SwitchOrchShownEffort(m SwitchOrchMode, activeModel, fromTranscript string, ttl time.Duration) string {
+	if m.Effort == "" || time.Since(m.EffortAt) > ttl {
+		return ""
+	}
+	if m.EffortModel != "" {
+		if activeModel == "" || SameModel(activeModel, m.EffortModel) {
+			return m.Effort
+		}
+		return ""
+	}
+	if m.Model == nil || fromTranscript == m.Model.From || SameModel(fromTranscript, m.Model.Model) {
+		return m.Effort
+	}
+	return ""
+}
+
+// PaneControls populates live model, effort and permission controls on a
+// terminal agy row.
+func PaneControls(s *proto.Session, f PaneControlFacts) {
+	if s == nil {
+		return
+	}
+	fromTranscript := s.Model
+	s.Model = f.ShownModel
+	stModel := f.StateModel
+	activeModel := firstNonEmpty(s.Model, stModel)
+	s.PermissionMode = firstNonEmpty(f.Mode.Mode, s.PermissionMode)
+	// terminalModesRow pre-populates s.Effort using Claude's unconditional mode rule; recompute it for agy panes
+	// so expired overrides and TUI model switches cannot leak stale effort values.
+	s.Effort = ""
+	if f.HasMode {
+		s.Effort = SwitchOrchShownEffort(f.Mode, activeModel, fromTranscript, f.PendingTTL)
+	}
+	if s.Effort == "" {
+		if e := ModelEffort(activeModel); e != "" {
+			s.Effort = e
+		}
+	}
+
+	if s.Capabilities == nil || !s.Capabilities.Send {
+		return
+	}
+	s.Capabilities.Model = proto.Bool(true)
+	s.Capabilities.Modes = proto.CanModes(s.PermissionMode != proto.ModeBypass)
+	s.Capabilities.PermissionModes = 0
+	if *s.Capabilities.Modes {
+		s.Capabilities.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
+	}
+
+	if entry, ok := CatalogFor(f.Catalog, activeModel); ok && len(entry.Efforts) > 0 {
+		s.Efforts = entry.Efforts
+		if s.Effort == "" && entry.DefaultEffort != "" {
+			s.Effort = entry.DefaultEffort
+		}
+	}
+}
+
+// PaneControlFacts are the values PaneControls reads.
+type PaneControlFacts = paneControlFactsDTO
+
+type paneControlFactsDTO struct {
+	ShownModel string
+	StateModel string
+	Mode       SwitchOrchMode
+	HasMode    bool
+	PendingTTL time.Duration
+	Catalog    CatalogRows
 }
 
 func firstNonEmpty(a, b string) string {

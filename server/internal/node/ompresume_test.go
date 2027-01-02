@@ -169,7 +169,7 @@ func TestOmpAnExtensionsResumeReadsTheSessionFile(t *testing.T) {
 	n, f, _, cwd, _ := stoppedOmpForStart(t, id)
 	charts := mkdir(t, filepath.Join(identity.HealthDir(n.home), "charts"))
 	writeOmpSession(t, ompSessionsDir(n.home), "-health-charts", inSpace, "charts", charts, time.Now())
-	d := n.omps()
+	d := &n.ompDisk
 	d.Lock()
 	d.At = time.Time{} // scan again: the file above is newer than the last scan
 	d.Unlock()
@@ -394,7 +394,7 @@ func TestOmpHerdrResumeReport(t *testing.T) {
 	if argv, ok := n.agentResumeArgv(unknown, unknown.ID); ok {
 		t.Fatalf("without a known file herdr was given %q", argv)
 	}
-	n.ompFiles = map[string]string{id: file}
+	n.ompLocal.RecordFile(id, file)
 	argv, ok := n.agentResumeArgv(spec, id)
 	if !ok || argv[0] != "eval" || !strings.Contains(argv[1], "omp --resume "+file) {
 		t.Fatalf("resume_argv %q %v", argv, ok)

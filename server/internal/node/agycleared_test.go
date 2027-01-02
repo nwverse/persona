@@ -411,9 +411,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		seedAgyCleared(n, agyTestPane, agyTestID)
 
 		n.rememberAgyPanes(map[string]string{agyTestRow: agyTestID}, time.Now())
-		n.mu.Lock()
-		shown := n.agyShown[agyTestRow]
-		n.mu.Unlock()
+		shown, _ := n.agyLocal.Shown(agyTestRow)
 		if shown.Conversation() != "" {
 			t.Fatalf("rememberAgyPanes resurrected cleared agyShown = %q, want empty", shown.Conversation())
 		}
@@ -480,20 +478,36 @@ func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
 	a := host.Agent{Agent: agyAgent, PaneID: agyTestPane, AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: agyTestID}}
 	seedLiveAgent(n, agyTestRow, a)
 	seedHostAnswer(n, host.Herdr, 1, []host.Agent{a}, nil)
-	deps := n.paneFSMDeps()
-	look, _, ok := deps.Look(agyTestRow, agyTestPane)
+	look, _, ok := n.panes.LookAgy(agyTestRow, agyTestPane)
 	if !ok {
 		t.Fatal("nothing to look at")
 	}
 	n.mu.Lock() // as restartClearedSession has it
-	done := crossing(func() { deps.Settle(agyTestRow, agyTestPane, look, panes.NewAgyBinding(agyTestID, true, look.Pair())) })
+	done := crossing(func() {
+		n.settleAgy(agyTestRow, agyTestPane, look, panes.NewAgyBinding(agyTestID, true, look.Pair()))
+	})
 	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), agyTestPane, agyTestRow, agyTestID)
-	delete(n.agyShown, agyTestRow)
+	n.agyLocal.DeleteShown(agyTestRow)
 	n.mu.Unlock()
 	<-done
 	deleteLiveAgent(n, agyTestRow)
 	if to := n.ResolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
 		t.Fatalf("the cleared row reaches %s, bound to %q", to, n.panes.View().AgyBound(agyTestPane).Conversation())
+	}
+}
+
+// A list pass that comes as its pane is cleared does not bring the alias back: what it remembers and what is cleared are
+// read together.
+func TestAgyClearHoldsOffAListPassUnderWay(t *testing.T) {
+	n := &Node{state: newRecords()}
+	n.mu.Lock() // as a clear has it
+	done := crossing(func() { n.rememberAgyPanes(map[string]string{agyTestRow: agyTestID}, time.Now()) })
+	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), agyTestPane, agyTestRow, agyTestID)
+	n.agyLocal.DeleteShown(agyTestRow)
+	n.mu.Unlock()
+	<-done
+	if shown, ok := n.agyLocal.Shown(agyTestRow); ok {
+		t.Fatalf("the cleared row is remembered with %q", shown.Conversation())
 	}
 }
 

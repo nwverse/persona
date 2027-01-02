@@ -45,29 +45,6 @@ func ResolveCompactionRoot(dir, conversation string, knownRoot func(string) stri
 	return ""
 }
 
-// ObserveCompaction initializes or advances the compaction cursor for id under
-// mu and reports whether an unanticipated native compaction requires recovery.
-func ObserveCompaction(mu *sync.Mutex, cursors *map[string]*CompactionCursor, id string, startedNew, readable bool, checkpoints []agytranscript.AgyCheckpoint, lastInput string) (*CompactionCursor, bool) {
-	if mu == nil || cursors == nil {
-		return nil, false
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	cursor := (*cursors)[id]
-	known := cursor != nil
-	if !known && (readable || startedNew) {
-		cursor = NewCompactionCursor(len(checkpoints))
-		if *cursors == nil {
-			*cursors = make(map[string]*CompactionCursor)
-		}
-		(*cursors)[id] = cursor
-	}
-	if !readable {
-		return cursor, false
-	}
-	return cursor, cursor.Observe(checkpoints, lastInput, known)
-}
-
 // CompactionSessionEligible reports whether a session should participate in
 // native AGY compaction recovery.
 func CompactionSessionEligible(remoteAgent, assistant, runtimeAssistant, taskExecution, isMain bool) bool {

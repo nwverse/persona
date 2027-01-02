@@ -4,14 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -155,44 +151,9 @@ func PrefixForRoot(def, rootDir, defaultRuntimeID string, visitRuntimes func(yie
 	return prefix
 }
 
-// KnownConversationRoot checks extra[start:] under mu for the first root holding conversation.
-func KnownConversationRoot(mu *sync.Mutex, extra *[]string, conversation string, start int) (string, int) {
-	if mu == nil || extra == nil {
-		return "", 0
-	}
-	if start < 0 {
-		start = 0
-	}
-	mu.Lock()
-	total := len(*extra)
-	var roots []string
-	if total > start {
-		roots = slices.Clone((*extra)[start:])
-	}
-	mu.Unlock()
-	for _, root := range roots {
-		if HasConversation(root, conversation) {
-			return root, total
-		}
-	}
-	return "", total
-}
-
-// RememberRoot records dir in extra under mu if it is a clean non-default root with a brain directory.
-func RememberRoot(mu *sync.Mutex, extra *[]string, def, dir string) {
-	dir = CleanDataDir(dir)
-	if dir == "" || dir == filepath.Clean(def) || !HasBrainDir(dir) {
-		return
-	}
-	mu.Lock()
-	if !slices.Contains(*extra, dir) {
-		*extra = append(*extra, dir)
-	}
-	mu.Unlock()
-}
-
 // ValidTranscriptPath reports whether path is empty or lies under def or any discovered extra root.
-func ValidTranscriptPath(def, path string, mu *sync.Mutex, extra *[]string, scan func(), pathUnder func(root, p string) bool) bool {
+// extra returns a locked snapshot of the currently known extra roots.
+func ValidTranscriptPath(def, path string, extra func() []string, scan func(), pathUnder func(root, p string) bool) bool {
 	if path == "" {
 		return true
 	}
@@ -202,12 +163,10 @@ func ValidTranscriptPath(def, path string, mu *sync.Mutex, extra *[]string, scan
 	if pathUnder(def, path) {
 		return true
 	}
-	if mu == nil || extra == nil {
+	if extra == nil {
 		return false
 	}
-	mu.Lock()
-	known := slices.Clone(*extra)
-	mu.Unlock()
+	known := extra()
 	for _, root := range known {
 		if pathUnder(root, path) {
 			return true
@@ -216,12 +175,11 @@ func ValidTranscriptPath(def, path string, mu *sync.Mutex, extra *[]string, scan
 	if scan != nil {
 		scan()
 	}
-	mu.Lock()
+	current := extra()
 	var added []string
-	if len(*extra) > len(known) {
-		added = slices.Clone((*extra)[len(known):])
+	if len(current) > len(known) {
+		added = current[len(known):]
 	}
-	mu.Unlock()
 	for _, root := range added {
 		if pathUnder(root, path) {
 			return true
@@ -251,129 +209,6 @@ func WalkProcRoots(ctx context.Context, roots []int, children map[int][]int, max
 		}
 	}
 	return out
-}
-
-// ScanGate throttles and coalesces multi-account data-directory scans across panes and runtime PIDs.
-// Callers pass their own lock and extra slice so existing direct field invariants remain intact.
-type ScanGate struct {
-	scanned  map[string]time.Time
-	scanning map[string]chan struct{}
-}
-
-// RecordScanLocked updates the 64-entry throttled scan map under mu.
-func (g *ScanGate) recordScanLocked(key string, at time.Time, rescan time.Duration) {
-	if g.scanned == nil {
-		g.scanned = map[string]time.Time{}
-	} else if len(g.scanned) >= 64 {
-		maps.DeleteFunc(g.scanned, func(_ string, t time.Time) bool {
-			elapsed := at.Sub(t)
-			return elapsed < 0 || elapsed >= rescan
-		})
-		if len(g.scanned) >= 64 {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, t := range g.scanned {
-				if oldestKey == "" || t.Before(oldestAt) || (t.Equal(oldestAt) && k < oldestKey) {
-					oldestKey, oldestAt = k, t
-				}
-			}
-			delete(g.scanned, oldestKey)
-		}
-	}
-	g.scanned[key] = at
-}
-
-// ScanPID probes pid's process environment at most once per rescan interval and remembers any valid root.
-func (g *ScanGate) ScanPID(mu *sync.Mutex, extra *[]string, def string, pid int, now func() time.Time, rescan time.Duration, rootOfPID func(int) string) {
-	if pid <= 0 {
-		return
-	}
-	key := fmt.Sprintf("runtime-pid:%d", pid)
-	at := now()
-	mu.Lock()
-	if last, seen := g.scanned[key]; seen {
-		if elapsed := at.Sub(last); elapsed >= 0 && elapsed < rescan {
-			mu.Unlock()
-			return
-		}
-	}
-	g.recordScanLocked(key, at, rescan)
-	mu.Unlock()
-	if root := CleanDataDir(rootOfPID(pid)); root != "" && root != filepath.Clean(def) && HasBrainDir(root) {
-		mu.Lock()
-		if !slices.Contains(*extra, root) {
-			*extra = append(*extra, root)
-		}
-		mu.Unlock()
-	}
-}
-
-// ScanPane coalesces concurrent scans for pane and throttles rescans to once per rescan duration.
-func (g *ScanGate) ScanPane(
-	ctx context.Context,
-	mu *sync.Mutex,
-	extra *[]string,
-	def, pane string,
-	now func() time.Time,
-	rescan time.Duration,
-	readPane func(context.Context, string) []string,
-) bool {
-	if pane == "" || ctx.Err() != nil {
-		return false
-	}
-	at := now()
-	mu.Lock()
-	if inFlight, ok := g.scanning[pane]; ok {
-		mu.Unlock()
-		select {
-		case <-inFlight:
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
-	if last, ok := g.scanned[pane]; ok {
-		if elapsed := at.Sub(last); elapsed >= 0 && elapsed < rescan {
-			mu.Unlock()
-			return false
-		}
-	}
-	if g.scanning == nil {
-		g.scanning = map[string]chan struct{}{}
-	}
-	done := make(chan struct{})
-	g.scanning[pane] = done
-	known := slices.Clone(*extra)
-	mu.Unlock()
-
-	var found []string
-	completed := false
-	defer func() {
-		end := now()
-		mu.Lock()
-		for _, root := range found {
-			if !slices.Contains(*extra, root) {
-				*extra = append(*extra, root)
-			}
-		}
-		if completed {
-			g.recordScanLocked(pane, end, rescan)
-		}
-		delete(g.scanning, pane)
-		mu.Unlock()
-		close(done)
-	}()
-
-	def = filepath.Clean(def)
-	for _, root := range readPane(ctx, pane) {
-		root = CleanDataDir(root)
-		if root == "" || root == def || slices.Contains(known, root) || slices.Contains(found, root) || !HasBrainDir(root) {
-			continue
-		}
-		found = append(found, root)
-	}
-	completed = ctx.Err() == nil
-	return len(found) > 0
 }
 
 // ParseRPCQuery validates raw JSON parameters for the session.swarm node RPC.

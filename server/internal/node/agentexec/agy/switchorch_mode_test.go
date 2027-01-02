@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,22 +20,19 @@ type lateTerminal struct {
 	keys  int
 }
 
-func (m *lateTerminal) deps() SwitchOrchDeps {
+func (m *lateTerminal) Prompt(context.Context, string, string) error { return nil }
+
+func (m *lateTerminal) Keys(context.Context, string, string) error {
+	m.keys++
+	m.mode = (m.mode + 1) % len(m.cycle)
+	return nil
+}
+
+func (m *lateTerminal) Read(context.Context, string, string, int) (string, error) {
 	rule := strings.Repeat("─", 40)
-	return SwitchOrchDeps{
-		StartNotice: func(string) bool { return false },
-		Sleep:       func(ctx context.Context) bool { return ctx.Err() == nil },
-		SendKeys: func(context.Context, string, string) error {
-			m.keys++
-			m.mode = (m.mode + 1) % len(m.cycle)
-			return nil
-		},
-		ReadPane: func(context.Context, string, string, int) (string, error) {
-			m.shown = append(m.shown, m.mode)
-			seen := m.shown[max(0, len(m.shown)-1-m.late)]
-			return rule + "\n" + m.cycle[seen] + "\n" + rule + "\n", nil
-		},
-	}
+	m.shown = append(m.shown, m.mode)
+	seen := m.shown[max(0, len(m.shown)-1-m.late)]
+	return rule + "\n" + m.cycle[seen] + "\n" + rule + "\n", nil
 }
 
 func modeCycle() []string {
@@ -50,7 +48,7 @@ func TestSetPermissionModeWaitsForTheScreen(t *testing.T) {
 				t.Run(fmt.Sprintf("%d looks late, %d to %s", late, from, want), func(t *testing.T) {
 					m := &lateTerminal{cycle: modeCycle(), late: late, mode: from}
 					keys := (target - from + len(m.cycle)) % len(m.cycle)
-					err := SwitchOrchSetPermissionMode(m.deps(), t.Context(), "p", want)
+					err := SetPermissionMode(t.Context(), m, "p", want, time.Nanosecond)
 					if err != nil || m.mode != target || m.keys != keys {
 						t.Fatalf("err = %v, terminal at %q after %d keys, want %q after %d", err, m.cycle[m.mode], m.keys, m.cycle[target], keys)
 					}
@@ -70,7 +68,7 @@ func TestSetPermissionModeGivesUp(t *testing.T) {
 		"no such mode":               {lateTerminal{cycle: append(modeCycle()[:1:1], modeCycle()[2:]...)}, 5},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := SwitchOrchSetPermissionMode(tc.m.deps(), t.Context(), "p", proto.ModePlan)
+			err := SetPermissionMode(t.Context(), &tc.m, "p", proto.ModePlan, time.Nanosecond)
 			if !IsSwitchUnconfirmed(err) || tc.m.keys != tc.keys {
 				t.Fatalf("err = %v after %d keys, want unconfirmed after %d", err, tc.m.keys, tc.keys)
 			}

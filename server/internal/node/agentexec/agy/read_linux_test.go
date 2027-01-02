@@ -1,6 +1,6 @@
-//go:build linux && (!node_shard || node_agy)
+//go:build linux
 
-package node
+package agy
 
 import (
 	"fmt"
@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 	"golang.org/x/sys/unix"
 )
 
 // Measure reads on this thread so background node goroutines cannot charge
 // this fixture for their I/O. Linux counts cached reads as well as disk reads.
-func agyTestRchar(t *testing.T) int64 {
+func threadReadBytes(t *testing.T) int64 {
 	t.Helper()
 	data, err := os.ReadFile(fmt.Sprintf("/proc/self/task/%d/io", unix.Gettid()))
 	if err != nil {
@@ -30,10 +32,10 @@ func agyTestRchar(t *testing.T) int64 {
 }
 
 func TestAgyReadBytesForUnchangedAndAppendedExport(t *testing.T) {
-	n := &Node{}
+	l := &Local{}
 	dir := t.TempDir()
-	large := agyParseLine(0, "PLANNER_RESPONSE", "DONE", "2026-01-01T00:00:00Z", strings.Repeat("x", 8<<20))
-	file := agyTestFile(t, dir, agyTestID, large)
+	large := exportLine(0, "PLANNER_RESPONSE", "DONE", "2026-01-01T00:00:00Z", strings.Repeat("x", 8<<20))
+	file := writeExport(t, dir, metaTestID, large)
 	old := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(file, old, old); err != nil {
 		t.Fatal(err)
@@ -42,28 +44,28 @@ func TestAgyReadBytesForUnchangedAndAppendedExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the transcript metadata to settle", func() bool {
-		return time.Since(info.ModTime()) > time.Second && time.Since(fileChangeTime(info)) > time.Second
+	waitUntil(t, "the transcript metadata to settle", func() bool {
+		return time.Since(info.ModTime()) > time.Second && time.Since(diskindex.FileChangeTime(info)) > time.Second
 	})
-	first := agyReadNow(t, n, dir)
+	first := readNow(t, l, dir)
 	if len(first.Items()) != 1 {
 		t.Fatalf("warm-up returned %d items", len(first.Items()))
 	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	before := agyTestRchar(t)
+	before := threadReadBytes(t)
 	for range 3 {
-		if h := agyReadNow(t, n, dir); h.Seq() != 1 || h.Token() != first.Token() {
+		if h := readNow(t, l, dir); h.Seq() != 1 || h.Token() != first.Token() {
 			t.Fatalf("unchanged export returned seq %d and history %q", h.Seq(), h.Token())
 		}
 	}
-	steady := agyTestRchar(t) - before
+	steady := threadReadBytes(t) - before
 
-	agyTestAppend(t, file, agyParseLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "next"))
-	before = agyTestRchar(t)
-	h := agyReadNow(t, n, dir)
-	incremental := agyTestRchar(t) - before
+	appendTestFile(t, file, exportLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "next"))
+	before = threadReadBytes(t)
+	h := readNow(t, l, dir)
+	incremental := threadReadBytes(t) - before
 	if len(h.Items()) != 2 || h.Items()[1].Text != "next" || h.Token() != first.Token() {
 		t.Fatalf("append returned %d items and history %q", len(h.Items()), h.Token())
 	}
@@ -74,30 +76,30 @@ func TestAgyReadBytesForUnchangedAndAppendedExport(t *testing.T) {
 }
 
 func TestAgyReadDetectsSameSizeRewriteWithRestoredMtime(t *testing.T) {
-	n := &Node{}
+	l := &Local{}
 	dir := t.TempDir()
-	file := agyTestFile(t, dir, agyTestID, agyParseLine(0, "USER_INPUT", "DONE", "2026-01-01T00:00:00Z", "first"))
+	file := writeExport(t, dir, metaTestID, exportLine(0, "USER_INPUT", "DONE", "2026-01-01T00:00:00Z", "first"))
 	old := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(file, old, old); err != nil {
 		t.Fatal(err)
 	}
-	root, err := agyBrain(dir, agyTestID)
+	root, err := agytranscript.Brain(dir, metaTestID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	key := filepath.Join(dir, agyTestID)
-	initial, previous, err := n.agyRead(root, key, agyTestID, nil)
+	key := filepath.Join(dir, metaTestID)
+	initial, previous, err := l.Read(nil, root, key, metaTestID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte(agyParseLine(0, "USER_INPUT", "DONE", "2026-01-01T00:00:00Z", "other")), 0o600); err != nil {
+	if err := os.WriteFile(file, []byte(exportLine(0, "USER_INPUT", "DONE", "2026-01-01T00:00:00Z", "other")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(file, old, old); err != nil {
 		t.Fatal(err)
 	}
-	rewritten, _, err := n.agyRead(root, key, agyTestID, previous)
+	rewritten, _, err := l.Read(nil, root, key, metaTestID, previous)
 	if err != nil || rewritten.Token() == initial.Token() || len(rewritten.Items()) != 1 || rewritten.Items()[0].Text != "other" {
 		t.Fatalf("watch reused overwritten export: history %q, %d items, error %v", rewritten.Token(), len(rewritten.Items()), err)
 	}
@@ -107,15 +109,15 @@ func TestAgyReadVerifiesPrefixWhenGrowthStops(t *testing.T) {
 	const contentSize = 32 << 10
 	const firstTime = "2026-01-01T00:00:00Z"
 	original := strings.Repeat("x", contentSize)
-	line := agyParseLine(0, "PLANNER_RESPONSE", "DONE", firstTime, original)
-	n := &Node{}
+	line := exportLine(0, "PLANNER_RESPONSE", "DONE", firstTime, original)
+	l := &Local{}
 	dir := t.TempDir()
-	file := agyTestFile(t, dir, agyTestID, line)
+	file := writeExport(t, dir, metaTestID, line)
 	past := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(file, past, past); err != nil {
 		t.Fatal(err)
 	}
-	before := agyReadNow(t, n, dir)
+	before := readNow(t, l, dir)
 	f, err := os.OpenFile(file, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -128,12 +130,12 @@ func TestAgyReadVerifiesPrefixWhenGrowthStops(t *testing.T) {
 	if writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	agyTestAppend(t, file, agyParseLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "next"))
-	firstGrowthRead := agyReadNow(t, n, dir)
+	appendTestFile(t, file, exportLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "next"))
+	firstGrowthRead := readNow(t, l, dir)
 	if len(firstGrowthRead.Items()) != 2 {
 		t.Fatalf("growth returned %d items, want two", len(firstGrowthRead.Items()))
 	}
-	confirmed := agyReadNow(t, n, dir)
+	confirmed := readNow(t, l, dir)
 	if len(confirmed.Items()) != 2 || confirmed.Items()[0].Text[changed] != 'y' || confirmed.Token() == before.Token() {
 		t.Fatal("the next read did not verify the prefix and update its generation")
 	}
@@ -144,12 +146,12 @@ func TestAgyReadVerifiesPrefixDuringContinuousGrowth(t *testing.T) {
 	const contentSize = 32 << 10
 	const firstTime = "2026-01-01T00:00:00Z"
 	original := strings.Repeat("x", contentSize)
-	line := agyParseLine(0, "PLANNER_RESPONSE", "DONE", firstTime, original)
-	n := &Node{}
+	line := exportLine(0, "PLANNER_RESPONSE", "DONE", firstTime, original)
+	l := &Local{}
 	dir := t.TempDir()
-	file := agyTestFile(t, dir, agyTestID, line)
-	baseline := agyReadNow(t, n, dir)
-	key := filepath.Join(dir, agyTestID)
+	file := writeExport(t, dir, metaTestID, line)
+	baseline := readNow(t, l, dir)
+	key := filepath.Join(dir, metaTestID)
 	f, err := os.OpenFile(file, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -162,24 +164,22 @@ func TestAgyReadVerifiesPrefixDuringContinuousGrowth(t *testing.T) {
 	if writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	agyTestAppend(t, file, agyParseLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "first append"))
-	appended := agyReadNow(t, n, dir)
+	appendTestFile(t, file, exportLine(1, "USER_INPUT", "DONE", "2026-01-01T00:00:01Z", "first append"))
+	appended := readNow(t, l, dir)
 	if len(appended.Items()) != 2 || appended.Items()[1].Text != "first append" {
 		t.Fatal("the first appended record was not visible")
 	}
 	// Keep growing the same inode, with unchanged head and tail evidence.
 	// Advance the elapsed time since the full verification without sleeping.
-	n.mu.Lock()
-	cached, ok := n.agySnapshots.peek(key)
+	cached, ok := l.snapshotPeek(key)
 	if ok {
-		cached.primary.SetVerifiedAt(time.Now().Add(-agyAppendVerifyInterval))
+		cached.Primary.SetVerifiedAt(time.Now().Add(-agytranscript.AppendVerifyInterval))
 	}
-	n.mu.Unlock()
 	if !ok {
 		t.Fatal("expected the growing transcript in the snapshot cache")
 	}
-	agyTestAppend(t, file, agyParseLine(2, "USER_INPUT", "DONE", "2026-01-01T00:00:02Z", "second append"))
-	confirmed := agyReadNow(t, n, dir)
+	appendTestFile(t, file, exportLine(2, "USER_INPUT", "DONE", "2026-01-01T00:00:02Z", "second append"))
+	confirmed := readNow(t, l, dir)
 	if len(confirmed.Items()) != 3 || confirmed.Items()[0].Text[changed] != 'y' || confirmed.Token() == baseline.Token() {
 		t.Fatal("continuous growth past the verification interval did not refresh the overwritten prefix")
 	}

@@ -3,12 +3,9 @@ package panebind
 import (
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,8 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const agyMinCatalogWindow = 1024
 
 // StandInTitle is the title the companion gives a conversation agy has not titled and that has no folder.
 const StandInTitle = "Antigravity"
@@ -188,176 +183,6 @@ func ParseAgyScreenErrorPlain(plain, conversation string, inputSeq, maxGap, maxW
 	return 0, "", false
 }
 
-// ParseAgyModelWindow parses an optional context window token count from `agy models`.
-func ParseAgyModelWindow(raw string) int {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	lower := strings.ToLower(s)
-	for _, prefix := range []string{"context_window=", "context_window:", "context=", "context:", "window=", "window:", "ctx=", "ctx:"} {
-		if after, ok := strings.CutPrefix(lower, prefix); ok {
-			lower = strings.TrimSpace(after)
-			break
-		}
-	}
-	lower = strings.TrimSpace(strings.TrimSuffix(lower, "tokens"))
-	lower = strings.ReplaceAll(strings.ReplaceAll(lower, ",", ""), "_", "")
-	if lower == "" {
-		return 0
-	}
-	mult := 1
-	switch lower[len(lower)-1] {
-	case 'k':
-		mult, lower = 1_000, lower[:len(lower)-1]
-	case 'm':
-		mult, lower = 1_000_000, lower[:len(lower)-1]
-	}
-	if lower == "" {
-		return 0
-	}
-	for _, r := range lower {
-		if r < '0' || r > '9' {
-			return 0
-		}
-	}
-	n, err := strconv.Atoi(lower)
-	if err != nil || n <= 0 || n > math.MaxInt/mult {
-		return 0
-	}
-	if w := n * mult; w >= agyMinCatalogWindow {
-		return w
-	}
-	return 0
-}
-
-// AgyModelCandidates expands models with effort-stripped fallback candidates.
-func AgyModelCandidates(models ...string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m == "" || seen[m] {
-			return
-		}
-		seen[m] = true
-		out = append(out, m)
-	}
-	for _, m := range models {
-		add(m)
-		if stripped, _, ok := proto.SplitModelEffortSuffix(proto.TrimModelWindow(m)); ok {
-			add(stripped)
-		}
-	}
-	return out
-}
-
-// LookupAgyWindowMap resolves model's context window from a discovered window map.
-func LookupAgyWindowMap(windows map[string]int, model string, isBracketed func(string) bool) int {
-	if len(windows) == 0 {
-		return 0
-	}
-	for _, c := range AgyModelCandidates(model) {
-		key := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(c)))
-		if key == "" || (isBracketed != nil && isBracketed(key)) {
-			continue
-		}
-		if w := windows[key]; w > 0 {
-			return w
-		}
-		for i := 0; i < len(key); i++ {
-			if key[i] == '/' && i+1 < len(key) {
-				if w := windows[key[i+1:]]; w > 0 {
-					return w
-				}
-			}
-		}
-	}
-	return 0
-}
-
-// AgyContextWindow resolves the context window for an Antigravity session without fabricating unknown models.
-func AgyContextWindow(model string, recorded, used int, launcherLookup func([]string) int, catalogLookup, builtinLookup func(string) int, fallbackModels ...string) int {
-	if recorded > 0 {
-		return recorded
-	}
-	allModels := make([]string, 0, 1+len(fallbackModels))
-	if strings.TrimSpace(model) != "" {
-		allModels = append(allModels, model)
-	}
-	allModels = append(allModels, fallbackModels...)
-	candidates := AgyModelCandidates(allModels...)
-	if launcherLookup != nil {
-		if w := launcherLookup(candidates); w > 0 {
-			return w
-		}
-	}
-	if catalogLookup != nil {
-		for _, c := range candidates {
-			if w := catalogLookup(c); w > 0 {
-				return w
-			}
-		}
-	}
-	if builtinLookup != nil {
-		for _, m := range allModels {
-			if w := builtinLookup(m); w > 0 {
-				return w
-			}
-		}
-	}
-	return 0
-}
-
-// ProbeAgyMetaFiles stats the data-root chain and transcript sidecars for cache revalidation.
-func ProbeAgyMetaFiles(dir, conversation, preferred, primaryRel, fullRel, noticeFile, steeredFile, retryFile string, ctime func(os.FileInfo) time.Time) (dirs [5]os.FileInfo, path string, file, notices, steered, retries os.FileInfo, missing bool) {
-	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir ||
-		(preferred != primaryRel && preferred != fullRel) {
-		return
-	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() || ctime(info).IsZero() {
-		return
-	}
-	dirs[0] = info
-	parent := dir
-	for i, component := range [...]string{"brain", conversation, ".system_generated", "logs"} {
-		parent = filepath.Join(parent, component)
-		info, err := os.Lstat(parent)
-		if i < 2 && errors.Is(err, os.ErrNotExist) {
-			return [5]os.FileInfo{}, "", nil, nil, nil, nil, true
-		}
-		if err != nil || !info.IsDir() || ctime(info).IsZero() {
-			return [5]os.FileInfo{}, "", nil, nil, nil, nil, false
-		}
-		dirs[i+1] = info
-	}
-	path = preferred
-	info, err = os.Lstat(filepath.Join(parent, filepath.Base(path)))
-	if errors.Is(err, os.ErrNotExist) {
-		if path == fullRel {
-			path = primaryRel
-		} else {
-			path = fullRel
-		}
-		info, err = os.Lstat(filepath.Join(parent, filepath.Base(path)))
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return [5]os.FileInfo{}, "", nil, nil, nil, nil, false
-	}
-	file = info
-	if s, err := os.Lstat(filepath.Join(dir, "brain", conversation, noticeFile)); err == nil && s.Mode().IsRegular() {
-		notices = s
-	}
-	if s, err := os.Lstat(filepath.Join(dir, "brain", conversation, steeredFile)); err == nil && s.Mode().IsRegular() {
-		steered = s
-	}
-	if s, err := os.Lstat(filepath.Join(dir, "brain", conversation, retryFile)); err == nil && s.Mode().IsRegular() {
-		retries = s
-	}
-	return dirs, path, file, notices, steered, retries, false
-}
-
 // AgyResolveNativeTitle loads or reuses a cached AgyTitleBook for path and returns conversation's title.
 func AgyResolveNativeTitle(
 	path, conversation string,
@@ -396,25 +221,6 @@ func AgyResolveNativeTitle(
 	}
 	remember(book)
 	return book.title(conversation)
-}
-
-// AgyFallbackModels collects distinct fallback model IDs for context-window lookup.
-func AgyFallbackModels(s *proto.Session, transcriptModel, stateModel string) []string {
-	if s == nil {
-		return nil
-	}
-	var out []string
-	if s.Model != "" && s.Model != transcriptModel {
-		out = append(out, s.Model)
-	}
-	requested := stateModel
-	if s.RequestedModel != nil && *s.RequestedModel != "" {
-		requested = *s.RequestedModel
-	}
-	if requested != "" && requested != transcriptModel && requested != s.Model {
-		out = append(out, requested)
-	}
-	return out
 }
 
 // IsNativeExecutablePath reports whether path begins with a recognized native executable binary header

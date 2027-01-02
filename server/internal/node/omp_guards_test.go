@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A session whose file a live pane may be writing is never resumed: it is not a stopped one (ompdisk.go), so a send is
+// A session whose file a live pane may be writing is never resumed: it is not a stopped one (omp_history.go), so a send is
 // refused like any other to a session that is not running, and no tab opens.
 func TestOmpLivePaneIsNotResumed(t *testing.T) {
 	t.Setenv("PI_CODING_AGENT_DIR", "")

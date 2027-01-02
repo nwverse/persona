@@ -6,7 +6,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -43,10 +42,10 @@ func setContext(s *proto.Session, m metadata.Meta) {
 		s.SetPromptCache(proto.NewPromptCache(m.Tail().ContextAt, m.Tail().CacheTTL, m.Tail().ContextTokens))
 	}
 	s.ContextTokens = proto.Tokens32(m.Tail().ContextTokens)
-	s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
+	s.ContextWindow = proto.Tokens32(modelswitch.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
 	if m.Tail().ContextStats.Native == nil {
 		if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
-			fillBreakdownDerived(s, existing, 0)
+			modelswitch.FillBreakdownDerived(s, existing, 0)
 			return
 		}
 	}
@@ -76,9 +75,9 @@ func setRuntimeContext(s *proto.Session, m metadata.Meta) {
 	if strings.HasPrefix(run, "claude-") && strings.HasPrefix(said, "claude-") && !strings.HasPrefix(said, run) && !strings.HasPrefix(run, said) {
 		return
 	}
-	s.ContextWindow = transcriptindex.ClaudeWindow1M
+	s.ContextWindow = modelswitch.ClaudeWindow1M
 	if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
-		fillBreakdownDerived(s, existing, 0)
+		modelswitch.FillBreakdownDerived(s, existing, 0)
 		return
 	}
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.Tail().ContextFullWindow))
@@ -115,7 +114,7 @@ func (n *Node) sessionManagedLauncher(id, explicit string) (proto.ManagedLaunche
 // sessionFallbackModels returns the session's configured/displayed model IDs to try after m.model when no refusal or
 // cross-Claude overload fallback occurred on the latest reply.
 func (n *Node) sessionFallbackModels(s *proto.Session, m metadata.Meta) []string {
-	if s == nil || m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model) {
+	if s == nil || m.Tail().ModelFallback != nil || modelswitch.DifferentClaudeModels(s.Model, m.Tail().Model) {
 		return nil
 	}
 	var requested string
@@ -148,17 +147,17 @@ func (n *Node) sessionContextWindow(id, explicitLauncher string, s *proto.Sessio
 	}
 	l, ok := n.sessionManagedLauncher(id, explicitLauncher)
 	if !ok {
-		return transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
+		return modelswitch.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
 	}
 	// When the reply came from a refusal or overload fallback onto a known Claude model, keep that fallback model's own
 	// window rather than attributing the configured launcher's capacity to it.
-	if s != nil && (m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model)) {
-		if w := transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens); w > 0 {
+	if s != nil && (m.Tail().ModelFallback != nil || modelswitch.DifferentClaudeModels(s.Model, m.Tail().Model)) {
+		if w := modelswitch.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens); w > 0 {
 			return w
 		}
-		return transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
+		return modelswitch.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
 	}
-	return transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...)
+	return modelswitch.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...)
 }
 
 // sessionAutoCompactThreshold returns the session's explicitly known auto-compact token threshold
@@ -170,23 +169,6 @@ func (n *Node) sessionAutoCompactThreshold(id, explicitLauncher string, window i
 	}
 	managed, _ := n.sessionManagedLauncher(id, explicitLauncher)
 	return n.Assistants().CompactThreshold(n.state, id, managed.CompactWindow, window)
-}
-
-func fillBreakdownDerived(s *proto.Session, existing *proto.ContextBreakdown, autoCompact int) {
-	if s == nil || existing == nil {
-		return
-	}
-	cp := existing.Clone()
-	if cp.Free == nil && s.ContextWindow > 0 && s.ContextTokens > 0 {
-		cp.Free = proto.Int(max(int(s.ContextWindow)-int(s.ContextTokens), 0))
-	}
-	if cp.AutoCompactThreshold == nil && autoCompact > 0 {
-		if s.ContextWindow > 0 && autoCompact > int(s.ContextWindow) {
-			autoCompact = int(s.ContextWindow)
-		}
-		cp.AutoCompactThreshold = proto.Int(autoCompact)
-	}
-	s.SetContextBreakdown(cp)
 }
 
 // setSessionContext is setContext with a managed-launcher fallback when the transcript records no context window.
@@ -206,11 +188,11 @@ func (n *Node) setSessionContext(s *proto.Session, m metadata.Meta) {
 	}
 	autoCompact := n.sessionAutoCompactThreshold(s.SessionID, s.Launcher, int(s.ContextWindow))
 	if native != nil && m.Tail().ContextStats.Native == nil {
-		fillBreakdownDerived(s, native, autoCompact)
+		modelswitch.FillBreakdownDerived(s, native, autoCompact)
 		return
 	}
 	if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
-		fillBreakdownDerived(s, existing, autoCompact)
+		modelswitch.FillBreakdownDerived(s, existing, autoCompact)
 		return
 	}
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.Tail().ContextFullWindow))
@@ -230,13 +212,13 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m metadata.Meta) {
 	}
 	if m.Tail().ContextWindow <= 0 {
 		if l, ok := n.sessionManagedLauncher(s.SessionID, s.Launcher); ok {
-			if m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model) {
+			if m.Tail().ModelFallback != nil || modelswitch.DifferentClaudeModels(s.Model, m.Tail().Model) {
 				if s.ContextWindow == 0 {
-					s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
+					s.ContextWindow = proto.Tokens32(modelswitch.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
 				}
-			} else if w := transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...); w > 0 {
+			} else if w := modelswitch.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...); w > 0 {
 				// Keep a runtime's explicit [1m] variant at 1M when MaxContext is unset and the catalog entry says 200k.
-				if !(l.MaxContext <= 0 && w == transcriptindex.ClaudeWindow && s.ContextWindow == transcriptindex.ClaudeWindow1M) {
+				if !(l.MaxContext <= 0 && w == modelswitch.ClaudeWindow && s.ContextWindow == modelswitch.ClaudeWindow1M) {
 					s.ContextWindow = proto.Tokens32(w)
 				}
 			}
@@ -244,11 +226,11 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m metadata.Meta) {
 	}
 	autoCompact := n.sessionAutoCompactThreshold(s.SessionID, s.Launcher, int(s.ContextWindow))
 	if native != nil && m.Tail().ContextStats.Native == nil {
-		fillBreakdownDerived(s, native, autoCompact)
+		modelswitch.FillBreakdownDerived(s, native, autoCompact)
 		return
 	}
 	if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
-		fillBreakdownDerived(s, existing, autoCompact)
+		modelswitch.FillBreakdownDerived(s, existing, autoCompact)
 		return
 	}
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.Tail().ContextFullWindow))

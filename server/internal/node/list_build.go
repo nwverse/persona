@@ -15,7 +15,7 @@ func (n *Node) BuildRows(ctx context.Context, refreshAgents bool, pass *listRoun
 	n.mu.Lock()
 	v := n.panes.View()
 	agents := maps.Collect(v.Agents())
-	endedTraex := n.endedTraexLocked(agents)
+	endedTraex := n.traexLocal.Ended(agents)
 	onList := v.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
 	n.mu.Unlock()
 	n.listPolicy.KeepLiveTranscripts(agents)

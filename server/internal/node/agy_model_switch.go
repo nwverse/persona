@@ -6,17 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -27,318 +25,249 @@ import (
 )
 
 // Live model and effort switching on running Antigravity CLI (agy) terminal sessions (#14870).
-//
-// Terminal agy sessions accept `/model <id>` and `/effort <level>` directly in the TUI.
-// Unlike Claude Code, agy echoes only `> /model` or `> /effort` without the argument, so
-// confirmation compares newly printed transcript lines against the pre-command screen snapshot.
+// The agy domain owns validation, ordering and screen rules; the root owns the
+// session write slot, Node state reads and the terminal adapter.
 
-type agyCatalogEntry struct {
-	efforts       []string
-	defaultEffort string
+// agyLauncherCatalogSource reads the launcher fingerprint cache for one launcher.
+func (n *Node) agyLauncherCatalogSource(name string) agy.CatalogSource {
+	key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
+	cached, _, ok := launchers.CachedModels(key)
+	if !ok || len(cached.Models) == 0 {
+		return agy.CatalogSource{}
+	}
+	return agy.CatalogSource{Models: cached.Models, OK: true}
 }
 
-var agyModelCatalogCache = struct {
-	sync.Mutex
-	byID map[string]agyCatalogEntry
-}{byID: map[string]agyCatalogEntry{}}
-
-func agyCatalogEntryFrom(e agy.SwitchOrchEntry) agyCatalogEntry {
-	return agyCatalogEntry{efforts: slices.Clone(e.Efforts), defaultEffort: e.DefaultEffort}
-}
-
-// agyModelCatalogCacheDeps binds only the global catalog cache; recordAgyModelCatalog has no Node.
-func agyModelCatalogCacheDeps() agy.SwitchOrchDeps {
-	return agy.SwitchOrchDeps{
-		AgyAgent:     agyAgent,
-		Candidates:   agyModelCandidates,
-		GlobalLock:   agyModelCatalogCache.Lock,
-		GlobalUnlock: agyModelCatalogCache.Unlock,
-		GlobalGet: func(key string) (agy.SwitchOrchEntry, bool) {
-			entry, ok := agyModelCatalogCache.byID[key]
-			return agy.SwitchOrchEntry{Efforts: entry.efforts, DefaultEffort: entry.defaultEffort}, ok
-		},
-		GlobalPut: func(key string, entry agy.SwitchOrchEntry) {
-			agyModelCatalogCache.byID[key] = agyCatalogEntry{
-				efforts:       slices.Clone(entry.Efforts),
-				defaultEffort: entry.DefaultEffort,
-			}
-		},
+// agyRuntimeCatalogSource reads one launcher runtime's model rows, excluding
+// other vendors and normalizing the default launcher's local/built-in runtime.
+func (n *Node) agyRuntimeCatalogSource(name string) agy.CatalogSource {
+	if n.runtimes == nil {
+		return agy.CatalogSource{}
 	}
-}
-
-// switchOrchDeps binds Node state and root helpers the switch orchestration
-// reads. Mutable maps and locks stay in the root; closures keep the historical
-// locking order.
-func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
-	d := agyModelCatalogCacheDeps()
-	d.PendingTTL = pendingModelTTL
-	if n == nil {
-		return d
-	}
-	d.HasNode = true
-	d.Home = n.home
-	d.HasRuntimes = n.runtimes != nil
-
-	d.Fingerprint = n.launcherConfig().CatalogFingerprint
-	d.CachedModels = func(key string) ([]proto.AgentModel, bool) {
-		cached, _, ok := launchers.CachedModels(key)
-		return cached.Models, ok
-	}
-	d.RuntimeCatalog = func(name, model string) (agy.SwitchOrchEntry, bool) {
-		entry, found := n.agyRuntimeCatalogLookup(name, model)
-		return agy.SwitchOrchEntry{Efforts: entry.efforts, DefaultEffort: entry.defaultEffort}, found
-	}
-
-	d.ShownModel = n.shownModel
-	d.StateLauncherModel = func(id string) (string, string) {
-		if n.state != nil {
-			if st, ok := n.state.Get(id); ok {
-				return st.Launcher(), st.Model()
-			}
-		}
-		return "", ""
-	}
-	d.StateAppMode = func(id string) string {
-		if n.state != nil {
-			if st, ok := n.state.Get(id); ok {
-				return st.AppMode()
-			}
-		}
-		return ""
-	}
-	d.Mode = func(id string) (agy.SwitchOrchMode, bool) {
-		n.mu.Lock()
-		v, has := n.settings.View(id)
-		n.mu.Unlock()
-		return v.Agy(), has
-	}
-	d.Agents = func() []host.Agent {
-		v := n.panes.View()
-		out := make([]host.Agent, 0, v.AgentCount())
-		for _, a := range v.Agents() {
-			out = append(out, a)
-		}
-		return out
-	}
-
-	d.Conversation = n.agyConversation
-	d.RuntimeModel = func(conversation string) (string, bool) {
-		row, _, ok := n.runtimes.RowOf(conversation)
-		return row.Model, ok
-	}
-	d.TranscriptMetaModel = func(conversation string) string {
-		if u, ok := n.agyTranscriptMeta(conversation); ok {
-			return u.Model()
-		}
-		return ""
-	}
-
-	d.SwitchingRefusal = n.switching().Refusal
-	d.TakeWrites = func(id string) func() { return n.execution().Writes().Take(id) }
-	d.Agent = n.agent
-	d.WorkSentRecent = func(pane string, at time.Time) bool { return n.workSent.Recent(pane, at) }
-	d.CheckPane = func(ctx context.Context, pane, kind, clearDraft string) error {
-		return n.terminalInput().Check(ctx, pane, n.cli(kind), inputwire.SendOptions{ClearDraft: clearDraft})
-	}
-	d.StartNotice = panebind.StartNotice
-	d.BusyRefusal = func() error {
-		return sessionexec.Refusal(termflow.NotDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
-	}
-	d.DraftRefusal = func() error {
-		return sessionexec.Refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)
-	}
-	d.UnreadBoxRefusal = termflow.UnreadBoxRefusal
-	d.ModesUnsupported = func() error {
-		return sessionexec.Refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
-	}
-	d.NoPaneForModes = n.noPaneForModes
-
-	d.HostPrompt = n.paneIO().HostPrompt
-	d.DeliveryRefusal = termflow.Botmux(botmuxRejection).Refusal
-	d.Uncertain = sessionexec.Uncertain
-	d.TypeInput = func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) }
-	d.Sleep = func(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
-	d.ReadPane = n.readPane
-	d.SendKeys = func(ctx context.Context, pane, keys string) error { return n.paneIO().SendKeys(ctx, pane, keys) }
-
-	d.NoteSwitch = n.noteAgySwitch
-	d.RuntimeModelEffort = n.agyRuntimeModelEffort
-	d.NotifySessions = n.notifySessions
-	d.NoteModes = n.noteModes
-	d.PrevEffort = func(id string) string {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.settings.Effort(id)
-	}
-	return d
-}
-
-// recordAgyModelCatalog caches discovered `agy models` effort metadata so live terminal
-// agy sessions can advertise supported efforts without spawning a subprocess per list call.
-func recordAgyModelCatalog(models []proto.AgentModel) bool {
-	return agy.SwitchOrchRecordCatalog(models, agyModelCatalogCacheDeps())
-}
-
-func lookupAgyCatalogEntry(models []proto.AgentModel, model string) (agyCatalogEntry, bool) {
-	entry, found := agy.SwitchOrchLookupCatalog(models, model, agyModelCandidates(model))
-	return agyCatalogEntryFrom(entry), found
-}
-
-// agyCatalogFor looks up a model's discovered effort metadata without blocking on CLI execution.
-func (n *Node) agyCatalogFor(launcher, model string) (agyCatalogEntry, bool) {
-	entry, found := agy.SwitchOrchCatalogFor(n.switchOrchDeps(), launcher, model)
-	return agyCatalogEntryFrom(entry), found
-}
-
-func (n *Node) agyRuntimeCatalogLookup(name, model string) (agyCatalogEntry, bool) {
 	h := n.runtimes.LauncherRuntime(name)
 	res, ok := launcherModelsOf(h, name)
 	if !ok || (res.Agent != "" && res.Agent != agyAgent) || len(res.Models) == 0 {
-		return agyCatalogEntry{}, false
+		return agy.CatalogSource{}
 	}
-	if name == agyAgent && (n.isBuiltinAgyRuntime(h) || h.LocalAgyRuntime()) {
-		return lookupAgyCatalogEntry(agy.NormalizePaneModels(res.Models), model)
-	}
-	return lookupAgyCatalogEntry(res.Models, model)
+	normalize := name == agyAgent && (n.isBuiltinAgyRuntime(h) || h.LocalAgyRuntime())
+	return agy.CatalogSource{Models: res.Models, OK: true, Normalize: normalize}
 }
 
-// agyModelEffort extracts the trailing effort tier from a suffixed agy model ID, or "" if none.
-func agyModelEffort(model string) string { return agy.ModelEffort(model) }
-
-func (n *Node) agyCatalogModels(launcher string) []proto.AgentModel {
+func (n *Node) agyCatalogRows(launcher string) agy.CatalogRows {
 	if n == nil {
-		return nil
+		return agy.CatalogRows{}
 	}
 	name := cmp.Or(strings.TrimSpace(launcher), agyAgent)
-	key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
-	cached, _, ok := launchers.CachedModels(key)
-	if ok && len(cached.Models) > 0 {
-		return cached.Models
+	rows := agy.CatalogRows{Launcher: n.agyLauncherCatalogSource(name), NamedRuntime: n.agyRuntimeCatalogSource(name)}
+	if name != agyAgent {
+		rows.DefaultRuntime = n.agyRuntimeCatalogSource(agyAgent)
 	}
-	if n.runtimes != nil {
-		if res, ok := launcherModelsOf(n.runtimes.LauncherRuntime(name), name); ok && (res.Agent == "" || res.Agent == agyAgent) && len(res.Models) > 0 {
-			return res.Models
-		}
-		if name != agyAgent {
-			if res, ok := launcherModelsOf(n.runtimes.LauncherRuntime(agyAgent), agyAgent); ok && len(res.Models) > 0 {
-				return res.Models
-			}
-		}
-	}
-	return nil
+	return rows
+}
+
+// agyCatalogFor looks up a model's discovered effort metadata without blocking on CLI execution.
+func (n *Node) agyCatalogFor(launcher, model string) (agy.Entry, bool) {
+	return agy.CatalogFor(n.agyCatalogRows(launcher), model)
 }
 
 // agyRuntimeModelEffort uses the companion's concrete rows. Older companions
 // without a catalog can only resolve a model that already carries a suffix.
 func (n *Node) agyRuntimeModelEffort(launcher, model, effort string) (string, string) {
-	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
-	if model == "" {
-		return model, effort
-	}
-	if rows := n.agyCatalogModels(launcher); len(rows) > 0 {
-		match := proto.ResolveCatalogModelEffort(rows, model, effort, proto.CatalogResolveOptions{AllowDefaultEffort: true})
-		if match.Matched {
-			return match.ConcreteModel, match.WireEffort
-		}
-	} else if resolved, ok := proto.ResolveEffortVariantModel(model, effort); ok {
-		return resolved, ""
-	}
-	return model, effort
+	return agy.RuntimeModelEffort(n.agyCatalogRows(launcher), model, effort)
 }
-
-func agySameModel(a, b string) bool { return agy.SameModel(a, b) }
 
 // agyPaneControls populates live model, effort and permission controls on a terminal agy row.
 func (n *Node) agyPaneControls(s *proto.Session, id string) {
-	agy.SwitchOrchPaneControls(n.switchOrchDeps(), s, id)
+	if n == nil || s == nil {
+		return
+	}
+	mode, hasMode := n.agyModeView(id)
+	stateLauncher, stateModel := "", ""
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok {
+			stateLauncher, stateModel = st.Launcher(), st.Model()
+		}
+	}
+	fromTranscript := s.Model
+	rows := n.agyCatalogRows(cmp.Or(s.Launcher, stateLauncher))
+	agy.PaneControls(s, agy.PaneControlFacts{
+		ShownModel: n.shownModel(id, fromTranscript),
+		StateModel: stateModel,
+		Mode:       mode,
+		HasMode:    hasMode,
+		PendingTTL: pendingModelTTL,
+		Catalog:    rows,
+	})
 }
 
 func (n *Node) hasLiveAgyPane() bool {
 	if n == nil {
 		return false
 	}
-	return agy.SwitchOrchHasLivePane(n.switchOrchDeps())
+	agents := make([]host.Agent, 0, n.panes.View().AgentCount())
+	for _, a := range n.panes.View().Agents() {
+		agents = append(agents, a)
+	}
+	return agy.HasLivePane(agents, agyAgent)
 }
-
-// agyModelCommand builds `/model <model>` after validating model against proto.ValidModelID.
-func agyModelCommand(model string) (string, error) { return agy.ModelCommand(model) }
-
-// agyEffortCommand builds `/effort <effort>` for agy's native effort levels (low..max).
-func agyEffortCommand(effort string) (string, error) { return agy.EffortCommand(effort) }
-
-// agySwitchUnconfirmed indicates that the agy terminal screen showed neither confirmation nor rejection.
-type agySwitchUnconfirmed = agy.SwitchUnconfirmed
-
-// agyHasDraft reports whether agy's input box currently contains unsent user text.
-func agyHasDraft(text string) bool { return agy.HasDraft(text) }
-
-// agyScreenDelta returns the lines newly appended in after relative to before, tolerating terminal scroll.
-func agyScreenDelta(before, after string) string { return agy.ScreenDelta(before, after) }
-
-// agyPickerOpen reports whether an interactive agy model/effort picker is currently open.
-func agyPickerOpen(text string) bool { return agy.PickerOpen(text) }
-
-// agyModelOutcome checks newly printed agy output after `/model <model>`.
-func agyModelOutcome(delta, model string) error { return agy.ModelOutcome(delta, model) }
-
-// agyEffortOutcome checks newly printed agy output after `/effort <effort>`.
-func agyEffortOutcome(delta, effort string) error { return agy.EffortOutcome(delta, effort) }
 
 func (n *Node) agyTranscriptModel(id, pane string) string {
-	return agy.SwitchOrchTranscriptModel(n.switchOrchDeps(), id, pane)
+	conversation := n.agyConversation(id, pane)
+	if conversation == "" {
+		return ""
+	}
+	runtimeModel := ""
+	hasRuntime := false
+	if row, _, ok := n.runtimes.RowOf(agyAgent + "-" + conversation); ok {
+		runtimeModel, hasRuntime = row.Model, true
+	}
+	transcriptModel := ""
+	if u, ok := n.agyTranscriptMeta(conversation); ok {
+		transcriptModel = u.Model()
+	}
+	return agy.TranscriptModel(runtimeModel, hasRuntime, transcriptModel)
 }
 
-func (n *Node) noteAgySwitch(id, model, from, effortModel, effort string, setEffort bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.settings.NoteAgy(id, model, from, effortModel, effort, setEffort, time.Now())
+// agySwitchTerminal is the root adapter for the agy switch loop's terminal port.
+type agySwitchTerminal struct{ n *Node }
+
+func (n *Node) agySwitchTerminal() agySwitchTerminal { return agySwitchTerminal{n: n} }
+
+func (t agySwitchTerminal) Prompt(ctx context.Context, pane, cmd string) error {
+	if err := t.n.paneIO().HostPrompt(ctx, pane, cmd); err != nil {
+		if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
+			return r
+		}
+		return sessionexec.Uncertain(err)
+	}
+	t.n.execution().Input().Typed(pane, cmd)
+	return nil
+}
+
+func (t agySwitchTerminal) Read(ctx context.Context, pane, source string, lines int) (string, error) {
+	return t.n.readPane(ctx, pane, source, lines)
+}
+
+func (t agySwitchTerminal) Keys(ctx context.Context, pane, keys string) error {
+	return t.n.paneIO().SendKeys(ctx, pane, keys)
 }
 
 func (n *Node) runAgySwitchCommand(ctx context.Context, pane, cmd, before string, check func(delta string) error) (string, error) {
-	return agy.SwitchOrchRunCommand(n.switchOrchDeps(), ctx, pane, cmd, before, check)
+	return agy.RunCommand(ctx, n.agySwitchTerminal(), pane, cmd, before, check, modelLook)
+}
+
+// agyPermissionMode is the live permission-mode override of a session, else its recorded mode.
+func (n *Node) agyPermissionMode(id string) string {
+	if mode, _ := n.agyModeView(id); mode.Mode != "" {
+		return mode.Mode
+	}
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok {
+			return st.AppMode()
+		}
+	}
+	return ""
+}
+
+func (n *Node) agySwitchRefusal(err error, id string) error {
+	var rejection *agy.SwitchRejection
+	if !errors.As(err, &rejection) {
+		return err
+	}
+	if rejection.Code != "" {
+		return sessionexec.Refusal(rejection.Code, rejection.Message, nil)
+	}
+	switch rejection.Kind {
+	case agy.SwitchRejectNoPane:
+		return n.noPaneForModes(id)
+	case agy.SwitchRejectBusy:
+		return sessionexec.Refusal(termflow.NotDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
+	case agy.SwitchRejectDraft:
+		return sessionexec.Refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)
+	case agy.SwitchRejectModesUnsupported:
+		return sessionexec.Refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
+	}
+	return err
+}
+
+func (o agyPaneOwner) Modes(ctx context.Context, id string, a host.Agent, params json.RawMessage) (any, error) {
+	err := o.n.agyPaneModesCall(ctx, id, a, params)
+	return runtimeextras.OKResult(err), err
 }
 
 func (n *Node) agyPaneModesCall(ctx context.Context, id string, a host.Agent, params json.RawMessage) error {
-	var p struct {
-		Model          string                    `json:"model"`
-		PermissionMode string                    `json:"permission_mode"`
-		Effort         string                    `json:"effort"`
-		Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
+	req, err := agy.PrepareSwitch(params, n.agyPermissionMode(id))
+	if err != nil {
+		return n.agySwitchRefusal(err, id)
 	}
-	if err := json.Unmarshal(params, &p); err != nil {
+	req.ID = id
+	if req.Model == "" && req.Mode == "" && req.Effort == "" {
+		return nil
+	}
+	if err := n.switching().Refusal(id); err != nil {
 		return err
 	}
-	if err := p.Orchestrator.Validate(); err != nil {
-		return sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
+	defer n.execution().Writes().Take(id)()
+
+	live, ok := n.agent(id)
+	facts := agy.SwitchFacts{
+		AgentID:    agyAgent,
+		Live:       live,
+		LiveOK:     ok,
+		WorkRecent: ok && n.workSent.Recent(live.PaneID, time.Now()),
 	}
-	if !p.Orchestrator.Empty() {
-		return sessionexec.Refusal("orchestrator_override_unsupported", "Live Antigravity terminal sessions do not support per-session Orchestrator Planner/Executor changes; configure defaults in Antigravity Settings (~/.gemini/antigravity-cli/settings.json) or start a new terminal session", nil)
+	if err := agy.SwitchLiveAllowed(req, facts); err != nil {
+		return n.agySwitchRefusal(err, id)
 	}
-	return n.setAgyPaneModes(ctx, id, a, p.Model, p.PermissionMode, p.Effort)
+	if err := n.terminalInput().Check(ctx, live.PaneID, n.cli(agyAgent), inputwire.SendOptions{}); err != nil {
+		return err
+	}
+	if facts.Screen, err = n.readPane(ctx, live.PaneID, "visible", 60); err != nil {
+		return termflow.UnreadBoxRefusal()
+	}
+	n.fillAgySwitchFacts(&facts, id)
+
+	plan, err := agy.PlanSwitch(req, facts)
+	if err != nil {
+		return n.agySwitchRefusal(err, id)
+	}
+
+	var runErr error
+	for change, changeErr := range agy.RunSwitch(ctx, n.agySwitchTerminal(), live.PaneID, plan, modelLook) {
+		if changeErr != nil {
+			runErr = changeErr
+			break
+		}
+		switch change.Kind {
+		case agy.SwitchChangeNote:
+			n.noteAgySwitch(change.ID, change.Model, change.From, change.EffortModel, change.Effort, change.SetEffort)
+		case agy.SwitchChangeMode:
+			n.noteModes(change.ID, change.Mode, "")
+		case agy.SwitchChangeNotify:
+			n.notifySessions()
+		}
+	}
+	return runErr
 }
 
-func (n *Node) agyPanePermissionModeState(id string) string {
-	return agy.SwitchOrchPermissionModeState(n.switchOrchDeps(), id)
-}
-
-// setAgyPaneModes switches model, effort or permission mode on a live terminal agy session.
-func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, model, mode, effort string) error {
-	return agy.SwitchOrchSetPaneModes(n.switchOrchDeps(), ctx, id, model, mode, effort)
-}
-
-// The CLI puts its cycle-mode hints inside the composer. Inspect only that box.
-func agyPanePermissionMode(text string) string {
-	return agy.SwitchOrchPanePermissionMode(text, panebind.StartNotice)
-}
-
-func (n *Node) setAgyPermissionMode(ctx context.Context, pane, want string) error {
-	return agy.SwitchOrchSetPermissionMode(n.switchOrchDeps(), ctx, pane, want)
-}
-
-// reconcileAgyEffort computes the effective effort after switching to model: a suffixed variant
-// selects its own tier; an unsuffixed model keeps the previous effort only if supported.
-func (n *Node) reconcileAgyEffort(id, launcher, model string) string {
-	return agy.SwitchOrchReconcileEffort(n.switchOrchDeps(), id, launcher, model)
+// fillAgySwitchFacts reads the models, the settings and the catalogs a switch of id is planned with.
+func (n *Node) fillAgySwitchFacts(facts *agy.SwitchFacts, id string) {
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok {
+			facts.StateLauncher, facts.StateModel = st.Launcher(), st.Model()
+		}
+	}
+	facts.PrevEffort = n.agyPrevEffort(id)
+	if conversation := n.agyConversation(id, facts.Live.PaneID); conversation != "" {
+		if row, _, found := n.runtimes.RowOf(agyAgent + "-" + conversation); found {
+			facts.RuntimeModel, facts.HasRuntimeModel = row.Model, true
+		}
+		if u, found := n.agyTranscriptMeta(conversation); found {
+			facts.TranscriptModel = u.Model()
+		}
+	}
+	facts.ShownModel = n.shownModel(id, agy.TranscriptModel(facts.RuntimeModel, facts.HasRuntimeModel, facts.TranscriptModel))
+	facts.Catalog = n.agyCatalogRows(facts.StateLauncher)
 }
 
 // Antigravity's own part of a switch to or from another CLI (sessionexec/switchflow).

@@ -108,7 +108,7 @@ func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort st
 			managedModel = managed.Model
 		}
 	}
-	return panebind.ResolveAgyPaneStartModel(model, effort, managedModel, n.agyCatalogModels(launcher), func() ([]proto.AgentModel, error) {
+	return panebind.ResolveAgyPaneStartModel(model, effort, managedModel, n.agyCatalogRows(launcher).Models(), func() ([]proto.AgentModel, error) {
 		c, err := n.launcherModels(ctx, launcher, agyAgent, false)
 		return c.Models, err
 	})
@@ -715,11 +715,6 @@ func (o agyPaneOwner) ApplySwitch(ctx context.Context, id string, opts inputwire
 		return false, nil
 	}
 	return o.n.switchingFor(opts).Move(ctx, id, o.agent.PaneID, agyAgent, *ps, msg.Text, len(msg.Images) > 0)
-}
-
-func (o agyPaneOwner) Modes(ctx context.Context, id string, a host.Agent, params json.RawMessage) (any, error) {
-	err := o.n.agyPaneModesCall(ctx, id, a, params)
-	return runtimeextras.OKResult(err), err
 }
 
 // cursorPaneOwner executes the send operations of a Cursor CLI session in a herdr pane. Its conversation

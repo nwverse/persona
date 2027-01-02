@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -88,7 +89,7 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	model := modelswitch.InheritedModelForAgent(agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model()), parent.Model, owned)
 	effort := ""
 	if !proto.IsOrchestratorModelID(model) {
-		effort = firstValidEffort(agent, parent.Effort, m.EffortFor(model), st.AppEffort(), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel))
+		effort = firstValidEffort(agent, parent.Effort, m.EffortFor(model), st.AppEffort(), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agy.SameModel))
 	}
 	return assistantAsideResult{Record: n.sideRecord(ctx, parent), Agent: agent, Launcher: launcher, Model: model,
 		Parent: p.SideOf, Source: source, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil

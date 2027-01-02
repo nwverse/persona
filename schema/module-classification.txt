@@ -1073,6 +1073,7 @@ go server/internal/node/agentexec/agy/agyinput core
 go server/internal/node/agentexec/agy/agymodels core
 go server/internal/node/agentexec/agy/agyplan core
 go server/internal/node/agentexec/agy/agyprocs core
+go server/internal/node/agentexec/agy/agysubagent core
 go server/internal/node/agentexec/agy/filelinks core
 go server/internal/node/agentexec/agy/panebind core
 go server/internal/node/agentexec/agy/profile core
@@ -1146,7 +1147,6 @@ go server/internal/node/agentexec/usagequota core
 go server/internal/node/agentexec/usagequota/orchestrator core
 go server/internal/node/agycompactiontest core
 go server/internal/node/agyprofiletest core
-go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core

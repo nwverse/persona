@@ -9,8 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textlang"
 )
 
 // A runtime that runs Claude Code's command line itself (Paseo) writes
@@ -72,7 +72,7 @@ func (r runtimeNavigation) nav() runtimeextras.RuntimeNavigation {
 		func(sid string, items []proto.Item, allow func() bool) {
 			r.node.ttft.annotateOwnedIf(cmp.Or(r.scopeKey, sid), r.serial, r.gen, items, false, allow)
 		},
-		func(items []proto.Item) { stream.MarkTextLang(items) },
+		func(items []proto.Item) { textlang.MarkItems(items) },
 	)
 }
 

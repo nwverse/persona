@@ -1,4 +1,4 @@
-package stream
+package textlang
 
 import (
 	"bytes"
@@ -11,8 +11,8 @@ import (
 
 // Every reply of spec/fixtures/reply-language leaves the node with the language the fixture names (none when it
 // names none), clipped ones read without the clip note; the web and the iPhone read the same file for the button.
-func TestMarkTextLangFollowsTheReplyLanguageFixture(t *testing.T) {
-	raw, err := os.ReadFile("../../../../../spec/fixtures/reply-language/cases.json")
+func TestMarkItemsFollowsTheReplyLanguageFixture(t *testing.T) {
+	raw, err := os.ReadFile("../../../spec/fixtures/reply-language/cases.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestMarkTextLangFollowsTheReplyLanguageFixture(t *testing.T) {
 	}
 	for _, c := range doc.Cases {
 		got := []proto.Item{{ID: "a", Role: "assistant", Kind: proto.KindText, Text: c.Input.Text, FullSize: c.Input.FullSize}}
-		MarkTextLang(got)
+		MarkItems(got)
 		want := ""
 		if c.Expected.Lang != nil {
 			want = *c.Expected.Lang
@@ -46,7 +46,7 @@ func TestMarkTextLangFollowsTheReplyLanguageFixture(t *testing.T) {
 
 // Only assistant text is marked: not the user's words, tool output, notices, or a quiet heartbeat the hub rewrites in
 // the reader's language.
-func TestMarkTextLangMarksOnlyReplies(t *testing.T) {
+func TestMarkItemsMarksOnlyReplies(t *testing.T) {
 	const zh = "我把设置页的布局重新整理了一遍，常用的选项放到了最上面。" // i18n-ignore: reply language fixture.
 	items := []proto.Item{
 		{ID: "1", Role: "user", Kind: proto.KindText, Text: zh},
@@ -55,7 +55,7 @@ func TestMarkTextLangMarksOnlyReplies(t *testing.T) {
 		{ID: "4", Role: "assistant", Kind: proto.KindText, Text: zh, CodexHeartbeatQuiet: true},
 		{ID: "5", Role: "assistant", Kind: proto.KindText, Text: zh},
 	}
-	MarkTextLang(items)
+	MarkItems(items)
 	for _, it := range items[:4] {
 		if it.TextLang != "" {
 			t.Errorf("item %s marked %q", it.ID, it.TextLang)

@@ -7,8 +7,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"

@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -765,7 +766,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 			return "", err
 		}
 	}
-	var agyCompaction *agyCompactionCursor
+	var agyCompaction *agy.CompactionCursor
 	if localAgy {
 		agyCompaction = n.observeAgyCompactionsLocked(h, id, startedNew)
 		defer n.observeAgyCompactionsLocked(h, id, false)

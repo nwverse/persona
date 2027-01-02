@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 )
@@ -16,18 +17,18 @@ import (
 func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*panebind.ChannelSpec, error) {
 	if n != nil && strings.HasPrefix(launcher, agyProfilePrefix) {
 		id := strings.TrimPrefix(launcher, agyProfilePrefix)
-		env, err := enabledAgyProfileEnv(n.home, id)
+		env, err := profile.EnabledEnv(n.home, id)
 		if err != nil {
 			return nil, err
 		}
-		identity, signedIn, err := readAgyProfileSignIn(n.home, id)
+		identity, signedIn, err := profile.ReadSignIn(n.home, id)
 		if err != nil {
 			return nil, err
 		}
 		if !signedIn {
 			return nil, errors.New("agy-profile: sign in before starting a conversation")
 		}
-		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+agyProfileBinding(identity, signedIn), env), nil
+		return buildAgyChannelSpec(launcher, panebind.ChannelEnvHash(env)+":"+profile.Binding(identity, signedIn), env), nil
 	}
 	if n == nil || launcher == "" || runtimeowner.ShellLauncherNames()[launcher] {
 		return nil, nil
@@ -64,5 +65,3 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeowner.Conn, l
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *panebind.ChannelSpec {
 	return panebind.NewChannelSpec(id, rev, envMap)
 }
-
-func agyChannelEnvHash(env map[string]string) string { return panebind.ChannelEnvHash(env) }

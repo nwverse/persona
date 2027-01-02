@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -144,27 +142,5 @@ func TestAgyLauncherModelsUsesConfiguredLauncher(t *testing.T) {
 	got, err := os.ReadFile(calls)
 	if err != nil || string(got) != "wrapper\nmodels\n" {
 		t.Fatalf("agy calls = %q, %v", got, err)
-	}
-}
-
-func TestAgyManagedDiscoveryUsesModelsSubcommand(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		args []string
-		env  []string
-		want []string
-	}{
-		{"native", []string{"--model", "fixed"}, nil, []string{"agy", "models"}},
-		{"Gemini API key", []string{"--model", "fixed", "--log-level", "debug"}, []string{"GEMINI_API_KEY=fixture"},
-			[]string{"agy", "--log-level", "debug", "--settings", `{"modelProvider":"gemini"}`, "models"}},
-		{"explicit provider settings", []string{"--model=fixed", `--settings={"modelProvider":"oauth"}`}, []string{"GEMINI_API_KEY=fixture"},
-			[]string{"agy", `--settings={"modelProvider":"oauth"}`, "models"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := launchers.ManagedLaunchArgv(agyAgent, []string{"models"}, tc.args, proto.CodexProviderOptions{}, "configured", tc.env, "")
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("managed discovery argv = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }

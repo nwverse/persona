@@ -2,7 +2,7 @@ package node
 
 // The pi/omp family identity and the node's per-pane memory of omp panes. The pure family rules live in
 // server/internal/node/agentexec/light (family.go); this file keeps the node-backed pane bookkeeping that decides whether a
-// stopped session's file may still be one a live omp pane is writing (ompdisk.go).
+// stopped session's file may still be one a live omp pane is writing (omp_history.go).
 
 import (
 	"strings"
@@ -29,7 +29,7 @@ func (n *Node) ResolveAlias(id string) string {
 }
 
 // resolveSessionAlias extends resolveAlias for gone agy pane placeholder rows (agy-<workspace>-<pane>): once the pane
-// is no longer a live row, reads/sends/watch/info resolve via n.agyShown to the companion's agy-<conversation>
+// is no longer a live row, reads/sends/watch/info resolve via the agy owner to the companion's agy-<conversation>
 // row. Close/retire/stop stay on the gone pane id so they never archive the companion conversation by accident.
 func (n *Node) ResolveSessionAlias(method, id string) string {
 	if resolved := n.ResolveAlias(id); resolved != id {
@@ -47,7 +47,7 @@ func (n *Node) ResolveSessionAlias(method, id string) string {
 	if _, live := n.panes.View().AgentOK(id); live {
 		return id
 	}
-	if shown, ok := n.agyShown[id]; ok && shown.Conversation() != "" {
+	if shown, ok := n.agyLocal.Shown(id); ok && shown.Conversation() != "" {
 		return agyAgent + "-" + shown.Conversation()
 	}
 	return id

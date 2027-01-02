@@ -113,7 +113,7 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			}
 			w.str(strconv.FormatBool(h.AgentIntroduced), '\n')
 		}
-		if a := s.Aliases(); len(a) > 0 { // the ids its conversation went by, which the manager finds it by (agyaliases.go)
+		if a := s.Aliases(); len(a) > 0 { // the ids its conversation went by, which the manager finds it by (panes.go)
 			w.b.WriteString("aliases:")
 			w.quotes(a)
 			w.b.WriteByte('\n')

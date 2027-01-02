@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
@@ -361,51 +361,6 @@ func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
 	}
 }
 
-func TestAgyHooksDefaultDirOmitsHomeFlag(t *testing.T) {
-	cmd := agyHookCommandFor("linux", "/bin/personad", "", "/h", "Stop")
-	if cmd != "/bin/personad hook --agy Stop" {
-		t.Errorf("cmd = %q", cmd)
-	}
-}
-
-func TestAgyHookCommandQuoting(t *testing.T) {
-	t.Setenv("PERSONA_HOME", "")
-	for _, tc := range []struct {
-		name, goos, bin, dir, home, event, want string
-	}{
-		{
-			"windows quotes the binary", "windows",
-			`C:\Program Files\Persona\bin\persona-node.exe`, "", `C:\Users\Test User`, "Stop",
-			`"C:\Program Files\Persona\bin\persona-node.exe" hook --agy Stop`,
-		},
-		{
-			"windows quotes a home directory with spaces", "windows",
-			`C:\Program Files\Persona\bin\persona-node.exe`, `D:\Persona Data\node`, `C:\Users\Test User`, "PostToolUse",
-			`"C:\Program Files\Persona\bin\persona-node.exe" hook --persona-home "D:\Persona Data\node" --agy PostToolUse`,
-		},
-		{
-			"linux keeps POSIX quoting", "linux",
-			"/opt/my tools/personad", "/data/persona", "/home/u", "Stop",
-			`'/opt/my tools/personad' hook --persona-home /data/persona --agy Stop`,
-		},
-		{
-			"darwin keeps POSIX quoting", "darwin",
-			"/opt/my tools/personad", "/Users/u/Persona Data", "/Users/u", "SessionStart",
-			`'/opt/my tools/personad' hook --persona-home '/Users/u/Persona Data' --agy SessionStart`,
-		},
-	} {
-		if got := agyHookCommandFor(tc.goos, tc.bin, tc.dir, tc.home, tc.event); got != tc.want {
-			t.Errorf("%s: command = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-	// A directory equal to the platform's default data directory omits --persona-home on Windows too.
-	home := `C:\Users\Test User`
-	got := agyHookCommandFor("windows", `C:\bin\persona-node.exe`, identity.DataDir(home), home, "Stop")
-	if want := `"C:\bin\persona-node.exe" hook --agy Stop`; got != want {
-		t.Errorf("default directory: command = %q, want %q", got, want)
-	}
-}
-
 func TestEnsureAgyHooksOnlyWhenAgyIsHere(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(root, ".gemini", "antigravity-cli"))
@@ -432,7 +387,7 @@ func TestEnsureAgyHooksOnlyWhenAgyIsHere(t *testing.T) {
 	if err := AgyHooksCommand([]string{"uninstall"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !n.agyHooksOptedOut() {
+	if !agy.HookOptedOut(n.dir, agyHooksOffFile) {
 		t.Error("uninstall left no opt-out")
 	}
 	n.ensureAgyHooks()
@@ -598,8 +553,6 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 		if r := n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in}); r["ok"] != true {
 			t.Fatalf("hook %s refused: %+v", rep.Event, r)
 		}
-		n.mu.Lock()
-		defer n.mu.Unlock()
 		return n.panes.View().AgyReport("w1:p1")
 	}
 	clearReport := func() {
@@ -657,6 +610,13 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 	paneGetCalls := 0
 	f.handle("pane.get", func(p map[string]any) any {
 		paneGetCalls++
+		// The live probe must run without the node lock held: a borrowed lock
+		// across the herdr round trip is the lock-order inversion this proves.
+		if !n.mu.TryLock() {
+			t.Errorf("node lock held across pane.get for %v", p["pane_id"])
+			return herdrFail{Code: "lock_held", Message: "node lock held across live probe"}
+		}
+		n.mu.Unlock()
 		if row, ok := paneReplies[str(p["pane_id"])]; ok {
 			return map[string]any{"pane": row}
 		}
@@ -690,27 +650,57 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 	}
 }
 
-// The mark that lets an Antigravity's tools in is that of the hosts now: an engine switched while the request was looked at
+// The mark that lets an Antigravity's tools in is that of the hosts now: an engine switched while the request is looked at
 // leaves none to go by.
 func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
 	const pane = "w1:p1"
 	for name, switched := range map[string]bool{"the same hosts": false, "switched meanwhile": true} {
-		n := &Node{state: newRecords()}
+		n, f, _ := herdrNode(t)
+		var probes atomic.Int32
+		f.handle("pane.get", func(map[string]any) any {
+			probes.Add(1)
+			return herdrFail{Code: "pane_not_found", Message: "missing"}
+		})
 		row := agyRow(pane, "")
 		row.Tokens = map[string]string{reclaim.TabToken: "agent"}
 		seedHostAnswer(n, host.Herdr, 1, []host.Agent{row}, nil)
-		deps, probed := n.hooksOrchDeps(), false
-		deps.Starting = func(string) bool { // the first thing asked
-			if switched {
-				n.mu.Lock()
-				n.panes.SwitchHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)})
-				n.mu.Unlock()
-			}
-			return false
+		// The request has found no start under way and waits to look at the panes as the hosts are switched.
+		var owned bool
+		n.mu.Lock()
+		done := crossing(func() { owned = n.isPersonaOwnedAgyPane(t.Context(), pane) })
+		if switched {
+			n.panes.SwitchHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)})
 		}
-		deps.LiveProbe = func(context.Context, func(context.Context) bool) bool { probed = true; return false }
-		if owned := agy.HooksOrchOwnedPane(deps, t.Context(), pane); owned == switched || probed != switched {
+		n.mu.Unlock()
+		<-done
+		if probed := probes.Load() > 0; owned == switched || probed != switched {
 			t.Errorf("%s: let in %v, asked the terminal %v", name, owned, probed)
 		}
+	}
+}
+
+// What the doctor says of a hooks file it cannot read names the cause in the reader's language.
+func TestAgyHooksCheckSaysWhyItCannotRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "hooks.json")
+	file := agyPluginFile(path, "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := checkAgyHooks(doctor.Options{Bin: "/opt/personad", Dir: t.TempDir(), AgyHooksFile: path, Lang: i18n.En})
+	prefix, _, _ := strings.Cut(i18n.T(i18n.En, "node-doctor.agy_hooks_unreadable", i18n.Args{"error": "\x00"}), "\x00")
+	if c.Status != doctor.DoctorWarn || prefix == "" || !strings.HasPrefix(c.Detail, prefix) {
+		t.Fatalf("check = %+v, want a warning that starts with %q", c, prefix)
+	}
+}
+
+// A wrong command line is an error for the caller to print, once.
+func TestAgyHooksCommandLeavesAUsageErrorToItsCaller(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var out strings.Builder
+	if err := AgyHooksCommand([]string{"remove"}, &out); err == nil || !strings.HasPrefix(err.Error(), "usage:") || out.Len() != 0 {
+		t.Fatalf("error %v, printed %q", err, out.String())
 	}
 }

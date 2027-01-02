@@ -168,23 +168,6 @@ func (c traexCLI) FindRollout(id string, pass *listRound) string {
 	return c.n.traexPathIn(id, pass.rolloutFacts())
 }
 
-// endedTraexLocked is the TRAE sessions live at the last list and no more, now that agents are. n.mu is held.
-func (n *Node) endedTraexLocked(agents map[string]host.Agent) (ended []string) {
-	live := map[string]bool{}
-	for id, a := range agents {
-		if a.Agent == traexAgent {
-			live[id] = true
-		}
-	}
-	for id := range n.traexLive {
-		if !live[id] {
-			ended = append(ended, id)
-		}
-	}
-	n.traexLive = live
-	return ended
-}
-
 // traexPaneRow is the row of a live TRAE CLI pane.
 type traexPaneRow struct{ *listedPane }
 

@@ -1,6 +1,6 @@
 package node
 
-// What a stopped omp session (an omp disk row, ompdisk.go) answers: its read-only disk transcript (omp_transcript.go),
+// What a stopped omp session (an omp disk row, omp_history.go) answers: its read-only disk transcript (agentexec/light/transcript.go),
 // and a message that resumes it in herdr (ompresume.go).
 
 import (
@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ompStoppedRefusal is a call a stopped session has nothing to answer with (no terminal, nothing running). The text
@@ -34,7 +36,7 @@ var ompDiskReadMethods = map[string]bool{
 	"session.watch": true, "session.unwatch": true,
 }
 
-// ompStopped: a call ompOfflineCalls answers, about a stopped omp session (ompdisk.go).
+// ompStopped: a call ompOfflineCalls answers, about a stopped omp session (omp_history.go).
 func (n *Node) ompStopped(method, id string) bool {
 	if !ompOfflineMethods[method] {
 		return false
@@ -90,4 +92,36 @@ func (n *Node) ompOfflineCalls(ctx context.Context, method, id string, params js
 		return nil, sessionexec.Refusal("omp_stopped", ompStoppedRefusal, nil), true
 	}
 	return nil, nil, false
+}
+
+// ompDiskItemsPage pages a stopped session's cached disk transcript (the JSONL mapping and page contract live in
+// agentexec/light). The lookup accepts the uncapped catalog, so old sessions still answer session.items.
+func (n *Node) ompDiskItemsPage(id string, raw json.RawMessage) (map[string]any, error) {
+	s, ok := n.ompDiskAny(id)
+	if !ok {
+		return nil, &rpc.Error{Code: codeNotFound, Message: "omp session not found"}
+	}
+	items, lines, err := n.ompLocal.ReadTranscript(s.Path)
+	if err != nil {
+		return nil, err
+	}
+	return light.DiskItemsPage(items, lines, "omp-disk:"+id, raw), nil
+}
+
+// ompDiskItem returns one positional item ("<line>#<index>") whole.
+func (n *Node) ompDiskItem(id, itemID string) (proto.Item, error) {
+	s, ok := n.ompDiskAny(id)
+	if !ok {
+		return proto.Item{}, &rpc.Error{Code: codeNotFound, Message: "omp session not found"}
+	}
+	items, _, err := n.ompLocal.ReadTranscript(s.Path)
+	if err != nil {
+		return proto.Item{}, err
+	}
+	for _, it := range items {
+		if it.ID == itemID {
+			return it, nil
+		}
+	}
+	return proto.Item{}, fmt.Errorf("no item %s", itemID)
 }

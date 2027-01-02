@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -30,6 +31,12 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+func activeWatch(n *Node, id string) *stream.Watch[watchCLI] {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.watchBook.ActiveValue(id)
+}
 
 func TestAgyPaneUserImagesAndCheckpoints(t *testing.T) {
 	node, herdr, home := herdrNode(t)
@@ -139,27 +146,27 @@ func TestAgyPaneSessionImage(t *testing.T) {
 		valid, omitted bool
 		setupErr       error
 	}{
-		{name: "file URI", media: *newAgyMedia().SetMime("image/png").SetURI(uri), valid: true},
-		{name: "plain path", media: *newAgyMedia().SetMime("image/png").SetURI(file), valid: true},
-		{name: "relative path", media: *newAgyMedia().SetMime("image/png").SetURI(filepath.Base(file)), valid: true},
-		{name: "inline", media: *newAgyMedia().SetMime("image/png").SetData(png), valid: true},
-		{name: "missing", media: *newAgyMedia().SetMime("image/png").SetURI("missing.png")},
-		{name: "over size", media: *newAgyMedia().SetMime("image/png").SetURI(oversize)},
-		{name: "over size inline", media: *newAgyMedia().SetMime("image/png").SetData(strings.Repeat("A", base64.StdEncoding.EncodedLen(agytranscript.MaxImageBytes)+4))},
-		{name: "invalid inline", media: *newAgyMedia().SetMime("image/png").SetData("!invalid")},
-		{name: "bad WebP signature", media: *newAgyMedia().SetMime("image/webp").SetData(base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WEBPVP")))},
-		{name: "unsupported network URI", media: *newAgyMedia().SetMime("image/png").SetURI("https://example.com/screenshot.png")},
-		{name: "remote file URI", media: *newAgyMedia().SetMime("image/png").SetURI("file://example.com" + uriPath)},
-		{name: "parent traversal", media: *newAgyMedia().SetMime("image/png").SetURI("../somewhere.png")},
-		{name: "symlink", media: *newAgyMedia().SetMime("image/png").SetURI(link), setupErr: linkErr},
-		{name: "parent symlink escape", media: *newAgyMedia().SetMime("image/png").SetURI("external/outside.png"), setupErr: parentLinkErr},
-		{name: "FIFO", media: *newAgyMedia().SetMime("image/png").SetURI(fifo), setupErr: fifoErr},
-		{name: "directory", media: *newAgyMedia().SetMime("image/png").SetURI(internal)},
-		{name: "MIME mismatch", media: *newAgyMedia().SetMime("image/jpeg").SetURI(file)},
-		{name: "SVG disguised as PNG", media: *newAgyMedia().SetMime("image/png").SetURI(svg)},
-		{name: "unknown bytes", media: *newAgyMedia().SetMime("image/png").SetURI(unknown)},
-		{name: "SVG", media: *newAgyMedia().SetMime("image/svg+xml").SetURI(svg), omitted: true},
-		{name: "no source", media: *newAgyMedia().SetMime("image/png"), omitted: true},
+		{name: "file URI", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(uri), valid: true},
+		{name: "plain path", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(file), valid: true},
+		{name: "relative path", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(filepath.Base(file)), valid: true},
+		{name: "inline", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetData(png), valid: true},
+		{name: "missing", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI("missing.png")},
+		{name: "over size", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(oversize)},
+		{name: "over size inline", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetData(strings.Repeat("A", base64.StdEncoding.EncodedLen(agytranscript.MaxImageBytes)+4))},
+		{name: "invalid inline", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetData("!invalid")},
+		{name: "bad WebP signature", media: *agytranscript.NewAgyMedia().SetMime("image/webp").SetData(base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WEBPVP")))},
+		{name: "unsupported network URI", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI("https://example.com/screenshot.png")},
+		{name: "remote file URI", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI("file://example.com" + uriPath)},
+		{name: "parent traversal", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI("../somewhere.png")},
+		{name: "symlink", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(link), setupErr: linkErr},
+		{name: "parent symlink escape", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI("external/outside.png"), setupErr: parentLinkErr},
+		{name: "FIFO", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(fifo), setupErr: fifoErr},
+		{name: "directory", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(internal)},
+		{name: "MIME mismatch", media: *agytranscript.NewAgyMedia().SetMime("image/jpeg").SetURI(file)},
+		{name: "SVG disguised as PNG", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(svg)},
+		{name: "unknown bytes", media: *agytranscript.NewAgyMedia().SetMime("image/png").SetURI(unknown)},
+		{name: "SVG", media: *agytranscript.NewAgyMedia().SetMime("image/svg+xml").SetURI(svg), omitted: true},
+		{name: "no source", media: *agytranscript.NewAgyMedia().SetMime("image/png"), omitted: true},
 	}
 	var media []agyMedia
 	for _, entry := range entries {
@@ -453,9 +460,7 @@ func TestAgyPaneWatchFromTheEndPastAnInvisibleStep(t *testing.T) {
 	hub := withHub(t, n)
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 
 	agyTestAppend(t, file, `{"step_index":2,"type":"USER_INPUT","source":"SYSTEM","content":"hidden"}`+"\n")
 	for range 3 {
@@ -539,7 +544,7 @@ func TestAgyPaneReplaysOnlyTheMatchingObservedWake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agyTestWrite(t, filepath.Join(n.agyDataRoot(), "brain", agyTestID, agyWakeReceipts), string(receipt))
+	agyTestWrite(t, filepath.Join(n.agyDataRoot(), "brain", agyTestID, agytranscript.WakeReceipts), string(receipt))
 	waitFor(t, "the same native export gains its observed wake", func() bool { return len(hub.spans()) > 0 })
 	rows, matchedPage := agyTestItems(t, n, agyTestRow, nil)
 	if len(rows) != 4 || rows[1].ID != prior[1].ID || rows[3].ID != prior[2].ID || !rows[2].Wake ||
@@ -574,9 +579,7 @@ func TestAgyPaneWatchAppendPartialAndRewrites(t *testing.T) {
 		t.Fatalf("truncated JSON was visible: %+v", got)
 	}
 	agyTestAppend(t, file, record[len(record)-1:]) // Valid JSON is still incomplete until the newline.
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 	n.pollAgyPane(w) // one read after the append, as the pump's next tick would do
 	if got, _ := agyTestItems(t, n, agyTestRow, nil); len(got) != 1 || len(hub.spans()) != 0 {
 		t.Fatalf("partial record was visible: page %+v, batches %+v", got, hub.spans())
@@ -622,9 +625,7 @@ func TestAgyPaneWatchAppendPartialAndRewrites(t *testing.T) {
 
 	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
 	agyTestAppend(t, file, `{"step_index":3,"type":"PLANNER_RESPONSE","content":"After unwatch"}`+"\n")
-	n.mu.Lock()
-	_, watched := n.watchBook.Active(agyTestRow)
-	n.mu.Unlock()
+	watched := activeWatch(n, agyTestRow) != nil
 	n.pollAgyPane(w) // a read the pump had already started for the ended watch pushes nothing
 	if got := hub.spans(); watched || len(got) != 5 {
 		t.Fatalf("watch pushed after unwatch: %+v", got)
@@ -755,7 +756,7 @@ func TestAgyPaneWatchConversationIsolation(t *testing.T) {
 		{"verified again", first, nil, "text", "first conversation", firstToken, pushed{n: 1, history: firstToken, fromSeq: 0, toSeq: 1}},
 		{"ID disappeared", agent(agyTestPane, ""), nil, "notice", noticeText, noticeToken, pushed{n: 0, history: noticeToken, fromSeq: 1, toSeq: 1}},
 		{"ID returned", first, nil, "text", "first conversation", firstToken, pushed{n: 1, history: firstToken, fromSeq: 0, toSeq: 1}},
-		{"switched conversation", agent(agyTestPane, agyOtherTestID), nil, "text", "second conversation", agyStepsHistory(agyOtherTestID).Token(), pushed{n: 0, history: agyStepsHistory(agyOtherTestID).Token(), fromSeq: 1, toSeq: 1}},
+		{"switched conversation", agent(agyTestPane, agyOtherTestID), nil, "text", "second conversation", agy.StepsHistory(agyOtherTestID).Token(), pushed{n: 0, history: agy.StepsHistory(agyOtherTestID).Token(), fromSeq: 1, toSeq: 1}},
 	} {
 		setSnapshot(tc.pane, tc.others...)
 		waitFor(t, tc.name, func() bool { return len(hub.spans()) >= i+1 })
@@ -860,9 +861,7 @@ func TestAgyPaneKeepsCursorTerminalBehavior(t *testing.T) {
 		t.Fatal("Cursor unexpectedly expanded a transcript item")
 	}
 	agyTestCall(t, n, "session.watch", cursorPaneRow, nil)
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(cursorPaneRow)
-	n.mu.Unlock()
+	w := activeWatch(n, cursorPaneRow)
 	if w != nil {
 		t.Fatal("Cursor unexpectedly started a transcript watch")
 	}
@@ -897,12 +896,12 @@ func TestAgySubagentDetection(t *testing.T) {
 	agyTestWrite(t, step4Out, "Created At: 2026-11-01\nOutput:\nconversationId: "+refTrunc+"\n")
 	agyTestFile(t, root, subConv, `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-sub","content":"Findings ready"}`+"\n")
 	agyTestFile(t, root, otherID, `{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","content":"Unrelated"}`+"\n")
-	info := n.agyParentSubagents(root, parentID)
-	if !info.hasInvoke || !info.children[subConv] || !info.children[refTrunc] || info.children[otherID] {
+	info := n.agyLocal.ParentSubagentsOf(root, parentID)
+	if !info.HasInvoke || !info.Children[subConv] || !info.Children[refTrunc] || info.Children[otherID] {
 		t.Fatalf("agyParentSubagents = %+v", info)
 	}
-	if meta, ok := n.agyTranscriptMetaIn(root, parentID, time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC), agyTranscriptPath); !ok || len(meta.subagents.Subagents()) == 0 || !strings.HasPrefix(meta.subagents.Subagents()[0].ToolUseID, "call_2@") {
-		t.Fatalf("meta subagents missing tool_use_id: ok=%v subs=%+v", ok, meta.subagents.Subagents())
+	if meta, ok := n.agyTranscriptMetaIn(root, parentID, time.Date(2026, 12, 15, 10, 5, 0, 0, time.UTC), agyTranscriptPath); !ok || len(meta.Subagents().Subagents()) == 0 || !strings.HasPrefix(meta.Subagents().Subagents()[0].ToolUseID, "call_2@") {
+		t.Fatalf("meta subagents missing tool_use_id: ok=%v subs=%+v", ok, meta.Subagents().Subagents())
 	}
 	compSubID := agyAgent + "-" + parentID + "@" + subConv
 	res, err, handled := n.agySubagentCall(context.Background(), "session.items", compSubID, json.RawMessage(`{}`))
@@ -962,9 +961,7 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 	hub := withHub(t, n)
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": initialPage["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 
 	// 1. Subagent PreInvocation overwrites herdr's reported conversation with subSysID.
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyTestAgent(agyTestPane, home, subSysID)}, nil))
@@ -1033,8 +1030,8 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 	if spans := hub.spans(); len(spans) != 1 {
 		t.Fatalf("returning to parent triggered unexpected reset: %+v", spans)
 	}
-	if w.Local().agy.conversation != parentID || w.Local().agy.history != baseHistory {
-		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.Local().agy.conversation, w.Local().agy.history)
+	if w.Local().agy.sent.Conversation != parentID || w.Local().agy.sent.History != baseHistory {
+		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.Local().agy.sent.Conversation, w.Local().agy.sent.History)
 	}
 }
 
@@ -1069,9 +1066,7 @@ func TestAgyPaneLegitimateConversationSwitches(t *testing.T) {
 	hub := withHub(t, n)
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 
 	// Subagent report while bound is ignored.
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, subID))
@@ -1096,7 +1091,7 @@ func TestAgyPaneLegitimateConversationSwitches(t *testing.T) {
 	waitFor(t, "legitimate switch to new conversation", func() bool { return len(hub.spans()) >= 1 })
 	spans := hub.spans()
 	got, _ := agyTestItems(t, n, agyTestRow, nil)
-	wantNextHistory := agyStepsHistory(nextID).Token()
+	wantNextHistory := agy.StepsHistory(nextID).Token()
 	if len(spans) != 1 || spans[0].n != 0 || spans[0].fromSeq != 1 || spans[0].toSeq != 1 || spans[0].history != wantNextHistory || len(got) != 1 || got[0].Text != "Fresh conversation" {
 		t.Fatalf("legitimate switch failed: spans=%+v items=%+v", spans, got)
 	}
@@ -1119,7 +1114,7 @@ func TestAgyPaneLegitimateConversationSwitches(t *testing.T) {
 	// First bind on an unbound pane (pane was cleared by ambiguity above).
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, wakeID))
 	items, wakePage := agyTestItems(t, n, agyTestRow, nil)
-	if len(items) != 1 || items[0].Text != "Handled background wake." || wakePage["history"] != agyStepsHistory(wakeID).Token() {
+	if len(items) != 1 || items[0].Text != "Handled background wake." || wakePage["history"] != agy.StepsHistory(wakeID).Token() {
 		t.Fatalf("first bind to SYSTEM-sourced USER_INPUT conversation failed: page=%+v items=%+v", wakePage, items)
 	}
 	info := agyTestCall(t, n, "session.info", agyTestRow, nil).(map[string]any)
@@ -1146,7 +1141,7 @@ func TestAgyPaneLegitimateConversationSwitches(t *testing.T) {
 	waitFor(t, "switch from parent to SYSTEM-sourced USER_INPUT conversation", func() bool { return len(hub.spans()) > beforeSwitch })
 	lastSpan := hub.spans()[len(hub.spans())-1]
 	switchedItems, _ := agyTestItems(t, n, agyTestRow, nil)
-	if lastSpan.n != 0 || lastSpan.fromSeq != 2 || lastSpan.toSeq != 2 || lastSpan.history != agyStepsHistory(wakeID).Token() ||
+	if lastSpan.n != 0 || lastSpan.fromSeq != 2 || lastSpan.toSeq != 2 || lastSpan.history != agy.StepsHistory(wakeID).Token() ||
 		len(switchedItems) != 1 || switchedItems[0].Text != "Handled background wake." {
 		t.Fatalf("switch to SYSTEM-sourced USER_INPUT conversation failed: span=%+v items=%+v", lastSpan, switchedItems)
 	}
@@ -1174,7 +1169,7 @@ func TestAgySubagentColdBindResolvesParent(t *testing.T) {
 	for _, id := range []string{childID, grandchildID} {
 		resetBound()
 		seedAgents(t, n, f, agyTestAgent(agyTestPane, home, id))
-		if items, page := agyTestItems(t, n, agyTestRow, nil); len(items) != 2 || items[0].Text != "Main task" || page["history"] != agyStepsHistory(parentID).Token() {
+		if items, page := agyTestItems(t, n, agyTestRow, nil); len(items) != 2 || items[0].Text != "Main task" || page["history"] != agy.StepsHistory(parentID).Token() {
 			t.Fatalf("cold bind %s did not resolve parent: page=%+v items=%+v", id, page, items)
 		}
 	}
@@ -1239,9 +1234,7 @@ func TestAgyPaneResetSendsLightweightHistorySignalWithoutFullReplay(t *testing.T
 	waitFor(t, "history reset notification reaches hub", func() bool { return len(hub.spans()) >= 1 })
 
 	// Polling again on the unchanged file must not emit any extra batches.
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 	n.pollAgyPane(w)
 
 	_, resetPage := agyTestItems(t, n, agyTestRow, map[string]any{"turns": 2, "fold_work": true})
@@ -1310,7 +1303,7 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	w := stream.NewWatch[watchCLI](ctx, ctx, cancel, agyTestRow)
-	w.Local().agy = &agyWatch{pane: agyTestPane, since: page["to_seq"].(int), history: page["history"].(string)}
+	w.Local().agy = &agyWatch{pane: agyTestPane, sent: agy.PaneWatchState{Since: page["to_seq"].(int), History: page["history"].(string)}}
 
 	agyTestAppend(t, file, `{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:00:02Z","content":"Slow push"}`+"\n")
 	pollDone := make(chan struct{})
@@ -1423,9 +1416,7 @@ func TestAgyPaneWatchRebuildInitialPushesInPlaceUpdate(t *testing.T) {
 	}
 
 	// Subsequent unchanged poll must not re-push the same step.
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 	n.pollAgyPane(w)
 	if got := hub.spans(); len(got) != 1 {
 		t.Fatalf("unchanged poll after watch rebuild emitted extra spans: %+v", got)
@@ -1494,9 +1485,7 @@ func TestAgyPaneColdInitialWatchWithSincePushesBoundedLastTurn(t *testing.T) {
 	}
 
 	// Polling again with no changes must emit nothing further.
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 	n.pollAgyPane(w)
 	if len(hub.spans()) != 1 {
 		t.Fatalf("unchanged poll after cold watch emitted extra spans: %+v", hub.spans())
@@ -1542,79 +1531,6 @@ func TestAgyPaneRecoversExternalOutputWithoutTruncatedFields(t *testing.T) {
 	}
 }
 
-func TestAgyParentSubagentExtractionEdgeCases(t *testing.T) {
-	const (
-		parentID          = "11111111-2222-4333-8444-555555555555"
-		subAfterSystem    = "aaaaaaaa-9999-4111-8222-333333333301"
-		unrelatedReadFile = "bbbbbbbb-9999-4111-8222-333333333302"
-		subAfterCkpt      = "aaaaaaaa-9999-4111-8222-333333333303"
-		subEncodedSend    = "aaaaaaaa-9999-4111-8222-333333333304"
-		subEncodedManage  = "aaaaaaaa-9999-4111-8222-333333333305"
-		subExternalNotice = "aaaaaaaa-9999-4111-8222-333333333306"
-		subHeaderNotice   = "aaaaaaaa-9999-4111-8222-333333333307"
-	)
-	root := t.TempDir()
-	extOut := filepath.Join(root, "brain", parentID, ".system_generated", "steps", "12", "output.txt")
-	if err := os.MkdirAll(filepath.Dir(extOut), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	agyTestWrite(t, extOut, "Created At: 2026-12-10T08:00:00Z\nOutput:\nconversationId: "+subExternalNotice+"\n")
-	extPreview := fmt.Sprintf(
-		"The tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nPreview without UUID.",
-		filepath.ToSlash(extOut),
-	)
-	headerExtOut := filepath.Join(root, "brain", parentID, ".system_generated", "steps", "14", "output.txt")
-	if err := os.MkdirAll(filepath.Dir(headerExtOut), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	agyTestWrite(t, headerExtOut, "Created At: 2026-12-10T08:01:00Z\nCompleted At: 2026-12-10T08:01:01Z\nOutput:\nconversationId: "+subHeaderNotice+"\n")
-	headerExtPreview := fmt.Sprintf(
-		"Created At: 2026-12-10T08:01:00Z\nCompleted At: 2026-12-10T08:01:01Z\nThe tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nPreview without UUID.",
-		filepath.ToSlash(headerExtOut),
-	)
-
-	parentTranscript := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"work"}`,
-		// 1. Parallel [invoke_subagent, read_file]: read_file finishes first (index 3),
-		//    then SYSTEM_MESSAGE (index 4), then shifted invoke_subagent result (index 5).
-		`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"sub"}},{"name":"read_file","args":{"Path":"a.go"}}]}`,
-		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","content":"file mentions %s"}`, unrelatedReadFile),
-		`{"step_index":4,"type":"SYSTEM_MESSAGE","content":"background task finished"}`,
-		fmt.Sprintf(`{"step_index":5,"type":"GENERIC","content":"Subagent started: conversationId=%s"}`, subAfterSystem),
-		// 2. Intervening CHECKPOINT shifts GENERIC step index for parallel [invoke_subagent, read_file].
-		`{"step_index":6,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"ckpt"}},{"name":"read_file","args":{"Path":"b.go"}}]}`,
-		`{"step_index":7,"type":"CHECKPOINT","content":"compacted"}`,
-		fmt.Sprintf(`{"step_index":8,"type":"GENERIC","content":"conversationId: %s"}`, subAfterCkpt),
-		// 3. Double-JSON-encoded send_message.Recipient and manage_subagents.ConversationIds.
-		fmt.Sprintf(`{"step_index":9,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"hi\""}},{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":%q}}]}`,
-			fmt.Sprintf("%q", subEncodedSend), fmt.Sprintf("[%q]", subEncodedManage)),
-		// 4. Externalized invoke_subagent output notice without truncated_fields (and must not add parentID from file:// path).
-		`{"step_index":11,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"ext"}}]}`,
-		fmt.Sprintf(`{"step_index":12,"type":"GENERIC","content":%q}`, extPreview),
-		// 5. Header-wrapped (Created At / Completed At) externalized invoke_subagent output notice without truncated_fields.
-		`{"step_index":13,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"ext-hdr"}}]}`,
-		fmt.Sprintf(`{"step_index":14,"type":"GENERIC","content":%q}`, headerExtPreview),
-	}, "\n") + "\n"
-	agyTestFile(t, root, parentID, parentTranscript)
-
-	var n Node
-	info := n.agyParentSubagents(root, parentID)
-	if !info.hasInvoke {
-		t.Fatalf("expected hasInvoke=true")
-	}
-	for _, want := range []string{subAfterSystem, subAfterCkpt, subEncodedSend, subEncodedManage, subExternalNotice, subHeaderNotice} {
-		if !info.children[want] {
-			t.Errorf("missing expected child subagent %s in extracted children: %v", want, info.children)
-		}
-	}
-	if info.children[unrelatedReadFile] {
-		t.Errorf("unrelated UUID %s from read_file result must not be treated as child subagent", unrelatedReadFile)
-	}
-	if info.children[parentID] {
-		t.Errorf("parent conversation UUID %s from external output file path must not be added as a child subagent", parentID)
-	}
-}
-
 func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	n, f, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
@@ -1642,9 +1558,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	hub := withHub(t, n)
 	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": page["to_seq"]})
 	t.Cleanup(func() { n.unwatch(agyTestRow) })
-	n.mu.Lock()
-	w := n.watchBook.ActiveValue(agyTestRow)
-	n.mu.Unlock()
+	w := activeWatch(n, agyTestRow)
 
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, subA))
 	n.pollAgyPane(w)
@@ -1671,88 +1585,5 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, clearedSub))
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != freshParent {
 		t.Fatalf("cleared subagent + freshParent = %q, want %q", got, freshParent)
-	}
-}
-
-func TestAgyPerfOptimizationsPreserveSemantics(t *testing.T) {
-	const conv = "11111111-7777-4333-8444-555555555555"
-	for _, tc := range []struct {
-		in   string
-		want bool
-	}{{"plain text", false}, {"http://example.com", false}, {"[a](file:///tmp/x)", true}, {"[a](FILE:///tmp/x)", true}, {"see FiLe://localhost/tmp/x", true}} {
-		if got := containsFileScheme(tc.in); got != tc.want {
-			t.Fatalf("containsFileScheme(%q) = %v, want %v", tc.in, got, tc.want)
-		}
-	}
-	if trimAgySpace("\uFEFF\u00A0\u3000 hello \u2003\n") != "hello" || !isAgyCompactCommand(" /COMPACT focus ") || !isAgyCompactCommand("/compact") || isAgyCompactCommand("/compactness") {
-		t.Fatal("text helper edge case mismatch")
-	}
-	raw := []byte(strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-15T10:00:00Z","content":"Investigate issue"}`,
-		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-15T10:00:01Z","model":"gemini-test","input_tokens":4000,"output_tokens":80,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test\""}},{"name":"read_file","args":{"Path":"\"a.go\""}}]}`,
-		`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-12-15T10:00:02Z","content":"file contents"}`,
-		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-15T10:00:02Z","content":"ok"}`,
-		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-15T10:00:03Z","model":"gemini-test","input_tokens":5000,"output_tokens":120,"content":"All checks passed cleanly."}`,
-		`{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-15T10:01:00Z","content":"/compact"}`,
-		`{"step_index":6,"type":"CHECKPOINT","created_at":"2026-12-15T10:01:01Z","content":"summary"}`,
-		`{"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-15T10:01:02Z","tool_calls":[{"name":"read_file","args":{"Path":"\"b.go\""}}]}`,
-	}, "\n") + "\n")
-	fullSteps, _ := parseAgySteps(raw, conv)
-	uFull, uMeta := extractAgyUsage(fullSteps), extractAgyUsage(parseAgyStepsMeta(raw, conv))
-	if len(fullSteps) != len(parseAgyStepsMeta(raw, conv)) || uFull.Model() != uMeta.Model() || uFull.ContextTokens() != uMeta.ContextTokens() || uFull.OutputTokens() != uMeta.OutputTokens() || uFull.Turns() != uMeta.Turns() || uFull.Compactions() != uMeta.Compactions() || uFull.LastInput() != uMeta.LastInput() || len(uFull.Checkpoints()) != len(uMeta.Checkpoints()) || agytranscript.SummarizeTurn(fullSteps) != agytranscript.SummarizeTurn(parseAgyStepsMeta(raw, conv)) {
-		t.Fatalf("meta/full mismatch: usage=%+v/%+v", uMeta, uFull)
-	}
-	dir := t.TempDir()
-	logPath, recent, key := agyTestFile(t, dir, conv, string(raw)), time.Now(), filepath.Join(dir, conv)
-	_ = os.Chtimes(logPath, recent, recent)
-	var n Node
-	root, err := agyBrain(dir, conv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	h1, _, err1 := n.agyRead(root, key, conv, nil)
-	h2, _, err2 := n.agyRead(root, key, conv, nil)
-	if err1 != nil || err2 != nil || h1.Token() != h2.Token() || len(h1.Items()) != len(h2.Items()) {
-		t.Fatalf("unsettled unchanged agyRead mismatch: err1=%v err2=%v tok1=%q tok2=%q", err1, err2, h1.Token(), h2.Token())
-	}
-	if metaSnap, ok := n.agyTranscriptMetaIn(dir, conv, recent.Add(100*time.Millisecond).UTC(), agyTranscriptPath); !ok || metaSnap.OutputTokens() != 200 || metaSnap.Turn().Activity() == "" {
-		t.Fatalf("meta from warm snapshot = (%+v, %v)", metaSnap, ok)
-	}
-	rewritten := strings.Replace(string(raw), "All checks passed cleanly.", "Different reply text here.", 1)
-	if len(rewritten) != len(raw) {
-		t.Fatal("test fixture must keep equal length")
-	}
-	agyTestWrite(t, logPath, rewritten)
-	_ = os.Chtimes(logPath, recent, recent)
-	if metaRewrite, ok := n.agyTranscriptMetaIn(dir, conv, recent.Add(200*time.Millisecond).UTC(), agyTranscriptPath); !ok || !strings.Contains(metaRewrite.Turn().LastText(), "Different reply text here.") {
-		t.Fatalf("same-second rewrite not detected by agyTranscriptMetaIn: (%+v, %v)", metaRewrite, ok)
-	}
-	if h3, _, err := n.agyRead(root, key, conv, nil); err != nil || h3.Token() == h1.Token() {
-		t.Fatalf("same-second rewrite not detected: err=%v tok1=%q tok3=%q", err, h1.Token(), h3.Token())
-	}
-	// Unsettled notices/steered/retries sidecars must bypass agyReadSnapshot's secondary fast path.
-	settled := time.Now().Add(-time.Minute).Truncate(time.Second)
-	for _, sc := range []struct{ name, body string }{{".persona-prompt-notices", `{"version":1,"notices":[]}`}, {".persona-steered-inputs", `[]`}, {".persona-prompt-retries", `{"version":1,"retries":[]}`}} {
-		sdir := t.TempDir()
-		_ = os.Chtimes(agyTestFile(t, sdir, conv, string(raw)), settled, settled)
-		agyTestWrite(t, filepath.Join(sdir, "brain", conv, sc.name), sc.body)
-		sRoot, err := agyBrain(sdir, conv)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = sRoot.Close() })
-		sn, sKey := Node{}, filepath.Join(sdir, conv)
-		if _, _, err := sn.agyRead(sRoot, sKey, conv, nil); err != nil {
-			t.Fatalf("%s warm-up: %v", sc.name, err)
-		}
-		snap, _ := sn.agySnapshots.peek(sKey)
-		if snap.files.SameSettledSidecars(snap.files, time.Now()) || !snap.files.SameSettledSidecars(snap.files, time.Now().Add(time.Minute)) {
-			t.Fatalf("%s sameSettledSidecars settle check failed", sc.name)
-		}
-		snap.history.SetToken("stale-sidecar-cache")
-		if h, _, err := sn.agyRead(sRoot, sKey, conv, nil); err != nil || h.Token() == "stale-sidecar-cache" {
-			t.Fatalf("%s unsettled sidecar reused stale secondary fast path: err=%v tok=%q", sc.name, err, h.Token())
-		}
 	}
 }

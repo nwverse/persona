@@ -2,106 +2,32 @@ package agy
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// This file holds the Antigravity pane conversation/history/watch algorithm
-// extracted from the node kernel. The node package owns every state table and
-// lock (reports, cleared conversations, bindings, watch registrations, tool
-// views and peers); paneFSMDeps binds those root helpers and live fields as
-// closures so the moved bodies keep their exact lock order and disk probes.
-// The execution-domain typed-payload rule keeps untyped maps out of this
-// package: the node shim assembles the wire maps through WrapPage and
-// NotifySessionItems.
+// This file holds the Antigravity pane history pager, the step rule of its watch
+// and the reconciliation of a pane look. Every function here is handed what it
+// decides on: the node root reads the pane book, the transcript and the echo
+// log, and sends what a plan says.
 
-const (
-	paneAgent        = "agy"
-	paneCodeNotFound = "not_found" // mirrors the node root's codeNotFound wire code
-)
-
-// paneFSMDeps supplies node-local state and helpers the pane state machine
-// needs. Every field is bound by the node shim; the core never imports the
-// node root package.
-type paneFSMDeps struct {
-	// Conversation resolves the active parent conversation (n.agyConversation).
-	Conversation func(id, pane string) string
-	// Look and Settle are the two ends of a look at a pane's reports: what they mean is read on disk in between.
-	Look   func(id, pane string) (look panes.AgyLook, known string, ok bool)
-	Settle func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled
-	// ReconcileReports runs the off-lock panebind reconciliation via the
-	// node's environment (subagent disk probes, brain opener).
-	ReconcileReports func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool)
-
-	// RootFor maps a conversation to its brain root directory.
-	RootFor func(conversation string) string
-	// Brain opens a conversation's brain directory.
-	Brain func(dir, conversation string) (*os.Root, error)
-	// Read performs the striped, cached transcript read.
-	Read func(root *os.Root, key, conversation string, previous *agytranscript.PaneFiles) (agytranscript.AgyHistory, *agytranscript.PaneFiles, error)
-	// StepsHistory builds the empty steps-context history used before a read.
-	StepsHistory func(conversation string) agytranscript.AgyHistory
-
-	// EchoItems tags transcript items with pending echo matches.
-	EchoItems func(id string, items []proto.Item) []proto.Item
-
-	// BaselineFor/BaselineRecord keep the watch step-hash baseline LRU with
-	// its original check-and-update locking inside the node closure.
-	BaselineFor    func(id string) (history string, hashes map[int][32]byte, fromWatch, ok bool)
-	BaselineRecord func(id, history string, hashes map[int][32]byte, fromWatch bool)
-
-	// Peer is the connected hub peer, or nil when none is attached.
-	Peer func() paneNotifier
-	// NotifySessionItems assembles and sends one session.items span payload.
-	NotifySessionItems func(ctx context.Context, id string, items []proto.Item, span transcript.Span) error
-	// AttachUses/AttachUsesLazy attach out-of-band tool views onto pages and
-	// watch pushes through the node's tool-view tracker.
-	AttachUses     func(id string, items []proto.Item, allowBind bool, uses map[string]proto.Item) bool
-	AttachUsesLazy func(id string, items []proto.Item, allowBind bool, uses func() map[string]proto.Item) bool
-	// ItemSize sizes an item for the inline-bind and bounded-turn heuristics.
-	ItemSize func(it proto.Item) int
-
-	// WatchAgy registers a session.watch (the node owns the watch registry).
-	WatchAgy func(ctx context.Context, id, pane, fixedConv string, since int, clientHistory string)
-	// OKResult wraps the generic RPC ok result.
-	OKResult func(err error) any
-
-	// MediaImage reads an item's media from the brain root.
-	MediaImage func(media agytranscript.AgyMedia, root *os.Root) (*proto.Image, error)
-	// ReadVisualization reads a visualization file through the node's gate.
-	ReadVisualization func(agyRoot, conversation, path string) (string, error)
-	// ReadFile/ReadToolOutput read and project tool output files.
-	ReadFile        func(root *os.Root, path string) ([]byte, error)
-	ToolOutput      func(text string) string
-	ServeNavigation func(ctx context.Context, h agytranscript.AgyHistory, method string, raw json.RawMessage) (any, error)
-	// WrapPage assembles the untyped map payload for a history page in root.
-	WrapPage func(page panePage) any
-
-	// Parent-subagent cache and extraction, bound because the extraction lives
-	// with the node's agysubagent adapter and root parser.
-	ParentSubsGet          func(key string) (paneParentSubagentInfo, bool)
-	ParentSubsPut          func(key string, info paneParentSubagentInfo)
-	ExtractParentSubagents func(root *os.Root, raw []byte, parent string) (bool, map[string]bool)
-	ValidUUID              func(value string) bool
-	SameFile               func(a, b os.FileInfo) bool
+// PanePageUses attaches out-of-band tool views onto history pages.
+type PanePageUses interface {
+	AttachUses(id string, items []proto.Item, allowBind bool, uses map[string]proto.Item) bool
+	AttachUsesLazy(id string, items []proto.Item, allowBind bool, uses func() map[string]proto.Item) bool
 }
-
-// PaneFSMDeps is the exported alias the node shim uses to name the port.
-type PaneFSMDeps = paneFSMDeps
 
 // panePage is the typed result of an agy history page before the node wraps
 // it in a span payload (untyped maps stay in the node root package). Result
@@ -143,11 +69,13 @@ type panePageParams struct {
 // keeps the same name via its own alias and the identical JSON tags.
 type PanePageParams = panePageParams
 
-// paneWatchState is the per-watch mutable agy state the node keeps in its
-// unexported agyWatch record. The poll copies it in and writes it back.
+// PaneWatchState is what one watch has sent: the history and the highest
+// sequence of it, the step hashes at or below that, and the evidence of the file
+// last read. ClientHistory is the history the subscriber said it has. The zero
+// state has sent nothing.
+type PaneWatchState = paneWatchState
+
 type paneWatchState struct {
-	Pane          string
-	FixedConv     string
 	ClientHistory string
 	Since         int
 	History       string
@@ -155,37 +83,6 @@ type paneWatchState struct {
 	File          *agytranscript.PaneFiles
 	StepHashes    map[int][32]byte
 }
-
-// PaneWatchState aliases the watch state record.
-type PaneWatchState = paneWatchState
-
-// paneEchoBase is the resolved transcript position before a send is typed.
-type paneEchoBase struct {
-	Seq     int
-	History string
-}
-
-// PaneEchoBase aliases the echo-base result.
-type PaneEchoBase = paneEchoBase
-
-// paneParentSubagentInfo is the cached parent-to-subagent detection result.
-type paneParentSubagentInfo struct {
-	File      os.FileInfo
-	Path      string
-	HasInvoke bool
-	Children  map[string]bool
-}
-
-// PaneParentSubagentInfo aliases the cached subagent info record.
-type PaneParentSubagentInfo = paneParentSubagentInfo
-
-// paneNotifier is the subset of the hub peer the watch pushes through.
-type paneNotifier interface {
-	NotifyContext(ctx context.Context, method string, params any) error
-}
-
-// PaneNotifier aliases the notifier port for the node adapter.
-type PaneNotifier = paneNotifier
 
 // PaneNotice is a pane's history while its conversation is not known: one
 // notice, in the node's own language like its other lines (one watch serves
@@ -279,7 +176,7 @@ func PaneHistoryToolUses(h agytranscript.AgyHistory) map[string]proto.Item {
 
 // PaneHistoryPage runs the session.items pager for an agy history. The node
 // shim assembles the returned typed page into its untyped wire payload.
-func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p panePageParams, id string) panePage {
+func PaneHistoryPage(uses PanePageUses, h agytranscript.AgyHistory, root *os.Root, p panePageParams, id string) panePage {
 	if p.UserInputs {
 		items := h.Items()
 		if p.BeforeSeq > 0 {
@@ -309,7 +206,7 @@ func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p
 		}
 		light := PaneLightItems(items)
 		PaneHistoryWithOutputFullSizes(h, root, light)
-		d.AttachUses(id, light, false, nil)
+		uses.AttachUses(id, light, false, nil)
 		spanFrom := max(0, p.FromSeq-1)
 		spanTo := min(h.Seq(), p.ThroughSeq)
 		if more && len(items) > 0 {
@@ -327,7 +224,7 @@ func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p
 	if p.AfterSeq != nil {
 		page, span, more := PaneHistoryAfter(h, *p.AfterSeq)
 		PaneHistoryWithOutputFullSizes(h, root, page)
-		d.AttachUsesLazy(id, page, true, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
+		uses.AttachUsesLazy(id, page, true, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
 		hasMore := false
 		moreAfter := more
 		return panePage{Items: page, Span: span, Continues: true, HasMore: &hasMore, MoreAfter: &moreAfter}
@@ -365,7 +262,7 @@ func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p
 	}
 	items = PaneLightItems(items[start:])
 	PaneHistoryWithOutputFullSizes(h, root, items)
-	d.AttachUsesLazy(id, items, p.BeforeSeq == 0, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
+	uses.AttachUsesLazy(id, items, p.BeforeSeq == 0, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
 	if p.FoldWork && p.BeforeSeq == 0 {
 		items = transcript.FoldWorkLatest(items)
 	} else if p.FoldWork {
@@ -385,334 +282,174 @@ func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p
 	return panePage{Items: items, TurnOrigin: origin, Span: span, HasMore: &hasMore}
 }
 
-// PaneResolveEchoBase resolves the current agy pane transcript sequence
-// before a send is typed so echo matching only claims USER_INPUT records
-// written after this send.
-func PaneResolveEchoBase(d paneFSMDeps, id, pane string) paneEchoBase {
-	conversation := d.Conversation(id, pane)
-	if conversation == "" {
-		return paneEchoBase{}
-	}
-	if d.Conversation(id, pane) != conversation {
-		return paneEchoBase{}
-	}
-	dir := d.RootFor(conversation)
-	root, err := d.Brain(dir, conversation)
-	if err != nil {
-		return paneEchoBase{}
-	}
-	defer root.Close()
-	h, _, err := d.Read(root, filepath.Join(dir, conversation), conversation, nil)
-	if err != nil {
-		return paneEchoBase{}
-	}
-	return paneEchoBase{Seq: h.Seq(), History: h.Token()}
-}
-
-// PaneConversation resolves the pane's active parent agy conversation while
-// ignoring built-in subagent conversation IDs reported via inherited
-// HERDR_PANE_ID hooks (#13336, #32816).
-func PaneConversation(d paneFSMDeps, id, pane string) string {
-	for range 3 {
-		look, known, ok := d.Look(id, pane)
-		if !ok || known != "" {
-			return known
-		}
-		bound := look.Bound()
-		next, result, keepBound := d.ReconcileReports(rawReports(look.Pair()),
-			panebind.NewBinding(bound.Conversation(), bound.Verified(), rawReports(bound.VerifiedFor())), look.Cleared())
-		verifiedFor := panes.NewAgyPair(next.VerifiedFor().Herdr(), next.VerifiedFor().Hook())
-		switch d.Settle(id, pane, look, panes.NewAgyBinding(next.Conversation(), next.Verified(), verifiedFor)) {
-		case panes.AgyTaken:
-			return result
-		case panes.AgyLeft:
-			return ""
-		case panes.AgyContested:
-			if !keepBound {
-				return ""
-			}
-		}
-	}
-	return ""
+// JudgePaneLook reconciles the conversations look found reported for a pane
+// while ignoring built-in subagent conversation IDs reported via inherited
+// HERDR_PANE_ID hooks (#13336, #32816). It returns the binding to settle, the
+// conversation the pane then shows, and whether a contested settle is worth
+// another look.
+func JudgePaneLook(env panebind.Env, look panes.AgyLook) (next panes.AgyBinding, conversation string, retry bool) {
+	bound := look.Bound()
+	binding, conversation, retry := env.ReconcileReports(rawReports(look.Pair()),
+		panebind.NewBinding(bound.Conversation(), bound.Verified(), rawReports(bound.VerifiedFor())), look.Cleared())
+	verifiedFor := panes.NewAgyPair(binding.VerifiedFor().Herdr(), binding.VerifiedFor().Hook())
+	return panes.NewAgyBinding(binding.Conversation(), binding.Verified(), verifiedFor), conversation, retry
 }
 
 func rawReports(p panes.AgyPair) panebind.RawReports {
 	return panebind.NewRawReports(p.Herdr(), p.Hook())
 }
 
-// PaneLastTurnItems bounds a cold-rebuild reconciliation page to the last
-// turn by wire size.
-func PaneLastTurnItems(items []proto.Item, size func(proto.Item) int) []proto.Item {
-	return panebind.LastTurnItems(items, func(it proto.Item) int { return size(transcript.LightItem(it)) })
+func lightItemSize(it proto.Item) int { return sessionexec.ItemSize(transcript.LightItem(it)) }
+
+// PaneWatchBatch is one session.items push of a watch and the state once it is
+// sent.
+type PaneWatchBatch struct {
+	items []proto.Item
+	span  transcript.Span
+	next  PaneWatchState
 }
 
-// PaneCanInlineInitialBind reports whether a tiny brand-new conversation's
-// initial items fit the inline first-bind push.
-func PaneCanInlineInitialBind(items []proto.Item, size func(proto.Item) int) bool {
-	return panebind.CanInlineInitialBind(items, func(it proto.Item) int { return size(transcript.LightItem(it)) })
+// Items returns the light items to send; none is a history reset at the tip.
+func (b PaneWatchBatch) Items() []proto.Item { return b.items }
+
+// Span returns the range the batch covers.
+func (b PaneWatchBatch) Span() transcript.Span { return b.span }
+
+// Next returns the watch's state once the batch is sent.
+func (b PaneWatchBatch) Next() PaneWatchState { return b.next }
+
+// PaneWatchPlan is what one tick of a watch sends of a history.
+type PaneWatchPlan struct {
+	history agytranscript.AgyHistory
+	start   PaneWatchState
+	lead    *PaneWatchBatch
 }
 
-// PanePollWatch performs one agy watcher read/push tick. The caller must hold
-// the per-id output lock (node pushLock) for the whole call, including the
-// state copy the node adapter makes before and after it; the node also owns
-// the watch registration.
-func PanePollWatch(d paneFSMDeps, id string, ctx context.Context, a *paneWatchState) {
-	if ctx.Err() != nil {
-		return
+// PlanWatchTick compares a just-read history with what the watch has sent.
+// baseline is the last observed baseline of the session, hasBaseline whether
+// there is one: a first tick with a sequence of the client's goes by it.
+func PlanWatchTick(h agytranscript.AgyHistory, conversation string, state PaneWatchState, baseline WatchBaseline, hasBaseline bool) PaneWatchPlan {
+	initial := state.History == ""
+	clientSince := initial && state.Since > 0
+	hasBaseline = hasBaseline && clientSince
+	if initial && state.Since == 0 {
+		state.Since = h.Seq() // the first page is the subscriber's backlog
 	}
-	convNow := func() string {
-		if a.FixedConv != "" {
-			return a.FixedConv
-		}
-		return d.Conversation(id, a.Pane)
-	}
-	h := PaneNotice(id)
-	conversation := convNow()
-	var info *agytranscript.PaneFiles
-	var brainRoot *os.Root
-	if conversation != "" {
-		h = d.StepsHistory(conversation)
-		dir := d.RootFor(conversation)
-		root, err := d.Brain(dir, conversation)
-		if err == nil {
-			brainRoot = root
-			defer root.Close()
-			var previous *agytranscript.PaneFiles
-			if a.Conversation == conversation {
-				previous = a.File
-			}
-			h, info, err = d.Read(root, filepath.Join(dir, conversation), conversation, previous)
-		}
-		if err != nil && (!errors.Is(err, os.ErrNotExist) || a.File != nil && a.Conversation == conversation) {
-			return
-		}
-		if h.Token() == "" || convNow() != conversation {
-			return
-		}
-		h.SetItems(d.EchoItems(id, d.EchoItems(paneAgent+"-"+conversation, h.Items())))
-	}
-	since := a.Since
-	initial := a.History == ""
-	clientSince := initial && since > 0
-	if initial && since == 0 {
-		a.Since = h.Seq() // the first page is the subscriber's backlog
-		since = h.Seq()
-	}
-	var baselineHistory string
-	var baselineHashes map[int][32]byte
-	hasBaseline := false
-	if clientSince {
-		baselineHistory, baselineHashes, _, hasBaseline = d.BaselineFor(id)
-	}
-	clientHistoryMismatch := initial && a.ClientHistory != "" && a.ClientHistory != h.Token()
-	reset := a.History != "" && a.History != h.Token() || since > h.Seq() ||
-		clientHistoryMismatch ||
-		(clientSince && hasBaseline && baselineHistory != "" && baselineHistory != h.Token())
-	if reset {
-		a.StepHashes = nil
-		if convNow() != conversation {
-			return
-		}
-		if !clientHistoryMismatch && a.Conversation == "" && conversation != "" && !hasBaseline && PaneCanInlineInitialBind(h.Items(), d.ItemSize) {
+	clientHistoryMismatch := initial && state.ClientHistory != "" && state.ClientHistory != h.Token()
+	reset := !initial && state.History != h.Token() || state.Since > h.Seq() || clientHistoryMismatch ||
+		hasBaseline && baseline.History != "" && baseline.History != h.Token()
+	plan := PaneWatchPlan{history: h}
+	switch {
+	case reset:
+		state.StepHashes = nil
+		next := state
+		next.Since, next.History = h.Seq(), h.Token()
+		lead := PaneWatchBatch{items: []proto.Item{}, span: transcript.Span{History: h.Token(), From: h.Seq(), To: h.Seq()}, next: next}
+		if !clientHistoryMismatch && state.Conversation == "" && conversation != "" && !hasBaseline &&
+			panebind.CanInlineInitialBind(h.Items(), lightItemSize) {
 			// First bind from the placeholder notice to a tiny brand-new conversation:
 			// push its initial items once so echo-tagged first prompts land immediately.
-			if d.Peer() != nil {
-				items := PaneLightItems(h.Items())
-				PaneHistoryWithOutputFullSizes(h, brainRoot, items)
-				span := transcript.Span{History: h.Token(), From: 0, To: h.Seq()}
-				d.AttachUsesLazy(id, items, true, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
-				err := d.NotifySessionItems(ctx, id, items, span)
-				if err != nil {
-					return
-				}
-			}
-		} else if d.Peer() != nil {
-			// Never replay the entire unfolded history from seq 0 over the watch stream:
-			// emit a single lightweight history-reset span at the new tip so subscribed
+			// Otherwise never replay the entire unfolded history from seq 0 over the watch
+			// stream: a single lightweight history-reset span at the new tip makes subscribed
 			// clients reload only the folded latest window on demand.
-			span := transcript.Span{History: h.Token(), From: h.Seq(), To: h.Seq()}
-			err := d.NotifySessionItems(ctx, id, []proto.Item{}, span)
-			if err != nil {
-				return
-			}
+			lead.items, lead.span.From = PaneLightItems(h.Items()), 0
 		}
-		a.Since, since = h.Seq(), h.Seq()
-		a.History = h.Token()
-	} else if len(h.StepHashes()) > 0 {
-		var updated []proto.Item
-		var compare map[int][32]byte
-		if !initial && len(a.StepHashes) > 0 {
-			compare = a.StepHashes
-		} else if clientSince && hasBaseline && len(baselineHashes) > 0 {
-			compare = baselineHashes
+		plan.lead = &lead
+	case len(h.StepHashes()) > 0:
+		if updated := watchUpdates(h, state, baseline, clientSince, hasBaseline); len(updated) > 0 {
+			plan.lead = &PaneWatchBatch{items: PaneLightItems(updated), span: transcript.Span{History: h.Token(), From: state.Since, To: state.Since}, next: state}
 		}
-		if len(compare) > 0 {
-			// Push in-place updates for steps at or before `since` (such as a RUNNING step
-			// finishing with new content) without bumping the history token or resetting the watcher.
-			for _, it := range h.Items() {
-				if it.Seq > since {
-					break
-				}
-				curHash, ok := h.StepHashes()[it.Seq]
-				if !ok {
-					continue
-				}
-				if prevHash, seen := compare[it.Seq]; !seen || prevHash != curHash {
-					updated = append(updated, it)
-				}
-			}
-		} else if clientSince && !hasBaseline {
+	}
+	plan.start = state
+	return plan
+}
+
+// watchUpdates are the items at or before the watch's sequence to send again: a
+// step changed in place (such as a RUNNING one finishing with new content)
+// neither bumps the history token nor resets the watcher.
+func watchUpdates(h agytranscript.AgyHistory, state PaneWatchState, baseline WatchBaseline, clientSince, hasBaseline bool) []proto.Item {
+	compare := state.StepHashes
+	if clientSince {
+		if !hasBaseline {
 			// Cold watch rebuild with client since > 0 and no prior step-hash baseline
 			// (for example after a node restart): push a bounded trailing turn at seq <= since
 			// so any in-place completion written while unwatched is reconciled.
-			updated = PaneLastTurnItems(h.Items()[:panebind.After(h.Items(), since)], d.ItemSize)
+			return panebind.LastTurnItems(h.Items()[:panebind.After(h.Items(), state.Since)], lightItemSize)
 		}
-		if len(updated) > 0 {
-			if convNow() != conversation {
-				return
-			}
-			if d.Peer() != nil {
-				span := transcript.Span{History: h.Token(), From: since, To: since}
-				light := PaneLightItems(updated)
-				PaneHistoryWithOutputFullSizes(h, brainRoot, light)
-				d.AttachUsesLazy(id, light, true, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
-				err := d.NotifySessionItems(ctx, id, light, span)
-				if err != nil {
-					return
-				}
-			}
-		}
+		compare = baseline.StepHashes
 	}
-	for since < h.Seq() {
-		items, span, more := PaneHistoryAfter(h, since)
-		PaneHistoryWithOutputFullSizes(h, brainRoot, items)
-		if convNow() != conversation {
-			return
-		}
-		if d.Peer() != nil {
-			d.AttachUsesLazy(id, items, true, func() map[string]proto.Item { return PaneHistoryToolUses(h) })
-			err := d.NotifySessionItems(ctx, id, items, span)
-			if err != nil {
-				return
-			}
-		}
-		a.Since, since = span.To, span.To
-		a.History = h.Token()
-		if !more {
+	if len(compare) == 0 {
+		return nil
+	}
+	var updated []proto.Item
+	for _, it := range h.Items() {
+		if it.Seq > state.Since {
 			break
 		}
+		if sum, ok := h.StepHashes()[it.Seq]; ok {
+			if prev, seen := compare[it.Seq]; !seen || prev != sum {
+				updated = append(updated, it)
+			}
+		}
 	}
-	a.StepHashes = PaneCopyStepHashes(h.StepHashes(), a.Since)
-	a.History, a.File, a.Conversation = h.Token(), info, conversation
-	if len(a.StepHashes) > 0 {
-		d.BaselineRecord(id, h.Token(), a.StepHashes, true)
+	return updated
+}
+
+// Start returns the watch's state before anything of the plan is sent.
+func (p PaneWatchPlan) Start() PaneWatchState { return p.start }
+
+// Batches yields the pushes in order: a reset or the steps changed in place,
+// then the pages written since, each built when it is asked for.
+func (p PaneWatchPlan) Batches() iter.Seq[PaneWatchBatch] {
+	return func(yield func(PaneWatchBatch) bool) {
+		state := p.start
+		if p.lead != nil {
+			if !yield(*p.lead) {
+				return
+			}
+			state = p.lead.next
+		}
+		for more := true; more && state.Since < p.history.Seq(); {
+			var items []proto.Item
+			var span transcript.Span
+			items, span, more = PaneHistoryAfter(p.history, state.Since)
+			state.Since, state.History = span.To, p.history.Token()
+			if !yield(PaneWatchBatch{items: items, span: span, next: state}) {
+				return
+			}
+		}
 	}
 }
 
-// PaneServeConversation serves an agy pane RPC (items, item, image,
-// visualization, watch, navigation and the items window) for one pane.
-func PaneServeConversation(d paneFSMDeps, ctx context.Context, method, id, pane, fixedConv string, raw json.RawMessage) (any, error, bool) {
-	var p panePageParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, err, true
-	}
-	if method == "session.watch" {
-		d.WatchAgy(ctx, id, pane, fixedConv, p.SinceSeq, p.History)
-		return d.OKResult(nil), nil, true
-	}
-	convNow := func() string {
-		if fixedConv != "" {
-			return fixedConv
-		}
-		return d.Conversation(id, pane)
-	}
-	var brainRoot *os.Root
-	h := PaneNotice(id)
-	conversation := convNow()
-	if conversation != "" {
-		h = d.StepsHistory(conversation)
-		dir := d.RootFor(conversation)
-		root, err := d.Brain(dir, conversation)
-		if err == nil {
-			brainRoot = root
-			defer root.Close()
-			h, _, err = d.Read(root, filepath.Join(dir, conversation), conversation, nil)
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read Antigravity transcript: %w", err), true
-		}
-		if err == nil && convNow() == conversation {
-			h.SetItems(d.EchoItems(id, d.EchoItems(paneAgent+"-"+conversation, h.Items())))
-		}
-		if method == "session.image" {
-			media, found := h.Media()[p.ItemID]
-			if found && convNow() == conversation {
-				image, err := d.MediaImage(media, root)
-				if convNow() == conversation {
-					return image, err, true
-				}
-			}
-		}
-		if method == "session.visualization" {
-			for _, it := range h.Items() {
-				if it.ID == p.ItemID && it.Visualization != nil && convNow() == conversation {
-					html, err := d.ReadVisualization(dir, conversation, it.Visualization.Path)
-					if convNow() == conversation {
-						return html, err, true
-					}
-					break
-				}
-			}
-		}
-		if method == "session.item" {
-			for _, it := range h.Items() {
-				if it.ID != p.ItemID {
-					continue
-				}
-				if step, ok := h.Outputs()[it.ID]; ok {
-					path := filepath.Join(".system_generated", "steps", fmt.Sprint(step), "output.txt")
-					if output, err := d.ReadFile(root, path); err == nil {
-						it.Text = d.ToolOutput(string(output))
-					}
-				}
-				if convNow() == conversation {
-					one := []proto.Item{it}
-					d.AttachUses(id, one, false, nil)
-					return one[0], nil, true
-				}
-				break
-			}
-		}
-		if convNow() != conversation {
-			h = PaneNotice(id)
-		}
-	}
-	if method == "session.item" {
-		return nil, &rpc.Error{Code: paneCodeNotFound, Message: "no item"}, true // 404, not a gateway failure (#13470)
-	}
-	if method == "session.image" || method == "session.visualization" {
-		return nil, &rpc.Error{Code: paneCodeNotFound, Message: "no " + strings.TrimPrefix(method, "session.")}, true
-	}
-	if method == proto.MethodSessionInputPreviews || method == proto.MethodSessionItemsWindow {
-		res, err := d.ServeNavigation(ctx, h, method, raw)
-		return res, err, true
-	}
-	if method == "session.items" && conversation != "" && p.BeforeSeq == 0 && p.AfterSeq == nil && p.ThroughSeq == 0 && !p.UserInputs && len(h.StepHashes()) > 0 {
-		d.BaselineRecord(id, h.Token(), PaneCopyStepHashes(h.StepHashes(), h.Seq()), false)
-	}
-	return d.WrapPage(PaneHistoryPage(d, h, brainRoot, p, id)), nil, true
+// Done returns the watch's state once every batch is sent, for the conversation
+// and the file evidence the history was read with.
+func (p PaneWatchPlan) Done(sent PaneWatchState, conversation string, file *agytranscript.PaneFiles) PaneWatchState {
+	sent.StepHashes = PaneCopyStepHashes(p.history.StepHashes(), sent.Since)
+	sent.History, sent.File, sent.Conversation = p.history.Token(), file, conversation
+	return sent
 }
 
-// PaneParentSubagents stats and reads the parent transcript to detect
-// invoke_subagent/send_message/manage_subagents calls, caching the result in
-// the node-owned LRU.
-func PaneParentSubagents(d paneFSMDeps, dir, parent string) paneParentSubagentInfo {
-	if dir == "" || parent == "" || !d.ValidUUID(parent) {
-		return paneParentSubagentInfo{}
+// ParentSubagents is what a parent conversation's transcript tells of the
+// subagents it started or wrote to.
+type ParentSubagents = parentSubagentsDTO
+
+type parentSubagentsDTO struct {
+	File      os.FileInfo
+	Path      string
+	HasInvoke bool
+	Children  map[string]bool
+}
+
+// ParentSubagentsOf stats and reads the transcript of parent under the data
+// directory dir for invoke_subagent, send_message and manage_subagents calls. A
+// settled transcript that did not change answers from the cache.
+func (l *Local) ParentSubagentsOf(dir, parent string) ParentSubagents {
+	if dir == "" || parent == "" || !bgUUIDRe.MatchString(parent) {
+		return ParentSubagents{}
 	}
-	root, err := d.Brain(dir, parent)
+	root, err := agytranscript.Brain(dir, parent)
 	if err != nil {
-		return paneParentSubagentInfo{}
+		return ParentSubagents{}
 	}
 	defer root.Close()
 
@@ -722,22 +459,25 @@ func PaneParentSubagents(d paneFSMDeps, dir, parent string) paneParentSubagentIn
 		rel = agytranscript.FullTranscriptPath
 		info, err = root.Stat(rel)
 		if err != nil || !info.Mode().IsRegular() {
-			return paneParentSubagentInfo{}
+			return ParentSubagents{}
 		}
 	}
 
 	key := filepath.Join(dir, parent)
-	if cached, ok := d.ParentSubsGet(key); ok && cached.Path == rel && d.SameFile(info, cached.File) && time.Since(info.ModTime()) > time.Second {
+	if cached, ok := l.parentSubagents(key); ok && cached.Path == rel && sameFile(info, cached.File) && time.Since(info.ModTime()) > time.Second {
 		return cached
 	}
 
 	raw, err := root.ReadFile(rel)
 	if err != nil {
-		return paneParentSubagentInfo{}
+		return ParentSubagents{}
 	}
 	raw = raw[:bytes.LastIndexByte(raw, '\n')+1]
-	hasInvoke, children := d.ExtractParentSubagents(root, raw, parent)
-	entry := paneParentSubagentInfo{File: info, Path: rel, HasInvoke: hasInvoke, Children: children}
-	d.ParentSubsPut(key, entry)
+	entry := ParentSubagents{File: info, Path: rel}
+	if bytes.Contains(raw, []byte("invoke_subagent")) || bytes.Contains(raw, []byte("send_message")) || bytes.Contains(raw, []byte("manage_subagents")) {
+		found := agysubagent.Extract(parent, agysubagent.StepsFromTranscript(agytranscript.ParseStepsMeta(raw, parent)), agysubagent.ExternalReader(root), time.Time{})
+		entry.HasInvoke, entry.Children = found.HasInvoke(), found.Children()
+	}
+	l.putParentSubagents(key, entry)
 	return entry
 }

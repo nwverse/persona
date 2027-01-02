@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretref"
 	"github.com/nwverse/persona/server/internal/telemetry"
+	"github.com/nwverse/persona/server/internal/textlang"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -1618,5 +1619,5 @@ func (n *Node) processRuntimeItemsPayloadOwned(serial int, gen uint64, scopeKey 
 		},
 		func(items []proto.Item) bool {
 			return n.ttft.annotateOwnedIf(scopeKey, serial, gen, items, allowBind, allowMutate)
-		}, stream.MarkTextLang)
+		}, textlang.MarkItems)
 }

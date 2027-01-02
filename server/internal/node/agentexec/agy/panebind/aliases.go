@@ -31,10 +31,10 @@ func NewShownPane(conversation string, at time.Time) ShownPane {
 // Conversation returns the conversation ID last shown by the pane row.
 func (s ShownPane) Conversation() string { return s.conversation }
 
-// RememberPanes updates shown with panes as of now (skipping rows for which isCleared reports true),
+// RememberPanes updates shown with panes as of now (skipping the rows in cleared),
 // bounds shown to the limit most recent entries, and returns earlier non-current pane rows grouped by
 // conversation, newest first (ties broken by row ID).
-func RememberPanes(shown map[string]ShownPane, panes map[string]string, now time.Time, limit int, isCleared func(id, conversation string) bool) (map[string]ShownPane, map[string][]string) {
+func RememberPanes(shown map[string]ShownPane, panes map[string]string, cleared map[string]bool, now time.Time, limit int) (map[string]ShownPane, map[string][]string) {
 	if len(panes) == 0 && len(shown) == 0 {
 		return shown, nil
 	}
@@ -42,7 +42,7 @@ func RememberPanes(shown map[string]ShownPane, panes map[string]string, now time
 		shown = make(map[string]ShownPane, len(panes))
 	}
 	for id, conversation := range panes {
-		if isCleared != nil && isCleared(id, conversation) {
+		if cleared[id] {
 			continue
 		}
 		shown[id] = ShownPane{conversation: conversation, at: now}

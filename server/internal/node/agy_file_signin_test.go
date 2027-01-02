@@ -5,9 +5,7 @@ package node
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -57,30 +55,6 @@ func agyTokenIso(t *testing.T, token, byFlag bool) agygeminidir.Isolation {
 		t.Fatal(err)
 	}
 	return iso
-}
-
-func TestAgyFileSignInAssignmentLetsAnExplicitValueWin(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX sh")
-	}
-	_, dataDir := agyTokenHome(t, true)
-	a := agy.FileSignInAssignment(dataDir)
-	if a == "" {
-		t.Fatal("a data directory with a token file needs the assignment")
-	}
-	for _, c := range []struct{ preset, want string }{{"unset " + agy.FileSignInEnv, "1"}, {agy.FileSignInEnv + "=0", "0"}, {agy.FileSignInEnv + "=", ""}} {
-		out, err := exec.Command("/bin/sh", "-c", c.preset+"; export "+a+"; printf %s \"$"+agy.FileSignInEnv+"\"").Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(out) != c.want {
-			t.Errorf("%s: got %q, want %q", c.preset, out, c.want)
-		}
-	}
-	_, without := agyTokenHome(t, false)
-	if a := agy.FileSignInAssignment(without); a != "" {
-		t.Errorf("without a token file: %q, want none", a)
-	}
 }
 
 func TestAgyLauncherModelsKeepsFileSignIn(t *testing.T) {

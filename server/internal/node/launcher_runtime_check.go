@@ -51,7 +51,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if _, err := n.agyChannelFor(ctx, name); err != nil {
 			return proto.LauncherCheck{Agent: agyAgent, Error: err.Error()}
 		}
-		if _, signedIn, err := readAgyProfileSignIn(n.home, id); err != nil || !signedIn {
+		if _, signedIn, err := agyprofile.ReadSignIn(n.home, id); err != nil || !signedIn {
 			return proto.LauncherCheck{Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}
 		}
 	}

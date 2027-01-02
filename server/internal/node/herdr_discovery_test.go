@@ -359,7 +359,7 @@ func TestHerdrTraexStatusFromScreen(t *testing.T) {
 	assertTrace(t, f.trace(), []string{call("session.snapshot", nil)})
 
 	// Past 2 s: read again, once each. A failed read keeps the last status; a pane never read is unknown.
-	ageTraexStatus()
+	ageTraexStatus("w4:p1", "w4:p2", "w4:p3")
 	seedTraexPane(third, "w4:p4")
 	f.handle("pane.read", func(p map[string]any) any {
 		if p["pane_id"] == "w4:p1" || p["pane_id"] == "w4:p4" {

@@ -16,11 +16,8 @@ func TestPaneHistoryPageTurnOriginSurvivesCompactionAndLongTail(t *testing.T) {
 		{ID: "tool", Seq: 5, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool-synthetic", Text: "work"},
 	}
 	h := *agytranscript.NewAgyHistory().SetToken("synthetic-history").SetSeq(5).SetItems(items)
-	deps := PaneFSMDeps{
-		AttachUses:     func(string, []proto.Item, bool, map[string]proto.Item) bool { return true },
-		AttachUsesLazy: func(string, []proto.Item, bool, func() map[string]proto.Item) bool { return true },
-	}
-	page := PaneHistoryPage(deps, h, nil, PanePageParams{Turns: 1}, "runtime-synthetic")
+	uses := paneTestUses{}
+	page := PaneHistoryPage(uses, h, nil, PanePageParams{Turns: 1}, "runtime-synthetic")
 	if page.TurnOrigin == nil || !page.TurnOrigin.Complete || page.TurnOrigin.Opening == nil {
 		t.Fatalf("turn origin = %+v", page.TurnOrigin)
 	}
@@ -29,8 +26,16 @@ func TestPaneHistoryPageTurnOriginSurvivesCompactionAndLongTail(t *testing.T) {
 		t.Fatalf("origin = %+v, want only the current owner input", page.TurnOrigin)
 	}
 
-	older := PaneHistoryPage(deps, h, nil, PanePageParams{Turns: 1, BeforeSeq: 4}, "runtime-synthetic")
+	older := PaneHistoryPage(uses, h, nil, PanePageParams{Turns: 1, BeforeSeq: 4}, "runtime-synthetic")
 	if older.TurnOrigin != nil {
 		t.Fatalf("older page returned turn origin: %+v", older.TurnOrigin)
 	}
+}
+
+type paneTestUses struct{}
+
+func (paneTestUses) AttachUses(string, []proto.Item, bool, map[string]proto.Item) bool { return true }
+
+func (paneTestUses) AttachUsesLazy(string, []proto.Item, bool, func() map[string]proto.Item) bool {
+	return true
 }

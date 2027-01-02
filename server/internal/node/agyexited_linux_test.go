@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,7 +48,7 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 		{"aaaaaaaa-0000-4000-8000-000000000007", project, `"agy_native":true`, "left", proto.StatusOffline},      // the user closed it
 	}
 	// The user closed the seventh from Persona: its pane's row went, and its own row is the companion's now (agystopped.go).
-	n.agyStopped = map[string]agyStop{convs[6].id: agy.NewStopMark("agy-w1-p7", time.Now())}
+	n.agyLocal.NoteStop(convs[6].id, "agy-w1-p7", time.Now())
 	causes := map[string]proto.StopCause{convs[6].id: proto.StopUser} // the others offline: unknown
 	rows := make([]string, 0, len(convs))
 	for _, c := range convs {
@@ -105,13 +104,13 @@ func TestAgyExternalBackgroundAfterCLIExit(t *testing.T) {
 	input := agyExitTestTranscript
 	transcript := agyTestFile(t, root, agyTestID, input)
 	meta, ok := n.agyTranscriptMeta(agyTestID)
-	if !ok || meta.Turn().FinalSeq() != 3 || len(meta.background.Running()) != 1 {
+	if !ok || meta.Turn().FinalSeq() != 3 || len(meta.Background().Running()) != 1 {
 		t.Fatalf("expected completed turn with one unfinished task, got %+v", meta)
 	}
 
 	n.runtimes = newRuntimeDir()
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
-	background, err := json.Marshal(meta.background.Running())
+	background, err := json.Marshal(meta.Background().Running())
 	if err != nil {
 		t.Fatal(err)
 	}

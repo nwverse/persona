@@ -119,6 +119,24 @@ func TestUsageMeterAgyEndToEnd(t *testing.T) {
 	}
 }
 
+// learnAgyRoots has n know other accounts' data directories, as it does once a pane or a runtime of theirs was seen with
+// a conversation; the directories are left as they were.
+func learnAgyRoots(t *testing.T, n *Node, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		made := os.Mkdir(filepath.Join(dir, "brain"), 0o700) == nil
+		n.rememberAgyRoot(dir)
+		if made {
+			if err := os.Remove(filepath.Join(dir, "brain")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.Contains(n.agyRoots.Extra(), dir) {
+			t.Fatalf("%s is not taken for an Antigravity data directory", dir)
+		}
+	}
+}
+
 // Custom ANTIGRAVITY_CLI_CONFIG_DIR, extra multi-account roots (with symlink dedup), empty/missing dir,
 // and session-scope exclusion are handled cleanly.
 func TestUsageAgyRootsAndScope(t *testing.T) {
@@ -133,9 +151,7 @@ func TestUsageAgyRootsAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", custom)
-	n.agyRoots.mu.Lock()
-	n.agyRoots.extra = []string{extra, extraLink}
-	n.agyRoots.mu.Unlock()
+	learnAgyRoots(t, n, extra, extraLink)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	// Empty/missing brain dir returns nothing without error.
@@ -250,9 +266,7 @@ func TestUsageAgyT3ProfileAlsoExtraRootCountsOnce(t *testing.T) {
 		agyPlannerLine(1, "DONE", now, "gemini-4-neon-medium", 100, 200, 10))
 	pOnly := writeAgyTranscript(t, only, "88888888-8888-4888-8888-888888888888", agyTranscriptPath,
 		agyPlannerLine(1, "DONE", now, "gemini-4-neon-medium", 1000, 2000, 20))
-	n.agyRoots.mu.Lock()
-	n.agyRoots.extra = []string{learned, link}
-	n.agyRoots.mu.Unlock()
+	learnAgyRoots(t, n, learned, link)
 
 	listed, m := meterAgy(t, n, cutoff)
 	if len(listed) != 2 || !slices.Contains(listed, pLearned) || !slices.Contains(listed, pOnly) {

@@ -249,34 +249,6 @@ func TestAgySettingsOrchestratorOptionsValidationAndCleanup(t *testing.T) {
 	}
 }
 
-func TestAgyWorkAgentCommandAndEffortModel(t *testing.T) {
-	if got := agyEffortModel("gemini-4-neon-high", "xhigh"); got != "gemini-4-neon-xhigh" {
-		t.Fatalf("agyEffortModel regular = %q, want gemini-4-neon-xhigh", got)
-	}
-	if got := agyEffortModel("gemini-pro-orchestrator-neon", "xhigh"); got != "gemini-pro-orchestrator-neon" {
-		t.Fatalf("agyEffortModel orchestrator = %q, want gemini-pro-orchestrator-neon", got)
-	}
-
-	catalog := agyOrchestratorFixtureCatalog()
-	settingsJSON := agyLaunchSettingsJSON("gemini", &proto.OrchestratorConfig{
-		Planner:  "gemini-4-neon-xhigh",
-		Executor: "gemini-4-hydrogen-medium",
-	}, catalog)
-	if settingsJSON == "" {
-		t.Fatal("expected non-empty settingsJSON")
-	}
-	cmd := workAgentCommandWithSettings("agy", agyAgent, "gemini-pro-orchestrator-neon", "xhigh", "auto", settingsJSON)
-	if strings.Contains(cmd, "--effort") || strings.Contains(cmd, "gemini-pro-orchestrator-neon-xhigh") {
-		t.Fatalf("unexpected effort flag or suffix in command: %s", cmd)
-	}
-	if !strings.Contains(cmd, "--settings ") {
-		t.Fatalf("expected --settings in command: %s", cmd)
-	}
-	if !strings.Contains(cmd, "Gemini 4 Neon (XHigh)") || !strings.Contains(cmd, "Gemini 4 Hydrogen (Medium)") || !strings.Contains(cmd, "modelProvider") {
-		t.Fatalf("expected resolved role display names & modelProvider in settings payload: %s", cmd)
-	}
-}
-
 func TestAgyPaneModesAndSessionModesFailClosed(t *testing.T) {
 	n, _ := testNode(t)
 	pane := host.Agent{Agent: agyAgent, PaneID: "w1:p1"}

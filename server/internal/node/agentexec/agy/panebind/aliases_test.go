@@ -69,7 +69,7 @@ func TestAgyAliasesNameTheRecentPanes(t *testing.T) {
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	pane := func(i int) string { return fmt.Sprintf("agy-w1-p%d", i) }
 	for i := range panebind.DefaultShownLimit + 2 {
-		shown, _ = panebind.RememberPanes(shown, map[string]string{pane(i): migPbTestID}, at.Add(time.Duration(i)*time.Second), panebind.DefaultShownLimit, nil)
+		shown, _ = panebind.RememberPanes(shown, map[string]string{pane(i): migPbTestID}, nil, at.Add(time.Duration(i)*time.Second), panebind.DefaultShownLimit)
 	}
 	if len(shown) != panebind.DefaultShownLimit {
 		t.Fatalf("%d panes remembered, want %d", len(shown), panebind.DefaultShownLimit)
@@ -80,15 +80,13 @@ func TestAgyAliasesNameTheRecentPanes(t *testing.T) {
 		}
 	}
 	// A cleared conversation must not be recorded in shown.
-	shown, _ = panebind.RememberPanes(shown, map[string]string{"agy-w1-cleared": migPbOtherTestID}, at.Add(time.Hour), panebind.DefaultShownLimit, func(id, conv string) bool {
-		return id == "agy-w1-cleared" && conv == migPbOtherTestID
-	})
+	shown, _ = panebind.RememberPanes(shown, map[string]string{"agy-w1-cleared": migPbOtherTestID}, map[string]bool{"agy-w1-cleared": true}, at.Add(time.Hour), panebind.DefaultShownLimit)
 	if _, ok := shown["agy-w1-cleared"]; ok {
 		t.Fatal("cleared pane row was recorded in shown")
 	}
 	apply := func() []proto.Session {
 		var earlier map[string][]string
-		shown, earlier = panebind.RememberPanes(shown, nil, at.Add(2*time.Hour), panebind.DefaultShownLimit, nil)
+		shown, earlier = panebind.RememberPanes(shown, nil, nil, at.Add(2*time.Hour), panebind.DefaultShownLimit)
 		list := []proto.Session{{SessionID: "agy-" + migPbTestID, Agent: "agy"}, {SessionID: pane(panebind.DefaultShownLimit), Agent: "agy"}}
 		panebind.ApplyConversationAliases(list, nil, earlier, "agy", panebind.DefaultAliasesLimit)
 		return list

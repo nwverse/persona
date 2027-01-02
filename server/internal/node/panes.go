@@ -1,20 +1,26 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -101,9 +107,20 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 }
 
 // sessionOfPane is the agent session bound to a pane ("" for a plain shell); the same one every time when two claim it.
-func (n *Node) sessionOfPane(pane string) string {
+func (n *Node) sessionOfPane(pane string) string { return sessionInPane(n.panes.View(), pane) }
+
+// paneCallerIn is the agent session running in pane as v has it: the one the host shows there, else the one its hooks
+// bound it to.
+func paneCallerIn(v panes.View, pane string) string {
+	if pane == "" {
+		return ""
+	}
+	return cmp.Or(sessionInPane(v, pane), v.Session(pane))
+}
+
+func sessionInPane(v panes.View, pane string) string {
 	best := ""
-	for id, a := range n.panes.View().Agents() {
+	for id, a := range v.Agents() {
 		if a.PaneID == pane && (best == "" || id < best) {
 			best = id
 		}
@@ -228,4 +245,74 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	created := &host.Created{SlotID: p.TabID, SpaceID: p.WorkspaceID, Pane: ref}
 	return n.start(withAdoptedPane(ctx, created, names), cwd, launcher, "", "", p.WorkspaceID, "", "", "", "", "")
+}
+
+// agyPaneFacts copies the ownership rows for pane from one pane view while the
+// node lock is held, so the agy decision never reads a view that changed mid-call.
+func (n *Node) agyPaneFacts(pane string) agy.PaneFacts {
+	var f agy.PaneFacts
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v := n.panes.View()
+	if f.CallerID = paneCallerIn(v, pane); f.CallerID != "" {
+		f.CallerOwnsLaunch = n.state != nil && n.state.OwnsLaunch(f.CallerID)
+		a, ok := v.AgentOK(f.CallerID)
+		f.CallerFound, f.CallerAgent = ok, a.Agent
+	}
+	f.AgentTerms = n.terminals.OpenedFor(pane)
+	_, f.PendingID = n.terminals.Pending(pane)
+	collect := func(seq iter.Seq[host.Agent]) []agy.PaneRow {
+		var out []agy.PaneRow
+		for p := range seq {
+			if p.PaneID != pane {
+				continue
+			}
+			out = append(out, agy.PaneRow{
+				Agent:         p.Agent,
+				RestoreFailed: p.RestoreFailed,
+				Owned:         n.terminals.Owner(n.state, v, p) != "",
+			})
+		}
+		return out
+	}
+	f.HostRows = collect(v.HostAgents())
+	f.LayoutRows = collect(v.AllLayoutPanes())
+	return f
+}
+
+// ompFallbackPanes are the live omp panes known only by their fallback ids.
+func (n *Node) ompFallbackPanes() []light.LivePane {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.listPolicy.FallbackPanes(n.panes.View())
+}
+
+// settleAgy settles one agy look under the node lock, the lock a clear ends the binding and its alias under, and
+// records the shown conversation in the agy owner when the pane took the binding: neither comes back alone.
+func (n *Node) settleAgy(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	settled := n.panes.SettleAgy(id, pane, look, next)
+	if settled == panes.AgyTaken && next.Conversation() != "" {
+		n.agyLocal.MarkShown(id, next.Conversation(), time.Now())
+	}
+	return settled
+}
+
+// rememberAgyPanes keeps, as of now, the conversation each pane row in shown shows, and answers the remembered rows
+// absent from this pass, most recent first. The cleared conversations and the memory are read and written under one
+// node lock: a clear ends both, and a pass that began before it must not bring the alias back.
+func (n *Node) rememberAgyPanes(shown map[string]string, now time.Time) map[string][]string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v := n.panes.View()
+	cleared := map[string]bool{}
+	for id, conversation := range shown {
+		for pane := range v.AgyClearedIn(conversation) {
+			if otherSession(host.Agent{Agent: agyAgent, PaneID: pane}) == id {
+				cleared[id] = true
+			}
+		}
+	}
+	return n.agyLocal.RememberShown(shown, cleared, now)
 }

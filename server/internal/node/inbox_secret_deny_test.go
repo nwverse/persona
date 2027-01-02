@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,7 +183,7 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	n.dir = filepath.Join(home, ".persona")
 
 	profileToken := func(id string) string {
-		return filepath.Join(agyProfileData(agyProfileHome(home, id)), agyProfileToken)
+		return filepath.Join(profile.DataDir(profile.HomeDir(home, id)), profile.TokenFile)
 	}
 	// "work" stands in for a registered profile; "left" has no registry entry, as after a non-purge deregistration.
 	for _, id := range []string{"work", "left"} {

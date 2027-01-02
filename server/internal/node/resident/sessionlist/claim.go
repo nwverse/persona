@@ -162,7 +162,7 @@ func (b *Book) Claim(mu *sync.Mutex, book *panes.PaneBook, observations *scan.Pr
 	for _, a := range family {
 		id := runtime.RuntimePaneSession(a)
 		if a.Agent == light.AgentOmp && a.PaneID != "" {
-			omps = append(omps, familyNote{pane: a.PaneID, session: id}) // the panes that may write a file ompdisk.go lists
+			omps = append(omps, familyNote{pane: a.PaneID, session: id}) // the panes that may write a file omp_history.go lists
 		}
 		if id == "" {
 			id = otherSession(a) // nothing reported its session yet: the pane is the row, terminal only (pi.go)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"net"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func TestAgyProfileCLIRemovalDrainsBeforePurge(t *testing.T) {
 		if ctx.Err() == nil {
 			t.Fatal("CLI removal left a request running")
 		}
-		_, err := os.Stat(agyProfileHome(home, "work"))
+		_, err := os.Stat(profile.HomeDir(home, "work"))
 		if purge && !os.IsNotExist(err) || !purge && err != nil {
 			t.Fatalf("purge %t: %v", purge, err)
 		}
@@ -66,7 +67,7 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	node := fixture.node
 	for _, id := range []string{"work", "other"} {
 		addAgyProfileFixture(t, fixture.home, id)
-		token := filepath.Join(agyProfileData(agyProfileHome(fixture.home, id)), agyProfileToken)
+		token := filepath.Join(profile.DataDir(profile.HomeDir(fixture.home, id)), profile.TokenFile)
 		writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
 		mustAgyWarmRun(t, node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 	}
@@ -99,11 +100,11 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 func TestAgyProfileDeletionWaitsForDrainBeforeCleanup(t *testing.T) {
 	home := t.TempDir()
 	addAgyProfileFixture(t, home, "work")
-	token := filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken)
+	token := filepath.Join(profile.DataDir(profile.HomeDir(home, "work")), profile.TokenFile)
 	writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
 	failed := errors.New("drain failed")
 	err := removeAgyProfile(home, "work", func(id string) error {
-		if _, err := enabledAgyProfileEnv(home, id); err == nil {
+		if _, err := profile.EnabledEnv(home, id); err == nil {
 			t.Fatal("accepted a new request while draining")
 		}
 		return failed
@@ -125,7 +126,7 @@ func TestAgyProfileDeletionWaitsForDrainBeforeCleanup(t *testing.T) {
 
 func TestAgyProfilesRPC(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", agyProfileData(home))
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", profile.DataDir(home))
 	n, prevOS, prevKC := &Node{home: home}, agyRuntimeGOOS, agy.KeychainStampFn
 	t.Cleanup(func() { agyRuntimeGOOS, agy.KeychainStampFn = prevOS, prevKC })
 	agyRuntimeGOOS, agy.KeychainStampFn = "linux", func() string { return "" }
@@ -151,15 +152,15 @@ func TestAgyProfilesRPC(t *testing.T) {
 	if view := call(assistantwire.AgyProfilesPatchRPC, `{"pool_mode":"pooled","confirm_non_isolated":true}`); view.PoolMode != assistantwire.AgyPoolPooled {
 		t.Fatalf("mode was not saved: %+v", view)
 	}
-	if err := os.MkdirAll(filepath.Join(agyProfileData(home), "brain"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(profile.DataDir(home), "brain"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	artifact := filepath.Join(agyProfileData(home), "brain", "artifact")
+	artifact := filepath.Join(profile.DataDir(home), "brain", "artifact")
 	writeAgyProfileFixture(t, artifact, "preserve")
 	for _, id := range []string{"alpha", "beta"} {
 		call(assistantwire.AgyProfilesAddRPC, `{"id":"`+id+`"}`)
-		data := agyProfileData(agyProfileHome(home, id))
-		writeAgyProfileFixture(t, filepath.Join(data, agyProfileToken),
+		data := profile.DataDir(profile.HomeDir(home, id))
+		writeAgyProfileFixture(t, filepath.Join(data, profile.TokenFile),
 			`{"id_token_email":"fixture`+"@"+`example.test","refresh_token":"secret-marker-`+id+`"}`)
 		writeAgyProfileFixture(t, filepath.Join(data, "conversation_summaries.db"), "private")
 	}
@@ -177,8 +178,8 @@ func TestAgyProfilesRPC(t *testing.T) {
 	if len(view.Profiles) != 2 || view.Profiles[1].DuplicateOf != "" {
 		t.Fatalf("deleted profile stayed visible: %+v", view.Profiles)
 	}
-	data := agyProfileData(agyProfileHome(home, "alpha"))
-	for _, name := range []string{agyProfileToken, "conversation_summaries.db"} {
+	data := profile.DataDir(profile.HomeDir(home, "alpha"))
+	for _, name := range []string{profile.TokenFile, "conversation_summaries.db"} {
 		if _, err := os.Stat(filepath.Join(data, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s was not cleared: %v", name, err)
 		}
@@ -189,7 +190,7 @@ func TestAgyProfilesRPC(t *testing.T) {
 
 	// Unified token pair (agy 1.5.31+) is detected on status and removed on delete.
 	call(assistantwire.AgyProfilesAddRPC, `{"id":"gamma"}`)
-	gammaData := agyProfileData(agyProfileHome(home, "gamma"))
+	gammaData := profile.DataDir(profile.HomeDir(home, "gamma"))
 	writeAgyProfileFixture(t, filepath.Join(gammaData, agy.UnifiedTokenFile),
 		`{"id_token_email":"gamma@example.test","unified":true,"token":{"refresh_token":"secret-marker-gamma"}}`)
 	writeAgyProfileFixture(t, filepath.Join(gammaData, agy.UnifiedSessionFile), "")
@@ -214,7 +215,7 @@ func TestAgyProfilesRPC(t *testing.T) {
 
 func TestAgyProfileDisableNotifiesLaunchersChangedOnDrainFailure(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", agyProfileData(home))
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", profile.DataDir(home))
 	for _, id := range []string{"work", "other"} {
 		addAgyProfileFixture(t, home, id)
 	}

@@ -40,17 +40,6 @@ func (n *Node) BoundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pa
 	}, n.agySwarmWorks)
 }
 
-// Constructors for the aliased AGY transcript read-model types. The model
-// structs keep exported type names but unexported fields, so composite literals
-// go through these constructors and the generated setters.
-func newAgyStep() *agyStep                 { return agytranscript.NewAgyStep() }
-func newAgyToolCall() *agyToolCall         { return agytranscript.NewAgyToolCall() }
-func newAgyHistory() *agyHistory           { return agytranscript.NewAgyHistory() }
-func newAgyRevision() *agyRevision         { return agytranscript.NewAgyRevision() }
-func newAgyMedia() *agyMedia               { return agytranscript.NewAgyMedia() }
-func newAgyPreview() *agyPreview           { return agytranscript.NewAgyPreview() }
-func newAgyTurnEvidence() *agyTurnEvidence { return agytranscript.NewAgyTurnEvidence() }
-
 // applyAgyActivity puts the newest landed tool call on the row as its activity (#26900).
 func (n *Node) applyAgyActivity(s *proto.Session, turn agyTurnEvidence) {
 	agytranscript.ApplyActivity(s, turn, n.liveBook.AgyOff())

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"runtime"
 	"time"
@@ -22,8 +21,6 @@ import (
 // An agy in a terminal no engine runs (Warp, Terminal…) holds its conversation's presence lock, and no pane the node
 // knows runs it (agypresence.go). Holder discovery, language-server selection, and TTL caching live in
 // server/internal/node/agentexec/agy/agyinput/outside.go; this file adapts Node's process/listener hooks and RPC routing.
-
-type agyOutsideCache = agyinput.OutsideCache
 
 // Variables so tests can stand in for the process table, environments, and listeners.
 var (
@@ -119,7 +116,7 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		return nil, stream.Unconfirmed(), true
 	}
 	if method == "session.interrupt" {
-		err := agyOutsideError(ls.CancelCascadeInvocation(ctx, conversation))
+		err := agyinput.DeliveryError(ls.CancelCascadeInvocation(ctx, conversation))
 		return runtimeextras.OKResult(err), err, true
 	}
 	var opts inputwire.SendOptions
@@ -151,7 +148,7 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 				}
 			}
 		}
-		return agyOutsideError(ls.SendCascadeMessage(ctx, conversation, text))
+		return agyinput.DeliveryError(ls.SendCascadeMessage(ctx, conversation, text))
 	}
 	after := stream.RuntimePosition(n.hubWatches().Cursor(id)) // the companion's row shows agy's line
 	if err := n.messages().SendWithSource(id, string(opts.ClientMsgID), msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
@@ -159,19 +156,6 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 	}
 	n.notifySessionsSoon()
 	return map[string]any{"ok": true}, nil, true
-}
-
-// agyOutsideError says a language server's failure as a send refusal: maybe delivered when the request went out and no
-// answer came back, else not delivered.
-func agyOutsideError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, errAgyUnconfirmed):
-		return sessionexec.Uncertain(err)
-	default:
-		return sessionexec.Refusal(termflow.NotDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": err.Error()})
-	}
 }
 
 // agyProcListeners are the TCP ports pid listens on.

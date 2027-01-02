@@ -21,7 +21,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	n, f, home := herdrNode(t)
 	writeTraexOwner(t, home, threadMain, os.Getpid())
 	seedTraexPane(os.Getpid(), "w1:p2")
-	ageTraexStatus()
+	ageTraexStatus("w1:p2")
 
 	rule := strings.Repeat("─", 76)
 	idleScreen := "◆ Summary of findings:\n\n" +
@@ -56,7 +56,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	}
 
 	const draft = "1. Draft follow-up item"
-	ageTraexStatus()
+	ageTraexStatus("w1:p2")
 	f.setScreen("w1:p2", rule+"\n❯ "+draft+"\n  model · ~/demo · Context 12% left\n")
 	if got := byID(listSessions(t, n))[threadMain]; got.Status != proto.StatusDone || got.AttentionReason != "" {
 		t.Fatalf("numbered draft session = %+v, want Done with no attention", got)
@@ -67,7 +67,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	}
 
 	// When a real Folder access dialog replaces the composer, the same pane reports Blocked.
-	ageTraexStatus()
+	ageTraexStatus("w1:p2")
 	f.setScreen("w1:p2", "  Folder access\n  /work/app\n\n  Do you trust the contents of this directory?\n\n❯ 1. Yes, continue\n  2. No, quit\n\n  enter continue  |  esc quit\n")
 	rows = byID(listSessions(t, n))
 	if got := rows[threadMain]; got.Status != proto.StatusBlocked {
@@ -77,7 +77,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 		t.Fatalf("Folder access send refusal = %q, want dialog_open", code)
 	}
 
-	ageTraexStatus()
+	ageTraexStatus("w1:p2")
 	f.setScreen("w1:p2", "  Choose a profile\n\n> 1. Default\n  2. Custom\n\nesc quit\n")
 	if got := byID(listSessions(t, n))[threadMain]; got.Status != proto.StatusBlocked {
 		t.Fatalf("ASCII picker session = %+v, want Blocked", got)

@@ -45,7 +45,7 @@ func (n *Node) resumeInEngine(ctx context.Context, h *runtimeowner.Conn, id stri
 }
 
 // resumeInTerminal resumes a stopped session in a new tab of the engine, running argv there, waits until a runtime
-// other than isNewOwner's owns the session, and sends the phone's message there. The pi family (pi.go, ompdisk.go)
+// other than isNewOwner's owns the session, and sends the phone's message there. The pi family (pi.go, omp_history.go)
 // uses it: a pi from its runtime's resume_argv, an omp from the session file on disk. The default engine's tab: herdr's,
 // or Orca's for a pi (#17044), a new terminal in the Orca worktree holding the directory that `cd`s there and runs argv
 // (Orca's Run); an omp is not resumed in Orca (resumeOmp).

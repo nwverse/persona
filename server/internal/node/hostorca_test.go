@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -379,17 +380,13 @@ func TestOrcaSendsToForegroundTraeCLI(t *testing.T) {
 			command := "/opt/bin/" + executable
 			pid := os.Getpid() // the writer lock must name a live process owned by this user
 			writeTraexOwner(t, home, threadMain, pid)
-			traexCache.Lock()
-			previous, present := traexCache.panes[pid]
-			traexCache.panes[pid] = "orca:" + pane
-			traexCache.Unlock()
+			previous, present := traex.CachedPane(pid)
+			traex.RememberPane(pid, "orca:"+pane)
 			t.Cleanup(func() {
-				traexCache.Lock()
-				defer traexCache.Unlock()
 				if present {
-					traexCache.panes[pid] = previous
+					traex.RememberPane(pid, previous)
 				} else {
-					delete(traexCache.panes, pid)
+					traex.ResetProcessCache()
 				}
 			})
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", traexAgent))

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -370,7 +371,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground, 
 	var history nodeassistant.CompactHistory
 	if conv, ok := strings.CutPrefix(id, agyAgent+"-"); ok && localAgyCompactionRuntime(host) && nodeclient.ValidSessionID(conv) {
 		dir := n.agyRootFor(conv)
-		root, err := agyBrain(dir, conv)
+		root, err := agytranscript.Brain(dir, conv)
 		if err == nil {
 			defer root.Close()
 			history, _, err = n.agyRead(root, filepath.Join(dir, conv), conv, nil)

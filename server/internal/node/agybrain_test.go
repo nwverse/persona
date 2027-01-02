@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -73,7 +74,7 @@ func TestAgyTerminalWithoutLockTakesTheMessage(t *testing.T) {
 		t.Fatalf("the language server was asked %+v", got)
 	}
 	withAgyBrainOpen(t, map[string][]int{agyTestID: {4242, 5555}}, true)
-	n.agyOutside = agyOutsideCache{} // the list's last scan
+	n.agyOutside = agyinput.OutsideCache{} // the list's last scan
 	if n.agyOutsideReachable(agyTestID) {
 		t.Fatal("listed sendable while a second agy has it open")
 	}

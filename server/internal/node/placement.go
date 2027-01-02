@@ -391,15 +391,13 @@ func (n *Node) followScanLocked(agents []host.Agent, moves []launchMove) {
 	for _, m := range moves {
 		n.launches.Move(m.pane, m.from, m.to, m.again)
 	}
-	// herdr's omp integration reports the session file: what resuming a stopped one needs (ompresume.go).
-	if n.ompFiles == nil {
-		n.ompFiles = map[string]string{}
-	}
+	// herdr's omp integration reports the session file: what resuming a stopped one needs (ompresume.go); the light
+	// owner keeps the id -> file map privately.
 	for _, a := range agents {
 		if a.Agent == ompAgent {
 			if p := a.SessionPath(); p != "" {
 				if id := a.SessionID(); id != "" {
-					n.ompFiles[id] = p
+					n.ompLocal.RecordFile(id, p)
 				}
 			}
 		}

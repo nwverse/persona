@@ -247,7 +247,7 @@ func (c agyCLI) ClearBusy(string, host.Agent) bool { return false }
 func (c agyCLI) clearAgyEffort(launcher, model, prevEffort string, modes agy.SwitchOrchMode) string {
 	found, efforts := false, []string(nil)
 	if entry, ok := c.n.agyCatalogFor(launcher, model); ok {
-		found, efforts = true, entry.efforts
+		found, efforts = true, entry.Efforts
 	}
 	return agy.ClearEffort(model, prevEffort, modes.Effort, modes.EffortModel, modes.Model != nil, found, efforts)
 }
@@ -294,8 +294,8 @@ func (c agyCLI) CheckComposer(ctx context.Context, site switchflow.Site, p *star
 	if err != nil {
 		return termflow.UnreadBoxRefusal()
 	}
-	shownMode := agyPanePermissionMode(shown)
-	if agyHasDraft(shown) && shownMode == "" {
+	shownMode := agy.PaneModeHint(shown)
+	if agy.HasDraft(shown) && shownMode == "" {
 		return sessionexec.Refusal(screen.InputDraft, "the Antigravity composer has an unsent draft", nil)
 	}
 	if shownMode == proto.ModePlan {
@@ -309,7 +309,7 @@ func (c agyCLI) ReleaseForClear(site switchflow.Site, p *startflow.ClearPlan[mod
 	n.mu.Lock()
 	known := append(slices.Clone(p.Settings().Excluded), p.Settings().Conversation, panebind.ReportedConversation(site.Agent()))
 	p.Settings().Excluded = n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.ID(), known...)
-	delete(n.agyShown, p.ID())
+	n.agyLocal.DeleteShown(p.ID())
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark

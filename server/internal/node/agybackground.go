@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -52,6 +52,6 @@ func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string, pass *a
 	if !ok {
 		return
 	}
-	agysubagent.AttachBackgroundMetadata(s, meta.background.Running(), meta.background.Ended())
-	n.setAgyBackgroundWait(s, conversation, meta.background, time.Now())
+	agy.AttachBackgroundMetadata(s, meta.Background().Running(), meta.Background().Ended())
+	n.setAgyBackgroundWait(s, conversation, meta.Background(), time.Now())
 }
