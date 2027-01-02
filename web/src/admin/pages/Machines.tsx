@@ -863,6 +863,8 @@ function AddService({ open, onClose, existing, onAdded }: { open: boolean; onClo
 function RepairDialog({ machine, onClose, onDone }: { machine: AdminMachine | null; onClose: () => void; onDone: () => void }) {
   const [link, setLink] = useState("");
   const [address, setAddress] = useState("");
+  const [proxy, setProxy] = useState("");
+  const [clearProxy, setClearProxy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const epochRef = useRef(0);
@@ -874,6 +876,8 @@ function RepairDialog({ machine, onClose, onDone }: { machine: AdminMachine | nu
     if (!machine) return;
     setLink("");
     setAddress("");
+    setProxy("");
+    setClearProxy(false);
     setError("");
   }, [machine]);
   useEffect(() => () => {
@@ -882,7 +886,8 @@ function RepairDialog({ machine, onClose, onDone }: { machine: AdminMachine | nu
   }, []);
   const parsed = link.trim() ? parseConnectorLink(link) : null;
   const addrErr = address.trim() && !validHostPort(address) ? t("admin-pages-machines.address_invalid") : "";
-  const ok = parsed && !addrErr;
+  const proxyErr = !clearProxy && proxy.trim() && !validProxy(proxy) ? t("admin-pages-machines.proxy_invalid") : "";
+  const ok = parsed && !addrErr && !proxyErr;
   const close = () => !busy && !busyRef.current && onClose();
   const submit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -892,7 +897,8 @@ function RepairDialog({ machine, onClose, onDone }: { machine: AdminMachine | nu
     setBusy(true);
     setError("");
     try {
-      const r = await repairConnector(machine.id, link.trim(), address.trim());
+      const nextProxy = clearProxy ? "" : proxy.trim() ? proxy.trim() : undefined;
+      const r = await repairConnector(machine.id, link.trim(), address.trim(), nextProxy);
       if (epoch !== epochRef.current) return;
       toast(r.restart_required ? t("admin-pages-machines.repaired_restart") : t("admin-pages-machines.repaired"), "ok");
       onDone();
@@ -930,6 +936,22 @@ function RepairDialog({ machine, onClose, onDone }: { machine: AdminMachine | nu
         </p>
         <ConnectorLinkField value={link} onChange={setLink} autoFocus />
         <Field label={t("admin-pages-machines.address_optional")} hint={t("admin-pages-machines.repair_address_hint")} value={address} onChange={setAddress} placeholder={machine?.address || "192.0.2.30:18663"} mono error={addrErr || undefined} />
+        <Field
+          label={t("admin-pages-machines.proxy_optional")}
+          hint={t("admin-pages-machines.repair_proxy_hint")}
+          value={clearProxy ? "" : proxy}
+          onChange={setProxy}
+          placeholder={clearProxy ? "http://192.0.2.5:3128" : machine?.proxy || "http://192.0.2.5:3128"}
+          mono
+          disabled={clearProxy}
+          error={proxyErr || undefined}
+        />
+        {machine?.proxy && (
+          <label className="flex items-center gap-2 text-meta text-ink-2">
+            <input type="checkbox" checked={clearProxy} onChange={(e) => setClearProxy(e.target.checked)} />
+            {t("admin-pages-machines.repair_clear_proxy")}
+          </label>
+        )}
         {busy && <p className="text-meta text-ink-3">{t("admin-pages-machines.pairing")}</p>}
         {error && <FormError text={error} />}
         <button type="submit" hidden />

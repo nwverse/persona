@@ -113,6 +113,10 @@ describe("the center and connectors", () => {
     await repairConnector("example-workstation", "persona://connector?fp=f&code=c", "");
     expect(calls[3].url).toBe("/api/v1/admin/machines/example-workstation/connector");
     expect(body(calls[3])).toEqual({ pair_link: "persona://connector?fp=f&code=c" });
+    await repairConnector("example-workstation", "persona://connector?fp=f&code=c", "198.51.100.80:18683", "http://192.0.2.5:3128");
+    expect(body(calls[4])).toEqual({ pair_link: "persona://connector?fp=f&code=c", address: "198.51.100.80:18683", proxy: "http://192.0.2.5:3128" });
+    await repairConnector("example-workstation", "persona://connector?fp=f&code=c", "", "");
+    expect(body(calls[5])).toEqual({ pair_link: "persona://connector?fp=f&code=c", proxy: "" });
   });
 
   it("shows the hub's own words for a failed pairing and a member's refusal", async () => {
