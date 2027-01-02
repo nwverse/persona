@@ -136,3 +136,33 @@ func TestUnnamedKeepsAnAnswerWithoutABodyAndAStream(t *testing.T) {
 		t.Errorf("an answer that cannot be read = %d %q, want it refused", w.Code, w.Body)
 	}
 }
+
+func TestRedactedValidatesTheAnswerItGives(t *testing.T) {
+	redact := func(body []byte) []byte { return []byte(strings.ReplaceAll(string(body), "secret", "told")) }
+	read := func(kind, body, tag string) *httptest.ResponseRecorder {
+		w, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/task-plans/p", nil)
+		if tag != "" {
+			r.Header.Set("If-None-Match", tag)
+		}
+		Redacted(w, r, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", kind)
+			w.Header().Set("ETag", `W/"1"`)
+			_, _ = w.Write([]byte(body))
+		}, redact)
+		return w
+	}
+	w := read("application/json", `{"a":"secret"}`, "")
+	tag := w.Header().Get("ETag")
+	if w.Body.String() != `{"a":"told"}` || tag == `W/"1"` {
+		t.Errorf("%s, ETag %q: it validates the answer before", w.Body, tag)
+	}
+	if w := read("application/json", `{"a":"secret"}`, tag); w.Code != http.StatusNotModified || w.Body.Len() != 0 {
+		t.Errorf("the answer it gave before: %d %s", w.Code, w.Body)
+	}
+	if w := read("application/json", `{"a":"plain"}`, ""); w.Body.String() != `{"a":"plain"}` || w.Header().Get("ETag") != `W/"1"` {
+		t.Errorf("an answer with nothing to leave out stays as it was: %s, ETag %q", w.Body, w.Header().Get("ETag"))
+	}
+	if w := read("text/event-stream", "data: secret", ""); w.Body.String() != "data: secret" {
+		t.Errorf("a stream passes as it is written: %s", w.Body)
+	}
+}

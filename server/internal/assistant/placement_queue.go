@@ -69,16 +69,17 @@ var (
 
 // taskPlacementWait persists automatic placement state inside TaskQueue so hub restarts resume cleanly.
 type taskPlacementWait struct {
-	Version      int       `json:"version"`
-	BatchID      string    `json:"batch_id,omitempty"`
-	BatchSize    int       `json:"batch_size,omitempty"`
-	BatchIndex   int       `json:"batch_index,omitempty"`
-	EnqueuedAt   time.Time `json:"enqueued_at"`
-	FallbackAt   time.Time `json:"fallback_at"`
-	DeferUntil   time.Time `json:"defer_until,omitempty"`
-	LastReason   string    `json:"last_reason,omitempty"`
-	Notified     bool      `json:"notified,omitempty"`
-	CapacityOnly bool      `json:"capacity_only,omitempty"`
+	Version          int       `json:"version"`
+	BatchID          string    `json:"batch_id,omitempty"`
+	BatchSize        int       `json:"batch_size,omitempty"`
+	BatchIndex       int       `json:"batch_index,omitempty"`
+	EnqueuedAt       time.Time `json:"enqueued_at"`
+	FallbackAt       time.Time `json:"fallback_at"`
+	DeferUntil       time.Time `json:"defer_until,omitempty"`
+	LastReason       string    `json:"last_reason,omitempty"`
+	ScopedLastReason string    `json:"scoped_last_reason,omitempty"`
+	Notified         bool      `json:"notified,omitempty"`
+	CapacityOnly     bool      `json:"capacity_only,omitempty"`
 }
 
 // placementSchedulerBook holds short-TTL active scheduler leases and coordinates fallback sweeps.
@@ -804,7 +805,7 @@ func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int
 		attempt = t.Queue.Attempt
 		t.Queue.Reason, t.Queue.NextAt = failReason, retryAt
 		pw := t.Queue.Placement
-		pw.Version, pw.LastReason, pw.DeferUntil, pw.FallbackAt, pw.Notified, pw.CapacityOnly = pw.Version+1, failReason, time.Time{}, retryAt, true, capacityOnly
+		pw.Version, pw.LastReason, pw.ScopedLastReason, pw.DeferUntil, pw.FallbackAt, pw.Notified, pw.CapacityOnly = pw.Version+1, failReason, "", time.Time{}, retryAt, true, capacityOnly
 		pl.ReasonKey, pl.Reason, pl.WaitAt = pendingPlacementQueueKey, failReason, retryAt
 		t.Placement = pl
 		updated = true
@@ -814,9 +815,9 @@ func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int
 	}
 	if updated {
 		if assignErr != nil {
-			s.logf("task %s: placement queue (attempt %d): assign %s failed: %s", pt.TodoID, attempt, lastMachine, failReason)
+			s.logf("task %s: placement queue (attempt %d): assign %s failed: %s", pt.TodoID, attempt, lastMachine, admissionline.ScopeProcsText(failReason))
 		} else {
-			s.logf("task %s: placement queue (attempt %d): %s [%s]", pt.TodoID, attempt, failReason, placementDiagnosticLog(pl))
+			s.logf("task %s: placement queue (attempt %d): [%s]", pt.TodoID, attempt, placementDiagnosticLog(pl))
 		}
 	}
 }
@@ -1217,7 +1218,7 @@ func (s *Service) deferPendingPlacement(ctx context.Context, planID string, idx 
 		}
 		live.Queue.Attempt, live.Queue.Reason, live.Queue.NextAt = live.Queue.Attempt+1, reason, nextAt
 		pw := live.Queue.Placement
-		pw.Version, pw.LastReason, pw.DeferUntil, pw.FallbackAt, pw.Notified = pw.Version+1, reason, nextAt, fallbackAt, false
+		pw.Version, pw.LastReason, pw.ScopedLastReason, pw.DeferUntil, pw.FallbackAt, pw.Notified = pw.Version+1, reason, admissionline.ScopedReason(ctx, reason), nextAt, fallbackAt, false
 		live.Placement = queuedPlacement(*live, live.Queue)
 		newVersion, casResult = pw.Version, "ok"
 	}); err != nil {
@@ -1304,6 +1305,9 @@ func (s *Service) placementRoutes() {
 			var fallbackAt time.Time
 			if pw != nil {
 				ver, batchID, batchSize, batchIdx, fallbackAt, lastReason = pw.Version, pw.BatchID, pw.BatchSize, pw.BatchIndex, pw.FallbackAt, pw.LastReason
+				if fromExt {
+					lastReason = pw.ScopedLastReason
+				}
 			}
 			tasks = append(tasks, placementrank.BuildPendingTask(item.planID, item.pt.TodoID, item.pt.Role, item.pt.Readonly,
 				item.pt.Launcher, item.pt.Tier, item.pt.Host, item.pt.Cwd, item.pt.MachinePolicy,
@@ -1338,7 +1342,7 @@ func (s *Service) placementRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		res, err := s.assignPendingPlacement(r.Context(), p.ID, p.Conversation, idx, pt, machine, version,
+		res, err := s.assignPendingPlacement(admissionline.WithScopedCaller(r.Context(), fromExt), p.ID, p.Conversation, idx, pt, machine, version,
 			placementReasonExtension, placementrank.DefaultAssignAuditReason(reason, fromExt, extID), nil)
 		if err != nil {
 			placementrank.WriteErr(w, err)
@@ -1360,7 +1364,7 @@ func (s *Service) placementRoutes() {
 		if !ok {
 			return
 		}
-		newVer, nextAt, err := s.deferPendingPlacement(r.Context(), p.ID, idx, pt.TodoID, reason, nextAt, version)
+		newVer, nextAt, err := s.deferPendingPlacement(admissionline.WithScopedCaller(r.Context(), fromExt), p.ID, idx, pt.TodoID, reason, nextAt, version)
 		if err != nil {
 			placementrank.WriteErr(w, err)
 			return

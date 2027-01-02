@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
@@ -261,10 +262,11 @@ func (s *Service) notOwnerSession(ctx context.Context, machine, session string) 
 // withOutwardReader marks the context of a tool call from such a conversation (Tool); isOutwardReader reads the mark.
 var withOutwardReader, isOutwardReader = requestrole.WithOutward, requestrole.Outward
 
-// outwardText is text as a tool gives it to the conversation: without the private parts of profiles when outward.
+// outwardText is text as a tool gives it to the conversation: when outward, without the private parts of profiles and without
+// who is working where a start was refused.
 func outwardText(outward bool, text string) string {
 	if !outward {
 		return text
 	}
-	return kb.WithoutPrivateProfile(text)
+	return kb.WithoutPrivateProfile(admissionline.ScopeProcsText(text))
 }

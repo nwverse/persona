@@ -401,6 +401,7 @@
   "admission_session_memory_default": "軽負荷 {light}、標準 {standard}、高負荷は最低 {heavy}",
   "admission_session_memory_heavy_floor": "{value}（高負荷では最低 {floor} を使用）",
   "admission_working": "同時に作業するエージェント数、すべてのコンピューター",
+  "admission_working_one_note": "- 注意：稼働中セッションには返信中のメインチャットも含まれるため、上限を 1 に設定するとメインチャットの返信中に新しいタスクを開始できません",
   "admission_hub_memory": "エージェントの開始に必要な空きメモリー、Persona サーバーを動かしているコンピューター",
   "admission_hub_working": "同時に作業するエージェント数、Persona サーバーを動かしているコンピューター",
   "admission_disk": "エージェントの開始に必要なディスクの空き容量、すべてのコンピューター",

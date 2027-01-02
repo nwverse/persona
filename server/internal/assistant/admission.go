@@ -13,14 +13,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,8 +42,7 @@ const (
 	placementSlotMemoryBytes   = placementrank.SlotMemoryBytes
 	admissionHubMaxClaudeProcs = admissionline.DefaultHubMaxClaudeProcs
 	admissionSettingsFresh     = 5 * time.Second
-	// admissionSampleFresh matches devices.metricsFresh (3 samples): an older sample means the node stopped reporting.
-	admissionSampleFresh = 30 * time.Second
+	admissionSampleFresh       = placementrank.SampleFresh
 )
 
 // AdmissionSettings, MachineAdmission and AdmissionWindow are the setting's wire shapes, kept in the wire contract so
@@ -222,35 +223,13 @@ func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts,
 	if m == nil {
 		return loadadmit.ResourceFacts{}, false, nil // not retained by the resource layer: nothing to decide on
 	}
-	if sample == nil {
-		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_no_metrics")
-	}
-	if obs := sample.ObservedAt(); obs.IsZero() || time.Since(obs) > admissionSampleFresh {
-		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_stale")
-	}
-	cores := 0
-	if m.System != nil {
-		cores = m.System.Cores
-	}
-	diskFree, diskTotal, diskMount := placementrank.EffectiveDiskFree(sample.Disks, sample.DiskUsed, sample.DiskTotal)
-	facts, reason := loadadmit.AssembleResourceFacts(machinePlatformOS(m), cores, sample, diskFree, diskTotal, diskMount)
-	if reason != "" {
-		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_" + reason)
-	}
-	return facts, true, nil
+	facts, why = placementrank.ReadResourceFacts(m, sample, time.Now())
+	return facts, true, why
 }
 
-// dynamicSlots evaluates headroom from the current facts plus recent-start and claim reservations.
-func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int, resolved ...loadadmit.ExternalReading) loadadmit.Result {
-	budget := loadadmit.EffectiveSessionBudget(lim.Workload(), lim.SessionMemoryBytes(), lim.AdaptivePlacement(), facts.MemTotal())
-	reserved := loadadmit.ReservedMemory(s.admission.reservations.Memory(machineID, time.Now()), claims, budget)
-	var samples []float64
-	if facts.Load1() != nil {
-		samples = s.admission.loads.Observe(machineID, facts.SampleT(), *facts.Load1())
-	}
-	in := loadadmit.SlotInput(facts, lim.Workload(), lim.MinMemory(), reserved, lim.MaxSwap(), samples).
-		WithSessionMemory(lim.SessionMemoryBytes()).WithAdaptivePlacement(lim.AdaptivePlacement()).WithExternalReading(loadadmit.ExternalReadingFromFacts(facts, lim.ExternalSignals(), time.Now(), resolved...))
-	return loadadmit.Evaluate(in)
+// taskLines are the machine-level lines of a start under lim, with what was already let start there.
+func (s *Service) taskLines(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int) loadadmit.TaskLines {
+	return loadadmit.NewTaskLines(machineID, facts, lim, claims, &s.admission.reservations, &s.admission.loads, time.Now())
 }
 
 // workingSessions counts a machine's sessions the fleet last saw working a turn. ok is false only when the fleet has no
@@ -266,19 +245,71 @@ func (s *Service) workingSessions(machineID string) (count int, ok bool) {
 	return count, has
 }
 
+// occupantHost answers what a full concurrency line asks about the sessions that fill it (fleetinventory.Occupants).
+type occupantHost struct{ *Service }
+
+func (h occupantHost) OccupantMain(machine string) (string, bool) {
+	cfg, _ := h.cachedSettingsRead()
+	at := cfg.mainRouteMachine()
+	return cfg.Main, at == "" || h.sameMachine(machine, at)
+}
+
+func (h occupantHost) OccupantRuns(ctx context.Context, sessions map[string]bool) (spacework.Runs, error) {
+	if err := h.ensureTodosLoaded(ctx); err != nil { // just after a restart nothing tells yet whose session it is
+		return spacework.Runs{}, err
+	}
+	return h.sessionRunsOf(ctx, sessions)
+}
+
+func (h occupantHost) OccupantTodosTold(ctx context.Context, todos []string) (map[string]bool, error) {
+	told := map[string]bool{}
+	verdicts, err := h.todoVerdictsReadFor(ctx, todos, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() || p.HidesFromExtensions() })
+	for id, v := range verdicts {
+		told[id] = v == todoShown
+	}
+	return told, err
+}
+
+func (h occupantHost) OccupantTitle(machine, session string) string {
+	todo, _ := h.book().ActiveTodo([2]string{machine, session})
+	view, _ := h.titles.Cached(session)
+	return cmp.Or(strings.TrimSpace(todo.Title), view.Title())
+}
+
+// machineClaims are the starts admitted to machineID and not linked yet.
+func (s *Service) machineClaims(machineID string) int {
+	s.admission.mu.Lock()
+	defer s.admission.mu.Unlock()
+	return s.admission.machineClaims[machineID]
+}
+
 // machineViolation checks the machine-level lines for machineID against the claims held right now, WITHOUT taking a
 // claim. It is the read-only view used when ranking recommendations and on the pre-confirmation agent_start check.
 // nil means it passes, including when the resource layer does not retain the machine (nothing to read, nothing to deny).
 func (s *Service) machineViolation(ctx context.Context, machineID string, lim admissionLimits) *i18n.Message {
-	s.admission.mu.Lock()
-	claims := s.admission.machineClaims[machineID]
-	s.admission.mu.Unlock()
-	return s.machineViolationWith(placementOf(ctx), machineID, lim, claims)
+	return s.machineViolationWith(ctx, placementOf(ctx), machineID, lim, s.machineClaims(machineID))
 }
 
-// machineViolationWith applies the lines to facts plus an explicit claim count. The shared facts read happens outside
-// the admission lock; only the claim count is shared state and is passed in by the caller that holds the lock.
-func (s *Service) machineViolationWith(p *placement, machineID string, lim admissionLimits, claims int) *i18n.Message {
+// machineAdmits is machineViolation for a caller that only needs to know whether every line passes.
+func (s *Service) machineAdmits(machineID string, lim admissionLimits) bool {
+	return s.machineLines(nil, machineID, lim, s.machineClaims(machineID), nil) == nil
+}
+
+// machineViolationWith is machineLines with the occupants of a full concurrency line named, unless a scoped caller asks,
+// who is told the limit only. It reads to-do history, so no caller holds admission.mu.
+func (s *Service) machineViolationWith(ctx context.Context, p *placement, machineID string, lim admissionLimits, claims int) *i18n.Message {
+	var procs fleetinventory.Occupants
+	violation := s.machineLines(p, machineID, lim, claims, &procs)
+	if !admissionline.IsScopedCaller(ctx) {
+		procs.Name(ctx, occupantHost{s})
+	}
+	return violation
+}
+
+// machineLines applies the lines to facts plus an explicit claim count. The shared facts read happens outside
+// the admission lock; only the claim count is shared state and is passed in by the caller that holds the lock. A
+// concurrency hit is added to procs, when the caller names its occupants.
+func (s *Service) machineLines(p *placement, machineID string, lim admissionLimits, claims int, procs *fleetinventory.Occupants) *i18n.Message {
 	facts, managed, why := s.machineFacts(machineID)
 	if !managed {
 		return nil
@@ -288,41 +319,16 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		return why
 	}
 	var first *i18n.Message
-	hit := func(msg *i18n.Message) {
+	canon := s.devs.Canonical(machineID)
+	prev := s.fleet.list.Previous(canon)
+	for _, v := range s.taskLines(machineID, facts, lim, claims).Violations(prev.WorkingCount()) {
+		if v.Key() == admissionline.ProcsKey {
+			procs.Add(canon, prev, v.Args(), claims)
+		}
+		msg := admissionline.Message(v.Key(), v.Args())
 		p.violation(machineID, msg)
 		if first == nil {
 			first = msg
-		}
-	}
-	// Memory uses the measured available sample plus warm-up reservations for starts it cannot see yet. The process
-	// line counts working sessions from the fleet snapshot when one exists, not idle runtime processes.
-	working, hasWorking := s.workingSessions(machineID)
-	memory := loadadmit.NewMemoryPolicy(lim.MinMemory(), lim.Workload(), lim.SessionMemoryBytes(),
-		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ExternalFromFacts(facts, lim.ExternalSignals(), time.Now())).WithAdaptivePlacement(lim.AdaptivePlacement())
-	for _, v := range loadadmit.CoreViolations(facts, lim.MinMemory(), lim.MaxProcs(), lim.LoadPerCore(), lim.MaxSwap(),
-		claims, working, hasWorking, memory) {
-		hit(admissionline.Message(v.Key(), v.Args()))
-	}
-	// The health line (#20496): a problem the node would refuse every start for (a full disk holding Persona's data or
-	// the home directory, processes or open files at their limit) waits or moves the task here instead.
-	for _, pr := range facts.Problems() {
-		if key := admissionline.ProblemKeys[pr.Kind]; key != "" && pr.RefusesStarts() { // a newer node's kind: its own refusal
-			hit(admissionline.Message(key, apierr.MachineProblemArgs(pr)))
-		}
-	}
-	for _, v := range loadadmit.DiskViolations(facts, lim.MinFreeDisk()) {
-		hit(admissionline.Message(v.Key(), v.Args()))
-	}
-	// A full runtime pool makes the start wait at the gateway instead of queueing behind a busy runtime; a flexible
-	// task may move to another eligible machine.
-	for _, v := range loadadmit.PoolViolations(facts.Pools(), lim.Launcher()) {
-		hit(admissionline.Message(v.Key(), v.Args()))
-	}
-	if lim.Dynamic() == admissionline.DynamicSlotsOn {
-		slots := s.dynamicSlots(machineID, facts, lim, claims, memory.ExternalReading()).Total()
-		if slots < 1 {
-			hit(admissionline.Message("assistant-tasks.admission_slots", i18n.Args{
-				"workload": firstNonEmpty(lim.Workload(), loadadmit.WorkloadStandard)}))
 		}
 	}
 	return first
@@ -390,10 +396,12 @@ func rankedAdmissionCandidatesWithCtx(ctx context.Context, s *Service, except st
 			child = &placement{ID: p.ID, startable: p.startable}
 		}
 		lim := s.limitsForAt(ctx, now, d.ID, "", "", cfg).WithWorkload(wl).ForRecommendation(recommendMinMemoryBytes)
-		s.admission.mu.Lock()
-		claims := s.admission.machineClaims[d.ID]
-		s.admission.mu.Unlock()
-		if s.machineViolationWith(p, d.ID, lim, claims) != nil {
+		claims := s.machineClaims(d.ID)
+		var procs fleetinventory.Occupants
+		if s.machineLines(p, d.ID, lim, claims, &procs) != nil {
+			if p != nil { // only a placement record keeps the reason
+				procs.Name(ctx, occupantHost{s})
+			}
 			if p != nil && suitable != nil {
 				rejected = append(rejected, localSurvivor{d: d, child: child})
 			}
@@ -409,7 +417,7 @@ func rankedAdmissionCandidatesWithCtx(ctx context.Context, s *Service, except st
 		if !ok {
 			continue
 		}
-		score = placementrank.ApplyContextManifestBonus(ctx, s.devs, d.ID, score.WithDynamicResult(s.dynamicSlots(d.ID, facts, lim, claims), facts.MemTotal(), facts.OS()))
+		score = placementrank.ApplyContextManifestBonus(ctx, s.devs, d.ID, score.WithDynamicResult(s.taskLines(d.ID, facts, lim, claims).Slots(), facts.MemTotal(), facts.OS()))
 		if p != nil {
 			c := p.candidate(d.ID)
 			loadRate, avail, ratio, act := score.LoadPerCore(), facts.Available(), score.SlotRatio(), working
@@ -513,7 +521,8 @@ func isAdmissionDenied(err error) bool {
 // admissionRefused words a fixed-policy denial, naming the least-loaded compatible alternative when one exists, and
 // records one structured log line so a blocked dispatch is visible in the hub log without reading the todo ledger. The
 // line carries only the machine id, the direction id (empty for an agent_start check), the reason's stable i18n key and
-// its numeric args; the user-facing sentence stays in the returned error.
+// sanitized structured args (numeric args, counting source, main-chat flag, private-space count, and bounded non-private
+// session IDs—never session or task titles); the user-facing sentence stays in the returned error.
 func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, direction, launcher string, reason *i18n.Message) error {
 	machineID := ""
 	if task != nil {
@@ -524,7 +533,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 		p.violation(machineID, reason)
 	}
 	if reason != nil {
-		s.logf("admission: refused: machine=%s direction=%s reason=%s args=%v", machineID, direction, reason.Key, reason.Args)
+		s.logf("admission: refused: machine=%s direction=%s reason=%s args=%v", machineID, direction, reason.Key, admissionline.SanitizeLogArgs(reason.Key, reason.Args))
 	}
 	machine := machineID
 	if d, ok := s.device(ctx, machineID); ok {
@@ -562,7 +571,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 	}
 	return &admissionDeniedError{
 		msg: admissionline.Message("assistant-tasks.admission_refused", i18n.Args{
-			"machine": machine, "reason": reason.Text(s.lang(ctx)), "recommend": recommend}),
+			"machine": machine, "reason": admissionline.FormatReasonText(s.lang(ctx), reason, admissionline.IsScopedCaller(ctx)), "recommend": recommend}),
 		reason: reason, recommended: recommended,
 	}
 }
@@ -583,10 +592,12 @@ func (s *Service) admitAgentStartInPool(ctx context.Context, machineID, launcher
 // in-memory snapshots (no node RPC or lock cycle back into this package), so reading them under admission.mu cannot
 // stall; only the claim maps are mutable shared state, and every mutation is here.
 func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction string, lim admissionLimits) (func(), *i18n.Message) {
+	var procs fleetinventory.Occupants
+	defer func() { procs.Name(ctx, occupantHost{s}) }() // runs after the unlock below
 	release := func() {}
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	if violation := s.placementViolationLocked(placementOf(ctx), machineID, direction, lim); violation != nil {
+	if violation := s.placementViolationLocked(placementOf(ctx), machineID, direction, lim, &procs); violation != nil {
 		return release, violation
 	}
 	if s.admission.machineClaims == nil {
@@ -694,17 +705,20 @@ func (s *Service) resourceLockViolation(ctx context.Context, machineID, lock str
 }
 
 func (s *Service) placementViolation(ctx context.Context, machine, direction string, lim admissionLimits) *i18n.Message {
+	var procs fleetinventory.Occupants
+	defer func() { procs.Name(ctx, occupantHost{s}) }() // runs after the unlock below
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	return s.placementViolationLocked(placementOf(ctx), machine, direction, lim)
+	return s.placementViolationLocked(placementOf(ctx), machine, direction, lim, &procs)
 }
 
 // placementViolationLocked runs the same lines for a reservation and a report. The
-// first refusal still determines the queue and the error seen by the caller.
-func (s *Service) placementViolationLocked(p *placement, machine, direction string, lim admissionLimits) *i18n.Message {
+// first refusal still determines the queue and the error seen by the caller, which names procs' occupants once it has
+// released the lock.
+func (s *Service) placementViolationLocked(p *placement, machine, direction string, lim admissionLimits, procs *fleetinventory.Occupants) *i18n.Message {
 	first := s.groupViolationLocked(lim)
 	p.violation(machine, first)
-	if why := s.machineViolationWith(p, machine, lim, s.admission.machineClaims[machine]); first == nil {
+	if why := s.machineLines(p, machine, lim, s.admission.machineClaims[machine], procs); first == nil {
 		first = why
 	}
 	if why := s.resourceLockViolationLocked(p, machine, lim.ResourceLock()); first == nil {

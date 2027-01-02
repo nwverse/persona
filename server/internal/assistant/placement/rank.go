@@ -647,6 +647,11 @@ func exclusionArgs(args i18n.Args) *assistantwire.MachinePlacementExclusionArgs 
 
 // HitText renders one placement exclusion or filter hit in lang.
 func HitText(lang i18n.Lang, key string, args i18n.Args) string {
+	if key == admissionProcsKey {
+		return strings.TrimRightFunc(admissionline.FormatProcsText(lang, args), func(r rune) bool {
+			return r == '.' || r == '\u3002'
+		})
+	}
 	if strings.HasPrefix(key, "assistant-tasks.") {
 		return strings.TrimRightFunc(i18n.T(lang, key, args), func(r rune) bool {
 			return r == '.' || r == '\u3002'
@@ -794,14 +799,15 @@ func FormatHits(hits []Hit) string {
 	}
 	out := make([]string, 0, len(hits))
 	for _, h := range hits {
-		if len(h.args) == 0 {
+		logArgs := admissionline.SanitizeLogArgs(h.key, h.args)
+		if len(logArgs) == 0 {
 			out = append(out, h.key)
 			continue
 		}
-		keys := slices.Sorted(maps.Keys(h.args))
+		keys := slices.Sorted(maps.Keys(logArgs))
 		kvs := make([]string, 0, len(keys))
 		for _, k := range keys {
-			kvs = append(kvs, fmt.Sprintf("%s=%v", k, h.args[k]))
+			kvs = append(kvs, fmt.Sprintf("%s=%v", k, logArgs[k]))
 		}
 		out = append(out, fmt.Sprintf("%s(%s)", h.key, strings.Join(kvs, ",")))
 	}
@@ -909,11 +915,10 @@ func formatExclusionHit(lang i18n.Lang, h Hit, excludeSpaces bool) (string, *ass
 	if !excludeSpaces || h.key != admissionProcsKey {
 		return HitText(lang, h.key, h.args), exclusionArgs(h.args)
 	}
-	if limit := argString(h.args, "limit", ""); limit != "" {
-		scopedArgs := i18n.Args{"limit": limit}
-		return HitText(lang, "assistant-tasks.admission_procs_scoped", scopedArgs), exclusionArgs(scopedArgs)
-	}
-	return HitText(lang, "assistant-tasks.admission_procs_scoped_no_limit", nil), nil
+	text, scopedArgs := admissionline.FormatScopedProcsText(lang, h.args)
+	return strings.TrimRightFunc(text, func(r rune) bool {
+		return r == '.' || r == '\u3002'
+	}), exclusionArgs(scopedArgs)
 }
 
 // BuildRecommendations ranks eligible machines best-first, appends ineligible machines with structured

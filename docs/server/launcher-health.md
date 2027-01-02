@@ -326,9 +326,15 @@ Other starts, including dispatch, successors, repair, reviewers, New Agent and r
 bind to the requested computer. They take no admission claim. Assistant conversations use `assistant.send`.
 
 Available memory (total minus used), load1 and core count come from the retained node sample. The concurrency line
-counts working sessions in the latest fleet snapshot on every platform, including a snapshot with zero working sessions.
-Only when the manager has no session snapshot does the node's optional `claude_procs` reading stand in.
-In-flight claims count toward concurrency. Defaults in `assistant.admission` are 4 GiB free on macOS (`darwin`) when
+counts working sessions in the latest fleet snapshot on every platform (across all launchers, including the main
+conversation while it is replying and including a snapshot with zero working sessions). Only when the manager has no
+session snapshot does the node's optional `claude_procs` reading stand in. In-flight claims count toward concurrency.
+Because the replying main conversation counts as a working session, setting `max_claude_procs` to `1` on the computer
+hosting the main chat blocks starting new tasks while the main chat is replying. A refusal names the working sessions
+only to the owner. A session in a private space, or one linked to a to-do whose origin is private or cannot be told
+within 2 seconds, is only counted. Extensions, read-only and scoped readers get the limit alone on every route
+(`admissionline.ScopeProcsAnswer` in `serveTold`), also for reasons stored by earlier versions. Hub logs carry no titles.
+Defaults in `assistant.admission` are 4 GiB free on macOS (`darwin`) when
 no explicit memory floor is configured (#22207), 2.5 GiB free on a non-macOS hub computer, 2 GiB free on other
 non-macOS computers, 20 working sessions, load1 at most four times the core count on non-macOS computers, and unlimited
 running Agents per direction (`direction_cap: 0`). Explicit global, hub, or per-machine `min_memory_bytes` overrides

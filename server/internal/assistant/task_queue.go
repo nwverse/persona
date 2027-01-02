@@ -106,7 +106,7 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 	if q.Attempt == 0 {
 		return // the plan was no longer started
 	}
-	s.logf("task %s: admission queued (attempt %d): %s", t.TodoID, q.Attempt, reason)
+	s.logf("task %s: admission queued (attempt %d): %s", t.TodoID, q.Attempt, cmp.Or(admissionline.FormatLogReasonText(s.lang(ctx), denied.reason), key, "admission"))
 	// The current refusal and the last saved refusal must both be resource lines. The notice's durable
 	// fingerprint covers the entire queue stretch, so changed readings or a restart cannot repeat it.
 	if before != nil && admissionline.ResourceRefusal(before.Key) && admissionline.ResourceRefusal(q.Key) && denied.recommended != "" && !t.canReroute() {
@@ -446,7 +446,7 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 			return s.groupViolation(s.withPoolLimit(ctx, lim, pt.Pool, launcher)) == nil
 		}
 		lim = lim.WithWorkload(placementrank.TaskWorkload(pt.PlacementConstraints))
-		return s.machineViolation(ctx, pt.Machine, lim) == nil
+		return s.machineAdmits(pt.Machine, lim)
 	case "assistant-tasks.admission_direction_full":
 		if gateOff || direction == "" {
 			return true
@@ -465,7 +465,7 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 		if pt.PlacementConstraints != nil {
 			lim = lim.WithResourceLock(pt.PlacementConstraints.ResourceLock)
 		}
-		return s.machineViolation(ctx, pt.Machine, lim) == nil && s.resourceLockViolation(ctx, pt.Machine, lim.ResourceLock()) == nil
+		return s.machineAdmits(pt.Machine, lim) && s.resourceLockViolation(ctx, pt.Machine, lim.ResourceLock()) == nil
 	}
 }
 
@@ -607,7 +607,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	if err := s.reportInterruptedStart(ctx, p, pt, reason); err != nil {
 		s.logf("task %s: admission queue: receipt: %v", pt.TodoID, err)
 	}
-	s.logf("task %s: admission queue: gave up after %d attempt(s) (queue=%s): %s", pt.TodoID, q.Attempt, cmp.Or(q.Key, "admission"), q.Reason)
+	s.logf("task %s: admission queue: gave up after %d attempt(s) (queue=%s): %s", pt.TodoID, q.Attempt, cmp.Or(q.Key, "admission"), admissionline.ScopeProcsText(q.Reason))
 	return true
 }
 

@@ -659,7 +659,7 @@ func (s *Service) autopullMachineHasHeadroom(ctx context.Context, admCfg Admissi
 	if s.devs != nil {
 		_, managed, why := s.machineFacts(d.ID)
 		if managed {
-			if why != nil || (admEnabled && s.machineViolation(ctx, d.ID, lim) != nil) {
+			if why != nil || (admEnabled && !s.machineAdmits(d.ID, lim)) {
 				return false
 			}
 			return sessionReadOK[canon]

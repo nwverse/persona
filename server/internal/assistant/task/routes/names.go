@@ -16,22 +16,40 @@ import (
 // names are the Names of that reader for an answer about subject, the to-do of the route, which tokens may name; it is
 // asked once an answer. An answer that is no JSON passes as it is written, and so does one with no to-do in it.
 func Unnamed(w http.ResponseWriter, r *http.Request, next http.HandlerFunc, names func(ctx context.Context, subject, tokens []string) taskview.Names) {
-	held, sent := &heldAnswer{ResponseWriter: w}, bytes.NewBufferString(r.URL.RequestURI())
+	sent := bytes.NewBufferString(r.URL.RequestURI())
 	if r.Body != nil {
 		r.Body = readBody{io.TeeReader(r.Body, sent), r.Body}
 	}
 	r = r.WithContext(taskview.Judging(r.Context()))
+	retold(w, r, next, func(status int, body []byte) ([]byte, error) {
+		subject, tokens := taskview.TodoTokens([]byte(r.URL.Path)), taskview.TodoTokens(body)
+		if len(subject)+len(tokens) == 0 {
+			return body, nil
+		}
+		n := names(r.Context(), subject, tokens)
+		if status >= http.StatusBadRequest {
+			n = n.Refusing(taskview.TodoTokens(sent.Bytes()))
+		}
+		return n.Answer(body)
+	})
+}
+
+// Redacted serves r with next to a reader who is not told everything the owner is, and answers the JSON redact makes of the
+// finished answer: redact returns the same bytes when there is nothing to leave out. What is no JSON passes as it is written.
+func Redacted(w http.ResponseWriter, r *http.Request, next http.HandlerFunc, redact func(body []byte) []byte) {
+	retold(w, r, next, func(_ int, body []byte) ([]byte, error) { return redact(body), nil })
+}
+
+// retold serves r with next and answers what tell makes of a JSON answer once it is whole, with a validator of its own.
+func retold(w http.ResponseWriter, r *http.Request, next http.HandlerFunc, tell func(status int, body []byte) ([]byte, error)) {
+	held := &heldAnswer{ResponseWriter: w}
 	next(held, r)
 	if held.passing || held.status == 0 && held.body.Len() == 0 {
 		return
 	}
 	body := held.body.Bytes()
-	if subject, tokens := taskview.TodoTokens([]byte(r.URL.Path)), taskview.TodoTokens(body); len(body) > 0 && len(subject)+len(tokens) > 0 {
-		n := names(r.Context(), subject, tokens)
-		if held.status >= http.StatusBadRequest {
-			n = n.Refusing(taskview.TodoTokens(sent.Bytes()))
-		}
-		told, err := n.Answer(body)
+	if len(body) > 0 {
+		told, err := tell(held.status, body)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return

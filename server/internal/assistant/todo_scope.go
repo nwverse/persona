@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
@@ -418,16 +419,26 @@ func (t listedTodo) forExtension() listedTodo {
 }
 
 // serveTold serves r with next. An answer to an extension's token, and a chat's feed to a read-only device, names no to-do
-// the reader is not shown (routes.Unnamed). The files the owner keeps are read as they are: a reader writes them back.
+// the reader is not shown (routes.Unnamed). An extension's token, a read-only device and a scoped token are told of the
+// concurrency line only its limit, never who is working (admissionline.ScopeProcsAnswer), in every answer and in rows stored
+// before. The files the owner keeps are read as they are: a reader writes them back.
 func (s *Service) serveTold(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	path, role := strings.TrimPrefix(r.URL.Path, "/api/v1/"), r.Header.Get(RoleHeader)
 	r = s.extensionReaderRequest(r)
-	if role != roleExtension && (role != "readonly" || !strings.HasSuffix(path, "/feed")) ||
+	if role == "" || role == roleFull || role == roleAnswer ||
 		strings.HasPrefix(path, "kb") || strings.HasPrefix(path, "assistant/tracks/") {
 		next(w, r)
 		return
 	}
-	routes.Unnamed(w, r, next, func(ctx context.Context, subject, tokens []string) taskview.Names {
+	// The occupants go first: a to-do's name taken out of the sentence would leave the rest of it unrecognized.
+	redacted := func(w http.ResponseWriter, r *http.Request) {
+		routes.Redacted(w, r, next, admissionline.ScopeProcsAnswer)
+	}
+	if role != roleExtension && (role != "readonly" || !strings.HasSuffix(path, "/feed")) {
+		redacted(w, r)
+		return
+	}
+	routes.Unnamed(w, r, redacted, func(ctx context.Context, subject, tokens []string) taskview.Names {
 		names := s.extensionNames(ctx, subject, tokens)
 		if strings.HasPrefix(path, "inbox") {
 			return names.Quoting()
@@ -436,11 +447,12 @@ func (s *Service) serveTold(w http.ResponseWriter, r *http.Request, next http.Ha
 	})
 }
 
-// toldEvent is params, those of an event about a to-do extensions are shown, without the name of one they are not.
+// toldEvent is params, those of an event about a to-do extensions are shown, without the name of one they are not and
+// without who is working where a start was refused (serveTold).
 func (s *Service) toldEvent(params any) any {
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
 	defer cancel()
-	return taskview.Told(params, func(tokens []string) taskview.Names { return s.extensionNames(ctx, nil, tokens) })
+	return taskview.Told(admissionline.ScopeProcsValue(params), func(tokens []string) taskview.Names { return s.extensionNames(ctx, nil, tokens) })
 }
 
 // extensionNames are the Names of an extension's token for an answer about the to-dos subject, whose words tokens may
