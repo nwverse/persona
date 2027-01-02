@@ -8,12 +8,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
-import { contextSize, flyoutPlace, shownEffort, type EngineChoice, type PanelConfig, type PanelRow } from "../../lib/model-panel";
+import { contextOptionLabel, contextOptions, contextSize, flyoutPlace, rowContextOption, shownEffort, type EngineChoice, type PanelConfig, type PanelRow } from "../../lib/model-panel";
 import { localizeModelName } from "../../lib/model-copy";
 import { AgentMark } from "../AgentMark";
 import { cx } from "../atoms";
 import { Icon } from "../icons";
-import { LevelColumn, SpeedSwitch } from "./Columns";
+import { ContextSwitch, LevelColumn, SpeedSwitch } from "./Columns";
 import { EffortSlider } from "./EffortSlider";
 import { PriceDetails } from "./Price";
 
@@ -21,7 +21,7 @@ const FLYOUT_WIDTH = 264;
 
 export type FlyoutMode = "recommended" | "customized" | "favorite";
 
-export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, focusOnOpen, extra, reposition, engines, setupElsewhere, showPrice, onEngine, onEffort, onSpeed, onReset, onStar, onClose }: {
+export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, focusOnOpen, extra, reposition, engines, setupElsewhere, showPrice, onEngine, onEffort, onSpeed, onContext, onReset, onStar, onClose }: {
   /** The row it belongs to, and the panel it sits beside. */
   rowEl: HTMLElement;
   panelEl: HTMLElement;
@@ -47,6 +47,8 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
   onEngine?: (choice: EngineChoice) => void;
   onEffort: (effort: string) => void;
   onSpeed: (speed: string) => void;
+  /** The window control picks another context window (its concrete model ID); absent when it has one. */
+  onContext?: (optionId: string) => void;
   onReset: () => void;
   onStar: () => void;
   onClose: () => void;
@@ -104,6 +106,9 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
 
   const slider = !setupElsewhere && model.efforts.length > 1;
   const speeds = !setupElsewhere && model.speeds;
+  const windows = contextOptions(model);
+  const context = rowContextOption(row);
+  const contextText = context ? contextOptionLabel(context) : model.context ? contextSize(model.context) : "";
   // none set and no default known (a Claude Code model for a new Agent): the slider says so rather than sit on the lowest
   const effort = shownEffort(setup, model);
   const name = localizeModelName(model.name, model.id);
@@ -137,7 +142,7 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
       <div className="border-b border-line pt-[3px] pb-2.5 text-[12px] text-ink-3">
         <div className="truncate">
           {provider.name}
-          {model.context ? ` · ${t("ui-modelpanel.context", { value: contextSize(model.context) })}` : ""}
+          {contextText ? ` · ${t("ui-modelpanel.context", { value: contextText })}` : ""}
         </div>
         {distinctId && (
           <div data-flyout-model-id title={distinctId} className="truncate pt-0.5 font-mono text-submeta leading-[1.4] text-ink-3">
@@ -145,6 +150,11 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
           </div>
         )}
       </div>
+      {!setupElsewhere && windows.length > 1 && (
+        <div className="pt-3.5">
+          <ContextSwitch options={windows} value={context?.id} disabled={disabled} onContext={(id) => onContext?.(id)} />
+        </div>
+      )}
       {slider && (model.variants?.levels.some((level) => level.unavailable) ? (
         <LevelColumn row={row} disabled={Boolean(disabled)} onLevel={onEffort} />
       ) : (

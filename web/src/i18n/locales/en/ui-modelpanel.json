@@ -19,6 +19,7 @@
   "smarter": "Smarter",
   "model_source": "Source: {owner}",
   "context": "{value} context",
+  "context_window": "Context",
   "engine": "Agent",
   "typed_before": "Typed before",
   "use_typed": "Use “{id}”",

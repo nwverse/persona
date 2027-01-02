@@ -78,6 +78,36 @@ export interface PanelModel {
   currentDefault?: boolean;
   /** Cross-protocol bridge tier when a multi-protocol channel serves this model to a different engine family/protocol. */
   edgeTier?: "native" | "bridged_stable" | "bridged_experimental";
+  /** The context windows folded into this row (`<base>` and `<base>[1m]`): one row, an independent window choice. */
+  contextVariants?: ContextVariants;
+}
+
+/** One context-window choice of a model the catalog lists once per window (`<base>` and `<base>[1m]`). */
+export interface ContextWindowChoice {
+  /** What a pick sends for this window: the row's own ID, or its current level's ID when it folds efforts. */
+  id: string;
+  /** Context window in tokens, when the catalog says it. */
+  context?: number;
+  /** The efforts the row takes at this window, so a switch keeps a compatible one. */
+  efforts?: string[];
+  /** The row's other spellings at this window (an effort variant's concrete ID, a tier alias), for matching a running
+   *  session back to the window it uses. */
+  aliases?: string[];
+  /** The level the row stands for at this window, when it folds thinking levels. */
+  defaultEffort?: string;
+  /** Concrete model IDs per thinking level at this window (a row that folds levels). */
+  levels?: { effort: string; id: string; unavailable?: string }[];
+  unavailable?: string;
+}
+
+/** The windows of a model listed once per window, folded into one row (`<base>` and `<base>[1m]`). */
+export interface ContextVariants {
+  /** The ID without a trailing `[1m]`: the row's identity across windows. */
+  base: string;
+  /** The windows, standard first and larger after it (by `context` when known). */
+  options: ContextWindowChoice[];
+  /** The standard option's ID: a fresh pick uses it. */
+  first: string;
 }
 
 /** A model's levels listed as models of their own (PanelModel.variants). */
@@ -288,11 +318,15 @@ function defaultBoilerplate(note: string): boolean {
 /** Whether `model` of `provider` runs now: the row named exactly what runs when the list has one (so a typed ID and the
  *  default entry that stands for the same model are never both lit, as the pill names that one), else a row whose
  *  concrete model it is (lib/model-switch.ts isCurrentModel: an alias standing for it, or one folded into it). */
-function runsNow(provider: Pick<PanelProvider, "id" | "models">, model: Pick<PanelModel, "id" | "resolved" | "aliases">, current: PanelConfig | null | undefined): boolean {
+function runsNow(provider: Pick<PanelProvider, "id" | "models">, model: Pick<PanelModel, "id" | "resolved" | "aliases" | "contextVariants">, current: PanelConfig | null | undefined): boolean {
   if (!current || current.provider !== provider.id) return false;
   const want = current.model.toLowerCase();
-  if (provider.models?.some((m) => m.id.toLowerCase() === want)) return model.id.toLowerCase() === want;
-  return isCurrentModel(model, current.model);
+  // A folded row stands for every window (and every folded level) it holds: whichever one runs, the row runs.
+  const ids = model.contextVariants
+    ? model.contextVariants.options.flatMap((o) => [o.id, ...(o.levels?.map((l) => l.id) ?? [])])
+    : [model.id];
+  if (provider.models?.some((m) => m.id.toLowerCase() === want)) return ids.some((id) => id.toLowerCase() === want);
+  return isCurrentModel(model, current.model) || ids.some((id) => isCurrentModel({ id }, current.model));
 }
 
 const takes = (model: Pick<PanelModel, "efforts">, effort: string | undefined) => (effort && model.efforts.includes(effort) ? effort : undefined);
@@ -394,20 +428,133 @@ function matchingAccountModels(providers: PanelProvider[], query: string) {
   return keys;
 }
 
+// ── context windows listed as models ─────────────────────────────────────────
+
+const ONE_M_MARKER = /\[1m\]$/i;
+
+/** Whether `id` names the 1M window of a model (`<base>[1m]`). */
+export const hasContextWindowMarker = (id: string) => ONE_M_MARKER.test(id.trim());
+
+/** `id` without its 1M window marker: the model both window spellings name. */
+export const contextWindowBase = (id: string) => id.trim().replace(ONE_M_MARKER, "");
+
+/** A window's short label: its catalog size (300K, 1M), else a clear Standard / 1M word. */
+export function contextOptionLabel(option: Pick<ContextWindowChoice, "id" | "context">): string {
+  if (option.context && option.context > 0) return contextSize(option.context);
+  return hasContextWindowMarker(option.id) ? "1M" : t("ui-modelpanel.context_standard");
+}
+
+const contextOrder = (a: ContextWindowChoice, b: ContextWindowChoice) => {
+  const aw = hasContextWindowMarker(a.id) ? 1 : 0;
+  const bw = hasContextWindowMarker(b.id) ? 1 : 0;
+  return aw - bw || (a.context ?? 0) - (b.context ?? 0);
+};
+
+/**
+ * Fold the catalog rows of one model's windows into one row: `<base>` and `<base>[1m]` become a single model whose
+ * `contextVariants` keep each window's concrete ID, size and efforts. Rows of one provider only (callers pass one
+ * provider's list); custom, default and already-folded rows stay as they are. A lone `[1m]` row (no base sibling) is
+ * left alone, and so is a base row whose sibling only looks like a level. */
+export function foldContextVariants(models: PanelModel[]): PanelModel[] {
+  const byBase = new Map<string, PanelModel[]>();
+  const ordered: (PanelModel | PanelModel[])[] = [];
+  for (const model of models) {
+    if (model.custom || model.providerDefault || model.variants || model.contextVariants) {
+      ordered.push(model);
+      continue;
+    }
+    const base = contextWindowBase(model.id);
+    if (!base) {
+      ordered.push(model);
+      continue;
+    }
+    const key = base.toLowerCase();
+    const group = byBase.get(key);
+    if (group) group.push(model);
+    else {
+      const own = [model];
+      byBase.set(key, own);
+      ordered.push(own);
+    }
+  }
+  return ordered.flatMap((entry) => {
+    if (!Array.isArray(entry)) return [entry];
+    const base = entry.find((m) => !hasContextWindowMarker(m.id));
+    const windows = entry.filter((m) => m !== base);
+    if (!base || !windows.length || windows.some((m) => !hasContextWindowMarker(m.id))) return entry;
+    const options: ContextWindowChoice[] = [base, ...windows].map((m) => ({
+      id: m.id,
+      ...(m.context ? { context: m.context } : {}),
+      efforts: [...m.efforts],
+      ...(m.aliases?.length ? { aliases: [...m.aliases] } : {}),
+      ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+      ...(m.unavailable ? { unavailable: m.unavailable } : {}),
+    }));
+    options.sort(contextOrder);
+    // The other window's spellings stay findable (a search, a saved alias) without listing a second row.
+    const aliases = [...new Set([...(base.aliases ?? []), ...windows.flatMap((m) => m.aliases ?? []), ...windows.map((m) => m.id)])];
+    return [{ ...base, aliases, contextVariants: { base: contextWindowBase(base.id), options, first: base.id } }];
+  });
+}
+
+/** Every spelling a window option stands for (the row's own, each folded level's, and the row's aliases). */
+const contextOptionIds = (option: ContextWindowChoice) => [
+  option.id,
+  ...(option.aliases ?? []),
+  ...(option.levels?.map((l) => l.id) ?? []),
+];
+
+/** The window option `modelId` names, exact first (a gateway alias or a level's concrete ID included). */
+export function findContextOption(model: Pick<PanelModel, "contextVariants">, modelId: string | undefined): ContextWindowChoice | undefined {
+  const options = model.contextVariants?.options;
+  const want = modelId?.trim();
+  if (!options || !want) return undefined;
+  return options.find((o) => contextOptionIds(o).some((id) => id.toLowerCase() === want.toLowerCase()))
+    ?? options.find((o) => contextOptionIds(o).some((id) => isCurrentModel({ id }, want)));
+}
+
+/** The window a row shows: the one it runs or waits for, else its standard. */
+export function rowContextOption(row: Pick<PanelRow, "model" | "setup">): ContextWindowChoice | undefined {
+  const variants = row.model.contextVariants;
+  if (!variants) return undefined;
+  return findContextOption(row.model, row.setup.model)
+    ?? findContextOption(row.model, row.model.id)
+    ?? variants.options.find((o) => o.id === variants.first)
+    ?? variants.options[0];
+}
+
+/** The context options a row offers (empty when it has one window). */
+export const contextOptions = (model: Pick<PanelModel, "contextVariants">): readonly ContextWindowChoice[] =>
+  model.contextVariants?.options ?? [];
+
+/** A folded row's own ID at the window it runs / waits for (else the standard one), and that window's size. */
+function withChosenContext(provider: PanelProvider, model: PanelModel, state: Pick<PanelState, "current" | "pending">): PanelModel {
+  const variants = model.contextVariants;
+  if (!variants) return model;
+  const current = state.current?.provider === provider.id ? state.current : undefined;
+  const pending = state.pending?.provider === provider.id ? state.pending : undefined;
+  const chosen = findContextOption(model, current?.model)
+    ?? findContextOption(model, pending?.model)
+    ?? variants.options.find((o) => o.id === variants.first)
+    ?? variants.options[0];
+  return chosen ? { ...model, id: chosen.id, context: chosen.context } : model;
+}
+
 // ── thinking levels listed as models ─────────────────────────────────────────
 
 /** The ID a model would have without its level, when it is one level of a model listed per level (Antigravity's
- *  `gemini-4-neon-high`: its default effort is the ID's last word); undefined for any other model. */
+ *  `gemini-4-neon-high`: its default effort is the ID's last word); undefined for any other model. The window marker
+ *  is not part of the level: `gemini-4-neon-high[1m]` is the 1M spelling of the same level. */
 function variantBase(m: PanelModel): string | undefined {
   if (m.custom || m.providerDefault || m.variants) return undefined;
-  return effortVariantBase(m.id, m.defaultEffort);
+  return effortVariantBase(contextWindowBase(m.id), m.defaultEffort);
 }
 
 /** A list's models in groups, in list order: the levels of one model together (where its first level is listed), every
  *  other model alone. Only levels the node told apart (`default_effort` naming the ID's suffix, server agyModelList)
  *  group; a model with one level listed stays as it is. */
 export function variantGroups(models: PanelModel[]): PanelModel[][] {
-  return groupVariants(models, variantBase);
+  return groupVariants(foldContextVariants(models), variantBase);
 }
 
 /** How many models a list has, each model's levels counted once (a launcher's "N models"). */
@@ -423,19 +570,77 @@ function defaultLevel(levels: PanelModel[]): PanelModel {
   return defaultVariant(available.length ? available : levels, (m) => m.defaultEffort);
 }
 
+const contextWindowKey = (option: ContextWindowChoice) => (hasContextWindowMarker(option.id) ? "1m" : "standard");
+
+/**
+ * The windows of an effort-folded row: one option per window, each with the concrete ID of every level at that window.
+ * A level that lists only the standard window has no 1M entry; the option still carries the levels that have it. */
+function mergeContextVariants(levels: PanelModel[], chosen: PanelModel): ContextVariants | undefined {
+  const withWindows = levels.filter((m) => m.contextVariants);
+  if (!withWindows.length) return undefined;
+  const byWindow = new Map<string, { id: string; context?: number; efforts?: string[]; aliases?: string[]; defaultEffort?: string; unavailable?: string; levels: { effort: string; id: string; unavailable?: string }[] }>();
+  for (const level of withWindows) {
+    for (const option of level.contextVariants!.options) {
+      const key = contextWindowKey(option);
+      const entry = byWindow.get(key) ?? {
+        id: option.id,
+        context: option.context,
+        efforts: option.efforts,
+        aliases: option.aliases,
+        defaultEffort: option.defaultEffort,
+        unavailable: option.unavailable,
+        levels: [],
+      };
+      if (level.defaultEffort === chosen.defaultEffort) {
+        entry.id = option.id;
+        entry.context = option.context;
+        entry.efforts = option.efforts;
+        entry.aliases = option.aliases;
+        entry.defaultEffort = option.defaultEffort;
+        entry.unavailable = option.unavailable;
+      } else if (entry.context === undefined && option.context !== undefined) {
+        entry.context = option.context;
+      }
+      const effort = level.defaultEffort ?? "";
+      if (effort && !entry.levels.some((l) => l.effort === effort)) {
+        entry.levels.push({ effort, id: option.id, ...(option.unavailable ? { unavailable: option.unavailable } : {}) });
+      }
+      byWindow.set(key, entry);
+    }
+  }
+  const options: ContextWindowChoice[] = [...byWindow.entries()]
+    .sort(([a, ao], [b, bo]) => (a === b ? 0 : a === "standard" ? -1 : b === "standard" ? 1 : (ao.context ?? 0) - (bo.context ?? 0)))
+    .map(([, entry]) => ({
+      id: entry.id,
+      ...(entry.context ? { context: entry.context } : {}),
+      ...(entry.efforts ? { efforts: entry.efforts } : {}),
+      ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+      ...(entry.defaultEffort ? { defaultEffort: entry.defaultEffort } : {}),
+      levels: entry.levels,
+      ...(entry.unavailable ? { unavailable: entry.unavailable } : {}),
+    }));
+  if (options.length < 2) return undefined;
+  const first = options.find((o) => !hasContextWindowMarker(o.id))?.id ?? options[0].id;
+  return { base: contextWindowBase(chosen.id), options, first };
+}
+
 /** One row's model for the levels of one model (two or more, from variantGroups), standing for `chosen`: the model's
  *  name without the level ("Gemini 4 Neon (High)" → "Gemini 4 Neon"; the base ID when the names disagree), the levels
- *  as its efforts, and `chosen`'s level as its own. */
+ *  as its efforts, and `chosen`'s level as its own. Its windows stay alongside, each with every level's ID. */
 export function foldVariants(levels: PanelModel[], chosen: PanelModel): PanelModel {
   const base = variantBase(levels[0]) ?? chosen.id;
   const name = variantName(levels.map((m) => m.name), base);
   const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id, unavailable: m.unavailable })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
+  const contextVariants = mergeContextVariants(levels, chosen);
+  const context = contextVariants ? findContextOption({ contextVariants }, chosen.id)?.context : chosen.context;
   return {
     ...chosen,
     ...(levels.some((m) => m.currentDefault) ? { currentDefault: true } : {}),
     name,
     efforts: sorted.map((l) => l.effort),
     variants: { base, levels: sorted, first: defaultLevel(levels).defaultEffort ?? "" },
+    ...(contextVariants ? { contextVariants } : {}),
+    context,
   };
 }
 
@@ -447,9 +652,9 @@ function chosenLevel(provider: PanelProvider, levels: PanelModel[], state: Pick<
     const eff = state.current?.effort;
     if (eff && eff !== now.defaultEffort) {
       const matched = levels.find((m) => m.defaultEffort === eff);
-      if (matched) return matched;
+      if (matched) return withChosenContext(provider, matched, state);
     }
-    return now;
+    return withChosenContext(provider, now, state);
   }
   const pending = state.pending;
   const waiting = pending && pending.provider === provider.id ? levels.find((m) => isCurrentModel(m, pending.model)) : undefined;
@@ -457,12 +662,12 @@ function chosenLevel(provider: PanelProvider, levels: PanelModel[], state: Pick<
     const eff = pending?.effort;
     if (eff && eff !== waiting.defaultEffort) {
       const matched = levels.find((m) => m.defaultEffort === eff);
-      if (matched && !matched.unavailable) return matched;
+      if (matched && !matched.unavailable) return withChosenContext(provider, matched, state);
     }
-    return waiting;
+    return withChosenContext(provider, waiting, state);
   }
   const picked = override?.effort ? levels.find((m) => m.defaultEffort === override.effort) : undefined;
-  return picked && !picked.unavailable ? picked : defaultLevel(levels);
+  return withChosenContext(provider, picked && !picked.unavailable ? picked : defaultLevel(levels), state);
 }
 
 /** The setup that waits on the provider that runs (a model picked while the Agent works, #38181). A switch to another
@@ -488,13 +693,14 @@ export function waitingLevel(row: Pick<PanelRow, "provider" | "model"> | undefin
 function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, overrides: PanelOverrides, favorites: readonly PanelFavorite[]): PanelRow[] {
   return variantGroups(models).map((levels) => {
     if (levels.length === 1) {
-      const m = levels[0];
-      const override = overrides[overrideKey(p.id, m.id)];
+      const raw = levels[0];
+      const m = withChosenContext(p, raw, state);
+      const override = overrides[overrideKey(p.id, raw.id)];
       const current = runsNow(p, m, state.current);
       const waits = !current && isCurrentModel(m, waitingOn(p, state)?.model);
       const setup = rowSetup(p, m, state, override);
       const starredUid = matchingFavoriteUid(favorites, m, setup, true);
-      return { key: `model:${p.id}\n${m.id}`, kind: "model" as const, provider: p, model: m, setup, ...(starredUid ? { starredUid } : {}), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
+      return { key: `model:${p.id}\n${raw.id}`, kind: "model" as const, provider: p, model: m, setup, ...(starredUid ? { starredUid } : {}), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
     }
     const base = variantBase(levels[0])!;
     const override = overrides[overrideKey(p.id, base)];
@@ -508,11 +714,34 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
   });
 }
 
-/** What a folded row's effort control applies for `effort`: that level's model, nothing else (Fast as the row has it). */
+/** What a folded row's effort control applies for `effort`: that level's model at the window the row shows, nothing
+ *  else (Fast as the row has it). A context-folded row finds the level in the selected window's own ID list. */
 export function levelSetup(row: Pick<PanelRow, "provider" | "model" | "setup">, effort: string): PanelConfig | undefined {
+  if (row.model.contextVariants) {
+    const level = rowContextOption(row)?.levels?.find((l) => l.effort === effort);
+    if (!level || level.unavailable) return undefined;
+    return cleanSetup({ ...row.setup, provider: row.provider.id, model: level.id, effort: undefined, speed: row.setup.speed });
+  }
   const level = row.model.variants?.levels.find((l) => l.effort === effort);
   if (!level || level.unavailable) return undefined;
   return cleanSetup({ ...row.setup, provider: row.provider.id, model: level.id, effort: undefined, speed: row.setup.speed });
+}
+
+/** What a context switch applies: the picked window's own model ID (its current level's ID on an effort-folded row),
+ *  keeping the effort where the target window takes it and Fast as the row has it. */
+export function contextSetup(row: Pick<PanelRow, "provider" | "model" | "setup">, optionId: string): PanelConfig | undefined {
+  const option = row.model.contextVariants?.options.find((o) => o.id === optionId);
+  if (!option || option.unavailable) return undefined;
+  let model = option.id;
+  let effort = row.setup.effort;
+  if (row.model.variants) {
+    const currentLevel = row.model.defaultEffort ?? row.model.variants.levels.find((l) => l.id === row.model.id)?.effort;
+    const level = option.levels?.find((l) => l.effort === currentLevel);
+    if (!level || level.unavailable) return undefined;
+    model = level.id;
+  }
+  if (effort && option.efforts?.length && !option.efforts.includes(effort)) effort = undefined;
+  return cleanSetup({ ...row.setup, provider: row.provider.id, model, effort, speed: row.setup.speed });
 }
 
 /** What the list shows: one rail cell's view. A search shows "all" whatever cell is on. */
@@ -603,7 +832,9 @@ function resolveCopy(providers: PanelProvider[], copy: PanelConfig): { provider:
   const provider = providers.find((p) => p.id === copy.provider);
   if (!provider) return undefined;
   if (provider.models === null) return { provider, model: { id: copy.model, name: copy.model, efforts: [] }, listed: false };
-  const model = provider.models.find((m) => isCurrentModel(m, copy.model));
+  // A saved setup names its window: exact ID first, so a `<base>[1m]` copy never resolves to the base row.
+  const model = provider.models.find((m) => m.id.toLowerCase() === copy.model.toLowerCase())
+    ?? provider.models.find((m) => isCurrentModel(m, copy.model));
   if (model) return { provider, model, listed: true };
   if (provider.typable) return { provider, model: { id: copy.model, name: copy.model, efforts: [], custom: true }, listed: false };
   return undefined;
@@ -672,7 +903,8 @@ export function panelSections({ providers, state, view: chosen, query, favorites
   const groups = new Map<string, PanelRow[]>();
   for (const p of shown) {
     if (p.models === null) continue;
-    const models = p.models.filter(model => matchesQuery(p, model, q)
+    // Fold the windows first, so a search for either spelling finds the one row that offers both.
+    const models = foldContextVariants(p.models).filter(model => matchesQuery(p, model, q)
       || (isAgyAccount(p.id) && !model.providerDefault && accountMatches.has(modelKey({ model }))));
     groups.set(p.id, modelRows(p, models, state, overrides, favorites));
   }

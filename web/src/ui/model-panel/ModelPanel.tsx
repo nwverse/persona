@@ -13,12 +13,15 @@ import { QuotaRecheckButton } from "../QuotaRecheckButton";
 import { afterBack, useCloseOnBack } from "../../lib/back-close";
 import {
   cleanSetup,
+  contextOptions,
+  contextSetup,
   engineChoices,
   engineSetup,
   levelSetup,
   matchingFavoriteUid,
   panelSections,
   rowBlock,
+  rowContextOption,
   rowCustomizable,
   shownEffort,
   type PanelConfig,
@@ -41,7 +44,7 @@ import { settingsHref } from "../../lib/settings-href";
 import { Button, cx, Spinner, toast } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
-import { AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { AxisColumn, ContextSwitch, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
 import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
 import { effortTitle } from "../../lib/session-actions";
 import { AUTO_EFFORT } from "../../lib/session-models";
@@ -771,6 +774,14 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
       else store.setOverride(row.provider.id, row.model.id, { effort });
     }
   };
+  // a window switch is a model switch to the picked window's own ID, keeping the compatible effort. It applies at once,
+  // like a model pick (a queued model where the session is busy), and the columns stay open.
+  const chooseContext = async (row: PanelRow, optionId: string) => {
+    const setup = contextSetup(row, optionId);
+    if (!setup || (setup.model === row.setup.model && (setup.effort || "") === (row.setup.effort || ""))) return;
+    setSelectedKey(row.key);
+    await apply(() => onPick(setup), setup);
+  };
   const levelOff = (row: PanelRow | undefined) =>
     picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current, row.model)) && !(row.current && rowCustomizable(row, state, live)));
   const chooseSide = (id: string) => {
@@ -1431,6 +1442,14 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           </div>
           {!effortFocus && (
           <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line px-3.5 py-[9px]">
+            {columns && levelRow && levelRow.kind !== "preset" && contextOptions(levelRow.model).length > 1 && (
+              <ContextSwitch
+                options={contextOptions(levelRow.model)}
+                value={rowContextOption(levelRow)?.id}
+                disabled={picking || Boolean(applying) || !rowCustomizable(levelRow, state, live)}
+                onContext={(id) => void chooseContext(levelRow, id)}
+              />
+            )}
             {columns && levelRow?.model.speeds && levelRow.kind !== "preset" && (
               <SpeedSwitch options={levelRow.model.speeds} speed={levelRow.setup.speed} disabled={picking || Boolean(applying) || !rowCustomizable(levelRow, state, live)} onSpeed={(speed) => void edit(levelRow, { speed })} />
             )}
@@ -1507,6 +1526,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           }}
           onEffort={(effort) => void edit(flyRow, { effort })}
           onSpeed={(speed) => void edit(flyRow, { speed })}
+          onContext={(id) => void chooseContext(flyRow, id)}
           onReset={() => void reset(flyRow)}
           onStar={() => star(flyRow)}
           onClose={closeFly}

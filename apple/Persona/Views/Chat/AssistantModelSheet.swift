@@ -1579,10 +1579,26 @@ extension AssistantModelPanelModel {
                                       selected: selected == configured.id || (configured.sendsDefault && selected == ""),
                                       searchIDs: [configured.id]))
             } else {
-                for model in models {
-                    let id = model.isDefault ? "" : model.id
-                    group.rows.append(Row(id: id, title: model.displayName, detail: model.detail, selected: selected == id,
-                                          custom: model.custom, searchIDs: [model.id, model.resolved].compactMap { $0 } + (model.aliases ?? [])))
+                for entry in ModelContextWindow.fold(models) {
+                    let model = entry.model
+                    if model.isDefault {
+                        group.rows.append(Row(id: "", title: model.displayName, detail: model.detail, selected: selected == "",
+                                              custom: model.custom,
+                                              searchIDs: [model.id, model.resolved].compactMap { $0 } + (model.aliases ?? [])))
+                        continue
+                    }
+                    let option = ModelContextWindow.option(for: selected ?? "", in: entry)
+                    let id = option?.id ?? model.id
+                    let isOn = entry.contexts == nil ? selected == id : option != nil
+                    var searchIDs = [model.id, model.resolved].compactMap { $0 } + (model.aliases ?? [])
+                    for context in entry.contexts ?? [] {
+                        searchIDs.append(context.id)
+                        searchIDs.append(contentsOf: context.aliases)
+                    }
+                    group.rows.append(Row(id: id, title: model.displayName,
+                                          detail: ModelContextWindow.tag(for: entry, option: option),
+                                          selected: isOn, custom: model.custom,
+                                          searchIDs: Array(Set(searchIDs))))
                 }
             }
             return group
@@ -1612,8 +1628,13 @@ extension AssistantModelPanelModel {
                 group.restriction = .supervision
             } else {
                 group.typed = true
-                group.rows = route.models.map {
-                    Row(id: $0.id, title: $0.displayName, detail: $0.detail, selected: selected == $0.id)
+                group.rows = ModelContextWindow.fold(route.models).map { entry in
+                    let model = entry.model
+                    let option = ModelContextWindow.option(for: selected ?? "", in: entry)
+                    let id = option?.id ?? model.id
+                    let isOn = entry.contexts == nil ? selected == id : option != nil
+                    return Row(id: id, title: model.displayName,
+                               detail: ModelContextWindow.tag(for: entry, option: option), selected: isOn)
                 }
             }
             result.add(group)

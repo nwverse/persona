@@ -7,12 +7,18 @@ import {
   addFavorite,
   ALL_GROUP_MAX,
   alignedScrollTop,
+  contextOptionLabel,
+  contextOptions,
+  contextSetup,
   contextSize,
+  contextWindowBase,
   copySetup,
   effortColor,
   effortColorAt,
   engineSetup,
   flyoutPlace,
+  findContextOption,
+  foldContextVariants,
   followDefaultRow,
   levelSetup,
   matchesQuery,
@@ -28,6 +34,7 @@ import {
   removeFavorite,
   resetOverride,
   rowBlock,
+  rowContextOption,
   rowCustomizable,
   rowSetup,
   sameSetup,
@@ -666,5 +673,125 @@ describe("a provider's Default row (Claude Code's `default` entry, #18970's word
     expect(followDefaultRow(opus, "Opus 5.5")).toBe(opus);
     const typed: PanelModel = { id: "default", name: "default", efforts: [], custom: true };
     expect(followDefaultRow(typed, "Opus 5.5")).toBe(typed);
+  });
+});
+
+// A catalog may list one model once per context window: `<base>` and `<base>[1m]`. The panel folds them into one row
+// and keeps the window as a dimension of its own (an independent Context control), the way it does effort and speed.
+describe("context windows listed as models", () => {
+  const LEVELS = ["low", "medium", "high", "xhigh"];
+  const cursorBase: PanelModel = {
+    id: "gemini-4-neon",
+    name: "Gemini Neon",
+    efforts: LEVELS,
+    defaultEffort: "high",
+    context: 300_000,
+    aliases: LEVELS.map((e) => `gemini-4-neon-${e}`),
+  };
+  const cursor1m: PanelModel = {
+    id: "gemini-4-neon[1m]",
+    name: "Gemini Neon (1M)",
+    efforts: LEVELS,
+    defaultEffort: "high",
+    context: 1_000_000,
+    aliases: LEVELS.map((e) => `gemini-4-neon-${e}[1m]`),
+  };
+  const cursor = (models: PanelModel[] = [cursorBase, cursor1m]): PanelProvider => ({ id: "cursor", name: "Cursor", engine: "cursor", models });
+  const rowsOf = (over: Partial<SectionsInput> = {}) =>
+    panelSections(input({ providers: [cursor()], state: { current: null, recommended: [] }, view: { kind: "provider", provider: "cursor" }, ...over }))
+      .flatMap((s) => s.rows);
+
+  it("folds `<base>` and `<base>[1m]` into one row, keeping both IDs and their sizes", () => {
+    const [row] = rowsOf();
+    expect(row.model.id).toBe("gemini-4-neon");
+    expect(row.model.name).toBe("Gemini Neon");
+    expect(row.model.contextVariants?.options.map((o) => [o.id, o.context])).toEqual([
+      ["gemini-4-neon", 300_000],
+      ["gemini-4-neon[1m]", 1_000_000],
+    ]);
+    expect(contextOptions(row.model).map(contextOptionLabel)).toEqual(["300K", "1M"]);
+    expect(modelCount([cursorBase, cursor1m])).toBe(1);
+    // a lone window row, a typed ID and a base with no 1M sibling stay as they are
+    expect(foldContextVariants([cursor1m])).toHaveLength(1);
+    expect(foldContextVariants([{ ...cursorBase, id: "vendor/model-x", custom: true }, { ...cursor1m, id: "vendor/model-x[1m]", custom: true }])).toHaveLength(2);
+    expect(contextWindowBase("Claude-Opus-5-5[1M]")).toBe("Claude-Opus-5-5");
+  });
+
+  it("shows the running window on the one row, not a second (1M) row", () => {
+    const [base] = rowsOf({ state: { current: { provider: "cursor", model: "gemini-4-neon", effort: "high" }, recommended: [] } });
+    expect(base.current).toBe(true);
+    expect(base.setup).toEqual({ provider: "cursor", model: "gemini-4-neon", effort: "high" });
+    expect(rowContextOption(base)?.id).toBe("gemini-4-neon");
+    expect(contextOptionLabel(rowContextOption(base)!)).toBe("300K");
+
+    const [large] = rowsOf({ state: { current: { provider: "cursor", model: "gemini-4-neon[1m]", effort: "high" }, recommended: [] } });
+    expect(large.current).toBe(true);
+    expect(large.setup).toEqual({ provider: "cursor", model: "gemini-4-neon[1m]", effort: "high" });
+    expect(rowContextOption(large)?.id).toBe("gemini-4-neon[1m]");
+    expect(contextOptionLabel(rowContextOption(large)!)).toBe("1M");
+    // a Cursor session names the concrete effort ID; its window still lights the 1M option of the one row
+    const [concrete] = rowsOf({ state: { current: { provider: "cursor", model: "gemini-4-neon-high[1m]", effort: "high" }, recommended: [] } });
+    expect(concrete.current).toBe(true);
+    expect(concrete.model.id).toBe("gemini-4-neon[1m]");
+    expect(contextOptionLabel(rowContextOption(concrete)!)).toBe("1M");
+  });
+
+  it("switches the window by its own model ID and keeps a compatible effort", () => {
+    const [row] = rowsOf({ state: { current: { provider: "cursor", model: "gemini-4-neon", effort: "high" }, recommended: [] } });
+    expect(contextSetup(row, "gemini-4-neon[1m]")).toEqual({ provider: "cursor", model: "gemini-4-neon[1m]", effort: "high" });
+    expect(contextSetup(row, "gemini-4-neon")).toEqual({ provider: "cursor", model: "gemini-4-neon", effort: "high" });
+    // an effort the target window does not take is not forced onto it
+    const limited = foldContextVariants([
+      { ...cursorBase, efforts: ["low", "high"] },
+      { ...cursor1m, efforts: ["low"] },
+    ])[0];
+    const limitedRow = { provider: cursor(), model: limited, setup: { provider: "cursor", model: limited.id, effort: "high" } };
+    expect(contextSetup(limitedRow, "gemini-4-neon[1m]")?.effort).toBeUndefined();
+    expect(contextSetup(row, "not-a-window")).toBeUndefined();
+  });
+
+  it("finds the folded row by either window spelling", () => {
+    const [row] = rowsOf({ query: "1m" });
+    expect(row.model.contextVariants?.options).toHaveLength(2);
+    expect(findContextOption(row.model, "gemini-4-neon[1m]")?.context).toBe(1_000_000);
+    expect(rowsOf({ query: "gemini-4-neon-high" })[0].model.name).toBe("Gemini Neon");
+  });
+
+  it("folds Antigravity effort variants and their [1m] siblings into one row per model", () => {
+    const level = (effort: string, window = ""): PanelModel => ({
+      id: `gemini-4-neon-${effort}${window}`,
+      name: `Gemini 4 Neon (${effort === "xhigh" ? "XHigh" : effort[0].toUpperCase() + effort.slice(1)})${window ? " (1M)" : ""}`,
+      efforts: LEVELS,
+      defaultEffort: effort,
+      context: window ? 1_000_000 : 300_000,
+    });
+    const models = ["high", "high[1m]", "medium", "medium[1m]", "low", "low[1m]", "xhigh", "xhigh[1m]"]
+      .map((suffix) => level(suffix.replace("[1m]", ""), suffix.endsWith("[1m]") ? "[1m]" : ""));
+    const agyProvider: PanelProvider = { id: "agy", name: "Antigravity", engine: "agy", models };
+    const rows = panelSections(input({ providers: [agyProvider], state: { current: null, recommended: [] }, view: { kind: "provider", provider: "agy" } }))
+      .flatMap((s) => s.rows);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].model.name).toBe("Gemini 4 Neon");
+    expect(rows[0].model.efforts).toEqual(LEVELS);
+    expect(rows[0].model.contextVariants?.options.map((o) => o.id)).toEqual(["gemini-4-neon-medium", "gemini-4-neon-medium[1m]"]);
+    expect(rows[0].model.contextVariants?.options[1].levels?.map((l) => l.id)).toEqual([
+      "gemini-4-neon-high[1m]",
+      "gemini-4-neon-medium[1m]",
+      "gemini-4-neon-low[1m]",
+      "gemini-4-neon-xhigh[1m]",
+    ]);
+    // the level control picks the level at the window the row shows
+    expect(levelSetup(rows[0], "high")?.model).toBe("gemini-4-neon-high");
+    const current = panelSections(input({
+      providers: [agyProvider],
+      state: { current: { provider: "agy", model: "gemini-4-neon-high[1m]", effort: "high" }, recommended: [] },
+      view: { kind: "provider", provider: "agy" },
+    })).flatMap((s) => s.rows)[0];
+    expect(current.current).toBe(true);
+    expect(current.model.id).toBe("gemini-4-neon-high[1m]");
+    expect(contextOptionLabel(rowContextOption(current)!)).toBe("1M");
+    expect(levelSetup(current, "low")?.model).toBe("gemini-4-neon-low[1m]");
+    const standard = current.model.contextVariants!.options.find((o) => !o.id.endsWith("[1m]"))!;
+    expect(contextSetup(current, standard.id)).toEqual({ provider: "agy", model: "gemini-4-neon-high", effort: "high" });
   });
 });

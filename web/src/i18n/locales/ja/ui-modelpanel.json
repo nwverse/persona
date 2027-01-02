@@ -19,6 +19,7 @@
   "smarter": "賢さ重視",
   "model_source": "提供元：{owner}",
   "context": "コンテキスト {value}",
+  "context_window": "コンテキスト",
   "engine": "エージェント",
   "typed_before": "以前入力したもの",
   "use_typed": "「{id}」を使用",

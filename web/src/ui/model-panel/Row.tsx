@@ -7,7 +7,7 @@
 // a whole-row fill. Enter or Space picks it, ← or a right-click opens its setup flyout.
 import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type MouseEvent } from "react";
 import { t } from "../../i18n";
-import { shownEffort, speedLabel, type PanelRow } from "../../lib/model-panel";
+import { contextOptionLabel, rowContextOption, shownEffort, speedLabel, type PanelRow } from "../../lib/model-panel";
 import { localizeModelDescription, localizeModelName, withModelSource } from "../../lib/model-copy";
 import type { QuotaTone } from "../../lib/quota";
 import { effortTitle } from "../../lib/session-actions";
@@ -100,7 +100,20 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
       {speed !== "fast" && speedName}
     </span>
   );
-  const setupTitle = [isDirectApiEngine(provider.engine, provider.direct) ? t("ui-modelpanel.direct_api") : agentName(provider.engine, provider.engineLabel), effort && effortTitle(effort), speedName].filter(Boolean).join(" · ");
+  // The window is a dimension of its own: the row names the one it stands for, so a folded `[1m]` is never invisible.
+  const context = rowContextOption(row);
+  const contextText = context ? contextOptionLabel(context) : "";
+  const contextMark = context && (
+    <span
+      data-row-context={context.id}
+      title={t("ui-modelpanel.context", { value: contextText })}
+      aria-label={t("ui-modelpanel.context", { value: contextText })}
+      className="shrink-0 rounded-full bg-inset px-1.5 py-0.5 text-submeta text-ink-3"
+    >
+      {contextText}
+    </span>
+  );
+  const setupTitle = [isDirectApiEngine(provider.engine, provider.direct) ? t("ui-modelpanel.direct_api") : agentName(provider.engine, provider.engineLabel), contextText, effort && effortTitle(effort), speedName].filter(Boolean).join(" · ");
   const off = Boolean(frozen) || (!stack && Boolean(model.unavailable || blocked));
   // the running model's row stays reachable while picks are off: its Customize still opens the flyout (effort, Fast), so it
   // is not announced as disabled (its pick is a no-op anyway, and Enter does nothing while blocked)
@@ -232,6 +245,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
         {showPrice && !stack && <RowPrice model={model} />}
         {dense ? (
           <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            {contextMark}
             {routeTag && (
               <span data-row-route title={routeTag.title ?? routeTag.label} className="flex max-w-[120px] shrink items-center gap-1 truncate text-submeta text-ink-3">
                 <span className="truncate">{routeTag.label}</span>
@@ -247,7 +261,8 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
             {row.current && <Icon name="check" size={14} stroke={2.5} className="shrink-0 text-ink" />}
           </span>
         ) : (
-          <span className="ml-auto flex shrink-0 items-center">
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            {contextMark}
             <span title={setupTitle} data-row-setup className="flex max-w-[118px] shrink-0 items-center gap-1 truncate text-[12px] text-ink-3">
               {effort && <span className="truncate">{effortTitle(effort)}</span>}
               {speedMark}

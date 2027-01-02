@@ -187,7 +187,7 @@ extension AgentModel {
 
 /// Short token-window label for a model row: "128K", "1M", "1.5M", etc.
 /// Must stay nonisolated: LauncherModelChoice.detail is nonisolated on a MainActor-isolated target.
-nonisolated private func contextWindowShort(_ tokens: Int) -> String {
+nonisolated func contextWindowShort(_ tokens: Int) -> String {
     if tokens >= 1_000_000 {
         let m = Double(tokens) / 1_000_000
         let formatted = m == round(m) ? String(format: "%.0fM", m) : String(format: "%.1fM", m)

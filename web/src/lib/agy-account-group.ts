@@ -49,7 +49,7 @@ export function agyBindings(profiles: readonly AgyProfileView[]) {
 }
 
 export function modelKey(row: Pick<PanelRow, "model">): string {
-  return (row.model.variants?.base?.trim() || row.model.resolved?.trim() || row.model.id.trim()).toLowerCase();
+  return (row.model.variants?.base?.trim() || row.model.contextVariants?.base?.trim() || row.model.resolved?.trim() || row.model.id.trim()).toLowerCase();
 }
 
 function accountVariant(account: PanelRow, selected: PanelRow): PanelRow {

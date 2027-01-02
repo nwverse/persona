@@ -3,7 +3,7 @@
 // channels without greyed-out mismatch clutter. Forms use the chips (AxisChips).
 import { useState } from "react";
 import { t } from "../../i18n";
-import { shownEffort, speedLabel, type PanelProvider, type PanelRow, type PanelState } from "../../lib/model-panel";
+import { contextOptionLabel, shownEffort, speedLabel, type ContextWindowChoice, type PanelProvider, type PanelRow, type PanelState } from "../../lib/model-panel";
 import { quotaReset, weeklyQuota, type LauncherQuotaAnswer, type QuotaPoolSummary } from "../../lib/quota";
 import { runtimeName, sourceRuntime, type AxisOption } from "../../lib/route-axes";
 import type { SpeedOption } from "../../lib/session-speed";
@@ -380,6 +380,49 @@ export function SpeedSwitch({ options, speed, disabled, onSpeed }: {
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/** The context window as a dimension of its own, in the columns' footer and the narrow flyout: the same compact switch
+ *  as Speed, each option the model's own window (300K, 1M; Standard when the catalog gives no size). */
+export function ContextSwitch({ options, value, disabled, onContext }: {
+  options: readonly ContextWindowChoice[];
+  /** The option the row stands for now. */
+  value?: string;
+  disabled?: boolean;
+  onContext: (optionId: string) => void;
+}) {
+  if (options.length < 2) return null;
+  const title = t("ui-modelpanel.context_window");
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <span className="shrink-0 text-submeta text-ink-3">{title}</span>
+      <div role="group" aria-label={title} className="inline-flex w-fit max-w-full shrink-0 flex-wrap items-center rounded-control bg-hover-2 p-0.5">
+        {options.map((option) => {
+          const selected = option.id === value;
+          const label = contextOptionLabel(option);
+          const off = Boolean(disabled || option.unavailable);
+          return (
+            <button
+              key={option.id}
+              type="button"
+              data-panel-context={option.id}
+              aria-pressed={selected}
+              aria-label={label}
+              title={option.context ? t("ui-modelpanel.context", { value: label }) : label}
+              aria-disabled={off || undefined}
+              onClick={() => !off && !selected && onContext(option.id)}
+              className={cx(
+                "flex min-h-7 max-w-full shrink-0 items-center gap-1 rounded-[6px] px-2.5 text-label whitespace-nowrap transition-colors duration-150 focus-visible:-outline-offset-2! aria-disabled:cursor-not-allowed aria-disabled:opacity-50 [@media(pointer:coarse)]:min-h-11",
+                selected ? "bg-surface text-ink" : "text-ink-2 hover:text-ink",
+              )}
+            >
+              <span className="truncate">{label}</span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

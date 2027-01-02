@@ -321,14 +321,21 @@ enum PromptItems {
         guard let list, !list.isEmpty else {
             return ["opus", "sonnet", "haiku"].first { m.lowercased().contains($0) } ?? m
         }
-        if let row = list.first(where: { $0.id == m }) ?? list.first(where: { $0.id.caseInsensitiveCompare(m) == .orderedSame }) {
-            return row.id
+        let entries = ModelContextWindow.fold(list)
+        if let row = entries.first(where: { $0.model.id == m })
+            ?? entries.first(where: { $0.model.id.caseInsensitiveCompare(m) == .orderedSame }) {
+            return row.model.id
+        }
+        // A folded row stands for both windows; return the one the running concrete model uses, not always the base.
+        if let entry = entries.first(where: { ModelContextWindow.option(for: m, in: $0) != nil }),
+           let option = ModelContextWindow.option(for: m, in: entry) {
+            return option.id
         }
         let matches: (AgentModel) -> Bool = { row in
             row.resolved == m || (row.aliases ?? []).contains { $0.caseInsensitiveCompare(m) == .orderedSame }
         }
-        if let alias = list.first(where: { !$0.isDefault && matches($0) }) ?? list.first(where: matches) {
-            return alias.id
+        if let alias = entries.first(where: { !$0.model.isDefault && matches($0.model) }) ?? entries.first(where: { matches($0.model) }) {
+            return alias.model.id
         }
         return m
     }
@@ -346,7 +353,16 @@ enum PromptItems {
     /// saying it). Rows that share a display name append their exact model ID so custom catalog entries stay distinct
     /// from built-in or sibling models (#5575).
     static func runningModels(_ model: String?, list: [AgentModel]? = nil) -> [PromptModel] {
-        let rows = list.flatMap { $0.isEmpty ? nil : $0.map { PromptModel(id: $0.id, name: menuName($0), tag: $0.detail ?? "") } }
+        let rows = list.flatMap { list in
+            list.isEmpty ? nil : ModelContextWindow.fold(list).map { entry in
+                let selected = ModelContextWindow.option(for: model ?? "", in: entry)
+                return PromptModel(
+                    id: selected?.id ?? entry.model.id,
+                    name: menuName(entry.model),
+                    tag: ModelContextWindow.tag(for: entry, option: selected) ?? ""
+                )
+            }
+        }
         let combined = (rows ?? claudeModels)
             + (unlistedModel(model, list: list).map { [PromptModel(id: $0, name: $0, tag: String(localized: "Current"))] } ?? [])
         return disambiguatedModelRows(combined)

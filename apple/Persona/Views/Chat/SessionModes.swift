@@ -17,6 +17,21 @@ nonisolated enum SessionModes {
         var symbol: String
     }
 
+    /// One context window of a model the catalog lists once per window (`<base>` and `<base>[1m]`).
+    struct ContextWindowOption: Identifiable, Hashable, Sendable {
+        var id: String
+        var context: Int?
+        var aliases: [String] = []
+        var efforts: [String]?
+        var defaultEffort: String?
+
+        /// 300K, 200K, 1M; a clear Standard / 1M word when the catalog gives no size.
+        var label: String {
+            if let context, context > 0 { return contextWindowShort(context) }
+            return id.lowercased().hasSuffix("[1m]") ? "1M" : String(localized: "Standard")
+        }
+    }
+
     static let permissionModes: [Option] = [
         Option(id: "default", title: String(localized: "Ask First"), detail: String(localized: "Asks you before editing files or running commands"), symbol: Theme.Icon.askFirst),
         Option(id: "acceptEdits", title: String(localized: "Auto-Edit"), detail: String(localized: "Edits files without asking, still asks before commands"), symbol: Theme.Icon.editFile),
@@ -415,6 +430,16 @@ nonisolated enum SessionModes {
             options.append(SpeedOption(id: "priority", title: String(localized: "Fast"), detail: String(localized: "Uses more quota"), symbol: Theme.Icon.topicPerformance))
         }
         return options
+    }
+
+    /// The context windows of the model this session runs, when its launcher lists more than one. The matching is by
+    /// the concrete ID a window runs (or its aliases), so a Cursor effort ID like `gemini-4-neon-high[1m]` still finds
+    /// its window. Empty for a model with one window, or a list that does not name it.
+    static func contextChoices(_ session: Session?, list: [AgentModel]?) -> (options: [ContextWindowOption], selected: ContextWindowOption?) {
+        guard let list, let shown = session?.shownModel?.trimmingCharacters(in: .whitespacesAndNewlines), !shown.isEmpty else { return ([], nil) }
+        let entries = ModelContextWindow.fold(list)
+        guard let entry = ModelContextWindow.entry(for: shown, in: entries), let contexts = entry.contexts, contexts.count > 1 else { return ([], nil) }
+        return (contexts, ModelContextWindow.option(for: shown, in: entry))
     }
 
     /// Why a visible Speed action cannot be changed. Working is not a restriction: the acknowledged tier applies next turn.
@@ -899,6 +924,119 @@ struct SessionModeBar: View {
     }
 }
 
+/// One model listed once per context window (`<base>` and `<base>[1m]`), folded into a single entry. The raw list keeps
+/// both IDs; the entry's options carry each window's concrete ID, size and aliases so a running session's concrete
+/// model (a Cursor effort ID, an Antigravity level) maps back to the window it uses.
+nonisolated enum ModelContextWindow {
+    struct Entry: Equatable, Sendable {
+        var model: AgentModel
+        var contexts: [SessionModes.ContextWindowOption]?
+    }
+
+    static func isOneMillion(_ id: String) -> Bool {
+        id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix("[1m]")
+    }
+
+    static func baseID(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOneMillion(trimmed) else { return trimmed }
+        return String(trimmed.dropLast(4))
+    }
+
+    /// Fold `<base>` with its `[1m]` sibling(s) where the list has both. Custom, default and lone rows stay as they are,
+    /// and two spellings of the same window do not fold. Order is the list's, the first member's position.
+    static func fold(_ models: [AgentModel]) -> [Entry] {
+        enum Item {
+            case single(AgentModel)
+            case group(String)
+        }
+        var items: [Item] = []
+        var groups: [String: [AgentModel]] = [:]
+        for model in models {
+            let base = baseID(model.id)
+            guard !model.custom, !model.isDefault, !base.isEmpty else {
+                items.append(.single(model))
+                continue
+            }
+            let key = base.lowercased()
+            if groups[key] == nil {
+                groups[key] = []
+                items.append(.group(key))
+            }
+            groups[key]?.append(model)
+        }
+        var result: [Entry] = []
+        for item in items {
+            switch item {
+            case .single(let model):
+                result.append(Entry(model: model, contexts: nil))
+            case .group(let key):
+                let members = groups[key] ?? []
+                guard let base = members.first(where: { !isOneMillion($0.id) }),
+                      members.contains(where: { isOneMillion($0.id) }),
+                      members.allSatisfy({ isOneMillion($0.id) || $0.id == base.id }) else {
+                    result.append(contentsOf: members.map { Entry(model: $0, contexts: nil) })
+                    continue
+                }
+                let options = members.map { model in
+                    SessionModes.ContextWindowOption(
+                        id: model.id,
+                        context: (model.contextWindow ?? 0) > 0 ? model.contextWindow : nil,
+                        aliases: model.aliases ?? [],
+                        efforts: model.selectableEfforts,
+                        defaultEffort: model.defaultEffort
+                    )
+                }.sorted { a, b in
+                    let a1 = isOneMillion(a.id), b1 = isOneMillion(b.id)
+                    if a1 != b1 { return !a1 }
+                    return (a.context ?? 0) < (b.context ?? 0)
+                }
+                result.append(Entry(model: base, contexts: options))
+            }
+        }
+        return result
+    }
+
+    /// The entry whose window runs `modelID` (its own ID or one of its aliases), if any.
+    static func entry(for modelID: String, in entries: [Entry]) -> Entry? {
+        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        return entries.first { entry in
+            if let contexts = entry.contexts {
+                return contexts.contains { option in
+                    option.id.caseInsensitiveCompare(id) == .orderedSame
+                        || option.aliases.contains { $0.caseInsensitiveCompare(id) == .orderedSame }
+                }
+            }
+            return entry.model.id.caseInsensitiveCompare(id) == .orderedSame
+        }
+    }
+
+    /// The window `modelID` runs in `entry`, exact ID or alias first.
+    static func option(for modelID: String, in entry: Entry) -> SessionModes.ContextWindowOption? {
+        guard let contexts = entry.contexts else { return nil }
+        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        return contexts.first { option in
+            option.id.caseInsensitiveCompare(id) == .orderedSame
+                || option.aliases.contains { $0.caseInsensitiveCompare(id) == .orderedSame }
+        }
+    }
+
+    /// A folded row's second line, with the selected window's size instead of the base row's.
+    static func tag(for entry: Entry, option: SessionModes.ContextWindowOption?) -> String? {
+        guard let contexts = entry.contexts else { return entry.model.detail }
+        var parts: [String] = []
+        if entry.model.id != entry.model.displayName { parts.append(entry.model.id) }
+        if let resolved = entry.model.resolved, resolved != entry.model.name, resolved != entry.model.id {
+            parts.append("→ \(resolved)")
+        }
+        let context = option?.context ?? contexts.first?.context
+        if let context, context > 0 { parts.append(contextWindowShort(context)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+}
+
 /// The shell composer's model menu for a running conversation (#1091): the model (a choice where Claude Code takes
 /// `/model`, otherwise the one it runs), the effort, and the permission mode a level down. Effort and mode are the same
 /// choices as the `SessionModeBar` used above platform composers.
@@ -947,12 +1085,18 @@ struct SessionModesMenu: View, Equatable {
         var keepsEffort = false
         /// Claude Code's ultracode switch and its words; nil where the chat does not offer it.
         var ultracode: UltracodeMenuSection.Shown? = nil
+        /// Context windows of the model it runs (the independent Context section), and the one it uses.
+        var contextOptions: [SessionModes.ContextWindowOption] = []
+        var selectedContextID: String? = nil
 
         @MainActor static func read(_ model: AppModel, key: SessionKey, session: Session?) -> Shown {
             var shown = Shown(models: RunningModelLists.shared.models(key, session),
                               changingSpeed: model.serviceTierChanges.contains(key),
                               keepsEffort: session?.effort.map { model.canKeepOutboxEffort(key, effort: $0) } ?? false,
                               ultracode: UltracodeMenuSection.shown(model, key: key, session: session))
+            let context = SessionModes.contextChoices(session, list: shown.models)
+            shown.contextOptions = context.options
+            shown.selectedContextID = context.selected?.id
             #if canImport(PersonaAgentSwitch)
             shown.cancelsSwitch = model.agentSwitch.viewState(for: key)?.canCancel == true
             #endif
@@ -1205,6 +1349,18 @@ struct SessionModesMenu: View, Equatable {
                 Text(SessionModes.effortLabel(effort) ?? String(localized: "Unknown [Session Modes 4d8c1c]"))
             }
         }
+        // The menu opens upward from the composer: this section follows Effort in code and sits above it on screen,
+        // with the model section at the bottom, as the independent Context row in the design.
+        if picksModel, shown.contextOptions.count > 1 {
+            Section("Context") {
+                ForEach(shown.contextOptions) { option in
+                    MenuChoice(id: option.id, selected: shown.selectedContextID, pick: changeContext) {
+                        Label { Text(option.label) } icon: { ThemedIcon(Theme.Icon.context) }
+                    }
+                    .accessibilityIdentifier("sessionModes.context.\(option.id)")
+                }
+            }
+        }
         if setsModes {
             // A restart into Allow Everything waits for the turn to end (#6513): said by the mode's row, which keeps the
             // mode it runs in.
@@ -1233,6 +1389,36 @@ struct SessionModesMenu: View, Equatable {
     private func changeSpeed(_ tier: String) {
         guard tier != session?.serviceTier, !model.serviceTierChanges.contains(key) else { return }
         Task { await model.setServiceTier(key, tier: tier) }
+    }
+
+    /// A Context pick is a model switch to that window's own ID, keeping the effort the target window takes.
+    private func changeContext(_ id: String) {
+        guard let session, id != shown.selectedContextID else { return }
+        let list = shown.models
+        let kept = SessionModes.keptEffort(current: session.effort, targetID: id, list: list)
+        if let queued = SessionModes.queuedPick(session, model: id, effort: kept, list: list) {
+            Task { await model.applyQueuedPick(key, queued) }
+            return
+        }
+        Task {
+            #if canImport(PersonaAgentSwitch)
+            if model.agentSwitch.viewState(for: key)?.canCancel == true {
+                _ = await model.cancelAgentSwitch(key)
+            }
+            #endif
+            if session.sendsModelViaModes == true {
+                if session.canEditStoppedClaudeModel == true {
+                    _ = await model.setModes(key, effort: kept, model: id)
+                } else {
+                    let applied = await model.setModes(key, model: id)
+                    if applied, let kept {
+                        await model.setModes(key, effort: kept)
+                    }
+                }
+            } else {
+                model.sendNow(key, text: "/model \(id)", images: [])
+            }
+        }
     }
 
     private func change(mode: String? = nil, effort: String? = nil) {
