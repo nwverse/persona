@@ -2,7 +2,11 @@
 
 Omit `machine` in `task_plan` for automatic placement unless the task needs a specific computer. When choosing a computer manually, use `machines_list` and check when resources were last measured. Confirm the checkout path independently of the repository URL.
 
-Find the exact machine and session with `agents_list`. Use `agent_read` for the relevant turns. Interrupt or change the launcher only for the requested Agent. Preview bulk switches and follow the confirmation procedure.
+To find a tool, start with a precise `persona_tools_search` query and a small limit (e.g. `{"query":"agent_read","limit":2}`). Request the full contract with `{"names":["agent_read"]}` only if needed.
+
+Filter `agents_list` by `state` first (`needs_you` for waits, `working` for progress, `unread` for unseen results, `done` for the last 24 hours). Narrow by `machine` or `query`. To scan a stable list, start at `offset=0`. Keep `contiguous=true`, filters and limit fixed. Follow `pass offset=…` until it disappears. Retry a clipped row with a larger `max_bytes` only if needed.
+
+Use the exact machine and session ID. For completed work, start with `agent_read(mode=final_only)`. If evidence is missing, try `summary`, then `full` with `include_tools=true` for the relevant turns. Interrupt or change the launcher only for the requested Agent. Preview bulk switches and follow the confirmation procedure.
 
 Archiving a list entry and closing its terminal are separate actions. Auto Rename for a coding Agent requires confirmation. Main can add supervision to an independent Agent with `agent_supervise`.
 

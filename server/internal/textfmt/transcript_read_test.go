@@ -209,6 +209,69 @@ func TestFormatAgentsListPageOversizedSingleRowAndAtomicHeadTailTrade(t *testing
 	}
 }
 
+func TestFormatAgentsListPageTraversal(t *testing.T) {
+	const limit, budget = 12, 1024
+	const footer = "(offline machines: lab)\n(launcher health: box ok)\n"
+	var rows []string
+	for i := 1; i <= 25; i++ {
+		rows = append(rows, fmt.Sprintf("- [working] session_id=s%02d %s\n", i, strings.Repeat("x", 260)))
+	}
+	rows[11] = "- [needs_you] session_id=s12 " + strings.Repeat("w", 110) + " (interaction_id=ask)\n"
+	rows[23] = "- [error] session_id=s24 " + strings.Repeat("e", 110) + " error: retry\n"
+
+	preview := FormatAgentsListPage(rows, footer, limit, 0, budget)
+	if !strings.Contains(preview, "pass offset=2 limit=9 for gap, then offset=12") || !strings.Contains(preview, rows[11]+footer) {
+		t.Fatalf("missing bounded gap or tail: %s", preview)
+	}
+	for _, rows := range [][]string{rows[:12], rows} {
+		total, pages := 0, 0
+		for offset := 0; offset < len(rows); {
+			page := FormatAgentsListWindow(rows, footer, limit, offset, budget, true)
+			total += len(page)
+			pages++
+			body, marker, _ := strings.Cut(page, "… (showing ")
+			end := offset + strings.Count(body, "session_id=")
+			if len(page) > budget || !utf8.ValidString(page) || !strings.HasSuffix(page, footer) ||
+				end <= offset || end > min(offset+limit, len(rows)) || body != strings.Join(rows[offset:end], "") {
+				t.Fatalf("bad page at %d: %s", offset, page)
+			}
+			if end == len(rows) {
+				if strings.Contains(marker, "pass offset=") {
+					t.Fatalf("unexpected continuation: %s", marker)
+				}
+			} else if !strings.Contains(marker, fmt.Sprintf("pass offset=%d contiguous=true", end)) {
+				t.Fatalf("wrong continuation: %s", marker)
+			}
+			offset = end
+		}
+		t.Logf("%d rows exactly once in %d pages, %d bytes", len(rows), pages, total)
+	}
+	if got := FormatAgentsListWindow(rows[:2], footer, limit, 0, budget, true); got != rows[0]+rows[1]+footer {
+		t.Fatalf("short page changed: %s", got)
+	}
+}
+
+func TestFormatAgentsListPageClippedContinuation(t *testing.T) {
+	const footer = "(launcher health: box ok)\n"
+	rows := []string{
+		"- [needs_you] session_id=first " + strings.Repeat("🧪", 700) + "\n    pending (interaction_id=ask)\n    error: retry\n",
+		"- [working] session_id=second\n",
+	}
+	got := FormatAgentsListWindow(rows, footer, 2, 0, 512, true)
+	if len(got) > 512 || !utf8.ValidString(got) || !strings.HasSuffix(got, footer) || strings.Contains(got, "session_id=second") {
+		t.Fatalf("bad clipped page: %s", got)
+	}
+	for _, want := range []string{"[needs_you] session_id=first", "interaction_id=ask", "error: retry", "row truncated", "retry offset=0 with larger max_bytes", "pass offset=1 contiguous=true"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q from clipped page: %s", want, got)
+		}
+	}
+	last := FormatAgentsListWindow(rows, footer, 2, 1, 512, true)
+	if !strings.HasPrefix(last, rows[1]) || strings.Contains(last, "pass offset=") {
+		t.Fatalf("bad final page: %s", last)
+	}
+}
+
 func TestTruncatedSummaryToolErrors(t *testing.T) {
 	items := []proto.Item{
 		{ID: "q", Kind: proto.KindText, Role: "user", Text: "Check café 🧪"},

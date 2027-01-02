@@ -194,6 +194,12 @@ func ShapeHeadTail(text string, maxBytes int, label string) string {
 // using head+tail preservation and explicit pagination metadata. When offset == 0, len(rows) <= limit,
 // and all rows + footer fit within maxBytes, it returns the exact concatenation unchanged.
 func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes int) string {
+	return FormatAgentsListWindow(rows, footer, limit, offset, maxBytes, false)
+}
+
+// FormatAgentsListWindow consumes only a prefix in contiguous mode, so the next
+// offset alone identifies the first unseen row of a stable list.
+func FormatAgentsListWindow(rows []string, footer string, limit, offset, maxBytes int, contiguous bool) string {
 	total := len(rows)
 	if maxBytes <= 0 {
 		maxBytes = DefaultAgentsListMaxBytes
@@ -224,7 +230,7 @@ func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes 
 	}
 
 	if total == 0 {
-		return footer
+		return ClipBytes(footer, maxBytes)
 	}
 	if offset >= total {
 		msg := fmt.Sprintf("No agents at offset=%d (total matching: %d).\n", offset, total)
@@ -243,12 +249,8 @@ func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes 
 
 	// Reserve conservative space for the pagination/omission line.
 	const markerReserve = 160
-	if budget <= markerReserve {
-		return ClipBytes(window[0], max(maxBytes-len(footerText), 0)) + footerText
-	}
 
-	// Try to keep head rows + at least the final tail row when truncating a window so the newest/last entry
-	// and footer are preserved rather than head-truncated by the host runtime.
+	// Fit whole rows first. Only the default preview may trade some for a tail.
 	headEnd := 0
 	used := 0
 	for headEnd < len(window) {
@@ -260,33 +262,34 @@ func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes 
 		break
 	}
 
-	// If the entire window fit and there is no pagination needed beyond offset/limit:
-	if headEnd == len(window) {
-		var b strings.Builder
-		for _, r := range window {
-			b.WriteString(r)
-		}
-		if offset > 0 || pageEnd < total {
-			fmt.Fprintf(&b, "… (showing %d-%d of %d agents", offset+1, pageEnd, total)
-			if pageEnd < total {
-				fmt.Fprintf(&b, "; pass offset=%d or filter by state/machine/query", pageEnd)
-			}
-			b.WriteString(")\n")
-		}
-		b.WriteString(footerText)
-		return b.String()
+	// An oversized row still consumes one position. Preserve its status and
+	// trailing details (including pending cards) and flag the partial read.
+	headRows := window[:headEnd]
+	clippedFirst := headEnd == 0
+	if clippedFirst {
+		headRows = []string{ShapeHeadTail(window[0], budget-markerReserve-1, "agent row") + "\n"}
+		headEnd = 1
 	}
 
-	// Preserve at least 1 head row (clipped if a single row exceeds budget).
-	var headRows []string
-	clippedFirst := false
-	if headEnd == 0 {
-		headRows = append(headRows, ClipBytes(window[0], max(budget-markerReserve-1, 0))+"\n")
-		headEnd = 1
-		used = len(headRows[0])
-		clippedFirst = true
-	} else {
-		headRows = window[:headEnd]
+	if contiguous || clippedFirst || headEnd == len(window) {
+		end := offset + headEnd
+		var b strings.Builder
+		for _, r := range headRows {
+			b.WriteString(r)
+		}
+		fmt.Fprintf(&b, "… (showing %d-%d of %d agents", offset+1, end, total)
+		if clippedFirst {
+			fmt.Fprintf(&b, "; row truncated; retry offset=%d with larger max_bytes", offset)
+		}
+		if end < total {
+			fmt.Fprintf(&b, "; pass offset=%d", end)
+			if contiguous {
+				b.WriteString(" contiguous=true")
+			}
+		}
+		b.WriteString(")\n")
+		b.WriteString(footerText)
+		return b.String()
 	}
 
 	// Keep 1 or more tail rows from the end of the window if remaining budget allows.
@@ -321,10 +324,6 @@ func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes 
 	omittedInWindow := tailStart - headEnd
 	omittedAfterWindow := total - pageEnd
 	totalOmitted := omittedInWindow + omittedAfterWindow
-	nextOffset := offset + headEnd
-	if omittedInWindow == 0 {
-		nextOffset = pageEnd
-	}
 
 	var b strings.Builder
 	for _, r := range headRows {
@@ -335,14 +334,14 @@ func FormatAgentsListPage(rows []string, footer string, limit, offset, maxBytes 
 		fmt.Fprintf(&b, " and %d-%d", offset+tailStart+1, pageEnd)
 	}
 	fmt.Fprintf(&b, " of %d agents", total)
-	if totalOmitted > 0 {
-		fmt.Fprintf(&b, "; %d omitted; pass offset=%d or filter by state/machine/query, or increase max_bytes)\n",
-			totalOmitted, nextOffset)
-	} else if clippedFirst {
-		b.WriteString("; row truncated; increase max_bytes)\n")
-	} else {
-		b.WriteString(")\n")
+	fmt.Fprintf(&b, "; %d omitted; pass offset=%d", totalOmitted, offset+headEnd)
+	if len(tailRows) > 0 {
+		fmt.Fprintf(&b, " limit=%d for gap", omittedInWindow)
+		if pageEnd < total {
+			fmt.Fprintf(&b, ", then offset=%d", pageEnd)
+		}
 	}
+	b.WriteString(")\n")
 	for _, r := range tailRows {
 		b.WriteString(r)
 	}

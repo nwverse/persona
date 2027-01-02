@@ -782,7 +782,7 @@
   },
   {
     "name": "agents_list",
-    "description": "List coding Agents by state. Rows show machine, session_id, project, title, latest update/message, launcher, usage_limit (resets_at if known; use agent_switch) and ultracode (on = multi-agent, wait without nudging; absent = unknown). Done and muted include conclusions when known. Page with offset/limit; output keeps head, tail and launcher health (default 9000 bytes).\n\nAnswer questions by interaction_id with interaction_answer; approve in the app.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "List Agents by state with machine, session_id, project, title, latest message/update, launcher, usage_limit (resets_at if known, use agent_switch) and ultracode (on: multi-agent, wait without nudging, absent: unknown). Done/muted show known conclusions. Default: head, tail and launcher health (9000 bytes). Page in order with contiguous=true and offset/limit.\n\nAnswer by interaction_id via interaction_answer. Approve in the app.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -800,7 +800,7 @@
             "archived",
             "all"
           ],
-          "description": "needs_you: all waits including supervisor-held. user_needs_you: badge sessions, including terminal waits; folds children, excludes held-only, quiet and muted. Default active: needs_you+working+unread (finished unseen). done: last 24h. all includes archived."
+          "description": "needs_you: all waits, even supervisor-held. user_needs_you: badge incl. terminal waits, folds children, excludes held-only, quiet and muted. active (default): needs_you+working+unread (finished unseen). done: last 24h. all includes archived."
         },
         "machine": {
           "type": "string"
@@ -814,6 +814,9 @@
         },
         "offset": {
           "type": "integer"
+        },
+        "contiguous": {
+          "type": "boolean"
         },
         "max_bytes": {
           "type": "integer",
