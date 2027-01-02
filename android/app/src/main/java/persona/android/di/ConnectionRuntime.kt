@@ -242,6 +242,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                     GroupKeys.rawKey(session), text, clientMessageId, clearDraft, launcher, model, via, images, steer)
             }
         }
+        override suspend fun sendTypedInMain(
+            session: SessionKey, text: String, clientMessageId: String, launcher: String?, model: String?, steer: Boolean?,
+        ) {
+            gate.withLock {
+                val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
+                checkNotNull(group.data) { AppText.get(R.string.app_error_pair_first) }.messages.sendTypedInMain(
+                    GroupKeys.rawKey(session), text, clientMessageId, launcher, model, steer)
+            }
+        }
         override suspend fun sendApplyingSwitch(session: SessionKey, text: String, clientMessageId: String) {
             gate.withLock {
                 val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
@@ -266,6 +275,18 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }
         override suspend fun confirm(clientMessageId: String, delivered: Boolean) = gate.withLock {
             owner(clientMessageId)?.messages?.confirm(clientMessageId, delivered) ?: false
+        }
+        // The front lane (#52083): each group's own outbox asks and settles; a kept take-back is told under the merged key.
+        override val frontLaneKept = groups.flatMapLatest { list ->
+            list.mapNotNull { group -> group.data?.messages?.frontLaneKept?.map { GroupKeys.key(it, group.namespace) } }.merge()
+        }.shareIn(scope, SharingStarted.Eagerly)
+        override suspend fun takeBackFromLead(session: SessionKey, text: String, clientMessageId: String, back: String, part: Int?) = gate.withLock {
+            val group = groupOf(session.machineId) ?: throw IllegalStateException(AppText.get(R.string.app_error_pair_first))
+            checkNotNull(group.data) { AppText.get(R.string.app_error_pair_first) }.messages
+                .takeBackFromLead(GroupKeys.rawKey(session), text, clientMessageId, back, part)
+        }
+        override suspend fun settleAnsweredBeside(session: SessionKey, clientMessageId: String) = gate.withLock {
+            groupOf(session.machineId)?.data?.messages?.settleAnsweredBeside(GroupKeys.rawKey(session), clientMessageId) ?: false
         }
         private fun owner(clientMessageId: String) = groups.value.mapNotNull { it.data }
             .firstOrNull { data -> data.messages.outbox.value.any { it.clientMessageId == clientMessageId } }

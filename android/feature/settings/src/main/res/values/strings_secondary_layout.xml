@@ -140,4 +140,7 @@
     <string name="settings_layout_action_sidebar_search">Search chats</string>
     <string name="settings_layout_action_main_edit_tags">Edit tags (main conversation)</string>
     <string name="settings_layout_group_navigation">Navigation</string>
+    <string name="settings_layout_front_lane_receipt">Messages handled while Persona is busy</string>
+    <string name="settings_layout_action_front_lane_lead_chat">Open the lead\'s chat</string>
+    <string name="settings_layout_action_front_lane_take_back">Send to Persona instead</string>
 </resources>

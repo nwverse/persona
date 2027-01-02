@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_front_lane_answered">Persona 忙碌时的回答</string>
+    <string name="chat_front_lane_handed_to">已交给 %1$s</string>
+    <string name="chat_front_lane_waiting">等它开始</string>
+    <string name="chat_front_lane_busy">它正在忙，忙完就处理</string>
+    <string name="chat_front_lane_offline">它所在的电脑离线</string>
+    <string name="chat_front_lane_handed">正在处理，结果会发回这里</string>
+    <string name="chat_front_lane_lead_answered">结果已发回这里</string>
+    <string name="chat_front_lane_refused">它无法接收，已转给 Persona</string>
+    <string name="chat_front_lane_returned">已从「%1$s」收回，交给 Persona</string>
+    <string name="chat_front_lane_take_back">改交给 Persona</string>
+    <string name="chat_front_lane_kept">负责人可能已经收到，所以仍由它处理</string>
+</resources>

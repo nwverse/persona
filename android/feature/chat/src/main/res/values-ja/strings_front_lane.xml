@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_front_lane_answered">Persona の作業中に回答</string>
+    <string name="chat_front_lane_handed_to">引き継ぎ先：%1$s</string>
+    <string name="chat_front_lane_waiting">開始待ち</string>
+    <string name="chat_front_lane_busy">作業中のため、終わり次第対応します</string>
+    <string name="chat_front_lane_offline">コンピューターがオフラインです</string>
+    <string name="chat_front_lane_handed">対応中。結果はここに届きます</string>
+    <string name="chat_front_lane_lead_answered">結果はこのチャットにあります</string>
+    <string name="chat_front_lane_refused">受け取れなかったため、Persona が対応します</string>
+    <string name="chat_front_lane_returned">「%1$s」から戻し、Persona に送りました</string>
+    <string name="chat_front_lane_take_back">Persona に送る</string>
+    <string name="chat_front_lane_kept">すでに届いている可能性があるため、引き継ぎ先がそのまま対応します</string>
+</resources>

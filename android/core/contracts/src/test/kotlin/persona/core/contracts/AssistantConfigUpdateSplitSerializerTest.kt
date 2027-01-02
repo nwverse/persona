@@ -42,7 +42,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "agents_highlights", "expected_agents_highlights", "collaboration_roles",
         "expected_collaboration_roles", "visual_answers_density",
         "expected_visual_answers_density", "intelligent_ui_v1",
-        "expected_intelligent_ui_v1", "kb_topics", "todos_v2_auto_seen",
+        "expected_intelligent_ui_v1", "front_lane", "front_lane_shadow", "expected_ui_labs", "kb_topics", "todos_v2_auto_seen",
         "todos_v2_pending_review_sla_hours", "todos_v2_can_wait_sla_hours",
         "todos_v2_fold_children", "todos_v2_quiet_hours",
         "todos_v2_digest_window_minutes", "interject_background",
@@ -63,7 +63,7 @@ class AssistantConfigUpdateSplitSerializerTest {
 
     @Test fun flattenedDescriptorKeepsAllWireNamesInOrder() {
         val descriptor = AssistantConfigUpdateSerializer.descriptor
-        assertEquals(88, descriptor.elementsCount)
+        assertEquals(91, descriptor.elementsCount)
         val actual = (0 until descriptor.elementsCount).map { descriptor.getElementName(it) }
         assertEquals(expectedWireNames, actual)
     }

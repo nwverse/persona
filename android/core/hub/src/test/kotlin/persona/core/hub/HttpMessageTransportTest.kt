@@ -194,6 +194,8 @@ class HttpMessageTransportTest {
 
                     val results = listOf(
                         MockResponse().setBody("""{"ok":true}""") to MessageTransportResult.Accepted,
+                        // #52083: taken beside the busy main conversation, so no transcript line comes for it
+                        MockResponse().setBody("""{"ok":true,"front_lane":"answer"}""") to MessageTransportResult.AnsweredBeside,
                         MockResponse().setResponseCode(202).setBody("""{"delivered":"later"}""") to MessageTransportResult.Held,
                         MockResponse().setResponseCode(202).setBody("""{"state":"pending"}""") to MessageTransportResult.NoReceipt,
                         MockResponse().setResponseCode(202).setBody("""{"state":"unknown"}""") to MessageTransportResult.NoReceipt,
@@ -231,6 +233,22 @@ class HttpMessageTransportTest {
                         withTimeout(5000) { requests.receive() }.body.readUtf8()).jsonObject
                     assertEquals("runtime", overrideBody["launcher"]?.jsonPrimitive?.content)
                     assertEquals("model-id", overrideBody["model"]?.jsonPrimitive?.content)
+                    // #52083: a request whose app cannot show the receipt declares the hold alone and names no lane field
+                    responses.send(MockResponse().setBody("""{"ok":true}"""))
+                    assertEquals(MessageTransportResult.Accepted, transport.send(message))
+                    val plain = withTimeout(5000) { requests.receive() }
+                    assertEquals("agent_message_hold", plain.getHeader("X-Persona-Features"))
+                    assertTrue(JsonCodec.parseToJsonElement(plain.body.readUtf8()).jsonObject.keys.none { it.startsWith("front_lane") })
+                    responses.send(MockResponse().setBody("""{"ok":true,"front_lane":"answer"}"""))
+                    assertEquals(MessageTransportResult.AnsweredBeside, transport.send(
+                        message.copy(frontLane = true, frontLaneFollows = "before", frontLaneBack = "first", frontLaneBackPart = 1)))
+                    val lane = withTimeout(5000) { requests.receive() }
+                    assertEquals("agent_message_hold, front_lane", lane.getHeader("X-Persona-Features"))
+                    val laneBody = JsonCodec.parseToJsonElement(lane.body.readUtf8()).jsonObject
+                    assertEquals(JsonPrimitive("before"), laneBody["front_lane_follows"])
+                    assertEquals(JsonPrimitive("first"), laneBody["front_lane_back"])
+                    assertEquals(JsonPrimitive(1), laneBody["front_lane_back_part"])
+                    assertTrue("nothing was started for a message taken beside the conversation", started.isEmpty())
                     // #5055: the user's message from a chat with a switch waiting carries it out first
                     responses.send(MockResponse().setBody("""{"ok":true}"""))
                     assertEquals(MessageTransportResult.Accepted, transport.send(message.copy(applySwitch = true)))

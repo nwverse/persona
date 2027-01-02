@@ -20,6 +20,7 @@ import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -214,6 +215,13 @@ data class AssistantConfig(
      */
     @Serializable(with = StrictOptionalBooleanSerializer::class)
     @SerialName("intelligent_ui_v1") val intelligentUiV1: Boolean? = null,
+    /**
+     * Labs: answer the owner's messages beside the main conversation while it works (`front_lane`, #52083). JSON null
+     * until somebody chose; [UiLabChoice.Unsupported] from a hub before it.
+     */
+    @SerialName("front_lane") val frontLane: UiLabChoice = UiLabChoice.Unsupported,
+    /** Labs: only measure who could take those messages (`front_lane_shadow`, #52083); as [frontLane]. */
+    @SerialName("front_lane_shadow") val frontLaneShadow: UiLabChoice = UiLabChoice.Unsupported,
     /**
      * Background curation of durable knowledge points by topic (`kb_topics` on `GET` / `PUT /api/v1/assistant`,
      * docs/assistant/knowledge.md "Topics"): on by default; null from an older hub that omits it.
@@ -502,6 +510,15 @@ data class AssistantConfigUpdate(
     @SerialName("intelligent_ui_v1") val intelligentUiV1: Boolean? = null,
     /** Optimistic-lock expected current value for `intelligent_ui_v1`. */
     @SerialName("expected_intelligent_ui_v1") val expectedIntelligentUiV1: Boolean? = null,
+    /** Labs switch `front_lane` (#52083); null leaves the setting unchanged. */
+    @SerialName("front_lane") val frontLane: Boolean? = null,
+    /** Labs switch `front_lane_shadow` (#52083); null leaves the setting unchanged. */
+    @SerialName("front_lane_shadow") val frontLaneShadow: Boolean? = null,
+    /**
+     * Optimistic-lock expected stored choices of the Labs switches the manager keeps by name ([expectedUiLab]): each
+     * entry is true, false, or JSON null for a switch nobody chose yet.
+     */
+    @SerialName("expected_ui_labs") val expectedUiLabs: JsonObject? = null,
     /** Background knowledge-point topic curation (`kb_topics`); null leaves the setting unchanged. */
     @SerialName("kb_topics") val kbTopics: Boolean? = null,
     /** Auto-clear unseen badge policy (`off` / `subtasks` / `all_autonomous`); null leaves unchanged. */
@@ -738,8 +755,40 @@ data class ConversationTagFilters(val entries: List<String>?, val supported: Boo
     }
 }
 
+/**
+ * One Labs choice the manager keeps by name (`ui_labs` switches on `GET` / `PUT /api/v1/assistant`, such as
+ * `front_lane`). Absent is [Unsupported], explicit JSON null is a supporting hub where nobody chose yet, and a boolean
+ * is the stored choice.
+ */
+@Serializable(with = UiLabChoiceSerializer::class)
+data class UiLabChoice(val stored: Boolean?, val supported: Boolean = true) {
+    /** The switch as the Labs page shows it; null when the hub does not have it. Unchosen is off. */
+    val shown: Boolean? get() = if (supported) stored == true else null
+
+    companion object {
+        val Unsupported = UiLabChoice(stored = null, supported = false)
+    }
+}
+
+/** The `expected_ui_labs` entry of one switch: its [stored] choice as last read, JSON null when nobody chose. */
+fun expectedUiLab(id: String, stored: Boolean?): JsonObject = JsonObject(mapOf(id to (stored?.let { JsonPrimitive(it) } ?: JsonNull)))
+
 private object NullableJsonElementDescriptor : kotlinx.serialization.descriptors.SerialDescriptor by JsonElement.serializer().descriptor {
     override val isNullable: Boolean get() = true
+}
+
+object UiLabChoiceSerializer : KSerializer<UiLabChoice> {
+    override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor = NullableJsonElementDescriptor
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): UiLabChoice {
+        val element = (decoder as JsonDecoder).decodeJsonElement()
+        // Anything but a boolean (null, or a value a later hub may add) is a supporting hub with no choice this app knows.
+        return UiLabChoice((element as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull)
+    }
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: UiLabChoice) {
+        (encoder as JsonEncoder).encodeJsonElement(value.stored?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
 }
 
 object ConversationTagFiltersSerializer : KSerializer<ConversationTagFilters> {

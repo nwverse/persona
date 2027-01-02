@@ -45,6 +45,14 @@ data class OutboxRow(
     val reason: String? = null,
     /** Explicit follow-up steer choice (`true` = steer, `false` = queue); null when omitted or restored from version 8. */
     val steer: Boolean? = null,
+    /** The message a take-back asks the main conversation to have instead of its lead (#52083); null otherwise and for rows restored from version 9. */
+    val front_lane_back: String? = null,
+    /** Which of two requests in that message; null for the whole one. */
+    val front_lane_back_part: Int? = null,
+    /** Its sends declare `front_lane`: typed in the open main conversation's composer, or a take-back. */
+    @ColumnInfo(defaultValue = "0") val front_lane: Boolean = false,
+    /** The message it was typed right after (`front_lane_follows`), for every try under client_msg_id; null otherwise. */
+    val front_lane_follows: String? = null,
 )
 
 @Entity(tableName = "drafts", primaryKeys = ["scope", "machine", "session"])
@@ -124,10 +132,10 @@ interface PersistentDao {
     suspend fun adoptMessage(row: OutboxRow): Long
 }
 
-@Database(entities = [OutboxRow::class, DraftRow::class, MainConversationRow::class], version = 9,
+@Database(entities = [OutboxRow::class, DraftRow::class, MainConversationRow::class], version = 10,
     autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4),
         AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6), AutoMigration(from = 6, to = 7),
-        AutoMigration(from = 7, to = 8), AutoMigration(from = 8, to = 9)],
+        AutoMigration(from = 7, to = 8), AutoMigration(from = 8, to = 9), AutoMigration(from = 9, to = 10)],
     exportSchema = true)
 abstract class PersistentDatabase : RoomDatabase() {
     abstract fun records(): PersistentDao
@@ -144,7 +152,9 @@ class RoomOutboxStore(
         rows.map { row ->
             OutboxEntry(row.client_msg_id, SessionKey(row.machine, row.session), row.text, row.clear_draft,
                 OutboxState.entries.single { it.wire == row.state }, row.error, row.created_at, row.main_target, row.op_id,
-                row.launcher, row.model, applySwitch = row.apply_switch, via = row.via, reason = row.reason, steer = row.steer)
+                row.launcher, row.model, applySwitch = row.apply_switch, via = row.via, reason = row.reason, steer = row.steer,
+                frontLaneBack = row.front_lane_back, frontLaneBackPart = row.front_lane_back_part,
+                frontLane = row.front_lane, frontLaneFollows = row.front_lane_follows)
                 .withAgentHandOff(handOffs[row.client_msg_id])
         }
     }
@@ -174,7 +184,9 @@ class RoomOutboxStore(
                     (entry.mainTarget || (existing.machine == entry.session.machineId && existing.session == entry.session.sessionId)) &&
                     existing.text == entry.text && existing.clear_draft == entry.clearDraft &&
                     existing.launcher == entry.launcher && existing.model == entry.model && existing.via == entry.via &&
-                    existing.steer == entry.steer) { "Operation id reused with different parameters" }
+                    existing.steer == entry.steer && existing.front_lane_back == entry.frontLaneBack &&
+                    existing.front_lane_back_part == entry.frontLaneBackPart && existing.front_lane == entry.frontLane &&
+                    existing.front_lane_follows == entry.frontLaneFollows) { "Operation id reused with different parameters" }
             } else {
                 if (draft != null) {
                     val key = draft.key.storageKey()
@@ -189,7 +201,9 @@ class RoomOutboxStore(
                     clear_draft = entry.clearDraft, state = OutboxState.Queued.wire, error = null,
                     created_at = entry.createdAt, main_target = entry.mainTarget, op_id = entry.opId,
                     launcher = entry.launcher, model = entry.model, apply_switch = entry.applySwitch, via = entry.via,
-                    steer = entry.steer))
+                    steer = entry.steer, front_lane_back = entry.frontLaneBack,
+                    front_lane_back_part = entry.frontLaneBackPart, front_lane = entry.frontLane,
+                    front_lane_follows = entry.frontLaneFollows))
             }
         }
     }

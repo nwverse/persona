@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The front lane (#52083): a message answered or handed on beside the busy main conversation. Same words as the Web's assistant-tasks front_lane_*. -->
+    <string name="chat_front_lane_answered">Answered while Persona was working</string>
+    <string name="chat_front_lane_handed_to">Handed to %1$s</string>
+    <string name="chat_front_lane_waiting">waiting for it to start</string>
+    <string name="chat_front_lane_busy">it is working and takes this next</string>
+    <string name="chat_front_lane_offline">its computer is offline</string>
+    <string name="chat_front_lane_handed">working on it, the result comes back here</string>
+    <string name="chat_front_lane_lead_answered">the result is in this chat</string>
+    <string name="chat_front_lane_refused">it could not take this, so Persona has it</string>
+    <string name="chat_front_lane_returned">Taken back from %1$s and sent to Persona</string>
+    <string name="chat_front_lane_take_back">Send to Persona instead</string>
+    <string name="chat_front_lane_kept">The lead may have it already, so it stays there</string>
+</resources>

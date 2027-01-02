@@ -102,6 +102,8 @@ class UxInvariantsU6GovernanceTest {
         SecondaryAction.FileDelete, SecondaryAction.WorkspaceBrowser, SecondaryAction.WorkspaceGit,
         SecondaryAction.GitRefresh, SecondaryAction.GitHistory, SecondaryAction.LinkCopy,
         SecondaryAction.LinkOpen,
+        // Shown (More) inside the parent gate `feature:front_lane`, which is off by default (#52083).
+        SecondaryAction.FrontLaneLeadChat, SecondaryAction.FrontLaneTakeBack,
     )
 
     @Test fun androidDefaultPinnedActionsNeverExceedTheTrustedRegionBudgets() {

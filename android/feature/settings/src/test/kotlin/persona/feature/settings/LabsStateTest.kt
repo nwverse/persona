@@ -12,6 +12,8 @@ import persona.core.contracts.api.ASSISTANT_CONFIGURATION_CONFLICT_CODE
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.HubCodedFailure
+import persona.core.contracts.api.UiLabChoice
+import persona.core.contracts.api.expectedUiLab
 
 class LabsStateTest {
     private class FakeLabsApi(
@@ -172,6 +174,73 @@ class LabsStateTest {
             controller.toggle(flag, false)
         }
         assertTrue(api.updates.isEmpty())
+    }
+
+    /** The front lane's two switches (#52083): kept by the manager under their names, null until somebody chose. */
+    private fun frontLaneApi(start: AssistantConfig): FakeLabsApi {
+        var server = start
+        return FakeLabsApi(start) { update ->
+            server = server.copy(
+                frontLane = update.frontLane?.let { UiLabChoice(it) } ?: server.frontLane,
+                frontLaneShadow = update.frontLaneShadow?.let { UiLabChoice(it) } ?: server.frontLaneShadow,
+            )
+            server
+        }
+    }
+
+    @Test fun frontLaneSwitchesAreOffUntilChosenAndWrittenAgainstTheStoredChoice() = runTest {
+        assertFalse(AssistantLabFlag.FrontLane.defaultValue)
+        assertFalse(AssistantLabFlag.FrontLaneShadow.defaultValue)
+        val api = frontLaneApi(AssistantConfig(manager = "assistant", frontLane = UiLabChoice(null), frontLaneShadow = UiLabChoice(false)))
+        val controller = LabsController("assistant", api)
+        controller.load()
+
+        // Nobody chose yet on a hub that has the switch: shown off, and it can be turned on.
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.FrontLaneShadow))
+        controller.toggle(AssistantLabFlag.FrontLane, false)
+        assertTrue("off stays off without a write", api.updates.isEmpty())
+
+        controller.toggle(AssistantLabFlag.FrontLane, true)
+        assertEquals(AssistantConfigUpdate(frontLane = true, expectedUiLabs = expectedUiLab("front_lane", null)), api.updates[0])
+        assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+        assertEquals(R.string.settings_labs_saved, controller.state.value.notice?.messageRes)
+
+        controller.toggle(AssistantLabFlag.FrontLane, false)
+        assertEquals(AssistantConfigUpdate(frontLane = false, expectedUiLabs = expectedUiLab("front_lane", true)), api.updates[1])
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+
+        controller.toggle(AssistantLabFlag.FrontLaneShadow, true)
+        assertEquals(AssistantConfigUpdate(frontLaneShadow = true, expectedUiLabs = expectedUiLab("front_lane_shadow", false)), api.updates[2])
+        assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.FrontLaneShadow))
+        // The other switch, and the switches written with their own expected_* field, are left out of each write.
+        assertEquals(3, api.updates.size)
+        assertEquals(false, controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+    }
+
+    @Test fun aHubWithoutTheFrontLaneShowsNoChoiceAndGetsNoWrite() = runTest {
+        val api = frontLaneApi(AssistantConfig(manager = "assistant", timelineHighlights = false))
+        val controller = LabsController("assistant", api)
+        controller.load()
+
+        assertNull(controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+        assertNull(controller.state.value.valueOf(AssistantLabFlag.FrontLaneShadow))
+        controller.toggle(AssistantLabFlag.FrontLane, true)
+        controller.toggle(AssistantLabFlag.FrontLaneShadow, true)
+        assertTrue(api.updates.isEmpty())
+    }
+
+    @Test fun aFrontLaneChoiceChangedElsewhereIsReadAgainAndSaid() = runTest {
+        val api = FakeLabsApi(AssistantConfig(manager = "assistant", frontLane = UiLabChoice(false))) { throw ConflictError() }
+        val controller = LabsController("assistant", api)
+        controller.load()
+        api.setServerConfig(AssistantConfig(manager = "assistant", frontLane = UiLabChoice(true)))
+
+        controller.toggle(AssistantLabFlag.FrontLane, true)
+
+        assertEquals(AssistantConfigUpdate(frontLane = true, expectedUiLabs = expectedUiLab("front_lane", false)), api.updates.single())
+        assertEquals(true, controller.state.value.valueOf(AssistantLabFlag.FrontLane))
+        assertEquals(R.string.settings_labs_conflict, controller.state.value.notice?.messageRes)
     }
 
     @Test fun demoNullApiPerformsZeroNetworkWork() = runTest {
