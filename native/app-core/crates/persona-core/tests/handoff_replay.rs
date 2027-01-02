@@ -375,6 +375,114 @@ fn placement_requires_an_omitted_roster_and_retries_use_feed_whitespace() {
 }
 
 #[test]
+fn canonical_and_escaped_page_inputs_preserve_both_url_and_host() {
+    for prefix in ["", "sub.", "a.b."] {
+        for suffix in ["", "."] {
+            let url = format!("https://{prefix}LOGIN.LIVE.COM{suffix}/a%20b?q=%zz");
+            let raw = json!({"kind":"page","url":url,"allow_private":false}).to_string();
+            let wire = PREVIEW(&raw).unwrap();
+            assert_eq!(PREVIEW(&raw.replace('L', "\\u004c")).unwrap(), wire);
+            let offer: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(offer["handoff_url"], url);
+            assert_eq!(offer["handoff_host"], format!("{prefix}login.live.com"));
+            for bad in ["[", "%20", "@", "\\", "|"] {
+                let invalid = raw.replace("LOGIN", &format!("{bad}LOGIN"));
+                if bad != "\\" {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&PREVIEW(&invalid).unwrap()).unwrap()["handoff_eligible"],
+                        false
+                    );
+                } else {
+                    assert!(PREVIEW(&invalid).is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_claims_distinguish_same_plan_ties_and_later_local_takeovers() {
+    let earlier = "2026-01-01T00:00:00.001Z";
+    let start = "2026-01-01T00:00:00.002Z";
+    let later = "2026-01-01T00:00:00.003Z";
+    for other_time in [None, Some(earlier), Some(start), Some(later)] {
+        for direct in [true, false] {
+            for local in [true, false] {
+                let other = if direct {
+                    json!({"todo_id":"t"})
+                } else {
+                    json!({"reuse_todo":"t"})
+                };
+                let old = json!({"id":"old","state":"started","conversation":"c","created_at":start,
+                    "tasks":[{"continues":"t"},{"continues":"t"}]});
+                let new = json!({"id":"next","state":"started","conversation":if local {"c"} else {"other"},
+                    "created_at":other_time,"tasks":[other]});
+                let displaced = local && (direct || other_time == Some(later));
+                let orders = [json!([old, new]), json!([new, old])];
+                for plans in orders {
+                    let got = project(PLANS, &json!({"conversation":"c","plans":plans,"todos":[]}));
+                    assert_eq!(got["old"].as_array().unwrap().len(), if displaced { 0 } else { 2 });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retries_must_match_title_time_and_continuation_and_not_be_cancelled() {
+    for same in [true, false] {
+        for cancelled in [true, false] {
+            for reversed in [true, false] {
+                let failed = json!({"title":"Retry item", "continues":"t", "error":"failed"});
+                let retry = json!({"title":"retry-item", "continues":if same {"t"} else {"u"}, "todo_id":"r"});
+                let tasks = if reversed {
+                    json!([retry, failed])
+                } else {
+                    json!([failed, retry])
+                };
+                let got = project(
+                    PLANS,
+                    &json!({"conversation":"c","plans":[{"id":"p","state":"started",
+                    "conversation":"c","tasks":tasks}],"todos":[{"id":"r","cancelled_at":if cancelled {"yes"} else {""}}]}),
+                );
+                let expected = if !reversed && same && !cancelled {
+                    "starting"
+                } else {
+                    "failed"
+                };
+                assert_eq!(got["p"][usize::from(reversed)]["state"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_card_keys_keep_opaque_slashes_order_and_delivery_validation() {
+    let mut input = json!({"sessions":[],"interactions":[],"muted":[]});
+    for i in 0..64 {
+        let id = format!("s/{i}/é");
+        input["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"machine_id":"m","session_id":id,"quiet":true}));
+        input["interactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"machine_id":"m","session_id":id,"kind":"question","id":id}));
+        if i % 2 == 0 {
+            input["muted"].as_array_mut().unwrap().push(json!(format!("m/{id}")));
+        }
+    }
+    let want = (1..64).step_by(2).map(|i| format!("s/{i}/é")).collect::<Vec<_>>();
+    let raw = input.to_string();
+    let wire = CARDS(&raw).unwrap();
+    assert_eq!(wire, json!({"card_ids":want}).to_string());
+    assert_eq!(CARDS(&raw.replacen('é', "\\u00e9", 70)).unwrap(), wire);
+    input["interactions"][0]["answer_delivery"] = json!(false);
+    assert!(CARDS(&input.to_string()).is_err());
+}
+
+#[test]
 fn all_77_official_cases_by_name_with_only_inputs_crossing_the_boundary() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/handoff_manifest.json")).unwrap();
     assert_eq!(manifest.as_object().unwrap().len(), 3);

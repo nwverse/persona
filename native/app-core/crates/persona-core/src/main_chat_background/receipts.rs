@@ -1,6 +1,9 @@
 //! A tool can prove an internal outcome only with its own receipt, not an arbitrary JSON fragment.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use crate::projection_input::Text;
 
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
@@ -23,9 +26,9 @@ fn body(raw: &str) -> &str {
 
 // Keep the original tokens: a nested object must never decode as a boolean through serde_json's
 // private RawValue marker. Opaque metadata (even numbers outside f64) needs no conversion.
-fn fields(text: &str, read: impl FnMut(String, &str) -> Option<()>) -> bool {
+fn fields<'a>(text: &'a str, read: impl FnMut(Cow<'a, str>, &'a str) -> Option<()>) -> bool {
     struct Read<F>(F);
-    impl<'de, F: FnMut(String, &str) -> Option<()>> Visitor<'de> for Read<F> {
+    impl<'de, F: FnMut(Cow<'de, str>, &'de str) -> Option<()>> Visitor<'de> for Read<F> {
         type Value = bool;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,7 +36,7 @@ fn fields(text: &str, read: impl FnMut(String, &str) -> Option<()>) -> bool {
         }
 
         fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
-            while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+            while let Some((Text(key), value)) = map.next_entry::<Text<'de>, &RawValue>()? {
                 if (self.0)(key, value.get()).is_none() {
                     return Ok(false);
                 }
@@ -54,14 +57,14 @@ enum Tool {
 
 // An accepted review tolerates extra metadata, but a custody climb allows only one optional message.
 fn internal(text: &str, tool: Tool) -> bool {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let valid = fields(text, |key, value| {
-        match (tool, key.as_str()) {
+        match (tool, key.as_ref()) {
             (_, "background") if value == "true" => (),
             (_, "background") => return None,
             (Tool::Climb, "message") if value.starts_with('"') => (),
             (Tool::Climb, _) => return None,
-            (Tool::Review, "error") if !serde_json::from_str::<String>(value).ok()?.trim().is_empty() => return None,
+            (Tool::Review, "error") if !serde_json::from_str::<Text>(value).ok()?.0.trim().is_empty() => return None,
             _ => (),
         }
         seen.insert(key).then_some(())
@@ -91,14 +94,16 @@ fn owner_fields(text: &str, tool: Tool) -> bool {
             return Some(());
         }
         if !key.is_ascii() {
-            key = key.replace('ſ', "s").replace('K', "k");
+            key = Cow::Owned(key.replace('ſ', "s").replace('K', "k"));
         }
-        key.make_ascii_lowercase();
-        match (tool, key.as_str()) {
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            key.to_mut().make_ascii_lowercase();
+        }
+        match (tool, key.as_ref()) {
             (Tool::Plan, "needs_start") | (Tool::Review, "needs_user") => needs = serde_json::from_str(value).ok()?,
-            (Tool::Plan, "state") => state = serde_json::from_str::<String>(value).ok()? == "open",
+            (Tool::Plan, "state") => state = serde_json::from_str::<Text>(value).ok()?.0 == "open",
             (Tool::Review, "owner_action") => owner = serde_json::from_str(value).ok()?,
-            (Tool::Review, "verdict") => state = serde_json::from_str::<String>(value).ok()? == "needs_user",
+            (Tool::Review, "verdict") => state = serde_json::from_str::<Text>(value).ok()?.0 == "needs_user",
             _ => (),
         }
         Some(())

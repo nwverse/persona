@@ -66,8 +66,8 @@ fn decode_component(raw: &str, part: HostPart, mut emit: impl FnMut(u8)) -> Opti
     Some(())
 }
 
-// A push forwards the original link. Validate every host byte without building a lowercase name.
-#[cfg(feature = "snapshot-replay")]
+// Validate every host byte even when the caller can reuse the original name.
+#[cfg(any(feature = "snapshot-replay", feature = "handoff-replay"))]
 pub(super) fn check_host_name(raw: &str) -> Option<()> {
     decode_component(raw, HostPart::Name, |_| {})
 }
