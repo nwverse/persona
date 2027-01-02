@@ -122,17 +122,19 @@ extension AgentsList {
         // seen rows leaving with their chat, the open one counts as it always did.
         let stay = model.seenRows == .stay
         let open = model.heldInList
+        let inNeedsYouScope = AgentsNeedsYou.inNeedsYouScope(quick)
         ForEach(buckets, id: \.key) { b in
             let isNeedsPhase = b.key == AgentPhaseSection.needsYou.key
-            let rows = order.ordered(isNeedsPhase ? AgentsNeedsYou.stateNeedsPhaseRows(b.rows, needsYou: needsYou, query: query) : b.rows)
+            let rows = order.ordered(isNeedsPhase ? AgentsNeedsYou.stateNeedsPhaseRows(b.rows, needsYou: needsYou, query: query,
+                                                                                        inNeedsYouScope: inNeedsYouScope) : b.rows)
             let id = "state/" + b.key
             let seen = stay ? rows.filter { order.isHeldSeen($0) && $0.key != open }.map(\.key) : []
             // As the quick filters count: not a subtask that is a row only because its parent is not drawn.
             let counted = rows.filter { !$0.isNestedSubtask && !(stay && order.isHeldSeen($0)) }.count
-            // In the non-search `needs` bucket, the residual rows are hidden sessions the Needs you section leaves out:
-            // count them from the loaded list whether or not `needsYou` has a row, never the hub's global Needs you
-            // total.
-            let loadedNeedsCount = isNeedsPhase && query.isEmpty
+            // In the non-search `needs` bucket of the Needs you scope, the residual rows are hidden sessions the Needs
+            // you section leaves out: count them from the loaded list whether or not `needsYou` has a row, never the
+            // hub's global Needs you total. Other quick filters keep `stateSectionCount`'s count as before.
+            let loadedNeedsCount = isNeedsPhase && inNeedsYouScope && query.isEmpty
             if !rows.isEmpty {
                 listSection(foldable: true) {
                     if isFolded(id) {

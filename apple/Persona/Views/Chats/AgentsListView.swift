@@ -394,7 +394,7 @@ struct AgentsList: View {
                                         excluding: projection.omittedBotHomeKeys),
             waiting: AgentsNeedsYou.waiting(base)) // a folded child's card sits under its parent; a subtask the hub did not fold stays its own row
         let _ = (lookup.needsYou = needsYouCount(waiting))
-        let needsYou = quick == .all || quick == .needsYou ? waiting : []
+        let needsYou = AgentsNeedsYou.inNeedsYouScope(quick) ? waiting : []
         let interactions = needsYou.flatMap(\.cards)
         let unreadShown = projection.unread
         let byHost = projection.byHost
@@ -1979,15 +1979,24 @@ nonisolated extension AgentsNeedsYou {
         return out
     }
 
+    /// Whether `filter` is a quick filter in the Needs you scope: All and Needs you, the two under which the Needs
+    /// you section may draw. The section and By Status's `needs` phase filtering share this one rule.
+    static func inNeedsYouScope(_ filter: AgentFilter) -> Bool {
+        filter == .all || filter == .needsYou
+    }
+
     /// The rows of By Status's `needs` phase bucket that the Needs you section (`needsYouSection`, drawn after Error
-    /// as the phases go, #19617) does not already show. While searching (`query` non-empty) every phase row is
-    /// returned. Otherwise, whether or not `needsYou` has a row, only phase rows the section does not represent — its
-    /// own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) — and that are hidden
-    /// sessions shown by Show hidden sessions are kept: no ordinary waiting row is listed twice, and an all-held or
-    /// archived session, which has no Needs you row because it is suppressed, never reappears in the phase bucket or
-    /// its total.
-    static func stateNeedsPhaseRows(_ phaseRows: [Session], needsYou: [Row], query: String) -> [Session] {
-        guard query.isEmpty else { return phaseRows }
+    /// as the phases go, #19617) does not already show. Outside the Needs you scope (`inNeedsYouScope` false: Feishu,
+    /// Terminal, Working, Unread, Waiting in the background and the other quick filters, where no Needs you section
+    /// draws and `needsYou` is empty) or while searching (`query` non-empty), every phase row is returned unchanged.
+    /// In the Needs you scope, not searching, whether or not `needsYou` has a row, only phase rows the section does
+    /// not represent — its own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) —
+    /// and that are hidden sessions shown by Show hidden sessions are kept: no ordinary waiting row is listed twice,
+    /// and a fully supervisor-held or archived session, which has no Needs you row because it is suppressed, never
+    /// reappears in the phase bucket or its total.
+    static func stateNeedsPhaseRows(_ phaseRows: [Session], needsYou: [Row], query: String,
+                                    inNeedsYouScope: Bool) -> [Session] {
+        guard inNeedsYouScope, query.isEmpty else { return phaseRows }
         var represented = Set<SessionKey>()
         for row in needsYou {
             represented.insert(row.key)
