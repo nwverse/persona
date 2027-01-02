@@ -31,6 +31,7 @@ const (
 const (
 	messageMost = 2000
 	doingMost   = 400
+	earlierClip = 200
 )
 
 // answer is the model's (prompts assistant/front_lane_route).
@@ -54,6 +55,9 @@ func Route(ctx context.Context, m modapi.OwnerMessage) modapi.OwnerMessageRoute 
 	in := prompts.FrontLaneInput{Message: clip(text, messageMost), Doing: clip(strings.TrimSpace(m.Doing), doingMost)}
 	for _, l := range m.Leads {
 		in.Leads = append(in.Leads, prompts.RouteLeader{ID: string(l.ID), Title: l.Title, Project: l.Project})
+	}
+	for _, e := range m.Earlier {
+		in.Earlier = append(in.Earlier, prompts.FrontLaneAnswered{Said: clip(e.Said, earlierClip), Answer: clip(e.Answer, earlierClip), Lead: string(e.Lead)})
 	}
 	var a answer
 	err := m.Ask(ctx, prompts.RenderFrontLaneRoute(), prompts.RenderFrontLaneInput(in), &a)

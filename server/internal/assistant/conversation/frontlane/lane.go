@@ -31,9 +31,10 @@ const steersFor = time.Minute
 const (
 	byFull     = "full"      // too many messages were being decided about
 	byNoAnswer = "no_answer" // it could not answer what it was to answer
+	byGroup    = "group"     // it belongs to the message it was sent right after
 )
 
-// The latest answers a new one may refer to.
+// The latest messages a new one may refer to.
 const (
 	earlierMost = 4
 	earlierFor  = time.Hour
@@ -88,7 +89,9 @@ const interjects = "interject_background"
 func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error) {
 	l.line.recovered.Do(func() { _ = l.Recover(ctx, p.SessionID) }) // an answer it misses comes with a retry of its message
 	back, _ := p.Params[assistantwire.FrontLaneBackParam].(string)
+	follows, _ := p.Params[assistantwire.FrontLaneFollowsParam].(string)
 	delete(p.Params, assistantwire.FrontLaneBackParam)
+	delete(p.Params, assistantwire.FrontLaneFollowsParam)
 	id, text, plain := ownWords(p)
 	before, leave := l.line.enter(p.SessionID)
 	defer leave()
@@ -102,7 +105,10 @@ func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error
 	}
 	if !claimed {
 		if back == "" {
-			c = l.decide(ctx, p, text, len(before))
+			if follows != "" {
+				wait(ctx, before) // the message it belongs to has its claim then
+			}
+			c = l.decide(ctx, p, text, follows, len(before))
 		} else if returned, err := l.giveBack(ctx, p.SessionID, back, id); err != nil || !returned {
 			return err == nil, err
 		} else {
@@ -172,8 +178,9 @@ func key(c db.FrontLaneClaim) string {
 	return hex.EncodeToString(sum[:12])
 }
 
-// decide is who takes text, before it is claimed: with the answer, the lead, or the conversation.
-func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text string, deciding int) db.FrontLaneClaim {
+// decide is who takes text, before it is claimed: with the answer, the lead, or the conversation. follows is the message it
+// was sent right after, "" for none.
+func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text, follows string, deciding int) db.FrontLaneClaim {
 	toMain := db.FrontLaneClaim{Claim: db.FrontLaneMain}
 	state, works := l.state()
 	if !p.FrontLane || l.router == nil || !works {
@@ -181,7 +188,7 @@ func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text strin
 	}
 	start, route := time.Now(), modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: byFull}
 	defer func() { l.decided(state, route.Outcome, route.By, time.Since(start)) }()
-	if deciding >= parallel {
+	if deciding >= parallel && follows == "" {
 		return toMain
 	}
 	m := l.message(ctx, text)
@@ -190,15 +197,20 @@ func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text strin
 	}
 	routing, cancel := context.WithTimeout(ctx, decideWithin)
 	defer cancel()
-	switch route = l.router.RouteOwnerMessage(routing, m); route.Outcome {
+	m.Earlier = l.earlier(routing, p.SessionID, m.Leads, start)
+	var grouped bool
+	if route, grouped = l.group(routing, p.SessionID, follows, text, m.Leads); !grouped {
+		route = l.router.RouteOwnerMessage(routing, m)
+	}
+	switch route.Outcome {
 	case modapi.OwnerMessageLeadTo:
-		if !slices.ContainsFunc(m.Leads, func(lead modapi.OwnerMessageLead) bool { return lead.ID == route.Lead }) {
+		if !offers(m.Leads, string(route.Lead)) {
 			route = modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: byInvalid}
 			return toMain
 		}
 		return db.FrontLaneClaim{Claim: db.FrontLaneLead, Said: text, Lead: string(route.Lead)}
 	case modapi.OwnerMessageAnswer:
-		if answer := l.answer(ctx, p.SessionID, m, start); answer != "" {
+		if answer := l.answer(ctx, m); answer != "" {
 			return db.FrontLaneClaim{Claim: db.FrontLaneFront, Said: text, Answer: answer}
 		}
 		route.By = byNoAnswer
@@ -210,16 +222,47 @@ func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text strin
 	return toMain
 }
 
-// answer is the answer to m, which came at at. "" is none.
-func (l Lane) answer(ctx context.Context, conversation string, m modapi.OwnerMessage, at time.Time) string {
-	ctx, done := context.WithTimeout(ctx, answerWithin)
-	defer done()
-	earlier, _ := l.store.FrontLaneTaken(ctx, conversation, at.Add(-earlierFor), earlierMost) // without them it answers all the same
-	for _, e := range earlier {
-		if e.Answer != "" {
-			m.Earlier = append(m.Earlier, modapi.OwnerMessageAnswered{Said: e.Said, Answer: e.Answer})
+// group is where the message text goes because it was sent right after message follows: one thought in several messages is
+// not split between those who take them. false: it is decided about by itself, as after an answer, which takes no more
+// messages, or when it names its lead.
+func (l Lane) group(ctx context.Context, conversation, follows, text string, leads []modapi.OwnerMessageLead) (modapi.OwnerMessageRoute, bool) {
+	if follows == "" || named(text, leads) != "" {
+		return modapi.OwnerMessageRoute{}, false
+	}
+	c, ok, err := l.store.FrontLaneClaim(ctx, conversation, follows)
+	with := modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: byGroup}
+	switch {
+	case err != nil || !ok: // what no claim was written for is the conversation's
+	case c.Claim == db.FrontLaneFront:
+		return modapi.OwnerMessageRoute{}, false
+	case c.Claim == db.FrontLaneSteer:
+		with.Outcome = modapi.OwnerMessageSteer
+	case c.Claim == db.FrontLaneLead && offers(leads, c.Lead):
+		with.Outcome, with.Lead = modapi.OwnerMessageLeadTo, wireids.ConversationID(c.Lead)
+	}
+	return with, true
+}
+
+func offers(leads []modapi.OwnerMessageLead, id string) bool {
+	return slices.ContainsFunc(leads, func(l modapi.OwnerMessageLead) bool { return string(l.ID) == id })
+}
+
+// earlier is what was answered, or handed to one of leads, in the hour before at. Without it a message is decided about by
+// itself.
+func (l Lane) earlier(ctx context.Context, conversation string, leads []modapi.OwnerMessageLead, at time.Time) (out []modapi.OwnerMessageAnswered) {
+	taken, _ := l.store.FrontLaneTaken(ctx, conversation, at.Add(-earlierFor), earlierMost)
+	for _, c := range taken {
+		if c.Answer != "" || offers(leads, c.Lead) {
+			out = append(out, modapi.OwnerMessageAnswered{Said: c.Said, Answer: c.Answer, Lead: wireids.ConversationID(c.Lead)})
 		}
 	}
+	return out
+}
+
+// answer is the answer to m. "" is none.
+func (l Lane) answer(ctx context.Context, m modapi.OwnerMessage) string {
+	ctx, done := context.WithTimeout(ctx, answerWithin)
+	defer done()
 	return strings.TrimSpace(l.router.AnswerOwnerMessage(ctx, m))
 }
 

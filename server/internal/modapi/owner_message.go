@@ -23,7 +23,7 @@ type OwnerMessage struct {
 	// Doing is what the main conversation works on now, "" when not known.
 	Doing string
 	Leads []OwnerMessageLead
-	// Earlier are the latest messages answered this way, oldest first.
+	// Earlier are the latest messages that were answered this way or handed to one of Leads, oldest first.
 	Earlier []OwnerMessageAnswered
 	// Read is what the main conversation itself may read, as text for the model, "" when there is nothing. query is for
 	// OwnerMessageNotes alone.
@@ -32,8 +32,11 @@ type OwnerMessage struct {
 	Ask func(ctx context.Context, system, input string, out any) error
 }
 
-// OwnerMessageAnswered is a message and the answer it had.
-type OwnerMessageAnswered struct{ Said, Answer string }
+// OwnerMessageAnswered is a message and the answer it had, or the lead it went to.
+type OwnerMessageAnswered struct {
+	Said, Answer string
+	Lead         wireids.ConversationID
+}
 
 // OwnerMessageRead is something an answer may read. There is nothing here that writes.
 type OwnerMessageRead string
