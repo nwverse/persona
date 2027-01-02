@@ -87,7 +87,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.startEcho = nil
 		defer func() {
 			if startErr == nil && started != nil {
-				n.recordEchoStart(record, started.SessionID, prompt)
+				n.messages().RecordStart(record, started.SessionID, prompt)
 			}
 		}()
 	}
@@ -836,11 +836,11 @@ func (n *Node) ResumeOutsideHealth(ctx context.Context, id string) bool {
 		if err != nil {
 			return false
 		}
-		m := n.meta(p, st)
-		if m.start == "" {
+		m := n.metadata().Read(p, st)
+		if m.Tail().Start == "" {
 			return false
 		}
-		dirs = append(dirs, m.start, m.cwd, n.assistantDirOfProject(filepath.Base(filepath.Dir(p))))
+		dirs = append(dirs, m.Tail().Start, m.Tail().Cwd, sessionexec.AssistantProjectOf(n.home, filepath.Base(filepath.Dir(p))))
 		started = true
 	}
 	if r, ok := n.sessionLaunch.Session(id); ok {

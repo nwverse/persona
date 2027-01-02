@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
 // TestEvictFilesKeepsLiveAssistantProcs verifies live headless assistant procs are never evicted while exited procs
@@ -19,7 +20,7 @@ func TestEvictFilesKeepsLiveAssistantProcs(t *testing.T) {
 	}
 	id := func(i int) string { return fmt.Sprintf("22222222-3333-4444-5555-%012d", i) }
 	const liveCount, extra = 3, 10
-	total := maxFiles + extra
+	total := stream.MaxFiles + extra
 	for i := range total {
 		writeCodexToolLines(t, filepath.Join(dir, id(i)+".jsonl"), 0, 1)
 	}
@@ -30,13 +31,13 @@ func TestEvictFilesKeepsLiveAssistantProcs(t *testing.T) {
 	n.processes.Register(id(liveCount), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id(liveCount)), Agent: "claude"}, alreadyEnded))
 	n.mu.Unlock()
 	for i := range total {
-		if _, err := n.file(id(i)); err != nil {
+		if _, err := n.files().Open(id(i)); err != nil {
 			t.Fatalf("open %d: %v", i, err)
 		}
 	}
 	files := n.localTranscripts.Files()
-	if files.Count() != maxFiles {
-		t.Fatalf("kept %d parsed transcripts, want %d", files.Count(), maxFiles)
+	if files.Count() != stream.MaxFiles {
+		t.Fatalf("kept %d parsed transcripts, want %d", files.Count(), stream.MaxFiles)
 	}
 	for i := range liveCount {
 		if files.Get(id(i)) == nil {
@@ -59,20 +60,20 @@ func TestEvictFilesKeepsLiveAssistantProcs(t *testing.T) {
 		if err := os.MkdirAll(dir2, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		liveTotal := maxFiles + 2
+		liveTotal := stream.MaxFiles + 2
 		for i := range liveTotal {
 			sid := id(1000 + i)
 			writeCodexToolLines(t, filepath.Join(dir2, sid+".jsonl"), 0, 1)
 			n2.mu.Lock()
 			n2.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(sid), Agent: "claude"}))
 			n2.mu.Unlock()
-			if _, err := n2.file(sid); err != nil {
+			if _, err := n2.files().Open(sid); err != nil {
 				t.Fatalf("open live %d: %v", i, err)
 			}
 		}
 		writeCodexToolLines(t, filepath.Join(dir2, id(2000)+".jsonl"), 0, 1)
-		rest, _ := n2.file(id(2000))
-		if again, _ := n2.file(id(2000)); n2.localTranscripts.Files().Count() != liveTotal+1 || rest == nil || again != rest {
+		rest, _ := n2.files().Open(id(2000))
+		if again, _ := n2.files().Open(id(2000)); n2.localTranscripts.Files().Count() != liveTotal+1 || rest == nil || again != rest {
 			t.Fatalf("kept %d transcripts, want %d live and the one at rest", n2.localTranscripts.Files().Count(), liveTotal)
 		}
 	})

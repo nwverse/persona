@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -31,6 +32,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -227,17 +230,17 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 func claudeResumeRecord(st record.View) bool {
 	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), string(agentexec.FamilyForName(st.Launcher())), st.ExternalResume())
 }
-func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
+func (n *Node) currentModes(id string, m metadata.Meta) (mode, effort string) {
 	return n.currentModesWithEffort(id, m, "", time.Time{})
 }
-func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, observedAt time.Time) (mode, effort string) {
+func (n *Node) currentModesWithEffort(id string, m metadata.Meta, confirmed string, observedAt time.Time) (mode, effort string) {
 	appMode, appEffort := "", ""
 	resumeRecord, appModeAfterTranscript := false, false
 	if n.state != nil {
 		if st, ok := n.state.Get(id); ok {
 			appMode, appEffort = st.AppMode(), st.AppEffort()
 			resumeRecord = claudeResumeRecord(st)
-			appModeAfterTranscript = st.AppModeAt() > 0 && time.Unix(0, st.AppModeAt()).After(m.modeAt)
+			appModeAfterTranscript = st.AppModeAt() > 0 && time.Unix(0, st.AppModeAt()).After(m.Tail().ModeAt)
 		}
 	}
 	var memoryMode, memoryEffort string
@@ -246,7 +249,7 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	memoryMode, memoryEffort, memoryModeAt, memoryEffortAt = n.settings.ModeEffort(id)
 	n.mu.Unlock()
 	return modelpool.MergeModes(modelpool.NewModeMerge(
-		m.mode, m.effort, m.sandbox, m.modeAt, m.effortAt, n.isAssistantSession(id),
+		m.Tail().Mode, m.Tail().Effort, m.Tail().Sandbox, m.Tail().ModeAt, m.Tail().EffortAt, n.isAssistantSession(id),
 		appMode, appEffort, resumeRecord, appModeAfterTranscript,
 		memoryMode, memoryEffort, memoryModeAt, memoryEffortAt,
 		confirmed, observedAt, n.isDispatchReadonly(id),
@@ -472,7 +475,7 @@ func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string
 	e := &modesEdit{id, mode, effort, pending, changed, appliedKind, queued}
 	guest, room, kind, tools, cwd := n.guests(nil).Resolve(id, "")
 	if guest {
-		if strings.Contains(id, subagentSep) {
+		if strings.Contains(id, stream.SubagentSep) {
 			return fmt.Errorf("guest subagent sessions do not support mode changes")
 		}
 		if sessionassistant.CheckGuestToolsForKind(kind, tools) != nil {
@@ -951,7 +954,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	modeAt, cwd := time.Now().UnixNano(), ""
 	if !had {
 		if cwd = n.sessionCwd(id); cwd == "" {
-			cwd = n.metaOf(id).cwd
+			cwd = n.metaOf(id).Tail().Cwd
 		}
 	}
 	if !n.state.SaveStoppedChoice(id, cwd, had, recordwire.StoppedChoice{Mode: mode, PrevMode: prevMode, Effort: effort, RequestedModel: model, StoredModel: storedModel, ModeAt: modeAt}) && had {
@@ -971,7 +974,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if mode != "" && had {
 		n.FollowClaudeResumeMode(id, mode, true)
 	}
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	n.notifySessions()
 	n.logf("session %s: not running; recorded mode=%q effort=%q model=%q to apply on next start", id, mode, effort, model)
 	return true, changed, nil

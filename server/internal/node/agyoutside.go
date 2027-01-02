@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -113,10 +113,10 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 	if method == proto.MethodSessionSendUnseen {
 		var opts inputwire.SendOptions
 		_ = json.Unmarshal(params, &opts)
-		if n.checkEcho(ctx, id, string(opts.ClientMsgID)).state == proto.EchoSeen {
+		if n.messages().Check(ctx, id, string(opts.ClientMsgID)).State() == proto.EchoSeen {
 			return map[string]any{"ok": true}, nil, true
 		}
-		return nil, echoUnconfirmed(), true
+		return nil, stream.Unconfirmed(), true
 	}
 	if method == "session.interrupt" {
 		err := agyOutsideError(ls.CancelCascadeInvocation(ctx, conversation))
@@ -153,8 +153,8 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		}
 		return agyOutsideError(ls.SendCascadeMessage(ctx, conversation, text))
 	}
-	after := echoAfter{seq: n.hubWatches().Cursor(id), in: transcriptindex.EchoInRuntime} // the companion's row shows agy's line
-	if err := n.sendWithEcho(id, string(opts.ClientMsgID), msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
+	after := stream.RuntimePosition(n.hubWatches().Cursor(id)) // the companion's row shows agy's line
+	if err := n.messages().SendWithSource(id, string(opts.ClientMsgID), msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
 		return nil, err, true
 	}
 	n.notifySessionsSoon()

@@ -107,7 +107,7 @@ func TestCodexDesktopNativeQuestionArchive(t *testing.T) {
 	n.claudeDirs = newTestClaudeDirs(n)
 	codexapptest.CheckNativeQuestionArchive(t, src.Home(), id, path, appArchived, n.claudeDirsOwner().SetBlockedClaude, func() {
 		codexhistory.Expire(src.Home(), true)
-		n.sessionList(t.Context(), false)
+		n.listing().List(t.Context(), false)
 	}, archiveQuestionPublisher(t, n))
 }
 

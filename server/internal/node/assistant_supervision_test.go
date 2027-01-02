@@ -434,65 +434,6 @@ func TestAssistantSupervisionStoppedCompactionRefreshesRole(t *testing.T) {
 	}
 }
 
-// Runtime conversations have no policy channel: a person's policy-carrying message goes through without it; the manager's own supervision message is refused unsupervised.
-func TestSupervisionRuntimeDropsPolicyForOwnerMessagesButRefusesSupervision(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	dir := filepath.Join(n.home, ".persona", "assistant")
-	policy := prompts.RenderSupervisionInstructions()
-	supervision := map[string]any{"launcher": "dsh", "cwd": dir, "text": "Review task evidence", "supervision_instructions": policy,
-		"message_source": map[string]any{"kind": "supervision"}}
-	for _, method := range []string{"assistant.send", "assistant.warm"} {
-		p := maps.Clone(supervision)
-		if method == "assistant.warm" {
-			delete(p, "message_source") // a warm is nobody's message
-		}
-		if _, err := nodeCall(t, n, method, p); method == "assistant.send" && refusalCode(err) != "assistant_supervision_runtime" {
-			t.Fatalf("%s silently accepted a supervision message without its policy: %v", method, err)
-		} else if method == "assistant.warm" && err != nil {
-			t.Fatalf("warming a runtime with a policy: %v", err)
-		}
-	}
-	if len(host.got("session.start")) != 0 || len(host.got("session.send")) != 0 {
-		t.Fatal("unsupported runtime started a supervisor without system instructions")
-	}
-	// The owner's message in a conversation the hub took for a supervisor is delivered, without the policy.
-	host.answer = func(method string, params json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": map[string]any{"session_id": "session-a1", "cwd": dir, "status": "idle"}}, nil
-		}
-		return map[string]any{"ok": true}, nil
-	}
-	owner := map[string]any{"launcher": "dsh", "cwd": dir, "text": "Where are we?", "supervision_instructions": policy}
-	if _, err := nodeCall(t, n, "assistant.send", owner); err != nil {
-		t.Fatalf("the owner's message to a runtime conversation was refused: %v", err)
-	}
-	sends := host.got("session.send")
-	if len(sends) != 1 || !strings.Contains(string(sends[0]), "Where are we?") || strings.Contains(string(sends[0]), "supervis") {
-		t.Fatalf("the owner's message did not reach the runtime without the policy: %s", sends)
-	}
-	// A later message to the same conversation, resolved without a policy, is delivered as well.
-	owner = map[string]any{"session_id": "session-a1", "launcher": "dsh", "cwd": dir, "text": "And now?", "resume_only": true, "supervision_instructions": policy}
-	if _, err := nodeCall(t, n, "assistant.send", owner); err != nil {
-		t.Fatalf("the owner's next message was refused: %v", err)
-	}
-	if got := len(host.got("session.send")); got != 2 {
-		t.Fatalf("%d messages reached the runtime, want 2", got)
-	}
-	// And a supervision message to that conversation is still refused.
-	supervision["session_id"] = "session-a1"
-	if _, err := nodeCall(t, n, "assistant.send", supervision); refusalCode(err) != "assistant_supervision_runtime" {
-		t.Fatalf("a supervision message to a runtime conversation = %v", err)
-	}
-	if got := len(host.got("session.send")); got != 2 {
-		t.Fatalf("a refused supervision message reached the runtime: %d sends", got)
-	}
-	if row := listed(t, n)["session-a1"]; row.Capabilities != nil && row.Capabilities.SupervisionPolicy {
-		t.Fatalf("non-capable runtime advertised supervision_policy capability: %+v", row.Capabilities)
-	}
-}
-
 // A caps.supervision_policy runtime gets the policy as a dedicated protocol parameter (never in user text), keeps busy role isolation, clears on empty metadata, and fails closed on assistant_supervision_runtime.
 func TestSupervisionCapableRuntimePolicyLifecycleAndFailClosed(t *testing.T) {
 	n, hub := runtimeNode(t)

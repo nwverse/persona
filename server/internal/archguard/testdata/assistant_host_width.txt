@@ -46,7 +46,7 @@ autocompact           4    # embeds nothing
 secrets               4    # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
-entrysources          13   # embeds nothing
+entrysources          6    # embeds nothing
 agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
 larkagentmodel        12   # embeds platform.Base
 aside                 11   # embeds platform.Base, platform.Routes

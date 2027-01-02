@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
 const codexAssistantRetry = 5 * time.Second
@@ -71,8 +73,8 @@ func (n *Node) assistantDirScope() codexhome.AssistantDirScope {
 	return codexhome.NewAssistantDirScope(n.home, n.dir, "", false)
 }
 
-func assistantDirResolver(pass *listFS) func(string) string {
-	return func(p string) string { return nodeassistant.ScopePathIn(p, pass.evalSymlinks) }
+func assistantDirResolver(pass *sessionlist.Files) func(string) string {
+	return func(p string) string { return nodeassistant.ScopePathIn(p, pass.EvalSymlinks) }
 }
 
 func (n *Node) checkAssistantDir(cwd string, manager *string) error {
@@ -141,7 +143,7 @@ func (n *Node) codexAssistantResumeSource(id string, pass *rolloutRound) (codexd
 		!codexhome.AssistantRolloutIn(src.Home(), src.Path()) || !n.scopedTranscript(src.Path()) {
 		return codexdaemon.Source{}, false
 	}
-	if info, err := pass.files().stat(src.Path()); err != nil || !info.Mode().IsRegular() ||
+	if info, err := pass.files().Stat(src.Path()); err != nil || !info.Mode().IsRegular() ||
 		codexhistory.RolloutThreadIDIn(src.Home(), src.Path(), pass.reads()) != src.Thread() {
 		return codexdaemon.Source{}, false
 	}
@@ -157,7 +159,7 @@ func (n *Node) verifiedCodexAssistantDir(id string, src codexdaemon.Source, mana
 		!sessionScopeWithin(filepath.Join(src.Home(), "sessions"), src.Path()) || !n.scopedTranscript(src.Path()) {
 		return ""
 	}
-	if info, err := pass.rolloutFacts().files().stat(src.Path()); err != nil || !info.Mode().IsRegular() {
+	if info, err := pass.rolloutFacts().files().Stat(src.Path()); err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
 	meta, ok := codexhistory.ReadRolloutMeta(src.Path())
@@ -180,7 +182,7 @@ func (n *Node) verifiedCodexAssistantDir(id string, src codexdaemon.Source, mana
 	return cwd
 }
 
-func (n *Node) ownedCodexAssistantDir(cwd string, manager *string, pass *listFS) string {
+func (n *Node) ownedCodexAssistantDir(cwd string, manager *string, pass *sessionlist.Files) string {
 	return codexhome.OwnedAssistantDir(cwd, manager, n.assistantDirScope(), assistantDirResolver(pass))
 }
 
@@ -191,7 +193,7 @@ func (n *Node) codexAssistantOwnedElsewhere(id string, src codexdaemon.Source) b
 	cachedPath := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	if agent || proc || n.paneOf(id) != "" || n.processes.ExternalStartPending(id) ||
-		isClaudeTranscript(cachedPath, id) || n.processes.RoundParent(n.state, id) != "" {
+		stream.IsClaudeTranscript(cachedPath, id) || n.processes.RoundParent(n.state, id) != "" {
 		return true
 	}
 	if _, _, known := n.runtimes.Belongs(id); known || n.runtimes.CodexThreads()[src.Thread()].Session != "" {

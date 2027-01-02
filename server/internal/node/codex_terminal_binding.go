@@ -44,7 +44,7 @@ func (p goalFacts) Check(ctx context.Context, pane string) error {
 }
 
 func (p goalFacts) RecordedGoal(path string) *proto.GoalInfo {
-	_, _, g, _ := p.n.backgroundTasks(path)
+	_, _, g, _ := p.n.metadata().BackgroundTasks(path)
 	return g
 }
 

@@ -411,7 +411,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	if f.turnOver(id) {
 		t.Fatal("the registered replacement, not yet busy, ended a turn its recovery still holds")
 	}
-	if sessions := n.assistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
+	if sessions := n.AssistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the node publishes the model switch as %+v, want working", sessions)
 	}
 	n.mu.Lock()
@@ -522,14 +522,14 @@ func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Forget(p.ID(), "", n.processes.Session(p.ID())) // the old process is gone; the replacement has not finished starting
 	n.mu.Unlock()
-	sessions := n.assistantSessionsIn(nil)
+	sessions := n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].SessionID != id || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the recovery gap was published as a final non-working state: %+v", sessions)
 	}
 	n.mu.Lock()
 	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"}))
 	n.mu.Unlock()
-	sessions = n.assistantSessionsIn(nil)
+	sessions = n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the registered replacement published Done before its message was delivered: %+v", sessions)
 	}
@@ -848,7 +848,7 @@ func TestTaskExecutionEachTurnCanRetryWithoutModelFallback(t *testing.T) {
 		if recovery != nil {
 			t.Errorf("turn %d left its exhausted recovery on the idle process", turn)
 		}
-		rows := f.n.assistantSessionsIn(nil)
+		rows := f.n.AssistantSessionsIn(nil)
 		if len(rows) != 1 || rows[0].SessionID != id || rows[0].TurnErrorKind != proto.TurnErrorUser || !strings.Contains(rows[0].TurnError, "503") {
 			t.Fatalf("turn %d exposed a failure for generic continuation: %+v", turn, rows)
 		}
