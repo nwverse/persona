@@ -206,22 +206,30 @@ func (e *Engine) Trash() []TrashEntry {
 // trash id, slug, display name, alias, or a merged slug. A stale queue write
 // keyed by a non-slug display name must still lose to the deletion.
 func (e *Engine) TrashedProject(id string) bool {
+	return e.ProjectTrashMarker(id) != ""
+}
+
+// ProjectTrashMarker returns a stable identity (trash batch id and deletion
+// time) for the trash entry matching id, or "" when no soft-deleted batch
+// matches. Queue fingerprints use it to tell a pre-existing trash slug from a
+// deletion that happens while a write is pending.
+func (e *Engine) ProjectTrashMarker(id string) string {
 	if e == nil || id == "" {
-		return false
+		return ""
 	}
 	for _, entry := range e.Trash() {
 		if entry.ID == id || entry.Slug == id || entry.Name == id || slices.Contains(entry.Merged, id) {
-			return true
+			return entry.ID + "@" + entry.DeletedAt.UTC().Format(time.RFC3339Nano)
 		}
 	}
-	for _, batch := range e.Store.trashedProjects() {
+	for trashID, batch := range e.Store.trashedProjects() {
 		for _, p := range batch {
 			if p.Slug == id || p.Name == id || slices.Contains(p.Aliases, id) {
-				return true
+				return trashID
 			}
 		}
 	}
-	return false
+	return ""
 }
 
 // trashedProjects are the projects in each trash entry (the deleted one and those merged into it), by entry id.

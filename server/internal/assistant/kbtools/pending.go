@@ -172,13 +172,15 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]in
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
-	// A queued create pinned while the entity was absent must not resurrect a
-	// project that was created and then deleted during the classification wait.
-	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject && e.TrashedProject(id) {
-		return "", 0, "", nil, nil, kb.ErrNotFound
-	}
 	var stamp int64
 	var gen string
+	// For an absent project, pin the existing trash incarnation when the slug
+	// is already deleted. A pre-existing trash entry may be recreated by the
+	// normal update path; a deletion that happens after capture changes the
+	// marker and fails the replay check.
+	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject {
+		gen = e.ProjectTrashMarker(id)
+	}
 	if err == nil {
 		stamp = st.ModTime().UnixNano()
 		gen = entityGeneration(path)

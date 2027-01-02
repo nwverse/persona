@@ -332,6 +332,28 @@ func TestPendingRelationsDoNotCrossEndpointReincarnation(t *testing.T) {
 	}
 }
 
+func TestPendingAllowsRecreateOfAlreadyTrashedSlug(t *testing.T) {
+	h := newHost(t)
+	if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"leaf","note":"Original note"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.e.DeleteProject("leaf", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+	if _, err := callKBUpdate(h, ctx, `{"kind":"projects","id":"leaf","note":"Recreated via pending"}`); err != nil {
+		t.Fatal(err)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) { return nil, nil },
+		time.Second)
+	pendingFiles(t, h.e, 0)
+	project := h.e.FindProject("leaf")
+	if project == nil || project.Note != "Recreated via pending" {
+		t.Fatalf("trashed slug was not recreated from the queued write: %+v", project)
+	}
+}
+
 func TestPendingImplicitProjectSlugUsesDisplayName(t *testing.T) {
 	h := newHost(t)
 	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
