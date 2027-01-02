@@ -436,8 +436,7 @@ nonisolated enum MessageComments {
             let f = fence(for: c.quoted)
             out += [f + (s.lang ?? ""), c.quoted, f]
         } else {
-            let title = c.anchor != nil ? "Quote \(n)" : "Comment \(n)"
-            out += [title, "Selected text:"] + c.quoted.components(separatedBy: "\n").map { "> " + $0 }
+            out += ["Comment \(n)", "Selected text:"] + c.quoted.components(separatedBy: "\n").map { "> " + $0 }
         }
         if !note.isEmpty { out += ["", note] }
         return out.joined(separator: "\n")
@@ -531,11 +530,11 @@ nonisolated enum MessageComments {
         return (quote, lines[n...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    /// `Comment 2`, `Quote 2`, `Code comment 1`, `Element comment 3`.
+    /// `Comment 2`, `Code comment 1`, `Element comment 3`.
     static func isHead(_ line: String) -> Bool { head(line) != nil }
 
     private static func head(_ line: String) -> (kind: Substring, number: Substring)? {
-        guard let m = line.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(Code comment|Element comment|Comment|Quote) (\d+)/) else { return nil }
+        guard let m = line.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(Code comment|Element comment|Comment) (\d+)/) else { return nil }
         return (m.output.1, m.output.2)
     }
 
@@ -544,7 +543,7 @@ nonisolated enum MessageComments {
         let lines = block.components(separatedBy: "\n")
         guard let h = head(lines[0]) else { return nil }
         var i = 1
-        if h.kind == "Comment" || h.kind == "Quote" {
+        if h.kind == "Comment" {
             if i < lines.count, lines[i].trimmingCharacters(in: .whitespaces) == "Selected text:" { i += 1 }
             var words: [String] = []
             while i < lines.count, lines[i].prefixMatch(of: /\ {0,3}>/) != nil {
