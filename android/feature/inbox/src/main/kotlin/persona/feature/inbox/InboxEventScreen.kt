@@ -25,6 +25,7 @@ import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -40,6 +41,8 @@ import persona.core.moduleapi.SecondaryAction.InboxStatus
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.InboxSuggestionAttempt
+import persona.core.hub.HubFailure
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
@@ -120,6 +123,13 @@ fun InboxEventScreen(
     var drafting by rememberSaveable(route.itemId) { mutableStateOf(false) }
     val mailAccess = LocalMailAccess.current
     val effectiveDone = record?.let { inboxRecordIsDone(it) } == true
+    val uncertainStore = remember(repository) { localUncertainAttemptStoreFor(repository) }
+    LaunchedEffect(uncertainStore, inbox.contentSource) {
+        uncertainStore.observeContentSource(inbox.contentSource)
+    }
+    LaunchedEffect(uncertainStore, route.itemId, record?.manager, effectiveDone) {
+        if (effectiveDone) uncertainStore.clearItem(route.itemId, record?.manager)
+    }
     val draftComposer = if (record != null && !effectiveDone && inboxSupportsDraftReply(record, mailAccess) && record.event.suggestion?.kind != "reply") {
         composers.get(ReplyTarget.Inbox(record.item.id), record.agent?.draft.orEmpty())
     } else null
@@ -329,6 +339,9 @@ fun InboxEventScreen(
         if (suggestion != null && !effectiveDone) item("event-suggestion:${record.item.id}:${suggestion.version}") {
             val capturedRouteId = route.itemId
             SuggestionCard(repository, record.item.id, suggestion, Modifier.padding(bottom = Tokens.Space.s),
+                attempt = suggestionAttemptFor(suggestion, record.event.suggestionAttempts),
+                manager = record.manager,
+                itemDone = effectiveDone,
                 needsYou = record.item.needsYou,
                 eligibleForSenders = record.isEligibleForInboxSenders && suggestion.kind == "reply",
                 onStale = { if (currentItemId == capturedRouteId) stale = it },
@@ -528,6 +541,12 @@ internal fun EventRowMark(mark: EventMark) {
  */
 @Composable
 internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggestion: InboxSuggestion, modifier: Modifier = Modifier,
+    /** Hub-retained reply confirmation attempt for this suggestion version, if any. */
+    attempt: InboxSuggestionAttempt? = null,
+    /** Manager stamp of the item, isolating local reply locks across managers. */
+    manager: String? = null,
+    /** True when the hosting item is already done (suppresses Retry). */
+    itemDone: Boolean = false,
     /** In Needs you the card is marked as the user's to decide; a conclusion in FYI is just read. */
     needsYou: Boolean = true,
     /** True for open IM reply suggestions eligible for `GET /api/v1/inbox/{id}/senders`. */
@@ -544,17 +563,50 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
     val palette = PersonaTheme.palette
     val feedback = LocalAppFeedback.current
     val res = LocalResources.current
+    val clock = LocalInboxClock.current
+    val zone = LocalInboxZone.current
     val buttons = suggestionButtons(suggestion)
-    val senders = rememberInboxSenders(repository, itemId, suggestion.version, enabled = eligibleForSenders)
-    val senderSelection = senders.selection
     var busy by remember(itemId, suggestion.version) { mutableStateOf<SuggestionAction?>(null) }
     var editing by rememberSaveable(itemId, suggestion.version) { mutableStateOf(false) }
     var notice by remember(itemId, suggestion.version) { mutableStateOf<String?>(null) }
     var last by remember(itemId, suggestion.version) { mutableStateOf<SuggestionRequest?>(null) }
+    val uncertainStore = remember(repository) { localUncertainAttemptStoreFor(repository) }
+    val lockSnapshot by uncertainStore.snapshot.collectAsStateWithLifecycle()
+    val effectiveAttempt = resolveEffectiveSuggestionAttempt(
+        itemId = itemId,
+        manager = manager,
+        version = suggestion.version,
+        serverAttempt = attempt,
+        snapshot = lockSnapshot,
+        includeInFlight = busy != SuggestionAction.Confirm,
+    )
+    val presentation = effectiveAttempt?.let { suggestionAttemptPresentation(suggestion, it, itemDone = itemDone) }
+    val senders = rememberInboxSenders(
+        repository,
+        itemId,
+        suggestion.version,
+        enabled = eligibleForSenders && (
+            presentation == null ||
+                presentation.canRetry ||
+                presentation.kind == SuggestionAttemptKind.Sending ||
+                presentation.kind == SuggestionAttemptKind.Unknown
+            ),
+    )
+    val senderSelection = senders.selection
+    LaunchedEffect(itemId, manager, suggestion.version, attempt) {
+        uncertainStore.reconcile(itemId, manager, suggestion.version, attempt)
+        if (attempt != null) {
+            editing = false
+            if (attempt.status == "sent") notice = null
+        }
+    }
     fun act(action: SuggestionAction, text: String?) {
         if (busy != null) return
+        if (presentation != null && (action != SuggestionAction.Confirm || !presentation.canRetry)) return
         if (action == SuggestionAction.Confirm && !senderSelection.canSend) return
         val chosenSender = if (action == SuggestionAction.Confirm && senderSelection.hasOptions) senderSelection.effectiveKey else null
+        val baselineAttempt = attempt
+        val attemptedText = text ?: effectiveAttempt?.text?.takeIf { it.isNotBlank() } ?: suggestion.text
         val request = last?.takeIf {
             it.itemId == itemId && it.version == suggestion.version &&
                 it.action == action && it.text == text && it.selectedSender == chosenSender
@@ -564,9 +616,22 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
         notice = null
         onError?.invoke(null)
         onStale(false)
+        val isReplyConfirm = action == SuggestionAction.Confirm && suggestion.kind == "reply" && !suggestion.handback
+        val replyConfirm = if (isReplyConfirm) {
+            uncertainStore.launchReplyConfirm(
+                repository = repository,
+                itemId = itemId,
+                manager = manager,
+                suggestion = suggestion,
+                request = request,
+                attemptedText = attemptedText,
+                baselineAttempt = baselineAttempt,
+                hadSenderSelection = chosenSender != null,
+            )
+        } else null
         actionScope.launch {
             try {
-                val outcome = repository.actOnSuggestion(request)
+                val outcome = replyConfirm?.await() ?: repository.actOnSuggestion(request)
                 if (!isRouteActive()) return@launch
                 editing = false
                 notice = null
@@ -577,8 +642,12 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
                 if (!isRouteActive()) return@launch
                 val latest = repository.snapshot.value.records.inboxRecord(itemId)
                 val cardGone = latest != null && (latest.item.isDone || latest.event.suggestion?.version != suggestion.version)
-                if (cardGone) editing = false
-                if (action == SuggestionAction.Confirm && isInboxSenderInvalidation(e, chosenSender != null)) {
+                val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
+                val senderInvalidated = action == SuggestionAction.Confirm && isInboxSenderInvalidation(e, chosenSender != null)
+                val lockedLocally = isReplyConfirm &&
+                    uncertainStore.snapshot.value.uncertain.containsKey(suggestionAttemptLockKey(itemId, manager, suggestion.version))
+                if (cardGone || latestAttempt != null || lockedLocally) editing = false
+                if (senderInvalidated) {
                     last = null
                     senders.refreshAfterInvalidation()
                     val refreshed = res.getString(R.string.inbox_sender_refreshed_notice)
@@ -595,38 +664,128 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
             finally { if (isRouteActive()) busy = null }
         }
     }
-    JCard(modifier, status = if (needsYou) Status.NeedsYou else null) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-            JIcon(PhIcons.Sparkle, null, size = Tokens.Space.l, tint = palette.accent, decorative = true)
-            Text(stringResource(suggestionKindLabel(suggestion)), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1)
-        }
-        suggestion.replyPublisher?.let {
-            Spacer(Modifier.padding(top = Tokens.Space.xs))
-            Text(stringResource(R.string.inbox_suggestion_reply_publisher, it), style = PersonaTheme.type.caption,
-                color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val showSenders = (presentation == null ||
+        (presentation.kind != SuggestionAttemptKind.Sent && presentation.kind != SuggestionAttemptKind.FailedTerminal)) &&
+        (senderSelection.hasOptions || senderSelection.loading)
+    JCard(modifier, status = if (needsYou && (presentation == null || presentation.canRetry)) Status.NeedsYou else null) {
+        if (presentation == null) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                JIcon(PhIcons.Sparkle, null, size = Tokens.Space.l, tint = palette.accent, decorative = true)
+                Text(stringResource(suggestionKindLabel(suggestion)), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1)
+            }
+            suggestion.replyPublisher?.let {
+                Spacer(Modifier.padding(top = Tokens.Space.xs))
+                Text(stringResource(R.string.inbox_suggestion_reply_publisher, it), style = PersonaTheme.type.caption,
+                    color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        } else {
+            val statusColor = when (presentation.kind) {
+                SuggestionAttemptKind.FailedRetryable, SuggestionAttemptKind.FailedTerminal -> palette.danger.text
+                SuggestionAttemptKind.Sent -> palette.done.text
+                SuggestionAttemptKind.Sending, SuggestionAttemptKind.Unknown -> palette.ink2
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                when (presentation.kind) {
+                    SuggestionAttemptKind.Sending -> JSpinner(
+                        Modifier.size(Tokens.Size.markS),
+                        color = palette.ink2,
+                        stroke = SpinnerTokens.compactStroke,
+                    )
+                    SuggestionAttemptKind.Unknown -> JIcon(
+                        PhIcons.Warning,
+                        null,
+                        size = Tokens.Space.l,
+                        tint = palette.caution,
+                        decorative = true,
+                    )
+                    SuggestionAttemptKind.FailedRetryable, SuggestionAttemptKind.FailedTerminal -> JIcon(
+                        PhIcons.WarningCircle,
+                        null,
+                        size = Tokens.Space.l,
+                        tint = palette.danger.dot,
+                        decorative = true,
+                    )
+                    SuggestionAttemptKind.Sent -> JIcon(
+                        PersonaIcons.success,
+                        null,
+                        size = Tokens.Space.l,
+                        tint = palette.positive,
+                        decorative = true,
+                    )
+                }
+                Text(
+                    stringResource(presentation.statusLabel),
+                    style = PersonaTheme.type.caption,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         Spacer(Modifier.padding(top = Tokens.Space.xs))
-        Text(suggestion.text, style = PersonaTheme.type.body, color = palette.ink)
-        suggestion.note?.takeIf { it.isNotBlank() }?.let {
-            Spacer(Modifier.padding(top = Tokens.Space.xs))
-            Text(stringResource(R.string.inbox_suggestion_note, it), style = PersonaTheme.type.caption, color = palette.ink3)
+        Text(presentation?.displayText ?: suggestion.text, style = PersonaTheme.type.body, color = palette.ink)
+        if (presentation == null) {
+            suggestion.note?.takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.padding(top = Tokens.Space.xs))
+                Text(stringResource(R.string.inbox_suggestion_note, it), style = PersonaTheme.type.caption, color = palette.ink3)
+            }
+        } else {
+            val atLabel = chainTime(presentation.attempt.at, currentLocale, now = clock(), zone = zone)
+            if (atLabel.isNotBlank()) {
+                Spacer(Modifier.padding(top = Tokens.Space.xs))
+                Text(atLabel, style = PersonaTheme.type.caption, color = palette.ink3)
+            }
+            presentation.hintLabel?.let { hintRes ->
+                val retryAfterText = presentation.retryAfterSeconds?.let { seconds ->
+                    pluralStringResource(R.plurals.inbox_suggestion_attempt_retry_after, seconds, seconds)
+                }
+                val hint = if (retryAfterText != null) "${stringResource(hintRes)} $retryAfterText" else stringResource(hintRes)
+                Spacer(Modifier.padding(top = Tokens.Space.s))
+                Text(hint, style = PersonaTheme.type.caption, color = palette.ink2)
+            }
         }
-        if (senderSelection.hasOptions || senderSelection.loading) {
+        if (showSenders) {
             Spacer(Modifier.padding(top = Tokens.Space.s))
-            OutboundSenderPicker(senders, enabled = busy == null)
+            OutboundSenderPicker(senders, enabled = busy == null && (presentation == null || presentation.canRetry))
         }
         notice?.let { JNotice(it, Modifier.padding(top = Tokens.Space.s), status = Status.NeedsYou) }
-        Spacer(Modifier.padding(top = Tokens.Space.s))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-            JButton(stringResource(buttons.confirm), { act(SuggestionAction.Confirm, null) }, Modifier.weight(1f), size = JButtonSize.Small,
-                enabled = busy == null && senderSelection.canSend, loading = busy == SuggestionAction.Confirm)
-            if (buttons.editable) JButton(stringResource(R.string.inbox_suggestion_edit), { notice = null; editing = true }, Modifier.weight(1f),
-                kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = busy == null)
-            JButton(stringResource(R.string.inbox_suggestion_reject), { act(SuggestionAction.Reject, null) }, Modifier.weight(1f),
-                kind = JButtonKind.Quiet, size = JButtonSize.Small, enabled = busy == null, loading = busy == SuggestionAction.Reject)
+        if (presentation == null || presentation.canRetry) {
+            Spacer(Modifier.padding(top = Tokens.Space.s))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = if (presentation == null) Arrangement.spacedBy(Tokens.Space.s) else Arrangement.End,
+            ) {
+                val confirmLabel = if (presentation != null) stringResource(R.string.inbox_retry) else stringResource(buttons.confirm)
+                val confirmPayload = if (presentation != null) retryConfirmText(suggestion, presentation.attempt) else null
+                JButton(
+                    confirmLabel,
+                    { act(SuggestionAction.Confirm, confirmPayload) },
+                    if (presentation == null) Modifier.weight(1f) else Modifier,
+                    size = JButtonSize.Small,
+                    enabled = busy == null && senderSelection.canSend,
+                    loading = busy == SuggestionAction.Confirm,
+                )
+                if (presentation == null && buttons.editable) JButton(
+                    stringResource(R.string.inbox_suggestion_edit),
+                    { notice = null; editing = true },
+                    Modifier.weight(1f),
+                    kind = JButtonKind.Secondary,
+                    size = JButtonSize.Small,
+                    enabled = busy == null,
+                )
+                if (presentation == null) JButton(
+                    stringResource(R.string.inbox_suggestion_reject),
+                    { act(SuggestionAction.Reject, null) },
+                    Modifier.weight(1f),
+                    kind = JButtonKind.Quiet,
+                    size = JButtonSize.Small,
+                    enabled = busy == null,
+                    loading = busy == SuggestionAction.Reject,
+                )
+            }
         }
     }
-    if (editing) SuggestionEditor(itemId, suggestion, buttons, senders, busy, notice = notice,
+    if (editing && presentation == null) SuggestionEditor(itemId, suggestion, buttons, senders, busy, notice = notice,
         onConfirm = { text -> act(SuggestionAction.Confirm, confirmText(suggestion, text)) },
         onInstruct = { words -> act(SuggestionAction.Instruct, words.trim()) },
         onDismiss = { if (busy == null) { editing = false; notice = null } })

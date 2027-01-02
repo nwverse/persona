@@ -1843,6 +1843,30 @@ class InboxRepositoryTest {
             assertEquals(primaryBefore, rec("lark:c:1"))
             assertEquals(otherBefore, rec("lark:c:2"))
 
+            // 7. 429 retryable reply failure embeds suggestion_attempts -> snapshot decodes the frozen attempt for Retry.
+            val retryableEmbedded = JsonCodec.parseToJsonElement("""{
+                "id":"lark:c:1","source":"lark","kind":"direct","account":"feishu","account_name":"Lark",
+                "title":"Chat","preview":"Hi","status":"action","now":"confirm_reply",
+                "suggestion":{"version":2,"kind":"reply","text":"Original draft"},
+                "suggestion_attempts":[{"version":2,"status":"failed","retryable":true,"code":"inbox_send_rate_limited","text":"Edited draft","at":"2026-12-06T04:01:00Z","retry_after":12}]
+            }""").jsonObject
+            transport.answer = {
+                throw HubFailure(
+                    HubError.RateLimited, "rate limited", status = 429, code = "inbox_send_rate_limited",
+                    retryable = true, delivered = "none", retryAfterSeconds = 12,
+                    body = errorBody("inbox_send_rate_limited", "rate limited", retryableEmbedded),
+                )
+            }
+            val rateLimitedErr = runCatching {
+                repository.actOnSuggestion(SuggestionRequest("lark:c:1", 2, SuggestionAction.Confirm, text = "Edited draft"))
+            }.exceptionOrNull()
+            assertTrue(rateLimitedErr is HubFailure && rateLimitedErr.status == 429)
+            val attempt = rec("lark:c:1").event.suggestionAttempts.firstOrNull { it.version == 2L }
+            assertEquals("failed", attempt?.status)
+            assertEquals(true, attempt?.retryable)
+            assertEquals("Edited draft", attempt?.text)
+            assertEquals(12, attempt?.retryAfter)
+
             // 6i. Transport switch while request is in flight (!owns(transport)) must not backfill old embedded item.
             val newTransport = object : InboxAssistantTransport by FakeTransport() {
                 override val scope = "hub/generation"

@@ -14,6 +14,7 @@ import persona.android.PersonaApp
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.InboxFolderMove
 import persona.core.contracts.InboxFolderSettingsPatch
+import persona.core.contracts.InboxSuggestion
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
@@ -207,17 +208,16 @@ class InboxDataOwner @Inject constructor(
     val trays = object : AssistantInboxTrays {
         override fun drafts(scope: String): Flow<List<AssistantInboxDraft>> = current.flatMapLatest { owner ->
             if (owner == null || owner.data.scope.path != scope || runtime.scopedData.value !== owner.data) flowOf(emptyList())
-            else owner.inbox.snapshot.map { snapshot ->
-                snapshot.records.mapNotNull { record ->
-                    record.event.suggestion?.takeIf { it.kind == "reply" && !it.handback && it.text.isNotBlank() && !record.item.isDone }
-                        ?.let { AssistantInboxDraft(record.item.id, record.item.title, it, record.manager) }
-                }
+            else combine(owner.inbox.snapshot, observeLocalSuggestionAttemptLocks(inbox)) { snapshot, locks ->
+                syncLocalSuggestionAttemptContentSource(inbox, snapshot.contentSource)
+                assistantInboxTrayDrafts(snapshot.records, locks)
             }
         }
         override suspend fun send(scope: String, draft: AssistantInboxDraft, clientId: String): Boolean = use { owner ->
             if (owner.data.scope.path != scope) throw CancellationException("Pairing changed")
             val record = owner.inbox.snapshot.value.records.firstOrNull { it.item.id == draft.itemId && it.manager == draft.manager }
-            if (record?.event?.suggestion != draft.suggestion) return@use false
+            val locks = observeLocalSuggestionAttemptLocks(inbox).value
+            if (record == null || !record.isEligibleTrayDraft(draft.suggestion, locks)) return@use false
             var selectedSender: String? = null
             if (record.isEligibleForInboxSenders) {
                 val senders = try {
@@ -447,6 +447,28 @@ class InboxDataOwner @Inject constructor(
         override suspend fun startConversationIn(space: String) = use { it.assistant.startConversationIn(space) }
     }
 }
+
+internal fun InboxRecord.isEligibleTrayDraft(
+    suggestion: InboxSuggestion,
+    localLocks: LocalSuggestionAttemptLockSnapshot = LocalSuggestionAttemptLockSnapshot.Empty,
+): Boolean =
+    !item.isDone &&
+        event.suggestion == suggestion &&
+        suggestion.kind == "reply" &&
+        !suggestion.handback &&
+        suggestion.text.isNotBlank() &&
+        event.suggestionAttempts.none { it.version == suggestion.version } &&
+        !localLocks.isLocked(this, suggestion.version)
+
+internal fun assistantInboxTrayDrafts(
+    records: List<InboxRecord>,
+    localLocks: LocalSuggestionAttemptLockSnapshot = LocalSuggestionAttemptLockSnapshot.Empty,
+): List<AssistantInboxDraft> =
+    records.mapNotNull { record ->
+        record.event.suggestion
+            ?.takeIf { record.isEligibleTrayDraft(it, localLocks) }
+            ?.let { AssistantInboxDraft(record.item.id, record.item.title, it, record.manager) }
+    }
 
 private fun GroupNames.hasNamespaceSuffix(value: String): Boolean {
     val ns = namespace?.takeIf(String::isNotBlank) ?: return true

@@ -328,6 +328,18 @@
     <string name="inbox_suggestion_say_hint">For example: don’t reply like this, ask about the time first</string>
     <string name="inbox_suggestion_say_send">Tell AI</string>
     <string name="inbox_suggestion_stale">The suggestion was updated</string>
+    <string name="inbox_suggestion_attempt_sending">Sending reply…</string>
+    <string name="inbox_suggestion_attempt_sending_hint">This reply is being sent. Wait for its result before trying again.</string>
+    <string name="inbox_suggestion_attempt_uncertain">Delivery not confirmed</string>
+    <string name="inbox_suggestion_attempt_uncertain_hint">Check the source before sending again to avoid a duplicate reply.</string>
+    <string name="inbox_suggestion_attempt_failed">Reply not sent</string>
+    <string name="inbox_suggestion_attempt_retry_hint">Retry sends the same reply you confirmed before.</string>
+    <string name="inbox_suggestion_attempt_failed_hint">Open the Inbox or the source to see what needs attention.</string>
+    <plurals name="inbox_suggestion_attempt_retry_after">
+        <item quantity="one">The source suggests retrying after %1$d second.</item>
+        <item quantity="other">The source suggests retrying after %1$d seconds.</item>
+    </plurals>
+    <string name="inbox_suggestion_attempt_sent">Replied as you</string>
     <string name="inbox_event_recap">Recap</string>
     <string name="inbox_event_chain">Timeline</string>
     <string name="inbox_event_chain_all">Show all (%1$d)</string>

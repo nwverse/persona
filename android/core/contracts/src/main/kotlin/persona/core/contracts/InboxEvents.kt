@@ -54,6 +54,19 @@ data class InboxSuggestion(
         }
 }
 
+/** A hub-retained reply confirmation attempt (`suggestion_attempts`); [text] is the actual confirmed payload, including edits. */
+@KeepGeneratedSerializer
+@Serializable(with = InboxSuggestionAttemptSerializer::class)
+data class InboxSuggestionAttempt(
+    val version: Long = 0,
+    @WireEnum("sending", "failed", "unknown", "sent") val status: String = "unknown",
+    val retryable: Boolean = false,
+    val code: String? = null,
+    val text: String = "",
+    @WireTime val at: String? = null,
+    @SerialName("retry_after") val retryAfter: Int? = null,
+)
+
 /** Who or what a follow-up waits on, what happens next, and when to look again (`follow`). */
 @KeepGeneratedSerializer
 @Serializable(with = InboxFollowSerializer::class)
@@ -186,6 +199,8 @@ data class InboxEventFields(
     val folder: String? = null,
     /** Who last filed the item (`folder_by`: `"model"`, `"user"`, or unknown future value). */
     val folderBy: String? = null,
+    /** Hub-retained reply confirmation attempts by suggestion version (`suggestion_attempts`). */
+    val suggestionAttempts: List<InboxSuggestionAttempt> = emptyList(),
 ) {
     /** The hub sent any of them: the item opens as an event (Summary, Recap, Suggestion, Handling chain) rather than straight into its source. */
     val present: Boolean get() = status != null || recap != null || handling != null || suggestion != null || chain.isNotEmpty()
@@ -229,6 +244,9 @@ fun inboxEventFields(item: JsonObject): InboxEventFields = InboxEventFields(
         .filter { it.ref.provider.isNotBlank() },
     folder = (item["folder"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
     folderBy = (item["folder_by"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() },
+    suggestionAttempts = (item["suggestion_attempts"] as? JsonArray).orEmpty()
+        .mapNotNull { it.decoded<InboxSuggestionAttempt>() }
+        .filter { it.version > 0L },
 )
 
 /** The sections an open item can be in (`status`). */
@@ -236,6 +254,7 @@ val InboxStatuses = setOf("action", "working", "fyi", "noise")
 
 object InboxHandlingSerializer : WireSerializer<InboxHandling>(InboxHandling.generatedSerializer())
 object InboxSuggestionSerializer : WireSerializer<InboxSuggestion>(InboxSuggestion.generatedSerializer())
+object InboxSuggestionAttemptSerializer : WireSerializer<InboxSuggestionAttempt>(InboxSuggestionAttempt.generatedSerializer())
 object InboxFollowSerializer : WireSerializer<InboxFollow>(InboxFollow.generatedSerializer())
 object InboxLinkedTaskSerializer : WireSerializer<InboxLinkedTask>(InboxLinkedTask.generatedSerializer()) {
     override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): InboxLinkedTask {

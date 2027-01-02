@@ -174,4 +174,50 @@ class InboxEventFieldsTest {
         assertNull(fields.follow?.checkAt)
         assertEquals("waiting", fields.now)
     }
+
+    @Test fun decodesSuggestionAttemptsAndToleratesMalformedOrFutureValues() {
+        val raw = JsonCodec.parseToJsonElement("""{
+            "id":"lark:c:10",
+            "suggestion":{"version":2,"kind":"reply","text":"Original draft"},
+            "suggestion_attempts":[
+                {"version":1,"status":"sent","retryable":false,"text":"Earlier sent","at":"2026-11-18T12:00:00Z"},
+                {"version":2,"status":"failed","retryable":true,"code":"inbox_send_rate_limited","text":"Edited draft","at":"2026-11-18T13:00:00Z","retry_after":15},
+                {"version":3,"status":"sending","retryable":false,"text":"In flight","at":"2026-11-18T13:05:00Z"},
+                {"version":4,"status":"future_state","retryable":false,"text":"Future state","at":"not-a-time","retry_after":"bad"},
+                {"version":"bad","status":"failed","text":"Dropped"},
+                7
+            ]
+        }""").jsonObject
+        val fields = inboxEventFields(raw)
+        assertEquals(4, fields.suggestionAttempts.size)
+        assertEquals("sent", fields.suggestionAttempts.firstOrNull { it.version == 1L }?.status)
+        val v2 = requireNotNull(fields.suggestionAttempts.firstOrNull { it.version == 2L })
+        assertEquals("failed", v2.status)
+        assertTrue(v2.retryable)
+        assertEquals("inbox_send_rate_limited", v2.code)
+        assertEquals("Edited draft", v2.text)
+        assertEquals("2026-11-18T13:00:00Z", v2.at)
+        assertEquals(15, v2.retryAfter)
+        assertEquals("sending", fields.suggestionAttempts.firstOrNull { it.version == 3L }?.status)
+        val v4 = requireNotNull(fields.suggestionAttempts.firstOrNull { it.version == 4L })
+        assertEquals("unknown", v4.status)
+        assertNull(v4.at)
+        assertNull(v4.retryAfter)
+        assertNull(fields.suggestionAttempts.firstOrNull { it.version == 99L })
+
+        val encoded = JsonCodec.encodeToString(InboxSuggestionAttempt.serializer(), v2)
+        assertEquals(v2, JsonCodec.decodeFromString(InboxSuggestionAttempt.serializer(), encoded))
+
+        val wire = JsonCodec.decodeFromJsonElement<InboxItem>(JsonCodec.parseToJsonElement("""{
+            "id":"lark:c:10",
+            "suggestion_attempts":[
+                {"version":2,"status":"failed","retryable":true,"code":"inbox_send_rate_limited","text":"Edited draft","at":"2026-11-18T13:00:00Z","retry_after":15}
+            ]
+        }"""))
+        assertEquals(listOf(v2), wire.suggestionAttempts)
+
+        val legacy = inboxEventFields(JsonCodec.parseToJsonElement("""{"id":"lark:c:11","suggestion":{"version":1,"kind":"reply","text":"Hi"}}""").jsonObject)
+        assertTrue(legacy.suggestionAttempts.isEmpty())
+        assertTrue(JsonCodec.decodeFromJsonElement<InboxItem>(JsonCodec.parseToJsonElement("""{"id":"lark:c:11"}""")).suggestionAttempts.isEmpty())
+    }
 }
