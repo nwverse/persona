@@ -952,7 +952,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.Features.LabsSeen())
 	}
 	if workspacePolicyTouched {
-		s.todos.reclaimWake.Notify()
+		s.book().NotifyReclaimWake()
 	}
 	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
 	if todoProjectionChanged {

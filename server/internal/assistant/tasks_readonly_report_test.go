@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,7 +64,7 @@ func TestReadonlyTaskReportDoesNotAskUser(t *testing.T) {
 		if res.IsError {
 			t.Fatalf("completion report failed: %+v", res)
 		}
-		cur, _ := s.todoNow(todo.ID)
+		cur, _ := s.book().Now(todo.ID)
 		if cur.Supervision.Progress == nil || cur.Supervision.Progress.Kind != "done" || cur.Supervision.Progress.Text != "Inspection complete; no files changed." {
 			t.Fatalf("completion report not delivered to the task: %+v", cur.Supervision.Progress)
 		}
@@ -224,13 +225,13 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			plan := readonlyFeedPlan(t, s, conversation)
-			var todo Todo
+			var todo todobook.Todo
 			waitFor(t, "read-only report task dispatch", func() bool {
 				p, err := s.loadPlan(ctx, plan.ID)
 				if err != nil || p.Tasks[0].TodoID == "" {
 					return false
 				}
-				todo, _ = s.todoNow(p.Tasks[0].TodoID)
+				todo, _ = s.book().Now(p.Tasks[0].TodoID)
 				return len(todo.Agents) == 1 && todo.Supervision != nil
 			})
 			if reuse && (todo.ID != task.ReuseTodo || todo.PlanID != "") {

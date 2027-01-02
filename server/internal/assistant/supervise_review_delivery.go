@@ -6,6 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
@@ -18,17 +23,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
 )
 
 func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.CompletionMode) string {
 	return taskapp.EffectiveDeliveryGate(s.deliveryGate(ctx), mode)
 }
 
-func reviewDeliveryGuard(p *reviewDelivery, g db.TodoReviewGuard) db.TodoReviewGuard {
+func reviewDeliveryGuard(p *todobook.ReviewDelivery, g db.TodoReviewGuard) db.TodoReviewGuard {
 	if p != nil {
 		g.RepoRevision, g.Stage = p.RepoRevision, p.Stage
 		g.CheckCompletion = func(row db.TaskBriefRow, raw json.RawMessage) error {
@@ -38,7 +39,7 @@ func reviewDeliveryGuard(p *reviewDelivery, g db.TodoReviewGuard) db.TodoReviewG
 	return g
 }
 
-func reviewDeliveryCheckCompletion(p *reviewDelivery, row db.TaskBriefRow, raw json.RawMessage) error {
+func reviewDeliveryCheckCompletion(p *todobook.ReviewDelivery, row db.TaskBriefRow, raw json.RawMessage) error {
 	var settings Settings
 	if err := json.Unmarshal(raw, &settings); err != nil {
 		return err
@@ -60,12 +61,12 @@ func reviewDeliveryCheckCompletion(p *reviewDelivery, row db.TaskBriefRow, raw j
 	return nil
 }
 
-func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.CompletionMode, revision *int64, prs, issues []string) (*reviewDelivery, error) {
+func (s *Service) deliveryProof(ctx context.Context, t todobook.Todo, mode assistantwire.CompletionMode, revision *int64, prs, issues []string) (*todobook.ReviewDelivery, error) {
 	profile, ok := s.prefs.profile.Reload(ctx, s.store, withProfileDigest, s.logf)
 	if !ok {
 		return nil, errors.New("delivery settings could not be read; retry the review")
 	}
-	return &reviewDelivery{
+	return &todobook.ReviewDelivery{
 		Gate:             taskapp.EffectiveDeliveryGate(profile.Value().Delivery.Gate(), mode),
 		ExternalDeploy:   profile.Value().DeployVerify.On(),
 		DeliveryPRWaived: !profile.Value().PRValidation.RequireDeliveryPR(),
@@ -79,7 +80,7 @@ func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.
 	}, nil
 }
 
-func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
+func (s *Service) qualifyDelivery(ctx context.Context, t todobook.Todo) (*todobook.ReviewDelivery, error) {
 	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	mode := brief.CompletionModeNow
 	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
@@ -118,7 +119,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 			if err := s.forgetTaskPR(ctx, t.ID, t.PRURL, replacement); err != nil {
 				return nil, err
 			}
-			current, ok := s.todoNow(t.ID)
+			current, ok := s.book().Now(t.ID)
 			if !ok || current.PRURL != replacement {
 				return nil, db.ErrTodoDeliveryChanged
 			}
@@ -178,7 +179,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 // contract's PR requirement: a PR its Agents named, a change a reply showed, a code delivery its title, goal or
 // done_when asks for, a repository bound to it, or a change in a worker Agent's directory. Only observed facts count,
 // never a claim that the task has no code; a fact that cannot be read counts as code.
-func (s *Service) codeDelivery(ctx context.Context, t Todo) bool {
+func (s *Service) codeDelivery(ctx context.Context, t todobook.Todo) bool {
 	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	asked := []string{t.Title, brief.Goal}
 	if t.Supervision != nil {
@@ -198,7 +199,7 @@ func (s *Service) codeDelivery(ctx context.Context, t Todo) bool {
 // agentDirsHoldCode asks each worker Agent's node, as the automatic code review does, whether its directory holds a
 // change: one outside Git with no repository below it, or a repository without changes, holds none. A session, list
 // or node that cannot be read counts as a change, and so does a task without a worker Agent.
-func (s *Service) agentDirsHoldCode(ctx context.Context, t Todo) bool {
+func (s *Service) agentDirsHoldCode(ctx context.Context, t todobook.Todo) bool {
 	workers := 0
 	for _, a := range t.Agents {
 		if a.Source == todobook.SourceReview {
@@ -216,7 +217,7 @@ func (s *Service) agentDirsHoldCode(ctx context.Context, t Todo) bool {
 			return true
 		}
 		if err != nil {
-			if repo, err := s.resolveAutoReviewRepo(ctx, t, AutoReview{MachineID: a.MachineID, Cwd: dir}, c, list); err != nil || !repo.noRepo && !repo.noChange {
+			if repo, err := s.resolveAutoReviewRepo(ctx, t, todobook.AutoReview{MachineID: a.MachineID, Cwd: dir}, c, list); err != nil || !repo.noRepo && !repo.noChange {
 				return true
 			}
 		}
@@ -311,7 +312,7 @@ func (s *Service) verifyDeliveryPR(ctx context.Context, id, pr, gate string, mod
 	return taskapp.CheckReviewPR(id, pr, gate, mode, status)
 }
 
-func acceptedDeliveryNotice(lang i18n.Lang, t Todo) string {
+func acceptedDeliveryNotice(lang i18n.Lang, t todobook.Todo) string {
 	if review := triageLatestReview(t.Supervision); review != nil && review.Verdict == todobook.ReviewAccepted {
 		return deliveryverify.UncheckedNotice(lang, review.DeliveryVerification)
 	}
@@ -320,7 +321,7 @@ func acceptedDeliveryNotice(lang i18n.Lang, t Todo) string {
 
 // tryForgetNonPR checks whether a failing PR lookup on pr was actually a non-PR (e.g. an issue number saved as a PR);
 // when confirmed, it drops the false PR record and returns the refreshed task for a new delivery check.
-func (s *Service) tryForgetNonPR(ctx context.Context, t Todo, cause error) (*Todo, error) {
+func (s *Service) tryForgetNonPR(ctx context.Context, t todobook.Todo, cause error) (*todobook.Todo, error) {
 	pr := t.PRURL
 	match := todobook.CiPRURL.FindStringSubmatch(pr)
 	var unavailable *deliveryLookupError
@@ -342,7 +343,7 @@ func (s *Service) tryForgetNonPR(ctx context.Context, t Todo, cause error) (*Tod
 	if err := s.forgetTaskPR(ctx, t.ID, pr, ""); err != nil {
 		return nil, err
 	}
-	current, ok := s.todoNow(t.ID)
+	current, ok := s.book().Now(t.ID)
 	if !ok {
 		return nil, fmt.Errorf("task %s no longer exists", t.ID)
 	}

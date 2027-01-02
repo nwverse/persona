@@ -120,7 +120,7 @@ func TestTaskPlanSharedBranchQueuesSeriallyOnOccupiedWorkspace(t *testing.T) {
 	if t2.Workspace == nil || t2.Workspace.Mode != workspaceExisting || !t2.Workspace.Queue {
 		t.Fatalf("expected inferred existing+queue for task 2, got %+v", t2.Workspace)
 	}
-	todo2, ok := s.todoNow(t2.TodoID)
+	todo2, ok := s.book().Now(t2.TodoID)
 	if !ok || todo2.StartError != "" || todo2.DoneAt != nil {
 		t.Fatalf("task 2 should be open and queued without StartError, got %+v", todo2)
 	}

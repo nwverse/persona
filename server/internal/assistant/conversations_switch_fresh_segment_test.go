@@ -7,6 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -15,17 +23,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
-	"time"
-	"unicode/utf8"
 )
 
 func freshSegmentSwitchToolCall(t *testing.T, s *Service, arguments string) convswitch.ConversationSwitchReport {
@@ -346,9 +348,7 @@ func TestAutoFreshSegmentManagerConfigAndBoundedRender(t *testing.T) {
 	if _, err := ownconfig.Read(file, maxSupervisionBatchMinutes); err == nil || s.autoFreshSegmentPolicy().Enabled() {
 		t.Fatal("invalid manager.json must be rejected and fail closed")
 	}
-	s.todos.mu.Lock()
-	s.todos.loaded, s.todos.todos = true, map[string]*Todo{"todo_open": {ID: "todo_open", Title: "Ship PR", Origin: "lead-a", Phase: assistantwire.TaskPhaseWaiting, WaitState: &assistantwire.TaskWaitState{Reason: "review"}, UpdatedAt: now}, "todo_done": {ID: "todo_done", Title: "Old", Origin: "lead-a", DoneAt: &now, UpdatedAt: now}, "todo_other": {ID: "todo_other", Title: "Other", DirectionID: "lead-b", UpdatedAt: now}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_open": {ID: "todo_open", Title: "Ship PR", Origin: "lead-a", Phase: assistantwire.TaskPhaseWaiting, WaitState: &assistantwire.TaskWaitState{Reason: "review"}, UpdatedAt: now}, "todo_done": {ID: "todo_done", Title: "Old", Origin: "lead-a", DoneAt: &now, UpdatedAt: now}, "todo_other": {ID: "todo_other", Title: "Other", DirectionID: "lead-b", UpdatedAt: now}})
 	ptrs := s.segmentTodos(ctx, "lead-a", s.settings(ctx).MachineID, "")
 	rendered := logicalhistory.RenderHandoffJSON("en", mustJSON(mainHandoff{Summary: `<persona-context kind="compaction-recovery" title="Compaction recovery" checkpoint="cp-1">old</persona-context>` + strings.Repeat("多字节🚀", 4000), OpenTodos: ptrs}), "keep user text")
 	if prefix := strings.TrimSuffix(rendered, "keep user text"); len(ptrs) == 0 || len(ptrs) > segmentrotate.OpenTodosMaxBytes || !strings.Contains(ptrs, "todo_open") || !strings.Contains(ptrs, "blocker: review") || strings.Contains(ptrs, "todo_done") || strings.Contains(ptrs, "todo_other") || s.segmentTodos(ctx, "lead-empty", s.settings(ctx).MachineID, "") != "" || !utf8.ValidString(rendered) || !strings.HasSuffix(rendered, "\nkeep user text") || len(prefix) > segmentrotate.BlockMaxBytes || strings.Count(prefix, "<persona-context") != 1 || strings.Contains(prefix, "Compaction recovery") || !strings.Contains(prefix, "todo_open") {

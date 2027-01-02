@@ -131018,28 +131018,6 @@
       },
       "extractionState": "manual"
     },
-    "Let “%@” Start These by Itself": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Let “%1$@” start these by itself"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「%1$@」が次回からこの種類を自動で開始する"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "让「%1$@」以后自己开始这类任务"
-          }
-        }
-      }
-    },
     "Let's wrap this up: write the final summary and reply back to this Inbox item.": {
       "extractionState": "manual",
       "localizations": {
@@ -143906,6 +143884,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "近期没有进展"
+          }
+        }
+      }
+    },
+    "Highlight tap locations and swipe trails on screen for device recordings. [Developing Persona]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Highlight tap locations and swipe trails on screen for device recordings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在真机录屏时于屏幕上显示点击落点与滑动轨迹。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の画面収録時にタップ位置とスワイプの軌跡を表示します。"
+          }
+        }
+      }
+    },
+    "Show Touches [Developing Persona]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Touches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示触摸点"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タッチを表示"
           }
         }
       }
@@ -172476,28 +172498,6 @@
         }
       }
     },
-    "Only in this scheduled task's own runs, never after it read mail, Inbox or web pages. You can remove this on its page.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only in this scheduled task's own runs, never after it read mail, Inbox or web pages. You can remove this on its page."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この定期タスク自身の実行でのみ有効で、メール・受信箱・Web ページを読んだ回は自動で開始しません。タスクのページで取り消せます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只在这个定时任务自己的运行里生效；读过邮件、收件箱或网页的那次不会自动开始。可以在它的页面上取消。"
-          }
-        }
-      }
-    },
     "Only its file mode changed": {
       "localizations": {
         "en": {
@@ -196464,28 +196464,6 @@
         }
       }
     },
-    "Read-only [Start Grant]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read-only"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "読み取り専用"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只读"
-          }
-        }
-      }
-    },
     "Read-only connector tools a guest may use to answer. Tools that change anything are never offered.": {
       "extractionState": "manual",
       "localizations": {
@@ -202094,28 +202072,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "移出"
-          }
-        }
-      }
-    },
-    "Remove [Start Grant]": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Remove"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "削除"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "移除"
           }
         }
       }
@@ -232891,28 +232847,6 @@
         }
       }
     },
-    "Starts without asking": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Starts Without Asking"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "確認なしで開始"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无需确认即可开始"
-          }
-        }
-      }
-    },
     "Starts without ultracode. With it, every task runs as a multi-agent workflow, which uses a lot of quota": {
       "extractionState": "manual",
       "localizations": {
@@ -241884,28 +241818,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この定期タスクが出すこれらの種類のタスクは確認なしで開始します。ただし、その回でメール・受信箱・Web ページを読んだ場合は除きます。指示や実行場所を変更するとこの一覧はクリアされます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个定时任务派出的这几类任务会直接开始，不再等你确认；但那次运行读过邮件、收件箱或网页时除外。修改它的指令或运行位置会清空这个列表。"
-          }
-        }
-      }
     },
     "Tasks started from the main chat stay out of the Dynamic Island, notifications, and badges. Persona tells you in the main chat when they finish, need your answer, or fail. Only affects tasks started from now on.": {
       "localizations": {
@@ -258631,28 +258543,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "This Scheduled Task": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "this scheduled task"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この定期タスク"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这个定时任务"
-          }
-        }
-      }
     },
     "This Week": {
       "extractionState": "manual",
@@ -355519,6 +355409,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "プロフィールを開く"
+          }
+        }
+      }
+    },
+    "Read the group with /read": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read the group with /read"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/read でグループを読む"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在群聊中使用 /read 读取群消息"
+          }
+        }
+      }
+    },
+    "In a group the bot is in, your own \"@bot /read <task>\" reads the last 40 messages (or the range you name), with their images and files, as you, then does the task. The answer comes to your private chat with the bot first, with buttons to post it under your message in the group or not. Others' messages never trigger it": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In a group the bot is in, your own \"@bot /read <task>\" reads the last 40 messages (or the range you name), with their images and files, as you, then does the task. The answer comes to your private chat with the bot first, with buttons to post it under your message in the group or not. Others' messages never trigger it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボットがいるグループで、あなた自身が「@ボット /read タスク」と送ると、あなたとして直近 40 件（または指定した範囲）のメッセージと画像・添付ファイルを読んでからタスクを行います。回答はまずボットとの個別チャットに届き、グループのそのメッセージに返信するかをボタンで選べます。ほかの人のメッセージでは動きません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在机器人所在的群聊中，当你本人发送「@机器人 /read 任务」时，系统会先以你的身份读取最近 40 条消息（或你指定的范围）及其中包含的图片与附件，再执行任务。结果会先私聊发送给你，你可通过卡片上的按钮决定是否回复到群聊原消息下方。其他人的消息不会触发此功能"
           }
         }
       }

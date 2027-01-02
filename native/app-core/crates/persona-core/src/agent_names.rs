@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 
 use crate::projection_input::{Record, web_whitespace, word};
@@ -43,8 +45,8 @@ impl<'a> AgentKind<'a> {
     /// Web `agentName` without live descriptors. Only aliases, not arbitrary IDs, fold separators.
     pub fn parse(raw: &'a str) -> Self {
         let reported = raw.trim_matches(web_whitespace);
-        let lower = reported.to_lowercase();
-        match compact(&lower, web_whitespace).as_str() {
+        let lower = lowercase(reported);
+        match compact(&lower, web_whitespace).as_ref() {
             "claudecode" => Self::Claude,
             "codexcli" => Self::Codex,
             "geminicli" => Self::Gemini,
@@ -73,10 +75,25 @@ impl<'a> AgentKind<'a> {
     }
 }
 
-fn compact(id: &str, whitespace: fn(char) -> bool) -> String {
-    id.chars()
-        .filter(|&c| !whitespace(c) && !matches!(c, '.' | '-' | '_'))
-        .collect()
+// Most stored IDs are already lowercase and unseparated. Keep whole-string
+// Unicode casing and each reader's own whitespace rules for the other spellings.
+fn lowercase(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(raw.to_lowercase())
+    }
+}
+
+fn compact(id: &str, whitespace: impl Fn(char) -> bool) -> Cow<'_, str> {
+    let separator = |c| matches!(c, '.' | '-' | '_') || whitespace(c);
+    let Some(first) = id.find(separator) else {
+        return Cow::Borrowed(id);
+    };
+    let mut compact = String::with_capacity(id.len());
+    compact.push_str(&id[..first]);
+    compact.extend(id[first..].chars().filter(|&c| !separator(c)));
+    Cow::Owned(compact)
 }
 
 /// The two usage readers keep the original ID on fallback, including whitespace. Limit both
@@ -96,20 +113,20 @@ impl Reader {
         let kind = match self {
             Self::Session => AgentKind::parse(raw),
             _ if raw.is_empty() => return None,
-            Self::AndroidUsage => match raw.to_lowercase().as_str() {
+            Self::AndroidUsage => match lowercase(raw).as_ref() {
                 "trae-cli" | "trae_cli" => TraeCli,
                 // UsageCalendarData passes these two lower-case product names through verbatim.
                 "opencode" | "pi" => return Some(raw),
                 id => AgentKind::known(id, raw),
             },
             Self::AppleUsage => {
-                let lower = raw.to_lowercase();
+                let lower = lowercase(raw);
                 let product = lower.split('·').find(|part| !part.is_empty()).unwrap_or(&lower);
                 match compact(
                     product.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}'),
                     char::is_whitespace,
                 )
-                .as_str()
+                .as_ref()
                 {
                     "claudecode" => Claude,
                     "codexcli" | "openai" => Codex,
@@ -144,25 +161,31 @@ pub fn session_name<'a>(kind: &'a str, label: Option<&'a str>, display_name: Opt
 }
 
 #[derive(Deserialize)]
+#[serde(transparent)]
+struct Kind<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Request {
+enum Request<'a> {
     Single {
         #[serde(default, deserialize_with = "word")]
         reader: Reader,
-        kind: String,
+        #[serde(borrow)]
+        kind: Cow<'a, str>,
         label: Option<String>,
         display_name: Option<String>,
     },
     Batch {
         #[serde(default, deserialize_with = "word")]
         reader: Reader,
-        kinds: Vec<String>,
+        #[serde(borrow)]
+        kinds: Vec<Kind<'a>>,
     },
 }
 
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "agent_names: invalid input";
-    let request: Record<Request> = serde_json::from_str(json).map_err(|_| INVALID)?;
+    let request: Record<Request<'_>> = serde_json::from_str(json).map_err(|_| INVALID)?;
     match &*request {
         Request::Single {
             reader: Reader::Session,
@@ -177,7 +200,10 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
             display_name: None,
         } => serde_json::to_string(&reader.name(kind)),
         Request::Single { .. } => return Err(INVALID),
-        Request::Batch { reader, kinds } => serde_json::to_string(&reader.names(kinds)),
+        Request::Batch { reader, kinds } => {
+            let names: Vec<_> = kinds.iter().map(|k| reader.name(&k.0)).collect();
+            serde_json::to_string(&names)
+        }
     }
     .map_err(|_| "agent_names: invalid result")
 }

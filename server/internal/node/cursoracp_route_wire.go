@@ -234,11 +234,12 @@ func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeown
 	return err
 }
 
-func (n *Node) cursorBridgeHost() cursor.AssistantBridgeHost {
+func (n *Node) cursorBridgeBindings() *cursor.AssistantBridgeBindings {
 	if n == nil {
 		return nil
 	}
-	return nodeCursorBridgeHost{n: n}
+	h := nodeCursorBridgeHost{n: n}
+	return cursor.NewAssistantBridgeBindings(h, h, h, cursorInboxPolicy{})
 }
 
 type nodeCursorBridgeHost struct{ n *Node }
@@ -331,7 +332,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		return "", err
 	}
-	n.assistantRuntimeSkillsForSend(cwd)
+	nodeassistant.AssistantRuntimeSkillsForSend(runtimeSkillDeps{n}, cwd)
 	eff, model := cmp.Or(effort, execution.Effort), strings.TrimSpace(execution.Model)
 	if strings.EqualFold(model, "default") {
 		model = ""

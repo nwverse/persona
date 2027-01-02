@@ -2,6 +2,15 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## An edit label is not a rewind decision (#52822)
+
+A busy conversation can still show Edit, and a message with images on an older node can show Edit as new
+while allowing a conversation rewind. Check both decisions independently. Only a peer advertising any-point
+rewind can offer a stop, and only owner text goes back into the composer.
+
+Older branch payloads can omit the anchor already present in the active version group. An empty anchor is
+explicit: it precedes the first message. Missing or invalid time hints must not hide explicitly anchored cards.
+
 ## A tool name must be a string (#52259)
 
 Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
@@ -49,6 +58,11 @@ passed because its mock hub always sent a verdict. A mock must leave out what th
 When comparing a settled round across readers (#52221), check the hub's lock separately from its display mark.
 An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
 items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
+
+A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
+scheduler segments that raw `ItemSource` does not. Check `FormalReplies` on the original items, not a copy with
+an inferred source: the latter would hide a difference between the readers. An unpaired owner action can also
+invalidate a later silent finish. Put a generation error after that receipt to check the mark as well as the lock.
 
 ## Inline HTML is not one Markdown node (#9420)
 

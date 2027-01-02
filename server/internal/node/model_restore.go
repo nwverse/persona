@@ -84,9 +84,11 @@ func (n *Node) stopIdleAssistant(id string, p *nodeassistant.Process) bool {
 		n.mu.Unlock()
 		return false
 	}
-	n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
+	taken, _ := n.seat().TakeUnlessTurning(id, p)
 	n.mu.Unlock()
+	if taken == nil {
+		return false
+	}
 	p.Stop()
 	return true
 }
@@ -97,7 +99,7 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	if id == "" || !validID(id) {
 		return nil, sessionexec.Refusal(modelswitch.RestoreGone, "找不到这个会话的记录", nil)
 	}
-	if n.runtimeAssistant(id) || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if n.runtimeAssistant(id) || n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return nil, sessionexec.Refusal(modelswitch.RestoreUnsupported, "只有 Persona 里的 Claude Code 对话能这样回到配置的模型", nil)
 	}
 	path := n.TranscriptPath(id)

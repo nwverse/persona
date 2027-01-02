@@ -216,7 +216,7 @@ func TestAgyExitedBackgroundLiveness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			(&RuntimeHost{reg: n.runtimes}).event(h, "runtime.sessions", push)
+			newNodeTestRuntime(n, "").event(h, "runtime.sessions", push)
 			if c.inFlight {
 				finish := n.runtimes.AgyWorkBegin(h, "session.send", sid)
 				defer finish(nil, false)

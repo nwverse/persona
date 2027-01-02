@@ -6,7 +6,6 @@
 github.com/nwverse/persona/sdk/go/wire
 internal/assistantwire
 internal/capabilitywire
-internal/connectorwire
 internal/conversationlog/logread
 internal/conversationlog/logwire
 internal/db/settingmap
@@ -21,12 +20,9 @@ internal/lazyre
 internal/mailwire
 internal/meetingwire
 internal/modapi
-internal/nodegraphwire
 internal/proto
 internal/repositorywire
-internal/rpc
 internal/telemetry
 internal/textfmt
 internal/transcript
-internal/usagemeter
 internal/wireids

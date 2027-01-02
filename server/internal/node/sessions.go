@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
@@ -312,7 +314,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// inside the 30-minute TTL (a resend wrote a fresh JSONL and the process exited), that real row wins with its
 	// status, last reply and revision; inserting the idle snapshot first would mark the id seen and shadow the real
 	// offline record's state, reply and version (#24951).
-	for _, s := range n.assistantState.settledCompactions.Rows(now) {
+	for _, s := range n.processes.SettledCompactions().Rows(now) {
 		if seen[s.SessionID] {
 			continue
 		}
@@ -607,7 +609,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
 	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
-		classifyTaskTurnFailure(s)
+		nodeassistant.ClassifyTaskTurnFailure(s)
 	}
 	s.SetPendingChanges(n.switching().Waits(s, st, hasState))
 	if s.Launcher == "" {
@@ -646,7 +648,7 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (record.View, 
 		s.SetCreationID(cmp.Or(st.TodoCreationID(), record.LegacyTodoCreationID(st.CreationID())))
 		s.OffLauncher = n.offLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
 		if st.TaskExecution() {
-			classifyTaskTurnFailure(s)
+			nodeassistant.ClassifyTaskTurnFailure(s)
 		}
 		if managesModel {
 			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
@@ -920,8 +922,8 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 		s.Model = n.codexPool.ModelNow(id, c, thread, s.Model)
 		s.Capabilities.Model = proto.Bool(true)
 	}
-	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout) // joined on its app-server: its effort (codex_effort.go)
-	n.codexTerminalRow(id, s, rollout)                   // on the terminal route: typed /model (codex_terminal_modes.go)
+	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout)          // joined on its app-server: its effort (codex_effort.go)
+	n.terminalModes().TerminalRow(id, s, rollout.terminalFacts()) // on the terminal route: typed /model (codex_terminal_modes.go)
 	n.codexPool.SpeedRow(s)
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier

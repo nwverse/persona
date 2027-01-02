@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -242,7 +242,7 @@ type annualReviewMemStore struct {
 	*usageMemStore
 	mu   sync.Mutex
 	rows []annualReviewRow
-	dirs []db.UsageDirRow
+	dirs []usagestore.UsageDirRow
 }
 
 type annualReviewRow struct {
@@ -259,7 +259,7 @@ func (s *annualReviewMemStore) RollupUsageHours(context.Context, time.Time) (int
 	return 0, nil
 }
 
-func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(bounds) < 2 {
@@ -269,19 +269,19 @@ func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time,
 		span           int
 		machine, agent string
 	}
-	sums := map[key]*db.UsageSpan{}
+	sums := map[key]*usagestore.UsageSpan{}
 	for _, r := range s.rows {
 		for i := 0; i+1 < len(bounds); i++ {
 			if !r.at.Before(bounds[i]) && r.at.Before(bounds[i+1]) {
 				k := key{span: i}
-				if by == db.UsageByMachine {
+				if by == usagestore.UsageByMachine {
 					k.machine = r.machine
-				} else if by == db.UsageByAgent {
+				} else if by == usagestore.UsageByAgent {
 					k.agent = r.agent
 				}
 				sp := sums[k]
 				if sp == nil {
-					sp = &db.UsageSpan{Span: i, Machine: k.machine, Agent: k.agent}
+					sp = &usagestore.UsageSpan{Span: i, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 					sums[k] = sp
 				}
 				sp.Input += r.tokens.Input
@@ -293,22 +293,22 @@ func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time,
 			}
 		}
 	}
-	out := make([]db.UsageSpan, 0, len(sums))
+	out := make([]usagestore.UsageSpan, 0, len(sums))
 	for _, sp := range sums {
 		out = append(out, *sp)
 	}
 	return out, nil
 }
 
-func (s *annualReviewMemStore) UsageDirs(context.Context) ([]db.UsageDirRow, error) {
+func (s *annualReviewMemStore) UsageDirs(context.Context) ([]usagestore.UsageDirRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]db.UsageDirRow, len(s.dirs))
+	out := make([]usagestore.UsageDirRow, len(s.dirs))
 	copy(out, s.dirs)
 	return out, nil
 }
 
-func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, error) {
+func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(bounds) < 2 {
@@ -325,7 +325,7 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 		span                                 int
 		machine, dir, agent, model, launcher string
 	}
-	sums := map[key]*db.UsageDirSpan{}
+	sums := map[key]*usagestore.UsageDirSpan{}
 	for _, r := range s.rows {
 		if keep != nil && !keep[r.dir] {
 			continue
@@ -338,8 +338,8 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 				}
 				sp := sums[k]
 				if sp == nil {
-					sp = &db.UsageDirSpan{
-						Span: i, Machine: r.machine, Dir: r.dir,
+					sp = &usagestore.UsageDirSpan{
+						Span: i, Machine: wireids.MachineID(r.machine), Dir: r.dir,
 						Agent: k.agent, Model: k.model, Launcher: k.launcher,
 					}
 					sums[k] = sp
@@ -353,7 +353,7 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 			}
 		}
 	}
-	out := make([]db.UsageDirSpan, 0, len(sums))
+	out := make([]usagestore.UsageDirSpan, 0, len(sums))
 	for _, sp := range sums {
 		out = append(out, *sp)
 	}
@@ -367,7 +367,7 @@ func TestAnnualReviewAggregationAndConservation(t *testing.T) {
 	loc := time.FixedZone("UTC+8", 8*3600)
 	st := &annualReviewMemStore{
 		usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)},
-		dirs: []db.UsageDirRow{
+		dirs: []usagestore.UsageDirRow{
 			{Machine: "m1", UsageDir: proto.UsageDir{Dir: "~/code/alpha", Project: "git:github.com/acme/alpha", Name: "acme/alpha", Host: "github.com"}},
 			{Machine: "m2", UsageDir: proto.UsageDir{Dir: "~/src/alpha-wt", Project: "git:github.com/acme/alpha", Name: "Acme/Alpha", Host: "github.com", Worktree: true}},
 			{Machine: "m1", UsageDir: proto.UsageDir{Dir: "~/code/p2", Project: "folder:p2", Name: "p2"}},

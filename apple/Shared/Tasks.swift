@@ -412,11 +412,6 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     /// The scheduled task whose own run planned this (#8045), with its name as the hub gives it ("" when none), when the
     /// card can offer to let it start this kind by itself: a task in it changes files (read-only ones start without
     /// asking anyway, as Start These Directly has nothing to remember for them). Nil for every other plan.
-    var grantableSchedule: (id: String, title: String)? {
-        guard let task = tasks.first(where: { $0.schedule != nil }), let id = task.schedule,
-              tasks.contains(where: { !$0.isReadOnly }) else { return nil }
-        return (id, task.scheduleTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-    }
 }
 
 nonisolated extension TaskPlan {
@@ -2459,17 +2454,15 @@ nonisolated extension APIClient {
     }
 
     /// Starts an open plan (or resumes deferred tasks); `edits` replace the fields the user changed (by index),
-    /// `remember` lets this kind start without asking next time. `scheduleGrant` (#8045) lets the scheduled task whose
-    /// run planned it start this kind by itself from now on: sent only when set, so a hub before it never sees the key.
-    /// When `permissions` is provided, posts to `/permission-start` with the reviewed snapshot.
-    func startPlan(_ id: String, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
+    /// `remember` lets this kind start without asking next time. When `permissions` is provided, posts to
+    /// `/permission-start` with the reviewed snapshot.
+    func startPlan(_ id: String, edits: [PlanTask]? = nil, remember: Bool = false,
                    permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false,
                    confirmUnverified: [Int] = [], skipIndices: [Int] = [],
                    allowOverlapIndices: [Int] = []) async throws -> TaskPlan {
         struct Body: Encodable {
             var tasks: [PlanTask]?
             var remember: Bool
-            var scheduleGrant: Bool?
             var permissions: [TaskPermissionPreview]?
             var startReadyOnly: Bool?
             var skipIndices: [Int]?
@@ -2478,14 +2471,13 @@ nonisolated extension APIClient {
             var confirmUnverified: [Int]?
             enum CodingKeys: String, CodingKey {
                 case tasks, remember, permissions
-                case scheduleGrant = "schedule_grant"
                 case startReadyOnly = "start_ready_only"
                 case confirmUnverified = "confirm_unverified"
                 case skipIndices = "skip_indices"
                 case allowOverlapIndices = "allow_overlap_indices"
             }
         }
-        let body = Body(tasks: edits, remember: remember, scheduleGrant: scheduleGrant ? true : nil,
+        let body = Body(tasks: edits, remember: remember,
                         permissions: permissions, startReadyOnly: startReadyOnly ? true : nil,
                         skipIndices: skipIndices.isEmpty ? nil : skipIndices,
                         allowOverlapIndices: allowOverlapIndices.isEmpty ? nil : allowOverlapIndices,

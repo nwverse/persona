@@ -56,6 +56,17 @@ RECORDS = [
     "function coreProjectForward(input: string): string",
     "function coreProjectTimeRule(input: string): string",
     "function coreProjectInputClip(input: string): string",
+    "function coreProjectRewindEdit(input: string): string",
+    "function coreProjectGraphLayout(input: string): string",
+    "function coreProjectMinutesWait(input: string): string",
+    "function coreProjectPromptCache(input: string): string",
+    "function coreProjectSessionInfo(input: string): string",
+    "function coreProjectProviderImportLink(input: string): string",
+    "function coreProjectInboxSources(input: string): string",
+    "function coreProjectTodoCounts(input: string): string",
+    "function coreProjectPrefScope(input: string): string",
+    "function coreProjectFileTypesExt(input: string): string",
+    "function coreProjectFileTypes(head: Uint8Array): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",
@@ -66,6 +77,8 @@ RECORDS = [
     "function coreProjectTaskIndex(input: string): string",
     "function coreProjectTurns(input: string): string",
     "function coreProjectMarkdown(input: string): string",
+    "function coreProjectAgentBots(input: string): string",
+    "function coreProjectAttention(input: string): string",
 ]
 
 
@@ -82,7 +95,8 @@ class OhosNapiDefinitionsTests(unittest.TestCase):
         for index, old in [(0, "config: Uint8Array"), (1, "arg: Uint8Array"), (2, "action: Uint8Array"),
                            (3, "): Uint8Array"), (6, "): Uint8Array"), (7, "command: Uint8Array"),
                            (7, "): Uint8Array"), (8, "): Uint8Array"),
-                           (next(i for i, d in enumerate(RECORDS) if "coreProjectLookColors" in d), "rgba: Uint8Array")]:
+                           (next(i for i, d in enumerate(RECORDS) if "coreProjectLookColors" in d), "rgba: Uint8Array"),
+                           (next(i for i, d in enumerate(RECORDS) if "coreProjectFileTypes(" in d), "head: Uint8Array")]:
             with self.subTest(definition=index, boundary=old):
                 changed = records()
                 changed[index]["def"] = changed[index]["def"].replace(old, old.replace("Uint8Array", "Buffer"))

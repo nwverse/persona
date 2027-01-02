@@ -5,14 +5,18 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func mergedRunArgs(key, text string) json.RawMessage {
@@ -136,7 +140,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 
 // Test 2: Scheduled run turn merged with automated non-user messages (conversation_send, supervision,
 // or scheduled prompt queued into an automated turn) still stages/commits state and ends quietly,
-// while human user input still blocks quiet and roundTurn stays strict for StartGrant.
+// while human user input still blocks quiet and roundTurn stays strict for scheduled provenance.
 func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 	relayed := func(id, text string, queued bool, ts time.Time) proto.Item {
 		return proto.Item{
@@ -203,9 +207,9 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 					TS: now,
 				}
 				items := tc.build(pItem, now)
-				// Strict roundTurn (StartGrant) must still refuse every merged-message turn.
+				// Strict roundTurn must still refuse every merged-message turn.
 				if schedule.RoundTurn(items, now, task.Label()) {
-					t.Fatal("roundTurn (StartGrant) must reject turns with merged messages")
+					t.Fatal("roundTurn must reject turns with merged messages")
 				}
 				node.setItems(items...)
 				node.setSessions("server", proto.Session{
@@ -606,5 +610,519 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// Moved from the root schedule_*_test.go files: root Service wiring (task-plan tool, HTTP start and the cardbook queue) that stays in the assistant root.
+
+func seedLiveSnapshotForStart(t *testing.T, s *Service) {
+	t.Helper()
+	s.live.cache.Publish(&prompts.Snapshot{
+		Now:              time.Now(),
+		Language:         "zh-Hans",
+		Chats:            &prompts.SnapshotChats{Other: []prompts.SnapshotChat{{Name: "CHAT_MARKER_51797"}}},
+		FollowingEnabled: true,
+		Following:        []prompts.SnapshotFollowing{{Title: "INBOX_MARKER_51797"}},
+	}, nil, true, time.Millisecond, time.Now())
+}
+
+const cleanStartChatMarker, cleanStartInboxMarker = "CHAT_MARKER_51797", "INBOX_MARKER_51797"
+
+func TestCleanRoundContextDuringSessionStart(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		name := "ordinary"
+		if fresh {
+			name = "fresh_each_run"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := newGrantFixture(t)
+			task := depsTask()
+			if fresh {
+				task.FreshEachRun = true
+			}
+			setTasks(g.s, task)
+			seedLiveSnapshotForStart(t, g.s)
+			var duringStart ContextResult
+			var requestedID string
+			hook := func(ctx context.Context, p DeviceCall) error {
+				var args map[string]any
+				if err := json.Unmarshal(p.Params, &args); err != nil {
+					return err
+				}
+				id, _ := args["new_session_id"].(string)
+				if id == "" {
+					id, _ = args["session_id"].(string)
+				}
+				if id == "" {
+					return nil
+				}
+				requestedID = id
+				duringStart = g.s.Context(context.Background(), ContextParams{MachineID: p.Device, SessionID: id})
+				if !g.s.schedule().OwnerRunCleanConversation(context.Background(), p.Device, id) {
+					t.Errorf("the pre-start round must be recognized as a clean owner round")
+				}
+				return nil
+			}
+			for _, method := range []string{DeviceSessionStart, DeviceAssistantPrepare, DeviceAssistantSend} {
+				g.f.beforeNodeCall(method, hook)
+			}
+			g.f.startReply = func(a map[string]any, sess *proto.Session) *proto.StartInstead {
+				if id, _ := a["new_session_id"].(string); id != "" {
+					sess.SessionID = id
+				}
+				return nil
+			}
+			_, session := g.round("deps", nil)
+			if session == "" || session != requestedID {
+				t.Fatalf("session=%q requested=%q", session, requestedID)
+			}
+			if strings.Contains(duringStart.Text, cleanStartChatMarker) {
+				t.Fatalf("the first-turn context carried chat content during session.start:\n%s", duringStart.Text)
+			}
+			if strings.Contains(duringStart.Text, cleanStartInboxMarker) {
+				t.Fatalf("the first-turn context carried inbox content during session.start:\n%s", duringStart.Text)
+			}
+		})
+	}
+}
+func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	text := g.s.Context(context.Background(), ContextParams{MachineID: machine, SessionID: session}).Text
+	if strings.Contains(text, "现在：") {
+		t.Fatalf("eligible scheduled round carried the live snapshot:\n%s", text)
+	}
+	if !g.s.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
+		t.Fatal("the persisted run conversation should be clean")
+	}
+	restarted := newServiceOn(t, g.f, g.s.store())
+	if !restarted.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
+		t.Fatal("clean decision must survive restart from persisted task state")
+	}
+	restartedText := restarted.Context(context.Background(), ContextParams{MachineID: machine, SessionID: session}).Text
+	if strings.Contains(restartedText, "现在：") {
+		t.Fatalf("restarted eligible round carried the live snapshot:\n%s", restartedText)
+	}
+	task := depsTask()
+	task.ID = "facts"
+	task.Facts = true
+	g2 := newGrantFixture(t, task)
+	m2, s2 := g2.round("facts", nil)
+	other := g2.s.Context(context.Background(), ContextParams{MachineID: m2, SessionID: s2}).Text
+	if !strings.Contains(other, "现在：") {
+		t.Fatalf("an ineligible task must keep the live snapshot:\n%s", other)
+	}
+}
+
+func TestEditorSaveAttestsDefinitionAndNextRoundAutoStarts(t *testing.T) {
+	g := newGrantFixture(t)
+	stored, _ := taskByID(g.s, "deps")
+	stored.OwnerConfigTrust = nil
+	setTasks(g.s, stored)
+	body := `{"title":"Dependency update","prompt":"Update the app's dependencies and open a PR","repeat":"daily","time":"09:00","enabled":true}`
+	rec := ownerScheduleRequest(g.s, "PUT", "tasks/deps", body)
+	if rec.Code != 200 {
+		t.Fatalf("unchanged editor save: %d %s", rec.Code, rec.Body.String())
+	}
+	saved, _ := taskByID(g.s, "deps")
+	if !saved.HasOwnerTrust() || saved.OwnerTrustFingerprint() != schedule.OwnerConfigFingerprint(saved) {
+		t.Fatalf("the unchanged full form must attest: %+v", saved)
+	}
+	machine, session := g.round("deps", nil)
+	if _, out := g.plan(machine, session, "/wt/app/deps"); !strings.Contains(out, "without asking") {
+		t.Fatalf("the next round after an unchanged editor save waited for Start: %s", out)
+	}
+}
+
+func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
+	n := newFakeHub().withMachine()
+	h := newStorelessService(t, n)
+	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	ix := proto.Interaction{ID: "ix_perm", MachineID: "server", SessionID: old, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	q := n.withQueue(ix)
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions("server", proto.Session{
+		SessionID: old, Status: proto.StatusWorking, State: proto.StateNeedsYou,
+		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
+	})
+	second, err := runNow(t, h, "p")
+	if err != nil {
+		t.Fatalf("second run should start a new conversation: %v", err)
+	}
+	if second.SessionID == "" || second.SessionID == old {
+		t.Fatalf("the run must leave the blocked conversation: %+v", second)
+	}
+	if sent := n.lastSend(t); sent["session_id"] != nil && sent["session_id"] != "" {
+		t.Fatalf("the new conversation send must not target the old session: %v", sent["session_id"])
+	}
+	if task, _ := taskByID(h, "p"); task.RunSessionID != second.SessionID {
+		t.Fatalf("the task adopts the new conversation: %+v", task)
+	}
+	if !h.fleet.cards.Has("ix_perm") {
+		t.Fatal("the old permission card was removed")
+	}
+	if len(q.answered) != 0 {
+		t.Fatalf("the scheduler must not answer the card: %+v", q.answered)
+	}
+	notices := permissionRerunNotices(n)
+	if len(notices) != 1 {
+		t.Fatalf("exactly one rerun notice, got %d: %+v", len(notices), notices)
+	}
+	if !strings.Contains(notices[0].Title, "新对话") || !strings.Contains(notices[0].SessionID, old) {
+		t.Fatalf("notice names the new run but links the old card: %+v", notices[0])
+	}
+	if !strings.Contains(notices[0].Body, "新对话") {
+		t.Fatalf("body should explain the new conversation: %q", notices[0].Body)
+	}
+	third, err := runNow(t, h, "p")
+	if err != nil {
+		t.Fatalf("third run: %v", err)
+	}
+	if third.SessionID != second.SessionID {
+		t.Fatalf("the following run continues the new conversation: %+v", third)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("the same wait is notified once, got %d", len(got))
+	}
+	if !h.fleet.cards.Has("ix_perm") || len(q.answered) != 0 {
+		t.Fatal("the old card stays unanswered after the next run")
+	}
+}
+
+func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
+	n := newFakeHub().withMachine()
+	h := newStorelessService(t, n)
+	task := withOwnerTrust(schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(h, task)
+	seedLiveSnapshotForStart(t, h)
+	type seen struct {
+		text  string
+		clean bool
+	}
+	contextBySession := map[string]seen{}
+	hook := func(ctx context.Context, p DeviceCall) error {
+		var args map[string]any
+		if err := json.Unmarshal(p.Params, &args); err != nil {
+			return err
+		}
+		id, _ := args["session_id"].(string)
+		if id == "" {
+			id, _ = args["new_session_id"].(string)
+		}
+		if id == "" {
+			return nil
+		}
+		res := h.Context(context.Background(), ContextParams{MachineID: p.Device, SessionID: id})
+		contextBySession[id] = seen{text: res.Text, clean: h.schedule().OwnerRunCleanConversation(context.Background(), p.Device, id)}
+		return nil
+	}
+	n.beforeNodeCall(DeviceAssistantPrepare, hook)
+	n.beforeNodeCall(DeviceAssistantSend, hook)
+	n.beforeNodeCall(DeviceSessionStart, hook)
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	ix := proto.Interaction{ID: "ix_perm", MachineID: "server", SessionID: old, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	n.withQueue(ix)
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusWorking, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == "" || second.SessionID == old {
+		t.Fatalf("switch run: %+v err=%v", second, err)
+	}
+	got, ok := contextBySession[second.SessionID]
+	if !ok {
+		t.Fatalf("no first-turn context was captured during the switched start %q; sessions=%+v", second.SessionID, contextBySession)
+	}
+	if !got.clean {
+		t.Fatal("the switched conversation's pre-start round must be recognized as clean")
+	}
+	if strings.Contains(got.text, cleanStartChatMarker) || strings.Contains(got.text, cleanStartInboxMarker) {
+		t.Fatalf("the switched first-turn context carried chat/inbox content:\n%s", got.text)
+	}
+}
+func TestPermissionWaitRerunSurvivesRestart(t *testing.T) {
+	n := newFakeHub().withMachine()
+	st := &memStore{}
+	h := newServiceOn(t, n, st)
+	sc := setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	if err := h.schedule().SaveLocked(sc, sc.Tasks); err != nil {
+		t.Fatal(err)
+	}
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	ix := proto.Interaction{ID: "ix_perm", MachineID: "server", SessionID: old, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	q := n.withQueue(ix)
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions("server", proto.Session{
+		SessionID: old, Status: proto.StatusWorking, State: proto.StateNeedsYou,
+		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
+	})
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == old || second.SessionID == "" {
+		t.Fatalf("rerun in a new conversation: %+v err=%v", second, err)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("one notice before restart, got %d", len(got))
+	}
+	h.Close()
+	h2 := newServiceOn(t, n, st)
+	pendCard(h2, cardbooktest.Card{Ix: ix})
+	n.setSessions("server", proto.Session{
+		SessionID: old, Status: proto.StatusWorking, State: proto.StateNeedsYou,
+		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
+	})
+	third, err := runNow(t, h2, "p")
+	if err != nil {
+		t.Fatalf("run after restart: %v", err)
+	}
+	if third.SessionID != second.SessionID {
+		t.Fatalf("restarted task keeps its new conversation: got %q want %q", third.SessionID, second.SessionID)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("the wait is not notified again after restart, got %d", len(got))
+	}
+	if len(q.answered) != 0 {
+		t.Fatalf("no card answer after restart: %+v", q.answered)
+	}
+}
+func permissionRerunNotices(n *fakeHub) []Notification {
+	var out []Notification
+	for _, p := range n.pushed() {
+		if strings.Contains(p.Title, "新对话") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+func blockPermissionCard(t *testing.T, n *fakeHub, h *Service, machine, session, id string) {
+	t.Helper()
+	ix := proto.Interaction{ID: id, MachineID: machine, SessionID: session, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions(machine, proto.Session{
+		SessionID: session, Status: proto.StatusWorking, State: proto.StateNeedsYou,
+		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
+	})
+}
+func TestPermissionCardSwitchBoundSkipsThirdChat(t *testing.T) {
+	n := newFakeHub().withMachine()
+	h := newStorelessService(t, n)
+	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	blockPermissionCard(t, n, h, "server", old, "ix_old")
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == "" || second.SessionID == old {
+		t.Fatalf("first card rerun should open a new conversation: %+v err=%v", second, err)
+	}
+	switched := second.SessionID
+	blockPermissionCard(t, n, h, "server", switched, "ix_new")
+	third, err := runNow(t, h, "p")
+	if err == nil || third.SessionID != "" {
+		t.Fatalf("the bounded occurrence should be a busy skip, got session=%q err=%v", third.SessionID, err)
+	}
+	task, _ := taskByID(h, "p")
+	if task.RunSessionID != switched {
+		t.Fatalf("the task stays on the switched conversation: %q want %q", task.RunSessionID, switched)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("no second switch reminder: %d", len(got))
+	}
+	for _, p := range n.pushed() {
+		if strings.Contains(p.Title, "这次没跑") {
+			t.Fatalf("the bounded skip must not send the waiting notice: %+v", p)
+		}
+	}
+	run := newestRun(t, h, "p", switched)
+	if run.Status != schedule.RunSkipped || run.ConversationReason != "permission_wait_second_card" {
+		t.Fatalf("the bounded occurrence should be recorded skipped: %+v", run)
+	}
+}
+func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
+	n := newFakeHub().withMachine()
+	st := &memStore{}
+	h := newServiceOn(t, n, st)
+	sc := setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	if err := h.schedule().SaveLocked(sc, sc.Tasks); err != nil {
+		t.Fatal(err)
+	}
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	blockPermissionCard(t, n, h, "server", old, "ix_old")
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == old {
+		t.Fatalf("first rerun: %+v err=%v", second, err)
+	}
+	switched := second.SessionID
+	blockPermissionCard(t, n, h, "server", switched, "ix_new")
+	h.Close()
+	h2 := newServiceOn(t, n, st)
+	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_old", MachineID: "server", SessionID: old, Kind: proto.IxPermission, CreatedAt: time.Now()}})
+	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_new", MachineID: "server", SessionID: switched, Kind: proto.IxPermission, CreatedAt: time.Now()}})
+	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusWorking, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+	n.setSessions("server", proto.Session{SessionID: switched, Status: proto.StatusWorking, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+	third, err := runNow(t, h2, "p")
+	if err == nil || third.SessionID != "" {
+		t.Fatalf("restart bounded skip expected, got session=%q err=%v", third.SessionID, err)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("the switch notice is not repeated after restart: %d", len(got))
+	}
+}
+
+func toolResult() proto.Item {
+	return proto.Item{Role: "user", Kind: proto.KindToolResult, Text: "ok"}
+}
+func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
+	t.Run("not a round the hub started", func(t *testing.T) {
+		g := newGrantFixture(t)
+		machine, session := g.round("deps", nil)
+		g.s.schedule().EndRound(machine, session, "deps") // its turn ended; the owner then writes in the same conversation
+		g.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: "also bump the linter", ClientMsgID: "m-1", TS: time.Now()}})
+		if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {
+			t.Fatalf("an owner's turn used the schedule's trust: %s", out)
+		}
+	})
+	t.Run("an old prompt in the turn", func(t *testing.T) {
+		g := newGrantFixture(t)
+		machine, session := g.round("deps", nil)
+		g.mu.Lock()
+		g.items[0].TS = time.Now().Add(-3 * time.Hour) // a prompt from before this round
+		g.mu.Unlock()
+		if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {
+			t.Fatalf("a turn older than the round used the schedule's trust: %s", out)
+		}
+	})
+	t.Run("a verified round trusts its source, not the user_requested field", func(t *testing.T) {
+		g := newGrantFixture(t) // start_requested_tasks on (its default)
+		machine, session := g.round("deps", nil)
+		if _, out := g.plan(machine, session, "/wt/other/x", map[string]any{"user_requested": true}); !strings.Contains(out, "without asking") {
+			t.Fatalf("the verified owner schedule round should start: %s", out)
+		}
+		g.s.schedule().EndRound(machine, session, "deps") // as after a hub restart: the conversation still says whose turn it is
+		if _, out := g.plan(machine, session, "/wt/other/y", map[string]any{"user_requested": true}); !waitsForStart(out) {
+			t.Fatalf("an ended round's unverified user_requested started a writable task: %s", out)
+		}
+	})
+	t.Run("the retry of a failed round is still the owner schedule's own turn", func(t *testing.T) {
+		g := newGrantFixture(t)
+		machine, session := g.roundAs("deps", true, nil)
+		if _, out := g.plan(machine, session, "/wt/app/x"); !strings.Contains(out, "without asking") {
+			t.Fatalf("the schedule's own retry should start: %s", out)
+		}
+	})
+}
+func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
+	for _, step := range []string{"irreversible", "outward", "money"} {
+		t.Run(step, func(t *testing.T) {
+			g := newGrantFixture(t)
+			machine, session := g.round("deps", nil)
+			id, out := g.plan(machine, session, "/wt/app/deps-1", map[string]any{
+				"owner_step": step,
+				"title":      "Do the sensitive cleanup",
+				"prompt":     "Remove cache-a and cache-b and publish the result.",
+			})
+			if !waitsForStart(out) || id == "" {
+				t.Fatalf("the %s step did not wait for Start: %s", step, out)
+			}
+			if startCount(g.f) != 0 {
+				t.Fatalf("a %s step started before the owner's Start", step)
+			}
+			task, _ := taskByID(g.s, "deps")
+			if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() == "" {
+				t.Fatal("the owner fingerprint was lost from the schedule")
+			}
+			w := httptest.NewRecorder()
+			g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+id+"/start",
+				strings.NewReader(`{"remember":true}`)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("Start failed: %d %s", w.Code, w.Body.String())
+			}
+			waitFor(t, "the approved step's agent", func() bool { return startCount(g.f) == 1 })
+			again, _ := taskByID(g.s, "deps")
+			if !again.HasOwnerTrust() || again.OwnerTrustFingerprint() != task.OwnerTrustFingerprint() {
+				t.Fatalf("the Start changed the owner fingerprint: before=%q after=%q", task.OwnerTrustFingerprint(), again.OwnerTrustFingerprint())
+			}
+		})
+	}
+}
+
+func TestRoundInRepoScopeIsCoveredByPreviousRound(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
+	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	firstID := onlyTodo(g.s).ID
+	g.s.schedule().EndRound(machine, session, "deps")
+	if _, ok, err := g.s.schedule().ForgetConversation(context.Background(), "deps"); err != nil || !ok {
+		t.Fatalf("forget the conversation: ok=%v err=%v", ok, err)
+	}
+	machine, session2 := g.round("deps", nil)
+	if session2 == session {
+		t.Fatalf("the next round reused the first conversation")
+	}
+	out2, err := roundTaskPlan(g, machine, session2, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatalf("a confirmed same-scope duplicate is auto-covered, not refused: %v", err)
+	}
+	planID := planIDPattern.FindString(out2)
+	waitFor(t, "the covered round's plan to settle", func() bool {
+		p, perr := g.s.loadPlan(context.Background(), planID)
+		return perr == nil && p.State == planDismissed
+	})
+	p, err := g.s.loadPlan(context.Background(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Tasks) != 1 || !p.Tasks[0].Skipped || p.Tasks[0].CoveredBy == nil || p.Tasks[0].CoveredBy.TodoID != wireids.TodoID(firstID) {
+		t.Fatalf("second round plan = %+v, want dismissed task covered by %s", p.Tasks, firstID)
+	}
+	if starts := startCount(g.f); starts != 1 {
+		t.Fatalf("covered round started %d agents, want only the first", starts)
+	}
+	if first := newestRun(t, g.s, "deps", session); first.Status != schedule.RunOK {
+		t.Fatalf("the previous round's run = %+v, want it left ok", first)
+	}
+	if run := newestRun(t, g.s, "deps", session2); run.Status != schedule.RunOK {
+		t.Fatalf("the covered round's run = %+v, want ok (the plan was covered, not refused)", run)
+	}
+}
+
+func TestRoundRefusedForItsOwnTaskKeepsItsRun(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
+	waitFor(t, "the round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	if _, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1"); err == nil || !strings.Contains(err.Error(), "matches this request") {
+		t.Fatalf("the round's same task planned again: %v", err)
+	}
+	if run := newestRun(t, g.s, "deps", session); run.Status != schedule.RunOK || run.Error != "" {
+		t.Fatalf("the round's run = %+v, want it left as it was", run)
 	}
 }

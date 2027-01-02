@@ -15,10 +15,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // memStore is the platform settings store the in-memory self-check fixtures embed.
@@ -189,7 +192,7 @@ type selfCheckTestStore struct {
 	nsCards       []db.NorthStarCard
 	nsErr         error
 	modelUsage    map[string]db.ModelUsage
-	sentAsUser    []db.SentAsUser
+	sentAsUser    []connectorwire.SentAsUser
 }
 
 func (s *selfCheckTestStore) MarkConfirmationNotified(context.Context, string, time.Time, time.Time, string) error {
@@ -220,8 +223,8 @@ func (s *selfCheckTestStore) NorthStarCards(_ context.Context, since, until time
 func (s *selfCheckTestStore) WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error) {
 	return nil, nil
 }
-func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sentAsUser {
 		if (connector == "" || row.Connector == connector) && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -278,15 +281,15 @@ func (s *selfCheckThroughputTestStore) NorthStarCards(ctx context.Context, since
 	return s.selfCheckTestStore.NorthStarCards(ctx, since, until)
 }
 
-func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	s.usageCalls.Add(1)
-	if by == db.UsageByMachine {
+	if by == usagestore.UsageByMachine {
 		s.lastUsageBounds = slices.Clone(bounds)
 		if s.usageMachineErr != nil {
 			return nil, s.usageMachineErr
 		}
 	}
-	if by == db.UsageByAgent && s.usageAgentErr != nil {
+	if by == usagestore.UsageByAgent && s.usageAgentErr != nil {
 		return nil, s.usageAgentErr
 	}
 	if len(bounds) < 2 {
@@ -297,7 +300,7 @@ func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []ti
 		machine string
 		agent   string
 	}
-	agg := map[key]*db.UsageSpan{}
+	agg := map[key]*usagestore.UsageSpan{}
 	start, end := bounds[0], bounds[len(bounds)-1]
 	for _, r := range s.usageRows {
 		if r.At.Before(start) || !r.At.Before(end) {
@@ -309,14 +312,14 @@ func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []ti
 		}
 		k := key{span: idx}
 		switch by {
-		case db.UsageByMachine:
+		case usagestore.UsageByMachine:
 			k.machine = r.Machine
-		case db.UsageByAgent:
+		case usagestore.UsageByAgent:
 			k.agent = r.Agent
 		}
 		sp := agg[k]
 		if sp == nil {
-			sp = &db.UsageSpan{Span: idx, Machine: k.machine, Agent: k.agent}
+			sp = &usagestore.UsageSpan{Span: idx, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 			agg[k] = sp
 		}
 		sp.Input += r.Input
@@ -325,11 +328,11 @@ func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []ti
 		sp.Output += r.Output
 		sp.Requests += r.Requests
 	}
-	out := make([]db.UsageSpan, 0, len(agg))
+	out := make([]usagestore.UsageSpan, 0, len(agg))
 	for _, sp := range agg {
 		out = append(out, *sp)
 	}
-	slices.SortFunc(out, func(a, b db.UsageSpan) int {
+	slices.SortFunc(out, func(a, b usagestore.UsageSpan) int {
 		if a.Span != b.Span {
 			return a.Span - b.Span
 		}
@@ -403,10 +406,10 @@ func answerOutboundPrepare(h *fakeHost, scopes map[string]assistantwire.InboxOut
 	}
 }
 
-func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) db.SentAsUser {
+func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) connectorwire.SentAsUser {
 	target, _ := json.Marshal(map[string]string{"chat": chat, "identity": identity})
 	through, _ := json.Marshal(map[string]string{"kind": throughKind, "scenario": scenario, "outcome": outcome})
-	return db.SentAsUser{At: at, Connector: connector, Action: action, Target: target, LetThrough: through}
+	return connectorwire.SentAsUser{At: at, Connector: connector, Action: action, Target: target, LetThrough: through}
 }
 
 func approxEqual(a, b, eps float64) bool { return math.Abs(a-b) <= eps }

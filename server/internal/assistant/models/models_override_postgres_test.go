@@ -103,6 +103,7 @@ func newOverrideRig(t *testing.T) *overrideRig {
 			Models: []assistantwire.ModelChoice{{ID: "speech-default"}, {ID: "speech-custom"}}}},
 	}}
 	c.host = h
+	c.assistantIDFn = h.AssistantID
 	c.directions = h
 	c.policy = h
 	rig := &overrideRig{t: t, url: url, db: d, c: c, h: h}

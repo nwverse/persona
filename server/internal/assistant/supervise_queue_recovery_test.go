@@ -38,13 +38,13 @@ func TestUnconfirmedSupervisionTriedMismatchRetiresAndUnblocksPending(t *testing
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", busy)
 
-	var tasks []Todo
+	var tasks []todobook.Todo
 	var signals []supervisequeue.Signal
 	for _, title := range []string{"Finished task", "Still open task"} {
 		task, err := s.createTodo(ctx, title, "verify "+title, "conv1", "")
 		requireSupervisionOK(t, err)
 		s.superviseTodo(ctx, task.ID, "conv1", []string{"Verified"}, 0)
-		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewPending
 			return true
 		}); err != nil {
@@ -779,16 +779,11 @@ func supervisionRetries(t *testing.T, limit int) {
 }
 
 func restoreSupervisionLedger(s, restarted *Service) {
-	s.todos.mu.RLock()
-	restarted.todos.mu.Lock()
-	if restarted.todos.todos == nil {
-		restarted.todos.todos = map[string]*Todo{}
+	rows := s.book().TreeRows()
+	seed := make(map[string]*todobook.Todo, len(rows))
+	for i := range rows {
+		cp := rows[i]
+		seed[cp.ID] = &cp
 	}
-	for id, td := range s.todos.todos {
-		cp := copyTodoLocked(td)
-		restarted.todos.todos[id] = &cp
-	}
-	restarted.todos.loaded = true
-	restarted.todos.mu.Unlock()
-	s.todos.mu.RUnlock()
+	seedTodoMap(restarted, seed)
 }

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models/pace"
@@ -20,8 +21,24 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
+
+// PlacementRecorder records machine placement diagnostics on a context carrying a placement decision.
+type PlacementRecorder interface {
+	PlacementCandidate(machine string, rank *int)
+	PlacementHit(machine, key string, args i18n.Args)
+	PlacementReason(key string)
+}
+
+type placementRecorderKey struct{}
+
+// WithPlacementRecorder binds r to ctx so model placement helpers record candidate, filter-hit, and selection-reason
+// diagnostics directly without routing through Host methods.
+func WithPlacementRecorder(ctx context.Context, r PlacementRecorder) context.Context {
+	return context.WithValue(ctx, placementRecorderKey{}, r)
+}
 
 // Host is what the models take from the rest of the assistant: the platform's base, and what they ask of the other
 // parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
@@ -32,90 +49,31 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// AdmissionLauncherGroups is Service.admissionLauncherGroups.
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
-	// AssistantDefaultLauncher is Service.assistantDefaultLauncher.
-	AssistantDefaultLauncher(ctx context.Context) string
-	// AssistantID is Service.id.
-	AssistantID() string
-	// ConversationMachine is Service.conversationMachine.
 	ConversationMachine(ctx context.Context, sid string, machine string) string
-	// RootMachine is Service.rootMachine.
 	RootMachine(sid, machine string) string
-	// SameConversationMachine is Service.sameConversationMachine.
 	SameConversationMachine(sid, a, b string) bool
-	// DeviceLayer is Service.devs.
 	DeviceLayer() DeviceLayer
-	// ExternalScope is Service.externalScope.
-	ExternalScope(ctx context.Context, machine string, sid string) bool
-	// ExternalStartScope is Service.externalStartScope.
-	ExternalStartScope(ctx context.Context, machine string, sid string, pick ModelPick) bool
-	// GatewayPool is Service.gatewayPool.
-	GatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool)
-	// LogicalAdapterPick is Service.logicalAdapterPick.
+	ExternalScope(ctx context.Context, machine string, sid string, pick ModelPick) (allowed, starting bool)
 	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
-	// LogicalExecutionMachine is Service.logicalExecutionMachine.
 	LogicalExecutionMachine(ctx context.Context, machine string, session string) string
-	// LogicalIndex is Service.logicalIndex.
 	LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	// LogicalLiveTarget is Service.logicalLiveTarget.
 	LogicalLiveTarget(machine string) (string, string, bool)
-	// LogicalPickConversation is Service.logicalPickConversation.
 	LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
-	// LogicalUpdatePick is Service.logicalUpdatePick.
 	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
-	// MachinePending is Service.machinePending.
 	MachinePending(ctx context.Context, machine string) bool
-	// NameDesktopStart is the naming component's (agentnaming.Component.NameDesktopStart).
 	NameDesktopStart(machine string, started assistantwire.StartedSession)
-	// NewLinkedTodo is Service.newLinkedTodo.
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	// OrcaChatStarts is Service.orcaChats' (the devices'): machine starts a person's New Agents as Orca chats
-	// (orca_chat_default.go); false when the Service has none.
-	OrcaChatStarts(ctx context.Context, machine string) bool
-	// PhysicalDeviceLayer is Service.physicalDevices.
 	PhysicalDeviceLayer() DeviceLayer
-	// PlacementCandidate is Service.placementCandidate.
-	PlacementCandidate(ctx context.Context, machine string, rank *int)
-	// PlacementHit is Service.placementHit.
-	PlacementHit(ctx context.Context, machine string, key string, args i18n.Args)
-	// PlacementReason is Service.placementReason.
-	PlacementReason(ctx context.Context, key string)
-	// ProfileChanged is Service.ProfileChanged.
 	ProfileChanged(p0 context.Context)
-	// SavedLauncher is Service.savedLauncher.
-	SavedLauncher(ctx context.Context) (string, bool)
-	// SecretRefs is Service.refs.
-	SecretRefs() LauncherSecrets
-	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
-	// SpaceDispatchDefaults is Service.spaceDispatchDefaults.
 	SpaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	// Standalone is Service.standalone.
-	Standalone() bool
-	// StartResolvedFrom is Service.startResolvedFrom.
 	StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	// StartEventWrite is Service.startEventWrite.
 	StartEventWrite(write func())
-	// StoreInstalled is Service.storeInstalled.
-	StoreInstalled() bool
-	// TaskModelOn projects an inherited conversation binding onto the task's execution machine.
 	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	// TaskTierCandidates is Service.taskTierCandidates.
 	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
-	// TaskViews is Service.taskViews.
 	TaskViews(ctx context.Context) []assistantwire.TaskView
-
-	// Timeouts shortened by tests on the root package.
-
-	// HistoryTimeout is the root's historyTimeout now (tests shorten it).
-	HistoryTimeout() time.Duration
-	// TaskStartTimeout is the root's taskStartTimeout now (tests shorten it).
-	TaskStartTimeout() time.Duration
-	// AgentStartListTimeout is the root's agentStartListTimeout now (tests shorten it).
-	AgentStartListTimeout() time.Duration
 }
 
 // DeviceLayer is what the models read of the assistant's device layer (the root's Devices): the computers'
@@ -174,12 +132,39 @@ func WithWorkflowBudget(p WorkflowBudgetPort) Option {
 	return func(c *Component) { c.workflowBudget = p }
 }
 
+// WithRuntimeConfig wires construction-time runtime configuration and direct collaborator readers
+// (manager id, standalone mode, atomic store accessor pointer, timeouts, secret references, Orca chat default,
+// and profile launcher reads) so they leave the Host interface.
+func WithRuntimeConfig(
+	assistantID func() string,
+	standalone func() bool,
+	storeFn *atomic.Pointer[func() platform.Store],
+	timeouts func() (history, taskStart, agentStartList time.Duration),
+	secretRefs func() LauncherSecrets,
+	orcaChatStarts func(context.Context, string) bool,
+	savedLauncher func(context.Context) (string, bool),
+	defaultLauncher func(context.Context) string,
+) Option {
+	return func(c *Component) {
+		c.assistantIDFn, c.standaloneFn, c.storeFn, c.timeoutsFn = assistantID, standalone, storeFn, timeouts
+		c.secretRefsFn, c.orcaChatStartsFn, c.savedLauncherFn, c.defaultLauncherFn = secretRefs, orcaChatStarts, savedLauncher, defaultLauncher
+	}
+}
+
 // Component is the assistant's model configuration and execution, with the state that was the Service's.
 type Component struct {
 	host               Host
 	directions         DirectionPort
 	policy             ConversationPolicyPort
 	workflowBudget     WorkflowBudgetPort
+	assistantIDFn      func() string
+	standaloneFn       func() bool
+	storeFn            *atomic.Pointer[func() platform.Store]
+	timeoutsFn         func() (history, taskStart, agentStartList time.Duration)
+	secretRefsFn       func() LauncherSecrets
+	orcaChatStartsFn   func(context.Context, string) bool
+	savedLauncherFn    func(context.Context) (string, bool)
+	defaultLauncherFn  func(context.Context) string
 	discoveredAllowAll bool
 	execChannels       execChannelBook
 	health             healthBook
@@ -205,7 +190,10 @@ type Component struct {
 	quotaRouting       quotaRoutingState // the quota routing setting as last read and the quality holds (quota_routing.go)
 	agyRunCooling      agyRunCooldowns   // Antigravity accounts a model.run found out of quota (agy_run_rotation.go)
 	// cursorPushMu sends one Cursor CLI history switch to the computers at a time (discovered_cursor_history.go).
-	cursorPushMu sync.Mutex
+	cursorPushMu     sync.Mutex
+	spendCapWindowMu sync.Mutex
+	spendCapRaw      any
+	spendCapWindow   spendcap.WindowStore
 }
 
 // New is the models component on h, its books empty as the Service's were.

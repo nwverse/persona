@@ -15,8 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/kb/eventstore"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
 
@@ -30,6 +33,9 @@ type repoListSnapshot struct {
 type bgJobStore = jobstore.Store
 type workspaceBoardStore = boardstore.Store
 type kbEventStore = eventstore.Store
+type usageStore = usagestore.Store
+type workflowBudgetStore = budgetstore.Store
+type sentStore = sentstore.Store
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
@@ -39,6 +45,9 @@ type Store struct {
 	*bgJobStore
 	*workspaceBoardStore
 	*kbEventStore
+	*usageStore
+	*workflowBudgetStore
+	*sentStore
 
 	repoListGen atomic.Uint64
 	repoListMu  sync.RWMutex
@@ -79,7 +88,7 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database)}
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.

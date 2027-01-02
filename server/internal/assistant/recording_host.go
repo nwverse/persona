@@ -59,8 +59,6 @@ func (s *Service) turnSettling(machine, id string, now time.Time) bool {
 	return ok && now.Sub(ended) < s.notifyTimings().doneDelay()+15*time.Second
 }
 
-func (s *Service) kbOwnerLanguage() i18n.Lang { return s.lang(s.runCtx()) }
-
 type recordingHost struct {
 	s *Service
 	meetingbook.Port

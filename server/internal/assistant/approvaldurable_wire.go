@@ -428,7 +428,7 @@ type compositeFacts struct {
 }
 
 func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
-	cur, ok := f.s.todoNow(todoID)
+	cur, ok := f.s.book().Now(todoID)
 	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
 		return false, false, false, false, false
 	}
@@ -558,8 +558,9 @@ func (s *Service) MirrorSupport(ctx context.Context) (bool, error) {
 
 // mirrorsFor assembles the mirror projection with the root read catalogues.
 func mirrorsFor(s *Service) approvaldurable.Mirrors {
+	inboxReads, phoneReads := access.ReadOnlyCatalog()
 	return approvaldurable.NewMirrors(
-		s, s, &s.fleet.cards, access.ReadOnlyTools, access.ReadOnlyPhoneTools, historyTimeout,
+		s, s, &s.fleet.cards, inboxReads, phoneReads, historyTimeout,
 	)
 }
 

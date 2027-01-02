@@ -49,13 +49,13 @@ func (s *Service) setTaskDelivery(ctx context.Context, id string, d stages.TodoD
 
 func (s *Service) writeTaskDelivery(ctx context.Context, id string, d stages.TodoDelivery, legacy bool) bool {
 	var reviewedAt time.Time // the latest review: a hold told to the supervisor before it is told again (#13191)
-	if t, ok := s.todoNow(id); ok {
+	if t, ok := s.book().Now(id); ok {
 		if r := triageLatestReview(t.Supervision); r != nil {
 			reviewedAt = r.At
 		}
 	}
 	return s.stages().RecordDelivery(ctx, id, d, reviewedAt, legacy, func(st stages.TodoStage) {
-		s.showOnTodo(id, func(t *Todo) { t.Delivery = st.Delivery })
+		s.book().ShowDelivery(id, st.Delivery)
 		s.todosChanged(ctx)
 	})
 }
@@ -80,7 +80,7 @@ func (s *Service) reconcileDeploymentPolicy(ctx context.Context) {
 		if stage.Delivery == nil || stage.Delivery.State != stages.DeliveryMerged || stage.Deploy == nil && len(stage.Deployments) == 0 && !stage.ObservedWait {
 			continue
 		}
-		task, ok := s.todoNow(id)
+		task, ok := s.book().Now(id)
 		if ok && task.DoneAt == nil && !task.Cancelled() {
 			s.reconcileTaskDeployment(ctx, id)
 		}
@@ -90,7 +90,7 @@ func (s *Service) reconcileDeploymentPolicy(ctx context.Context) {
 func (s *Service) reconcileTaskDeployment(ctx context.Context, id string) {
 	in, err := s.runtimeInputs(ctx, id)
 	if err == nil {
-		_, err = s.changeTaskRuntime(ctx, id, func(task *Todo, f stages.Follower) (bool, error) {
+		_, err = s.changeTaskRuntime(ctx, id, func(task *todobook.Todo, f stages.Follower) (bool, error) {
 			return s.stages().GateChanged(ctx, id, in, func() bool { return task.ObservedDeploymentWait() }, f)
 		})
 	}
@@ -112,7 +112,7 @@ var unblockLabels = map[string]string{stages.UnblockUser: "要用户点头", sta
 
 // currentDelivery reads the hold against the same facts for the apps and snapshot. The recorded delivery remains
 // available to the deployment checks. Review, decision and forge writes already notify clients to read the todo again.
-func currentDelivery(t Todo) *stages.TodoDelivery {
+func currentDelivery(t todobook.Todo) *stages.TodoDelivery {
 	if !t.Delivery.Held() {
 		return t.Delivery
 	}
@@ -164,13 +164,13 @@ func currentDelivery(t Todo) *stages.TodoDelivery {
 // hold. Only the supervisor's needs_user card or a real interaction reaches the owner's Needs you; a hold an Agent or
 // the done judge reported goes to the supervisor first, which opens the card, parks or sends the work on (#13191).
 // An unsupervised task keeps its owner hold (#10787).
-func supervisedHold(t Todo, r *TaskReview) bool {
+func supervisedHold(t todobook.Todo, r *todobook.TaskReview) bool {
 	return t.Supervision != nil && t.Supervision.Supervisor != "" && t.Delivery != nil &&
 		(r == nil || r.At.Before(t.Delivery.At))
 }
 
 // deliverySummary is an open task's held delivery in a line for the snapshot ("" when it is not held).
-func deliverySummary(t Todo) string {
+func deliverySummary(t todobook.Todo) string {
 	d := currentDelivery(t)
 	if t.DoneAt != nil || !d.Held() {
 		return ""
@@ -188,8 +188,12 @@ func deliverySummary(t Todo) string {
 // snapshotApprovals are the open tasks held for the user's nod, oldest first (scopeSnapshot shows a conversation the
 // oldest snapshotApprovalLimit of its own).
 func (s *Service) snapshotApprovals(ctx context.Context, web string) []prompts.SnapshotApproval {
-	var list []Todo
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
+	var list []todobook.Todo
+	var openTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		openTasks = s.book().OpenTracked(ctx)
+	}
+	for _, t := range openTasks {
 		t.Delivery = currentDelivery(t)
 		if t.Delivery.WaitsForOwner() {
 			list = append(list, t)
@@ -211,7 +215,7 @@ func (s *Service) snapshotApprovals(ctx context.Context, web string) []prompts.S
 
 // restage has the stages judge task id's kind again (stages.Book.Restage) with what mark says of it.
 func (s *Service) restage(ctx context.Context, id string, mark stages.Mark) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return
 	}
@@ -231,11 +235,7 @@ func (s *Service) restage(ctx context.Context, id string, mark stages.Mark) {
 		}
 		return evidence
 	}, func(st stages.TodoStage) {
-		s.todos.mu.Lock()
-		if t := s.todos.todos[id]; t != nil {
-			t.StageKind = st.Kind
-		}
-		s.todos.mu.Unlock()
+		s.book().SetStageKind(id, st.Kind)
 		s.todosChanged(ctx)
 	})
 }

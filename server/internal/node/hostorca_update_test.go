@@ -253,7 +253,7 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 		if instance == "" {
 			return false
 		}
-		for _, p := range n.runtimes.Peers() {
+		for _, p := range n.runtimes.Candidates() {
 			if p.Hello().Instance == instance {
 				return true
 			}

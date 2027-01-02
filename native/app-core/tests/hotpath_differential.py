@@ -4,13 +4,37 @@ import argparse
 import ctypes as c
 import json
 import random
+import runpy
 from collections import Counter
+from itertools import product
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[3]
 SEED = 52526
+NATIVE_SEED = 52776
+NATIVE = {
+    "reply_language": 22,
+    "look_colors": 5,
+    "navigation": 7,
+    "usage_windows": 5,
+    "agent_names": 33,
+    "injected": 18,
+    "star_prompt": 13,
+}
+SHARED_SEED = 52886
+SHARED = {
+    "forward": 12,
+    "time_rule": 12,
+    "input_clip": 42,
+    "todo_counts": 11,
+    "pref_scope": 27,
+    "file_types_ext": 12,
+    "file_types": 6,
+}
 FIXTURES = {
+    **SHARED,
+    **NATIVE,
     "side_fold": 15,
     "background_fold": 20,
     "fold_changes": 13,
@@ -65,7 +89,99 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def native_fixtures():
+    for row in load("reply-language/cases.json")["cases"]:
+        yield "reply_language", row["input"], row["expected"]
+    rgba = runpy.run_path(str(Path(__file__).with_name("look_colors_rgba.py")))["rgba"]
+    for row in load("look-colors/cases.json")["cases"]:
+        png = (ROOT / "spec/fixtures/look-colors" / row["file"]).read_bytes()
+        yield "look_colors", rgba(png), row["expected_seed"]
+    manifest = json.loads(Path(__file__).with_name("sidebar_usage_manifest.json").read_bytes())
+    sidebar = load("navigation/sidebar-default-hidden.json")["cases"]
+    for row, sections in zip(sidebar, manifest["sections"], strict=True):
+        yield "navigation", row["input"], dict(row["expected"], sections=sections)
+    aliases = load("navigation/sidebar-page-aliases.json")
+    web = aliases["web"]
+    for pages in (web, web | aliases["harmonyAliases"]):
+        yield "navigation", {"pages": pages}, web
+    usage = load("usage-windows/visibility.json")
+    now, accounts, rows = usage["now"], usage["accounts"], manifest["usage_windows"]
+    yield "usage_windows", dict(now=now, accounts=accounts), dict(visible=usage["visible"], rows=rows)
+    for account, expected in zip(accounts, rows, strict=True):
+        yield "usage_windows", dict(now=now, account=account), expected["stale"]
+    names = load("agent-names/names.json")["names"]
+    kinds = manifest["agent_names"]
+    for reader in ("session", "apple_usage", "android_usage"):
+        yield "agent_names", dict(reader=reader, kinds=kinds), [names[kind] for kind in kinds]
+        for kind in kinds:
+            yield "agent_names", dict(reader=reader, kind=kind), names[kind]
+    split = load("injected/split/lost_tasks.json")
+    messages = load("injected/cases.json")["cases"]
+    current = [m for m in messages if m["name"] not in split["replaces"]] + split["cases"]
+    if messages[11]["input"] != current[-1]["input"] or messages[11]["name"] != current[-1]["name"]:
+        raise AssertionError("expected the same restart request with the current wording")
+    for row in current:
+        yield "injected", row["input"], row["expected"]
+    for row in load("star-prompt/cases.json")["cases"]:
+        yield "star_prompt", {k: row[k] for k in ("state", "event", "now")}, row["expected"]
+
+
+EXTENSIONS = [".ts", ".mts", ".cts", "ts", ".TS", ".Mts", ".m2ts", ".js", ".tsx", "x.ts", "", ".ts\0"]
+SECTIONS = ["needs_you", "can_wait", "working", "waiting", "todo", "just_finished", "someday", "done"]
+
+
+def filed(case):
+    # The reader needs the existing placement of each row, not the expected totals.
+    sections = {key: section for section, ids in (case["expected"].get("order") or {}).items() for key in ids}
+    rows = []
+    for todo in case["input"]["todos"]:
+        section = sections.pop(todo["id"])
+        ask, delivery = todo.get("ask") or {}, todo.get("delivery") or {}
+        held = ask.get("outcome") == "decide" and ask.get("for_briefing")
+        rows.append(dict(
+            id=todo["id"], part_of=todo.get("part_of"), project=todo.get("project"), section=section,
+            closed=todo.get("done_at") is not None and section in ("done", "just_finished"), quiet=todo["quiet"],
+            reason="can_wait" if held else "owner_decides" if ask else "rest", for_briefing=ask.get("for_briefing"),
+            ask_present=todo.get("done_at") is None and bool(ask.get("asked_at")), independent_ask=False,
+            supervision_needs_user=(todo.get("supervision") or {}).get("state") == "needs_user",
+            delivery_owner=delivery.get("unblock") == "user" and delivery.get("state") in ("pr", "merged", "off"),
+        ))
+    if sections:
+        raise AssertionError("unfiled fixture rows")
+    return dict(rows=rows, projects=case["input"].get("projects", {}))
+
+
+def shared_fixtures():
+    examples = runpy.run_path(str(Path(__file__).with_name("message_projection_cases.py")))
+    for name, rows in [("forward", examples["forwards"]()), ("time_rule", examples["times"]())]:
+        for row in rows:
+            yield name, row["input"], row["expected"]
+    for mode in ("go", "sdk"):
+        for row in examples["clips"](mode):
+            yield "input_clip", row["input"], row["expected"].encode()
+    for case in load("todo-counts/todo_counts.json")["cases"]:
+        yield "todo_counts", filed(case), case["expected"]["places"]
+    for case in load("pref-scope/cases.json")["cases"]:
+        request, expected = case["input"], case["expected"]
+        yield "pref_scope", request, expected
+        pref = request["preference"]
+        batch = dict(enabled=request["enabled"], preferences=[pref])
+        yield "pref_scope", dict(operation="resolve_all", **batch), {"items": [expected]}
+        drift = []
+        if case["expected_drift"]:
+            drift.append(dict(expected, account_value=pref["account_value"], device_value=pref["device_value"]))
+        yield "pref_scope", dict(operation="drift", **batch), {"items": drift}
+    for i, ext in enumerate(EXTENSIONS):
+        yield "file_types_ext", {"ext": ext}, i < 3
+    for name, mime in [("typescript.ts", "text/typescript"), ("segment.ts", "video/mp2t")]:
+        data = (ROOT / "spec/fixtures/file-types" / name).read_bytes()
+        for n in [512, 576, len(data)]:
+            yield "file_types", data[:n], mime
+
+
 def fixtures():
+    yield from shared_fixtures()
+    yield from native_fixtures()
     for domain in ("side_fold", "fold_changes", "fold_sources", "card_actions", "permission_title", "token_count"):
         for row in load(domain.replace("_", "-") + "/cases.json")["cases"]:
             yield domain, row["input"], row["expected"]
@@ -371,6 +487,208 @@ def edges(rng):
             yield "token_count", dict(tokens=n, rounding=rounding)
 
 
+def prompt(launches, threshold, snooze, flags, now, event):
+    state = dict(launches=launches, threshold=threshold, snoozedUntil=snooze,
+                 done=bool(flags & 1), pillHidden=bool(flags & 2), welcomed=bool(flags & 4))
+    return dict(state=state, now=now, event=event)
+
+
+EVENTS = [None, "launch", "later", "hidePill", "onboarded", "star"]
+READERS = ["session", "apple_usage", "android_usage"]
+NOW = "2026-12-01T12:00:00Z"
+
+
+def native_generated(rng):
+    replies = [r["input"]["text"] for r in load("reply-language/cases.json")["cases"]]
+    messages = [r["input"]["text"] for r in load("injected/cases.json")["cases"]]
+    aliases = ["knowledge", "kb", "schedules", "routines", "overview", "home", "resources", "machines",
+               "devices", "token_usage", "todo", "todos", "review_center", "review-center", "extension:bad"]
+    kinds = list(load("agent-names/names.json")["names"]) + ["OpenAI", "Pi.Web", "Codex_CLI", "Claude Code",
+                                                           "OMP", "Trae Agent", "Trae · local", "Cursor-Agent", ""]
+    dates = [None, "", "bad", NOW, "2026-12-01T12:00:00.000000001Z", "2026-12-01T07:00:00-05:00",
+             "2026-11-28T12:00:00Z", "2026-11-28T11:59:59.999999999Z", "2026-12-02T00:00:00Z"]
+    for i in range(4096):
+        text = "".join(rng.choices(["x", "_", "'", "’", " ", "\n", "\u3000", "β", "İ", "ß", "K", "🦀", "\0",
+                                    "日", "ａ", "ア", "9", "@", ".", "`", "<a>", "](url)", "THE", "you"], k=i % 41))
+        paragraph = rng.choice(replies)
+        yield "reply_language", dict(text=paragraph + text + rng.choice(replies), full_size=rng.choice([0, 77]))
+        # Vary density, transparency and the number of repeated colors independently.
+        palette = [rng.randbytes(3) + bytes([rng.choice((200, 201, 255))]) for _ in range(11)]
+        yield "look_colors", b"".join(rng.choices(palette, k=rng.randrange(1, 600)))
+        keys = aliases + [text, " \ufeffkb ", "p:a/" + text] + [f"p:ext/{k}" for k in range(12)]
+        groups = [dict(id=k, title=rng.choice([text, "", None, k])) for k in ["g", "u:1", "g", "", "other"]]
+        catalog = [dict(k=k, group=rng.choice(groups + [None]), top=rng.randrange(6) == 0)
+                   for k in rng.choices(keys, k=i % 42)]
+        pages = dict(order=rng.choices(keys, k=i % 19), shown=rng.sample(keys, 5), hidden=rng.sample(keys, 3),
+                     groups=rng.sample(groups, i % 6), removed=rng.choice([[], ["g"], ["u:1"], None]),
+                     assign={k: rng.choice(groups)["id"] for k in rng.sample(keys, 7)})
+        record = dict(pages=pages, sidebar_enabled=rng.sample(keys, 20), sidebar_omitted=rng.sample(keys, 3))
+        yield "navigation", dict(catalog=catalog, record=record)
+        yield "navigation", dict(pages=dict(pages, future={"value": text}))
+        accounts = [dict(id=f"a{n}", stale=rng.choice([None, False, True]), stale_at=rng.choice(dates),
+                         sampled_at=rng.choice(dates), hide_stale_windows=rng.choice([True, False, None]),
+                         windows=[dict(resets_at=rng.choice(dates)) for _ in range(n % 9)], extra=text)
+                    for n in range(i % 12 + 1)]
+        yield "usage_windows", dict(now=NOW, accounts=accounts) if i % 4 else dict(now=NOW, account=accounts[0])
+        reader = rng.choice(READERS)
+        names = rng.choices(kinds, k=i % 20) + [text, text + rng.choice(kinds)]
+        yield "agent_names", dict(reader=reader, kinds=names)
+        yield "agent_names", dict(reader=reader, kind=rng.choice(names), label=text if reader == "session" else None)
+        item = rng.choice(messages)
+        source = rng.choice(["", '<persona-context kind="message-source">{"kind":"task"}</persona-context>',
+                             '<persona-context kind="message-source">{"kind":"x","Author":"user"}</persona-context>',
+                             "<persona-context>" + text + "</persona-context>"])
+        yield "injected", dict(text=source + item + text if i % 3 else text + item)
+        yield "star_prompt", prompt(rng.randrange(2**31), rng.randrange(2**31), rng.choice([None, i]),
+                                    i % 8, rng.randrange(2**63), rng.choice(EVENTS))
+
+
+def native_edges():
+    for n, suffix, marked in product(range(8187, 8196), ["界", "🦀", "İ", "A"], [0, 1]):
+        yield "reply_language", dict(text="the I can " + " " * (n - 10) + suffix + "\n…（已截断", full_size=marked)
+    for start, separator, end in product(
+        ["İ", "I", "we", "Ｉ", "t", "th", "thank", "tHanK", ""],
+        ["", " `a` ", "`", "<b>", " ](x)", "'", "’", "9", "４", "＿", "_", "./", "々", "\r\n"],
+        ["s", "he", "e", "you", "中", "ｚ", "12"],
+    ):
+        yield "reply_language", dict(text="the xyz xyz " + start + separator + end)
+    for n in [1, 49, 50, 51, 255, 256, 257, 1024**2, 1024**2 + 1]:
+        yield "look_colors", bytes([200, 20, 21, 201]) * n
+    for r, g, b, alpha in product([89, 90, 91, 200, 255], [0, 63, 64, 89, 140, 200], [0, 62, 63, 64, 201], [200, 201]):
+        for pixel in ((r, g, b), (g, b, r), (b, r, g)):
+            yield "look_colors", bytes((*pixel, alpha)) * 50 + bytes([240, 31, 32, 255]) * 50
+    for size in [0, 1, 2, 3, 4, 5, 4 * 1024**2 - 1, 4 * 1024**2 + 1]:
+        yield "look_colors", bytes(size)
+    for items in [r'"knowledge":"a","kb":""', r'"kb":"","knowledge":"a"',
+                  r'"kb":"a","kb":"b"', r'"devices":"a","resources":"b"']:
+        yield "navigation", ('{"pages":{"assign":{' + items + '},"x":1.200e+99}}').encode()
+    for n in [0, 1, 3, 4, 8, 16, 255, 4096]:
+        keys = [f"p:ext/{i}" for i in range(n)]
+        yield "navigation", dict(catalog=[dict(k=k, group={"id": "x"}) for k in keys], record=dict(
+            sidebar_enabled=keys, pages=dict(order=keys[::2][::-1], shown=keys[:4], hidden=keys[1:3])))
+        yield "agent_names", dict(kinds=["Claude_Code"] * n)
+    for reader, base, separator in product(READERS, ["pi", "trae", "TRAEX", "omp", "ClaudeCode", "İ", "UNKNOWN"],
+                                            ["", "\u0085", "\ufeff", "·", "\u200b", "-", "_", ".", "\u2028", " " * 4096]):
+        yield "agent_names", dict(reader=reader, kinds=[separator + base + separator, separator.join(base)])
+    for bad in [b'{"now":"2026-12-01T12:00:00Z","accounts":[],"account":{}}',
+                b'{"now":"2026-12-01T12:00:00Z","accounts":[{"id":"x","stale":0}]}',
+                b'{"now":"2026-12-01T12:00:00Z","accounts":[{"id":"x","windows":[[]]}]}']:
+        yield "usage_windows", bad
+    for n in [65535, 65536, 65537]:
+        yield "injected", dict(text="x" * n)
+    for title, machine, body in product(["", "task", "a」做完了（ｘ", "」" * 1024],
+                                        ["", "（）", "（x」y）", "（x」在等用户（y）", "（x）junk"],
+                                        ["", "这是 Persona 的任务通知"]):
+        yield "injected", dict(text=f"🔔 任务「{title}」做完了{machine}\n{body}")
+    for event, launches, threshold, now, flags in product(EVENTS, [0, 19, 20, 2**31 - 2, 2**31 - 1],
+                                                        [0, 1, 20, 2**30, 2**31 - 1],
+                                                        [0, 1, 2**63 - 1 - 259200000, 2**63 - 259200000], range(8)):
+        yield "star_prompt", prompt(launches, threshold, 1, flags, now, event)
+    for domain, value, limit in [("star_prompt", prompt(19, 20, None, 0, 0, None), 4096),
+                                 ("injected", {"text": "ok"}, 512 * 1024)]:
+        for n in [limit - 1, limit, limit + 1]:
+            yield domain, encode(value).ljust(n)
+
+
+def shared_generated(rng):
+    snapshots = [row["input"]["preference"] for row in load("pref-scope/cases.json")["cases"][:4]]
+    tags = ["<persona-context>", "<persona-context/>", "</persona-context >", "< / Persona-context >",
+            "<persona-contextual>", "&lt;persona-context>", "&amp;", "&quot;", "&#x1f980;", "&#0;", "&", "<", "🦀", "\n"]
+    for i in range(4096):
+        text = "".join(rng.choices(tags, k=i % 32))
+        link = rng.choice(["persona://session/a/s", "persona://session/a/b?at=%2B", "", "persona://session/a/%xx"])
+        prefix = f'<persona-context kind="forward" url="{link}" title="{text}" msg="a">{text}</persona-context>'
+        yield "forward", dict(operation="read", message=prefix * (i % 5 + 1) + text)
+        blocks = [dict(msg=str(j), title=text, url=link, attributes={"x": text}, text=text) for j in range(i % 7 + 1)]
+        yield "forward", dict(operation="write", blocks=blocks, chat_order=["2", "1", "2"], note=text)
+        calendar = rng.choice([dict(source="timestamps"), dict(source="offset", minutes=rng.randint(-1439, 1439)),
+                               dict(source="local", at=[2026, 12, 1], now=[2026, 12, 2])])
+        at = (f"2026-12-0{1 + i % 2}T{rng.randrange(24):02}:{rng.randrange(60):02}:15."
+              f"{rng.randrange(10**11):011}" + rng.choice(["Z", "z", "+05:30", "-12:00"]))
+        yield "time_rule", dict(at=at, now=NOW, calendar=calendar)
+        # Duplicate properties, escaped keys, binary64 retry and the two string passes.
+        number = rng.choice(["-0", "1e21", "1e-7", "1e1000", "0.500", "9007199254740993", str(i)])
+        fields = [f'"{k}":{number}' for k in rng.choices(["00", "2", "b", "10", "a", r"\u0061", r"\ud800"], k=5)]
+        fields.append('"rows":' + json.dumps([text, "\u2028\u2029", "x" * (i % 512)], ensure_ascii=i % 2 == 0))
+        if i % 16 == 0:
+            fields.extend(['"a":"' + "🦀" * 4000 + '"', '"pad":"' + "b" * 16384 + '"'])
+        for mode in ["go", "sdk"]:
+            yield "input_clip", dict(encoding=mode, json="{" + ",".join(fields) + "}")
+        rows = [dict(id=str(j), part_of=str(rng.randrange(i % 24 + 1)), section=rng.choice(SECTIONS),
+                     closed=rng.random() < .25, quiet=rng.random() < .25, project=rng.choice(["a", "b", "𐀀", "\ue000", ""]),
+                     reason=rng.choice(["can_wait", "rest", "future"]), ask_present=True) for j in range(i % 24 + 1)]
+        rng.shuffle(rows)
+        request = dict(rows=rows, projects={"a": "Work"})
+        yield "todo_counts", request if i % 2 else dict(managers=[dict(request, manager=k, reader=k)
+                                                                 for k in ["hub", "apple_fallback"]])
+        prefs = rng.sample(snapshots, i % 4 + 1)
+        yield "pref_scope", dict(operation=rng.choice(["drift", "resolve_all"]), enabled=i % 3 != 0, preferences=prefs)
+        ext = EXTENSIONS[i % 3] if i % 4 == 0 else rng.choice(EXTENSIONS) if i % 2 else text
+        yield "file_types_ext", dict(ext=ext)
+        yield "file_types", rng.randbytes(i % 577) if i % 2 else text.encode()[:i % 200]
+
+
+def shared_edges():
+    for n in range(32):
+        yield "forward", dict(operation="budget", count=n)
+        if n:
+            limit = min(20_000, 60_000 // n)
+            for width in (limit - 1, limit, limit + 1):
+                blocks = [dict(title="q", url="", msg="a", text="🦀" * width)] * n
+                yield "forward", dict(operation="write", blocks=blocks, cut_note="cut <persona-context>")
+    for depth in (1, 2, 128, 1024):
+        for delta in (-1, 0, 1):
+            message = "<persona-context>" * depth + "abc" + "</persona-context>" * (depth + delta)
+            yield "forward", dict(operation="read", message=message + "tail")
+    for at in ("0000-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "1900-02-29T00:00:00Z", NOW):
+        for minutes in [-1440, -1439, 0, 1439, 1440]:
+            yield "time_rule", dict(at=at, now=NOW, calendar=dict(source="offset", minutes=minutes))
+    for width in [24574, 24575, 24576, 24577, 24578, 24581, 24582, 65536]:
+        for char in ["a", "é", "🦀", "\u2028"]:
+            n, extra = divmod(width - 8, len(char.encode()))
+            doc = '{"k":"' + char * n + "x" * extra + '"}'
+            for mode in ["go", "sdk"]:
+                yield "input_clip", dict(encoding=mode, json=doc)
+    for width in [9, 10, 99, 100, 999, 1000, 4096]:
+        docs = [dict(rows=[[i, str(i), "v" * 32] for i in range(width)], zz_persona_clipped=1),
+                {str(i): "x" * 63 for i in range(width)}]
+        for doc, mode in product(docs, ["go", "sdk"]):
+            yield "input_clip", dict(encoding=mode, json=encode(doc).decode())
+    for mode in ["go", "sdk"]:
+        for raw in ['{"a":' + '[' * 15000 + '0' + ']' * 15000 + '}', '{"a":1e999,"a":2,"b":-0.0}',
+                    r'{"\ud800":1,"\ud801":2,"\ufffd":3}', '{', '[]', 'null', 'true']:
+            yield "input_clip", dict(encoding=mode, json=raw.ljust(24577))
+    for raw in [b'{"rows":[],"rows":[]}', b'{"rows":[],"managers":[]}', b'{"rows":[],"manager":null}',
+                b'{"rows":[],"projects":{"x":"x","\\u0078":"y"}}', b'{"managers":[{"rows":[]}]}']:
+        yield "todo_counts", raw
+    for n in [1, 4, 5, 64, 65]:
+        prefs = [{"key": str(i)} for i in range(n)]
+        for enabled in [True, False]:
+            yield "pref_scope", dict(operation="drift", enabled=enabled, preferences=prefs + prefs[:1])
+    for n in [65535, 65536, 65537]:
+        yield "pref_scope", b'{"operation":"drift","preferences":[]}'.ljust(n)
+    for size, offset in [(188, 0), (192, 4)]:
+        for n in [offset + size, offset + size + 1, 512, 576, 577, 65535, 65536, 65537]:
+            data = bytearray(n)
+            for pos in range(offset, n, size):
+                data[pos] = 0x47
+            yield "file_types", bytes(data)
+            for pos in range(offset, n, size):
+                data[pos] = 0
+                yield "file_types", bytes(data)
+                data[pos] = 0x47
+
+
+def invalid_requests(name):
+    if name == "file_types":
+        # Even an empty non-null sample is a valid probe.
+        return [bytes(65537)]
+    if name == "look_colors":
+        # Any multiple of four within budget is valid pixel data, even b"null".
+        return [b"", b"\xff", b"[]", b"123", bytes(5)]
+    return [b"", b"\xff", b"null", b"[]", b"{", b'{"expected":1}', b"{}\x00", b"{}{}"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
@@ -396,11 +714,34 @@ def main():
         return a
 
     for name, value, expected in fixtures():
-        if json.loads(compare(name, value)) != expected:
+        result = compare(name, value)
+        # Clipped arguments have a per-encoder byte contract, not just JSON equivalence.
+        if (result if isinstance(expected, bytes) else json.loads(result)) != expected:
             raise AssertionError(f"{name}: fixture #{original[name] + 1} differs from specification")
         original[name] += 1
     if original != FIXTURES:
         raise AssertionError(original)
+    matched = Counter()
+    for name, value in shared_generated(random.Random(SHARED_SEED)):
+        result = compare(name, value)
+        if not result:
+            raise AssertionError(f"{name}: rejected generated request #{samples[name]}")
+        if result not in (b'""', b'false', b'null'):
+            matched[name] += 1
+    for name in SHARED:
+        if matched[name] < 800:
+            raise AssertionError(f"{name}: too few positive generated results ({matched[name]})")
+    for name, value in shared_edges():
+        compare(name, value)
+    for name, value in native_generated(random.Random(NATIVE_SEED)):
+        result = compare(name, value)
+        if result and result not in (b"null", b'"#787878"'):
+            matched[name] += 1
+    for name in NATIVE:
+        if matched[name] < 800:
+            raise AssertionError(f"{name}: too few positive generated results ({matched[name]})")
+    for name, value in native_edges():
+        compare(name, value)
     rng = random.Random(SEED)
     for batch in (generated(rng), edges(rng)):
         for name, value in batch:
@@ -410,15 +751,16 @@ def main():
         raise AssertionError("missing empty title")
     print("domain,fixtures,comparisons,empty_buffers,refused_urls")
     for name in FIXTURES:
-        for raw in [b"", b"\xff", b"null", b"[]", b"{", b'{"expected":1}', b"{}\x00", b"{}{}"]:
+        for raw in invalid_requests(name):
             if compare(name, raw):
                 raise AssertionError(f"{name}: accepted invalid request")
         if samples[name] - original[name] - empty[name] < 800:
             raise AssertionError(f"{name}: too few successful generated inputs")
         print(name, original[name], samples[name], empty[name], refusals[name], sep=",")
     print(
-        f"seed={SEED} fixtures={original.total()} comparisons={samples.total()} empty={empty.total()} "
-        f"refused_urls={refusals.total()} mismatches=0"
+        f"seed={SEED} native_seed={NATIVE_SEED} shared_seed={SHARED_SEED} "
+        f"fixtures={original.total()} comparisons={samples.total()} "
+        f"empty={empty.total()} refused_urls={refusals.total()} mismatches=0"
     )
 
 

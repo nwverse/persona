@@ -480,7 +480,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 	decisionrelay.CheckDelivery(t, func(t *testing.T, scenario decisionrelay.Scenario) decisionrelay.Fixture {
 		var s *Service
 		var f *fakeHub
-		var todo Todo
+		var todo todobook.Todo
 		if scenario == decisionrelay.Database {
 			s, f, todo = newDecisionAnswerServiceOn(t, todoTestDB(t))
 		} else {

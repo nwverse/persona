@@ -56,8 +56,6 @@ internal interface ProactiveApi {
     /** Assistant hub time zone used to evaluate cron schedules, when known. */
     suspend fun assistantTimezone(): String? = null
     suspend fun previewCron(expression: String): CronPreview = throw UnsupportedOperationException("Cron preview unavailable")
-    suspend fun revokeTaskStartGrant(id: String, kind: String? = null): ScheduledTask =
-        throw UnsupportedOperationException("Start grant unavailable")
     suspend fun skipNextTask(id: String, at: String): ScheduledTask =
         throw ScheduleSkipUnsupportedException()
     suspend fun clearSkipNextTask(id: String, at: String, token: String): ScheduledTask =
@@ -85,7 +83,6 @@ internal fun AssistantManagement.proactive(): ProactiveApi = object : ProactiveA
         null
     }
     override suspend fun previewCron(expression: String) = api.previewCron(expression)
-    override suspend fun revokeTaskStartGrant(id: String, kind: String?) = api.revokeTaskStartGrant(id, kind)
     override suspend fun skipNextTask(id: String, at: String) = api.skipNextTask(id, at)
     override suspend fun clearSkipNextTask(id: String, at: String, token: String) = api.clearSkipNextTask(id, at, token)
     override suspend fun taskLaunchers(machineId: String, refresh: Boolean) = api.taskLauncherList(machineId, refresh)
@@ -530,7 +527,6 @@ internal data class ProactiveState(
     fun skipping(id: String) = "skip:$id" in busy
     fun busy(id: String) = "task:$id" in busy || running(id) || skipping(id)
     fun freshening(id: String) = "fresh:$id" in busy
-    fun revokingGrant(id: String, kind: String) = "grant:$id:$kind" in busy
     /** True once something has been read, so the page can tell "nothing scheduled" from "not loaded yet". */
     val loaded: Boolean get() = tasks.value != null
 
@@ -644,20 +640,6 @@ internal class ProactiveStore(
     suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean = false): Result<LauncherModels?> =
         attempt { api.launcherModels(machineId, launcher, refresh) }
 
-    /** Revokes one pre-authorized start-grant kind; updates only the saved task so unsaved editor changes stay intact. */
-    suspend fun revokeStartGrant(id: String, kind: String): Result<ScheduledTask> {
-        val key = "grant:$id:$kind"
-        mutable.update { it.copy(busy = it.busy + key) }
-        val result = try {
-            withContext(NonCancellable) {
-                writes.withLock { attempt { api.revokeTaskStartGrant(id, kind) } }
-            }
-        } finally {
-            mutable.update { it.copy(busy = it.busy - key) }
-        }
-        result.onSuccess(::put).onFailure { report(R.string.assistant_proactive_not_saved, it) }
-        return result
-    }
 
     /** Sets or clears the active exact tag filter on the overview list. */
     fun selectTag(tag: String?) {

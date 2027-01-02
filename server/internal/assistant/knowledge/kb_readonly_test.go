@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -135,7 +136,11 @@ func TestKBReadOnlyRecordingSyncReadsAndRefusesDeletion(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "absent")
 	hub := &residentRecordingHub{fakeHub: newFakeHub()}
 	hub.hello.KB = &assistantwire.KBSettings{ReadOnly: true}
-	c := newComponent(t, hub, nil, Options{Dir: dir})
+	rt := residentRecordingRuntime()
+	c := newComponent(t, hub, nil, Options{
+		Dir:              dir,
+		RecordingRuntime: func() *meetingbook.RecordingRuntime { return rt },
+	})
 	r := httptest.NewRecorder()
 	serveHTTP(c, r, httptest.NewRequest("GET", "/api/v1/recordings", nil))
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"recordings":[]`) {

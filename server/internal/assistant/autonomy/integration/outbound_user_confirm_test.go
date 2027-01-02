@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,7 +168,7 @@ func TestMessageSendAsOwnerFollowsOutboundUserConfirm(t *testing.T) {
 			t.Fatalf("audit leaked message text: %s", raw)
 		}
 		st.casMu.Lock()
-		sentAudit := append([]db.SentAsUser(nil), st.sentAudit...)
+		sentAudit := append([]connectorwire.SentAsUser(nil), st.sentAudit...)
 		st.casMu.Unlock()
 		if len(sentAudit) != 1 || sentAudit[0].Connector != "lark" {
 			t.Fatalf("expected 1 sent_as_user row for lark, got %+v", sentAudit)

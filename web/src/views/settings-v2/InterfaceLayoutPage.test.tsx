@@ -37,6 +37,7 @@ import { resetSavedPrompts } from "../../lib/saved-prompts";
 import { SETTINGS_CATEGORY_GROUPS } from "../../lib/settings/compat-routes";
 import { resetHiddenNavPages, setNavPageHidden } from "../../lib/sidebar-display";
 import { adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../lib/sidebar-pages";
+import { primeNavigationSync } from "../../lib/start-page";
 import { connect, reset as resetStore } from "../../lib/store";
 import {
   publicPlacementsSnapshot,
@@ -260,6 +261,8 @@ const overlay = (testId: string): HTMLElement | null => {
 
 beforeAll(async () => {
   await loadPages();
+  // Keep setup/teardown sidebar resets from queueing a lazy hub sync that lands during the zero-network preview test.
+  primeNavigationSync(await import("../../lib/navigation-sync"));
 }, 60_000);
 
 beforeEach(async () => {
@@ -2701,7 +2704,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The opt-in per-computer work folder setting (core/devices.work-dir, #51147) starts hidden: 91 + 1 = 92.
     // The hidden-by-default link routing picker controls (core/link-routing.choose-machine and
     // core/link-routing.remember-rule) add two opt-in hidden entries: 92 + 2 = 94.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("94");
+    // The opt-in remote preview sign-ins shortcut (core/files.preview-signins) adds one: 94 + 1 = 95.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("95");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.

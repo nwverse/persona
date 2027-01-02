@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1080,7 +1081,7 @@ func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
 
 const testBrokenModelRouteError = "There's an issue with the selected model (provider/missing-model). It may not exist or you may not have access to it. Run /model to pick a different model."
 
-func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, Todo, proto.Interaction) {
+func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, todobook.Todo, proto.Interaction) {
 	t.Helper()
 	ft := newFleetTest(t)
 	s, f := ft.s, ft.f
@@ -1092,15 +1093,15 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 	ft.d.setSessions("mac", []proto.Session{row})
 	f.setSessions("mac", row)
 
-	var todo Todo
+	var todo todobook.Todo
 	if supervised {
 		f.settings = &Settings{Main: "main-conv"}
-		todo = Todo{
+		todo = todobook.Todo{
 			ID:          "todo_broken_model",
 			Title:       "Arbitrate report",
 			Origin:      "main-conv",
-			Supervision: &Supervision{Supervisor: "main-conv"},
-			Agents: []TodoAgent{{
+			Supervision: &todobook.Supervision{Supervisor: "main-conv"},
+			Agents: []todobook.TodoAgent{{
 				MachineID: "mac",
 				SessionID: row.SessionID,
 			}},

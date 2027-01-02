@@ -114,6 +114,34 @@ export function hostInputClip(input) {
   return project(12, 'input_clip', input);
 }
 
+export function hostRewindEdit(input) {
+  return project(12, 'rewind_edit', input);
+}
+
+export function hostGraphLayout(input) {
+  return project(12, 'graph_layout', input);
+}
+
+export function hostMinutesWait(input) {
+  return project(12, 'minutes_wait', input);
+}
+
+export function hostPromptCache(input) {
+  return project(12, 'prompt_cache', input);
+}
+
+export function hostSessionInfo(input) {
+  return project(12, 'session_info', input);
+}
+
+export function hostProviderImportLink(input) {
+  return project(12, 'provider_import_link', input);
+}
+
+export function hostInboxSources(input) {
+  return project(12, 'inbox_sources', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -129,6 +157,23 @@ export function hostUsageWindows(input) {
 
 export function hostAgentNames(input) {
   return project(12, 'agent_names', input);
+}
+
+export function hostTodoCounts(input) {
+  return project(12, 'todo_counts', input);
+}
+
+export function hostPrefScope(input) {
+  return project(12, 'pref_scope', input);
+}
+
+export function hostFileTypesExt(input) {
+  return project(12, 'file_types_ext', input);
+}
+
+export function hostFileTypes(head) {
+  if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
+  return send(16, head);
 }
 
 function project(command, kind, input) {
@@ -149,4 +194,12 @@ function send(command, payload) {
   const body = result.stdout.subarray(5, 4 + size).toString('utf8');
   if (size < 1 || result.stdout[4] !== 1) throw new Error('core rejected the input: ' + body);
   return body;
+}
+
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
 }

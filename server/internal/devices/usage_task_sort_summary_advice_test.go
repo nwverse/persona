@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // TestTaskOutcomesSortsByNetNewConsumption pins the first-step default order:
@@ -22,10 +24,10 @@ func TestTaskOutcomesSortsByNetNewConsumption(t *testing.T) {
 	link := base.Add(-20 * time.Minute)
 	release := base.Add(time.Hour)
 
-	mk := func(id, session string, minute time.Time, in, cw, cr, out int64) (db.UsageBucketRow, db.UsageSessionShardRow, db.TodoAgentRow, db.TodoRow) {
-		b := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/w",
+	mk := func(id, session string, minute time.Time, in, cw, cr, out int64) (usagestore.UsageBucketRow, usagestore.UsageSessionShardRow, db.TodoAgentRow, db.TodoRow) {
+		b := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/w",
 			Input: in, CacheWrite: cw, CacheRead: cr, Output: out, Requests: 1}
-		s := db.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/w", SessionID: session,
+		s := usagestore.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/w", SessionID: wireids.SessionID(session),
 			Input: in, CacheWrite: cw, CacheRead: cr, Output: out, Requests: 1}
 		a := db.TodoAgentRow{TodoID: id, MachineID: "m1", SessionID: session, LinkedAt: link, ReleasedAt: &release}
 		td := db.TodoRow{ID: id, Title: id, CreatedAt: link}
@@ -45,8 +47,8 @@ func TestTaskOutcomesSortsByNetNewConsumption(t *testing.T) {
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{ba, bb, bc, bd},
-		shards:  []db.UsageSessionShardRow{sa, sb, sc, sd},
+		buckets: []usagestore.UsageBucketRow{ba, bb, bc, bd},
+		shards:  []usagestore.UsageSessionShardRow{sa, sb, sc, sd},
 		agents:  []db.TodoAgentRow{aa, ab, ac, ad},
 		todos:   []db.TodoRow{ta, tb, tc, td},
 	}

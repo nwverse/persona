@@ -1,23 +1,14 @@
 package codexspare
 
-import (
-	"reflect"
-	"testing"
-)
-
-type fakePort struct {
-	abandoned []string
-}
-
-func (f *fakePort) AbandonFreshStart(id string) { f.abandoned = append(f.abandoned, id) }
+import "testing"
 
 func TestBeforeColdStartDropsRecycledAdoptedSpare(t *testing.T) {
-	f := &fakePort{}
-	if got := BeforeColdStart(f, false, "codex", "spare-id"); got != "" {
+	got, abandoned := BeforeColdStart(false, "codex", "spare-id")
+	if got != "" {
 		t.Fatalf("BeforeColdStart returned %q, want an empty id", got)
 	}
-	if !reflect.DeepEqual(f.abandoned, []string{"spare-id"}) {
-		t.Fatalf("abandoned = %v, want [spare-id]", f.abandoned)
+	if abandoned != "spare-id" {
+		t.Fatalf("abandoned = %v, want [spare-id]", abandoned)
 	}
 }
 
@@ -31,47 +22,43 @@ func TestBeforeColdStartKeepsResumeAndOtherAgents(t *testing.T) {
 		{resume: false, agent: "claude", id: "spare-id"},
 		{resume: false, agent: "codex", id: ""},
 	} {
-		f := &fakePort{}
-		if got := BeforeColdStart(f, tt.resume, tt.agent, tt.id); got != tt.id {
+		got, abandoned := BeforeColdStart(tt.resume, tt.agent, tt.id)
+		if got != tt.id {
 			t.Fatalf("BeforeColdStart(%v, %q, %q) = %q, want %q", tt.resume, tt.agent, tt.id, got, tt.id)
 		}
-		if len(f.abandoned) != 0 {
-			t.Fatalf("BeforeColdStart(%v, %q, %q) abandoned %v", tt.resume, tt.agent, tt.id, f.abandoned)
+		if len(abandoned) != 0 {
+			t.Fatalf("BeforeColdStart(%v, %q, %q) abandoned %v", tt.resume, tt.agent, tt.id, abandoned)
 		}
 	}
 }
 
-func TestFinalLockTargetIdentifiesMovedConversation(t *testing.T) {
-	if target, ok := FinalLockTarget("spare-id", "new-id"); !ok || target != "new-id" {
-		t.Fatalf("FinalLockTarget(spare-id, new-id) = (%q, %v), want (\"new-id\", true)", target, ok)
+func TestLockForTakesTheFinalConversationLock(t *testing.T) {
+	if !NeedsFinalLock("spare-id", "new-id") {
+		t.Fatal("missing lock for new-id")
 	}
-
-	if target, ok := FinalLockTarget("same-id", "same-id"); ok || target != "" {
-		t.Fatalf("FinalLockTarget(same-id, same-id) = (%q, %v), want (\"\", false)", target, ok)
+	if NeedsFinalLock("same-id", "same-id") {
+		t.Fatal("would take the same lock twice")
 	}
 }
 
 // TestFreshSendAfterRecycledAdoptedSpare models the full path: the send holds
 // the adopted spare's id and its lifecycle lock, the spare is recycled, the
-// fresh start drops the never-run id, and FinalLockTarget names the new id for
-// the lock owner to acquire.
+// fresh start drops the never-run id, and the final lock names the new id.
 func TestFreshSendAfterRecycledAdoptedSpare(t *testing.T) {
-	f := &fakePort{}
+
 	const spareID = "spare-id"
 	const newID = "new-id"
 	lockedID := spareID
 
-	id := BeforeColdStart(f, false, "codex", spareID)
+	id, abandoned := BeforeColdStart(false, "codex", spareID)
 	if id != "" {
 		t.Fatalf("recycled spare id survived the fresh-start guard: %q", id)
 	}
 	id = newID
-	target, ok := FinalLockTarget(lockedID, id)
-
-	if !reflect.DeepEqual(f.abandoned, []string{spareID}) {
-		t.Fatalf("abandoned = %v, want [%s]", f.abandoned, spareID)
+	if abandoned != spareID {
+		t.Fatalf("abandoned = %v, want %s", abandoned, spareID)
 	}
-	if !ok || target != newID {
-		t.Fatalf("FinalLockTarget(%q, %q) = (%q, %v), want (%q, true)", lockedID, id, target, ok, newID)
+	if !NeedsFinalLock(lockedID, id) {
+		t.Fatalf("missing final lock for %s", id)
 	}
 }

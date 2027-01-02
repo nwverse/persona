@@ -1,6 +1,8 @@
 // Pure archive format detection, capability/fallback gating, tree building, and error mapping
 // for Wave 37A (file-archive-preview). Zero ArkUI or @kit.* imports.
 
+import { projectedBinaryHead } from './FileTypesProjection.ts';
+
 export const FILE_ARCHIVE_FEATURE: string = 'file_archive';
 export const ARCHIVE_MAX_ENTRIES: number = 10000;
 export const ARCHIVE_MAX_ENTRY_BYTES: number = 50 * 1024 * 1024;
@@ -846,12 +848,17 @@ export function decodeArchivePreviewText(raw: Uint8Array | ArrayBuffer): Archive
   if (bytes.byteLength > ARCHIVE_TEXT_PREVIEW_MAX) {
     return { ok: false, text: '', tooLarge: true, binary: false };
   }
-  for (let i = 0; i < bytes.byteLength; i++) {
-    if (bytes[i] === 0) {
-      return { ok: false, text: '', tooLarge: false, binary: true };
-    }
+  if (projectedBinaryHead(bytes, containsZero)) {
+    return { ok: false, text: '', tooLarge: false, binary: true };
   }
   return { ok: true, text: decodeUtf8Bytes(bytes), tooLarge: false, binary: false };
+}
+
+function containsZero(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
 }
 
 export function inferArchiveEntryMime(nameOrPath: string, serverMime: string = ''): string {

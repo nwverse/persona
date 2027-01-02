@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -25,10 +26,10 @@ func (n *Node) ReportBinary() string {
 }
 
 func (n *Node) codexPublicForPane(pane, raw string) string {
-	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
+	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.identityReader().LegacyHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
 		src, ok := n.codexPool.Source(id)
 		return src.Home(), src.Thread(), ok
-	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
+	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return codexhistory.RolloutPath(home, raw) != "" })
 }
 
 // CodexSessionOf is the public ID of the session a Codex row runs. It locks the Codex registry and may look for files.

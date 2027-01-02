@@ -1,9 +1,18 @@
 package persona.core.data
 
 import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import persona.core.contracts.ConversationBranch
+import persona.core.contracts.Item
+import persona.core.contracts.TailBranch
+import persona.core.domain.rewind.BranchViewState
+import persona.core.domain.rewind.RewindEligibility
+import persona.core.domain.rewind.SelectedBranch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -11,6 +20,10 @@ import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.api.UsageAccount
+import persona.core.domain.StarPromptEvent
+import persona.core.domain.StarPromptState
+import persona.core.domain.StarPromptStep
 import persona.core.domain.counts.CountsViewEvent
 import persona.core.domain.counts.KeptCountsViews
 import persona.core.domain.inbox.InboxBar
@@ -41,6 +54,42 @@ object ProjectionAdapters {
     private val counts = ShadowCountsViewAdapter(worker)
     private val tools = ShadowToolNamesAdapter(worker)
     private val presentation = ShadowLinkPermissionAdapter(worker)
+    private val navigation = ShadowNavigationAdapter(worker)
+    private val usage = ShadowUsageWindowsAdapter(worker)
+    private val language = ShadowReplyLanguageAdapter(worker)
+    private val notices = ShadowInjectedAdapter(worker)
+    private val prompts = ShadowStarPromptAdapter(worker)
+    private val agents = ShadowAgentNamesAdapter(worker)
+    private val rewind = ShadowRewindAdapter(worker)
+    private val forward = ShadowForwardAdapter(worker)
+    private val times = ShadowTimeRuleAdapter(worker)
+
+    fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
+        assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) =
+        rewind.edit(session, item, readOnly, sending, queued, assistant, hasImages, imageOnly, local)
+    fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
+        selection: SelectedBranch?, local: BranchViewState) = rewind.view(items, feed, tails, selection,
+        selection?.let { payloads[it.branchId] }, local)
+    fun forwardWrite(xml: String, block: () -> ObservedForwardBlock?) = forward.write(xml, block)
+    fun forwardRead(text: String, count: Int, parsed: () -> ObservedForwardRead?) = forward.read(text, count, parsed)
+    fun chatTime(time: Instant, now: Instant, zone: ZoneId, unit: TimeUnit?, count: Int) =
+        times.observe(ProjectionKind.ChatTime, time, now, zone, unit, count.toLong())
+    fun agentTime(time: Instant, now: Instant, unit: TimeUnit, count: Long) =
+        times.observe(ProjectionKind.AgentTime, time, now, ZoneId.systemDefault(), unit, count)
+
+    fun injected(text: String, local: Injected?) = notices.observe(text, local)
+    fun starPrompt(before: StarPromptState, event: StarPromptEvent, now: Long, step: StarPromptStep) =
+        prompts.observe(before, event, now, step)
+    fun executionName(kind: String, label: String?, local: String) = agents.observe(ProjectionKind.ExecutionName, kind, label, local)
+    fun sessionName(kind: String, label: String?, local: String) = agents.observe(ProjectionKind.SessionName, kind, label, local)
+
+    internal fun sidebarAlias(raw: String, local: String) = navigation.alias(raw, local)
+    internal fun restoredSidebarKeys(keys: List<String>) = navigation.restored(keys)
+    fun sidebarVisibility(count: Int, enabled: Set<String>, omitted: Set<String>, read: () -> ObservedSidebar) =
+        navigation.visibility(count, enabled, omitted, read)
+    fun usageWindows(accounts: List<UsageAccount>, now: Instant, live: List<UsageAccount>) = usage.observe(accounts, now, live)
+    fun replyLanguage(text: String, fullSize: Int, hint: String?, locale: String, offered: Boolean) =
+        language.observe(text, fullSize, hint, locale, offered)
 
     internal fun countsViews(before: KeptCountsViews, event: CountsViewEvent, after: KeptCountsViews) =
         counts.observe(before, event, after)

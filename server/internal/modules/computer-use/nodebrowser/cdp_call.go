@@ -31,6 +31,7 @@ type browserCallParams struct {
 	SitePolicy   string                   `json:"site_policy"`
 	AllowedSites []string                 `json:"allowed_sites"`
 	Probe        bool                     `json:"probe"`
+	ReadOnly     bool                     `json:"read_only"`
 	Secrets      *proto.BrowserSecretFill `json:"secrets"`
 }
 
@@ -44,6 +45,9 @@ func parseBrowserCallParams(params json.RawMessage) (browserCallParams, error) {
 	}
 	if p.Secrets != nil && (p.Look || p.Probe) {
 		return p, errors.New("browser.call: secrets go with a script")
+	}
+	if p.ReadOnly && p.Secrets != nil {
+		return p, errors.New("browser.call: read_only scripts cannot fill secrets")
 	}
 	switch p.SitePolicy {
 	case "", "legacy":
@@ -95,7 +99,11 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	var dlDir string
 	if !p.Look && !p.Probe {
-		dlDir, err = ensureBrowserDownloadsDir()
+		if validAgentSessionName(p.Session) || strings.HasPrefix(p.Session, "agent-") {
+			dlDir, err = ensureBrowserDownloadsDirFor(p.Session)
+		} else {
+			dlDir, err = ensureBrowserDownloadsDir()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -105,6 +113,7 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 	defer guard.cleanup(ctx)
 
 	tabs := newCDPCallTabs(p.Session, client, guard, dlDir)
+	tabs.readOnly = p.ReadOnly
 	unsubTabs := client.subscribe(tabs.onEvent)
 	defer unsubTabs()
 
@@ -142,11 +151,17 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	result := map[string]any{}
 	if p.Look {
-		snap, snapErr := cdpEvalString(cctx, client, p1SessionID, cdpSnapshotExpr(p.Full))
+		snap, tree, track, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full, true)
+		if track != nil {
+			defer track.release()
+		}
 		if snapErr != nil {
 			result["error"] = snapErr.Error()
 		} else {
 			result["snapshot"] = snap
+			if tree != nil {
+				result["semantic_tree"] = tree
+			}
 		}
 		u, title := cdpReadPageMeta(cctx, client, p1SessionID)
 		if denied := guard.denied(); denied != "" {
@@ -171,7 +186,13 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 			}
 		}
 		raw, _ := json.Marshal(result)
-		res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
+		clipped := clipJSON(raw)
+		// Commit only the semantic entries present in the final clipped payload so refs dropped by the byte cap keep
+		// their prior baseline state and are re-reported on a later Look. The per-tab lock is still held via track.
+		if track != nil {
+			track.commit(cdpSemanticDeliveryFromOutput(clipped))
+		}
+		res := &proto.ComputerResult{Output: json.RawMessage(clipped)}
 		res.Image = capture.ScreenshotImage(shotPath)
 		return res, nil
 	}
@@ -361,10 +382,11 @@ func cdpCaptureScreenshot(ctx context.Context, client *cdpClient, sessionID, sho
 const maxTrackedDetached = 512
 
 type cdpCallTabs struct {
-	session string
-	client  *cdpClient
-	guard   *cdpSiteGuard
-	dlDir   string
+	session  string
+	client   *cdpClient
+	guard    *cdpSiteGuard
+	dlDir    string
+	readOnly bool
 
 	attachMu         sync.Mutex // serializes first-time alias attach inside a single call
 	mu               sync.Mutex
@@ -744,7 +766,7 @@ func cdpRunScript(ctx context.Context, client *cdpClient, tabs *cdpCallTabs, use
 	})
 	defer closeBindings()
 
-	raw, err := cdpEval(sctx, client, runnerSessionID, cdpRunnerWrapperExpr(userScript), true)
+	raw, err := cdpEval(sctx, client, runnerSessionID, cdpRunnerWrapperExprMode(userScript, tabs.readOnly), true)
 	closeBindings()
 	consoleMu.Lock()
 	consoleText := strings.TrimSpace(consoleBuf.String())
@@ -801,9 +823,27 @@ func handleCDPHostBinding(ctx context.Context, client *cdpClient, runnerSessionI
 	}, nil)
 }
 
+func cdpReadOnlyHostOp(op string) bool {
+	switch op {
+	case "snapshot", "title", "url", "waitForURL", "waitForSelector":
+		return true
+	}
+	return false
+}
+
 func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs, req cdpHostReq) (any, error) {
+	if tabs.readOnly && !cdpReadOnlyHostOp(req.Op) {
+		return nil, &rpc.Error{Code: "browser_read_only_denied", Message: "browser_read_only_denied: " + req.Op}
+	}
 	if req.Op == "newPage" {
 		return tabs.newPage(ctx)
+	}
+	if req.Op == "finish" {
+		closed, err := cdpSessions.closeSession(ctx, client, tabs.session)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "closed": closed}, nil
 	}
 	tabSID, err := tabs.sessionFor(ctx, req.Page)
 	if err != nil {
@@ -845,7 +885,18 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 			_ = json.Unmarshal(req.Args[0], &opts)
 		}
 		full := opts.Full || opts.Scope == "full_page"
-		return cdpEvalString(ctx, client, tabSID, cdpSnapshotExpr(full))
+		alias := req.Page
+		if alias == "" {
+			alias = "p1"
+		}
+		snap, _, track, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full, false)
+		if track != nil {
+			track.release()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return snap, nil
 
 	case "click":
 		var target string

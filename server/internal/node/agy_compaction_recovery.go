@@ -69,12 +69,12 @@ func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew
 	}
 	cursor, compacted := agy.ObserveCompaction(&n.mu, &n.agyCompactions, id, startedNew, readable, u.Checkpoints(), u.LastInput())
 	if compacted {
-		n.contextCompacted(id)
+		n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 	}
 	return cursor
 }
 
 func (n *Node) explicitRuntimeContextCompacted(id string, cursor *agyCompactionCursor) {
 	cursor.MarkExplicitPending()
-	n.contextCompacted(id)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 }

@@ -6,13 +6,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // unstartedTodo uses durable state, not the old process's retrying, reusing or receipt maps. Even a released
 // agent means this task has run before; a user-completed or cancelled task must stay closed.
-func unstartedTodo(t Todo) bool {
+func unstartedTodo(t todobook.Todo) bool {
 	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0 && (t.SomedayUntil == nil || !t.SomedayUntil.After(time.Now()))
 }
 
@@ -25,7 +26,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 	}
 	// Read plans before changing any: writing one task's error updates the whole plan's UpdatedAt, including
 	// its other interrupted starts. Old plans are left alone rather than reviving historical work on deployment.
-	waiting := s.todosWhere(ctx, "*", func(t *Todo) bool { return todoWaitsForStart(*t, before) })
+	waiting := s.book().WaitingStarts(ctx, before)
 	plans, err := loadTodoPlans(ctx, s, waiting)
 	if err != nil {
 		return err
@@ -72,7 +73,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 				continue
 			}
 			if pt.startAttempt != nil {
-				if todo, ok := s.todoNow(pt.TodoID); !ok || !todoWaitsForStart(todo, pt.startAttempt.Since) {
+				if todo, ok := s.book().Now(pt.TodoID); !ok || !todobook.TodoWaitsForStart(todo, pt.startAttempt.Since) {
 					continue
 				}
 				pt.planID, pt.planIndex = p.ID, i
@@ -80,7 +81,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 					continue
 				}
 			} else if startsWithPersonalAgent(pt) {
-				keep, err := rolepipeline.PreservePersonalStart(ctx, personalHost{s, Todo{ID: pt.TodoID}})
+				keep, err := rolepipeline.PreservePersonalStart(ctx, personalHost{s, todobook.Todo{ID: pt.TodoID}})
 				if err != nil {
 					failures = append(failures, err)
 					continue
@@ -89,7 +90,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 					continue
 				}
 			}
-			failed, err := s.failTodoIf(ctx, pt.TodoID, reason, func(t Todo) bool {
+			failed, err := s.failTodoIf(ctx, pt.TodoID, reason, func(t todobook.Todo) bool {
 				return unstartedTodo(t) && (t.PlanID == p.ID || pt.ReuseTodo == t.ID) && t.Origin == p.Conversation
 			}, pt.run)
 			if err != nil {
@@ -120,7 +121,7 @@ func (s *Service) reportInterruptedStart(ctx context.Context, p *TaskPlan, pt Pl
 	s.tasks.mu.Unlock()
 	_, err := s.appendFeedAt(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
 		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
-	if todo, ok := s.todoNow(pt.TodoID); ok {
+	if todo, ok := s.book().Now(pt.TodoID); ok {
 		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
 		s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
 	}

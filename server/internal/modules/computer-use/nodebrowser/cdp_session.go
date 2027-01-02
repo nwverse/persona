@@ -21,6 +21,7 @@ const maxCDPTabsPerSession = 16
 type cdpSessionState struct {
 	opMu     sync.Mutex // serializes target creation/re-creation per session to prevent TOCTOU orphan tabs
 	mu       sync.Mutex
+	session  string
 	pages    map[string]string // alias (e.g. "p1", "p2") -> Chromium targetId
 	nextPage int
 }
@@ -40,6 +41,8 @@ func (s *cdpSessionStore) reset() {
 	s.mu.Lock()
 	s.sessions = map[string]*cdpSessionState{}
 	s.mu.Unlock()
+	cdpSemanticHistory.reset()
+	cdpSnapshotLocks.reset()
 }
 
 func (s *cdpSessionStore) get(session string) *cdpSessionState {
@@ -47,7 +50,7 @@ func (s *cdpSessionStore) get(session string) *cdpSessionState {
 	defer s.mu.Unlock()
 	st := s.sessions[session]
 	if st == nil {
-		st = &cdpSessionState{pages: map[string]string{}, nextPage: 1}
+		st = &cdpSessionState{session: session, pages: map[string]string{}, nextPage: 1}
 		s.sessions[session] = st
 	}
 	return st
@@ -67,14 +70,58 @@ func (s *cdpSessionStore) removeTarget(targetID string) {
 	}
 	s.mu.Unlock()
 	for _, st := range states {
+		var dropped []string
 		st.mu.Lock()
 		for alias, tid := range st.pages {
 			if tid == targetID {
 				delete(st.pages, alias)
+				dropped = append(dropped, cdpSemanticKey(st.session, alias))
 			}
 		}
 		st.mu.Unlock()
+		for _, key := range dropped {
+			cdpSnapshotLocks.dropKey(key)
+		}
 	}
+}
+
+// closeSession closes every tracked Chromium target for one session and drops its state.
+func (s *cdpSessionStore) closeSession(ctx context.Context, client *cdpClient, session string) (int, error) {
+	if session == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	st := s.sessions[session]
+	if st == nil {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	delete(s.sessions, session)
+	s.mu.Unlock()
+	st.opMu.Lock()
+	defer st.opMu.Unlock()
+	st.mu.Lock()
+	targets := make([]string, 0, len(st.pages))
+	for alias, tid := range st.pages {
+		cdpSnapshotLocks.dropKey(cdpSemanticKey(st.session, alias))
+		if tid != "" {
+			targets = append(targets, tid)
+		}
+	}
+	st.pages = map[string]string{}
+	st.mu.Unlock()
+	closed := 0
+	var firstErr error
+	for _, tid := range targets {
+		if err := client.call(ctx, "", "Target.closeTarget", map[string]any{"targetId": tid}, nil); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		closed++
+	}
+	return closed, firstErr
 }
 
 func mergePrunedTargets(dst, src map[string]string) map[string]string {
@@ -111,10 +158,12 @@ func (s *cdpSessionStore) pruneClosedTargetsLocked(ctx context.Context, client *
 		}
 	}
 	var pruned map[string]string
+	var dropped []string
 	st.mu.Lock()
 	for alias, tid := range st.pages {
 		if _, ok := live[tid]; !ok {
 			delete(st.pages, alias)
+			dropped = append(dropped, cdpSemanticKey(st.session, alias))
 			if pruned == nil {
 				pruned = map[string]string{}
 			}
@@ -122,6 +171,9 @@ func (s *cdpSessionStore) pruneClosedTargetsLocked(ctx context.Context, client *
 		}
 	}
 	st.mu.Unlock()
+	for _, key := range dropped {
+		cdpSnapshotLocks.dropKey(key)
+	}
 	return pruned
 }
 

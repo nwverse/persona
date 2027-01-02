@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -36,7 +37,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	main := cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID
 	leader := s.runtimeLeadEligible(ctx, p.SessionID) && s.sameMachine(p.MachineID, s.directionMachine(ctx, cfg, p.SessionID))
 	loadErr := s.ensureTodosLoaded(ctx)
-	worker, isWorker := s.todos.activeTodo([2]string{p.MachineID, p.SessionID})
+	worker, isWorker := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID})
 	// The owner's other conversations read their own scope, as a leader does, once the budget admits them (#24669).
 	if !main && !leader && !isWorker && s.compactRecoveryBudget(ctx, p) == 0 {
 		return out
@@ -46,7 +47,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		out.Unknown = "visibility"
 		return out
 	}
-	slices.SortFunc(todos, func(a, b Todo) int {
+	slices.SortFunc(todos, func(a, b todobook.Todo) int {
 		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
 			return c
 		}
@@ -191,7 +192,7 @@ func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) in
 		return compactRecoveryBytes
 	}
 	if s.ensureTodosLoaded(ctx) == nil {
-		if _, ok := s.todos.activeTodo([2]string{p.MachineID, p.SessionID}); ok {
+		if _, ok := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID}); ok {
 			return 3 * 1024
 		}
 	}
@@ -215,7 +216,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 }
 
 func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) ContextResult {
-	if p.RecoveryID == "" || s.schedule().CleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
+	if p.RecoveryID == "" || s.schedule().OwnerRunOmitsSnapshot(ctx, p.MachineID, p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
 		return ContextResult{}
 	}
 	budget := s.compactRecoveryBudget(ctx, p)
@@ -251,7 +252,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 
 type waitHost struct {
 	s            *Service
-	todos        []Todo
+	todos        []todobook.Todo
 	machine, sid string
 	loadErr      error
 	hidden       map[string]bool
@@ -283,7 +284,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return
 	}
 	var queued map[string]*PlanTask
-	if slices.ContainsFunc(h.todos, func(t Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
+	if slices.ContainsFunc(h.todos, func(t todobook.Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
 		var err error
 		if queued, err = s.queuedTodoTasks(ctx); err != nil {
 			p.MissingLaunch()
@@ -304,7 +305,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if t.DoneAt != nil {
 			continue
 		}
-		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
+		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todobook.TodoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
 			p.Launching(t.ID)
 		}
 		if t.Origin != "" && currentDelivery(t).WaitsForOwner() {
@@ -330,7 +331,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	// recorded in the question book, including workers of visible tasks.
 	main := cfg.Main
 	open := func(id string) bool {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return ok && t.DoneAt == nil && t.CancelledAt == nil
 	}
 	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), open, func(askTodo) bool { return false }) {
@@ -375,10 +376,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	}
 }
 
-func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, worker Todo, isWorker bool) ([]Todo, map[string]bool) {
-	todos := s.todos.recoveryTasks(sid, main, worker.ID, isWorker)
+func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, worker todobook.Todo, isWorker bool) ([]todobook.Todo, map[string]bool) {
+	todos := s.book().RecoveryTasks(sid, main, worker.ID, isWorker)
 	hidden := s.privateSeats(ctx, sid)
-	todos = slices.DeleteFunc(todos, func(t Todo) bool {
+	todos = slices.DeleteFunc(todos, func(t todobook.Todo) bool {
 		return hidden[t.Origin] || hidden[t.DirectionID] || hidden[t.ConversationID] || t.Supervision != nil && hidden[t.Supervision.Supervisor]
 	})
 	return todos, hidden
@@ -397,7 +398,7 @@ func (h mainChatHost) RollingState(ctx context.Context, machine, sid string) str
 	if hidden == nil {
 		return ""
 	}
-	state := mainchat.NewRollingState(machine, sid, time.Now().In(s.location(ctx)), s.todos.segmentTasks(sid, hidden))
+	state := mainchat.NewRollingState(machine, sid, time.Now().In(s.location(ctx)), s.book().SegmentTasks(sid, hidden))
 	state.ReadDecisions(ctx, s.todoDB())
 	return s.mainState(ctx, machine, sid, state, s.visibleLedgerUserDecisions(ctx, machine, sid, true, ""))
 }

@@ -89,7 +89,7 @@ func (x *suggesting) grounds() assist.SuggestGrounds {
 // reply policy.
 func (x *suggesting) hold(cfg assistantwire.InboxConfig) {
 	x.cfg, x.policy = cfg, record.ReplyPolicySpec{}
-	if x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent {
+	if x.in.Kind == record.SuggestReply || x.in.Kind == record.SuggestAgent {
 		x.policy = record.CompileReplyPolicy(cfg.ReplyPolicy)
 	}
 }
@@ -413,18 +413,18 @@ var errAgentUnlinked = errSuggestion{"the linked Agent is no longer on this inbo
 var errHandoffTaskChanged = errSuggestion{"the item's linked task changed while validating the handoff target: choose an eligible target or fall back to reply/agent"}
 
 // target checks where a suggested Agent or hand-off goes, and the task a follow waits for.
-func (x *suggesting) target(ctx context.Context, follow *InboxFollow) (to suggestTarget, err error) {
+func (x *suggesting) target(ctx context.Context, follow *assistantwire.InboxFollow) (to suggestTarget, err error) {
 	s, in := x.s, &x.in
 	to.tier = in.Tier
 	switch {
-	case in.Kind == SuggestAgent && in.Session != "":
+	case in.Kind == record.SuggestAgent && in.Session != "":
 		if to.agent, to.agentTitle, err = validateReusableInboxAgent(ctx, s, x.session, x.it.ChainAgents(), in.Machine, in.Session); err != nil {
 			return to, err
 		}
 		if err = x.again(ctx); err == nil {
 			err = x.aimed(to)
 		}
-	case in.Kind == SuggestAgent && (in.Tier != "" || strings.TrimSpace(in.Cwd) != "" || in.Readonly):
+	case in.Kind == record.SuggestAgent && (in.Tier != "" || strings.TrimSpace(in.Cwd) != "" || in.Readonly):
 		in.Cwd, to.cwdFallback, to.tier, err = inboxreconcile.ResolveNewInboxAgentSuggestion(in.Cwd, in.Tier, in.Readonly,
 			func() (string, bool, error) {
 				return guardInboxAgentCwd(ctx, s, x.session, in.Machine, in.Cwd, "", true)
@@ -440,7 +440,7 @@ func (x *suggesting) target(ctx context.Context, follow *InboxFollow) (to sugges
 			return to, errSuggestion{err.Error()}
 		}
 		err = x.again(ctx)
-	case in.Kind == SuggestHandoff:
+	case in.Kind == record.SuggestHandoff:
 		to.todoID = taskapp.ProspectiveTodoID(x.todoID(), in.TaskLink)
 		if to.handoff, err = s.validateHandoffTarget(ctx, to.todoID, x.session, in.Machine, in.Session); err != nil {
 			return to, err
@@ -463,14 +463,14 @@ func (x *suggesting) target(ctx context.Context, follow *InboxFollow) (to sugges
 
 // link links the item to its task, first of all: the rest of the hand-in is about the linked item. done says that there is
 // nothing else to keep.
-func (x *suggesting) link(ctx context.Context, follow *InboxFollow, to suggestTarget) (res *assistantwire.TwinTaskLinkResult, done bool, err error) {
+func (x *suggesting) link(ctx context.Context, follow *assistantwire.InboxFollow, to suggestTarget) (res *assistantwire.TwinTaskLinkResult, done bool, err error) {
 	in, id := x.in, x.it.ID
 	linked, err := taskapp.ApplyTwinTaskLink(ctx, x.s, assistantwire.ExternalInboxItemID(id), *in.TaskLink)
 	if err != nil {
 		return nil, true, errSuggestion{err.Error()}
 	}
 	if follow != nil && follow.TargetKind == assistantwire.FollowTargetTask {
-		if t, ok := x.s.todoNow(string(follow.TaskID)); !ok || t.DoneAt != nil || t.Cancelled() {
+		if t, ok := x.s.book().Now(string(follow.TaskID)); !ok || t.DoneAt != nil || t.Cancelled() {
 			return &linked, true, errSuggestion{fmt.Sprintf("follow.task_id %q became terminal before follow could be saved", follow.TaskID)}
 		}
 	}
@@ -488,7 +488,7 @@ func (x *suggesting) link(ctx context.Context, follow *InboxFollow, to suggestTa
 		return &linked, true, nil
 	case (in.Kind != "" || in.Follow != nil || in.Reported != nil) && !x.it.Open():
 		return &linked, true, errSuggestFiled
-	case in.Kind == SuggestHandoff && to.handoff.Role == handoffRoleTask && x.it.Agent.TodoID != to.todoID:
+	case in.Kind == record.SuggestHandoff && to.handoff.Role == handoffRoleTask && x.it.Agent.TodoID != to.todoID:
 		return &linked, true, errHandoffTaskChanged
 	}
 	return &linked, !more, nil
@@ -540,7 +540,7 @@ func (x *suggesting) card(ctx context.Context, in *assist.SuggestIn, to suggestT
 			g.LintReport, g.Note = outboundvoice.AttachComposeInboxAnnotations(lang, g.LintReport, g.Note, c.applied, g.Text, c.res.BaselineText(), missingDec, dialectRes)
 			g.ComposeAnnotated = c.applied || missingDec || dialectRes
 		}
-	case SuggestAgent:
+	case record.SuggestAgent:
 		if to.agent.SessionID() != "" {
 			g.MachineID, g.SessionID, g.TargetTitle, g.Cwd = to.agent.MachineID(), to.agent.SessionID(), to.agentTitle, ""
 			break
@@ -549,7 +549,7 @@ func (x *suggesting) card(ctx context.Context, in *assist.SuggestIn, to suggestT
 			g.MachineID = m.ID
 		}
 		g.Tier, g.Model, g.Readonly = to.tier, in.Model, in.Readonly
-	case SuggestHandoff:
+	case record.SuggestHandoff:
 		g.MachineID, g.SessionID, g.TargetTitle = to.handoff.MachineID, to.handoff.SessionID, to.handoff.Title
 	}
 	return g
@@ -563,7 +563,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	if err := in.Check(); err != nil {
 		return refuse("", nil, errSuggestion{err.Error()})
 	}
-	var follow *InboxFollow
+	var follow *assistantwire.InboxFollow
 	var loc *time.Location
 	if in.Follow != nil {
 		var err error
@@ -571,7 +571,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			return refuse("", nil, err)
 		}
 	}
-	if in.Follow != nil || in.Kind == SuggestAgent {
+	if in.Follow != nil || in.Kind == record.SuggestAgent {
 		loc = s.location(ctx)
 	}
 	if s.inboxReady(ctx) != nil {
@@ -621,7 +621,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			return refuse("", nil, err)
 		}
 	}
-	instructionID, authorizes := "", in.Kind == record.SuggestReply || in.Kind == SuggestAgent
+	instructionID, authorizes := "", in.Kind == record.SuggestReply || in.Kind == record.SuggestAgent
 	if inboxsend.IsLegacyReplyPolicyConfig(x.cfg.ReplyPolicy) {
 		if authorizes && record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) {
 			if instructionID, err = x.instructed(ctx); err != nil {
@@ -674,7 +674,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			return refuse("", linkRes, errStaleInboxTurn)
 		}
 		review := x.it.ExternalReview != nil
-		if !review && x.it.ExternallyRouted() && (x.it.Urgent || x.it.OwnerOK()) && in.Kind == SuggestConclusion {
+		if !review && x.it.ExternallyRouted() && (x.it.Urgent || x.it.OwnerOK()) && in.Kind == record.SuggestConclusion {
 			return refuse("", linkRes, errSuggestion{"leave the item open for the owner's follow-up"})
 		}
 		out := x.in // the check of the text may turn a reply into a handback
@@ -704,7 +704,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			answer = answer.WithFollow(follow, loc)
 		}
 		if review {
-			answer = answer.WithReview(out.Note, s.inbox.sourceName(x.it.Source), inboxTriageRev)
+			answer = answer.WithReview(out.Note, s.inbox.sourceName(x.it.Source), record.TierRev)
 		}
 		done, err := x.v.Take(ctx, answer, suggested)
 		if errors.Is(err, ledger.ErrViewMoved) {
@@ -736,13 +736,13 @@ func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledg
 		return err
 	}
 	if trigger, ready := done.Ready(); ready {
-		notifyAutoAgentReady(ctx, s, id, done.Version(), trigger)
+		s.inbox.timing.NotifyReady(ctx, id, done.Version(), trigger)
 	}
 	if now := time.Now(); g != nil && g.AutoStartAt != nil {
 		if g.AutoStartAt.After(now) {
-			syncInboxAutoStartWake(s, x.cfg.Agent, now)
+			s.inbox.timing.SyncAutoStartWake(x.cfg.Agent, now)
 		} else {
-			go checkInboxAutoAgents(context.WithoutCancel(ctx), s, now)
+			go s.inbox.timing.Check(context.WithoutCancel(ctx), now)
 		}
 	}
 	if g != nil && g.Kind == record.SuggestReply && x.from == nil {

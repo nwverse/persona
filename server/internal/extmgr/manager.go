@@ -31,9 +31,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -165,10 +167,9 @@ type Options struct {
 	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
-	RecordingBridge func() any
-	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
-	// runs the current personad executable; an integration harness can point it at a separately built personad.
-	BuiltinExecutable string
+	RecordingBridge   func() any
+	BuiltinExecutable string                         // Integration tests can replace the current personad executable.
+	ExtraBuiltins     []builtinext.StandardExtension // Additional subcommands of that test executable.
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
 	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
@@ -281,6 +282,7 @@ type Manager struct {
 	build         update.Build
 	logger        *log.Logger
 	store         Store
+	sentStore     sentstore.Cache
 	kbHealth      kbHealthCache
 	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations

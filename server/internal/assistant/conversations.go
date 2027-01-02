@@ -6,6 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
@@ -30,8 +38,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,13 +49,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"math"
-	"slices"
-	"sort"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 // archive is the owner of the archived conversations (conversation/archive). The root gives it its providers.
@@ -562,6 +565,9 @@ func conversationName(c proto.Session, main string) string {
 	}
 	return "新对话"
 }
+func (s *Service) conversationDisplayName(ctx context.Context, c proto.Session, cfg Settings) string {
+	return cmp.Or(s.activeDirectionName(ctx, cfg, c.SessionID, c.Title), conversationName(c, cfg.Main))
+}
 
 // Former chats may have been renamed or resumed. Use replacement order and
 func (s *Service) formerMainList(ctx context.Context, self string, list []proto.Session, limit int) (string, error) {
@@ -613,6 +619,9 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].UpdatedAt.After(list[j].UpdatedAt) })
 	q := strings.ToLower(strings.TrimSpace(a.Query))
+	titles, _ := s.titles.Snapshot()
+	directionNames := s.directionSessionNames(ctx, s.settings(ctx), titles)
+	names := botcard.DisplayNames(directionNames, list, func(c proto.Session) string { return conversationName(c, main) })
 	tag := strings.TrimSpace(a.Tag)
 	loc := s.location(ctx)
 	var b strings.Builder
@@ -622,7 +631,7 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		if c.SessionID != self && s.isAside(ctx, c.SessionID) {
 			continue // a side chat folds under its conversation and takes no messages (aside_policy.go)
 		}
-		name := conversationName(c, main)
+		name := names[c.SessionID]
 		if q != "" && !strings.Contains(strings.ToLower(name+"\n"+c.LastText), q) {
 			continue
 		}
@@ -722,7 +731,7 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 	if err != nil {
 		return "", err
 	}
-	head := fmt.Sprintf("「%s」 %s (%s)", conversationName(c, s.settings(ctx).Main), c.SessionID, stateNames[c.State]) +
+	head := fmt.Sprintf("「%s」 %s (%s)", s.conversationDisplayName(ctx, c, s.settings(ctx)), c.SessionID, stateNames[c.State]) +
 		s.logicalHistory().ConversationExecutionView(c.MachineID, c.SessionID, c, false).ReadHeaderSuffix(c.State)
 	return readTranscriptText(ctx, notice+head, s.logicalHistory().ReadLink(ctx, c.SessionID, a.Query), items, a.transcriptReadOptions) + segments, nil
 }
@@ -771,7 +780,7 @@ func (s *Service) toolConversationRename(ctx context.Context, self string, args 
 		started = time.Now()
 	}
 	title := titlebook.Day(started, s.location(ctx)) + " | " + a.Kind + " | " + topic
-	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_rename", title, "rename "+conversationName(c, s.settings(ctx).Main)+" to "+title, args, "nothing changed"); err != nil {
+	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_rename", title, "rename "+s.conversationDisplayName(ctx, c, s.settings(ctx))+" to "+title, args, "nothing changed"); err != nil {
 		return "", err
 	}
 	who := titleByAssistant
@@ -807,7 +816,7 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 		}
 		return "", err
 	}
-	name := conversationName(c, s.settings(ctx).Main)
+	name := s.conversationDisplayName(ctx, c, s.settings(ctx))
 	action := map[bool]string{true: "archive", false: "unarchive"}[on]
 	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_"+action, "", action+" "+name, args, "nothing changed"); err != nil {
 		return "", err
@@ -1009,7 +1018,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if err := s.dispatchSendGuard(ctx, self, c.MachineID, c.SessionID, a.Text); err != nil {
 		return "", err
 	}
-	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_send", a.Text, conversationName(c, s.settings(ctx).Main)+"\n\n"+a.Text, args, "nothing was sent"); err != nil {
+	cfg := s.settings(ctx)
+	name := s.conversationDisplayName(ctx, c, cfg)
+	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_send", a.Text, name+"\n\n"+a.Text, args, "nothing was sent"); err != nil {
 		return "", err
 	}
 	// Authority checks above use the source; relay identity must retain the actual side sender.
@@ -1032,7 +1043,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		}
 		s.relays.ReportSpawn(self, c.SessionID) // a quiet report still answers the conversation that opened this one
 		s.publish(ctx)                          // the receiver shows it waiting above its composer
-		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again.", conversationName(c, s.settings(ctx).Main), n), nil
+		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again.", name, n), nil
 	}
 	if mode == keptwatch.WakeByDeadline {
 		now := time.Now().UTC() // quiet deadline: kept DeferredWake+WakeAt with a durable wait; natural wake cancels it
@@ -1043,20 +1054,19 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.scheduleDeferredWake(ctx, self, c.SessionID, c.MachineID, wakeAt, now)
 		s.relays.ReportSpawn(self, c.SessionID)
 		s.publish(ctx)
-		return keptwatch.KeptDeadlineAnswer(conversationName(c, s.settings(ctx).Main), n, wakeAt, s.location(ctx), now), nil
+		return keptwatch.KeptDeadlineAnswer(name, n, wakeAt, s.location(ctx), now), nil
 	}
 	quote, err := s.resolveQuote(ctx, self, a.Quote) // before ReserveSend: a refused quote uses up no rate
 	if err != nil {
 		return "", err
 	}
-	cfg := s.settings(ctx)
 	route := s.relayRouteFor(ctx, self)
 	normPriority, effectiveUrgent, effectiveInterject, err := relaypriority.ValidateRelay(a.Priority, a.Interrupt, quote != nil, route.FromMain, cfg.UrgentRelay)
 	if err != nil {
 		return "", err
 	}
 	fanoutAccepted, fanoutAt := false, time.Now()
-	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) {
+	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) && !relay.SenderExempt(cfg.Main, self, s.isLeader(ctx, self)) {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
 			n, ok := s.keepRelayLater(c.SessionID, relay.Message{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true, ContentTaint: ct})
@@ -1066,7 +1076,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			due := s.scheduleDeferredWake(ctx, self, c.SessionID, c.MachineID, time.Time{}, fanoutAt)
 			s.relays.ReportSpawn(self, c.SessionID)
 			s.publish(ctx)
-			return keptwatch.KeptAnswer(conversationName(c, cfg.Main), n, due.Sub(fanoutAt)), nil
+			return keptwatch.KeptAnswer(name, n, due.Sub(fanoutAt)), nil
 		}
 		defer func() {
 			if !fanoutAccepted {
@@ -1094,7 +1104,6 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if quote != nil {
 		s.keepQuote(ctx, self, *quote) // before it goes in: the receiver may hand out work in the turn it starts
 	}
-	name := conversationName(c, cfg.Main)
 	var forget, release func()
 	msg.Handover, forget = s.handoverFor(ctx, self, c.SessionID, name, quote)
 	defer forget()
@@ -1194,7 +1203,7 @@ func (s *Service) relayFrom(ctx context.Context, self string) (string, error) {
 	}
 	name := "另一段对话"
 	if c, err := s.assistantConversation(ctx, self); err == nil {
-		name = conversationName(c, s.settings(ctx).Main)
+		name = s.conversationDisplayName(ctx, c, s.settings(ctx))
 	}
 	return name, nil
 }
@@ -1292,18 +1301,18 @@ type taskConversationHost struct{ s *Service }
 
 func (h taskConversationHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
 func (h taskConversationHost) Load(ctx context.Context) error     { return h.s.ensureTodosLoaded(ctx) }
-func taskConversationLinks(task Todo) []db.TodoAgentRow {
+func taskConversationLinks(task todobook.Todo) []db.TodoAgentRow {
 	links := make([]db.TodoAgentRow, 0, len(task.Agents))
 	for _, a := range task.Agents {
 		links = append(links, db.TodoAgentRow{MachineID: a.MachineID, SessionID: a.SessionID, Via: a.Via, DismissedAt: a.DismissedAt})
 	}
 	return links
 }
-func taskConversationRead(task Todo) taskapp.ConversationTask {
+func taskConversationRead(task todobook.Todo) taskapp.ConversationTask {
 	return taskapp.RestoreConversationTask(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
 }
 func (h taskConversationHost) Find(id string) (taskapp.ConversationTask, bool) {
-	task, exists := h.s.todoNow(id)
+	task, exists := h.s.book().Now(id)
 	return taskConversationRead(task), exists
 }
 func (h taskConversationHost) Insert(ctx context.Context, id, request string, session proto.Session) (taskapp.ConversationTask, error) {
@@ -1313,7 +1322,7 @@ func (h taskConversationHost) Insert(ctx context.Context, id, request string, se
 	return taskConversationRead(task), err
 }
 func (h taskConversationHost) Link(ctx context.Context, id string, session proto.Session) error {
-	task, _ := h.s.todoNow(id)
+	task, _ := h.s.book().Now(id)
 	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskapp.ConversationVia, todoAgentLinkMode{started: true})
 }
 func (h taskConversationHost) Supervisor(ctx context.Context, session proto.Session) string {
@@ -1356,23 +1365,17 @@ func (h taskConversationHost) Start(ctx context.Context, p StartParams, start fu
 	return h.s.startUserWith(ctx, p, start)
 }
 func (h taskConversationHost) Tasks() []taskapp.ConversationTask {
-	h.s.todos.mu.RLock()
-	defer h.s.todos.mu.RUnlock()
-	tasks := make([]taskapp.ConversationTask, 0)
-	for _, task := range h.s.todos.todos {
-		tasks = append(tasks, taskConversationRead(*task))
-	}
-	return tasks
+	return h.s.book().ConversationTasks()
 }
 func (h taskConversationHost) Root(ctx context.Context, session string) string {
 	return h.s.logicalSessionRoot(ctx, session)
 }
-func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (Todo, bool, error) {
+func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (todobook.Todo, bool, error) {
 	id, found, err := taskapp.ConversationOf(ctx, taskConversationHost{s}, machine, session)
-	task, _ := s.todoNow(id)
+	task, _ := s.book().Now(id)
 	return task, found, err
 }
-func taskConversationBinding(task Todo) (SessionRef, bool) {
+func taskConversationBinding(task todobook.Todo) (SessionRef, bool) {
 	return taskapp.ConversationBinding(task.ID, taskConversationLinks(task))
 }
 
@@ -1582,16 +1585,5 @@ func (s *Service) availWorkEvents(ctx context.Context, since time.Time) ([]db.Wo
 
 // availOpenTasks is how many tasks are open now; -1 when the to-dos are not loaded.
 func (s *Service) availOpenTasks() int {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if !s.todos.loaded {
-		return -1
-	}
-	n := 0
-	for _, t := range s.todos.todos {
-		if t != nil && t.DoneAt == nil && !t.Cancelled() {
-			n++
-		}
-	}
-	return n
+	return s.book().AvailableOpenCount()
 }

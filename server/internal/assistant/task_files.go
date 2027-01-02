@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -12,10 +13,6 @@ import (
 // type, the names the rest of the package calls them by, and the Host they reach the rest of the assistant through.
 // Which files a task's Agent hands over, their copies, what each task handed over so far and the turn's whole answer
 // are the component's.
-
-// taskFileBook is what each task handed over, by todo id: todos.go's taskFiles field, which the component reads and
-// writes.
-type taskFileBook = taskfiles.Book
 
 // taskFile is one file a task handed over, the component's File under the root's name: a receipt (tasks_follow.go), a
 // quiet notice (quiet.go) and a task notice (supervise_events.go) carry it.
@@ -38,12 +35,12 @@ func taskFilePrompts(files []taskFile) []prompts.TaskFile {
 // taskFiles is the Service's task files. They hold no state but the to-do book's taskFiles field, so each use makes
 // them on that field, on a Service a test builds as a literal too.
 func (s *Service) taskFiles() *taskfiles.Component {
-	return taskfiles.New(taskFilesHost{s}, &s.todos.taskFiles)
+	return taskfiles.New(taskFilesHost{s}, &s.tasks.taskFileRecords)
 }
 
 // taskFilesTask is what the task files read of t: its id, the conversation that opened it, its supervisor's and
 // whether it is quiet.
-func taskFilesTask(t Todo) taskfiles.Task {
+func taskFilesTask(t todobook.Todo) taskfiles.Task {
 	supervisor := ""
 	if t.Supervision != nil {
 		supervisor = t.Supervision.Supervisor
@@ -52,22 +49,24 @@ func taskFilesTask(t Todo) taskfiles.Task {
 }
 
 // taskFilesNow is task id's files, oldest first (supervise_digest.go, task_cancel_untouched.go).
-func (s *Service) taskFilesNow(id string) []taskFile { return taskFilesOf(s.todos.taskFiles.Now(id)) }
+func (s *Service) taskFilesNow(id string) []taskFile {
+	return taskFilesOf(s.tasks.taskFileRecords.Now(id))
+}
 
 // keepTaskFiles merges files into task id's list and answers it (task_cancel_untouched_test.go).
 func (s *Service) keepTaskFiles(id string, files []taskFile) []taskFile {
-	return taskFilesOf(s.todos.taskFiles.Keep(id, componentTaskFiles(files)))
+	return taskFilesOf(s.tasks.taskFileRecords.Keep(id, componentTaskFiles(files)))
 }
 
 // taskReceiver is the conversation told of task t's result, whose computer its files are copied to
 // (park_watch_route.go, supervise_digest.go, tasks_follow.go).
-func (s *Service) taskReceiver(ctx context.Context, t Todo) string {
+func (s *Service) taskReceiver(ctx context.Context, t todobook.Todo) string {
 	return s.taskFiles().Receiver(ctx, taskFilesTask(t))
 }
 
 // deliverTaskFiles copies the files reply hands over from the Agent's computer (from) to the conversation's (to), and
 // answers everything task t handed over so far (supervise_digest.go, tasks_follow.go).
-func (s *Service) deliverTaskFiles(ctx context.Context, t Todo, from, to, reply string) []taskFile {
+func (s *Service) deliverTaskFiles(ctx context.Context, t todobook.Todo, from, to, reply string) []taskFile {
 	return taskFilesOf(s.taskFiles().Deliver(ctx, taskFilesTask(t), from, to, reply))
 }
 

@@ -192,7 +192,7 @@ func acceptVerificationErrCode(err error) string {
 // acceptOneVerification accepts one task when it still is a plain verification in the round the tray showed. taken
 // is false when that round was already over (someone accepted it first).
 func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificationItem) (bool, error) {
-	t, ok := s.todoNow(it.TodoID)
+	t, ok := s.book().Now(it.TodoID)
 	if !ok {
 		return false, db.ErrTodoNotFound
 	}
@@ -247,7 +247,7 @@ func (s *Service) acceptOneVerification(ctx context.Context, it acceptVerificati
 // verificationIneligible says why t is no plain verification Accept all may take, or "" when it is one: its latest
 // review accepted the work and leaves only the owner's optional check (user_check), and nothing about it waits on the
 // owner's approval.
-func verificationIneligible(t Todo) string {
+func verificationIneligible(t todobook.Todo) string {
 	if t.Supervision == nil || t.Supervision.StateOf(t) != todobook.ReviewUserCheck || !todobook.UserCheckAsked(t) {
 		return skipNotVerification
 	}

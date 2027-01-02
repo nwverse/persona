@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -51,11 +50,9 @@ func TestAutoArchiveCandidatesFollowTheTodos(t *testing.T) {
 	open := closedAgent(old)
 	open.SessionID, open.Status, open.PaneID = "tab", proto.StatusIdle, "w2:p1"
 	f.setSessions("box", closedAgent(old), free, reviewer, open)
-	s.todos.mu.Lock() // the reviewer's link, as linkReviewer leaves it: released, source review
-	at := time.Now()
-	s.todos.todos[todo.ID].Agents = append(s.todos.todos[todo.ID].Agents,
-		TodoAgent{MachineID: "box", SessionID: "rv", Source: todobook.SourceReview, ReleasedAt: &at})
-	s.todos.mu.Unlock()
+	if err := s.linkReviewer(ctx, todo.ID, "box", "rv", "", "claude", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	ids := func(now time.Time) []string {
 		var out []string

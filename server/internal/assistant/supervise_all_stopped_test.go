@@ -15,9 +15,9 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/jackc/pgx/v5"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
@@ -47,39 +47,42 @@ func TestAllStoppedSignal(t *testing.T) {
 	future := now.Add(time.Hour)
 	for _, tc := range []struct {
 		name string
-		edit func(*Todo, []proto.Session)
+		edit func(*todobook.Todo, []proto.Session)
 		want bool
 	}{
-		{"pending review", func(t *Todo, _ []proto.Session) { t.Supervision.State = todobook.ReviewPending }, false},
-		{"at thirty minutes", func(*Todo, []proto.Session) {}, true},
-		{"twenty nine minutes", func(_ *Todo, a []proto.Session) { a[1].UpdatedAt = now.Add(-29 * time.Minute) }, false},
-		{"new state", func(_ *Todo, a []proto.Session) { a[1].StateSince = now.Add(-time.Minute) }, false},
-		{"new activity", func(_ *Todo, a []proto.Session) { at := now.Add(-time.Minute); a[1].ActivityAt = &at }, false},
-		{"raw working", func(_ *Todo, a []proto.Session) { a[1].Status = proto.StatusWorking }, false},
-		{"working", func(_ *Todo, a []proto.Session) { a[1].State = proto.StateWorking }, false},
-		{"future wake", func(_ *Todo, a []proto.Session) { a[1].Work.WakeAt = future }, false},
-		{"wake just expired", func(_ *Todo, a []proto.Session) { a[1].Work.WakeAt = now }, false},
-		{"pending interaction", func(_ *Todo, a []proto.Session) { a[1].PendingInteractions = 1 }, false},
-		{"needs you", func(_ *Todo, a []proto.Session) { a[1].State = proto.StateNeedsYou }, false},
-		{"work card", func(_ *Todo, a []proto.Session) { a[1].Work.InteractionID = "question" }, false},
-		{"awaits reply", func(_ *Todo, a []proto.Session) { a[1].AwaitsReply = true }, false},
-		{"queued input", func(_ *Todo, a []proto.Session) { a[1].Queued = []string{"Continue"} }, false},
-		{"loop", func(_ *Todo, a []proto.Session) { a[1].Loop = &proto.LoopInfo{NextAt: future} }, false},
-		{"self resumes", func(_ *Todo, a []proto.Session) { a[1].TurnErrorResumes = true }, false},
-		{"offline", func(_ *Todo, a []proto.Session) { a[1].Status = proto.StatusOffline; a[1].State = proto.StateOffline }, false},
-		{"missing", func(_ *Todo, a []proto.Session) { a[1].SessionID = "other" }, false},
-		{"parked", func(task *Todo, _ []proto.Session) {
-			task.Supervision.State = todobook.ReviewParked
-			task.Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewParked, Until: future}}
+		{"pending review", func(t *todobook.Todo, _ []proto.Session) { t.Supervision.State = todobook.ReviewPending }, false},
+		{"at thirty minutes", func(*todobook.Todo, []proto.Session) {}, true},
+		{"twenty nine minutes", func(_ *todobook.Todo, a []proto.Session) { a[1].UpdatedAt = now.Add(-29 * time.Minute) }, false},
+		{"new state", func(_ *todobook.Todo, a []proto.Session) { a[1].StateSince = now.Add(-time.Minute) }, false},
+		{"new activity", func(_ *todobook.Todo, a []proto.Session) { at := now.Add(-time.Minute); a[1].ActivityAt = &at }, false},
+		{"raw working", func(_ *todobook.Todo, a []proto.Session) { a[1].Status = proto.StatusWorking }, false},
+		{"working", func(_ *todobook.Todo, a []proto.Session) { a[1].State = proto.StateWorking }, false},
+		{"future wake", func(_ *todobook.Todo, a []proto.Session) { a[1].Work.WakeAt = future }, false},
+		{"wake just expired", func(_ *todobook.Todo, a []proto.Session) { a[1].Work.WakeAt = now }, false},
+		{"pending interaction", func(_ *todobook.Todo, a []proto.Session) { a[1].PendingInteractions = 1 }, false},
+		{"needs you", func(_ *todobook.Todo, a []proto.Session) { a[1].State = proto.StateNeedsYou }, false},
+		{"work card", func(_ *todobook.Todo, a []proto.Session) { a[1].Work.InteractionID = "question" }, false},
+		{"awaits reply", func(_ *todobook.Todo, a []proto.Session) { a[1].AwaitsReply = true }, false},
+		{"queued input", func(_ *todobook.Todo, a []proto.Session) { a[1].Queued = []string{"Continue"} }, false},
+		{"loop", func(_ *todobook.Todo, a []proto.Session) { a[1].Loop = &proto.LoopInfo{NextAt: future} }, false},
+		{"self resumes", func(_ *todobook.Todo, a []proto.Session) { a[1].TurnErrorResumes = true }, false},
+		{"offline", func(_ *todobook.Todo, a []proto.Session) {
+			a[1].Status = proto.StatusOffline
+			a[1].State = proto.StateOffline
 		}, false},
-		{"done", func(task *Todo, _ []proto.Session) { task.DoneAt = &now }, false},
-		{"unsupervised", func(task *Todo, _ []proto.Session) { task.Supervision = nil }, false},
-		{"needs user without a card", func(task *Todo, _ []proto.Session) { task.Supervision.State = todobook.ReviewNeedsUser }, true},
-		{"needs user with a card", func(task *Todo, a []proto.Session) {
+		{"missing", func(_ *todobook.Todo, a []proto.Session) { a[1].SessionID = "other" }, false},
+		{"parked", func(task *todobook.Todo, _ []proto.Session) {
+			task.Supervision.State = todobook.ReviewParked
+			task.Supervision.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewParked, Until: future}}
+		}, false},
+		{"done", func(task *todobook.Todo, _ []proto.Session) { task.DoneAt = &now }, false},
+		{"unsupervised", func(task *todobook.Todo, _ []proto.Session) { task.Supervision = nil }, false},
+		{"needs user without a card", func(task *todobook.Todo, _ []proto.Session) { task.Supervision.State = todobook.ReviewNeedsUser }, true},
+		{"needs user with a card", func(task *todobook.Todo, a []proto.Session) {
 			task.Supervision.State = todobook.ReviewNeedsUser
 			a[0].PendingInteractions = 1
 		}, false},
-		{"assistant leader", func(_ *Todo, a []proto.Session) { a[0].Assistant = true }, true},
+		{"assistant leader", func(_ *todobook.Todo, a []proto.Session) { a[0].Assistant = true }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task, agents := stoppedFixture(now)
@@ -148,8 +151,8 @@ func TestAllStoppedGroupAndRearm(t *testing.T) {
 	root, agents := stoppedFixture(now)
 	root.Agents = root.Agents[:1]
 	root.Agents[0].Source = sourceLeader
-	worker := Todo{ID: "worker", Supervision: &Supervision{Supervisor: "box/first"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "second", Source: sourceWorker, Via: root.ID}}}
-	tasks := []Todo{root, worker}
+	worker := todobook.Todo{ID: "worker", Supervision: &todobook.Supervision{Supervisor: "box/first"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "second", Source: sourceWorker, Via: root.ID}}}
+	tasks := []todobook.Todo{root, worker}
 	g, ok := allStoppedSignal(root, tasks, agents, now)
 	w, wok := allStoppedSignal(worker, tasks, agents, now)
 	failSupervisionIf(t, !ok || !wok || g.Key != w.Key || g.Todo == w.Todo, "group signal root=%+v/%v worker=%+v/%v", g, ok, w, wok)
@@ -191,11 +194,11 @@ func TestAllStoppedCurrentMembers(t *testing.T) {
 	task, agents = stoppedFixture(now)
 	task.Agents = task.Agents[:1]
 	agents[0].Assistant = true
-	child := Todo{ID: "child", Supervision: &Supervision{Supervisor: "first"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "second"}}}
-	g, ok = allStoppedSignal(task, []Todo{task, child}, agents, now)
+	child := todobook.Todo{ID: "child", Supervision: &todobook.Supervision{Supervisor: "first"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "second"}}}
+	g, ok = allStoppedSignal(task, []todobook.Todo{task, child}, agents, now)
 	failSupervisionIf(t, !ok || !strings.Contains(g.Key, "second"), "assistant leader's worker omitted: %+v/%v", g, ok)
 	agents[1].State, agents[1].Status = proto.StateWorking, proto.StatusWorking
-	_, ok = allStoppedSignal(task, []Todo{task, child}, agents, now)
+	_, ok = allStoppedSignal(task, []todobook.Todo{task, child}, agents, now)
 	failSupervisionIf(t, ok, "assistant leader reported while its worker runs")
 }
 
@@ -208,11 +211,11 @@ func TestAllStoppedNeedsUserTaskCard(t *testing.T) {
 	f.setSessions("box", agents...)
 	task.Supervision.State = todobook.ReviewNeedsUser
 	ctx := context.Background()
-	view := s.allStoppedGroup(ctx, task, []Todo{task}, machineSessions{})
+	view := s.allStoppedGroup(ctx, task, []todobook.Todo{task}, machineSessions{})
 	_, ok := allStoppedSignal(task, view.tasks, view.sessions, now)
 	failSupervisionIf(t, !ok, "needs_user without a card blocked supervision")
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{task.ID: {AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, Recommend: "Use the smaller change"}})
-	view = s.allStoppedGroup(ctx, task, []Todo{task}, machineSessions{})
+	view = s.allStoppedGroup(ctx, task, []todobook.Todo{task}, machineSessions{})
 	_, ok = allStoppedSignal(task, view.tasks, view.sessions, now)
 	failSupervisionIf(t, ok, "an answerable task-decision card was ignored")
 }
@@ -244,7 +247,7 @@ func TestAllStoppedDeliveryAndDedup(t *testing.T) {
 	agents[1].SessionID = worker.Agents[0].SessionID
 	f.setSessions("box", agents...)
 	ctx := context.Background()
-	tasks := []Todo{root, worker}
+	tasks := []todobook.Todo{root, worker}
 	f.mu.Lock()
 	f.onSend = func(f *fakeHub, p map[string]any) {
 		if p["session_id"] == agents[0].SessionID {
@@ -352,9 +355,7 @@ func TestAllStoppedFingerprintLifecycle(t *testing.T) {
 			s, _ := newQuietServiceOn(t, store)
 			task, agents := stoppedFixture(now)
 			requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID] = &task
-			s.todos.mu.Unlock()
+			putTodo(s, task)
 			g, _ := allStoppedSignal(task, nil, agents, now)
 			entry := prompts.SuperviseEntry{ID: task.ID, Kind: g.Kind}
 			for destination, count := range []int{10, 3} {
@@ -377,9 +378,7 @@ func TestAllStoppedFingerprintLifecycle(t *testing.T) {
 			rollback()
 			_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now)
 			failSupervisionIf(t, err != nil || len(kept) != 1, "failed delivery could not retry: %d %v", len(kept), err)
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].DoneAt = &now
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 			s.pruneAllStoppedDedup(ctx)
 			var history map[string]superviseFingerprint
 			_, err = store.Setting(ctx, superviseDedupKey, &history)
@@ -444,9 +443,7 @@ func TestAllStoppedTransientReadMustRetry(t *testing.T) {
 			task, agents := stoppedFixture(now.Add(-time.Minute))
 			task.Origin, task.Supervision.Supervisor = "conv1", "conv1"
 			requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID] = &task
-			s.todos.mu.Unlock()
+			putTodo(s, task)
 			f.setSessions("box", agents...)
 			g, ok := allStoppedSignal(task, nil, agents, now)
 			failSupervisionIf(t, !ok, "fixture must be stopped")
@@ -702,9 +699,13 @@ func TestAllStoppedBackoff(t *testing.T) {
 					}
 				})
 			case "handoff":
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Supervision.SupervisorSource = "manual"
-				s.todos.mu.Unlock()
+				supLedger0 := seedSupervisionCopy(t, s, task.ID)
+				{
+					supLedger0.SupervisorSource = "manual"
+				}
+				if _, _, err := seedSupervisionValue(context.Background(), s, task.ID, supLedger0); err != nil {
+					t.Fatal(err)
+				}
 			case "stale-doubted":
 				queueSupervisionAtNode(f)
 			case "ack-cancelled", "ack-interrupted", "ack-interleaved", "stale-release-read", "stale-release-write", "stale-deferred-same", "stale-deferred-later", "sibling-slow", "route-queued", "withdraw", "queued-ack", "doubted", "busy", "sibling":
@@ -718,9 +719,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 			sibling := func(name string, at time.Time) supervisequeue.Signal {
 				other, agents := stoppedFixture(time.Now())
 				other.ID, other.Origin, other.Supervision.Supervisor = name, "conv1", "conv1"
-				s.todos.mu.Lock()
-				s.todos.todos[name] = &other
-				s.todos.mu.Unlock()
+				putTodo(s, other)
 				f.mu.Lock()
 				f.sessions["box"] = append(f.sessions["box"][:1:1], agents...)
 				f.mu.Unlock()
@@ -786,10 +785,14 @@ func TestAllStoppedBackoff(t *testing.T) {
 				check(3, 1)
 				failSupervisionIf(t, fp(bg).Key != "", "ACK still open")
 				if scenario == "ack-watch" || scenario == "transfer-sent" {
-					s.todos.mu.Lock()
-					s.todos.todos[task.ID].Supervision.SupervisorSource = "explicit"
-					s.todos.todos[task.ID].Supervision.Supervisor = "conv1"
-					s.todos.mu.Unlock()
+					supLedger1 := seedSupervisionCopy(t, s, task.ID)
+					{
+						supLedger1.SupervisorSource = "explicit"
+						supLedger1.Supervisor = "conv1"
+					}
+					if _, _, err := seedSupervisionValue(context.Background(), s, task.ID, supLedger1); err != nil {
+						t.Fatal(err)
+					}
 					requireSupervisionOK(t, s.retargetPendingAsksLocked(ctx, bg, "conv1", map[string]bool{task.ID: true}))
 					if scenario == "ack-watch" {
 						simulateSupervisionRestart(t, s)
@@ -1013,9 +1016,7 @@ func TestAllStoppedReplacement(t *testing.T) {
 				task.Agents[1].SessionID, agents[1].SessionID = "third", "third"
 			}
 			f.setSessions("box", agents...)
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID] = &task
-			s.todos.mu.Unlock()
+			putTodo(s, task)
 			g, ok := allStoppedSignal(task, nil, agents, time.Now())
 			failSupervisionIf(t, !ok || g.Key == old.Key, "invalid keys")
 			listRound(f, "side", proto.StatusIdle, false)
@@ -1117,7 +1118,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 			lead := root.Agents[0].SessionID
 			agents[0].SessionID, agents[1].SessionID = lead, worker.Agents[0].SessionID
 			f.setSessions("box", agents...)
-			g, ok := allStoppedSignal(worker, []Todo{root, worker}, agents, time.Now())
+			g, ok := allStoppedSignal(worker, []todobook.Todo{root, worker}, agents, time.Now())
 			failSupervisionIf(t, !ok, "invalid group")
 			ctx := context.Background()
 			if strings.HasPrefix(mode, "leader-") || strings.HasPrefix(mode, "stale-leader-resend") {
@@ -1136,12 +1137,12 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					third := agents[1]
 					third.SessionID = other.Agents[0].SessionID
 					agents = append(agents, third)
-					g, ok = allStoppedSignal(worker, []Todo{root, worker, other}, agents, time.Now())
+					g, ok = allStoppedSignal(worker, []todobook.Todo{root, worker, other}, agents, time.Now())
 					failSupervisionIf(t, !ok, "missing three-member group")
 					batch[0] = g
 					batch = append(batch, supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Todo: other.ID, Key: "second", Detail: "sibling report", Machine: "box", Session: other.Agents[0].SessionID})
 					if mode == "leader-cut-stop" {
-						batch[1], ok = allStoppedSignal(other, []Todo{root, worker, other}, agents, time.Now())
+						batch[1], ok = allStoppedSignal(other, []todobook.Todo{root, worker, other}, agents, time.Now())
 						failSupervisionIf(t, !ok, "second stop missing")
 					}
 					f.setSessions("box", agents...)
@@ -1177,7 +1178,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					n, err := (directionHandoffHost{s: s}).TransferSupervision(ctx, "old", "next", "server", time.Now())
 					requireSupervisionOK(t, err)
 					live := todoNow(s, worker.ID)
-					failSupervisionIf(t, n != 1 || live.DirectionID != "next" || supervisorOf(live) != worker.Supervision.Supervisor, "metadata move %d to %s", n, live.DirectionID)
+					failSupervisionIf(t, n != 1 || live.DirectionID != "next" || todobook.SupervisorOf(live) != worker.Supervision.Supervisor, "metadata move %d to %s", n, live.DirectionID)
 					simulateSupervisionRestart(t, s)
 					s.signal(g)
 					s.sendDigest(ctx)
@@ -1309,7 +1310,9 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						s.stopSuperviseTimers()
 						s.notePersonaAssignment(ctx, "box", lead, time.Now().Add(-time.Minute))
 						s.noteOwnerInstruction(ctx, SessionRef{MachineID: "box", SessionID: lead}, "Verify the result.", assistantwire.OwnerInputApp, "fresh", time.Now())
-						work := func() *ownerSessionWork { return todoNow(s, root.ID).Supervision.OwnerSessionWork("box", lead) }
+						work := func() *todobook.OwnerSessionWork {
+							return todoNow(s, root.ID).Supervision.OwnerSessionWork("box", lead)
+						}
 						before := work()
 						failSupervisionIf(t, before == nil || before.Instruction == nil || !before.Instruction.NeedsReport, "missing owner instruction")
 						at := before.AssignedAt
@@ -1607,10 +1610,13 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					return
 				}
 				if mode == "leader-retry-route" {
-					s.todos.mu.Lock()
-					v := s.todos.todos[worker.ID].Supervision
-					v.Supervisor, v.SupervisorSource = "conv1", "explicit"
-					s.todos.mu.Unlock()
+					ledger := seedSupervisionCopy(t, s, worker.ID)
+					{
+						ledger.Supervisor, ledger.SupervisorSource = "conv1", "explicit"
+					}
+					if _, _, err := seedSupervisionValue(context.Background(), s, worker.ID, ledger); err != nil {
+						t.Fatal(err)
+					}
 					requireSupervisionOK(t, s.retargetPendingAsksLocked(ctx, leaderRef("box", lead), "conv1", map[string]bool{worker.ID: true}))
 					advanceStop(s.leaderResumeTime())
 					failSupervisionIf(t, len(bodies) != 2 || !strings.Contains(bodies[1], "sibling report") || strings.Contains(bodies[1], "all participants") || storedSupervisePending(t, s)[batch[1].ID()].Key != "" || s.supervise.pending[g.ID()].To != "conv1", "old leader retry misrouted: %q", bodies)
@@ -1874,7 +1880,7 @@ func TestAllStoppedJournal(t *testing.T) {
 					installStaleTestTodo(s, live)
 				}
 				assign := func(target string) {
-					_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool { v.Supervisor, v.SupervisorSource = target, "explicit"; return true })
+					_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool { v.Supervisor, v.SupervisorSource = target, "explicit"; return true })
 					requireSupervisionOK(t, err)
 				}
 				assign("conv1")
@@ -1934,7 +1940,7 @@ func TestAllStoppedJournal(t *testing.T) {
 					_, _, err = s.transferTaskLocked(ctx, live, "conv1", "")
 					requireSupervisionOK(t, err)
 					send()
-					failSupervisionIf(t, !settled || old == "" || live.Supervision.TransferID == old || epoch.Hash != live.Supervision.TransferID || epoch.Key != "conv1" || supervisorOf(todoNow(s, task.ID)) != "conv1" || after != epoch || read(assignment) != epoch || read(receipt) != marker || f.sentTo("conv1") != sent || open() != 0, "handoff owner=%s stable=%t fresh=%t repeated=%d", after.Key, read(assignment) == epoch, live.Supervision.TransferID != old, f.sentTo("conv1"))
+					failSupervisionIf(t, !settled || old == "" || live.Supervision.TransferID == old || epoch.Hash != live.Supervision.TransferID || epoch.Key != "conv1" || todobook.SupervisorOf(todoNow(s, task.ID)) != "conv1" || after != epoch || read(assignment) != epoch || read(receipt) != marker || f.sentTo("conv1") != sent || open() != 0, "handoff owner=%s stable=%t fresh=%t repeated=%d", after.Key, read(assignment) == epoch, live.Supervision.TransferID != old, f.sentTo("conv1"))
 					return
 				}
 				if mode == "transfer-stale-slot" || double || untried {
@@ -1990,8 +1996,8 @@ func TestAllStoppedJournal(t *testing.T) {
 					}}
 					s.setStore(func() Store { return fault })
 					err := transfer("side")
-					live, ok := s.todoNow(task.ID)
-					failSupervisionIf(t, failed.Load() != 1 || err == nil || !strings.Contains(err.Error(), "pending card checkpoint failed") || !ok || supervisorOf(live) != "side" || read(assignment) != old || open() != 0, "partial transfer owner=%q open=%d error=%v", supervisorOf(live), open(), err)
+					live, ok := s.book().Now(task.ID)
+					failSupervisionIf(t, failed.Load() != 1 || err == nil || !strings.Contains(err.Error(), "pending card checkpoint failed") || !ok || todobook.SupervisorOf(live) != "side" || read(assignment) != old || open() != 0, "partial transfer owner=%q open=%d error=%v", todobook.SupervisorOf(live), open(), err)
 
 					if untried {
 						reserved, _ := supervisequeue.StopFingerprint(task.ID, to, g.Key)
@@ -2009,7 +2015,7 @@ func TestAllStoppedJournal(t *testing.T) {
 					}
 					if double {
 						err = transfer(g.To)
-						failSupervisionIf(t, failed.Load() != 2 || err == nil || !strings.Contains(err.Error(), "pending card checkpoint failed") || supervisorOf(todoNow(s, task.ID)) != g.To || read(assignment) != old || open() != 0, "return checkpoint failure missing: %v", err)
+						failSupervisionIf(t, failed.Load() != 2 || err == nil || !strings.Contains(err.Error(), "pending card checkpoint failed") || todobook.SupervisorOf(todoNow(s, task.ID)) != g.To || read(assignment) != old || open() != 0, "return checkpoint failure missing: %v", err)
 					}
 					if double && reverse {
 						reload()
@@ -2535,7 +2541,7 @@ func TestAllStoppedReorganize(t *testing.T) {
 				_, hash := supervisequeue.StopFingerprint(id, lead, "group")
 				receipt := supervisequeue.ReceiptSlot(id, "explicit:"+lead)
 				history[receipt] = stampStop(id, lead, hash, at.Add(time.Millisecond))
-				_, _, writeErr := e.s.updateSupervision(ctx, id, func(v *Supervision) bool { v.ExpectMinutes++; return true })
+				_, _, writeErr := e.s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool { v.ExpectMinutes++; return true })
 				requireSupervisionOK(t, writeErr)
 			}
 			requireSupervisionOK(t, st.PutSetting(ctx, superviseDedupKey, history))
@@ -2592,7 +2598,7 @@ func TestAllStoppedN1Return(t *testing.T) {
 	s.stopSuperviseTimers()
 	requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
 	live := todoNow(s, task.ID)
-	failSupervisionIf(t, supervisorOf(live) != "conv1", "return missing")
+	failSupervisionIf(t, todobook.SupervisorOf(live) != "conv1", "return missing")
 	for range 2 {
 		_, err := s.toolTodoUpdate(ctx, "server", "conv1", json.RawMessage(fmt.Sprintf(`{"id":%q,"direction_id":"conv1","transfer_supervision":true}`, task.ID)))
 		requireSupervisionOK(t, err)

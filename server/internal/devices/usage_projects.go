@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,8 +34,8 @@ type usageDirStore interface {
 
 // usageProjectStore is the Postgres side: the resolutions and the sums by directory.
 type usageProjectStore interface {
-	UsageDirs(ctx context.Context) ([]db.UsageDirRow, error)
-	UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, error)
+	UsageDirs(ctx context.Context) ([]usagestore.UsageDirRow, error)
+	UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, error)
 }
 
 const (
@@ -208,13 +208,13 @@ func (d *Devices) dirMap(ctx context.Context) (usageDirMap, error) {
 			out[machine][r.Dir] = r
 		}
 	}
-	if st, ok := d.opts.Store.(usageProjectStore); ok {
+	if st, ok := d.usageProjectStore(); ok {
 		rows, err := st.UsageDirs(ctx)
 		if err != nil {
 			return nil, err
 		}
 		for _, r := range rows {
-			put(r.Machine, r.UsageDir)
+			put(string(r.Machine), r.UsageDir)
 		}
 	}
 	d.usage.mu.Lock()
@@ -229,8 +229,8 @@ func (d *Devices) dirMap(ctx context.Context) (usageDirMap, error) {
 
 // dirSpans sums the usage into the spans between bounds by machine and directory (and with detail by agent, model and
 // launcher): from Postgres, or from memory (the last 26 hours) without it. dirs nil keeps every directory.
-func (d *Devices) dirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, bool, error) {
-	if st, ok := d.opts.Store.(usageProjectStore); ok {
+func (d *Devices) dirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, bool, error) {
+	if st, ok := d.usageProjectStore(); ok {
 		qBounds, spanIndex := strictBounds(bounds)
 		if len(qBounds) < 2 {
 			return nil, true, nil
@@ -252,7 +252,7 @@ func (d *Devices) dirSpans(ctx context.Context, bounds []time.Time, detail bool,
 }
 
 // dirSpans is UsageDirSpans over the buckets in memory.
-func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []db.UsageDirSpan {
+func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []usagestore.UsageDirSpan {
 	if len(bounds) < 2 {
 		return nil
 	}
@@ -267,7 +267,7 @@ func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []d
 		span                                 int
 		machine, dir, agent, model, launcher string
 	}
-	sums := map[key]*db.UsageDirSpan{}
+	sums := map[key]*usagestore.UsageDirSpan{}
 	u.mu.Lock()
 	for id, m := range u.machines {
 		for k, b := range m.buckets {
@@ -281,7 +281,7 @@ func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []d
 			}
 			s := sums[kk]
 			if s == nil {
-				s = &db.UsageDirSpan{Span: kk.span, Machine: id, Dir: k.dir, Agent: kk.agent, Model: kk.model, Launcher: kk.launcher}
+				s = &usagestore.UsageDirSpan{Span: kk.span, Machine: wireids.MachineID(id), Dir: k.dir, Agent: kk.agent, Model: kk.model, Launcher: kk.launcher}
 				sums[kk] = s
 			}
 			s.Input += b.Input
@@ -292,18 +292,18 @@ func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []d
 		}
 	}
 	u.mu.Unlock()
-	out := make([]db.UsageDirSpan, 0, len(sums))
+	out := make([]usagestore.UsageDirSpan, 0, len(sums))
 	for _, s := range sums {
 		out = append(out, *s)
 	}
-	slices.SortFunc(out, func(a, b db.UsageDirSpan) int {
+	slices.SortFunc(out, func(a, b usagestore.UsageDirSpan) int {
 		return cmp.Or(cmp.Compare(a.Span, b.Span), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Dir, b.Dir),
 			cmp.Compare(a.Agent, b.Agent), cmp.Compare(a.Model, b.Model), cmp.Compare(a.Launcher, b.Launcher))
 	})
 	return out
 }
 
-func dirSpanTokens(s db.UsageDirSpan) devicewire.UsageTokens {
+func dirSpanTokens(s usagestore.UsageDirSpan) devicewire.UsageTokens {
 	return devicewire.UsageTokens{Input: s.Input, CacheWrite: s.CacheWrite, CacheRead: s.CacheRead, Output: s.Output, Requests: s.Requests}
 }
 
@@ -393,7 +393,7 @@ func (d *Devices) usageProjects(ctx context.Context, now time.Time) (devicewire.
 	}
 	// each range by agent (#29451): the days' rows by agent, as GET /usage/hours reads its agents (the spans by
 	// directory carry no agent without the detail a project's breakdown asks for)
-	byAgent, _, err := d.usageSpans(ctx, bounds, db.UsageByAgent)
+	byAgent, _, err := d.usageSpans(ctx, bounds, usagestore.UsageByAgent)
 	if err != nil {
 		return devicewire.UsageProjects{}, err
 	}
@@ -414,8 +414,8 @@ func (d *Devices) usageProjects(ctx context.Context, now time.Time) (devicewire.
 			}
 			t := dirSpanTokens(s)
 			addTokens(&r.Total, t)
-			machines.add(s.Machine, t)
-			key, res, ok := dirs.projectOf(s.Machine, s.Dir)
+			machines.add(string(s.Machine), t)
+			key, res, ok := dirs.projectOf(string(s.Machine), s.Dir)
 			if key == "" {
 				addTokens(&r.NotSplit, t)
 				continue
@@ -425,7 +425,7 @@ func (d *Devices) usageProjects(ctx context.Context, now time.Time) (devicewire.
 				p = &projectSum{key: key}
 				sums[key] = p
 			}
-			p.add(s.Machine, res, ok, t)
+			p.add(string(s.Machine), res, ok, t)
 		}
 		for _, p := range sums {
 			if tokensTotal(p.tokens) > 0 {
@@ -499,7 +499,7 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		return devicewire.UsageProjectDetail{}, err
 	}
 	// Every project's usage by day, for the shares: the calendar's sums.
-	all, _, err := d.usageSpans(ctx, days, db.UsageSum)
+	all, _, err := d.usageSpans(ctx, days, usagestore.UsageSum)
 	if err != nil {
 		return devicewire.UsageProjectDetail{}, err
 	}
@@ -525,12 +525,12 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 	}
 	header := &projectSum{key: key}
 	for _, s := range spans {
-		res, ok, in := mine(s.Machine, s.Dir)
+		res, ok, in := mine(string(s.Machine), s.Dir)
 		if !in || s.Span < 0 || s.Span >= usageProjectDays {
 			continue
 		}
 		addTokens(&out.Days[s.Span].Tokens, dirSpanTokens(s))
-		header.add(s.Machine, res, ok, dirSpanTokens(s))
+		header.add(string(s.Machine), res, ok, dirSpanTokens(s))
 	}
 	if len(header.names) == 0 { // nothing in the week: named after its resolutions all the same
 		header.names = map[[2]string]int64{}
@@ -557,23 +557,23 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		}
 		places := map[placeKey]*devicewire.UsagePlace{}
 		for _, s := range spans {
-			res, ok, in := mine(s.Machine, s.Dir)
+			res, ok, in := mine(string(s.Machine), s.Dir)
 			if !in || !inRange(s.Span, n) {
 				continue
 			}
 			t := dirSpanTokens(s)
 			addTokens(&b.Total, t)
-			machines.add(s.Machine, t)
+			machines.add(string(s.Machine), t)
 			agents.add(s.Agent, t)
 			models.add(s.Model, t)
 			launchers.add(s.Launcher, t)
 			if !ok { // a token's usage (assistant, temp, unknown) has no place to show
 				continue
 			}
-			pk := placeKey{s.Machine, cmp.Or(res.Place, res.Dir), res.Worktree}
+			pk := placeKey{string(s.Machine), cmp.Or(res.Place, res.Dir), res.Worktree}
 			p := places[pk]
 			if p == nil {
-				p = &devicewire.UsagePlace{Machine: wireids.MachineID(s.Machine), Place: pk.place, Worktree: pk.worktree}
+				p = &devicewire.UsagePlace{Machine: s.Machine, Place: pk.place, Worktree: pk.worktree}
 				places[pk] = p
 			}
 			addTokens(&p.Tokens, t)
@@ -601,7 +601,7 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		out.Hours[i] = devicewire.UsageProjectHour{T: t.Unix(), Hour: t.Hour()}
 	}
 	for _, s := range hourSpans {
-		if _, _, in := mine(s.Machine, s.Dir); in && s.Span >= 0 && s.Span < len(out.Hours) {
+		if _, _, in := mine(string(s.Machine), s.Dir); in && s.Span >= 0 && s.Span < len(out.Hours) {
 			addTokens(&out.Hours[s.Span].Tokens, dirSpanTokens(s))
 		}
 	}
@@ -609,7 +609,7 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 }
 
 // spanUsageTokens is a calendar span's tokens as devicewire has them.
-func spanUsageTokens(s db.UsageSpan) devicewire.UsageTokens {
+func spanUsageTokens(s usagestore.UsageSpan) devicewire.UsageTokens {
 	return devicewire.UsageTokens{Input: s.Input, CacheWrite: s.CacheWrite, CacheRead: s.CacheRead, Output: s.Output, Requests: s.Requests}
 }
 

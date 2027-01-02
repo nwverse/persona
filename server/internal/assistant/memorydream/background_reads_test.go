@@ -24,8 +24,6 @@ func (h *exitReadHost) InboxConfig(context.Context, bool) (assistantwire.InboxCo
 	return assistantwire.InboxConfig{}, nil
 }
 
-func (h *exitReadHost) Knowledge() *knowledge.Component { return new(knowledge.Component) }
-
 func serveDreamRead(t *testing.T, base *platformtest.FakeBase, pattern, role string) (int, string) {
 	t.Helper()
 	handler := base.Route(pattern)
@@ -100,7 +98,10 @@ func TestDisabledBackgroundRestartKeepsReadsPermissionsAndProvenanceRollback(t *
 			store:    store,
 			binding:  NewBinding("server", "main", false, nil).WithManagerID("manager"),
 		}}
-		c := New(h)
+		c := New(h, WithCollaborators(
+			func() *knowledge.Component { return new(knowledge.Component) },
+			nil, nil, nil, nil, nil, nil,
+		))
 		c.Routes()
 		return c
 	}

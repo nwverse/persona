@@ -5,11 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Only existing entry points and JSON are used: restoring baseline production code still compiles these tests.
@@ -22,7 +23,7 @@ func TestPersonReplyPersistsAndRecovers(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, personReplyParkArgs(now)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Reviews[len(v.Reviews)-1].At = now.Add(-5 * time.Minute)
 		return true
 	}); err != nil {

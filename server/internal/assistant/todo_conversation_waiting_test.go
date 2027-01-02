@@ -8,16 +8,17 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestTodoConversationIDAndWaitingHTTP(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
-		create := func(body string) (int, Todo, map[string]any) {
+		create := func(body string) (int, todobook.Todo, map[string]any) {
 			rec := e.do("POST", "/api/v1/todos", body)
 			var parsed struct {
-				Todo Todo `json:"todo"`
+				Todo todobook.Todo `json:"todo"`
 			}
 			var raw map[string]any
 			_ = json.Unmarshal(rec.Body.Bytes(), &parsed)
@@ -60,7 +61,7 @@ func TestTodoConversationIDAndWaitingHTTP(t *testing.T) {
 			t.Fatalf("filtered list should not set %s, got %q", assistantwire.TodoRevisionHeader, rev)
 		}
 		var listRes struct {
-			Todos []Todo `json:"todos"`
+			Todos []todobook.Todo `json:"todos"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &listRes); err != nil || len(listRes.Todos) != 2 {
 			t.Fatalf("conversation_id filter: err=%v rows=%+v", err, listRes.Todos)
@@ -78,7 +79,7 @@ func TestTodoConversationIDAndWaitingHTTP(t *testing.T) {
 		}
 		rec = e.must("GET", "/api/v1/todos/"+t1.ID, "")
 		var detail struct {
-			Todo Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil || detail.Todo.ConversationID != "conv_room_1" ||
 			detail.Todo.WaitingKind != db.WaitingKindOwnerDecision || detail.Todo.WaitingOn != "Approve schema cutover" {

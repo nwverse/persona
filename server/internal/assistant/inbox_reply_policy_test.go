@@ -23,7 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -423,7 +425,7 @@ func TestInboxReplyPolicyAgentConfirmationGateLegacySchema(t *testing.T) {
 			it := disabledTwinItem(h, "policy-agent", record.HandlingDone, record.AgentSkipped, "parent-session")
 			it.Source = "lark"
 			it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "ordinary_coordination", "owner_draft", record.ReplyPolicyContentVersion(it), "test-v1"
-			g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
+			g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 			if !tc.legacy {
 				record.SnapshotReplyPolicy(g, it, legacyReplyPolicyTestConfig())
 			}
@@ -457,7 +459,7 @@ func TestInboxReplyPolicyAgentConfirmationGateLegacySchema(t *testing.T) {
 		it := disabledTwinItem(h, "policy-handed-agent", record.HandlingDone, record.AgentSkipped, "parent-session")
 		it.Source = "lark"
 		it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "ordinary_coordination", "owner_draft", record.ReplyPolicyContentVersion(it), "test-v1"
-		g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
+		g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 		record.SnapshotReplyPolicy(g, it, legacyReplyPolicyTestConfig())
 		it.ReplyCategory, it.ReplyMode = "approval_permission", "owner_only"
 		_, err := h.Service.confirmHandedAgent(context.Background(), h.Service.inbox.inboxRef(it), g, g.Text, false, nil, nil, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
@@ -494,7 +496,7 @@ func TestInboxReplySuggestionSendGateLegacySchema(t *testing.T) {
 			t.Fatalf("confirmed sender calls = %+v", lark.got)
 		}
 		a := record.SuggestionAttempt(it, 1)
-		if a == nil || a.Status != suggestionSent || a.Text != edited || a.Proposal == nil || a.Proposal.Text != "The original synthetic reply" ||
+		if a == nil || a.Status != record.SuggestionSent || a.Text != edited || a.Proposal == nil || a.Proposal.Text != "The original synthetic reply" ||
 			a.Proposal.ReplyCategory != "ordinary_coordination" || a.Proposal.ReplyMode != "owner_draft" || a.Proposal.ReplyPolicyRev != "test-v1" {
 			t.Fatalf("attempt snapshot = %+v", a)
 		}
@@ -572,7 +574,7 @@ func TestInboxReplySuggestionSendGateLegacySchema(t *testing.T) {
 			t.Fatalf("configuration outage called sender: %+v", lark.got)
 		}
 		a := record.SuggestionAttempt(it, 1)
-		if a == nil || a.Status != suggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
+		if a == nil || a.Status != record.SuggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
 			t.Fatalf("known-none configuration failure was not retryable: %+v", a)
 		}
 	})
@@ -1503,7 +1505,7 @@ func checkLegacyDraftRejectedWhileSendWaits(t *testing.T, v replyPolicySchema) {
 			}
 			text := record.CurrentSuggestion(it).Text
 			entered := make(chan struct{})
-			once := newInboxReply(func() { close(entered) })
+			once := inboxsend.NewLease(func() { close(entered) })
 			once.Lock()
 			unlocked := false
 			defer func() {
@@ -1511,7 +1513,7 @@ func checkLegacyDraftRejectedWhileSendWaits(t *testing.T, v replyPolicySchema) {
 					once.Unlock()
 				}
 			}()
-			h.Service.inbox.replies.Store(it.ID, once)
+			h.Service.inbox.leases.Store(it.ID, once)
 			result := make(chan error, 1)
 			go func() {
 				_, err := h.Service.replyInboxChecked(t.Context(), it.ID, text, "", false, nil, nil)
@@ -1584,7 +1586,7 @@ func TestInboxReplyPolicyDeniedEditSurvivesConcurrentDisableLegacySchema(t *test
 }
 
 func TestInboxReplyPolicyConfigFailureBlocksOtherSuggestions(t *testing.T) {
-	for _, kind := range []string{SuggestConclusion, SuggestTodo} {
+	for _, kind := range []string{record.SuggestConclusion, record.SuggestTodo} {
 		t.Run(kind, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: kind, Text: "Synthetic non-reply action", At: time.Now()}
@@ -1889,7 +1891,7 @@ func TestInboxReplyPolicyDisabledAndEmptyPreservesBehavior(t *testing.T) {
 			h.Service.inbox.Hold()
 			attempt := record.SuggestionAttempt(it, 1)
 			h.Service.inbox.Release()
-			if attempt == nil || attempt.Status != suggestionSent {
+			if attempt == nil || attempt.Status != record.SuggestionSent {
 				t.Fatalf("unexpected attempt: %+v", attempt)
 			}
 			if attempt.Category != "" || attempt.Route != "" || attempt.ContentVersion != "" || attempt.PolicyRevision != "" {
@@ -2198,7 +2200,7 @@ func TestInboxReplyPolicySuggestionGate(t *testing.T) {
 		it := replyPolicyTestItem("lark:s-handoff:1", "1", "Private personal question")
 		h.Service.inbox.Hold()
 		h.Service.inbox.look().Items()[it.ID] = it
-		it.Handoffs = []InboxHandoff{{MachineID: "server", SessionID: "main-1", At: time.Now().UTC(), Op: "op-1"}}
+		it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "main-1", At: time.Now().UTC(), Op: "op-1"}}
 		h.Service.inbox.Release()
 
 		args, _ := json.Marshal(map[string]any{"item": it.ID, "kind": record.SuggestReply, "text": "Drafted reply"})
@@ -2304,7 +2306,7 @@ func TestInboxReplyPolicySendGate(t *testing.T) {
 		h.Service.inbox.Hold()
 		a := record.SuggestionAttempt(it, 1)
 		h.Service.inbox.Release()
-		if a == nil || a.Status != suggestionFailed || a.Code != assistantwire.CodeInboxReplyPolicyBlocked || a.Retryable {
+		if a == nil || a.Status != record.SuggestionFailed || a.Code != assistantwire.CodeInboxReplyPolicyBlocked || a.Retryable {
 			t.Fatalf("unexpected vetoed attempt: %+v", a)
 		}
 		if a.Proposal == nil || a.Proposal.Text != "I will check and follow up." || a.Text != "Approved for full budget sign-off." {
@@ -2485,7 +2487,7 @@ func TestInboxReplyPolicySendGate(t *testing.T) {
 		// Policy revision advances right before replyInboxDoMode dispatches to the sender.
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy.Revision = "rev-2" })
 
-		sendCtx := context.WithValue(ctx, suggestionReplyOnly{}, confirmation)
+		sendCtx := replyflow.WithConfirmation(ctx, confirmation)
 		if _, err := h.Service.replyInboxDo(sendCtx, it.ID, confirmation.Text(), namedClientID("pre-dispatch-check"), false, false); !errors.Is(err, record.ErrReplyPolicyBlocked) {
 			t.Fatalf("stale attempt at pre-dispatch send boundary must fail with ErrReplyPolicyBlocked, got %v", err)
 		}
@@ -2509,7 +2511,7 @@ func TestInboxReplyPolicySendGate(t *testing.T) {
 		if _, err := confirmation.Authorize(ctx, snap, nil, rules, nil); err != nil {
 			t.Fatalf("authorize the same revision: %v", err)
 		}
-		sendCtx := context.WithValue(ctx, suggestionReplyOnly{}, confirmation)
+		sendCtx := replyflow.WithConfirmation(ctx, confirmation)
 		if _, err := h.Service.replyInboxDo(sendCtx, it.ID, confirmation.Text(), namedClientID("same-revision-send"), false, false); err != nil {
 			t.Fatalf("same-revision attempt must send, got %v", err)
 		}
@@ -2603,8 +2605,8 @@ func TestInboxReplyPolicyOwnerDraftConfirmationStoresAuditSnapshot(t *testing.T)
 	if attempt == nil {
 		t.Fatal("reloaded item missing suggestion attempt")
 	}
-	if attempt.Status != suggestionSent {
-		t.Fatalf("attempt status = %q, want %q", attempt.Status, suggestionSent)
+	if attempt.Status != record.SuggestionSent {
+		t.Fatalf("attempt status = %q, want %q", attempt.Status, record.SuggestionSent)
 	}
 	if attempt.Proposal == nil || attempt.Proposal.Text != "Proposed: Room B at 10am." {
 		t.Fatalf("stored proposal mismatch: %+v", attempt.Proposal)
@@ -2724,7 +2726,7 @@ func TestInboxReplyPolicyDraftAndRetryGates(t *testing.T) {
 		h.Service.inbox.Hold()
 		h.Service.inbox.look().Items()[it.ID] = it
 		it.Agent = &record.InboxAgent{State: AgentFailed, Of: it.Last}
-		it.SetHandling(HandlingFailed, "failed", now)
+		it.SetHandling(record.HandlingFailed, "failed", now)
 		h.Service.inbox.Release()
 
 		_, status, code, err := h.Service.retryInboxHandling(context.Background(), it.ID)
@@ -3007,7 +3009,7 @@ func replyPolicyAgentStartPolicyChangeDuringSettings(t *testing.T, handed bool) 
 		replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 		replyPolicyTestSetPolicyRevision(it, "test-v1")
 	}
-	g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
+	g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 	record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 	it.Suggestion = g
 	blocking := &inboxGroupStateWakeBlockingHelloHub{Hub: h.f, entered: make(chan struct{}), release: make(chan struct{})}
@@ -3221,7 +3223,7 @@ func TestInboxReplyPolicyIndependentReviewSurvivesDurableSendAttempt(t *testing.
 			t.Fatalf("independently reviewed send lost its authorization: code=%d out=%+v sends=%+v", code, out, lark.got)
 		}
 		a := record.SuggestionAttempt(it, g.Version)
-		if a == nil || a.Status != suggestionSent || !a.Reviewed || a.Proposal == nil || !replyPolicyTestReviewed(a.Proposal) {
+		if a == nil || a.Status != record.SuggestionSent || !a.Reviewed || a.Proposal == nil || !replyPolicyTestReviewed(a.Proposal) {
 			t.Fatalf("successful durable attempt lost review provenance: %+v", a)
 		}
 
@@ -3236,7 +3238,7 @@ func TestInboxReplyPolicyIndependentReviewSurvivesDurableSendAttempt(t *testing.
 			persisted = record.SuggestionAttempt(loaded, g.Version)
 		}
 		restarted.inbox.Release()
-		if persisted == nil || persisted.Status != suggestionSent || !persisted.Reviewed || persisted.Proposal == nil || !replyPolicyTestReviewed(persisted.Proposal) {
+		if persisted == nil || persisted.Status != record.SuggestionSent || !persisted.Reviewed || persisted.Proposal == nil || !replyPolicyTestReviewed(persisted.Proposal) {
 			t.Fatalf("store reload lost reviewed send authorization: %+v", persisted)
 		}
 	})
@@ -3262,7 +3264,7 @@ func TestInboxReplyPolicyIndependentReviewSurvivesDurableSendAttempt(t *testing.
 			t.Fatalf("known-none policy rejection error = %v", err)
 		}
 		a := record.SuggestionAttempt(it, g.Version)
-		if a == nil || a.Status != suggestionFailed || a.Retryable || a.Code != assistantwire.CodeInboxReplyPolicyBlocked || !a.Reviewed {
+		if a == nil || a.Status != record.SuggestionFailed || a.Retryable || a.Code != assistantwire.CodeInboxReplyPolicyBlocked || !a.Reviewed {
 			t.Fatalf("rejected durable attempt lost review provenance: %+v", a)
 		}
 		if len(lark.got) != 0 {
@@ -3335,7 +3337,7 @@ func TestInboxReplyPolicyRetryCannotChangeFrozenDocChanges(t *testing.T) {
 		t.Fatalf("test setup did not create one retryable known-none send: err=%v calls=%+v", err, c.calls())
 	}
 	a := record.SuggestionAttempt(it, g.Version)
-	if a == nil || a.Status != suggestionFailed || !a.Retryable || a.Proposal == nil || !slices.Equal(a.Proposal.Changes, first) {
+	if a == nil || a.Status != record.SuggestionFailed || !a.Retryable || a.Proposal == nil || !slices.Equal(a.Proposal.Changes, first) {
 		t.Fatalf("test setup did not freeze the first document selection: %+v", a)
 	}
 	second := []DocChange{{Ref: "row-b", Field: "Status", Value: "Approved"}}
@@ -3395,7 +3397,7 @@ func TestInboxReplyPolicyPostVetoConfigOutageIsRetryableKnownNone(t *testing.T) 
 		t.Fatalf("post-final-veto configuration outage error = %v, want retryable send_failed", err)
 	}
 	a := record.SuggestionAttempt(it, 1)
-	if a == nil || a.Status != suggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
+	if a == nil || a.Status != record.SuggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendFailed {
 		t.Fatalf("post-final-veto outage was not a retryable known-none attempt: %+v", a)
 	}
 	h.in.mu.Lock()
@@ -3416,18 +3418,18 @@ func TestInboxReplyPolicyPostVetoConfigOutageIsRetryableKnownNone(t *testing.T) 
 	}
 	assertReason := func(label string, got *record.InboxItem) {
 		t.Helper()
-		var handling *InboxHandling
+		var handling *assistantwire.InboxHandling
 		if got != nil {
 			handling = got.Handling
 		}
-		if got == nil || handling == nil || handling.State != HandlingFailed || handling.Error != wantReason || handling.Error == blockedReason {
+		if got == nil || handling == nil || handling.State != record.HandlingFailed || handling.Error != wantReason || handling.Error == blockedReason {
 			t.Fatalf("post-final-veto configuration outage used the policy-blocked display reason: %s handling=%+v want_failed_send=%q", label, handling, wantReason)
 		}
 		if len(got.Chain) == 0 {
 			t.Fatalf("post-final-veto configuration outage used the policy-blocked display reason: %s chain is empty", label)
 		}
 		last := got.Chain[len(got.Chain)-1]
-		if last.Kind != ChainFailed || last.Detail != wantReason || last.Detail == blockedReason {
+		if last.Kind != record.ChainFailed || last.Detail != wantReason || last.Detail == blockedReason {
 			t.Fatalf("post-final-veto configuration outage used the policy-blocked display reason: %s chain=%+v want_failed_send=%q", label, last, wantReason)
 		}
 	}
@@ -3475,7 +3477,7 @@ func TestInboxReplyPolicyRetryKeepsItsAttemptsOwnerOnlyResult(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	a := record.SuggestionAttempt(it, 1)
-	retryable := a != nil && a.Status == suggestionFailed && a.Retryable && a.Route == record.ReplyRouteOwnerOnly
+	retryable := a != nil && a.Status == record.SuggestionFailed && a.Retryable && a.Route == record.ReplyRouteOwnerOnly
 	h.Service.inbox.Release()
 	if !retryable || len(lark.got) != 0 {
 		t.Fatalf("test setup: want a retryable attempt carrying the owner-only result and no send, got %+v sent=%d", a, len(lark.got))
@@ -3539,7 +3541,7 @@ func TestInboxReplyPolicyOrdinaryAgentCreateConfirm(t *testing.T) {
 		t.Fatalf("ordinary Agent publication failed: %v", err)
 	}
 	g := record.CurrentSuggestion(it)
-	if g == nil || g.Kind != SuggestAgent || g.Handback || g.Text != instruction {
+	if g == nil || g.Kind != record.SuggestAgent || g.Handback || g.Text != instruction {
 		t.Fatalf("ordinary Agent publication fixture is invalid: %+v", g)
 	}
 	publishedSnap := record.CloneReplyPolicySnapshot(g.ReplyPolicy)

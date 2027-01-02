@@ -1,3 +1,4 @@
+import persona.buildlogic.FileContentProperty
 import persona.buildlogic.registerDebugUnitTestShotsShards
 
 plugins {
@@ -80,6 +81,13 @@ dependencies {
     implementation(project(":core:moduleapi"))
     // #13402: the Settings › Notifications Extension alerts load syncs the per-category notification channels (T16).
     implementation(project(":platform:notify"))
+}
+
+// Compare the real feature reader in its own module, without a dependency from Core to an Android feature.
+providers.gradleProperty("personaGraphTrace").orNull?.let { trace ->
+    tasks.withType<Test>().configureEach {
+        jvmArgumentProviders.add(FileContentProperty("persona.graph.trace", files(trace)))
+    }
 }
 
 // Complementary, build-cacheable debug unit-test shards for CI (#52100, #52374):

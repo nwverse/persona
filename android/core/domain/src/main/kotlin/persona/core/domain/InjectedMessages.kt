@@ -119,17 +119,22 @@ private fun followupDetail(rest: String): String {
     return body
 }
 
-/** [item] as one of Persona's messages for the model: the hub's mark, else read off the text. A line sent from an
- *  app (client_msg_id) or by another session is never one. */
+private fun Item.isUserText() = role == "user" && kind == "text"
+
+/** Only unmarked user text without an app or peer sender can reach the legacy reader. Source blocks still win. */
+fun legacyInjectionText(item: Item): String? {
+    if (!item.isUserText() || item.injected != null || item.clientMsgId != null || item.from != null) return null
+    return item.text.orEmpty()
+}
+
+/** [item] as one of Persona's messages for the model: the hub's mark, else read off the text. */
 fun injectedOf(item: Item): Injected? {
-    if (item.role != "user" || item.kind != "text") return null
-    item.injected?.let { return it }
-    if (item.clientMsgId != null || item.from != null) return null
-    val metadata = sourceMetadata(item.text.orEmpty())
+    val raw = legacyInjectionText(item) ?: return if (item.isUserText()) item.injected else null
+    val metadata = sourceMetadata(raw)
     if (metadata.found) {
-        return if (metadata.source?.kind == "extension") parseExtensionEventAfterContext(item.text.orEmpty())?.injected else null
+        return if (metadata.source?.kind == "extension") parseExtensionEventAfterContext(raw)?.injected else null
     }
-    return parseInjected(item.text.orEmpty())
+    return parseInjected(raw)
 }
 
 /** The task a task notice is about: the hub's todo id, else the newest task of that title opened from

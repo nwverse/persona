@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,10 +64,22 @@ type historyPaceState struct {
 }
 
 func readStatus(data string) map[string]lineStatus {
-	var st map[string]lineStatus
-	b, err := os.ReadFile(filepath.Join(data, "history", "status.json"))
-	if err == nil {
-		_ = json.Unmarshal(b, &st)
+	st := map[string]lineStatus{}
+	fields, err := sourceStatus(data)
+	if err != nil {
+		return st
+	}
+	for source, row := range fields {
+		if row == nil {
+			continue
+		}
+		raw, _ := json.Marshal(row)
+		var line lineStatus
+		if json.Unmarshal(raw, &line) != nil {
+			slog.Warn("history source status unavailable")
+			continue
+		}
+		st[source] = line
 	}
 	return st
 }
@@ -135,7 +148,27 @@ func resumeStatus(data string, a resumeInput) error {
 }
 
 func saveStatus(data string, all map[string]map[string]json.RawMessage) error {
-	b, err := json.Marshal(all)
+	rows := map[string]json.RawMessage{}
+	// Preserve opaque corrupt rows belonging to other sources during a healthy
+	// source's write. They are not interpreted as an empty control document.
+	if old, err := os.ReadFile(filepath.Join(data, "history", "status.json")); err == nil {
+		var previous map[string]json.RawMessage
+		if json.Unmarshal(old, &previous) == nil {
+			for source, raw := range previous {
+				var fields map[string]json.RawMessage
+				if json.Unmarshal(raw, &fields) != nil {
+					rows[source] = raw
+				}
+			}
+		}
+	}
+	for source, row := range all {
+		if row == nil && rows[source] != nil {
+			continue
+		}
+		rows[source], _ = json.Marshal(row)
+	}
+	b, err := json.Marshal(rows)
 	if err != nil {
 		return err
 	}
@@ -151,11 +184,45 @@ func sourceStatus(data string) (map[string]map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &all); err != nil {
+	var rows map[string]json.RawMessage
+	if err := json.Unmarshal(b, &rows); err != nil {
 		return nil, err
 	}
-	if all == nil {
-		all = map[string]map[string]json.RawMessage{}
+	for source, raw := range rows {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			slog.Warn("history source status unavailable")
+			all[source] = nil
+			continue
+		}
+		fixed, count, err := history.RepairStatusTimes(raw)
+		if err == nil && count > 0 {
+			fields = nil
+			_ = json.Unmarshal(fixed, &fields)
+		}
+		if err != nil {
+			slog.Warn("history source control status unavailable")
+		}
+		// Display records cannot prevent control updates or erase healthy
+		// source projections. Unknown fields and valid control markers survive.
+		for _, key := range strings.Fields("last_call last_slow last_pause last_stop remote_last_slow local_last_slow") {
+			value, ok := fields[key]
+			if !ok {
+				continue
+			}
+			var target any = new(statusEvent)
+			if key == "last_call" {
+				target = new(logLine)
+			}
+			if json.Unmarshal(value, target) != nil {
+				delete(fields, key)
+				count++
+			}
+		}
+		if count > 0 {
+			slog.Warn("history status fields repaired", "count", count)
+		}
+		all[source] = fields
 	}
 	return all, nil
 }

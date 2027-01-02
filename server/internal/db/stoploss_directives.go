@@ -16,6 +16,21 @@ const stopLossCols = `id,scope_kind,scope_target,action_kind,state,reason,create
 
 const stopLossAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended('stoploss_directives', 0))`
 
+func nullUTC(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UTC()
+}
+
+func clampLen(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
 // stopLossTx wraps every stop-loss mutation in a writer-lease fenced transaction serialized on a
 // table-scoped advisory transaction lock so stoploss_revision_seq values strictly match commit order.
 func (d *DB) stopLossTx(ctx context.Context, fn func(pgx.Tx) error) error {

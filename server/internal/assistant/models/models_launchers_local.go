@@ -183,7 +183,7 @@ func (in LauncherInput) checkLocal() error {
 	// Auth "api_key" is the default an app sends with every edit; it names nothing.
 	if strings.TrimSpace(in.BaseURL) != "" || keyGiven(in.APIKey) || keyGiven(in.APIKeyReference) || in.Auth != "" && in.Auth != "api_key" ||
 		given(in.MachineKeys) || given(in.MachineKeyReferences) || text(in.Headers) || text(in.Proxy) || text(in.NoProxy) ||
-		text(in.RemoteBaseURL) || given(in.MachineBaseURLs) || text(in.ViaMachine) || in.Preset != "" {
+		text(in.RemoteBaseURL) || given(in.MachineBaseURLs) || (in.HubRelay != nil && func(m proto.HubRelayMode) bool { return m != "" && m != proto.HubRelayOff }(proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay))))) || (in.HubRelayMachines != nil && len(*in.HubRelayMachines) > 0) || text(in.ViaMachine) || in.Preset != "" {
 		return i18n.Err("assistant-models_launchers.err_local_gateway")
 	}
 	if in.OwnService != nil && *in.OwnService != proto.OwnServiceUse {
