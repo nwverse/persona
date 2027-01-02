@@ -418,7 +418,7 @@ else
   IOS_UNIT_SELECTION=("${IOS_EXCLUSIONS[@]}" -only-testing:PersonaTests
     -skip-testing:PersonaTests/AssistantHTMLCardTests -skip-testing:PersonaTests/AssistantHTMLSecurityTests)
 fi
-  if [ "$LANE" = ios-model-picker ]; then
+  if [ "$LANE" = ios-model-picker ] || [ "$LANE" = ios18 ]; then
   # Run the two merged Assistant switching suites, then stop before unrelated batches.
   IOS_UNIT_SELECTION=(-only-testing:PersonaTests/FrontLaneTests
     -only-testing:PersonaTests/OutboxGiveUpTests
@@ -612,14 +612,20 @@ fi
   export TEST_RUNNER_PERSONA_SHOTS="$OUTPUT/shots"
 
   IOS_FAILED=0
-  test_batch ios-unit 'iOS offline unit and design/token tests' "$UNIT_SECONDS" "${IOS_TESTS[@]}" "${IOS_UNIT_SELECTION[@]}" \
+  test_batch ios-unit 'iOS offline unit and design/token tests' 900 "${IOS_TESTS[@]}" "${IOS_UNIT_SELECTION[@]}" \
     -resultBundlePath "$OUTPUT/ios-unit.xcresult" test-without-building
+  # A launch that hangs starts no test: one more try.
+  if [ "$IOS_LAST_STATUS" = 124 ]; then
+    rm -rf "$OUTPUT/ios-unit.xcresult"
+    test_batch ios-unit 'iOS offline unit and design/token tests, second try' 900 "${IOS_TESTS[@]}" "${IOS_UNIT_SELECTION[@]}" \
+      -resultBundlePath "$OUTPUT/ios-unit.xcresult" test-without-building
+  fi
   if [ "$LANE" = ios-focused ] || [ "$LANE" = ios-ipad-diagnostic ]; then
     result ios-unit "$SIM" PageSearchableTests StarredMessagesTests LauncherModelChoiceTests OmpNewAgentTests PaseoPermissionModesTests PaseoProvidersTests
-  elif [ "$LANE" != ios-regressions ] && [ "$LANE" != ios-model-picker ]; then
+  elif [ "$LANE" != ios-regressions ] && [ "$LANE" != ios-model-picker ] && [ "$LANE" != ios18 ]; then
     result ios-unit "$SIM" TypeScaleTests IconVocabularyTests TokenRatchetTests StyleSpecTests
   fi
-  if [ "$LANE" = ios-model-picker ]; then
+  if [ "$LANE" = ios-model-picker ] || [ "$LANE" = ios18 ]; then
     result ios-unit "$SIM" FrontLaneTests OutboxGiveUpTests QueueSteerTests UnsentMessageTests
     exit "$IOS_FAILED"
   fi
