@@ -86,6 +86,7 @@ class FakeMergeGitHubClient:
         comments: list[dict] | None = None,
         files: list[str] | None = None,
         branch_required_checks: set[str] | None = None,
+        branch_tip_sha: str = BASE_SHA,
         collaborator_permissions: dict[str, str] | None = None,
         squash_merge_error: Exception | None = None,
     ):
@@ -104,6 +105,7 @@ class FakeMergeGitHubClient:
         self.branch_required_checks = (
             {"CI required", "MA Review"} if branch_required_checks is None else branch_required_checks
         )
+        self.branch_tip_sha = branch_tip_sha
         self.collaborator_permissions = dict(collaborator_permissions or {})
         self.squash_merge_error = squash_merge_error
 
@@ -111,6 +113,7 @@ class FakeMergeGitHubClient:
         self.created_comments: list[tuple[int, str]] = []
         self.squash_merges: list[dict] = []
         self.auto_merges: list[dict] = []
+        self.disabled_auto_merges: list[str] = []
         self.ensured_labels: list[str] = []
         self.added_labels: list[tuple[int, list[str]]] = []
         self.dispatched_workflows: list[tuple[str, str, dict]] = []
@@ -120,6 +123,13 @@ class FakeMergeGitHubClient:
         if self._get_pr_calls >= 2 and self._latest_pr is not None:
             return self._latest_pr
         return self._pr
+
+    def get_branch_tip_sha(self, branch: str) -> str:
+        return self.branch_tip_sha
+
+    def disable_pull_request_auto_merge(self, pull_request_node_id: str) -> dict:
+        self.disabled_auto_merges.append(pull_request_node_id)
+        return {"disablePullRequestAutoMerge": {"pullRequest": {"number": self._pr["number"]}}}
 
     def list_check_runs(self, head_sha: str) -> list[dict]:
         return list(self.check_runs)
@@ -433,19 +443,23 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(gh_fail.squash_merges, [])
         self.assertEqual(gh_fail.auto_merges, [])
 
-    def test_behind_branch_calls_update_branch_and_dispatches_downstream_workflows(self):
+    def test_behind_branch_waits_for_new_head_before_dispatching_downstream_workflows(self):
+        # Async HTTP 202 update-branch: poll until head advances before dispatching ai-review + ci.
         gh = FakeMergeGitHubClient(
             pr=make_pr(mergeable_state="behind", same_repo=True),
+            latest_pr=make_pr(head_sha=OTHER_SHA, mergeable_state="clean", same_repo=True),
             check_runs=[
                 {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
             ],
         )
-        res = ai_review_merge.run_exact_head_merge(
-            make_merge_config(),
-            gh_factory=lambda *a, **kw: gh,
-            object_fetcher=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch when behind")),
-        )
+        with mock.patch.object(ai_review_merge.time, "sleep"):
+            res = ai_review_merge.run_exact_head_merge(
+                make_merge_config(),
+                gh_factory=lambda *a, **kw: gh,
+                object_fetcher=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch when behind")),
+            )
         self.assertEqual(res["action"], "updated_branch")
+        self.assertEqual(res["new_head_sha"], OTHER_SHA)
         self.assertEqual(gh.updated_branches, [(101, HEAD_SHA)])
         self.assertEqual(
             gh.dispatched_workflows,
@@ -454,6 +468,27 @@ class ExactHeadMergeGateTests(unittest.TestCase):
                 ("ci.yml", "feature/branch", {}),
             ],
         )
+
+        # If head never advances within timeout, do NOT dispatch workflows on the stale head.
+        gh_stale = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="behind", same_repo=True),
+            latest_pr=make_pr(head_sha=HEAD_SHA, mergeable_state="behind", same_repo=True),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        ticks = iter([0.0, 40.0, 40.0])
+        with mock.patch.object(ai_review_merge.time, "monotonic", side_effect=lambda: next(ticks, 40.0)), mock.patch.object(
+            ai_review_merge.time, "sleep"
+        ):
+            res_stale = ai_review_merge.run_exact_head_merge(
+                make_merge_config(),
+                gh_factory=lambda *a, **kw: gh_stale,
+                object_fetcher=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch when behind")),
+            )
+        self.assertEqual(res_stale["action"], "updated_branch")
+        self.assertIsNone(res_stale["new_head_sha"])
+        self.assertEqual(gh_stale.dispatched_workflows, [])
 
     def test_direct_merge_dispatches_extensions_publish_when_extension_files_change(self):
         gh = FakeMergeGitHubClient(
@@ -539,13 +574,11 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         )
         self.assertEqual(action, "skip")
 
-    def test_toctou_revalidation_blocks_when_base_moves_or_changes_requested_arrives(self):
-        # 1) Base moves while public gates run.
-        moved_pr = make_pr()
-        moved_pr["base"]["sha"] = "f" * 40
+    def test_toctou_revalidation_compares_live_branch_tip_and_rechecks_reviews(self):
+        # 1) Live branch tip moves while public gates run -> blocked.
         gh_base = FakeMergeGitHubClient(
             pr=make_pr(),
-            latest_pr=moved_pr,
+            branch_tip_sha="f" * 40,
             check_runs=[
                 {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
                 {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
@@ -559,8 +592,28 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "blocked")
-        self.assertIn("base moved", res["reason"])
+        self.assertIn("tip moved", res["reason"])
         self.assertEqual(gh_base.squash_merges, [])
+
+        # 1b) Stale pr.base.sha when live tip still equals fetched_base_sha -> merges cleanly (no false block).
+        stale_opening_base_pr = make_pr()
+        stale_opening_base_pr["base"]["sha"] = "0" * 40
+        gh_stale_meta = FakeMergeGitHubClient(
+            pr=stale_opening_base_pr,
+            branch_tip_sha=BASE_SHA,
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res_ok = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_stale_meta,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
+        )
+        self.assertEqual(res_ok["action"], "merged")
 
         # 2) Reviewer files CHANGES_REQUESTED while public gates run.
         gh_rev = FakeMergeGitHubClient(
@@ -842,30 +895,34 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             )
             self.assertTrue(ok_good, failures_good)
 
-    def test_resolve_require_local_gate_fails_closed_for_persona_and_respects_explicit_override(self):
-        # Persona repo (with schema/core-paths.txt) fails closed to True when env is unset.
+    def test_resolve_require_local_gate_stays_mandatory_for_persona_and_configurable_for_generic(self):
+        # Persona repo (with schema/core-paths.txt) ALWAYS requires local-gate, even if env says false.
         self.assertTrue(
             ai_review_merge.resolve_require_local_gate(
                 repo="nwverse/persona", repo_kind="auto", root=ROOT, env_value=None
             )
         )
-        # Explicit false overrides for repositories transitioning to hosted CI required.
-        self.assertFalse(
+        self.assertTrue(
             ai_review_merge.resolve_require_local_gate(
                 repo="nwverse/persona", repo_kind="auto", root=ROOT, env_value="false"
             )
         )
-        # Generic repository without schema/core-paths.txt defaults to False.
+        # Generic repository without schema/core-paths.txt defaults to False and respects opt-in true.
         with tempfile.TemporaryDirectory() as tmp:
             self.assertFalse(
                 ai_review_merge.resolve_require_local_gate(
                     repo="nwverse/persona-extensions", repo_kind="auto", root=Path(tmp), env_value=None
                 )
             )
+            self.assertTrue(
+                ai_review_merge.resolve_require_local_gate(
+                    repo="nwverse/persona-extensions", repo_kind="auto", root=Path(tmp), env_value="true"
+                )
+            )
 
-    def test_extensions_pr_and_unreadable_changed_paths_defer_fail_closed(self):
+    def test_extensions_pr_disables_preexisting_auto_merge_and_defers_fail_closed(self):
         gh = FakeMergeGitHubClient(
-            pr=make_pr(mergeable_state="blocked"),
+            pr=make_pr(mergeable_state="blocked", auto_merge={"enabled_by": {"login": "maintainer"}}),
             check_runs=[
                 {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
                 {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
@@ -880,8 +937,20 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             core_admission_checker=_pass_core_admission,
         )
         self.assertEqual(res["action"], "deferred")
+        self.assertTrue(res["disabled_preexisting_auto_merge"])
+        self.assertEqual(gh.disabled_auto_merges, ["PR_kwDO_fake_101"])
         self.assertIn("extension publication paths", res["reason"])
         self.assertEqual(gh.auto_merges, [])
+
+    def test_list_reviews_fails_closed_when_pagination_truncated(self):
+        def fake_req(method, url, **kwargs):
+            if "per_page=1&page=201" in url:
+                return 200, [{"id": 999}]
+            return 200, [{"id": i, "state": "COMMENTED"} for i in range(100)]
+
+        client = ai_review_merge.GitHubMergeClient("example/repo", "tok", request_fn=fake_req)
+        with self.assertRaisesRegex(ai_review_merge.MergeGateError, "exceed pagination limit"):
+            client.list_reviews(101, max_pages=2)
 
         # If both git diff and PR files API fail, direct merge and native auto-merge must defer fail-closed.
         class FailingFilesGH(FakeMergeGitHubClient):

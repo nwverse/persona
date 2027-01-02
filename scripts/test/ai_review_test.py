@@ -1175,6 +1175,33 @@ class EndToEndDriverFlowTests(unittest.TestCase):
                 ai_review.http_request("GET", "https://api.example.invalid/pulls/1")
         self.assertEqual(calls, 4)
 
+        # Safe GET retries transient http.client.HTTPException (e.g. IncompleteRead on streaming poll).
+        incomplete_calls = 0
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                nonlocal incomplete_calls
+                incomplete_calls += 1
+                if incomplete_calls == 1:
+                    raise ai_review.http.client.IncompleteRead(b'{"partial":', 100)
+                return b'{"ok": true}'
+
+        with mock.patch.object(ai_review, "_urlopen_no_redirect", side_effect=lambda *a, **kw: _FakeResp()), mock.patch.object(
+            ai_review.time, "sleep"
+        ):
+            status, payload = ai_review.http_request("GET", "https://api.example.invalid/sessions/s1/events")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(incomplete_calls, 2)
+
     def test_p2_only_review_never_blocks_even_if_model_says_incorrect(self):
         agent_json = json.dumps(
             {

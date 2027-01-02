@@ -20,6 +20,7 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -250,13 +251,13 @@ def http_request(
             raw_err = b""
             try:
                 raw_err = err.read()
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             snippet = redact_secrets(raw_err.decode("utf-8", errors="replace")[:400], secrets_to_mask)
             last_error = ReviewError(f"HTTP {err.code} {upper_method} {url}: {snippet}")
             if err.code not in RETRYABLE_HTTP_CODES or attempt >= max_retries:
                 raise last_error from None
-        except (urllib.error.URLError, TimeoutError, OSError) as err:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
             last_error = ReviewError(
                 f"Network error {upper_method} {url}: {redact_secrets(str(err)[:300], secrets_to_mask)}"
             )
