@@ -76,18 +76,41 @@ func (e Entry) Schema() []byte { return e.schema }
 // Query and exact-name results are additionally truncated so their compact JSON (name, description, schema) is at
 // most SearchResultMaxBytes; the group index is bounded by GroupIndexMaxBytes via EncodeGroupIndex.
 func Search(entries []Entry, query string, names []string, limit int) []Entry {
+	rows, _ := SearchWithMore(entries, query, names, limit, false)
+	return rows
+}
+
+// SearchCompact ranks like Search and returns compact descriptions and input schemas within CompactSearchMaxBytes.
+func SearchCompact(entries []Entry, query string, names []string, limit int) []Entry {
+	rows, _ := SearchWithMore(entries, query, names, limit, true)
+	return rows
+}
+
+// SearchWithMore also reports how many ranked matches the count and byte limits omitted.
+// Exact-name requests and group indexes have no "more" hint.
+func SearchWithMore(entries []Entry, query string, names []string, limit int, compact bool) ([]Entry, int) {
+	var rows []Entry
+	var total int
 	if len(names) > 0 {
-		return searchNames(entries, names, normalizeLimit(limit))
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		rows := groupIndexEntries(entries)
+		rows = matchNames(entries, names, normalizeLimit(limit))
+	} else if q := strings.ToLower(strings.TrimSpace(query)); q != "" {
+		rows, total = matchQuery(entries, q, normalizeLimit(limit))
+	} else {
+		rows = groupIndexEntries(entries)
 		if limit > 0 && limit < len(rows) {
 			rows = rows[:limit]
 		}
-		return rows
+		return rows, 0
 	}
-	return searchQuery(entries, q, normalizeLimit(limit))
+	maxBytes := SearchResultMaxBytes
+	if compact {
+		maxBytes = CompactSearchMaxBytes
+		for i, e := range rows {
+			rows[i] = CompactEntry(e)
+		}
+	}
+	rows = truncateResultBytes(rows, maxBytes)
+	return rows, max(0, total-len(rows))
 }
 
 func normalizeLimit(limit int) int {
@@ -100,29 +123,22 @@ func normalizeLimit(limit int) int {
 	return limit
 }
 
-func searchNames(entries []Entry, names []string, limit int) []Entry {
-	return truncateResultBytes(matchNames(entries, names, limit), limit, SearchResultMaxBytes)
-}
-
 func matchNames(entries []Entry, names []string, limit int) []Entry {
-	byName := make(map[string]Entry, len(entries))
-	for _, e := range entries {
+	byName := make(map[string]int, len(entries))
+	for i, e := range entries {
 		if _, exists := byName[e.name]; !exists {
-			byName[e.name] = e
+			byName[e.name] = i
 		}
 	}
 	out := make([]Entry, 0, min(len(names), limit))
-	seen := map[string]bool{}
 	for _, name := range names {
 		if len(out) >= limit {
 			break
 		}
-		e, ok := byName[name]
-		if !ok || seen[name] {
-			continue
+		if i, ok := byName[name]; ok {
+			out = append(out, entries[i])
+			delete(byName, name)
 		}
-		seen[name] = true
-		out = append(out, e)
 	}
 	return out
 }
@@ -137,7 +153,7 @@ func rankQuery(e Entry, q string, words []string) int {
 		return 1
 	case allWordsIn(words, name):
 		return 2
-	case keywordsMatch(e.keywords, q, words):
+	case keywordsMatch(e.keywords, q):
 		// Localized/alias trigger words outrank a generic description word match so
 		// Chinese aggregation queries surface the dedicated tool.
 		return 2
@@ -148,22 +164,12 @@ func rankQuery(e Entry, q string, words []string) int {
 	}
 }
 
-// keywordsMatch reports whether any extra trigger keyword occurs in the raw query
-// or one of its words. Matching the whole lower-cased query with substring tests
-// covers Chinese queries, which strings.Fields leaves as one run of characters.
-func keywordsMatch(keywords []string, q string, words []string) bool {
+// Each word from strings.Fields(q) is already a substring of q. Matching the whole
+// query also finds aliases inside unsegmented text and phrases spanning words.
+func keywordsMatch(keywords []string, q string) bool {
 	for _, keyword := range keywords {
-		k := strings.ToLower(strings.TrimSpace(keyword))
-		if k == "" {
-			continue
-		}
-		if strings.Contains(q, k) {
+		if k := strings.ToLower(strings.TrimSpace(keyword)); k != "" && strings.Contains(q, k) {
 			return true
-		}
-		for _, w := range words {
-			if strings.Contains(w, k) {
-				return true
-			}
 		}
 	}
 	return false
@@ -187,21 +193,16 @@ func anyWordIn(words []string, haystack string) bool {
 	return false
 }
 
-func searchQuery(entries []Entry, q string, limit int) []Entry {
-	return truncateResultBytes(matchQuery(entries, q, limit), limit, SearchResultMaxBytes)
-}
-
-func matchQuery(entries []Entry, q string, limit int) []Entry {
+func matchQuery(entries []Entry, q string, limit int) ([]Entry, int) {
 	words := strings.Fields(q)
 	type ranked struct {
-		e    Entry
+		e    *Entry
 		rank int
 	}
 	var hits []ranked
-	for _, e := range entries {
-		r := rankQuery(e, q, words)
-		if r >= 0 {
-			hits = append(hits, ranked{e: e, rank: r})
+	for i, e := range entries {
+		if r := rankQuery(e, q, words); r >= 0 {
+			hits = append(hits, ranked{e: &entries[i], rank: r})
 		}
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
@@ -210,44 +211,11 @@ func matchQuery(entries []Entry, q string, limit int) []Entry {
 		}
 		return hits[i].e.name < hits[j].e.name
 	})
-	out := make([]Entry, 0, min(limit, len(hits)))
-	for _, h := range hits {
-		if len(out) >= limit {
-			break
-		}
-		out = append(out, h.e)
+	out := make([]Entry, min(limit, len(hits)))
+	for i := range out {
+		out[i] = *hits[i].e
 	}
-	return out
-}
-
-// SearchCompact behaves like Search for ranking and selection, then compresses each matched entry's description and
-// inputSchema into a compact summary (required keys + top-level property types/summaries) bounded to
-// CompactSearchMaxBytes so discovery results stay below ~10 KB runtime truncation limits (#26405).
-func SearchCompact(entries []Entry, query string, names []string, limit int) []Entry {
-	if len(names) > 0 {
-		lim := normalizeLimit(limit)
-		matched := compactEntries(matchNames(entries, names, lim))
-		return truncateResultBytes(matched, lim, CompactSearchMaxBytes)
-	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		rows := groupIndexEntries(entries)
-		if limit > 0 && limit < len(rows) {
-			rows = rows[:limit]
-		}
-		return rows
-	}
-	lim := normalizeLimit(limit)
-	matched := compactEntries(matchQuery(entries, q, lim))
-	return truncateResultBytes(matched, lim, CompactSearchMaxBytes)
-}
-
-func compactEntries(entries []Entry) []Entry {
-	out := make([]Entry, len(entries))
-	for i, e := range entries {
-		out[i] = CompactEntry(e)
-	}
-	return out
+	return out, len(hits)
 }
 
 // CompactEntry returns a copy of e with a shortened description and a compact top-level input schema summary.
@@ -386,24 +354,6 @@ func compactEnum(v any) []string {
 	return out
 }
 
-// MatchCount reports how many entries the query ranking would match (rank >= 0), without the limit or byte
-// truncation Search applies. The protocol-layer MCP search reply uses it for its "more" hint; it shares rankQuery with Search so
-// the count can never disagree with the ordering. An empty/whitespace query matches every entry.
-func MatchCount(entries []Entry, query string) int {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return len(entries)
-	}
-	words := strings.Fields(q)
-	n := 0
-	for _, e := range entries {
-		if rankQuery(e, q, words) >= 0 {
-			n++
-		}
-	}
-	return n
-}
-
 // groupIndexEntries returns index rows (name and group only, schema/description cleared) sorted by group then name.
 // The caller renders them as the group -> names index; EncodeGroupIndex gives the bounded JSON form.
 func groupIndexEntries(entries []Entry) []Entry {
@@ -446,16 +396,12 @@ func EncodeGroupIndex(entries []Entry, maxBytes int) []byte {
 		groups = append(groups, g)
 	}
 	sort.Strings(groups)
-	for len(groups) > 0 {
-		candidate := map[string][]string{}
-		for _, g := range groups {
-			candidate[g] = idx[g]
-		}
-		raw, err := json.Marshal(candidate)
+	for i := len(groups) - 1; i >= 0; i-- {
+		raw, err := json.Marshal(idx)
 		if err == nil && len(raw) <= maxBytes {
 			return raw
 		}
-		groups = groups[:len(groups)-1]
+		delete(idx, groups[i])
 	}
 	return []byte(`{}`)
 }
@@ -468,22 +414,14 @@ func resultEntryBytes(e Entry) int {
 // truncateResultBytes keeps entries in rank order while the cumulative compact result stays within maxBytes. A
 // single entry larger than the budget is kept (its schema is the caller's Portable schema and the ST2 result layer
 // owns any hard transport limit); the byte cap trims the number of entries, not a schema.
-func truncateResultBytes(out []Entry, limit, maxBytes int) []Entry {
-	if len(out) == 0 {
-		return out
-	}
-	kept := make([]Entry, 0, len(out))
+func truncateResultBytes(out []Entry, maxBytes int) []Entry {
 	used := 2 // the enclosing {"tools":[…]} framing is accounted by the caller's result encoder
-	for _, e := range out {
-		size := resultEntryBytes(e) + 1 // comma separator
-		if len(kept) > 0 && used+size > maxBytes {
-			break
-		}
-		kept = append(kept, e)
-		used += size
-		if len(kept) >= limit {
-			break
+	for i, e := range out {
+		used += resultEntryBytes(e) + 1 // comma separator
+		if i > 0 && used > maxBytes {
+			clear(out[i:])
+			return out[:i]
 		}
 	}
-	return kept
+	return out
 }
