@@ -113,6 +113,16 @@ func (b *Book) Of(ctx context.Context, id string) (o Origin, read bool) {
 	return o, read
 }
 
+// CompletedStart reports id as already owned by a start-authored origin record. Unreadable state fails closed for
+// legacy recipient inference; a missing record or backfill guess may still belong to an unreturned old-node start.
+func CompletedStart(b *Book, ctx context.Context, id string) bool {
+	if b == nil {
+		return true
+	}
+	o, read := b.Of(ctx, id)
+	return !read || o.ByStart()
+}
+
 // Cached is conversation id's origin as far as the book is in memory; it never reads the store.
 func (b *Book) Cached(id string) Origin {
 	b.mu.Lock()

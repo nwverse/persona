@@ -300,10 +300,26 @@ func (s *instrumentedLaterStore) itemsForConv(conv string) []db.RelayLaterRow {
 }
 
 type quietTestHub struct {
-	mu       sync.Mutex
-	sessions []proto.Session
-	snaps    []assistant.Snapshot
-	sent     map[string][]string
+	mu                 sync.Mutex
+	sessions           []proto.Session
+	snaps              []assistant.Snapshot
+	sent               map[string][]string
+	items              map[string][]proto.Item
+	starts             int
+	failPrepare        error
+	failStart          error
+	startHook          func(text string) (string, error)
+	launchers          []proto.Launcher
+	launchersCalls     int
+	startGate          *startGate
+	ignoreNewSessionID bool
+	lastNewSessionID   string
+}
+
+type startGate struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
 }
 
 func (h *quietTestHub) Hello(context.Context) (assistant.Hello, error) {
@@ -315,6 +331,23 @@ func (h *quietTestHub) Hello(context.Context) (assistant.Hello, error) {
 
 func (h *quietTestHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
 	switch call.Method {
+	case "launchers.list":
+		h.mu.Lock()
+		h.launchersCalls++
+		list := slices.Clone(h.launchers)
+		h.mu.Unlock()
+		if list == nil {
+			return json.RawMessage(`{}`), nil
+		}
+		return json.Marshal(map[string]any{"launchers": list})
+	case assistant.DeviceAssistantPrepare:
+		h.mu.Lock()
+		err := h.failPrepare
+		h.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"cwd": "/home/test/.persona/assistant"})
 	case assistant.DeviceSessionsList:
 		h.mu.Lock()
 		list := slices.Clone(h.sessions)
@@ -333,12 +366,55 @@ func (h *quietTestHub) DeviceCall(_ context.Context, call assistant.DeviceCall) 
 			}
 		}
 		return json.Marshal(map[string]any{"ok": false})
-	case assistant.DeviceSessionSend, assistantwire.DeviceAssistantSend:
+	case assistantwire.DeviceSessionItems:
 		var in struct {
 			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
 		}
 		_ = json.Unmarshal(call.Params, &in)
+		h.mu.Lock()
+		items := slices.Clone(h.items[in.SessionID])
+		h.mu.Unlock()
+		return json.Marshal(map[string]any{"items": items})
+	case assistant.DeviceSessionSend, assistantwire.DeviceAssistantSend:
+		var in struct {
+			SessionID    string `json:"session_id"`
+			NewSessionID string `json:"new_session_id"`
+			Text         string `json:"text"`
+		}
+		_ = json.Unmarshal(call.Params, &in)
+		if call.Method == assistantwire.DeviceAssistantSend && in.SessionID == "" {
+			h.mu.Lock()
+			h.lastNewSessionID = in.NewSessionID
+			hook := h.startHook
+			h.mu.Unlock()
+			if hook != nil {
+				sid, err := hook(in.Text)
+				if err != nil {
+					return nil, err
+				}
+				if sid != "" {
+					return json.Marshal(map[string]any{"session_id": sid})
+				}
+			}
+			if gate := h.startGate; gate != nil {
+				gate.once.Do(func() { close(gate.entered) })
+				<-gate.release
+			}
+			if h.failStart != nil {
+				return nil, h.failStart
+			}
+			if !h.ignoreNewSessionID {
+				in.SessionID = in.NewSessionID
+			}
+			h.mu.Lock()
+			h.starts++
+			if in.SessionID == "" {
+				in.SessionID = fmt.Sprintf("child-%d", h.starts)
+			}
+			h.sessions = append(h.sessions, deadlineIdleSession(in.SessionID))
+			h.mu.Unlock()
+			return json.Marshal(map[string]any{"session_id": in.SessionID})
+		}
 		h.mu.Lock()
 		if h.sent == nil {
 			h.sent = map[string][]string{}
@@ -360,6 +436,15 @@ func (h *quietTestHub) lastSent(sid string) string {
 	return list[len(list)-1]
 }
 
+func (h *quietTestHub) setItems(sid string, items ...proto.Item) {
+	h.mu.Lock()
+	if h.items == nil {
+		h.items = map[string][]proto.Item{}
+	}
+	h.items[sid] = slices.Clone(items)
+	h.mu.Unlock()
+}
+
 func (*quietTestHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
 func (*quietTestHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
@@ -377,7 +462,7 @@ func (h *quietTestHub) Snapshot(_ context.Context, snap assistant.Snapshot) (ass
 func (*quietTestHub) InboxChanged(context.Context, assistantwire.InboxChanged) {}
 func (*quietTestHub) Tell(string, any) error                                   { return nil }
 
-func newTestService(st *instrumentedLaterStore, sessions ...proto.Session) (*assistant.Service, *quietTestHub) {
+func newTestService(st assistant.Store, sessions ...proto.Session) (*assistant.Service, *quietTestHub) {
 	hub := &quietTestHub{sessions: sessions}
 	svc := assistant.New(assistant.Options{
 		Hub:     hub,

@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -664,11 +665,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	ctx, toneStart := s.tonecards().Starting(ctx, p.NewSessionID) // its first message's tone card, for the id it gets
 	send := func() error { return s.call(ctx, machine, DeviceAssistantSend, params, &res) }
 	if taskOrSupervisor {
-		err = send()
-		if implicit && (nodeOutdated(err) || profileRefused(err)) {
-			delete(params, "config_dir")
-			err = send()
-		}
+		err = startops.DispatchLegacy(ctx, params, implicit, func(err error) bool { return nodeOutdated(err) || profileRefused(err) }, send)
 	} else {
 		err = startops.Dispatch(ctx, params, implicit, send)
 		if err == nil && res.SessionID == "" && p.GuestTools == nil {
@@ -838,7 +835,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	}()
 	origin := origins.New(machine, p.Origin, p.OriginRef).OpenedBy(p.OpenedBy).HeldBy(p.Visitor, p.DMVisitor)
 	ownerStart := origin.Is(conversationhistory.OriginUser) && p.OpenedBy == "" && p.GuestTools == nil && !p.Visitor && p.DMVisitor == ""
-	catalog := sessionauth.NewStartCatalog(p.Space, origin.Kind(), ownerStart, outwardOrigin(origin) || p.Visitor || p.DMVisitor != "" || p.GuestTools != nil)
+	catalog := sessionauth.NewStartCatalog(p.Space, origin.Kind(), ownerStart, outwardOrigin(origin) || p.Visitor || p.DMVisitor != "" || p.GuestTools != nil, origin.Ref()).WithOpening(sessionauth.StartOpening(ctx))
 	defer s.startingAssistants.Begin(s.canonical(machine), p.NewSessionID, catalog)()
 	defer s.startingAssistants.Profiles().BeginStart(s.canonical(machine), p.NewSessionID, spec)()
 	ctx = sessionprofile.WithStartSpec(ctx, spec)
@@ -890,6 +887,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	if err != nil {
 		return sess, err
 	}
+	keptwatch.BindStartedOpening(ctx, &s.handovers, sess.SessionID)
 	if guestID != "" && sess.SessionID != guestID {
 		if !guestRuntime || sess.SessionID == "" {
 			return sess, larkxdm.GuestUnbound(p.GuestLarkxDM, nil)

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -36,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -45,6 +47,7 @@ import (
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -910,18 +913,42 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 		return "", err
 	}
 	event := s.conversationOpeningEvent(sctx, msg)
+	openingID, startID, forgetOpening, target := "", "", func() {}, s.canonical(cmp.Or(targetMachine, s.settings(ctx).MachineID))
+	legacySeq, legacyIdle, legacyComplete := uint64(0), false, false
+	if quote != nil && !a.Task && (s.isMain(ctx, self) || s.supervisionRoleOf(ctx, self).IsLeader()) {
+		legacySessions, preassigned := ([]proto.Session)(nil), s.nodeAnnounced(target, nodeproto.StartSessionID) && (space == "" || preset.Launcher != "") && s.models().HonorsPreassignedSessionID(sctx, target, preset.Launcher, a.Tier != "")
+		if !preassigned {
+			legacySeq, legacyIdle = s.startingAssistants.IdleSeq(target)
+			existing, _, complete, listErr := s.sessionsMutedWithCompleteness(sctx, target)
+			legacySessions, legacyComplete = keptwatch.CompleteSessions(existing, complete, listErr)
+		}
+		openingID, forgetOpening = s.handoverFor(ctx, self, "", "", quote, true)
+		startID = keptwatch.BeginOpening(&s.handovers, openingID, preassigned, legacySessions, legacyComplete, newStartSessionID)
+	}
+	defer func() { forgetOpening() }()
+	sctx, attempt := startops.Track(sctx, nil)
 	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
 		delivery := msg
 		delivery.Text, speed = body, s.models().AssistantStartSpeedOf(sctx, cmp.Or(machine, s.settings(sctx).MachineID), preset)
 		params := StartParams{Task: a.Task, TaskText: a.Text, Text: prompts.MessageSourceText(relayText(delivery, words), msg.Source()), MachineID: machine, Space: space, Origin: conversationhistory.OriginSpawned, OriginRef: self, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
+		params.NewSessionID = startID
 		if a.Task {
 			return s.startUserWith(sctx, params, s.startSignedIn)
 		}
-		return s.startSignedIn(sctx, params)
+		return s.startSignedIn(keptwatch.WithConversationOpening(sctx, openingID), params)
 	})
 	if err != nil && c.SessionID == "" {
+		if keptwatch.FailedStart(&s.handovers, self, openingID, startID, legacyComplete, func(id string) bool { return origins.CompletedStart(s.origins(), ctx, id) }, attempt.MayHaveStarted(err), func() ([]proto.Session, bool) {
+			return keptwatch.ObserveIsolatedLegacySessions(&s.startingAssistants, target, legacySeq, legacyIdle, func() ([]proto.Session, bool) {
+				observed, _, complete, listErr := s.sessionsMutedWithCompleteness(sctx, target)
+				return s.deletionRows(sctx, target, keptwatch.AssistantRows(observed, s.isAssistantRow), false), listErr == nil && complete
+			})
+		}) {
+			forgetOpening = func() {}
+		}
 		return "", err
 	}
+	forgetOpening = keptwatch.SettledForget(&s.handovers, openingID, startID, c.SessionID, conversationName(c, s.settings(ctx).Main), forgetOpening)
 	started = true
 	pin := ""
 	if a.Pin {
@@ -1026,6 +1053,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if toSource {
 		self = side.session
 	}
+	keptwatch.ResolveSpawnedOpening(&s.handovers, &s.startingAssistants, s.canonical(cmp.Or(toolCallerMachine(ctx), s.settings(ctx).MachineID)), c.SessionID, self, func(id string) bool { return origins.CompletedStart(s.origins(), ctx, id) })
 	openHandover := s.handovers.HasOpen(self, c.SessionID, s.relays.HandoverMarks)
 	from, err := s.relayFrom(ctx, self)
 	if err != nil {

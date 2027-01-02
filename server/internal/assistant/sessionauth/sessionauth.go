@@ -29,6 +29,7 @@ const OriginMeeting = "meeting"
 type Starts struct {
 	mu     sync.Mutex
 	starts map[string]map[*pendingStart]struct{}
+	seq    map[string]uint64
 	// aside counts the manager's in-flight side-chat starts by source conversation, per machine. The side's runtime
 	// id is not known until its start answers, so the node's first tool discovery under it arrives before the origin
 	// book has that id (aside_policy.go).
@@ -51,17 +52,43 @@ func (b *Starts) Profiles() *sessionprofile.Book { return &b.profiles }
 type StartCatalog struct {
 	space, origin  string
 	owner, outward bool
+	ref, opening   string
+}
+
+type startOpeningKey struct{}
+
+// WithStartOpening carries an internal handover ID through start authorization, never the wire params.
+func WithStartOpening(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, startOpeningKey{}, id)
+}
+
+// StartOpening returns the quoted-opening ID associated with this start attempt.
+func StartOpening(ctx context.Context) string {
+	id, _ := ctx.Value(startOpeningKey{}).(string)
+	return id
 }
 
 // NewStartCatalog records the listing facts known before a conversation starts.
-func NewStartCatalog(space, origin string, owner, outward bool) StartCatalog {
-	return StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
+func NewStartCatalog(space, origin string, owner, outward bool, ref ...string) StartCatalog {
+	c := StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
+	if len(ref) > 0 {
+		c.ref = ref[0]
+	}
+	return c
 }
 
-func (c StartCatalog) Space() string  { return c.space }
-func (c StartCatalog) Origin() string { return c.origin }
-func (c StartCatalog) Owner() bool    { return c.owner }
-func (c StartCatalog) Outward() bool  { return c.outward }
+func (c StartCatalog) Space() string   { return c.space }
+func (c StartCatalog) Origin() string  { return c.origin }
+func (c StartCatalog) Owner() bool     { return c.owner }
+func (c StartCatalog) Outward() bool   { return c.outward }
+func (c StartCatalog) Ref() string     { return c.ref }
+func (c StartCatalog) Opening() string { return c.opening }
+
+// WithOpening associates an internal quoted-conversation opening with this start without changing the wire params.
+func (c StartCatalog) WithOpening(id string) StartCatalog {
+	c.opening = id
+	return c
+}
 
 // trustedNonOutward reports whether this start explicitly identifies an owner or trusted internal
 // origin that may read personal memory before originSet persists its convOrigin record.
@@ -95,6 +122,10 @@ func (b *Starts) Begin(machine, sessionID string, catalog StartCatalog) func() {
 		b.starts[machine] = make(map[*pendingStart]struct{})
 	}
 	b.starts[machine][start] = struct{}{}
+	if b.seq == nil {
+		b.seq = map[string]uint64{}
+	}
+	b.seq[machine]++
 	b.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -171,6 +202,21 @@ func (b *Starts) Count(machine string) int {
 	return len(b.starts[machine])
 }
 
+// IdleSeq reports whether canonical machine currently has no in-flight starts
+// (including side-chat starts) and returns a per-machine monotonic sequence
+// number that advances whenever any start begins.
+func (b *Starts) IdleSeq(machine string) (uint64, bool) {
+	if b == nil || machine == "" {
+		return 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.starts[machine]) > 0 || len(b.aside[machine]) > 0 {
+		return b.seq[machine], false
+	}
+	return b.seq[machine], true
+}
+
 // BeginAside records an in-flight manager-started side chat of parent on canonical machine and returns an idempotent
 // release function. A runtime picks its side's session id, so the manager cannot note it before assistant.send answers;
 // this record is what lets the first discovery under that id name its source instead of failing closed.
@@ -186,6 +232,10 @@ func (b *Starts) BeginAside(machine, parent string) func() {
 		b.aside[machine] = map[string]int{}
 	}
 	b.aside[machine][parent]++
+	if b.seq == nil {
+		b.seq = map[string]uint64{}
+	}
+	b.seq[machine]++
 	b.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -311,6 +361,51 @@ func (b *Starts) HasExact(machine, sessionID string) bool {
 		}
 	}
 	return false
+}
+
+// SpawnedOpening identifies the quoted-opening attempt behind a sender. blocked prevents an unrelated concurrent or
+// later spawn from falling back to an older unresolved opening. With no active start, retained late recovery may run.
+func (b *Starts) SpawnedOpening(machine, sessionID string) (ref, openingID string, blocked bool) {
+	if b == nil || machine == "" || sessionID == "" {
+		return "", "", false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	starts := b.starts[machine]
+	if len(starts) == 0 {
+		return "", "", false
+	}
+	type match struct{ ref, opening string }
+	var exact []match
+	for start := range starts {
+		if start.session == sessionID {
+			if start.catalog.origin != "spawned" {
+				return "", "", true
+			}
+			exact = append(exact, match{start.catalog.ref, start.catalog.opening})
+		}
+	}
+	if len(exact) > 0 {
+		if len(exact) != 1 {
+			return "", "", true
+		}
+		return exact[0].ref, exact[0].opening, exact[0].opening == ""
+	}
+	var legacy *pendingStart
+	legacyCount := 0
+	for start := range starts {
+		if start.session == "" {
+			legacy = start
+			legacyCount++
+		}
+	}
+	if legacyCount == 0 {
+		return "", "", false
+	}
+	if legacyCount != 1 || len(starts) != 1 || legacy.catalog.origin != "spawned" {
+		return "", "", true
+	}
+	return legacy.catalog.ref, legacy.catalog.opening, legacy.catalog.opening == ""
 }
 
 // IsMeetingRoomCwd reports whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).
