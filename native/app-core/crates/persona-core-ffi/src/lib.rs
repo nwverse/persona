@@ -859,6 +859,9 @@ export_replay!(
     REPLAY_LIMIT
 );
 export_replay!(persona_core_project_inbox_sources, inbox_sources, REPLAY_LIMIT);
+export_replay!(persona_core_project_todo_writes, todo_writes, REPLAY_LIMIT);
+export_replay!(persona_core_project_comments, comments, REPLAY_LIMIT);
+export_replay!(persona_core_project_map_tiles, map_tiles, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

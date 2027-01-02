@@ -773,6 +773,9 @@ export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectInboxSources,
     inbox_sources
 );
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

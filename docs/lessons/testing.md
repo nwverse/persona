@@ -846,6 +846,13 @@ Checking just the archive flag and IDs misses the required scalars and zero time
 both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
 using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
 
+## Keep map source settings distinct from client hints (#52982)
+
+`max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
+Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
+predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
+For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

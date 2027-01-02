@@ -6,6 +6,7 @@
 mod apple_text;
 mod compat;
 mod fold_input;
+mod hub_url;
 mod markdown_syntax;
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
@@ -31,6 +32,7 @@ pub mod card_actions;
 pub mod card_actions_wire;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
+pub mod comments;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
@@ -51,6 +53,7 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod minutes_wait;
@@ -78,6 +81,7 @@ pub mod sync;
 pub mod task_index;
 pub mod time_rule;
 pub mod todo_counts;
+pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;
