@@ -943,3 +943,33 @@ func TestX11ParsingRejectsPartialOrTruncatedWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestATSPIScreenEnumerationNormalizesWindowRole(t *testing.T) {
+	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
+	app := screenRef("app")
+	frame := screenRef("frame")
+	ops := newFakeATSPIScreenOps()
+	ops.childrenMap[screenRefKey(root)] = []dbusAccessibleRef{app}
+	ops.childrenMap[screenRefKey(app)] = []dbusAccessibleRef{frame}
+	ops.names[screenRefKey(app)] = "DialogApp"
+	ops.names[screenRefKey(frame)] = "Confirm"
+	ops.roles[screenRefKey(frame)] = " Alert Dialog "
+	ops.states[screenRefKey(app)] = []uint32{1 << atspiStateActive}
+	ops.states[screenRefKey(frame)] = []uint32{1 << atspiStateShowing}
+	ops.extentsMap[screenRefKey(frame)] = [4]int{10, 20, 300, 150}
+
+	snapshot, err := readATSPIScreen(context.Background(), ops)
+	if err != nil {
+		t.Fatalf("readATSPIScreen: %v", err)
+	}
+	if len(snapshot.Windows) != 1 {
+		t.Fatalf("windows = %+v, want one normalized alert dialog window", snapshot.Windows)
+	}
+	window := snapshot.Windows[0]
+	if window.AppName != "DialogApp" || window.Title != "Confirm" || !window.OnScreen {
+		t.Fatalf("window = %+v, want normalized alert dialog metadata", window)
+	}
+	if window.Bounds == nil || *window.Bounds != (proto.PersonaControlScreenRect{X: 10, Y: 20, Width: 300, Height: 150}) {
+		t.Fatalf("window bounds = %+v, want extents", window.Bounds)
+	}
+}
