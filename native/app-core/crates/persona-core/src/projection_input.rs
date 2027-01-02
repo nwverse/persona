@@ -198,6 +198,16 @@ pub(super) fn web_whitespace(c: char) -> bool {
 #[serde(transparent)]
 pub(super) struct Text<'a>(#[serde(borrow)] pub std::borrow::Cow<'a, str>);
 
+// Parse the original decimal once. A one-ULP shift at an interval or box edge changes the branch.
+pub(super) fn finite_number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    <&serde_json::value::RawValue>::deserialize(d)?
+        .get()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
+}
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Time(pub i128);
@@ -302,11 +312,15 @@ pub(super) fn replay_request<O: DeserializeOwned>(json: &str) -> Option<(O, &str
         #[serde(borrow)]
         input: &'a serde_json::value::RawValue,
     }
+    let request: Request<'_, O> = replay_record(json)?;
+    Some((request.operation, request.input.get()))
+}
+
+pub(super) fn replay_record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
     if json.len() > REPLAY_LIMIT {
         return None;
     }
-    let Record(request): Record<Request<'_, O>> = serde_json::from_str(json).ok()?;
-    Some((request.operation, request.input.get()))
+    record(json)
 }
 
 pub(super) fn record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {

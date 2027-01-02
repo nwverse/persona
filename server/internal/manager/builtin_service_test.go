@@ -32,14 +32,34 @@ func TestBuiltinServiceNames(t *testing.T) {
 	unit := builtinUnit("/home/someone/.persona/bin/personad", "/home/someone/.persona", false)
 	for _, line := range []string{`ExecStart="/home/someone/.persona/bin/personad" assistant`, `Environment="PERSONA_ASSISTANT_DEPLOY=service"`,
 		`Environment="PERSONA_HOME=/home/someone/.persona"`, "Restart=always", "RestartPreventExitStatus=2",
+		"StandardOutput=append:/home/someone/.persona/managers/assistant/manager.log",
+		"StandardError=append:/home/someone/.persona/managers/assistant/manager.log",
 		"OOMPolicy=continue", "MemoryLow=1536M", "CPUWeight=1000", "IOWeight=1000", "OOMScoreAdjust=100",
 		"WantedBy=default.target"} {
 		if !strings.Contains(unit, line+"\n") {
 			t.Errorf("unit has no %q:\n%s", line, unit)
 		}
 	}
-	if oldUnit := builtinUnitForSystemd("/home/someone/.persona/bin/personad", "/home/someone/.persona", false, 241); strings.Contains(oldUnit, "OOMPolicy=") || !strings.Contains(oldUnit, "MemoryLow=1536M\n") {
+	if eq240Unit := builtinUnitForSystemd("/home/someone/.persona/bin/personad", "/home/someone/.persona", false, 240); !strings.Contains(eq240Unit, "StandardOutput=append:/home/someone/.persona/managers/assistant/manager.log\n") ||
+		!strings.Contains(eq240Unit, "StandardError=append:/home/someone/.persona/managers/assistant/manager.log\n") ||
+		strings.Contains(eq240Unit, "file:") {
+		t.Errorf("systemd 240 unit should use append::\n%s", eq240Unit)
+	}
+	if oldUnit := builtinUnitForSystemd("/home/someone/.persona/bin/personad", "/home/someone/.persona", false, 241); strings.Contains(oldUnit, "OOMPolicy=") ||
+		!strings.Contains(oldUnit, "MemoryLow=1536M\n") ||
+		!strings.Contains(oldUnit, "StandardOutput=append:/home/someone/.persona/managers/assistant/manager.log\n") ||
+		!strings.Contains(oldUnit, "StandardError=append:/home/someone/.persona/managers/assistant/manager.log\n") {
 		t.Errorf("old systemd unit wrong:\n%s", oldUnit)
+	}
+	if pre240Unit := builtinUnitForSystemd("/home/someone/.persona/bin/personad", "/home/someone/.persona", false, 239); strings.Contains(pre240Unit, "StandardOutput=") ||
+		strings.Contains(pre240Unit, "StandardError=") ||
+		strings.Contains(pre240Unit, "file:") ||
+		strings.Contains(pre240Unit, "append:") {
+		t.Errorf("pre-240 systemd unit should keep journald instead of overwriting via file::\n%s", pre240Unit)
+	}
+	if pctUnit := builtinUnitForSystemd("/opt/personad", "/srv/50%data/.persona", false, 252); !strings.Contains(pctUnit, "StandardOutput=append:/srv/50%%data/.persona/managers/assistant/manager.log\n") ||
+		!strings.Contains(pctUnit, "StandardError=append:/srv/50%%data/.persona/managers/assistant/manager.log\n") {
+		t.Errorf("systemd unit did not escape %% in manager.log path:\n%s", pctUnit)
 	}
 	plist := builtinPlist("/Users/someone/.persona/bin/personad", "/Users/someone/.persona", "/Users/someone", false)
 	for _, part := range []string{"<string>" + managerconf.BuiltinLabel + "</string>",
@@ -147,8 +167,16 @@ func TestInstallBuiltinSystemd(t *testing.T) {
 		t.Fatalf("binding %+v %v, trades %d", b, err, trades())
 	}
 	text, err := os.ReadFile(unit)
-	if err != nil || !strings.Contains(string(text), `ExecStart="/opt/personad" assistant`) || !strings.Contains(string(text), `PERSONA_HOME=`+data+`"`) {
+	wantLog := filepath.Join(managerconf.DefaultDir(data), "manager.log")
+	if err != nil || !strings.Contains(string(text), `ExecStart="/opt/personad" assistant`) || !strings.Contains(string(text), `PERSONA_HOME=`+data+`"`) ||
+		!strings.Contains(string(text), "StandardOutput=append:"+wantLog+"\n") || !strings.Contains(string(text), "StandardError=append:"+wantLog+"\n") {
 		t.Fatalf("unit %s %v", text, err)
+	}
+	if info, err := os.Stat(managerconf.DefaultDir(data)); err != nil || !info.IsDir() {
+		t.Fatalf("manager dir %s missing: %v", managerconf.DefaultDir(data), err)
+	}
+	if !strings.Contains(out.String(), "Log: "+wantLog) {
+		t.Fatalf("install output missing log path %q:\n%s", wantLog, out)
 	}
 	for _, c := range []string{"systemctl --user daemon-reload", "systemctl --user enable persona-manager-assistant.service", "systemctl --user restart persona-manager-assistant.service"} {
 		if !f.called(c) {
@@ -191,6 +219,44 @@ func TestInstallBuiltinSystemd(t *testing.T) {
 	}
 	if _, err := managerconf.ReadBinding(data); err != nil {
 		t.Fatalf("binding after uninstall: %v", err)
+	}
+}
+
+func TestInstallBuiltinSystemdPre240KeepsJournald(t *testing.T) {
+	home := isolate(t)
+	srv, _ := joinCounter(t)
+	defer func(f func(context.Context, *managerconf.ManagerConfig) error) { probeToken = f }(probeToken)
+	probeToken = func(context.Context, *managerconf.ManagerConfig) error { return nil }
+
+	f := &fakeServices{}
+	e, out := f.env(t, "linux")
+	baseRun := e.run
+	e.run = func(ctx context.Context, name string, args ...string) (string, error) {
+		if name == "systemctl" && len(args) == 1 && args[0] == "--version" {
+			return "systemd 239 (239)\n+PAM +AUDIT\n", nil
+		}
+		return baseRun(ctx, name, args...)
+	}
+	e.getenv = func(k string) string {
+		if k == managerconf.BuiltinCodeEnv {
+			return "mi_builtin"
+		}
+		return ""
+	}
+	if err := cmdInstallBuiltin(context.Background(), e, []string{"--builtin", "--join", srv.URL}); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "persona-manager-assistant.service")
+	text, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if strings.Contains(string(text), "StandardOutput=") || strings.Contains(string(text), "StandardError=") ||
+		strings.Contains(string(text), "file:") || strings.Contains(string(text), "append:") {
+		t.Fatalf("pre-240 unit should omit file/append log directives and keep journald:\n%s", text)
+	}
+	if !strings.Contains(out.String(), "Log: journalctl --user -u persona-manager-assistant.service -f") {
+		t.Fatalf("pre-240 install output should point to journalctl:\n%s", out)
 	}
 }
 

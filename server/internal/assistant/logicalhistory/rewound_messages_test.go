@@ -56,7 +56,7 @@ func (s *rewoundStore) NodeSessionStop(_ context.Context, machine, id string) (d
 }
 
 type rewoundDevices struct {
-	ports.Devices
+	stubDevices
 	h *rewoundChat
 }
 
@@ -65,14 +65,7 @@ type rewoundHub struct{ ports.Hub }
 func (rewoundHub) Tell(string, any) error { return nil }
 
 func (h *rewoundChat) Store() platform.Store                       { return h.store }
-func (h *rewoundChat) PhysicalDevices() ports.Devices              { return rewoundDevices{h: h} }
-func (h *rewoundChat) Hub() ports.Hub                              { return rewoundHub{} }
 func (h *rewoundChat) IsMain(context.Context, string, string) bool { return true }
-func (h *rewoundChat) LogicalChanged()                             {}
-
-func (h *rewoundChat) LogicalConversation(context.Context, ports.LogicalConversationStore, string, string) (*db.LogicalConversation, error) {
-	return h.store.conv, nil
-}
 
 func (rewoundDevices) Request(context.Context, string, json.RawMessage) (any, bool, error) {
 	return nil, false, nil
@@ -83,7 +76,7 @@ func (h *rewoundChat) ReadPhysical(ctx context.Context, machine, method string, 
 	if err != nil {
 		return nil, err
 	}
-	return h.PhysicalDevices().CallNode(ctx, machine, method, raw)
+	return rewoundDevices{h: h}.CallNode(ctx, machine, method, raw)
 }
 
 func (d rewoundDevices) CallNode(_ context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, error) {
@@ -141,7 +134,7 @@ func (h *rewoundChat) Lock() {
 func (h *rewoundChat) Unlock() {}
 
 func (h *rewoundChat) manager() *Component {
-	return New(h, WithRewound(h, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
+	return New(h, withTestDevices(rewoundDevices{h: h}), WithCollaborators(nil, func() ports.Hub { return rewoundHub{} }), WithRewound(h, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
 		h.did = append(h.did, "raise "+strings.Trim(string(signal), `"`))
 		return string(signal) != `"`+h.waits+`"`
 	}, func(_ context.Context, sender, _, id string, _ time.Time) bool {
@@ -289,7 +282,7 @@ func TestAPreviewSaysWhatIsToldAgain(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for manager, want := range map[*Component]bool{h.manager(): c.want, New(h): false} {
+			for manager, want := range map[*Component]bool{h.manager(): c.want, New(h, withTestDevices(rewoundDevices{h: h}), WithCollaborators(nil, func() ports.Hub { return rewoundHub{} })): false} {
 				var got assistantwire.RewindPreview
 				raw := manager.PublicRewindPreview(t.Context(), assistantwire.DeviceSessionRewindPreview, "here", "chat", h.store.conv.Segments[0], json.RawMessage(c.raw))
 				if err := json.Unmarshal(raw, &got); err != nil || got.ToldAgain != want {

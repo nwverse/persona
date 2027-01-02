@@ -93,6 +93,10 @@ export interface CoreProjectionHooks {
   coreProjectTodoWrites?: (input: string) => string;
   coreProjectComments?: (input: string) => string;
   coreProjectMapTiles?: (input: string) => string;
+  /** Optional offline replays only. The live transcript and readiness state remain authoritative. */
+  coreProjectMeetingEcho?: (input: string) => string;
+  coreProjectMeetingTranscriptionProblems?: (input: string) => string;
+  coreProjectCapabilityMatrix?: (input: string) => string;
   /** Retained document and roster previews only. Call off the UI thread. */
   coreProjectSpeakersNames?: (input: string) => string;
   coreProjectMinutesOverview?: (input: string) => string;
@@ -181,6 +185,11 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTodoWrites) next.coreProjectTodoWrites = source.coreProjectTodoWrites;
   if (source.coreProjectComments) next.coreProjectComments = source.coreProjectComments;
   if (source.coreProjectMapTiles) next.coreProjectMapTiles = source.coreProjectMapTiles;
+  if (source.coreProjectMeetingEcho) next.coreProjectMeetingEcho = source.coreProjectMeetingEcho;
+  if (source.coreProjectMeetingTranscriptionProblems) {
+    next.coreProjectMeetingTranscriptionProblems = source.coreProjectMeetingTranscriptionProblems;
+  }
+  if (source.coreProjectCapabilityMatrix) next.coreProjectCapabilityMatrix = source.coreProjectCapabilityMatrix;
   if (source.coreProjectSpeakersNames) next.coreProjectSpeakersNames = source.coreProjectSpeakersNames;
   if (source.coreProjectMinutesOverview) next.coreProjectMinutesOverview = source.coreProjectMinutesOverview;
   if (source.coreProjectMinutesDebates) next.coreProjectMinutesDebates = source.coreProjectMinutesDebates;
@@ -216,6 +225,16 @@ function notifyConsumer(consumer: CoreProjectionConsumer, snapshot: Readonly<Cor
 function notifyConsumers(): void {
   const snapshot = getCoreProjections();
   consumers.forEach((consumer: CoreProjectionConsumer): void => notifyConsumer(consumer, snapshot));
+}
+
+// An optional native property can throw on lookup in an older library. Probe it once, separately from siblings.
+type ReplayHook = (input: string) => string;
+function optionalReplay(read: () => ReplayHook | undefined): ReplayHook | undefined {
+  try {
+    return read();
+  } catch (_) {
+    return undefined;
+  }
 }
 
 /**
@@ -278,6 +297,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTodoWrites) merged.coreProjectTodoWrites = hooks.coreProjectTodoWrites;
   if (hooks.coreProjectComments) merged.coreProjectComments = hooks.coreProjectComments;
   if (hooks.coreProjectMapTiles) merged.coreProjectMapTiles = hooks.coreProjectMapTiles;
+  const echo = optionalReplay(() => hooks.coreProjectMeetingEcho);
+  const problems = optionalReplay(() => hooks.coreProjectMeetingTranscriptionProblems);
+  const capabilities = optionalReplay(() => hooks.coreProjectCapabilityMatrix);
+  if (echo) merged.coreProjectMeetingEcho = echo;
+  if (problems) merged.coreProjectMeetingTranscriptionProblems = problems;
+  if (capabilities) merged.coreProjectCapabilityMatrix = capabilities;
   if (hooks.coreProjectSpeakersNames) merged.coreProjectSpeakersNames = hooks.coreProjectSpeakersNames;
   if (hooks.coreProjectMinutesOverview) merged.coreProjectMinutesOverview = hooks.coreProjectMinutesOverview;
   if (hooks.coreProjectMinutesDebates) merged.coreProjectMinutesDebates = hooks.coreProjectMinutesDebates;
@@ -474,6 +499,20 @@ export function projectCommentsOrFallback<T>(input: string, decode: (json: strin
 
 export function projectMapTilesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectMapTiles, input, decode, pureTS);
+}
+
+export function projectMeetingEchoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMeetingEcho, input, decode, pureTS);
+}
+
+export function projectMeetingTranscriptionProblemsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMeetingTranscriptionProblems, input, decode, pureTS);
+}
+
+export function projectCapabilityMatrixOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectCapabilityMatrix, input, decode, pureTS);
 }
 
 export function projectSpeakersNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

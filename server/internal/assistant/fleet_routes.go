@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
@@ -603,14 +604,17 @@ func (s *Service) reactionGate() toolscope.ReactionEligibility {
 func (s *Service) reactions() agentdelivery.Reactions {
 	gate := s.reactionGate()
 	return agentdelivery.Reactions{
-		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Store: func() any { return s.currentStore() }, Session: s.session, Log: s.logf, NotSent: sendNotTaken,
+		Call: func(ctx context.Context, m, method string, params, out any) error {
+			return s.call(models.WithRelayedSend(ctx), m, method, params, out) // Prepare resolves a wake as a relay
+		},
 		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
 		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
 			s.conversationEvent(ctx, id, assistantwire.MessageReactionsEvent{Type: assistantwire.MessageReactionsChanged, MachineID: assistantwire.ReactionMachineID(m), SessionID: assistantwire.ReactionSessionID(id), History: h, Revision: rev})
 		},
 		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
 		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
-			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+			return s.models().Relay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p, s.resolveLogicalSendModel)
 		},
 	}
 }

@@ -5,11 +5,12 @@ import SwiftUI
 /// Shared starter-composer attachment strip (`FileAttachmentsBar`, `VideoAttachmentsBar`, `ComposerImages`).
 struct StarterAttachmentsStrip: View {
     let draft: StarterDraft
+    var embedded = false
 
     var body: some View {
-        if !draft.held.files.items.isEmpty { FileAttachmentsBar(files: draft.held.files) }
-        if !draft.held.videos.items.isEmpty { VideoAttachmentsBar(videos: draft.held.videos) }
-        if !draft.held.images.isEmpty { ComposerImages.editable(draft.held) }
+        if !draft.held.files.items.isEmpty { FileAttachmentsBar(files: draft.held.files, embedded: embedded) }
+        if !draft.held.videos.items.isEmpty { VideoAttachmentsBar(videos: draft.held.videos, embedded: embedded) }
+        if !draft.held.images.isEmpty { ComposerImages.editable(draft.held, embedded: embedded) }
     }
 }
 

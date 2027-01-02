@@ -22,6 +22,7 @@
 # approval policies (40 current + 40 unified), link and video frames (17 + 20 in both directions),
 # to-do writes (24 outcomes and 3 settlements), comments (14) and map tiles (9 descriptors and 11 coordinates),
 # display tiers (13 ladders, 14 receiver timelines and 29 policy timelines),
+# meeting echo (25), transcription problems (9) and capability snapshots (6),
 # speaker labels and roster edits (20), minutes overview (15) and disagreements (15),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -71,6 +72,7 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/approval_screen_manifest.json" \
   "$OUT/todo_comments_map_manifest.json" \
   "$WORK/tests/screen_tiers_manifest.json" \
+  "$WORK/tests/meeting_capabilities_manifest.json" \
   "$WORK/tests/meeting_projections_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
@@ -110,10 +112,22 @@ expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:28}" "${args[29]}" "$
 expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:29}" "${args[25]}" "${args[@]:30}"
 printf 'test-c-abi: ok missing argument 30 (exit 2), swapped arguments 29/30 and wrong three-key manifest (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:30}" "${args[@]:31}"
-# Both manifests have three keys. Reject a repeated tier manifest as well as a true swap.
-expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:30}" "${args[29]}" "${args[@]:31}"
-expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:29}" "${args[30]}" "${args[29]}" "${args[@]:31}"
-printf 'test-c-abi: ok missing argument 31 (exit 2), swapped arguments 30/31 and repeated tier manifest (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]}" "${args[30]}"
+# Both manifests have three keys. Swapping them must fail both readers, not just one.
+expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:29}" "${args[30]}" "${args[29]}" "${args[@]:31}"
+grep -Fq 'FAIL meeting_capabilities/manifest' "$OUT/negative.log"
+expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[29]}" "${args[@]:31}"
+expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[25]}" "${args[@]:31}"
+printf '{' > "$OUT/bad-manifest.json"
+expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "$OUT/bad-manifest.json" "${args[@]:31}"
+printf 'test-c-abi: ok missing or extra argument 31 (exit 2), swapped arguments 30/31, duplicate, wrong keys and bad JSON (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:31}" "${args[@]:32}"
+# The last three manifests each have three keys. Reject both duplicates and a real swap.
+expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:31}" "${args[29]}" "${args[@]:32}"
+expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:31}" "${args[30]}" "${args[@]:32}"
+expect_failure 1 'FAIL meeting_capabilities/manifest' "${args[@]:0:30}" "${args[31]}" "${args[30]}" "${args[@]:32}"
+grep -Fq 'FAIL meeting_projections/manifest' "$OUT/negative.log"
+printf 'test-c-abi: ok missing argument 32 (exit 2), swapped arguments 31/32 and duplicate manifests (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -130,7 +144,7 @@ if not meeting.issubset(required):
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Detect a declaration and its definition disappearing together, too.
-expected = 78 + 3  # Existing C API plus speaker names and both minutes views.
+expected = 81 + 3  # Existing C API plus speaker names and both minutes views.
 if len(actual) != expected:
     raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \

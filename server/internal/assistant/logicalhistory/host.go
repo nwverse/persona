@@ -16,14 +16,14 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,39 +37,21 @@ type Host interface {
 	// CachedFeed is the conversation's feed cards with these ids, copied out of the feed the assistant keeps without a
 	// database, in its order.
 	CachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem
-	// Canonical is machine's id as the manager keeps it.
-	Canonical(machine string) string
 	// ConversationAvailable refuses a conversation that is deleted or protected.
 	ConversationAvailable(ctx context.Context, machine string, id string) error
-	// Handoff is the main conversation's handoff of a logical conversation, bounded as a switch bounds it: the summary
-	// its source stored, its last turns, and whether a part of them is missing.
-	Handoff(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error)
 	// HiddenFromExtension says whether conversation id is hidden from an extension's requests (its space or its
 	// directory is one extensions may not see).
 	HiddenFromExtension(ctx context.Context, id string) bool
 	// HistoryAnswer is durable history's answer to a read of machine's conversation; false when it does not answer it.
 	HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error)
-	// HistoryRewound tells durable history that a rewind changed machine's session sid, and wakes its sweep.
-	HistoryRewound(machine string, sid string)
-	// Hub is the hub's device calls; nil when the assistant runs without a hub.
-	Hub() ports.Hub
 	// IsMain says whether machine's session sid is the main conversation (machine "": on any machine).
 	IsMain(ctx context.Context, machine string, sid string) bool
 	// ListedSession is machine's session sid as it lists it, marked an assistant's by its machine; false when the
 	// machine lists none.
 	ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool)
-	// LogicalChanged drops the assistant's cached index of logical conversations, which a read found changed.
-	LogicalChanged()
-	// LogicalConversation is the logical conversation machine's physical session belongs to; nil without one.
-	LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine string, session string) (*db.LogicalConversation, error)
 	// LogicalRewind hands a rewind to the logical conversation the call names, through its own transport; false when
 	// the call is not a logical conversation's.
 	LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error)
-	// MissingTranscript says whether err is a machine's answer that the session has no transcript yet.
-	MissingTranscript(err error) bool
-	// PhysicalDevices are the user's machines as a physical call reaches them (past the logical conversations' layer);
-	// nil when the assistant has none.
-	PhysicalDevices() ports.Devices
 	// PresentFeed makes a branch's feed cards what the feed shows, in place: each presented (a task's notice read),
 	// then settled and filed.
 	PresentFeed(ctx context.Context, items []assistantwire.FeedItem)
@@ -85,9 +67,6 @@ type Host interface {
 	// Supervises says whether conversation id hands out tasks rather than being a worker: the main conversation or a
 	// leader.
 	Supervises(ctx context.Context, id string) bool
-	// UnwrittenSegmentReadable says whether a segment whose source answered with no transcript or no generation reads
-	// as an empty span (its first message is still being delivered) rather than refusing the whole conversation.
-	UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool
 }
 
 // PendingInteractionsFunc enumerates the live fleet interactions for one session. The root supplies it from its
@@ -163,6 +142,16 @@ func WithSwitchPlatformServices(d SwitchPlatformServices) Option {
 	return func(c *Component) { c.platform = d }
 }
 
+// WithCollaborators wires independent Core collaborators onto Component without routing them through Host:
+// durableHistory marks rewound sessions changed and wakes its sweep; hub supplies the hub transport for live node
+// events and device-less fallback calls. Any nil or nil-returning collaborator fails closed without panicking.
+func WithCollaborators(durableHistory func() *durablehistory.Component, hub func() ports.Hub) Option {
+	return func(c *Component) {
+		c.durableHistory = durableHistory
+		c.hubOf = hub
+	}
+}
+
 // Component is logical history and the logical write core, with the branches' book: the edit groups a send names for a
 // while, the branches kept in memory when the assistant runs without a database, and the logical device state (the
 // cached index, running switches, watches and follow handoffs) this component alone writes.
@@ -176,6 +165,8 @@ type Component struct {
 	spaces              SpaceDirectionServices
 	schedule            ScheduleServices
 	platform            SwitchPlatformServices
+	durableHistory      func() *durablehistory.Component
+	hubOf               func() ports.Hub
 	branches            branchBook
 	rewound             rewoundMessages
 	logical             LogicalDeviceState
@@ -191,9 +182,44 @@ type Component struct {
 func New(h Host, opts ...Option) *Component {
 	c := &Component{host: h}
 	for _, opt := range opts {
-		opt(c)
+		if opt != nil {
+			opt(c)
+		}
 	}
 	return c
+}
+
+func (c *Component) canonical(machine string) string {
+	if c != nil && c.devices != nil {
+		if d := c.devices.DeviceLayer(); d != nil {
+			return d.Canonical(machine)
+		}
+	}
+	return machine
+}
+
+func (c *Component) physicalLogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
+	if st == nil {
+		return nil, nil
+	}
+	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, conversationhistory.PhysicalAliases(c.PhysicalDevices(), machine), session)
+}
+
+func (c *Component) historyRewound(machine, sid string) {
+	if c == nil || c.durableHistory == nil {
+		return
+	}
+	if dh := c.durableHistory(); dh != nil {
+		dh.MarkChanged(machine, sid)
+		dh.Wake()
+	}
+}
+
+func (c *Component) hub() ports.Hub {
+	if c == nil || c.hubOf == nil {
+		return nil
+	}
+	return c.hubOf()
 }
 
 func (sw *Component) switchStore() LogicalSwitchStore {

@@ -438,9 +438,10 @@ final class VideoAttachments {
     }
 }
 
-/// The videos above the input box: on their way (reading, compressing, uploading — cancel), or ready to go (remove).
+/// The videos above or embedded inside the input box: on their way (reading, compressing, uploading — cancel), or ready to go (remove).
 struct VideoAttachmentsBar: View {
     var videos: VideoAttachments
+    var embedded = false
 
     var body: some View {
         VStack(spacing: Theme.Space.sm) {
@@ -453,6 +454,9 @@ struct VideoAttachmentsBar: View {
                 .accessibilityIdentifier(item.file == nil ? "video-attachment-busy" : "video-attachment-ready")
             }
         }
+        .padding(.horizontal, embedded ? Theme.Space.m : Theme.Space.flush)
+        .padding(.top, embedded ? Theme.Space.s : Theme.Space.flush)
+        .padding(.bottom, embedded ? Theme.Space.xxs : Theme.Space.flush)
     }
 
     static func status(_ item: VideoAttachments.Item) -> String {

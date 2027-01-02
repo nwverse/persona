@@ -176,19 +176,23 @@ type modelRelayRoute struct {
 // before a fresh RouteURL call. When the link drops, in-flight requests cleanly fail with 502/EOF (allowing CLI retry)
 // and subsequent requests transparently dial on the newly bound connection without restarting the Agent session.
 type ModelRelayProxy struct {
-	mu         sync.Mutex
-	persistMu  sync.Mutex
-	statePath  string
-	savedPort  int
-	ln         net.Listener
-	srv        *http.Server
-	addr       string
-	port       int
-	closed     bool
-	byProvider map[string]*modelRelayRoute
-	byToken    map[string]*modelRelayRoute
-	conn       atomic.Pointer[ModelRelayConn]
-	logf       func(string, ...any)
+	mu          sync.Mutex
+	persistMu   sync.Mutex
+	statePath   string
+	savedPort   int
+	ln          net.Listener
+	srv         *http.Server
+	addr        string
+	port        int
+	closed      bool
+	byProvider  map[string]*modelRelayRoute
+	byToken     map[string]*modelRelayRoute
+	conn        atomic.Pointer[ModelRelayConn]
+	logf        func(string, ...any)
+	active      int
+	activeIdle  chan struct{}
+	paused      bool
+	onIdleState func()
 }
 
 // NewModelRelayProxy creates an in-memory, lazily started ModelRelayProxy. The loopback listener is bound only on the
@@ -967,6 +971,12 @@ func (p *ModelRelayProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request path", http.StatusBadRequest)
 		return
 	}
+	release, admitted := p.enterRelayRequest()
+	if !admitted {
+		http.Error(w, "model relay restarting", http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
 	route.proxy.ServeHTTP(w, r)
 }
 
