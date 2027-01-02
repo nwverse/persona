@@ -1,4 +1,8 @@
-package db
+// Package a2astore persists A2A tasks in PostgreSQL over the domain-neutral
+// db.Executor seam.
+//
+//persona:layer application
+package a2astore
 
 import (
 	"context"
@@ -8,20 +12,108 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
-// A2ARow stores a task's bounded event history and delivery state as one atomic revision.
-type A2ARow struct {
-	ID, Owner, Request, Context  string
-	TargetMachine, TargetSession string
-	SourceMachine, SourceSession string
-	State                        string
-	Revision                     int64
-	Body                         json.RawMessage
-	Created                      time.Time
+type (
+	// A2ARow stores a task's bounded event history and delivery state as one atomic revision.
+	A2ARow = assistantwire.A2ARow
+	// A2AParticipant preserves the owner and target halves of the participant
+	// filter used by A2AList. No message body crosses this lookup.
+	A2AParticipant = assistantwire.A2AParticipant
+)
+
+// ErrA2ATargetBusy reports that a target already has an active A2A task.
+var ErrA2ATargetBusy = errors.New("target already has an active A2A task")
+
+// Store owns PostgreSQL persistence for a2a_tasks without expanding *db.DB.
+type Store struct {
+	exec db.Executor
 }
 
-var ErrA2ATargetBusy = errors.New("target already has an active A2A task")
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	if h, ok := exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return &Store{}
+		}
+		return &Store{exec: *h}
+	}
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB, db.SQLHandle, or db.Executor, adapts it to a *Store.
+// Returns nil when raw cannot provide an A2A store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ A2AStoreHandle() *Store }); ok {
+		return p.A2AStoreHandle()
+	}
+	if exec, ok := raw.(db.Executor); ok && exec != nil {
+		return New(exec)
+	}
+	return nil
+}
+
+// Resolve returns raw as a T when raw already implements T, else adapts raw via
+// StoreOf and asserts T on the resulting *Store. It preserves custom test fakes
+// and wrappers while seamlessly adapting raw *db.DB / db.SQLHandle stores.
+func Resolve[T any](raw any) (T, bool) {
+	var zero T
+	if raw == nil {
+		return zero, false
+	}
+	if direct, ok := raw.(T); ok {
+		return direct, true
+	}
+	if s := StoreOf(raw); s != nil {
+		if v, ok := any(s).(T); ok {
+			return v, true
+		}
+	}
+	return zero, false
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	if h, ok := s.exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return nil, db.ErrNilExecutor
+		}
+		return *h, nil
+	}
+	return s.exec, nil
+}
 
 const a2aColumns = `id, owner_key, request_id, context_id, target_machine, target_session, source_machine, source_session, state, revision, body, created_at`
 
@@ -66,14 +158,19 @@ func lockA2ATarget(ctx context.Context, tx pgx.Tx, machine, session string) erro
 	return err
 }
 
-func (d *DB) A2ACreate(ctx context.Context, r A2ARow) (*A2ARow, error) {
-	if existing, err := d.A2ARequest(ctx, r.Owner, r.Request); existing != nil || err != nil {
+// A2ACreate inserts a new A2A task row or returns the existing row matching (Owner, Request).
+func (s *Store) A2ACreate(ctx context.Context, r A2ARow) (*A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	if existing, err := s.A2ARequest(ctx, r.Owner, r.Request); existing != nil || err != nil {
 		return existing, err
 	}
 	meta := parseA2ACreateMeta(r.Body)
 	urgent := meta.urgent()
 	var out *A2ARow
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockA2ATarget(ctx, tx, r.TargetMachine, r.TargetSession); err != nil {
 			return err
 		}
@@ -173,17 +270,31 @@ func (d *DB) A2ACreate(ctx context.Context, r A2ARow) (*A2ARow, error) {
 	return out, err
 }
 
-func (d *DB) A2ARequest(ctx context.Context, owner, request string) (*A2ARow, error) {
-	return scanA2A(d.pool.QueryRow(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks WHERE owner_key=$1 AND request_id=$2`, owner, request))
+// A2ARequest looks up an A2A task by its idempotency key (owner, request).
+func (s *Store) A2ARequest(ctx context.Context, owner, request string) (*A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	return scanA2A(exec.QueryRow(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks WHERE owner_key=$1 AND request_id=$2`, owner, request))
 }
 
-func (d *DB) A2AGet(ctx context.Context, id string) (*A2ARow, error) {
-	return scanA2A(d.pool.QueryRow(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks WHERE id=$1`, id))
+// A2AGet loads one A2A task by ID.
+func (s *Store) A2AGet(ctx context.Context, id string) (*A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	return scanA2A(exec.QueryRow(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks WHERE id=$1`, id))
 }
 
 // A2AList scopes the cursor and every returned row to the caller and target (when given).
-func (d *DB) A2AList(ctx context.Context, owner, machine, session, contextID, state, before string, participant bool, after *time.Time, limit int) ([]A2ARow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
+func (s *Store) A2AList(ctx context.Context, owner, machine, session, contextID, state, before string, participant bool, after *time.Time, limit int) ([]A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
 		WHERE ((owner_key=$1 AND ($7 OR $2='' OR (target_machine,target_session)=($2,$3)))
 		       OR ($7 AND (target_machine,target_session)=($2,$3)))
 		  AND ($4='' OR context_id=$4) AND ($5='' OR state=$5 OR ($5='submitted' AND state='queued'))
@@ -213,9 +324,13 @@ func (d *DB) A2AList(ctx context.Context, owner, machine, session, contextID, st
 // Entering input/auth wait or a terminal state frees its target and promotes the oldest
 // queued task in the same transaction. A waiting task's answer requeues behind any newer
 // submitted/working task instead of interleaving two turns on the target.
-func (d *DB) A2AUpdate(ctx context.Context, r *A2ARow, statusAt time.Time, next *time.Time) (bool, error) {
+func (s *Store) A2AUpdate(ctx context.Context, r *A2ARow, statusAt time.Time, next *time.Time) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	var updated bool
-	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockA2ATarget(ctx, tx, r.TargetMachine, r.TargetSession); err != nil {
 			return err
 		}
@@ -291,9 +406,14 @@ func (d *DB) A2AUpdate(ctx context.Context, r *A2ARow, statusAt time.Time, next 
 	return updated, err
 }
 
-func (d *DB) A2ACount(ctx context.Context, owner, machine, session, contextID, state string, after *time.Time) (int, error) {
+// A2ACount counts A2A tasks matching the caller, target, and optional filters.
+func (s *Store) A2ACount(ctx context.Context, owner, machine, session, contextID, state string, after *time.Time) (int, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	var n int
-	err := d.pool.QueryRow(ctx, `SELECT count(*) FROM a2a_tasks
+	err = exec.QueryRow(ctx, `SELECT count(*) FROM a2a_tasks
 		WHERE owner_key=$1 AND (target_machine,target_session)=($2,$3)
 		AND ($4='' OR context_id=$4) AND ($5='' OR state=$5 OR ($5='submitted' AND state='queued'))
 		AND ($6::timestamptz IS NULL OR status_at >= $6)`, owner, machine, session, contextID, state, after).Scan(&n)
@@ -303,16 +423,25 @@ func (d *DB) A2ACount(ctx context.Context, owner, machine, session, contextID, s
 // A2AReady makes an undelivered active request due at the recipient's idle
 // edge. Merely waking the poller would leave its previous eight-second lease
 // in place. Sending/uncertain inputs and FIFO tails keep their leases/state.
-func (d *DB) A2AReady(ctx context.Context, machine, session string) error {
-	_, err := d.pool.Exec(ctx, `UPDATE a2a_tasks SET next_check=now()
+func (s *Store) A2AReady(ctx context.Context, machine, session string) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	_, err = exec.Exec(ctx, `UPDATE a2a_tasks SET next_check=now()
 		WHERE target_machine=$1 AND target_session=$2 AND state='submitted'
 		  AND next_check > now()
 		  AND body->'events' @> '[{"kind":"message","delivery":"queued"}]'::jsonb`, machine, session)
 	return err
 }
 
-func (d *DB) A2AClaim(ctx context.Context, limit int) ([]A2ARow, error) {
-	rows, err := d.pool.Query(ctx, `UPDATE a2a_tasks SET next_check=now()+interval '8 seconds'
+// A2AClaim leases up to limit due A2A tasks for delivery processing.
+func (s *Store) A2AClaim(ctx context.Context, limit int) ([]A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `UPDATE a2a_tasks SET next_check=now()+interval '8 seconds'
 		WHERE id IN (SELECT id FROM a2a_tasks WHERE next_check<=now() ORDER BY next_check LIMIT $1 FOR UPDATE SKIP LOCKED)
 		RETURNING `+a2aColumns, limit)
 	if err != nil {
@@ -332,11 +461,15 @@ func (d *DB) A2AClaim(ctx context.Context, limit int) ([]A2ARow, error) {
 
 // A2ALaunchesForTargets resolves durable A2A/dispatch launch rows for the exact set of
 // visible target sessions on machine, with no age or global row-count truncation.
-func (d *DB) A2ALaunchesForTargets(ctx context.Context, machine string, sessions []string) ([]A2ARow, error) {
+func (s *Store) A2ALaunchesForTargets(ctx context.Context, machine string, sessions []string) ([]A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if machine == "" || len(sessions) == 0 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
+	rows, err := exec.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
 		WHERE target_machine = $1
 		  AND target_session = ANY($2::text[])
 		  AND body ? 'launch'
@@ -359,8 +492,12 @@ func (d *DB) A2ALaunchesForTargets(ctx context.Context, machine string, sessions
 
 // A2ADispatches lists recent launches and all active launches for the caller's
 // dispatch tools, concurrency limit, and delegation depth check.
-func (d *DB) A2ADispatches(ctx context.Context, owner, machine, session string, since time.Time) ([]A2ARow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
+func (s *Store) A2ADispatches(ctx context.Context, owner, machine, session string, since time.Time) ([]A2ARow, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+a2aColumns+` FROM a2a_tasks
 		WHERE (owner_key=$1 OR (target_machine,target_session)=($2,$3))
 		AND body ? 'launch'
 		AND ((target_machine,target_session)=($2,$3) OR created_at >= $4 OR state IN ('queued','submitted','working','input_required','auth_required'))
@@ -380,16 +517,17 @@ func (d *DB) A2ADispatches(ctx context.Context, owner, machine, session string, 
 	return out, rows.Err()
 }
 
-// A2AParticipant preserves the owner and target halves of the participant
-// filter used by A2AList. No message body crosses this lookup.
-type A2AParticipant struct{ Owner, Machine, Session string }
-
-func (d *DB) A2AWaitingParticipants(ctx context.Context, refs []A2AParticipant) ([]A2AParticipant, error) {
+// A2AWaitingParticipants returns the subset of refs currently participating in an input_required or auth_required A2A task.
+func (s *Store) A2AWaitingParticipants(ctx context.Context, refs []A2AParticipant) ([]A2AParticipant, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	owners, machines, sessions := make([]string, len(refs)), make([]string, len(refs)), make([]string, len(refs))
 	for i, r := range refs {
 		owners[i], machines[i], sessions[i] = r.Owner, r.Machine, r.Session
 	}
-	rows, err := d.pool.Query(ctx, `WITH waiting AS (
+	rows, err := exec.Query(ctx, `WITH waiting AS (
  SELECT owner_key,target_machine,target_session FROM a2a_tasks WHERE state IN ('input_required','auth_required'))
  SELECT r.* FROM unnest($1::text[],$2::text[],$3::text[]) AS r(owner,machine,session_id)
  WHERE EXISTS (SELECT FROM waiting WHERE owner_key=r.owner)

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -40,27 +38,17 @@ type undeliveredHost struct {
 	store *db.DB
 }
 
-func (h *undeliveredHost) Store() platform.Store                   { return h.store }
-func (*undeliveredHost) AppLang(context.Context, string) i18n.Lang { return i18n.Default }
+func (h *undeliveredHost) Store() platform.Store { return h.store }
 func (*undeliveredHost) ClaimSupervisorSettleLocked(undelivered.KeptMessage) func(context.Context) {
 	return func(context.Context) {}
 }
-func (*undeliveredHost) Computers() ports.Devices                                    { return nil }
-func (*undeliveredHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (*undeliveredHost) DrainQueued(string, string)                                  {}
-func (*undeliveredHost) ForgetOwnerRelayLater(context.Context, string, string)       {}
-func (*undeliveredHost) Hub() ports.Hub                                              { return nil }
-func (*undeliveredHost) LogicalOwnerAction(http.ResponseWriter, *http.Request, string, string, bool) bool {
-	return false
-}
-func (*undeliveredHost) LogicalSwitchUnderWay(context.Context, string, string) bool           { return false }
+func (*undeliveredHost) ConversationAvailable(context.Context, string, string) error          { return nil }
+func (*undeliveredHost) DrainQueued(string, string)                                           {}
 func (*undeliveredHost) MarkSupervisorSettleKept(assistantwire.SessionRef, string, time.Time) {}
 func (*undeliveredHost) MessageParams(context.Context, assistantwire.SendParams, bool) (map[string]any, error) {
 	return nil, nil
 }
-func (*undeliveredHost) ReapSupervisorSettles(time.Time)                              {}
-func (*undeliveredHost) RelayLaterOwnerOutcome(context.Context, string, string, bool) {}
-func (*undeliveredHost) VoidHumanSend(string, string)                                 {}
+func (*undeliveredHost) ReapSupervisorSettles(time.Time) {}
 func (*undeliveredHost) WithOwnerRelayLater(context.Context, string, string, string, map[string]any, bool) (func(bool), error) {
 	return func(bool) {}, nil
 }

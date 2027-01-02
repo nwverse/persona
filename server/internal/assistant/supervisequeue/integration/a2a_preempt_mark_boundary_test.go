@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,17 +51,17 @@ type q2A2AStore struct {
 	mu             sync.Mutex
 	claimCalls     int
 	updates        int
-	urgent         db.A2ARow
-	workingSibling db.A2ARow
+	urgent         assistantwire.A2ARow
+	workingSibling assistantwire.A2ARow
 }
 
-func (s *q2A2AStore) A2ACreate(context.Context, db.A2ARow) (*db.A2ARow, error) {
+func (s *q2A2AStore) A2ACreate(context.Context, assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (s *q2A2AStore) A2ARequest(context.Context, string, string) (*db.A2ARow, error) {
+func (s *q2A2AStore) A2ARequest(context.Context, string, string) (*assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (s *q2A2AStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
+func (s *q2A2AStore) A2AGet(_ context.Context, id string) (*assistantwire.A2ARow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id == s.urgent.ID {
@@ -71,16 +70,16 @@ func (s *q2A2AStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
 	}
 	return nil, nil
 }
-func (s *q2A2AStore) A2AList(_ context.Context, _, _, _, _, state string, _ string, _ bool, _ *time.Time, _ int) ([]db.A2ARow, error) {
+func (s *q2A2AStore) A2AList(_ context.Context, _, _, _, _, state string, _ string, _ bool, _ *time.Time, _ int) ([]assistantwire.A2ARow, error) {
 	if state == "working" {
-		return []db.A2ARow{s.workingSibling}, nil
+		return []assistantwire.A2ARow{s.workingSibling}, nil
 	}
 	return nil, nil
 }
 func (s *q2A2AStore) A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error) {
 	return 1, nil
 }
-func (s *q2A2AStore) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (s *q2A2AStore) A2AUpdate(_ context.Context, row *assistantwire.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updates++
@@ -91,20 +90,20 @@ func (s *q2A2AStore) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.Time, _
 }
 
 var _ interface {
-	A2AClaim(context.Context, int) ([]db.A2ARow, error)
+	A2AClaim(context.Context, int) ([]assistantwire.A2ARow, error)
 } = (*q2A2AStore)(nil)
 
-func (s *q2A2AStore) A2AClaim(_ context.Context, _ int) ([]db.A2ARow, error) {
+func (s *q2A2AStore) A2AClaim(_ context.Context, _ int) ([]assistantwire.A2ARow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.claimCalls++
-	return []db.A2ARow{s.urgent}, nil
+	return []assistantwire.A2ARow{s.urgent}, nil
 }
 func (s *q2A2AStore) A2AReady(context.Context, string, string) error { return nil }
-func (s *q2A2AStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error) {
+func (s *q2A2AStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (s *q2A2AStore) A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error) {
+func (s *q2A2AStore) A2ALaunchesForTargets(context.Context, string, []string) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 
@@ -165,14 +164,14 @@ func TestA2AProcessQueuedGuardBlocksPreemptMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.urgent = db.A2ARow{
+	st.urgent = assistantwire.A2ARow{
 		ID: "urg-q2", Owner: "owner", Request: "req-q2",
 		TargetMachine: "server", TargetSession: worker,
 		SourceMachine: "server", SourceSession: "main-q2",
 		State: "queued", Revision: 1, Body: urgentBody,
 	}
 	siblingBody, _ := json.Marshal(map[string]any{"priority": "normal"})
-	st.workingSibling = db.A2ARow{
+	st.workingSibling = assistantwire.A2ARow{
 		ID: "norm-q2", State: "working",
 		TargetMachine: "server", TargetSession: worker, Body: siblingBody,
 	}

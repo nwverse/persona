@@ -18,17 +18,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func a2aFixture(t *testing.T) (*Service, *a2aTestHub, *db.DB, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
+func a2aFixture(t *testing.T) (*Service, *a2aTestHub, *repositorystore.Store, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
 	t.Helper()
-	database := managerDB(t)
+	database := repositorystore.New(managerDB(t))
 	f := newFakeHub()
 	h := &a2aTestHub{fakeHub: f}
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
@@ -1444,7 +1444,7 @@ func TestA2ASendFollowsAnIDTheConversationWentBy(t *testing.T) {
 	}
 }
 
-func resumeDelegatedTurn(t *testing.T, s *Service, h *a2aTestHub, st *db.DB, cfg assistantwire.A2AConfig, task *a2ahop.Task, kind string) []proto.Item {
+func resumeDelegatedTurn(t *testing.T, s *Service, h *a2aTestHub, st *repositorystore.Store, cfg assistantwire.A2AConfig, task *a2ahop.Task, kind string) []proto.Item {
 	t.Helper()
 	request := task.Events[len(task.Events)-2]
 	items := []proto.Item{{Role: "user", Kind: proto.KindText, Text: prompts.RelayMessageText(request.Text, nil, a2ahop.DeliveryID(task.ID, request.Seq))}, {Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call"}}

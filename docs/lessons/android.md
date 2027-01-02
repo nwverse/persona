@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A null session row loses the reason (#52981)
+
+`lookupLink` returns the same empty row for a deleted session and a non-detail. A 404 on the exact list can also
+continue to `/info` instead of allowing prefix matching. Capture each lookup separately in Debug, before group ID
+translation. Compare the buffered reply and the feature flag that the actual reader used, then check its returned
+row, continued request or propagated failure. Never repeat a network read for diagnostics.
+
 ## Compare a relative time before formatting it (#52927)
 
 The chat and Agents readers floor elapsed units, even across midnight. The shared rule can choose a

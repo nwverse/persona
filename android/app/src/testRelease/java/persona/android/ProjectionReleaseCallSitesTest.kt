@@ -32,6 +32,9 @@ class ProjectionReleaseCallSitesTest {
             "persona/feature/chat/ReplyTranslationHost", "persona/feature/chat/ReplyTranslationManagerKt",
             "persona/core/data/CountsViewRepository", "persona/feature/chat/ChatLinks", "persona/feature/chat/ContentPresentationKt",
             "persona/feature/chat/PermissionApprovalPresentationKt",
+            "persona/feature/settings/ExtensionGraphLayout", "persona/feature/settings/ExtensionGraphKt",
+            "persona/feature/inbox/InboxSourceAvailabilityKt", "persona/android/di/ChatWiringModuleKt", "persona/android/di/GroupStack",
+            "persona/core/hub/HttpChatActions", "persona/core/hub/SessionInfoFallbackKt", "persona/core/data/HubChatRepository",
             "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
             // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
@@ -56,6 +59,9 @@ class ProjectionReleaseCallSitesTest {
                     "persona/core/data/ShadowUsageWindowsAdapter", "persona/core/data/ShadowReplyLanguageAdapter",
                     "projectNavigation", "projectUsageWindows", "projectReplyLanguage", "sidebarAlias", "restoredSidebarKeys",
                     "persona/feature/settings/SettingsProjectionsKt", "observeSidebarVisibility", "observeReplyLanguage",
+                    "persona/core/data/ShadowGraphLayoutAdapter", "persona/core/data/ObservedGraphLayout", "observeGraphLayout",
+                    "persona/core/data/ShadowSessionActions", "persona/core/data/ShadowSessionInfoAdapter",
+                    "persona/core/data/ShadowInboxSourcesAdapter", "projectGraphLayout", "projectSessionInfo", "projectInboxSources",
                     "persona/core/data/ShadowRewindAdapter", "persona/core/data/ShadowForwardAdapter", "persona/core/data/ShadowTimeRuleAdapter",
                     "persona/core/data/ObservedForward", "projectRewindEdit", "projectForward", "projectTimeRule",
                     "observeForwardRead", "observeForwardWrite",

@@ -145,7 +145,10 @@ enum SessionView {
 }
 
 fn path(root: &str, segments: &[&str], pairs: &[(&str, &str)]) -> Result<String, &'static str> {
-    let mut result = root.to_owned();
+    // Link summaries build a path for every retained row. Reserve the ordinary
+    // segment bytes and separators together; escapes and queries can grow it.
+    let mut result = String::with_capacity(root.len() + segments.iter().map(|s| 1 + s.len()).sum::<usize>());
+    result.push_str(root);
     for &segment in segments {
         if segment.trim().is_empty() || matches!(segment, "." | "..") {
             return Err("deep_links: missing or invalid path segment");
