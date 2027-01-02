@@ -86,8 +86,10 @@ function readItems(transcript: readonly Item[], query: URLSearchParams, extraRou
     const anchor = (entry as { anchor?: { seq?: number } }).anchor;
     return anchor?.seq !== undefined && pageSeqs.has(anchor.seq);
   });
+  const hasMore = page[0]?.seq !== transcript[0].seq;
+  if (!hasMore) historyExhausted = true;
   return {
-    ...common, has_more: page[0]?.seq !== transcript[0].seq,
+    ...common, has_more: hasMore,
     items: page.map((it) => marked.includes(it.id) ? { ...it, supervision_user: true } : it),
     ...(query.get("timeline_meta") === "1" ? { timeline_entries: [
       ...failures.map(({ open, last }) => ({
@@ -158,6 +160,7 @@ const relayAskEscalate: Item[] = [
 
 let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; itemMeta: unknown[]; watermark?: string }, reads: URLSearchParams[];
 let feedRequests: string[];
+let historyExhausted = false;
 
 beforeEach(() => {
   setToken("tok");
@@ -168,6 +171,7 @@ beforeEach(() => {
   answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], itemMeta: [], watermark: "2026-12-21T09:00:00Z" };
   reads = [];
   feedRequests = [];
+  historyExhausted = false;
   setRoster(roster);
   Object.assign(getState(), { loaded: true, pushGrading: true, features: ["assistant_timeline_v1"], assistant });
   applyCompleteSessions([row]);
@@ -219,7 +223,26 @@ afterEach(async () => {
 });
 
 const settle = async () => { for (let i = 0; i < 8; i++) await act(async () => { await vi.dynamicImportSettled(); }); };
+const waitForPageComplete = async () => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.length).toBeGreaterThan(0);
+      expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
+const waitForEarlierPages = async ({ exhausted = true }: { exhausted?: boolean } = {}) => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.some((q) => q.has("before_seq"))).toBe(true);
+      if (exhausted) expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
 async function open() {
+  historyExhausted = false;
   await act(async () => { root.render(<ChatView mid={MID} sid={MAIN} assistant />); });
   await settle();
 }
@@ -856,11 +879,11 @@ describe("per-class timeline outside placement (#45548)", () => {
       return baseFetch(input, init);
     });
 
+    historyExhausted = false;
     await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
-    await settle();
+    await waitForEarlierPages({ exhausted: false });
 
     // All 7 supervision + 2 PR event (attached to round 7) + 2 supervision items coalesce into one collapsed BackgroundFoldGroup.
-    // The initial non-main page reads 10 turns (9 supervision rounds + the latest owner turn).
     expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
     expect(groups()).toHaveLength(1);
     expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("9");
@@ -984,6 +1007,7 @@ describe("per-class timeline outside placement (#45548)", () => {
       meta(tailRouted, "supervision"),
     ];
     await open();
+    await waitForEarlierPages();
 
     // PR event + queued forward (entries) + sup1 + sup2 (with tailRouted attached to sup2) form one collapsed group.
     expect(groups()).toHaveLength(1);
@@ -1040,6 +1064,7 @@ describe("per-class timeline outside placement (#45548)", () => {
       meta(tailRouted, "supervision"),
     ];
     await open();
+    await waitForEarlierPages();
     expect(host.querySelector('[data-testid="inbox-forward-line"]')).not.toBeNull();
     expect(host.textContent).toContain("Failed");
     expect(groups()).toHaveLength(1);
@@ -1071,6 +1096,7 @@ describe("per-class timeline outside placement (#45548)", () => {
     answer.feed = [externalUpdate];
     answer.feedMeta = [meta(externalUpdate, "inbox_auto_forward", "unknown")];
     await open();
+    await waitForEarlierPages();
 
     // Must render via SentLine with body.text visible (never hijacked into InboxForwardLine / Unknown) and stay outside the fold.
     const sentLine = host.querySelector('[data-testid="sent-line"]');
@@ -1114,6 +1140,7 @@ describe("session-derived assistant chats without explicit assistant prop (#5315
     pageItems: readonly Item[],
     expandedRangeItems: readonly Item[] = [],
   ) {
+    historyExhausted = false;
     const baseFetch = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1166,7 +1193,7 @@ describe("session-derived assistant chats without explicit assistant prop (#5315
     setupSessionFetch(DERIVED, [bgFold, ...owner(20, 40, "Latest")], expandedItems);
 
     await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
-    await settle();
+    await waitForPageComplete();
 
     expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
     expect(groups()).toHaveLength(1);
@@ -1207,7 +1234,7 @@ describe("session-derived assistant chats without explicit assistant prop (#5315
     setupSessionFetch(DERIVED, items);
 
     await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
-    await settle();
+    await waitForEarlierPages();
 
     expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
     expect(groups()).toHaveLength(1);
@@ -1232,7 +1259,7 @@ describe("session-derived assistant chats without explicit assistant prop (#5315
     setupSessionFetch(DERIVED, items);
 
     await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
-    await settle();
+    await waitForEarlierPages();
 
     const pageReads = reads.filter((q) => q.has("turns"));
     expect(pageReads.length).toBeGreaterThan(0);
@@ -1257,7 +1284,7 @@ describe("session-derived assistant chats without explicit assistant prop (#5315
     setupSessionFetch(AGENT, items);
 
     await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
-    await settle();
+    await waitForPageComplete();
 
     expect(reads.length).toBeGreaterThan(0);
     expect(reads.some((q) => q.has("fold_background"))).toBe(false);
