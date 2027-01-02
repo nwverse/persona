@@ -61,7 +61,7 @@ internal data class ScreenshotAssistantIdentity(
 
 /** Rendered branded screenshot file ready for one-tap Share or Save. */
 @Immutable
-internal data class BrandedScreenshotFile(
+data class BrandedScreenshotFile(
     val file: File,
     val widthPx: Int,
     val heightPx: Int,

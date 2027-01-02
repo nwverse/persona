@@ -161,11 +161,13 @@ private fun PersonaRootContent(
     }
     val link = MainActivity.pendingPairLink.value
     val sheetToasts = remember(toast) { SheetToastHosts(toast) }
+    val overlayWindows = remember { AppOverlayWindowRegistry() }
     LaunchedEffect(shell, sheetToasts) { shell.feedback.notices.collect(sheetToasts::show) }
     // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
     persona.feature.settings.StarPromptWelcome(toast::show)
     CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock,
-        LocalSheetToastHosts provides sheetToasts, LocalConversationPlacements provides AppConversationPlacements,
+        LocalSheetToastHosts provides sheetToasts, LocalAppOverlayWindowRegistry provides overlayWindows,
+        LocalConversationPlacements provides AppConversationPlacements,
         LocalPairingLinkHost provides pairingLinkHost) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize()) {
@@ -284,6 +286,7 @@ private fun PersonaRootContent(
                         },
                     )
                 }
+                AppScreenshotWatermarkHost(blocked = shell.automation)
                 persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance), toastDock)
             }
         }

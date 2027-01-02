@@ -57,6 +57,7 @@ fun JPageSizedSettingsSheet(onDismiss: () -> Unit, content: @Composable () -> Un
                 Box(Modifier.fillMaxSize().hardwareShortcutDismiss(onDismiss)
                     .dismissKeyboardOnBlankTap { restoration.clearFocus() }) {
                     JSettingsPresentationFrame(SettingsPresentation.PageSized, onDismiss, restoration, content)
+                    RegisterAppOverlayWindow(fullScreen = false, overlayModifier = Modifier.matchParentSize())
                 }
             }
         }

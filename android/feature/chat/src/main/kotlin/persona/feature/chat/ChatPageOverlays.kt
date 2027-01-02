@@ -150,24 +150,8 @@ internal fun ChatPageOverlays(
             photoLimitReached = !composerCanAddPhoto(composer.attachments, imageLimits, canSpill = canSpill),
             imageLimits = imageLimits)
     }
-    ChatScreenshotBannerHost(
-        key = key,
-        session = session,
-        machine = machine,
-        renderStyle = renderStyle,
-        repository = repository,
-        chatListState = chatListState,
-        lines = lines,
-        timeline = timeline,
-        textUpdates = textUpdates,
-        canonicalIds = canonicalIds,
-        blocked = covered ||
-            pushedDetail != null ||
-            search.visible ||
-            viewer.value != null ||
-            messageMenu.forwardPick.exportOpen ||
-            fullText.value != null,
-    )
+    // System screenshot watermarking now lives at the app root (AppScreenshotWatermarkHost in :app)
+    // so every mobile screen receives the centered top status-bar watermark without double-triggering on chat.
 }
 
 @Composable

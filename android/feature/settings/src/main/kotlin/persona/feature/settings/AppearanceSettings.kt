@@ -44,6 +44,7 @@ import persona.core.contracts.api.PersonaInfo
 import persona.core.designsystem.*
 import persona.core.designsystem.corner
 import persona.core.designsystem.dense
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.sort.AgentListDisplay
 import persona.core.domain.sort.AgentListDisplaySettings
@@ -254,10 +255,11 @@ internal fun ScreenshotBannerOption(
     supported: Boolean = isScreenshotBannerSupported(),
 ) {
     val enabled by store.screenshotBannerEnabled.collectAsState()
+    val effectiveEnabled = enabled && supported
     JGroupItem(GroupPosition.Single) {
         JSwitchRow(
             title = stringResource(R.string.settings_screenshot_banner),
-            checked = enabled && supported,
+            checked = effectiveEnabled,
             onCheckedChange = store::setScreenshotBannerEnabled,
             modifier = Modifier.testTag("settings-screenshot-banner"),
             subtitle = if (supported) {
@@ -269,6 +271,100 @@ internal fun ScreenshotBannerOption(
             subtitleLines = Int.MAX_VALUE,
             titleLines = 3,
         )
+    }
+    if (supported) {
+        Spacer(Modifier.height(Tokens.Space.s))
+        ScreenshotStatusBarSettingsPreview(enabled = effectiveEnabled)
+    }
+}
+
+/**
+ * Compact before/after miniature preview aligned with iOS `CaptureHeaderSettingsPreview`:
+ * both panes keep the original top bar intact, while the "On" pane adds the centered
+ * `GitHub mark + nwverse/persona` lockup in the top status-bar strip above the bar.
+ */
+@Composable
+private fun ScreenshotStatusBarSettingsPreview(enabled: Boolean) {
+    val palette = PersonaTheme.palette
+    val type = PersonaTheme.type
+    val cardShape = PersonaTheme.shapes.cardShape
+    val barShape = RoundedCornerShape(Tokens.Radius.control)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings-preview-capture-header")
+            .clearAndSetSemantics {},
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+    ) {
+        listOf(false, true).forEach { showMark ->
+            val selected = showMark == enabled
+            val borderColor = if (selected) palette.accent else palette.line
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(cardShape)
+                    .background(palette.surface)
+                    .border(if (selected) Tokens.Space.Standard.xxs else Tokens.Size.hairline, borderColor, cardShape)
+                    .padding(Tokens.Space.s),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            ) {
+                // Top status-bar strip above the kept page top bar: centered lockup when On, blank gap when Off.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = Tokens.Size.iconXS),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (showMark) {
+                        PersonaScreenshotRepoLockup(compact = true)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(barShape)
+                        .background(palette.surfaceStrong)
+                        .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+                ) {
+                    JIcon(
+                        icon = PersonaIcons.back,
+                        contentDescription = null,
+                        size = Tokens.Size.markXS,
+                        tint = palette.ink2,
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_screenshot_banner_preview_page),
+                        style = type.micro,
+                        color = palette.ink,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                    JIcon(
+                        icon = PersonaIcons.moreMenu,
+                        contentDescription = null,
+                        size = Tokens.Size.markXS,
+                        tint = palette.ink2,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.settings_screenshot_banner_preview_body),
+                    style = type.micro,
+                    color = palette.ink2,
+                    maxLines = 1,
+                )
+                Text(
+                    text = stringResource(
+                        if (showMark) R.string.settings_screenshot_banner_preview_on
+                        else R.string.settings_screenshot_banner_preview_off,
+                    ),
+                    style = type.micro,
+                    color = if (selected) palette.ink else palette.ink3,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }
 
