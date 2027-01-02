@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -31,10 +32,24 @@ func routes() http.Handler {
 		if body == nil {
 			body = http.NoBody
 		}
+		raw, err := io.ReadAll(http.MaxBytesReader(out, body, maxHTTPReviewBodyBytes))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				out.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			out.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err := validateJSONObjectTokens(raw, maxHTTPReviewJSONTokens, map[string]int{"files": maxContextFiles}); err != nil {
+			out.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		var data card
-		decoder := json.NewDecoder(http.MaxBytesReader(out, body, maxHTTPReviewBodyBytes))
+		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.DisallowUnknownFields()
-		err := decoder.Decode(&data)
+		err = decoder.Decode(&data)
 		if err == nil {
 			var extra json.RawMessage
 			if trailErr := decoder.Decode(&extra); !errors.Is(trailErr, io.EOF) {
@@ -45,11 +60,6 @@ func routes() http.Handler {
 			}
 		}
 		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				out.WriteHeader(http.StatusRequestEntityTooLarge)
-				return
-			}
 			out.WriteHeader(http.StatusBadRequest)
 			return
 		}

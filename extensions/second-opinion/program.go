@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -35,9 +36,11 @@ const (
 	FindingSeverityNote          = "note"
 
 	maxToolArgsBytes    = 64 << 10
-	maxReviewIDBytes    = 128
+	maxReviewIDRunes    = 128
 	maxContextFiles     = 8
 	maxContextFileBytes = 512
+	maxReviewTextBytes  = 128 << 10
+	rpcErrorGrace       = 100 * time.Millisecond
 )
 
 // errUnusableReply marks a model reply that is not a complete review (cut off at its output limit, or not the
@@ -57,7 +60,7 @@ type request struct {
 }
 
 func validReviewID(id string) bool {
-	return len(id) > 0 && len(id) <= maxReviewIDBytes && strings.TrimSpace(id) != "" && !strings.ContainsAny(id, "\x00\r\n")
+	return len(id) > 0 && utf8.RuneCountInString(id) <= maxReviewIDRunes && strings.TrimSpace(id) != "" && !strings.ContainsAny(id, "\x00\r\n")
 }
 
 func validContextFiles(paths []string) bool {
@@ -114,11 +117,15 @@ type response struct {
 
 func (input request) report(result wire.ReviewRunResult, lang string) (response, error) {
 	lang = language(lang)
-	if string(result.Snapshot.Kind) != input.Kind || strings.TrimSpace(result.Snapshot.ContentHash) == "" {
+	if string(result.Snapshot.Kind) != input.Kind || strings.TrimSpace(result.Snapshot.ContentHash) == "" ||
+		len(result.Snapshot.Files) > maxContextFiles {
 		return response{}, errors.New("incomplete review")
 	}
 	if result.Truncated {
 		return response{}, errTruncatedReply
+	}
+	if len(result.Text) > maxReviewTextBytes {
+		return response{}, fmt.Errorf("%w: reply exceeds size limit", errUnusableReply)
 	}
 	outcome, summary, findings, uncovered, err := parseModelReview(result.Text, lang)
 	if err != nil {
@@ -141,13 +148,16 @@ type service struct {
 }
 
 func (svc *service) call(ctx context.Context, call wire.MCPToolCallParams) (wire.MCPToolCallResult, error) {
-	if len(call.Args) > maxToolArgsBytes {
+	if call.Contribution != tool || len(call.Args) > maxToolArgsBytes {
+		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid_params", Message: "invalid review request"}
+	}
+	if err := validateJSONObjectTokens(call.Args, maxToolArgsJSONTokens, map[string]int{"context_files": maxContextFiles}); err != nil {
 		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid_params", Message: "invalid review request"}
 	}
 	var input request
 	decoder := json.NewDecoder(bytes.NewReader(call.Args))
 	decoder.DisallowUnknownFields()
-	if call.Contribution != tool || decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || !input.valid() {
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || !input.valid() {
 		return wire.MCPToolCallResult{}, &ext.Error{Code: "invalid_params", Message: "invalid review request"}
 	}
 	if strings.TrimSpace(string(call.ReviewTicket)) == "" || svc.hub == nil {
@@ -297,23 +307,27 @@ func coordinateRun(runCtx context.Context, cancel context.CancelFunc, serveHTTP 
 		rpcDone <- serveRPC(runCtx)
 	}()
 	var rpcErr error
+	rpcReceived := false
 	select {
 	case <-runCtx.Done():
 	case rpcErr = <-rpcDone:
+		rpcReceived = true
 		if errors.Is(rpcErr, io.EOF) {
 			rpcErr = nil
 		}
 	}
 	cancel()
 	httpErr := <-httpDone
-	if rpcErr == nil {
+	if !rpcReceived {
+		timer := time.NewTimer(rpcErrorGrace)
 		select {
 		case err := <-rpcDone:
 			if !errors.Is(err, io.EOF) {
 				rpcErr = err
 			}
-		default:
+		case <-timer.C:
 		}
+		timer.Stop()
 	}
 	return errors.Join(rpcErr, httpErr)
 }
