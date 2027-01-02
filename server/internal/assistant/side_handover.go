@@ -40,7 +40,11 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 	statuses := map[string]string{} // each side conversation's gone/archived status is checked once
 	originKnown := map[string]bool{}
 	away := map[string]bool{} // each live side conversation is asked after once
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && !t.ClosedForGood() }) {
+	var unclosedSupervised []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		unclosedSupervised = s.book().UnclosedSupervised(ctx)
+	}
+	for _, t := range unclosedSupervised {
 		v := t.Supervision
 		side := v.Supervisor
 		if !s.sideSupervisor(ctx, side) {
@@ -95,9 +99,11 @@ func (s *Service) handOverEndedSeat(ctx context.Context, id string) {
 }
 
 func (s *Service) handOverOpenWork(ctx context.Context, id, main, reason string) {
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return !t.ClosedForGood() && t.Supervision != nil && t.Supervision.Supervisor == id
-	}) {
+	var openWork []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		openWork = s.book().SupervisorTransfer(ctx, id)
+	}
+	for _, t := range openWork {
 		s.handOverSideTask(ctx, t, id, main, reason)
 	}
 }
@@ -205,17 +211,17 @@ func (s *Service) conversationAway(ctx context.Context, cfg Settings, id string)
 	return err == nil && deleted
 }
 
-func (s *Service) restoreOriginAllowed(ctx context.Context, self string, t Todo, target string) bool {
+func (s *Service) restoreOriginAllowed(ctx context.Context, self string, t todobook.Todo, target string) bool {
 	cfg := s.settings(ctx)
 	return taskapp.PlanRestore(s.isMain(ctx, self), target != "", !t.ClosedForGood(), s.ordinarySideEligible(ctx, target), t.Supervision != nil && t.Supervision.Supervisor == cfg.Main, target == t.Origin) == taskapp.RestoreAllowed // #33509
 }
 
 // Check both owner and intent after joining the routing order. The same address
 // can have acquired a later assignment while this handoff waited.
-func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string) bool {
+func (s *Service) moveHandoverAsks(ctx context.Context, t todobook.Todo, side, to string) bool {
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	cur, ok := s.todoNow(t.ID)
+	cur, ok := s.book().Now(t.ID)
 	if !ok || cur.ClosedForGood() || cur.Cancelled() || cur.Supervision == nil || cur.Supervision.Supervisor != to || cur.Supervision.TransferID != t.Supervision.TransferID {
 		return false
 	}
@@ -227,39 +233,41 @@ func (s *Service) moveHandoverAsks(ctx context.Context, t Todo, side, to string)
 
 // Both an overdue review and a departed side conversation hand off the
 // committed ledger. Keep the acceptance turn outside the routing lock.
-func (s *Service) handoverLedger(ctx context.Context, t *Todo, side, to string, review bool) (time.Time, bool) {
+func (s *Service) handoverLedger(ctx context.Context, t *todobook.Todo, side, to string, review bool) (time.Time, bool) {
 	var since time.Time
 	turn := s.accept.BeginTurn(t.ID)
-	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		*t = cur
-		return !cur.ClosedForGood() && (!review || cur.DoneAt == nil)
-	}, func(v *Supervision) bool {
-		if v.Supervisor != side || review && v.StateOf(*t) != todobook.ReviewPending {
-			return false
-		}
-		since = v.UpdatedAt
-		v.AssignSupervisor(to)
-		return true
-	})
+	var out todobook.LedgerResult
+	var changed bool
+	var err error
+	if review {
+		out, changed, since, err = s.book().HandOverReview(ctx, t.ID, side, to, time.Now().UTC(), *t, s.supervisionDB(), s.todoDB() != nil)
+	} else {
+		out, changed, err = s.book().HandOverSideTask(ctx, t.ID, side, to, *t, s.supervisionDB(), s.todoDB() != nil)
+	}
 	turn.End()
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.logf("task %s: hand over from %s to %s: %v", t.ID, short(side), short(to), err)
 		return since, false
 	}
-	t.Supervision = &v
+	*t = out.Before()
+	t.Supervision = out.LedgerPtr()
 	return since, changed && s.moveHandoverAsks(ctx, *t, side, to)
 }
 
 // handOverSideTask atomically moves an open task supervised by a gone or archived side conversation to main chat's
 // follow-up, transfers any pending signals/asks, posts a one-time notice explaining why, and re-signals review if needed.
-func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason string) {
+func (s *Service) handOverSideTask(ctx context.Context, t todobook.Todo, side, to, reason string) {
 	if _, ok := s.handoverLedger(ctx, &t, side, to, false); !ok {
 		return
 	}
 	s.logf("task %s: side conversation %s is %s; the main conversation's follow-up takes it over", t.ID, short(side), reason)
 	s.taskCard(ctx, to, t.ID, wakeActive)
 	s.sideHandoverNotice(ctx, t, side, to, reason)
-	if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && t.Supervision.StateOf(cur) == todobook.ReviewPending {
+	if cur, ok := s.book().Now(t.ID); ok && cur.DoneAt == nil && t.Supervision.StateOf(cur) == todobook.ReviewPending {
 		detail := "派出它的对话已不存在，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
 		if reason == "archived" {
 			detail = "派出它的对话已归档，转给你跟进验收" // i18n-ignore: the supervision message is the assistant's prompt
@@ -273,7 +281,7 @@ func (s *Service) handOverSideTask(ctx context.Context, t Todo, side, to, reason
 
 // sideHandoverNotice writes a one-time notice into main chat's feed and records an internal relay
 // so main chat knows why the task moved without pushing internal supervision housekeeping to the owner.
-func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reason string) {
+func (s *Service) sideHandoverNotice(ctx context.Context, t todobook.Todo, side, to, reason string) {
 	cfg := s.settings(ctx)
 	l := s.lang(ctx)
 	convName := s.originDisplayName(ctx, cfg, side)
@@ -311,7 +319,7 @@ func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reas
 // side's review, and signals the review again addressed to recipient to, so to gets its own deduplication fingerprint
 // while the previous supervisor's receipt stays intact and, the ledger no longer naming a side conversation, this
 // handover runs only once. A task reviewed, sent back to work or moved meanwhile is left alone.
-func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, now time.Time) {
+func (s *Service) handOverReview(ctx context.Context, t todobook.Todo, side, to string, now time.Time) {
 	since, ok := s.handoverLedger(ctx, &t, side, to, true)
 	if !ok {
 		return

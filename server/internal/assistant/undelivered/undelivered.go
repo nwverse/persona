@@ -277,7 +277,7 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	if id == "" || p.SessionID == "" || p.MachineID == "" {
 		return proto.UndeliveredMessage{}, &rpc.Error{Code: assistantwire.CodeBadRequest, Message: "client_msg_id, machine_id and session_id are required"}
 	}
-	if conversationDisabled(ctx, c.host, p.MachineID, p.SessionID) {
+	if conversationDisabled(ctx, c.host.Host, p.MachineID, p.SessionID) {
 		return proto.UndeliveredMessage{}, &rpc.Error{Code: assistantwire.CodeBadRequest, Message: "health module is disabled"}
 	}
 	if err := c.host.ConversationAvailable(ctx, p.MachineID, p.SessionID); err != nil {
@@ -293,11 +293,11 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	if !p.Human {
 		delete(params, "migrate_auth_mode")
 	}
-	lang := c.host.AppLang(ctx, p.Lang)
+	lang := c.appLang(ctx, p.Lang)
 	now := time.Now().UTC()
 	b := &c.undelivered
 	// read before the lock: a busy refusal during a switch says so on its bubble
-	switching := p.Code == assistantwire.CodeConversationBusy && c.host.LogicalSwitchUnderWay(ctx, p.MachineID, p.SessionID)
+	switching := p.Code == assistantwire.CodeConversationBusy && c.logicalSwitchUnderWay(ctx, p.MachineID, p.SessionID)
 	b.mu.Lock()
 	if !c.LoadLocked(ctx) {
 		b.mu.Unlock()
@@ -426,7 +426,7 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 	delete(kept, "migrate_auth_mode")
 	from := string(m.ClientMsgID)
 	owners := !m.Supervision && m.OnceID == "" && from != "" && !cardpolicy.IsHubDispatchedClientMsgID(from) && !strings.HasPrefix(from, proto.SegmentOnceIDPrefix)
-	lang := c.host.AppLang(ctx, "")
+	lang := c.appLang(ctx, "")
 	b := &c.undelivered
 	b.mu.Lock()
 	if !c.LoadLocked(ctx) {
@@ -566,7 +566,7 @@ func (c *Component) RetainedViews(
 			out[key] = append(out[key], k.Shown())
 		}
 	}
-	if computers := c.host.Computers(); computers != nil {
+	if computers := c.computers(); computers != nil {
 		if lister, ok := computers.(interface{ HeldMachines() []string }); ok {
 			lang := c.host.Lang(ctx)
 			for _, machine := range lister.HeldMachines() {
@@ -746,7 +746,7 @@ func (c *Component) DropWaiting(ctx context.Context, sid, id string) bool {
 		c.host.Logf("save undelivered messages: %v", err)
 	}
 	b.mu.Unlock()
-	c.host.ForgetOwnerRelayLater(ctx, sid, id)
+	c.forgetOwnerRelayLater(ctx, sid, id)
 	if machine != "" {
 		c.settleReaction(ctx, machine, sid, id, assistantwire.ConversationFailed)
 	}
@@ -793,7 +793,7 @@ type reactionSettlerHost interface {
 }
 
 func (c *Component) settleReaction(ctx context.Context, machine, sid, mid, outcome string) {
-	if settler, ok := c.host.(reactionSettlerHost); ok {
+	if settler, ok := c.host.Host.(reactionSettlerHost); ok {
 		settler.SettleReaction(ctx, assistantwire.ConversationSent{
 			MachineID:   machine,
 			SessionID:   sid,
@@ -1076,7 +1076,7 @@ func (c *Component) undeliveredPass(ctx context.Context, now time.Time) {
 				continue
 			}
 			if !k.NextAt.After(now) {
-				if !conversationDisabled(ctx, c.host, k.Machine, id) {
+				if !conversationDisabled(ctx, c.host.Host, k.Machine, id) {
 					due = append(due, id)
 				}
 			}
@@ -1312,7 +1312,7 @@ func (c *Component) undeliveredLook(ctx context.Context, id string, k KeptMessag
 	lookKey.Machine, lookKey.Session = targetMachine, targetSession
 	landed := c.undeliveredLanded(lookKey)
 	if landed {
-		c.host.RelayLaterOwnerOutcome(ctx, targetSession, k.ID, true)
+		c.relayLaterOwnerOutcome(ctx, targetSession, k.ID, true)
 		c.settleReaction(ctx, k.Machine, id, k.ID, assistantwire.ConversationDelivered)
 	}
 	// A transcript read can still settle a prior try when the hub is unreachable.
@@ -1393,8 +1393,10 @@ func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) 
 	if len(candidates) == 0 {
 		return ""
 	}
-	resolver, ok := c.host.(logicalInputConversationHost)
-	if !ok {
+	// Resolve the requested public id before trusting a direct book-key hit: another root's private segment may use
+	// the same string as its book key. Ambiguity and read errors fail closed for every candidate.
+	root, hasResolver, err := c.logicalInputConversation(ctx, "", sid)
+	if !hasResolver {
 		for _, cand := range candidates {
 			if cand.key == sid {
 				return sid
@@ -1402,9 +1404,6 @@ func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) 
 		}
 		return ""
 	}
-	// Resolve the requested public id before trusting a direct book-key hit: another root's private segment may use
-	// the same string as its book key. Ambiguity and read errors fail closed for every candidate.
-	root, err := resolver.LogicalInputConversation(ctx, "", sid)
 	if err != nil {
 		return ""
 	}
@@ -1418,11 +1417,11 @@ func (c *Component) actionConversationKey(ctx context.Context, sid, mid string) 
 	}
 	matches := map[string]bool{}
 	for _, cand := range candidates {
-		c, err := resolver.LogicalInputConversation(ctx, cand.machine, cmp.Or(cand.session, cand.key))
+		conv, _, err := c.logicalInputConversation(ctx, cand.machine, cmp.Or(cand.session, cand.key))
 		if err != nil {
 			return "" // an unreadable or ambiguous mapping fails closed rather than acting on a same-named record
 		}
-		if c != nil && c.MachineID == root.MachineID && c.SessionID == root.SessionID {
+		if conv != nil && conv.MachineID == root.MachineID && conv.SessionID == root.SessionID {
 			matches[cand.key] = true
 		}
 	}
@@ -1507,11 +1506,10 @@ func (c *Component) deliveryTarget(ctx context.Context, k KeptMessage) (machine,
 // no error is the only fallback to the stored coordinates: it is a verified non-logical or unrelated exact pair.
 func (c *Component) deliveryTargetChecked(ctx context.Context, k KeptMessage) (machine, session string, err error) {
 	machine, session = k.Machine, k.Session
-	resolver, ok := c.host.(logicalInputConversationHost)
-	if !ok {
+	conv, hasResolver, err := c.logicalInputConversation(ctx, k.Machine, k.Session)
+	if !hasResolver {
 		return machine, session, nil
 	}
-	conv, err := resolver.LogicalInputConversation(ctx, k.Machine, k.Session)
 	if err != nil {
 		return "", "", err
 	}
@@ -1532,7 +1530,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	landedKey := k
 	landedKey.Machine, landedKey.Session = machine, session
 	if !k.TriedAt.IsZero() && c.undeliveredLanded(landedKey) {
-		c.host.RelayLaterOwnerOutcome(ctx, session, k.ID, true)
+		c.relayLaterOwnerOutcome(ctx, session, k.ID, true)
 		c.settleReaction(ctx, k.Machine, k.Session, k.ID, assistantwire.ConversationDelivered)
 		return false, "", nil
 	}
@@ -1594,7 +1592,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	revoked = c.undelivered.revoked[k.CredentialID]
 	c.undelivered.mu.Unlock()
 	if revoked {
-		c.host.VoidHumanSend(session, k.ID)
+		c.voidHumanSend(session, k.ID)
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
 		}
@@ -1626,11 +1624,20 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 }
 
 // keptCredentialRevoked combines the hub's answer with any revocation event received during the check.
+// When no hub collaborator is wired, it fails closed with an error so a credential-bound kept message is not delivered
+// without verifying revocation.
 func (c *Component) keptCredentialRevoked(ctx context.Context, id string) (bool, error) {
 	if id == "" {
 		return false, nil
 	}
-	revoked, err := c.host.Hub().CredentialRevoked(ctx, id)
+	hub := c.hub()
+	if hub == nil {
+		c.undelivered.mu.Lock()
+		revoked := c.undelivered.revoked[id]
+		c.undelivered.mu.Unlock()
+		return revoked, errors.New("hub unavailable for credential revocation check")
+	}
+	revoked, err := hub.CredentialRevoked(ctx, id)
 	c.undelivered.mu.Lock()
 	defer c.undelivered.mu.Unlock()
 	return c.undelivered.revoked[id] || (err == nil && revoked), err
@@ -1705,7 +1712,7 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			}
 			return found, signedOut, err
 		}, func() bool {
-			return c.host.LogicalOwnerAction(w, r, sid, mid, true) || c.heldAction(w, r, sid, mid, true)
+			return c.logicalOwnerAction(w, r, sid, mid, true) || c.heldAction(w, r, sid, mid, true)
 		}, func(ctx context.Context) {
 			c.host.Publish(ctx)
 			c.wakeUndelivered()
@@ -1728,13 +1735,13 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			inDoubt = doubtful
 			return machine, ok
 		}, func() bool {
-			return c.host.LogicalOwnerAction(w, r, sid, mid, false) || c.heldAction(w, r, sid, mid, false)
+			return c.logicalOwnerAction(w, r, sid, mid, false) || c.heldAction(w, r, sid, mid, false)
 		}, func(ctx context.Context, machine string) {
 			actualSid := cmp.Or(ownerSid, sid)
-			c.host.ForgetOwnerRelayLater(ctx, actualSid, mid)
+			c.forgetOwnerRelayLater(ctx, actualSid, mid)
 			if sid != actualSid {
 				// A retry registered its relay carry under the public logical root, not the retired book key.
-				c.host.ForgetOwnerRelayLater(ctx, sid, mid)
+				c.forgetOwnerRelayLater(ctx, sid, mid)
 			}
 			if !inDoubt && machine != "" {
 				c.settleReaction(ctx, machine, actualSid, mid, assistantwire.ConversationFailed)
@@ -1817,7 +1824,7 @@ func (o undeliveredStopOps) Logf(format string, args ...any) { o.s.host.Logf(for
 
 // heldAction is Retry (retry) or Delete on a held Agent message (internal/devices held.go, #10661).
 func (c *Component) heldAction(w http.ResponseWriter, r *http.Request, sid, mid string, retry bool) bool {
-	computers := c.host.Computers()
+	computers := c.computers()
 	if computers == nil {
 		return false
 	}
@@ -1827,17 +1834,15 @@ func (c *Component) heldAction(w http.ResponseWriter, r *http.Request, sid, mid 
 	}
 	scopeMachine := r.URL.Query().Get("machine_id")
 	sessions := []string{sid}
-	if resolver, ok := c.host.(logicalInputConversationHost); ok {
-		if conv, err := resolver.LogicalInputConversation(r.Context(), "", sid); err == nil && conv != nil {
-			if scopeMachine == "" {
-				// A uniquely resolved root keeps segment-id retries inside that root even when another root reuses the
-				// same physical session id.
-				scopeMachine = conv.MachineID
-			}
-			for _, seg := range conv.Segments {
-				if seg.SessionID != "" && !slices.Contains(sessions, seg.SessionID) {
-					sessions = append(sessions, seg.SessionID)
-				}
+	if conv, hasResolver, err := c.logicalInputConversation(r.Context(), "", sid); hasResolver && err == nil && conv != nil {
+		if scopeMachine == "" {
+			// A uniquely resolved root keeps segment-id retries inside that root even when another root reuses the
+			// same physical session id.
+			scopeMachine = conv.MachineID
+		}
+		for _, seg := range conv.Segments {
+			if seg.SessionID != "" && !slices.Contains(sessions, seg.SessionID) {
+				sessions = append(sessions, seg.SessionID)
 			}
 		}
 	}

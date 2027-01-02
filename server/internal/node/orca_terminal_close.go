@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -17,11 +19,11 @@ import (
 func (h *orcaHost) markOrcaTerminal(ctx context.Context, pane host.PaneRef, id string) {
 	h.agentTabs.Mark(h.Host, &h.mu, pane, id, procStartMark, func(owner *recordwire.OrcaTerminal) {
 		if ts := taskSpaceIn(ctx, h); ts != nil {
-			owner.TaskID = ts.taskID()
+			owner.TaskID = ts.TaskID()
 		}
-		if task, _ := ctx.Value(taskTerminalStartKey{}).(*taskTerminalStart); task != nil {
-			owner.TaskToken = task.token
-			task.pane = pane.String()
+		if task := startflow.TaskFrom(ctx); task != nil {
+			owner.TaskToken = task.Token()
+			task.Bound(pane.String())
 		}
 	})
 }

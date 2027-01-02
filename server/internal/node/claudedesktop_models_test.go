@@ -77,7 +77,7 @@ func TestClaudeDesktopConfigLibraryModelsAndFallback(t *testing.T) {
 
 	got, err := n.launcherModels(context.Background(), "claude-desktop", "", true)
 	if err != nil {
-		t.Fatalf("launcherModels: %v", err)
+		t.Fatalf("LauncherModels: %v", err)
 	}
 	if seenAuth != "Bearer sk-test-secret" || seenKey != "sk-test-secret" {
 		t.Fatalf("unexpected headers: auth=%q key=%q", seenAuth, seenKey)
@@ -99,7 +99,7 @@ func TestClaudeDesktopConfigLibraryModelsAndFallback(t *testing.T) {
 	srv.Close()
 	fallback, err := n.launcherModels(context.Background(), "claude-desktop", "", true)
 	if err != nil {
-		t.Fatalf("fallback launcherModels: %v", err)
+		t.Fatalf("fallback LauncherModels: %v", err)
 	}
 	if len(fallback.Models) != 2 || fallback.Models[0].ID != "claude-sonnet-5-5" || !fallback.Models[0].Default || fallback.Models[1].Name != "Gateway Opus (1M)" {
 		t.Fatalf("unexpected static fallback: %+v", fallback)

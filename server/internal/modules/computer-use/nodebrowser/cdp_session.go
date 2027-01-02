@@ -85,6 +85,45 @@ func (s *cdpSessionStore) removeTarget(targetID string) {
 	}
 }
 
+// closeSession closes every tracked Chromium target for one session and drops its state.
+func (s *cdpSessionStore) closeSession(ctx context.Context, client *cdpClient, session string) (int, error) {
+	if session == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	st := s.sessions[session]
+	if st == nil {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	delete(s.sessions, session)
+	s.mu.Unlock()
+	st.opMu.Lock()
+	defer st.opMu.Unlock()
+	st.mu.Lock()
+	targets := make([]string, 0, len(st.pages))
+	for alias, tid := range st.pages {
+		cdpSnapshotLocks.dropKey(cdpSemanticKey(st.session, alias))
+		if tid != "" {
+			targets = append(targets, tid)
+		}
+	}
+	st.pages = map[string]string{}
+	st.mu.Unlock()
+	closed := 0
+	var firstErr error
+	for _, tid := range targets {
+		if err := client.call(ctx, "", "Target.closeTarget", map[string]any{"targetId": tid}, nil); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		closed++
+	}
+	return closed, firstErr
+}
+
 func mergePrunedTargets(dst, src map[string]string) map[string]string {
 	if len(src) == 0 {
 		return dst

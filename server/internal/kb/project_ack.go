@@ -106,11 +106,14 @@ func (e *Engine) ackProjectTimelineLocked(id string, through int64, hash string)
 	}
 	if changed {
 		e.Store.notify(KindProject, p.Slug, "metadata")
+		e.Store.notifyContextPut(KindProject, p.Slug, nil, "", false)
 	}
 	return p.Slug, nil
 }
 
 func (s *Store) advanceProjectSummaryCoverage(slug string, through int64, expectedHash string) (bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	defer s.unlockArchive()
 	if _, err := s.settleLogLocked(slug); err != nil {
@@ -118,7 +121,7 @@ func (s *Store) advanceProjectSummaryCoverage(slug string, through int64, expect
 	}
 	var project Project
 	path := s.entityPath(KindProject, slug)
-	exists, err := readJSON(path, &project)
+	exists, err := s.readCodecJSON(path, &project)
 	if err != nil {
 		return false, err
 	}

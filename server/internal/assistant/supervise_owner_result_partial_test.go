@@ -190,7 +190,7 @@ func seedDurableConversationSession(t *testing.T, f *fakeHub, st conversationHis
 }
 
 func TestOwnerResultDurableHistoryPartialSeparation(t *testing.T) {
-	check := func(t *testing.T, s *Service, todo Todo, in conclusionInput, partial, usable bool) {
+	check := func(t *testing.T, s *Service, todo todobook.Todo, in conclusionInput, partial, usable bool) {
 		t.Helper()
 		var page historyPage
 		meta := &historyPageMeta{}
@@ -211,7 +211,7 @@ func TestOwnerResultDurableHistoryPartialSeparation(t *testing.T) {
 		}
 		delivery, err := s.checkOwnerResultBeforeAccept(t.Context(), todo.Origin, todoNow(s, todo.ID), in)
 		if usable {
-			if err != nil || delivery == nil || delivery.notice == nil || !strings.Contains(string(delivery.notice.Body), investigationAnswer) || !delivery.current(s, todoNow(s, todo.ID)) {
+			if err != nil || delivery == nil || delivery.Notice() == nil || !strings.Contains(string(delivery.Notice().Body), investigationAnswer) || !ownerDeliveryCurrent(s, delivery, todoNow(s, todo.ID)) {
 				t.Fatalf("safe payloads must allow delivery and its final guard: delivery=%+v err=%v", delivery, err)
 			}
 		} else if delivery != nil || !errors.Is(err, errOwnerResultNeedsReview) {
@@ -498,10 +498,10 @@ func TestOwnerResultAgentEndDurableTruncatedToolResult(t *testing.T) {
 
 	ownerDeliveryHistory(f, todo.Origin, ownerDeliveryInput(at.Add(time.Second), true))
 	delivery, err := s.checkOwnerResultBeforeAccept(t.Context(), todo.Origin, todoNow(s, todo.ID), conclusionInput{Reason: investigationAnswer})
-	if err != nil || delivery == nil || delivery.notice == nil {
+	if err != nil || delivery == nil || delivery.Notice() == nil {
 		t.Fatalf("truncated tool_result in worker's durable history must not block ownerResultAgentEnd: delivery=%+v err=%v", delivery, err)
 	}
-	if !delivery.current(s, todoNow(s, todo.ID)) {
+	if !ownerDeliveryCurrent(s, delivery, todoNow(s, todo.ID)) {
 		t.Fatal("proven delivery did not pass final guard")
 	}
 

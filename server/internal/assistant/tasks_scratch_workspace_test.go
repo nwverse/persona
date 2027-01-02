@@ -237,7 +237,7 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 			t.Fatalf("task_plan missing cwd: %v", err)
 		}
 		var missingTodoID string
-		for _, td := range env.s.todosOf(ctx, "*") {
+		for _, td := range env.s.book().ConversationHistory(ctx, "*") {
 			if td.Title == "Missing dir" {
 				missingTodoID = td.ID
 			}

@@ -54,9 +54,11 @@ func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
 	return h.s.settings(ctx).Modules.Of(key)
 }
 
+// supervisequeue.SigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
+
 // Supervisor is where a supervision message about task goes ("" unsupervised); WakeSupervisor sends one (triage/wake.go).
 func (h ownerWordsHost) Supervisor(ctx context.Context, task string) string {
-	if t, ok := h.s.todoNow(task); ok && t.Supervision != nil {
+	if t, ok := h.s.book().Now(task); ok && t.Supervision != nil {
 		return h.s.digestTarget(ctx, h.s.settings(ctx), supervisequeue.Signal{Todo: task, Kind: supervisequeue.SigOwnerWords})
 	}
 	return ""
@@ -192,7 +194,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
 		return nil, nil, err
 	}
-	p, err := h.s.todoViewsOf(ctx, h.s.todos.aroundIDs(ids), h.s.viewBook.Now())
+	p, err := h.s.todoViewsOf(ctx, h.s.book().AroundIDs(ids), h.s.viewBook.Now())
 	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 

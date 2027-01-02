@@ -73,6 +73,9 @@ type RunnerRecord struct {
 	Leases          []larkgate.Lease              `json:"leases,omitempty"`
 }
 
+// HostedLauncher binds an external adapter record to the launcher that produced it.
+func (rec RunnerRecord) HostedLauncher() string { return rec.Launcher }
+
 // RunnerRecord is p's record now, with cursor as its applied sequence.
 func (p *Process) RunnerRecord(cursor uint64, proxy *larkgate.Proxy) RunnerRecord {
 	runner := p.RunnerProc()

@@ -470,6 +470,11 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             return persona_core::provider_import_link::project_json(frame.input.get()).map_err(str::to_owned);
         }
         "inbox_sources" => return persona_core::inbox_sources::project_json(frame.input.get()).map_err(str::to_owned),
+        "bot_sessions" => return persona_core::bot_sessions::project_json(frame.input.get()).map_err(str::to_owned),
+        "passed_up_cards" => {
+            return persona_core::passed_up_cards::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "chat_export" => return persona_core::chat_export::project_json(frame.input.get()).map_err(str::to_owned),
         "due_groups" => return persona_core::due_groups::project_json(frame.input.get()).map_err(str::to_owned),
         "attention_decay" => {
             return persona_core::attention_decay::project_json(frame.input.get()).map_err(str::to_owned);

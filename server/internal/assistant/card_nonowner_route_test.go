@@ -5,6 +5,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -15,9 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestAgentPermissionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
@@ -349,7 +350,7 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	}
 	releasedAtHold(t, e, q, "conv1")
 	// A supervised task waiting for the user, with no assigned supervisor, sends its questions here rather than up its ladder.
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(context.Background(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(context.Background(), e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 	tq := askQuestion("ix_q_task_needs_user", "worker-1")
 	tqDone := e.raise(tq)
 	waitFor(t, "task question routed to its supervisor", func() bool {

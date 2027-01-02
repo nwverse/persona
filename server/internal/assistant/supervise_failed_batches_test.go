@@ -13,11 +13,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func failedBatchSignal(s *Service, todo Todo, at time.Time) supervisequeue.Signal {
+func failedBatchSignal(s *Service, todo todobook.Todo, at time.Time) supervisequeue.Signal {
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "workspace was not created", Machine: "box", Launcher: "work",
 		Detail: "workspace was not created", At: at, Generation: at}
 	// Direct deliverDigest callers must establish the same durable outbox entry that signal creates in production (#5732).
@@ -25,7 +26,7 @@ func failedBatchSignal(s *Service, todo Todo, at time.Time) supervisequeue.Signa
 	return g
 }
 
-func newFailedBatchService(t *testing.T, st Store) (*Service, *fakeHub, map[string]Todo) {
+func newFailedBatchService(t *testing.T, st Store) (*Service, *fakeHub, map[string]todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	f.known["lead1"], f.known["lead2"] = true, true
@@ -33,7 +34,7 @@ func newFailedBatchService(t *testing.T, st Store) (*Service, *fakeHub, map[stri
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1", "lead2"} })
-	todos := map[string]Todo{}
+	todos := map[string]todobook.Todo{}
 	for _, item := range []struct{ id, title, supervisor string }{
 		{"todo_a", "first task", "lead1"}, {"todo_b", "second task", "lead1"},
 		{"todo_c", "third task", "lead1"}, {"todo_d", "fourth task", "lead1"},
@@ -52,12 +53,12 @@ func newFailedBatchService(t *testing.T, st Store) (*Service, *fakeHub, map[stri
 
 // newManualLeaderFailureService keeps the failed-start feature on the explicit manual-Agent topology that #5732
 // retains: main created the plan, and the owner put its task under a leader before the start.
-func newManualLeaderFailureService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newManualLeaderFailureService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newManualLeaderFailureServiceOn(t, nil)
 }
 
-func newManualLeaderFailureServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newManualLeaderFailureServiceOn(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
@@ -630,9 +631,7 @@ func TestFailedStartBatchRecoveryAtServiceStartup(t *testing.T) {
 	now := time.Now().UTC()
 	// The notification is old; its failure predates it and has not been retried.
 	failedAt := now.Add(-superviseDedupWindow - time.Minute)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_b"].DoneAt = &failedAt
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo_b", func(t *todobook.Todo) { t.DoneAt = &failedAt })
 	deferred := failedBatchSignal(s, todos["todo_b"], now.Add(-superviseDedupWindow))
 	deferred.Recipient = "lead1"
 	deferred.NotBefore = now.Add(-time.Second)

@@ -447,6 +447,7 @@ type platformError struct {
 	code      int
 	msg       string
 	transport bool
+	header    http.Header
 }
 
 func (e *platformError) Error() string {
@@ -467,10 +468,31 @@ type feishuAPI struct {
 	http     *http.Client
 	platform Platform
 	now      func() time.Time
+	wait     func(ctx context.Context, d time.Duration) error
 }
 
+const (
+	// sendMaxAttempts bounds the message POSTs in one host invocation: the first
+	// attempt plus at most two retries. The stable uuid makes every attempt idempotent.
+	sendMaxAttempts = 3
+	// sendRetryBudget caps the cumulative retry wait inside one send call. When the
+	// platform-named window does not fit the remaining budget, the call stops without
+	// another request rather than retrying into an open throttle (same rule as the
+	// built-in feishubot client's server-named-wait cap).
+	sendRetryBudget = 5 * time.Second
+	// sendChatLimitWindow is the minimum wait for Feishu 230020 per-chat throttling.
+	sendChatLimitWindow = time.Second
+)
+
+// sendBackoff is the local floor between attempts; the server-named Retry-After /
+// ratelimit-reset wait from botcodec.RetryWait wins when it is longer.
+var sendBackoff = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+
 func (s *Service) api() *feishuAPI {
-	return &feishuAPI{domain: s.cfg.domain, http: s.cfg.httpClient, platform: s.cfg.platform, now: s.cfg.now}
+	return &feishuAPI{
+		domain: s.cfg.domain, http: s.cfg.httpClient, platform: s.cfg.platform,
+		now: s.cfg.now, wait: s.cfg.wait,
+	}
 }
 
 func (a *feishuAPI) token(ctx context.Context) (string, error) {
@@ -507,9 +529,10 @@ func (a *feishuAPI) do(ctx context.Context, method, path string, query url.Value
 		return nil, &platformError{transport: true, msg: err.Error()}
 	}
 	defer resp.Body.Close()
+	header := resp.Header.Clone()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, &platformError{transport: true, msg: err.Error()}
+		return nil, &platformError{transport: true, header: header, msg: err.Error()}
 	}
 	var env struct {
 		Code int             `json:"code"`
@@ -517,19 +540,115 @@ func (a *feishuAPI) do(ctx context.Context, method, path string, query url.Value
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, &platformError{status: resp.StatusCode, transport: true, msg: "invalid platform response"}
+		return nil, &platformError{status: resp.StatusCode, transport: true, header: header, msg: "invalid platform response"}
 	}
 	if resp.StatusCode/100 != 2 || env.Code != 0 {
-		return nil, &platformError{status: resp.StatusCode, code: env.Code, msg: clip(env.Msg, 200)}
+		return nil, &platformError{status: resp.StatusCode, code: env.Code, header: header, msg: clip(env.Msg, 200)}
 	}
 	return env.Data, nil
+}
+
+// doSend posts a uuid-bearing message create/reply request with bounded in-call retries.
+// The same uuid and body are reused on every attempt, so Feishu deduplicates a request that
+// actually landed. A request without a uuid is not safe to repeat and is sent once.
+func (a *feishuAPI) doSend(ctx context.Context, path string, query url.Values, body []byte, uuid string) ([]byte, error) {
+	if uuid == "" {
+		return a.do(ctx, http.MethodPost, path, query, body, "application/json; charset=utf-8")
+	}
+	var lastErr, uncertainErr error
+	var waited time.Duration
+	terminalErr := func(err error) error {
+		if uncertainErr != nil {
+			return uncertainErr
+		}
+		return err
+	}
+	for attempt := 0; attempt < sendMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := a.do(ctx, http.MethodPost, path, query, body, "application/json; charset=utf-8")
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if state, _ := classifySendError(err); state == segUnknown && uncertainErr == nil {
+			uncertainErr = err
+		}
+		// A canceled call wins immediately; no wait or further attempt can help.
+		if ctx.Err() != nil || !sendErrorRetryable(err) || attempt+1 >= sendMaxAttempts {
+			return nil, terminalErr(err)
+		}
+		delay := sendRetryDelay(err, attempt)
+		if remaining := sendRetryBudget - waited; delay > remaining {
+			// The platform's throttle window is longer than this call's wait budget; stop
+			// without another request instead of retrying before the window resets.
+			return nil, terminalErr(err)
+		}
+		wait := a.wait
+		if wait == nil {
+			wait = waitTimer
+		}
+		if waitErr := wait(ctx, delay); waitErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, waitErr
+		}
+		waited += delay
+	}
+	return nil, terminalErr(lastErr)
+}
+
+// sendErrorRetryable reports whether a message request failure is transient enough to repeat
+// within the same call. Monthly quota exhaustion (99991403) and every other client/4xx error
+// fail immediately; the same-set codes are retried even when Feishu returns them on HTTP 200.
+func sendErrorRetryable(err error) bool {
+	if errors.Is(err, errDefiniteNotSent) {
+		// Token acquisition already exhausted its own retry ladder; the request was never sent.
+		return false
+	}
+	var pe *platformError
+	if !errors.As(err, &pe) {
+		return false
+	}
+	switch {
+	case pe.code == botcodec.CodeMonthlyQuotaExceeded:
+		return false
+	case pe.transport:
+		return true
+	case pe.status == http.StatusTooManyRequests || pe.status >= 500:
+		return true
+	}
+	switch pe.code {
+	case botcodec.CodeRateLimited,
+		botcodec.CodeOpRateLimited,
+		botcodec.CodeChatRateLimited,
+		botcodec.CodeMessageBeingSent,
+		botcodec.CodePlatformInternalError:
+		return true
+	default:
+		return false
+	}
+}
+
+// sendRetryDelay is the local backoff floor and the server-named wait from RetryWait, whichever
+// is longer. The chat window applies to 230020.
+func sendRetryDelay(err error, attempt int) time.Duration {
+	after := time.Duration(0)
+	var pe *platformError
+	if errors.As(err, &pe) {
+		after = botcodec.RetryWait(pe.header, pe.status, pe.code, sendChatLimitWindow)
+	}
+	base := sendBackoff[min(attempt, len(sendBackoff)-1)]
+	return max(base, after)
 }
 
 func (a *feishuAPI) sendMessage(ctx context.Context, idType, receiveID, msgType, content, uuid string) (string, error) {
 	in := map[string]string{"receive_id": receiveID, "msg_type": msgType, "content": content, "uuid": uuid}
 	body, _ := json.Marshal(in)
-	data, err := a.do(ctx, http.MethodPost, "/open-apis/im/v1/messages",
-		url.Values{"receive_id_type": {idType}}, body, "application/json; charset=utf-8")
+	data, err := a.doSend(ctx, "/open-apis/im/v1/messages",
+		url.Values{"receive_id_type": {idType}}, body, uuid)
 	if err != nil {
 		return "", err
 	}
@@ -546,7 +665,7 @@ func (a *feishuAPI) replyMessage(ctx context.Context, messageID, msgType, conten
 	in := map[string]string{"msg_type": msgType, "content": content, "uuid": uuid}
 	body, _ := json.Marshal(in)
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reply"
-	data, err := a.do(ctx, http.MethodPost, path, nil, body, "application/json; charset=utf-8")
+	data, err := a.doSend(ctx, path, nil, body, uuid)
 	if err != nil {
 		return "", err
 	}

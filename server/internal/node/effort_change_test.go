@@ -124,7 +124,7 @@ func TestQueuedEffortRechecksIdleBeforeTyping(t *testing.T) {
 	// Simulate a list built from an idle snapshot just before another turn started.
 	n.terminalEdits().WakeEffortChange(&proto.Session{SessionID: sidA, PaneID: "w1:p1", Status: proto.StatusIdle, PendingEffort: new("high")})
 	waitCalls(t, f, "session.snapshot", 2)
-	unlock, err := n.execution().InputTurn(context.Background(), sidA, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(context.Background(), sidA, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		t.Fatal(err)
 	}

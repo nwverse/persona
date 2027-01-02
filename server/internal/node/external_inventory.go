@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +19,7 @@ func (n *Node) externalLauncherList(ctx context.Context, refresh bool) (map[stri
 	if err != nil {
 		return nil, externalAdapterError(ctx, err)
 	}
-	return map[string]any{"source": proto.ExternalLauncherSource, "launchers": typedLaunchers(list, n.driverRegistry)}, nil
+	return map[string]any{"source": proto.ExternalLauncherSource, "launchers": agentexec.TypedLaunchers(list, n.driverRegistry)}, nil
 }
 
 // externalInventoryTarget resolves only a reserved identity through the node's trusted registration. Neither configured

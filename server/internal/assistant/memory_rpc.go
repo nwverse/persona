@@ -229,7 +229,7 @@ func (s *Service) memoryDreamOriginPolicy(ctx context.Context, session string) (
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, "", false, err
 	}
-	for _, t := range s.todos.relatedToSession(session) {
+	for _, t := range s.book().RelatedToSession(session) {
 		for _, sp := range t.Spaces {
 			if strings.TrimSpace(sp.Space) != "" {
 				return false, sp.Space, false, nil

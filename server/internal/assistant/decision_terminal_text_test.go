@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -25,7 +26,7 @@ func setLegacyResumeOption(s *Service, id string, index int, label string) {
 
 func TestTerminalResumeLegacyBindingInEveryLanguage(t *testing.T) {
 	now := time.Now()
-	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "workerid-original"}}}
+	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "workerid-original"}}}
 	for _, label := range []string{"Resume workerid on its terminal page", "Resume Agent workerid on its terminal page", "在终端上恢复 Agent workerid", "ターミナルでエージェント workerid を再開"} {
 		if ref := decisionTerminal(task, label, now); ref == nil || ref.SessionID != task.Agents[0].SessionID {
 			t.Errorf("no link to the session named by %q: %+v", label, ref)
@@ -58,10 +59,9 @@ func TestTerminalResumeProductInstructionsAcrossAnswersAndDeadline(t *testing.T)
 				t.Fatal(err)
 			}
 			// Keep the live recipient in the fixture. Old choices can name another bound session by its first eight letters.
-			s.todos.mu.Lock()
-			task := s.todos.todos[todo.ID]
-			task.Agents = append(task.Agents, TodoAgent{MachineID: "box", SessionID: "workerid-original"})
-			s.todos.mu.Unlock()
+			task, _ := s.book().Resident(todo.ID)
+			task.Agents = append(task.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "workerid-original"})
+			seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &task})
 			setLegacyResumeOption(s, todo.ID, 0, label)
 			a := askOf(s, todo.ID)
 			round := a.AskedAt.Format(timeKeyLayout)
@@ -218,16 +218,14 @@ func TestTerminalResumeFeishuReplyQueuedBehindSettlement(t *testing.T) {
 				case "superseded":
 					s.supersedeDecision(t.Context(), todo.ID, "Already settled.")
 				case "closed":
-					s.todos.mu.Lock()
-					s.todos.todos[todo.ID].DoneAt = &at
-					s.todos.mu.Unlock()
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &at })
 				case "recheck":
 					acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.RecheckAt = at })
 				case "returned":
-					s.todos.mu.Lock()
-					reviews := s.todos.todos[todo.ID].Supervision.Reviews
+					cur, _ := s.book().Resident(todo.ID)
+					reviews := cur.Supervision.Reviews
 					reviews[len(reviews)-1].RecheckAt = at
-					s.todos.mu.Unlock()
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Reviews = reviews })
 				}
 			}()
 			select {

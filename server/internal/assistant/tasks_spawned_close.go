@@ -38,18 +38,12 @@ type spawnedTaskAgent struct {
 
 // openSpawnedAgents returns active source="spawned" agents attached to currently open tasks.
 func (s *Service) openSpawnedAgents() []spawnedTaskAgent {
-	facts := s.todos.openSpawnedAgents()
+	facts := s.book().OpenSpawnedAgents()
 	out := make([]spawnedTaskAgent, 0, len(facts))
 	for _, fact := range facts {
 		out = append(out, spawnedTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID()})
 	}
 	return out
-}
-
-func (b *todoBook) openSpawnedAgents() []todobook.AgentLink {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenSpawnedAgents(b.todos)
 }
 
 // spawnedTaskAgentStillEligible rechecks task ownership and completion state right before stopping.
@@ -60,13 +54,7 @@ func (s *Service) spawnedTaskAgentStillEligible(a spawnedTaskAgent, doneAt time.
 			return false
 		}
 	}
-	return s.todos.spawnedAgentEligible(todobook.NewAgentLink(a.todo, a.machine, a.session, time.Time{}))
-}
-
-func (b *todoBook) spawnedAgentEligible(link todobook.AgentLink) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SpawnedAgentEligible(b.todos, link)
+	return s.book().SpawnedAgentEligible(todobook.NewAgentLink(a.todo, a.machine, a.session, time.Time{}))
 }
 
 // closeDoneSpawnedAgents retires completed, idle task_spawn sessions while their shared to-do stays open.

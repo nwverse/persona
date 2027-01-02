@@ -55,13 +55,21 @@ func (c *Component) MainSection(ctx context.Context, machine, session string, de
 }
 
 func (c *Component) selectMainRules(ctx context.Context, machine, session string, ownersOnly func(context.Context, string, string) bool, keep func(proto.AssistantEntry)) string {
-	if session == "" || session != c.host.MainConversation(ctx) || !ownersOnly(ctx, machine, session) {
+	if session == "" {
+		return ""
+	}
+	snap := c.host.Settings(ctx)
+	if session != snap.main || !ownersOnly(ctx, machine, session) {
 		return ""
 	}
 	now := time.Now()
 	var books []assistantwire.RulebookConfig
 	var rules []mainRule
-	for _, cfg := range c.LoadRulebooks(ctx) {
+	var saved []assistantwire.RulebookConfig
+	if c.storeInstalled() {
+		saved = filterValidRulebooks(snap.rulebooks)
+	}
+	for _, cfg := range saved {
 		if !cfg.Audience.InjectSnapshot || cfg.Audience.Project != "" || !slices.Contains(cfg.Audience.Roles, "main") {
 			continue
 		}

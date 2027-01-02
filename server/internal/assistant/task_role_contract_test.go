@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -56,7 +57,7 @@ func roleContractStoredPlanCount(st *profileTaskStore) int {
 	return len(st.plans)
 }
 
-func roleContractStartGeneral(t *testing.T, s *Service, self, role, model string, reads ...string) (*TaskPlan, Todo) {
+func roleContractStartGeneral(t *testing.T, s *Service, self, role, model string, reads ...string) (*TaskPlan, todobook.Todo) {
 	t.Helper()
 	task := roleContractGeneralTask(role)
 	if len(reads) > 0 {
@@ -185,7 +186,7 @@ func TestTaskLeaderRoleContractRestrictedTaskPlan(t *testing.T) {
 			if res.IsError {
 				t.Fatalf("restricted explicit worker was rejected: %+v", res)
 			}
-			var child Todo
+			var child todobook.Todo
 			waitFor(t, "the restricted explicit worker link", func() bool {
 				children := todosOpenedBy(s, ref)
 				if len(children) == 1 && len(children[0].Agents) == 1 {
@@ -375,7 +376,7 @@ func TestDelegatedTaskPlanReads(t *testing.T) {
 			checkWorkerRead(t, s, a.MachineID, a.SessionID, true)
 			scope := map[string]any{"tools": []string{"extx_find"}}
 			id := parent.ID
-			var child TodoAgent
+			var child todobook.TodoAgent
 			if role == "leader" {
 				res := s.mcpCall(ctx, a.MachineID, a.SessionID, "task_plan", mustJSON(map[string]any{"tasks": []any{roleContractLeaderTask("worker")}, "read_scopes": scope}), false)
 				if res.IsError {

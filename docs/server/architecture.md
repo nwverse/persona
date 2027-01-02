@@ -1384,9 +1384,14 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   `Node.handleMethod` supplies its `Admission`, after route epoch fencing, alias and thread resolution, identity
   checks and route selection. Use `Admission.SessionID()` for the resolved target. Ordinary dispatch cannot call
   this handler. Session methods with specialized handling remain in the switch until migrated.
-- `session.start` and `session.start.work` leave `Node.handleMethod` right after the shared decode. `prepareSessionStart`
-  (`server/internal/node/start_op.go`) checks the visitor and reserved sessions, takes the route lease, resolves
-  aliases, identity, route and owner, and fetches the launcher's key, in that order. `startSession` then starts it.
+- `session.start` and `session.start.work` leave `Node.handleMethod` right after the shared decode. `Launch.Start`
+  (`server/internal/node/sessionexec/startflow/launch.go`) checks the visitor and reserved sessions, takes the route
+  lease, resolves aliases, identity, route and owner, and fetches the launcher's key. It reserves a keyed receipt
+  before checking the request, then handles an older operation ID and workspace exclusion before dispatch.
+  The node binds runtime, desktop and terminal capabilities in Node.DispatchStart. The branch guard follows
+  the concrete methods used by the launch interfaces, including the async job that reserves the session row.
+  The workspace records its first launch intent at the first side effect. Codex confirms the first message separately.
+  A connection that takes over during review also takes responsibility for settling the terminal identity.
 - The name lists in `server/internal/node/node_methods.go` also drive the registration guard and switch freeze.
   `session.*`, `terminal.*`, `assistant.send`, `assistant.answer_again`, `assistant.permissions.reset` and
   `codex.answer` are protected. Neither table accepts a delivery alias or a dedicated dispatcher's namespace.
@@ -2036,8 +2041,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   signatures. Its tests are the component's, on a `platformtest.FakeBase`; the root keeps only the test of that source's
   held push (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource`
   reads the component's files too.
-- **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
-  cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
+- **The conversation attention** is `assistant/convattention` (#7891): the silent-round unread
+  cache (`persona_settings` `assistant.conversation_attention.v3`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
   verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
   has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`,

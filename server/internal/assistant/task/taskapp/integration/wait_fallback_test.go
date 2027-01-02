@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -98,7 +99,7 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 	s.Close()
 	time.Sleep(time.Second) // sleep-ok: separate the two review timestamps in virtual time
 	row, _ := readStoredSupervision(t, st, id)
-	var reviews []assistant.TaskReview
+	var reviews []todobook.TaskReview
 	if err := json.Unmarshal(row.Reviews, &reviews); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +250,7 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 				checkWaitSignal(t, snapshot, reviews[0].Reason, flight == "legacy")
 			case !strings.HasSuffix(flight, "restart"):
 				row.State = flight
-				reviews = append(reviews, assistant.TaskReview{Verdict: flight, At: time.Now()})
+				reviews = append(reviews, todobook.TaskReview{Verdict: flight, At: time.Now()})
 				row.Reviews, _ = json.Marshal(reviews)
 				want = 0
 			}
@@ -340,7 +341,7 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 			} else {
 				stop()
 				row.State = state
-				reviews = append(reviews, assistant.TaskReview{Verdict: state, At: time.Now()})
+				reviews = append(reviews, todobook.TaskReview{Verdict: state, At: time.Now()})
 				row.Reviews, _ = json.Marshal(reviews)
 				if err := st.PutTodoSupervision(t.Context(), row); err != nil {
 					t.Fatal(err)
@@ -360,7 +361,7 @@ func auditRefusedWake(t *testing.T, outcome, order string) {
 		stop()
 		if order != "restart" {
 			row.State = order
-			reviews = append(reviews, assistant.TaskReview{Verdict: order, At: time.Now()})
+			reviews = append(reviews, todobook.TaskReview{Verdict: order, At: time.Now()})
 			row.Reviews, _ = json.Marshal(reviews)
 			if err := st.PutTodoSupervision(t.Context(), row); err != nil {
 				t.Fatal(err)
@@ -452,10 +453,10 @@ func advanceWaitClock(d time.Duration) {
 	synctest.Wait()
 }
 
-func firstWaitReview(t *testing.T, st *waitUntilIntegrationStore, id string) assistant.TaskReview {
+func firstWaitReview(t *testing.T, st *waitUntilIntegrationStore, id string) todobook.TaskReview {
 	t.Helper()
 	row, _ := readStoredSupervision(t, st, id)
-	var reviews []assistant.TaskReview
+	var reviews []todobook.TaskReview
 	if err := json.Unmarshal(row.Reviews, &reviews); err != nil {
 		t.Fatal(err)
 	}

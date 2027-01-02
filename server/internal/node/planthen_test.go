@@ -123,7 +123,7 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 		}
 	}
 	before, _ := recordtest.New(map[string]recordtest.Row{"old": {DispatchReadonly: true}}).Snapshot("old")
-	n.state.StartOtherAgent("fresh", n.resolveAlias, record.NewStartPlace(recordwire.StartHost{}, before.Clear(""), nil), "claude", "/work/repo", "", "", false)
+	n.state.StartOtherAgent("fresh", n.ResolveAlias, record.NewStartPlace(recordwire.StartHost{}, before.Clear(""), nil), "claude", "/work/repo", "", "", false)
 	if !recordtest.Of(n.state, "fresh").DispatchReadonly {
 		t.Fatal("Clear Context dropped DispatchReadonly")
 	}

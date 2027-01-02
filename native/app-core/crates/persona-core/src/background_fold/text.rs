@@ -155,7 +155,7 @@ impl Item {
     }
 }
 
-fn cut_off(text: &str) -> bool {
+pub(crate) fn cut_off(text: &str) -> bool {
     let text = text.trim();
     const PREFIXES: &[&str] = &[
         "API Error:",

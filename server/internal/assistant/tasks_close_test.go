@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -18,7 +19,7 @@ import (
 func doneTaskStartup(t *testing.T, done time.Time, row proto.Session, cards ...proto.Interaction) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := newTaskService(t)
-	putTodo(s, Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+	putTodo(s, todobook.Todo{ID: "done-task", Origin: "conv1", DoneAt: &done, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 	f.setSessions("box", row)
 	for i, ix := range cards {
 		ix.MachineID, ix.SessionID = "box", "s1"
@@ -64,9 +65,7 @@ func TestDoneTaskStartupAgentIsStopped(t *testing.T) {
 		t.Fatalf("before idle cutoff: calls %v, cards %v", calls, cards)
 	}
 	old := time.Now().Add(-taskCloseIdle - time.Minute)
-	s.todos.mu.Lock()
-	s.todos.todos["done-task"].DoneAt = &old
-	s.todos.mu.Unlock()
+	bookEditFull(s, "done-task", func(t *todobook.Todo) { t.DoneAt = &old })
 
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	calls := taskCloseCalls(f)
@@ -131,7 +130,7 @@ func TestDoneTaskStartupCleanupLeavesActiveOrProtectedAgents(t *testing.T) {
 			row.PendingInteractions = len(cards)
 			s, f := doneTaskStartup(t, time.Now().Add(-taskCloseIdle-time.Minute), row, cards...)
 			if tc.open {
-				putTodo(s, Todo{ID: "open-task", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+				putTodo(s, todobook.Todo{ID: "open-task", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			}
 			s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, doneSeen{})
 			if calls, pending := taskCloseCalls(f), s.pendingInteractions(); len(calls) != 0 || len(pending) != len(cards) {
@@ -192,7 +191,7 @@ func TestDoneTaskStartupCleanupRechecksTaskOwnership(t *testing.T) {
 	row := startupBlockedAgent()
 	s, f := doneTaskStartup(t, time.Now().Add(-taskCloseIdle-time.Minute), row, proto.Interaction{Kind: proto.IxScreen})
 	f.answerNode(DeviceSessionsList, func(_ string, _ json.RawMessage) (any, error) {
-		putTodo(s, Todo{ID: "done-task", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+		putTodo(s, todobook.Todo{ID: "done-task", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		return map[string]any{"sessions": []proto.Session{row}}, nil
 	})
 	s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, doneSeen{})
@@ -316,7 +315,7 @@ func retiredAgent(at time.Time) proto.Session {
 
 // doneTaskAgentClosed is a task done with its agent s1 stopped by the pass, still listed as running (the next list has
 // not caught up), and the pass's memory.
-func doneTaskAgentClosed(t *testing.T) (*Service, *fakeHub, Todo, taskCloseRefused, doneSeen) {
+func doneTaskAgentClosed(t *testing.T) (*Service, *fakeHub, todobook.Todo, taskCloseRefused, doneSeen) {
 	t.Helper()
 	ctx := context.Background()
 	s, f := newTaskService(t)
@@ -455,9 +454,7 @@ func TestFirstSightHoldsOffTheStop(t *testing.T) {
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "做完了", time.Time{}); err != nil || !ok {
 		t.Fatalf("auto done: %v %v", ok, err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].DoneAt = &at
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &at })
 	refused, seen := taskCloseRefused{}, doneSeen{}
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 0 {
@@ -478,9 +475,7 @@ func TestDoneAgentListAndLinkRecheckStaySeparate(t *testing.T) {
 	}
 
 	// A new binding can appear after the list section and before the per-agent recheck.
-	s.todos.mu.Lock()
-	s.todos.activeBySession[[2]string{agents[0].machine, agents[0].session}] = "other-task"
-	s.todos.mu.Unlock()
+	bookSetActiveSession(s, agents[0].machine, agents[0].session, "other-task")
 	if s.doneTaskAgentStillLinked(agents[0]) {
 		t.Fatal("recheck used the stale list instead of taking a fresh lock section")
 	}
@@ -488,7 +483,7 @@ func TestDoneAgentListAndLinkRecheckStaySeparate(t *testing.T) {
 
 func TestSpawnedAgentListAndEligibilityRecheckStaySeparate(t *testing.T) {
 	s, _ := newTaskService(t)
-	putTodo(s, Todo{ID: "spawn-task", Origin: "conv1", Agents: []TodoAgent{{
+	putTodo(s, todobook.Todo{ID: "spawn-task", Origin: "conv1", Agents: []todobook.TodoAgent{{
 		MachineID: "box", SessionID: "spawn-1", Source: "spawned",
 	}}})
 	agents := s.openSpawnedAgents()
@@ -496,10 +491,8 @@ func TestSpawnedAgentListAndEligibilityRecheckStaySeparate(t *testing.T) {
 		t.Fatalf("spawned agents = %v, want one", agents)
 	}
 
-	s.todos.mu.Lock()
 	dismissed := time.Now()
-	s.todos.todos["spawn-task"].Agents[0].DismissedAt = &dismissed
-	s.todos.mu.Unlock()
+	bookEditFull(s, "spawn-task", func(t *todobook.Todo) { t.Agents[0].DismissedAt = &dismissed })
 	if s.spawnedTaskAgentStillEligible(agents[0], time.Now(), true) {
 		t.Fatal("eligibility recheck used the stale list after the link was dismissed")
 	}

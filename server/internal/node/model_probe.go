@@ -23,7 +23,7 @@ type modelProbeResult struct {
 	err   error
 }
 
-// launcherModelCheck verifies argument forwarding without contacting a model API.
+// LauncherModelCheck verifies argument forwarding without contacting a model API.
 // A fixed --model flag must not silently win over the user's purpose-specific choice.
 func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (string, error) {
 	if err := (modelswitch.Execution{Model: model}).Check(name); err != nil {

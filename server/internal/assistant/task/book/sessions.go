@@ -257,7 +257,7 @@ func (t *Todo) InSegmentScope(session string, hidden map[string]bool) bool {
 		truth.InScope(session, sup, t.Origin, t.DirectionID, t.ConversationID)
 }
 
-// LedBy is the conversation that supervises t, "" for none.
+// LedBy is the conversation that Supervises t, "" for none.
 func (t *Todo) LedBy() string {
 	if t.Supervision == nil {
 		return ""
@@ -267,7 +267,7 @@ func (t *Todo) LedBy() string {
 
 func (t *Todo) goingOn() bool { return !askround.IsAskTodo(t.ID) && !t.ClosedForGood() }
 
-// HandedOverWith says t may move when conversation id is replaced: it is going on, and id supervises it, opened it
+// HandedOverWith says t may move when conversation id is replaced: it is going on, and id Supervises it, opened it
 // without a supervisor, or is its direction or conversation. Whether another supervisor of the last kind lets go is the
 // caller's to say.
 func (t *Todo) HandedOverWith(id string) bool {
@@ -281,7 +281,7 @@ func (t *Todo) UnsupervisedIn(direction string) bool {
 	return t.goingOn() && t.LedBy() == "" && t.DirectionID == direction
 }
 
-// ReviewedFor says one of leads supervises t and, unless all are wanted, its latest review is from from on.
+// ReviewedFor says one of leads Supervises t and, unless all are wanted, its latest review is from from on.
 func (t *Todo) ReviewedFor(leads []string, all bool, from time.Time) bool {
 	v := t.Supervision
 	if v == nil || !slices.Contains(leads, v.Supervisor) {

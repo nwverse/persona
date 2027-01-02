@@ -66,7 +66,7 @@ type todoListSupervision struct {
 	Round             int                               `json:"round"`      // rework count
 	UpdatedAt         time.Time                         `json:"updated_at"` // recent activity ordering
 	AutoReviewRunning bool                              `json:"auto_review_running,omitempty"`
-	AcceptanceRecheck *acceptanceRecheckStatus          `json:"acceptance_recheck,omitempty"`
+	AcceptanceRecheck *todobook.AcceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
 	DoneWhen          []string                          `json:"done_when,omitempty"`
 	Criteria          []assistantwire.TodoListCriterion `json:"criteria,omitempty"`
 	Progress          *todoListProgress                 `json:"progress,omitempty"`
@@ -100,24 +100,24 @@ type todoListCheck struct {
 
 // Keep the parked markers for labels, deadlines, handoff links and the fallback when there is no top-level wait.
 type todoListParked struct {
-	Reason       string                `json:"reason"`
-	Until        time.Time             `json:"until"`
-	WaitingOn    string                `json:"waiting_on"`
-	Count        int                   `json:"count"`
-	WatchStopped bool                  `json:"watch_stopped,omitempty"`
-	Handoff      *taskHandoffTarget    `json:"handoff,omitempty"`
-	Evidence     *todoListParkEvidence `json:"evidence,omitempty"`
+	Reason       string                      `json:"reason"`
+	Until        time.Time                   `json:"until"`
+	WaitingOn    string                      `json:"waiting_on"`
+	Count        int                         `json:"count"`
+	WatchStopped bool                        `json:"watch_stopped,omitempty"`
+	Handoff      *todobook.TaskHandoffTarget `json:"handoff,omitempty"`
+	Evidence     *todoListParkEvidence       `json:"evidence,omitempty"`
 }
 
 // The fallback reads the source, wake condition and sent contact, and links a pending ask by interaction ID.
 type todoListParkEvidence struct {
-	Kind          string       `json:"kind"`
-	Target        string       `json:"target"`
-	URL           string       `json:"url,omitempty"`
-	Wake          string       `json:"wake"`
-	Ready         bool         `json:"ready,omitempty"`
-	Contact       *ParkContact `json:"contact,omitempty"`
-	InteractionID string       `json:"interaction_id,omitempty"`
+	Kind          string                `json:"kind"`
+	Target        string                `json:"target"`
+	URL           string                `json:"url,omitempty"`
+	Wake          string                `json:"wake"`
+	Ready         bool                  `json:"ready,omitempty"`
+	Contact       *todobook.ParkContact `json:"contact,omitempty"`
+	InteractionID string                `json:"interaction_id,omitempty"`
 }
 
 // Inbox links use the current worker's address and label. Current without a session still supersedes older workers.
@@ -152,7 +152,7 @@ func (row *listedTodo) listRow() todoListRow {
 	return out
 }
 
-func listSupervision(v *Supervision) *todoListSupervision {
+func listSupervision(v *todobook.Supervision) *todoListSupervision {
 	if v == nil {
 		return nil
 	}
@@ -196,7 +196,7 @@ func listSupervision(v *Supervision) *todoListSupervision {
 	return out
 }
 
-func listReview(r *TaskReview) todoListReview {
+func listReview(r *todobook.TaskReview) todoListReview {
 	out := todoListReview{At: r.At, Verdict: r.Verdict, Reason: textfmt.Cut(r.Reason, todoListPreviewRunes),
 		Note: textfmt.Cut(r.Note, todoListPreviewRunes), Checks: make([]todoListCheck, len(r.Checks))}
 	for i, c := range r.Checks {

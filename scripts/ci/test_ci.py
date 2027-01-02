@@ -778,11 +778,6 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
-            # #52660: read-only AI PR review workflow (opt-in via AI_REVIEW_AUTO_ENABLED or ai-review label;
-            # checks out only the trusted default branch).
-            'ai-review.yml': {'pull_request_target': {'types': [
-                'opened', 'reopened', 'synchronize', 'ready_for_review', 'labeled', 'unlabeled',
-            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):

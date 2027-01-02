@@ -130,6 +130,7 @@ enum SettingsV2Registry {
         var colorScheme: ColorSchemeChoice = .system
         var textSize: TextSize = .standard
         var translationEnabled = false
+        var hideReplyModelMismatch = false
     }
 
     struct GroupSection: Identifiable, Equatable {
@@ -232,7 +233,7 @@ enum SettingsV2Registry {
     static func modifiedCategories(state: APIClient.AssistantState?, device: DevicePreferences = .init()) -> Set<Category> {
         var modified: Set<Category> = []
         if device.language != .system || device.translationEnabled { modified.insert(.general) }
-        if device.style != .glass || device.color != .style || device.colorScheme != .system || device.textSize != .standard {
+        if device.style != .glass || device.color != .style || device.colorScheme != .system || device.textSize != .standard || device.hideReplyModelMismatch {
             modified.insert(.appearance)
         }
         guard let state else { return modified }
@@ -240,14 +241,22 @@ enum SettingsV2Registry {
             modified.insert(.assistant)
         }
         if state.notes?.isEmpty == false || state.memoryDreaming == true || state.kbTopics == false { modified.insert(.assistant) }
-        if state.startRequestedTasks == false || state.mainSupervisesOwnTasks == true || state.agentTasks == true ||
-            state.orchestrationPolicy == "autonomous" {
+        if state.startRequestedTasks == false || state.mainSupervisesOwnTasks == true || state.agentTasks == true {
             modified.insert(.automation)
         }
-        if let tier = state.permissionTier, !tier.isEmpty {
-            if UnifiedPermissionTier.normalize(tier) != .default { modified.insert(.automation) }
-        } else if let mode = state.defaultPermissionMode, !mode.isEmpty, mode != "default" {
-            modified.insert(.automation)
+        if let projection = state.permissionPolicy, state.permissionMigration?.source == .explicitPolicy {
+            // Only an explicitly stored policy is compared with the recommended preset; a legacy projection
+            // falls back to the legacy fields below so an untouched legacy profile is never marked modified.
+            if projection.preset != .developerVelocity { modified.insert(.automation) }
+        } else {
+            if state.orchestrationPolicy == "autonomous" {
+                modified.insert(.automation)
+            }
+            if let tier = state.permissionTier, !tier.isEmpty {
+                if UnifiedPermissionTier.normalize(tier) != .default { modified.insert(.automation) }
+            } else if let mode = state.defaultPermissionMode, !mode.isEmpty, mode != "default" {
+                modified.insert(.automation)
+            }
         }
         if let routing = state.agentCardSupervision, !routing.isEmpty, routing != "main_only" { modified.insert(.automation) }
         if let attendance = state.meetingAttendanceDefault, !attendance.isEmpty, attendance != "off" {
@@ -298,8 +307,8 @@ enum SettingsV2Registry {
               group: .assistant, page: .assistantProfile(.watches), aliases: "", row: "assistant-watches"),
         .init(id: "sent", title: String(localized: "Records sent as you"), symbol: Theme.Icon.sentAsYou,
               group: .assistant, page: .sent, aliases: "", shown: .pairedHub),
-        .init(id: "default-permissions", title: String(localized: "Default Permissions"), symbol: Theme.Icon.permissions,
-              group: .assistant, page: .defaultPermissions, aliases: String(localized: "Tool permissions, approval routing, supervisor"), shown: .pairedHub),
+        .init(id: "default-permissions", title: String(localized: "Permissions"), symbol: Theme.Icon.permissions,
+              group: .assistant, page: .defaultPermissions, aliases: String(localized: "Default Permissions, tool permissions, approval routing, supervisor"), shown: .pairedHub),
         .init(id: "reply-speech", title: String(localized: "Read Replies Aloud"), symbol: Theme.Icon.answersAloud,
               group: .assistant, page: .assistantProfile(.replySpeech), aliases: "", shown: .phone, row: "reply-speech-settings")
     ]

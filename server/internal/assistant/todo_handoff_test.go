@@ -6,13 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"maps"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -85,7 +86,7 @@ func TestTaskHandoffInboxStaysWithOrigin(t *testing.T) {
 				origin.Agents = receiving.Agents
 				assertExistingInboxLink(t, next, it.ID, origin)
 			}
-			if current, ok := s.todos.activeTodo([2]string{"box", session}); !ok || current.ID != receiving.ID {
+			if current, ok := s.book().ActiveTodo([2]string{"box", session}); !ok || current.ID != receiving.ID {
 				t.Fatal("handoff changed the receiver's owning task", current.ID)
 			}
 		})
@@ -331,7 +332,7 @@ func TestTaskHandoffRespectsNewWorkAndOwnerDecision(t *testing.T) {
 	if _, err := reportHandoffTest(s, "receiver", "done", first); err == nil {
 		t.Fatal("the prior work round's receipt was accepted")
 	}
-	_, _, err = s.updateSupervision(context.Background(), a.ID, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(context.Background(), a.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	})

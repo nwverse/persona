@@ -1,14 +1,15 @@
 package grouptest
 
 import (
+	"net/http"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
-	"net/http"
-	"testing"
-	"time"
 )
 
 // CacheSnapshot records both private caches without refreshing either of them.

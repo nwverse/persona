@@ -23,23 +23,8 @@ type todoDeliverables = assistantwire.TodoDeliverables
 
 const deliverableFlightTimeout = 5 * time.Second
 
-func registeredDeliverables(t Todo) []assistantwire.CriterionArtifact {
-	out := []assistantwire.CriterionArtifact{}
-	if t.Supervision != nil {
-		for _, c := range t.Supervision.Criteria {
-			out = taskapp.AppendUniqueDeliverables(out, criterionView(t, c).Artifacts)
-		}
-		if n := len(t.Supervision.Reviews); n > 0 {
-			for _, c := range t.Supervision.Reviews[n-1].Checks {
-				out = taskapp.AppendUniqueDeliverables(out, artifactViews(t, c.Artifacts, &t.Supervision.Reviews[n-1].At))
-			}
-		}
-	}
-	return out
-}
-
-func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) todoDeliverables {
-	out := todoDeliverables{Artifacts: registeredDeliverables(t)}
+func (s *Service) taskDeliverables(ctx context.Context, t todobook.Todo, now time.Time) todoDeliverables {
+	out := todoDeliverables{Artifacts: t.RegisteredDeliverables()}
 	if taskapp.HasFileAndImageDeliverables(out.Artifacts) {
 		return out
 	}
@@ -68,20 +53,20 @@ func (s *Service) taskDeliverables(ctx context.Context, t Todo, now time.Time) t
 			return out
 		}
 	}
-	agents := slices.DeleteFunc(slices.Clone(t.Agents), func(a TodoAgent) bool {
+	agents := slices.DeleteFunc(slices.Clone(t.Agents), func(a todobook.TodoAgent) bool {
 		return a.DismissedAt != nil || a.ReleasedAt != nil || a.StartError != ""
 	})
 	if len(agents) == 0 {
 		return out
 	}
-	slices.SortStableFunc(agents, func(a, b TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
+	slices.SortStableFunc(agents, func(a, b todobook.TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
 	agentKeys := make([]taskapp.DeliverableAgentKey, len(agents))
 	for i, a := range agents {
 		agentKeys[i] = taskapp.NewDeliverableAgentKey(a.MachineID, a.SessionID, a.LinkedAt, a.Cwd)
 	}
 	key := taskapp.DeliverableFlightKey(t.ID, t.UpdatedAt, start, t.DoneAt, t.Origin, t.Notes, supState, supervisor, reviewCutoff, agentKeys)
-	out.Sources, _ = s.todos.deliverables.Do(ctx, key, s.runCtx(), deliverableFlightTimeout, func(sharedCtx context.Context) []assistantwire.TodoClosingProducts {
-		return roundread.Collect(sharedCtx, agents, 4, func(ctx context.Context, a TodoAgent) (assistantwire.TodoClosingProducts, bool) {
+	out.Sources, _ = s.book().RunDeliverableFlight(ctx, key, s.runCtx(), deliverableFlightTimeout, func(sharedCtx context.Context) []assistantwire.TodoClosingProducts {
+		return roundread.Collect(sharedCtx, agents, 4, func(ctx context.Context, a todobook.TodoAgent) (assistantwire.TodoClosingProducts, bool) {
 			items, ok := s.lastTurnItems(ctx, a.MachineID, a.SessionID)
 			if !ok {
 				return assistantwire.TodoClosingProducts{}, false
@@ -120,7 +105,7 @@ func (s *Service) todoDeliverableRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), deliverableFlightTimeout)
 		defer cancel()
 		products := s.taskDeliverables(ctx, t, time.Now().UTC())
-		current, exists := s.todoNow(t.ID)
+		current, exists := s.book().Now(t.ID)
 		if !exists || !current.UpdatedAt.Equal(t.UpdatedAt) || !reflect.DeepEqual(current.Agents, t.Agents) || !reflect.DeepEqual(current.ReopenedAt, t.ReopenedAt) {
 			apierr.Write(w, http.StatusConflict, errors.New("task changed while reading products"))
 			return

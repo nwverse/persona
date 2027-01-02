@@ -172,6 +172,13 @@ PersonaCoreBytes persona_core_project_session_info(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_provider_import_link(const uint8_t *input, size_t length);
 // presence | options: visibility by offered source or ordered, labelled options.
 PersonaCoreBytes persona_core_project_inbox_sources(const uint8_t *input, size_t length);
+// Off-thread host replays. The row and tray requests allow 512 KiB each; export allows 16 MiB.
+// {row, seen_at} -> {state, awaits_reply, unseen_result, asks, bot}. For undecorated node rows only.
+PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t length);
+// {main, lead, manager, sessions, interactions, mutes?} -> {main, lead} in authoritative request order.
+PersonaCoreBytes persona_core_project_passed_up_cards(const uint8_t *input, size_t length);
+// {items, words, meta, work, partial, time: "utc" | "formatted"} -> a JSON string of Markdown.
+PersonaCoreBytes persona_core_project_chat_export(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

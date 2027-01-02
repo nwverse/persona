@@ -14,8 +14,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,9 +77,7 @@ func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
 	foreign, err := s.createTodo(ctx, matched.Title, "", "other", "")
 	mustDo(t, err)
 	addRepositoryDuplicateLinks(t, s, foreign.ID, issue)
-	s.todos.mu.Lock()
-	s.todos.activeBySession[[2]string{"server", "conv1"}] = matched.ID
-	s.todos.mu.Unlock()
+	bookSetActiveSession(s, "server", "conv1", matched.ID)
 
 	preview := func(fields map[string]any) assistantwire.ParentPreview {
 		t.Helper()
@@ -157,9 +157,7 @@ func TestTaskPlanParentPreviewFailsClosedOnReadError(t *testing.T) {
 	s, f := newQuietServiceOn(t, overrideDB(database, failedParentPreviewFeedStore{}))
 	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
 	mustDo(t, err)
-	s.todos.mu.Lock()
-	s.todos.activeBySession[[2]string{"server", "conv1"}] = todo.ID
-	s.todos.mu.Unlock()
+	bookSetActiveSession(s, "server", "conv1", todo.ID)
 	input := briefTask(map[string]any{"prompt": "Check parser coverage"})
 	input["preview_parents"] = true
 	got, failed := tool(t, s, "task_plan", input)
@@ -254,13 +252,13 @@ func TestTaskPlanRepositoryDuplicateUsesOnlySavedOpenLinks(t *testing.T) {
 				links = []string{tc.saved}
 			}
 			s, f, database, todo := repositoryDuplicateService(t, links...)
-			s.todos.mu.Lock()
-			original := s.todos.todos[todo.ID]
-			original.Title, original.Notes, original.PRURL = "Fix the login crash", tc.prompt, tc.prompt
-			if tc.done {
-				original.DoneAt = new(time.Now())
-			}
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(original *todobook.Todo) {
+				original.Title, original.Notes = "Fix the login crash", tc.prompt
+				if tc.done {
+					original.DoneAt = new(time.Now())
+				}
+			})
+			s.book().SetStage(todo.ID, stages.TodoStage{PR: tc.prompt})
 			got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "prompt": tc.prompt}))
 			if isErr || !strings.Contains(got, "without asking") {
 				t.Fatalf("refused or failed to auto-start unrelated or closed work: %s (isErr=%v)", got, isErr)
@@ -388,7 +386,7 @@ func TestTaskPlanRepositoryDuplicateWithoutStoreDispatches(t *testing.T) {
 func TestTaskPlanRepositoryDuplicateLeaderDispatchesWithHint(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
 	s, _, _, todo := repositoryDuplicateService(t, link)
-	scope := &leaderScope{task: todo, agent: TodoAgent{MachineID: "box", SessionID: "leader", Cwd: "/code/app"}}
+	scope := &leaderScope{task: todo, agent: todobook.TodoAgent{MachineID: "box", SessionID: "leader", Cwd: "/code/app"}}
 	task := briefTask(map[string]any{"readonly": false, "prompt": link})
 	raw, _ := json.Marshal(task)
 	if _, err := s.taskPlanFrom(t.Context(), "box", "leader:box/leader", raw, scope); err != nil {
@@ -440,15 +438,15 @@ func TestFindPlanParentsBatchesColdBriefs(t *testing.T) {
 	mustDo(t, s.ensureTodosLoaded(t.Context()))
 	store := &parentBriefStore{headers: map[string]db.TaskBriefHeader{}}
 	closed := time.Now().Add(-30 * 24 * time.Hour)
-	s.todos.mu.Lock()
+	archived := map[string]*todobook.Todo{}
 	for i := range 300 {
 		id := fmt.Sprintf("m%d", i)
-		s.todos.todos[id] = &Todo{ID: id, Title: "Archived work", Origin: "conv1", DoneAt: &closed}
+		archived[id] = &todobook.Todo{ID: id, Title: "Archived work", Origin: "conv1", DoneAt: &closed}
 		store.links = append(store.links, db.TaskBriefTodoRow{TodoID: id, BriefID: id})
 		store.headers[id] = db.TaskBriefHeader{Conversations: []string{"conv1"}}
 	}
 	store.headers["m0"] = db.TaskBriefHeader{Conversations: []string{"other"}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, archived)
 	mustDo(t, s.tbriefs.Load(t.Context(), parentBriefHost{s, store}))
 	result := make([]assistantwire.ParentPreview, 1)
 	mustDo(t, s.findPlanParents(t.Context(), "server", "conv1", []PlanTask{{Title: "Check parser coverage"}}, []map[string]bool{{}}, false, result))

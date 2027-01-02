@@ -125,6 +125,36 @@ func (f *fakeRecords) get(collection, key string) []byte {
 	return nil
 }
 
+// failIndexOnceRecords fails the first commit that carries a message-id index
+// op, before any op is applied. Later commits delegate normally, so the failure
+// models a transient storage error with the receipt CAS revision still valid.
+type failIndexOnceRecords struct {
+	*fakeRecords
+	mu     sync.Mutex
+	failed bool
+}
+
+func (f *failIndexOnceRecords) RecordsCommit(ctx context.Context, batch ext.RecordBatch) (wire.RecordsCommitResult, error) {
+	f.mu.Lock()
+	first := !f.failed && batchHasMessageIndex(batch)
+	if first {
+		f.failed = true
+		f.mu.Unlock()
+		return wire.RecordsCommitResult{}, errUnknownCommit
+	}
+	f.mu.Unlock()
+	return f.fakeRecords.RecordsCommit(ctx, batch)
+}
+
+func batchHasMessageIndex(batch ext.RecordBatch) bool {
+	for _, op := range batch.Ops {
+		if strings.HasPrefix(op.Key, messageIndexPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // feishuFake is an HTTP stand-in for the platform's tenant token, send/reply,
 // update and upload endpoints.
 type feishuFake struct {
@@ -141,6 +171,11 @@ type feishuFake struct {
 	imageCalls  int
 	fileCalls   int
 
+	// messageRequests counts every POST to the message endpoints, including uuid dedup hits.
+	messageRequests int
+	// sendScript is a FIFO of scripted replies consumed by message POSTs; when empty, sendMode decides.
+	sendScript []scriptedSendReply
+
 	// sendMode controls the first /messages answer.
 	sendMode string // "ok" (default), "500", "malformed", "400"
 
@@ -155,6 +190,14 @@ type feishuFake struct {
 type sendCallRecord struct {
 	path string
 	body map[string]any
+}
+
+// scriptedSendReply is one queued platform response for a message send/reply POST.
+type scriptedSendReply struct {
+	status  int
+	code    int
+	msg     string
+	headers http.Header
 }
 
 type updateCallRecord struct {
@@ -180,6 +223,7 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		_ = json.Unmarshal(body, &parsed)
 		uuid, _ := parsed["uuid"].(string)
 		f.mu.Lock()
+		f.messageRequests++
 		if uuid != "" {
 			if mid, ok := f.uuidSeen[uuid]; ok {
 				f.dedupCalls++
@@ -199,7 +243,37 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		msgType := toString(parsed["msg_type"])
 		f.order = append(f.order, "send:"+msgType)
 		failImage := f.failImageSend
+		var script *scriptedSendReply
+		if len(f.sendScript) > 0 {
+			queued := f.sendScript[0]
+			f.sendScript = f.sendScript[1:]
+			script = &queued
+		}
 		f.mu.Unlock()
+
+		if script != nil {
+			for k, vs := range script.headers {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(script.status)
+			var payload []byte
+			if script.code == 0 {
+				payload = []byte(`{"code":0,"data":{"message_id":"om_scripted_1"}}`)
+			} else {
+				payload, _ = json.Marshal(map[string]any{"code": script.code, "msg": script.msg})
+			}
+			_, _ = w.Write(payload)
+			if script.code == 0 && uuid != "" {
+				f.mu.Lock()
+				f.uuidSeen[uuid] = "om_scripted_1"
+				f.mu.Unlock()
+			}
+			return
+		}
+
 		if failImage && msgType == "image" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(400)
@@ -340,6 +414,19 @@ func (f *feishuFake) setMode(mode string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sendMode = mode
+}
+
+// queueScriptedReplies appends responses consumed in order by message POSTs.
+func (f *feishuFake) queueScriptedReplies(replies ...scriptedSendReply) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sendScript = append(f.sendScript, replies...)
+}
+
+func (f *feishuFake) messageRequestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.messageRequests
 }
 
 func toString(v any) string {

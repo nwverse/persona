@@ -148,7 +148,7 @@ func TestSupervisionRuntimeRefusalStopsRelay(t *testing.T) {
 			f.mu.Unlock()
 			tries := relayTries(f, "conv1")
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-			if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
@@ -213,7 +213,7 @@ func TestRuntimeSupervisedStockTaskGoesToOwnSupervisor(t *testing.T) {
 				waitFor(t, "the worker to link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 				task := onlyTodo(s)
 				// What an earlier release recorded: the runtime chat itself as the supervisor.
-				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 					v.Supervisor = side.SessionID
 					return true
 				}); err != nil {
@@ -265,7 +265,7 @@ func TestRuntimeQueuedSupervisionMovesToOwnSupervisor(t *testing.T) {
 	f.known[side.SessionID] = true
 	f.mu.Unlock()
 	guardRuntimeFollowUp(f, side.SessionID)
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.State = side.SessionID, todobook.ReviewPending
 		return true
 	}); err != nil {
@@ -312,7 +312,7 @@ func TestRuntimeLeaderTasksAreReviewedByBackgroundSupervisor(t *testing.T) {
 	f.mu.Unlock()
 	todo, err := s.newTodo(ctx, "Check", "", lead.SessionID, "", false)
 	requireSupervisionOK(t, err)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.digestTarget(ctx, s.settings(ctx), supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}); got != background.SessionID {
@@ -474,7 +474,7 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 	// Leader task stays with the capable leader; background supervisor does not usurp it.
 	leadTodo, err := s.newTodo(ctx, "Leader check", "", lead.SessionID, "", false)
 	requireSupervisionOK(t, err)
-	if _, _, err := s.updateSupervision(ctx, leadTodo.ID, func(v *Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, leadTodo.ID, func(v *todobook.Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.digestTarget(ctx, cfg, supervisequeue.Signal{Todo: leadTodo.ID, Kind: supervisequeue.SigReview}); got != lead.SessionID {
@@ -485,15 +485,13 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 	if _, err := s.toolTaskPlan(ctx, dshSide.SessionID, json.RawMessage(runtimePlan)); err != nil {
 		t.Fatalf("non-capable runtime side chat could not route to capable AGY background supervisor: %v", err)
 	}
-	todoByOrigin := func(origin string) (Todo, bool) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, td := range s.todos.todos {
+	todoByOrigin := func(origin string) (todobook.Todo, bool) {
+		for _, td := range todoRowsForTest(s) {
 			if td.Origin == origin {
 				return *td, true
 			}
 		}
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	waitFor(t, "the worker to link", func() bool {
 		td, ok := todoByOrigin(dshSide.SessionID)
@@ -524,7 +522,7 @@ func TestCapableRuntimeFailClosedRefusalStopsRelay(t *testing.T) {
 	f.failAssistant = &rpc.Error{Code: assistantwire.CodeSupervisionRuntime, Message: "Antigravity CLI does not support separate supervision policy directories"}
 	f.mu.Unlock()
 	tries := relayTries(f, "conv1")
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {

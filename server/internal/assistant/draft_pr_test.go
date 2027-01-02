@@ -167,28 +167,20 @@ func TestDraftPRLegacyQueuedSignalIsRetired(t *testing.T) {
 			case "ready":
 				row := todoNow(s, task.ID)
 				row.PRStatus.Draft = false
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			case "closed":
 				row := todoNow(s, task.ID)
 				row.PRStatus.State = "closed"
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			case "unlinked":
 				s.setTaskStage(t.Context(), task.ID, "review", "https://github.com/example/app/pull/13")
 			case "completed":
 				now := time.Now()
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].DoneAt = &now
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 			case "stale":
 				row := todoNow(s, task.ID)
 				row.PRStatus.CheckedAt = time.Now().Add(-triagePRStatusFreshFor - time.Second)
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = row.PRStatus
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus = row.PRStatus })
 			}
 
 			if e, ok := s.digestEntry(t.Context(), g, ""); ok {

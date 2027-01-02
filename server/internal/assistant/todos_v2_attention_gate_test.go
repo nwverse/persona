@@ -364,7 +364,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	doneAt := now.Add(-time.Minute)
 
 	seedTodo := func(id, title, prURL, partOf, dirID, reason string, done bool, ask *acceptance.Ask) {
-		td := &Todo{
+		td := &todobook.Todo{
 			ID:          id,
 			Title:       title,
 			PRURL:       prURL,
@@ -372,9 +372,9 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 			DirectionID: dirID,
 			CreatedAt:   now,
 			UpdatedAt:   now,
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				State: todobook.ReviewNeedsUser,
-				Reviews: []TaskReview{
+				Reviews: []todobook.TaskReview{
 					{At: now, Verdict: "needs_user", Reason: reason},
 				},
 			},
@@ -382,10 +382,7 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 		if done {
 			td.DoneAt = &doneAt
 		}
-		s.todos.mu.Lock()
-		s.todos.loaded = true
-		s.todos.todos[id] = td
-		s.todos.mu.Unlock()
+		putTodo(s, *td)
 		if ask != nil {
 			ask.AskedAt, ask.Reason = now, reason
 			if !s.accept.Ready(context.Background()) {
@@ -397,16 +394,12 @@ func TestTodosV2AttentionDecisionGroups(t *testing.T) {
 	seedNeedsUser := func(id, title, prURL, partOf, dirID, reason string, done bool) {
 		seedTodo(id, title, prURL, partOf, dirID, reason, done, &acceptance.Ask{
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Recommend: "Proceed",
-			Options: []DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
+			Options: []todobook.DecisionOption{{Label: "Proceed"}, {Label: "Wait"}},
 		})
 	}
 
 	// Parent goal (no pending decision itself, provides label for shared_parent group).
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos["goal_parent"] = &Todo{ID: "goal_parent", Title: "Ship v2 release", CreatedAt: now, UpdatedAt: now}
-	s.todos.todos["open_no_ask"] = &Todo{ID: "open_no_ask", Title: "Working item", CreatedAt: now, UpdatedAt: now}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"goal_parent": {ID: "goal_parent", Title: "Ship v2 release", CreatedAt: now, UpdatedAt: now}, "open_no_ask": {ID: "open_no_ask", Title: "Working item", CreatedAt: now, UpdatedAt: now}})
 
 	// Group A (shared_blocker, 3 items): even though t_blk_3 also has PartOf/PRURL, shared blocker wins.
 	sharedBlockerURL := "https://github.com/example/repo/pull/999"

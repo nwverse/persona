@@ -53,7 +53,7 @@ func (s *Service) todoDecisionRoutes() {
 			db.TodoDecisionRow
 			PhaseCompletedAt *time.Time `json:"phase_completed_at,omitempty"`
 		}
-		todo, hasTodo := s.todoNow(id)
+		todo, hasTodo := s.book().Now(id)
 		views := make([]decisionView, 0, len(list))
 		var earlierLabel string
 		for _, row := range list {
@@ -89,7 +89,7 @@ func (s *Service) todoDecisionRoutes() {
 			}
 			return st, true
 		},
-		func(id string) bool { _, ok := s.todoNow(id); return ok },
+		func(id string) bool { _, ok := s.book().Now(id); return ok },
 		s.reportConcernRoute,
 		func() string { return "dec_" + randomHex(8) },
 		decisionNow,
@@ -184,7 +184,7 @@ func (s *Service) decisionTodo(w http.ResponseWriter, r *http.Request) (todoStor
 		return nil, "", false
 	}
 	id := r.PathValue("id")
-	if _, ok := s.todoNow(id); !ok {
+	if _, ok := s.book().Now(id); !ok {
 		apierr.Write(w, http.StatusNotFound, errors.New("todo not found"))
 		return nil, "", false
 	}
@@ -307,7 +307,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", errTodosUnavailable
 	}
-	t, ok := s.todos.activeTodo([2]string{machine, session})
+	t, ok := s.book().ActiveTodo([2]string{machine, session})
 	if name == "todo_visual" {
 		return visual.AgentTool(ctx, st, t, ok, machine, session, args, now)
 	}
@@ -394,11 +394,7 @@ type agentDecisionView = assistantwire.TodoAgentDecisionView
 // decisionsChanged: the store bumped the todo's updated_at with its decisions; the kept todo follows, and the apps
 // refetch (they reload a todo's decisions when its updated_at moves).
 func (s *Service) decisionsChanged(ctx context.Context, todoID string, at time.Time) {
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[todoID]; ok && at.After(t.UpdatedAt) {
-		t.UpdatedAt = at
-	}
-	s.todos.mu.Unlock()
+	s.book().DecisionChanged(todoID, at)
 	s.todosChanged(ctx)
 }
 
@@ -424,10 +420,10 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	if history.Empty() {
 		return ""
 	}
-	todos := map[string]Todo{}
+	todos := map[string]todobook.Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			todos[id] = t
 			for _, a := range s.taskRunLinks(ctx, t.Agents) {
 				agents[[2]string{a.MachineID, a.SessionID}] = a.Title

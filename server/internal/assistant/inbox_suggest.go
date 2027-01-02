@@ -470,7 +470,7 @@ func (x *suggesting) link(ctx context.Context, follow *assistantwire.InboxFollow
 		return nil, true, errSuggestion{err.Error()}
 	}
 	if follow != nil && follow.TargetKind == assistantwire.FollowTargetTask {
-		if t, ok := x.s.todoNow(string(follow.TaskID)); !ok || t.DoneAt != nil || t.Cancelled() {
+		if t, ok := x.s.book().Now(string(follow.TaskID)); !ok || t.DoneAt != nil || t.Cancelled() {
 			return &linked, true, errSuggestion{fmt.Sprintf("follow.task_id %q became terminal before follow could be saved", follow.TaskID)}
 		}
 	}
