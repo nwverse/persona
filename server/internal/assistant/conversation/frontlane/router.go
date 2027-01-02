@@ -8,7 +8,6 @@ package frontlane
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -38,6 +37,11 @@ const (
 type answer struct {
 	Outcome string `json:"outcome"`
 	Lead    string `json:"lead"`
+	Then    struct {
+		From    string `json:"from"` // the first words of a second request
+		Outcome string `json:"outcome"`
+		Lead    string `json:"lead"`
+	} `json:"then"`
 }
 
 // Route decides about m.
@@ -67,16 +71,30 @@ func Route(ctx context.Context, m modapi.OwnerMessage) modapi.OwnerMessageRoute 
 	case err != nil:
 		return toMain(byError)
 	}
-	lead := wireids.ConversationID(strings.TrimSpace(a.Lead))
-	switch a.Outcome {
-	case modapi.OwnerMessageAnswer, modapi.OwnerMessageSteer, modapi.OwnerMessageMain:
-		return modapi.OwnerMessageRoute{Outcome: a.Outcome, By: byModel}
-	case modapi.OwnerMessageLeadTo:
-		if slices.ContainsFunc(m.Leads, func(l modapi.OwnerMessageLead) bool { return l.ID == lead }) {
-			return modapi.OwnerMessageRoute{Outcome: a.Outcome, Lead: lead, By: byModel}
+	outcome, lead, ok := exists(a.Outcome, a.Lead, m.Leads)
+	route := modapi.OwnerMessageRoute{Outcome: outcome, Lead: lead, By: byModel}
+	if from := strings.TrimSpace(a.Then.From); from != "" && ok {
+		route.Then.Outcome, route.Then.Lead, ok = exists(a.Then.Outcome, a.Then.Lead, m.Leads)
+		// Words that come twice, or not at all, or open the message say nothing about where to cut it.
+		if route.Then.At = strings.Index(m.Text, from); strings.Count(m.Text, from) != 1 || strings.TrimSpace(m.Text[:route.Then.At]) == "" {
+			ok = false
 		}
 	}
-	return toMain(byInvalid)
+	if !ok {
+		return toMain(byInvalid)
+	}
+	return route
+}
+
+// exists checks an outcome and its lead as the model wrote them. Any other outcome than a lead's has none.
+func exists(outcome, lead string, leads []modapi.OwnerMessageLead) (string, wireids.ConversationID, bool) {
+	switch lead = strings.TrimSpace(lead); outcome {
+	case modapi.OwnerMessageAnswer, modapi.OwnerMessageSteer, modapi.OwnerMessageMain:
+		return outcome, "", true
+	case modapi.OwnerMessageLeadTo:
+		return outcome, wireids.ConversationID(lead), offers(leads, lead)
+	}
+	return "", "", false
 }
 
 // named is the lead the owner addressed by name, as in "Website: move the button": the one lead whose whole name comes

@@ -140,7 +140,7 @@ features:
     cost: model
     data_when_off: keep_readonly
     stored: {field: front_lane}
-    refs: [52083, 52235, 52257, 52294, 52309]
+    refs: [52083, 52235, 52257, 52294, 52309, 52318]
   - id: front_lane_shadow
     summary: Measure who could take the owner's messages while the main conversation works, without changing where they go.
     stage: dev

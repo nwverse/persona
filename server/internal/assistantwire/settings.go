@@ -329,6 +329,9 @@ const FrontLaneTakenParam = "front_lane_taken"
 // FrontLaneTakenParam comes back.
 const FrontLaneBackParam = "front_lane_back"
 
+// FrontLaneBackPartParam is FrontLaneAnswer.Part of what FrontLaneBackParam takes back, 0 without it.
+const FrontLaneBackPartParam = "front_lane_back_part"
+
 // FrontLaneFollowsParam names the client_msg_id of the owner's message that this one was sent right after: the two are one
 // thought, and whoever has the first one gets this one too.
 const FrontLaneFollowsParam = "front_lane_follows"

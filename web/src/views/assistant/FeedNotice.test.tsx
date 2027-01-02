@@ -158,6 +158,24 @@ describe("FeedLineView notice", () => {
     expect(host.textContent).toContain("Move the button");
   });
 
+  it("keeps the words of a message's other request while one of the two goes back", async () => {
+    upsertSession({ machine_id: "m", session_id: "c1", assistant: true, status: "idle" } as Session);
+    const lead = { id: "lead-1", title: "Website", state: "waiting", waits: "busy" };
+    const part = (n: number, said: string) => item("notice", { text: "Handed on", front_lane: { client_msg_id: "m2", part: n, said, lead } });
+    await act(async () => root.render(<>
+      <FeedLineView item={part(1, "Move the button")} />
+      <FeedLineView item={part(2, "Fix the footer")} />
+    </>));
+    const buttons = () => host.querySelectorAll<HTMLButtonElement>('[data-testid="front-lane-lead"] button');
+    await vi.waitFor(() => expect(buttons()).toHaveLength(2));
+    vi.stubGlobal("fetch", vi.fn((url: string) => String(url).endsWith("/messages")
+      ? new Promise<Response>(() => {}) : Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
+    click(buttons()[0]);
+    await vi.waitFor(() => expect(host.textContent).not.toContain("Move the button"));
+    expect(host.textContent).toContain("Fix the footer");
+    expect([...buttons()].map((b) => b.disabled)).toEqual([true, false]);
+  });
+
   it("still skips a kind it does not know", () => {
     act(() => root.render(<FeedLineView item={item("something_newer", { text: "not for this client" })} />));
     expect(host.innerHTML).toBe("");

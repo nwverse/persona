@@ -15,6 +15,7 @@ func StripUntrustedParams(params map[string]any) {
 	delete(params, "origin")
 	delete(params, "sender_kind")
 	delete(params, assistantwire.FrontLaneFollowsParam) // the front lane's alone (#52083), and no part of what goes on
+	delete(params, assistantwire.FrontLaneBackPartParam)
 }
 
 // ClassifyOrigin derives the structured origin and sender_kind of a conversation item strictly from facts recorded

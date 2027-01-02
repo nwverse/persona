@@ -22,6 +22,10 @@ describe("front lane answers", () => {
     expect(frontLaneAnswer(notice(whole, "routed"))).toBeUndefined();
   });
 
+  it("knows one of two requests in a message", () => {
+    expect(frontLaneAnswer(notice({ client_msg_id: "m1", part: 1, said: "q", answer: "a" }))?.part).toBe(1);
+  });
+
   it("drops the sent message it answers, and no other", () => {
     const key = outboxKey("m", "main");
     write(key, [entry("m1"), entry("m2")]);
@@ -50,9 +54,10 @@ describe("front lane answers", () => {
       sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       return answers.shift()!;
     }));
-    const message = { client_msg_id: "m1", said: "Move the button", answer: "", lead: { id: "lead-1", title: "Website", state: "waiting" as const } };
+    const message = { client_msg_id: "m1", part: 1, said: "Move the button", answer: "", lead: { id: "lead-1", title: "Website", state: "waiting" as const } };
     const first = takeBack("m", "main", message);
     expect(await takeBack("m", "main", message)).toBe(false); // a second press
+    expect(sent[0]).toMatchObject({ front_lane_back: "m1", front_lane_back_part: 1 });
     await first;
     expect(list(key)).toMatchObject([{ state: "failed", text: "Move the button", frontLaneBack: "m1" }]);
     write(key, list(key).map((e) => ({ ...e, inDoubt: undefined })));

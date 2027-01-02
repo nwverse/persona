@@ -20,78 +20,95 @@ var testTime = time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
 // memStore is the claims as the database keeps them.
 type memStore struct {
 	mu     sync.Mutex
-	rows   map[string]db.FrontLaneClaim
-	told   map[string]string
+	rows   []db.FrontLaneClaim
 	broken error
 	stuck  error // claims are read, and not changed
 	strict bool  // a claim has to name its message, as in the database
 	lost   bool  // the claim is written, and its caller never hears so
 }
 
-func (s *memStore) FrontLaneClaim(_ context.Context, conversation, id string) (db.FrontLaneClaim, bool, error) {
+func (s *memStore) FrontLaneClaims(_ context.Context, conversation, id string) ([]db.FrontLaneClaim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.rows[conversation+"/"+id]
-	c.ToldBy = s.told[id]
-	return c, ok, s.broken
+	return s.of(conversation, id), s.broken
 }
 
-func (s *memStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.FrontLaneClaim, error) {
+func (s *memStore) of(conversation, id string) (out []db.FrontLaneClaim) {
+	for _, c := range s.rows {
+		if c.Conversation == conversation && c.ClientMsgID == id {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// one is the first claim on a message to the main conversation.
+func (s *memStore) one(id string) db.FrontLaneClaim {
+	parts, _ := s.FrontLaneClaims(context.Background(), "main", id)
+	if len(parts) == 0 {
+		return db.FrontLaneClaim{}
+	}
+	return parts[0]
+}
+
+func (s *memStore) ClaimFrontLane(ctx context.Context, parts ...db.FrontLaneClaim) ([]db.FrontLaneClaim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := errors.Join(s.broken, ctx.Err()); err != nil {
-		return db.FrontLaneClaim{}, err
+		return nil, err
 	}
-	if s.strict && (c.Conversation == "" || c.ClientMsgID == "" || c.At.IsZero()) {
-		return db.FrontLaneClaim{}, errors.New("no message")
+	for i, c := range parts {
+		if c.Part != i || s.strict && (c.Conversation == "" || c.ClientMsgID == "" || c.At.IsZero()) {
+			return nil, errors.New("no message")
+		}
 	}
-	key := c.Conversation + "/" + c.ClientMsgID
-	if old, ok := s.rows[key]; ok {
-		return old, nil
+	if stands := s.of(parts[0].Conversation, parts[0].ClientMsgID); len(stands) > 0 {
+		return stands, nil
 	}
-	s.rows[key] = c
+	s.rows = append(s.rows, parts...)
 	if s.lost {
 		s.lost = false
-		return db.FrontLaneClaim{}, errors.New("connection lost")
+		return nil, errors.New("connection lost")
 	}
-	return c, nil
+	return parts, nil
 }
 
-func (s *memStore) ReturnFrontLane(_ context.Context, conversation, id, by string) (bool, error) {
+func (s *memStore) ReturnFrontLane(_ context.Context, conversation, id string, part int, by string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := errors.Join(s.broken, s.stuck); err != nil {
 		return false, err
 	}
-	c, ok := s.rows[conversation+"/"+id]
-	if !ok || c.Claim != db.FrontLaneLead && (c.Claim != db.FrontLaneMain || s.told[id] != "" && s.told[id] != by) {
-		return false, nil
+	for i := range s.rows {
+		c := &s.rows[i]
+		if c.Conversation == conversation && c.ClientMsgID == id && c.Part == part &&
+			(c.Claim == db.FrontLaneLead || c.Claim == db.FrontLaneMain && c.Said == "" && (c.ToldBy == "" || c.ToldBy == by)) {
+			c.Claim, c.Lead, c.Said, c.ToldBy = db.FrontLaneMain, "", "", by
+			return true, nil
+		}
 	}
-	c.Claim, c.Lead, c.Said, s.told[id] = db.FrontLaneMain, "", "", by
-	s.rows[conversation+"/"+id] = c
-	return true, nil
+	return false, nil
 }
 
 func (s *memStore) FrontLaneTaken(_ context.Context, conversation string, since time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.rows {
-		if c.Conversation == conversation && (c.Claim == db.FrontLaneFront || c.Claim == db.FrontLaneLead) && !c.At.Before(since) {
+		if c.Conversation == conversation && !conversations(c) && !c.At.Before(since) {
 			out = append(out, c)
 		}
 	}
-	slices.SortFunc(out, func(a, b db.FrontLaneClaim) int { return a.At.Compare(b.At) })
+	slices.SortStableFunc(out, func(a, b db.FrontLaneClaim) int { return a.At.Compare(b.At) })
 	return out, nil
 }
 
 func (s *memStore) TellFrontLane(_ context.Context, conversation, by string) (out []db.FrontLaneClaim, _ error) {
-	rows, _ := s.FrontLaneTaken(context.Background(), conversation, time.Time{}, 0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, c := range rows {
-		if t := s.told[c.ClientMsgID]; t == "" || t == by {
-			s.told[c.ClientMsgID] = by
-			out = append(out, c)
+	for i := range s.rows {
+		if c := &s.rows[i]; c.Conversation == conversation && !conversations(*c) && (c.ToldBy == "" || c.ToldBy == by) {
+			c.ToldBy = by
+			out = append(out, *c)
 		}
 	}
 	return out, nil
@@ -100,9 +117,9 @@ func (s *memStore) TellFrontLane(_ context.Context, conversation, by string) (ou
 func (s *memStore) FrontLaneNotTold(_ context.Context, _, by string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, t := range s.told {
-		if t == by {
-			delete(s.told, id)
+	for i := range s.rows {
+		if s.rows[i].ToldBy == by {
+			s.rows[i].ToldBy = ""
 		}
 	}
 	return nil
@@ -115,6 +132,7 @@ type module struct {
 	answer  string
 	writing time.Duration
 	asked   int
+	then    modapi.OwnerMessageThen
 	seen    []modapi.OwnerMessage // what it was asked to answer
 	routed  []modapi.OwnerMessage
 	mu      sync.Mutex
@@ -127,7 +145,7 @@ func (m *module) RouteOwnerMessage(ctx context.Context, msg modapi.OwnerMessage)
 	m.mu.Unlock()
 	select {
 	case <-time.After(m.routing):
-		route := modapi.OwnerMessageRoute{Outcome: m.outcome, By: "model"}
+		route := modapi.OwnerMessageRoute{Outcome: m.outcome, By: "model", Then: m.then}
 		if route.Outcome == modapi.OwnerMessageLeadTo {
 			route.Lead = "lead-1"
 		}
@@ -181,7 +199,7 @@ func newWorld(st *memStore, m *module, shown map[string]assistantwire.FrontLaneA
 }
 
 func newStore() *memStore {
-	return &memStore{rows: map[string]db.FrontLaneClaim{}, told: map[string]string{}}
+	return &memStore{}
 }
 
 func message(id, text string) assistantwire.SendParams {

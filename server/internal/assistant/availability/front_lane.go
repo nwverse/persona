@@ -36,7 +36,7 @@ func (c *Component) ShadowFrontLane(r assistantwire.SessionRef, id string, decid
 		defer cancel()
 		start := time.Now()
 		route := decide(ctx)
-		c.frontLaneEvent(r, FrontLaneShadowEvent, state, route.Outcome, route.By, time.Since(start))
+		c.frontLaneEvent(r, FrontLaneShadowEvent, state, route.Counted(), route.By, time.Since(start))
 	}()
 }
 
@@ -77,7 +77,7 @@ func (b *waitBook) firstShadow(id string, now time.Time) bool {
 type frontLaneCounts struct {
 	// RecordedSince: the first decision counted.
 	RecordedSince time.Time `json:"recorded_since"`
-	// Outcomes: by what the conversation was doing, then answer, route, steer or main.
+	// Outcomes: by what the conversation was doing, then answer, route, steer, main or split.
 	Outcomes map[string]map[string]int `json:"outcomes"`
 	// By: what decided (a lead's name, the model, or why it fell back to the main conversation).
 	By map[string]int `json:"by"`

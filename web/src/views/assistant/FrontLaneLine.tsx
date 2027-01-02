@@ -32,7 +32,7 @@ export function FrontLaneLine({ conversation, ...message }: FrontLaneAnswer & { 
   const machineOf = (sid: string) => Object.entries(sessions).find(([, rows]) => rows.some((r) => r.session_id === sid))?.[0] ?? assistant?.machine_id;
   const mid = machineOf(conversation), leadMid = lead && machineOf(lead.id);
   // Its own bubble has the words from the press on, also while it failed and waits for Retry: here they would show twice.
-  const going = useStore((s) => Boolean(lead && mid && goingBack(s.outbox[outboxKey(mid, conversation)], message.client_msg_id)));
+  const going = useStore((s) => Boolean(lead && mid && goingBack(s.outbox[outboxKey(mid, conversation)], message)));
   const status = lead && leadStatus(lead), route = lead && leadMid && conversationRoute(leadMid, lead.id, sessions, assistant);
   if (lead?.state === "returned") { // the message itself is further down, as the main chat got it
     return <p data-testid="front-lane-lead" className="text-label text-ink-3">{t("assistant-tasks.front_lane_returned", { lead: lead.title })}</p>;

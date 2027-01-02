@@ -68,9 +68,12 @@ type FeedNoticeBody struct {
 // handed to.
 type FrontLaneAnswer struct {
 	ClientMsgID wireids.ClientMsgID `json:"client_msg_id"`
-	Said        string              `json:"said"`
-	Answer      string              `json:"answer,omitempty"`
-	Lead        *FrontLaneLead      `json:"lead,omitempty"`
+	// Part is set when the message held two requests and something else has the first: Said is then one of them. The
+	// message itself is still on its way or in the transcript, with the rest of it, when nothing has part 0.
+	Part   int            `json:"part,omitempty"`
+	Said   string         `json:"said"`
+	Answer string         `json:"answer,omitempty"`
+	Lead   *FrontLaneLead `json:"lead,omitempty"`
 }
 
 // FrontLaneLead is the direction lead that an owner's message was handed to, and how that stands as the item is read.
