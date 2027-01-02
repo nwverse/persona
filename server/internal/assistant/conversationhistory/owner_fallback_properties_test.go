@@ -18,6 +18,8 @@ type propClaimStore struct {
 	rows map[[2]string][]db.AssistantShareReceipt
 }
 
+var _ OwnerReceiptClaimStore = (*propClaimStore)(nil)
+
 func (s *propClaimStore) ClaimOwnerReceiptItemID(_ context.Context, m, sid, cid, itemID string) (bool, error) {
 	for _, rows := range s.rows {
 		for i := range rows {
@@ -29,6 +31,41 @@ func (s *propClaimStore) ClaimOwnerReceiptItemID(_ context.Context, m, sid, cid,
 				return false, nil
 			}
 			r.ItemID = itemID
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *propClaimStore) MirrorReceiptItemID(_ context.Context, _, _, cid, itemID, physM, physS string) error {
+	// The property graph uses unprefixed items, so the segment branch is not exercised here; keep the seam real.
+	for _, rows := range s.rows {
+		for i := range rows {
+			r := &rows[i]
+			if r.ClientMsgID == cid {
+				if r.ItemID == "" {
+					r.ItemID = itemID
+				}
+				s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], *r)
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (s *propClaimStore) ClaimSegmentReceiptItemID(_ context.Context, _, _, cid, itemID, physM, physS string) (bool, error) {
+	for _, rows := range s.rows {
+		for i := range rows {
+			r := &rows[i]
+			if r.ClientMsgID != cid {
+				continue
+			}
+			if r.ItemID != "" {
+				return false, nil
+			}
+			r.ItemID = itemID
+			s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], *r)
 			return true, nil
 		}
 	}

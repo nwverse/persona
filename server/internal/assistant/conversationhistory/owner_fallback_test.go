@@ -845,6 +845,30 @@ func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, 
 	return nil
 }
 
+func (s *claimReceiptStore) ClaimSegmentReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rows := range s.rows {
+		for i := range rows {
+			r := &rows[i]
+			if r.MachineID != rootMachine || r.SessionID != rootSession || r.ClientMsgID != clientMsgID {
+				continue
+			}
+			if r.ItemID != "" {
+				return false, nil
+			}
+			// Segment claims bind the mirror pair only; the root row stays unnumbered.
+			s.mirrors = append(s.mirrors, mirrorReceiptCall{
+				rootMachine: rootMachine, rootSession: rootSession,
+				physMachine: physMachine, physSession: physSession,
+				clientMsgID: clientMsgID, itemID: itemID,
+			})
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *claimReceiptStore) snapshotMirrors() []mirrorReceiptCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1323,8 +1347,8 @@ func TestReadMessagesFallbackClaimMirrorsRootReceiptToPhysicalSegment(t *testing
 	if _, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.claims) != 1 || store.claims[0] != "line-post" {
-		t.Fatalf("claims = %v, want one line-post binding", store.claims)
+	if len(store.claims) != 0 {
+		t.Fatalf("seg2 claim must not bind the root row item_id: %v", store.claims)
 	}
 	mirrors := store.snapshotMirrors()
 	if len(mirrors) != 1 {

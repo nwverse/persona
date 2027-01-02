@@ -10,10 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// TestLoadAssistantSegmentsFromDBScopesRootAndMirroredReceiptKeys verifies the share loader keeps the logical-root
-// receipt under the root physical pair and the write-once mirror under a later segment's physical pair, so the
-// projection can verify both segments without a blind root-key fallback.
-func TestLoadAssistantSegmentsFromDBScopesRootAndMirroredReceiptKeys(t *testing.T) {
+// TestLoadAssistantSegmentsFromDBScopesSegmentMirrorKeys verifies a later-segment echo/fallback binds only the
+// physical segment mirror row: the root row keeps no bare item_id, so the root-scoped share key cannot match seg1
+// items that reuse the same line number. The mirror is write-once and the loader still filters pre-clear segments.
+func TestLoadAssistantSegmentsFromDBScopesSegmentMirrorKeys(t *testing.T) {
 	store := openAssistantShareTestDB(t)
 	ctx := t.Context()
 	const rootMachine, rootSession, physSession = "m1", "root", "phys-2"
@@ -26,17 +26,18 @@ func TestLoadAssistantSegmentsFromDBScopesRootAndMirroredReceiptKeys(t *testing.
 		t.Fatal(err)
 	}
 	exec := db.NewExecutor(store)
-	affected, err := sharedelegation.BackfillReceiptItemID(ctx, exec, rootMachine, rootSession, clientMsgID, "line-42")
-	if err != nil || affected != 1 {
-		t.Fatalf("backfill affected=%d err=%v, want 1", affected, err)
+	// A seg2 echo mirrors directly without updating the logical-root row's item_id.
+	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
+		rootMachine, rootSession, clientMsgID, "line-42", rootMachine, physSession); err != nil {
+		t.Fatal(err)
 	}
 	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
 		rootMachine, rootSession, clientMsgID, "line-42", rootMachine, physSession); err != nil {
 		t.Fatal(err)
 	}
-	// A second mirror is write-once and must not error or duplicate.
+	// The reserved first-turn key must not create a segment mirror.
 	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
-		rootMachine, rootSession, clientMsgID, "line-42", rootMachine, physSession); err != nil {
+		rootMachine, rootSession, assistantshare.FirstTurnReceiptKey, "line-1", rootMachine, physSession); err != nil {
 		t.Fatal(err)
 	}
 
@@ -56,10 +57,23 @@ func TestLoadAssistantSegmentsFromDBScopesRootAndMirroredReceiptKeys(t *testing.
 	}
 	rootKey := assistantshare.ScopedReceiptItemKey(rootMachine, rootSession, "line-42")
 	physKey := assistantshare.ScopedReceiptItemKey(rootMachine, physSession, "line-42")
-	if receipts[rootKey] != "Root phrase" {
-		t.Fatalf("root-scoped receipt key missing: %+v", receipts)
+	if _, exists := receipts[rootKey]; exists {
+		t.Fatalf("seg2 stem must not pollute the root/seg1 receipt key: %+v", receipts)
 	}
 	if receipts[physKey] != "Root phrase" {
 		t.Fatalf("physical-segment mirror key missing: %+v", receipts)
+	}
+
+	// A clear floor at ordinal 2 drops seg1 from the loaded segments; the seg2 mirror remains reachable.
+	lc.ClearFloorOrdinal = 2
+	cleared, clearedReceipts, err := LoadAssistantSegmentsFromDB(ctx, store, rootMachine, rootSession, lc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleared) != 1 || cleared[0].ordinal != 2 {
+		t.Fatalf("post-clear segments = %+v, want only ordinal 2", cleared)
+	}
+	if clearedReceipts[physKey] != "Root phrase" {
+		t.Fatalf("seg2 mirror must survive the clear floor: %+v", clearedReceipts)
 	}
 }

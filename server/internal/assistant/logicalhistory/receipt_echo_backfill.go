@@ -82,21 +82,30 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 		ctx, cancel := context.WithTimeout(runCtx, 3*time.Second)
 		defer cancel()
 		pairs, lc := s.receiptBackfillTargets(ctx, store, machine, p.SessionID)
+		physM, physS := machine, p.SessionID
+		mirrorToSegment := false
+		if lc != nil {
+			physM, physS = echoPhysicalPair(lc, machine, p.SessionID)
+			mirrorToSegment = physM != lc.MachineID || physS != lc.SessionID
+		}
 		for _, pair := range pairs {
+			// For a later-segment echo the root receipt must not receive the seg2 bare stem: the share loader keys
+			// the root row to seg1, where the same line number could match a private seg1 turn. Bind the physical
+			// segment mirror below instead; the root row stays item_id-free.
+			if mirrorToSegment && pair.machine == lc.MachineID && pair.session == lc.SessionID {
+				continue
+			}
 			if err := backfiller.BackfillReceiptItemID(ctx, pair.machine, pair.session, p.ClientMsgID, p.Line); err != nil {
 				s.host.Logf("owner receipt item backfill failed for %s/%s: %v", pair.machine, pair.session, err)
 			}
 		}
-		// App/channel sends are recorded under the logical root and the item-id update above binds that root row.
-		// When this echo belongs to a different physical segment pair, mirror the bound receipt there so the share
-		// projection's per-segment receipt load can verify the item. Best-effort; the read-side matcher still works.
-		if lc != nil {
-			physM, physS := echoPhysicalPair(lc, machine, p.SessionID)
-			if physM != lc.MachineID || physS != lc.SessionID {
-				if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, physM, physS); err != nil {
-					s.host.Logf("owner receipt segment mirror failed for %s/%s -> %s/%s: %v",
-						lc.MachineID, lc.SessionID, physM, physS, err)
-				}
+		// App/channel sends are recorded under the logical root. When this echo belongs to a different physical
+		// segment pair, copy the receipt onto that pair with the verified line stem so the share projection's
+		// per-segment receipt load can verify the item. Best-effort; the read-side matcher still works.
+		if mirrorToSegment {
+			if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, physM, physS); err != nil {
+				s.host.Logf("owner receipt segment mirror failed for %s/%s -> %s/%s: %v",
+					lc.MachineID, lc.SessionID, physM, physS, err)
 			}
 		}
 	}()

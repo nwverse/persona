@@ -234,22 +234,23 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 			ob.claim = ""
 			continue
 		}
-		won, err := cs.ClaimOwnerReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID)
-		if err != nil || !won {
-			ob.claim = ""
-			continue
-		}
-		// The claim binds the logical-root row. For an item projected from a later physical segment, mirror the
-		// bound receipt onto that segment pair so the share export's per-segment receipt load reaches it. The mirror
-		// is best-effort: the root binding itself already serves read-side verification.
+		// A later-segment item must bind the physical segment mirror, not the logical-root row's bare stem: the
+		// share loader keys the root row to seg1, where the same line number could match a private seg1 turn.
 		physM, physS := row.machineID, row.sessionID
 		if segID, _, ok := proto.ParseSegmentItemID(ob.it.ID); ok {
 			if pair, ok := b.receipts.segmentPairs[segID]; ok {
 				physM, physS = pair[0], pair[1]
 			}
 		}
+		var won bool
+		var err error
 		if physM != row.machineID || physS != row.sessionID {
-			_ = cs.MirrorReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID, physM, physS)
+			won, err = cs.ClaimSegmentReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID, physM, physS)
+		} else {
+			won, err = cs.ClaimOwnerReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID)
+		}
+		if err != nil || !won {
+			ob.claim = ""
 		}
 	}
 }

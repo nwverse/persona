@@ -515,6 +515,47 @@ func TestCanonicalItemStem(t *testing.T) {
 	}
 }
 
+// TestScopedReceiptItemKeyFailsClosedOnEmptyStem ensures malformed ids such as "#0" cannot share one empty key.
+func TestScopedReceiptItemKeyFailsClosedOnEmptyStem(t *testing.T) {
+	cases := [][3]string{
+		{"m1", "phys-1", ""},
+		{"m1", "phys-1", "#0"},
+		{"m1", "phys-1", "segment:seg-2:#0"},
+		{"", "phys-1", "line-1"},
+		{"m1", "", "line-1"},
+	}
+	for _, c := range cases {
+		if got := assistantshare.ScopedReceiptItemKey(c[0], c[1], c[2]); got != "" {
+			t.Fatalf("ScopedReceiptItemKey(%q,%q,%q) = %q, want empty", c[0], c[1], c[2], got)
+		}
+	}
+	if got := assistantshare.ScopedReceiptItemKey("m1", "phys-1", "line-1#0"); got == "" {
+		t.Fatal("valid stem key must be non-empty")
+	}
+}
+
+// TestProjectNULClientMsgIDCannotCrossIntoItemKeyNamespace proves a ledger client_msg_id containing NUL bytes cannot
+// match a ScopedReceiptItemKey entry in the shared flat map.
+func TestProjectNULClientMsgIDCannotCrossIntoItemKeyNamespace(t *testing.T) {
+	collidingID := "item\x00m1\x00phys-1\x00line-1"
+	res := assistantshare.Project(
+		assistantshare.NewConversationInput("m1", "conv-nul-id").
+			WithOrigin("user").
+			WithLogicalState(1, 0, false, false, true).
+			WithReceipts(map[string]string{collidingID: "Receipt text"}).
+			WithSegments(baseSegment(
+				ledgerItem("u1", 1, 0, true, proto.Item{
+					Role: "user", Kind: proto.KindText, ClientMsgID: collidingID, Text: "Private typed text",
+				}),
+				ledgerItem("a1", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Reply"}),
+			)),
+		nil,
+	)
+	if len(res.Messages()) != 2 || res.Messages()[0].Message.Text != "Private typed text" {
+		t.Fatalf("NUL client id must not resolve the item-key receipt: %+v", res.Messages())
+	}
+}
+
 func TestProjectFirstTurnReceiptAndTruncatedContext(t *testing.T) {
 	// First turn launched without a client_msg_id whose wrapped ledger row exceeded 64 KB
 	// (complete=false) must still publish the recorded owner-typed text and disclose hidden context.

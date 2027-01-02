@@ -23,11 +23,12 @@ type echoReceiptCall struct {
 type echoBackfillStore struct {
 	*platformtest.MemStore
 	ports.LogicalConversationStore
-	mu      sync.Mutex
-	calls   []echoReceiptCall
-	mirrors []echoMirrorCall
-	ch      chan echoReceiptCall
-	lc      *db.LogicalConversation
+	mu       sync.Mutex
+	calls    []echoReceiptCall
+	mirrors  []echoMirrorCall
+	mirrorCh chan echoMirrorCall
+	ch       chan echoReceiptCall
+	lc       *db.LogicalConversation
 }
 
 // LogicalConversation implements the store seam after the Host narrowing: Component.physicalLogicalConversation
@@ -57,13 +58,17 @@ type echoMirrorCall struct {
 }
 
 func (s *echoBackfillStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.mirrors = append(s.mirrors, echoMirrorCall{
+	call := echoMirrorCall{
 		rootMachine: rootMachine, rootSession: rootSession,
 		physMachine: physMachine, physSession: physSession,
 		clientMsgID: clientMsgID, itemID: itemID,
-	})
+	}
+	s.mu.Lock()
+	s.mirrors = append(s.mirrors, call)
+	s.mu.Unlock()
+	if s.mirrorCh != nil {
+		s.mirrorCh <- call
+	}
 	return nil
 }
 
@@ -156,7 +161,9 @@ func TestSessionEchoBackfillsReceiptItemIDForAliases(t *testing.T) {
 // share projection's per-segment receipt load can reach it.
 func TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment(t *testing.T) {
 	ch := make(chan echoReceiptCall, 8)
+	mirrorCh := make(chan echoMirrorCall, 8)
 	c, store := newEchoSetup(t, nil, nil, ch)
+	store.mirrorCh = mirrorCh
 	store.lc = &db.LogicalConversation{
 		MachineID: "mac", SessionID: "root",
 		Segments: []logwire.Segment{
@@ -168,37 +175,25 @@ func TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment(t *testing.T) {
 	c.NodeEvent("mac", "session.echo",
 		json.RawMessage(`{"session_id":"phys-2","client_msg_id":"app-uuid-1","line":"line-42"}`))
 
-	calls := waitEchoCalls(t, ch, 2)
-	gotRoot := false
+	calls := waitEchoCalls(t, ch, 1)
 	for _, call := range calls {
-		if call.session == "root" && call.itemID == "line-42" {
-			gotRoot = true
+		if call.machine == "mac" && call.session == "root" {
+			t.Fatalf("seg2 echo must not bind the root row item_id: %+v", calls)
 		}
-	}
-	if !gotRoot {
-		t.Fatalf("root backfill call missing: %+v", calls)
 	}
 
-	deadline := time.After(5 * time.Second)
-	var mirrors []echoMirrorCall
-	for {
-		mirrors = store.snapshotMirrors()
-		if len(mirrors) == 1 {
-			break
+	select {
+	case mirror := <-mirrorCh:
+		want := echoMirrorCall{
+			rootMachine: "mac", rootSession: "root",
+			physMachine: "mac", physSession: "phys-2",
+			clientMsgID: "app-uuid-1", itemID: "line-42",
 		}
-		select {
-		case <-deadline:
-			t.Fatalf("mirror calls = %+v, want one root->phys-2 mirror", mirrors)
-		case <-time.After(10 * time.Millisecond):
+		if mirror != want {
+			t.Fatalf("mirror = %+v, want %+v", mirror, want)
 		}
-	}
-	want := echoMirrorCall{
-		rootMachine: "mac", rootSession: "root",
-		physMachine: "mac", physSession: "phys-2",
-		clientMsgID: "app-uuid-1", itemID: "line-42",
-	}
-	if mirrors[0] != want {
-		t.Fatalf("mirror = %+v, want %+v", mirrors[0], want)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no segment mirror received; mirrors=%+v", store.snapshotMirrors())
 	}
 }
 
