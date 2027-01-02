@@ -2,7 +2,9 @@
 
 python3 -B scripts/test/test_sim_boot.py
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -24,6 +26,10 @@ SCRIPT = ROOT / "scripts" / "app" / "sim-boot.sh"
 PHONE = "11111111-1111-1111-1111-111111111111"
 WATCH = "22222222-2222-2222-2222-222222222222"
 NEW = "33333333-3333-3333-3333-333333333333"
+# Give fake diagnostic subprocesses a generous window under parallel CI CPU contention
+# without wasting half the budget sleeping before diagnostics start.
+DIAGNOSTIC_TIMEOUT_ENV = {"SIM_BOOT_TIMEOUT": "8", "SIM_BOOT_DIAGNOSTIC_WINDOW": "7.8"}
+DIAGNOSTIC_COMPLETE_ENV = {"SIM_BOOT_TIMEOUT": "15", "SIM_BOOT_DIAGNOSTIC_WINDOW": "14.8"}
 
 # The fakes read their world from $FAKE/state.json and append every call to $FAKE/calls.
 FAKE_XCRUN = fake_exe.PYTHON + textwrap.dedent('''\
@@ -36,6 +42,10 @@ FAKE_XCRUN = fake_exe.PYTHON + textwrap.dedent('''\
     a = a[1:]
     def save(): json.dump(st, open(d + "/state.json", "w"))
     def dev(u): return next(x for r in st["devices"].values() for x in r if x["udid"] == u)
+    def write_pid(name, pid):
+        tmp = d + "/" + name + ".tmp"
+        with open(tmp, "w") as f: f.write(str(pid))
+        os.replace(tmp, d + "/" + name)
     if a[:2] == ["list", "devices"]:
         print(json.dumps({"devices": st["devices"]}))
         if st.get("free_slot_after_booted_list"):
@@ -58,18 +68,16 @@ FAKE_XCRUN = fake_exe.PYTHON + textwrap.dedent('''\
         if st.get("boot_rc"): sys.exit(st["boot_rc"])
         dev(a[1])["state"] = "Booted"; save()
     elif a[0] == "spawn":
-        with open(d + "/launchctl.pid", "w") as f: f.write(str(os.getpid()))
+        write_pid("launchctl.pid", os.getpid())
         assert a == ["spawn", st["diagnostic_udid"], "launchctl", "list"], a
         if st.get("diagnostic_hang"):
             signal.pause()
         print("owned launchd service status", flush=True)
         sys.exit(st.get("diagnostic_rc", 0))
     elif a[0] == "bootstatus":
-        tmp = d + "/bootstatus.pid.tmp"
-        with open(tmp, "w") as f: f.write(str(os.getpid()))
-        os.replace(tmp, d + "/bootstatus.pid")
         if st.get("complete_during_diagnostics"):
             signal.signal(signal.SIGUSR1, lambda *_: sys.exit(st.get("bootstatus_rc", 0)))
+        write_pid("bootstatus.pid", os.getpid())
         if st.get("bootstatus_hang"):
             signal.pause()
         print(st.get("boot_progress", "Boot phase: waiting for SpringBoard"))
@@ -84,6 +92,10 @@ FAKE_SIMSLIM = fake_exe.PYTHON + textwrap.dedent('''\
     a = sys.argv[1:]
     def save(): json.dump(st, open(d + "/state.json", "w"))
     def dev(u): return next(x for r in st["devices"].values() for x in r if x["udid"] == u)
+    def write_pid(name, pid):
+        tmp = d + "/" + name + ".tmp"
+        with open(tmp, "w") as f: f.write(str(pid))
+        os.replace(tmp, d + "/" + name)
     slim = st.setdefault("slim", {})
     if a[0] == "list": print(json.dumps([{"udid": x["udid"], "managedDisabled": 150 if x["udid"] in slim else 0} for r in st["devices"].values() for x in r]))
     elif a[0] == "verify": sys.exit(0 if slim.get(a[1]) == a[3] else 1)
@@ -98,11 +110,16 @@ FAKE_SAMPLE = fake_exe.PYTHON + textwrap.dedent('''\
     import json, os, signal, sys, time
     d = os.environ["FAKE"]; st = json.load(open(d + "/state.json"))
     open(d + "/calls", "a").write("sample " + " ".join(sys.argv[1:]) + "\\n")
-    with open(d + "/sample.pid", "w") as f: f.write(str(os.getpid()))
-    deadline = time.monotonic() + 2
+    def write_pid(name, pid):
+        tmp = d + "/" + name + ".tmp"
+        with open(tmp, "w") as f: f.write(str(pid))
+        os.replace(tmp, d + "/" + name)
+    write_pid("sample.pid", os.getpid())
+    deadline = time.monotonic() + 10
     while not os.path.exists(d + "/bootstatus.pid") and time.monotonic() < deadline:
         time.sleep(0.02)
-    pid = int(open(d + "/bootstatus.pid").read())
+    with open(d + "/bootstatus.pid") as f:
+        pid = int(f.read())
     assert sys.argv[1:] == [str(pid), "2", "-file", "/dev/stderr"], sys.argv
     os.kill(pid, 0)  # The sample must target the still-live bootstatus child.
     print("live bootstatus stack", flush=True)
@@ -111,7 +128,7 @@ FAKE_SAMPLE = fake_exe.PYTHON + textwrap.dedent('''\
         if child == 0:
             signal.pause()
             sys.exit(0)
-        open(d + "/sample-child.pid", "w").write(str(child))
+        write_pid("sample-child.pid", child)
     if st.get("diagnostic_hang"):
         signal.pause()
     if st.get("complete_during_diagnostics"):
@@ -449,7 +466,7 @@ class SimBootTests(unittest.TestCase):
     def test_pending_boot_collects_live_scoped_diagnostics_but_still_times_out(self):
         self.state.update(bootstatus_hang=True, diagnostic_udid=PHONE)
         self.save()
-        r, calls = self.run_boot("--profile", "stock", "mine", env={"SIM_BOOT_TIMEOUT": "6"}, timeout=60)
+        r, calls = self.run_boot("--profile", "stock", "mine", env=DIAGNOSTIC_TIMEOUT_ENV, timeout=60)
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertIn("live bootstatus stack", r.stderr)
@@ -472,7 +489,7 @@ class SimBootTests(unittest.TestCase):
                 self.state.update(settings)
                 self.state["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-0"][0]["state"] = "Shutdown"
                 self.save()
-                r, _ = self.run_boot("--profile", "stock", "mine", env={"SIM_BOOT_TIMEOUT": "6"}, timeout=60)
+                r, _ = self.run_boot("--profile", "stock", "mine", env=DIAGNOSTIC_TIMEOUT_ENV, timeout=60)
                 self.assertEqual(r.returncode, 124, r.stderr)
                 self.assertEqual(r.stdout, "")
                 self.assertIn("collecting live diagnostics", r.stderr)
@@ -490,7 +507,7 @@ class SimBootTests(unittest.TestCase):
         self.save()
         try:
             # Without group cleanup communicate() hangs on the child's stderr pipe.
-            r, _ = self.run_boot("--profile", "stock", "mine", env={"SIM_BOOT_TIMEOUT": "6"}, timeout=60)
+            r, _ = self.run_boot("--profile", "stock", "mine", env=DIAGNOSTIC_TIMEOUT_ENV, timeout=60)
             self.assertEqual(r.returncode, 124, r.stderr)
             self.assertEqual(r.stdout, "")
             self.assertTrue((self.dir / "sample-child.pid").exists())
@@ -507,7 +524,7 @@ class SimBootTests(unittest.TestCase):
         (self.bin / "sample").write_text("invalid executable without a shebang\n")
         self.state.update(bootstatus_hang=True, diagnostic_udid=PHONE)
         self.save()
-        r, _ = self.run_boot("--profile", "stock", "mine", env={"SIM_BOOT_TIMEOUT": "6"}, timeout=60)
+        r, _ = self.run_boot("--profile", "stock", "mine", env=DIAGNOSTIC_TIMEOUT_ENV, timeout=60)
         self.assertEqual(r.returncode, 124, r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertIn("could not start diagnostic", r.stderr)
@@ -520,7 +537,7 @@ class SimBootTests(unittest.TestCase):
                                   complete_during_diagnostics=True, bootstatus_rc=code)
                 self.state["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-0"][0]["state"] = "Shutdown"
                 self.save()
-                r, _ = self.run_boot("--profile", "stock", "mine", env={"SIM_BOOT_TIMEOUT": "6"}, timeout=60)
+                r, _ = self.run_boot("--profile", "stock", "mine", env=DIAGNOSTIC_COMPLETE_ENV, timeout=60)
                 self.assertEqual(r.returncode, code, r.stderr)
                 self.assertEqual(r.stdout.strip(), PHONE if code == 0 else "")
                 self.assertIn("live bootstatus stack", r.stderr)
@@ -564,6 +581,47 @@ class SimBootTests(unittest.TestCase):
         self.assertEqual(stop.call_args_list, [mock.call(diagnostic), mock.call(diagnostic)])
         # Three seconds starting diagnostics leaves seven of the original 900.
         self.assertEqual(boot.wait.call_args_list, [mock.call(timeout=890), mock.call(timeout=7)])
+
+    def test_custom_diagnostic_window_clamps_to_timeout_and_preserves_deadline(self):
+        spec = importlib.util.spec_from_file_location("sim_boot_wait", SCRIPT.with_name("sim_boot_wait.py"))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        for window, clock, expected_waits in (
+            (7.5, [100.0, 100.0, 101.0], [0.5, 7.0]),
+            (20.0, [100.0, 100.0, 100.5], [0, 7.5]),
+        ):
+            with self.subTest(window=window):
+                boot = mock.Mock(pid=123, **{"wait.side_effect": [subprocess.TimeoutExpired("bootstatus", expected_waits[0]),
+                                                                  subprocess.TimeoutExpired("bootstatus", expected_waits[1])],
+                                            "poll.return_value": None})
+                diagnostic = mock.Mock(**{"poll.return_value": 0})
+                with mock.patch.object(helper.time, "monotonic", side_effect=clock), \
+                        mock.patch.object(helper.subprocess, "Popen", side_effect=[boot, diagnostic, diagnostic]), \
+                        mock.patch.object(helper, "log"), mock.patch.object(helper, "stop") as stop:
+                    self.assertEqual(helper.wait_booted(PHONE, 8.0, diagnostic_window=window), 124)
+                self.assertEqual(boot.wait.call_args_list,
+                                 [mock.call(timeout=expected_waits[0]), mock.call(timeout=expected_waits[1])])
+                self.assertEqual(stop.call_args_list,
+                                 [mock.call(diagnostic), mock.call(diagnostic), mock.call(boot, helper.TERMINATE_GRACE)])
+
+    def test_sim_boot_wait_cli_validates_diagnostic_window(self):
+        spec = importlib.util.spec_from_file_location("sim_boot_wait", SCRIPT.with_name("sim_boot_wait.py"))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        default_args = helper.parse_args(["--udid", PHONE])
+        self.assertEqual(default_args.timeout, 900)
+        self.assertIsNone(default_args.diagnostic_window)
+        custom_args = helper.parse_args(["--udid", PHONE, "--timeout", "8", "--diagnostic-window=7.8"])
+        self.assertEqual(custom_args.timeout, 8.0)
+        self.assertEqual(custom_args.diagnostic_window, 7.8)
+        for bad in ("0", "-1", "inf", "nan"):
+            with self.subTest(bad=bad):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exited:
+                        helper.parse_args(["--udid", PHONE, f"--diagnostic-window={bad}"])
+                self.assertEqual(exited.exception.code, 2)
+                with self.assertRaises(ValueError):
+                    helper.wait_booted(PHONE, 8.0, diagnostic_window=float(bad))
 
     def test_usage_errors_exit_2_and_touch_nothing(self):
         for args in (("--profile", "nope", "mine"), ("44444444-4444-4444-4444-444444444444",), ()):

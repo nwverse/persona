@@ -1581,6 +1581,14 @@ The card of a bot's chat says `bot.blocked` and names the bot, and the app locke
 when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
 notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.
 
+## A cancelled coroutine runs on through blocking calls (#53157)
+
+`cancel()` ends a coroutine only where it suspends or asks. The startup cleanup made four `commit()` calls in a row, so a start that was
+stopped still wrote all of them, and the 2 s that `ConnectionRuntime.stop()` waits could run out on a slow disk. Ask `ensureActive()` before
+each blocking step, deletes included. Set the mark that says "done" last, and only while still active, so that the next start does an interrupted job again.
+`PersonaAppTeardownTest` was right to fail: what is left when `onTerminate()` returns runs on into Robolectric's reset. Never let that test
+wait for it afterwards.
+
 ## An answer without a row settles nothing (#51926)
 
 The main chat reads the row of a session whose card was passed up, to learn whether it is hidden. No row was taken for "not hidden", so

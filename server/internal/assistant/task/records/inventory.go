@@ -236,15 +236,15 @@ func AttachObservations[T, O any](ctx context.Context, rows map[string]*T, needs
 }
 
 // ExtraSteps keeps the same hierarchy when an entire family is cold.
-func ExtraSteps[T any](rows []T, parent func(T) string, id func(T) string, mark func(*T)) {
+func ExtraSteps[T any](rows []T, parent func(*T) string, id func(*T) string, mark func(*T)) {
 	parents := map[string]bool{}
-	for _, r := range rows {
-		if p := parent(r); p != "" {
+	for i := range rows { // by index: list rows are too large to copy once per callback
+		if p := parent(&rows[i]); p != "" {
 			parents[p] = true
 		}
 	}
-	for i, r := range rows {
-		if parents[id(r)] {
+	for i := range rows {
+		if parents[id(&rows[i])] {
 			mark(&rows[i])
 		}
 	}
