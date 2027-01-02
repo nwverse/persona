@@ -310,15 +310,28 @@ func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18
 
 type recoveryWaitedKey struct{}
 
+// NamedModelParam says whether a switched conversation's message names its own launcher or model. In the switch queue that
+// looks like what was resolved for it, and a direction pin must not take its place. A queued message without it has an origin
+// nobody recorded: an older manager's, or one no launcher was resolved for. The manager's own: no computer is sent it.
+const NamedModelParam = "model_named"
+
 // QueuedSegmentSend finishes p, a queued message, for the active segment of switched conversation sid that takes it. What
 // was resolved when it was queued no longer counts: only its content travels, and it runs on the segment's launcher and
 // settings, or, while that launcher can't take it, on what a message sent now would run on (segmentInstead), but without
-// its wait: the message waited when it was sent, or for the switch. own reports a segment with a model or an external
-// launcher of its own, whose execution the caller puts on p. A choice that no longer checks goes to the segment's launcher
-// all the same, which the computer judges, rather than holding the queue.
-func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid, execMachine string, cur ModelPick, engine, mode string, follows bool, p map[string]any, checkEngine func(string) (string, error)) (own bool) {
-	for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
+// its wait: the message waited when it was sent, or for the switch. pin is the direction pin that one sent now would run on,
+// if any: it comes first, and when it is refused the message goes where it would without it. own reports a segment with a
+// model or an external launcher of its own, whose execution the caller puts on p. A choice that no longer checks goes to
+// the segment's launcher all the same, which the computer judges, rather than holding the queue.
+func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid, execMachine string, cur, pin ModelPick, engine, mode string, follows bool, p map[string]any, checkEngine func(string) (string, error)) (own bool) {
+	for _, key := range []string{NamedModelParam, "launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
 		delete(p, key)
+	}
+	if pin.Launcher != "" {
+		err := c.queuedOnPin(ctx, purpose, mode, p, pin)
+		if err == nil {
+			return false
+		}
+		c.host.Logf("[%s] %s: queued input's direction pin %s: %v", machine, textfmt.Short(sid), pin.Launcher, err)
 	}
 	_, done, err := c.ApplyLogicalSegmentDefault(context.WithValue(ctx, recoveryWaitedKey{}, true), purpose, machine, sid, execMachine,
 		cur.Launcher, engine, cur.Runtime, cur.Channel, cur.Model, cur.Effort, mode, "", "", false, follows, p, checkEngine)
@@ -339,6 +352,24 @@ func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid
 		p["model"] = "" // the launcher's own default, sent as before
 	}
 	return false
+}
+
+// queuedOnPin puts pin on queued message p as a direct send does (Service.sendOnLogicalPin). Refused, it leaves p as it was.
+func (c *Component) queuedOnPin(ctx context.Context, purpose, mode string, p map[string]any, pin ModelPick) error {
+	if err := c.ModelPickRefusal(ctx, pin.MachineID, pin.Launcher, c.host.Lang(ctx), true); err != nil {
+		return err
+	}
+	next := maps.Clone(p)
+	next["permission_mode"] = mode
+	if err := PreservePermissionMode(next, func() error { return c.ApplyAndCheckPickFor(ctx, pin.MachineID, purpose, next, pin) }); err != nil {
+		return err
+	}
+	if _, set := next["model"]; !set {
+		next["model"] = "" // the launcher's own default, sent as before
+	}
+	clear(p)
+	maps.Copy(p, next)
+	return nil
 }
 
 // ranInstead reports whether t's conversation last ran on one of substitutes, or on the default it follows, in place of

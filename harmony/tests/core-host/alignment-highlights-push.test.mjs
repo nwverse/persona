@@ -92,6 +92,11 @@ for (const { kind, count, file, symbol, bridge, invoke } of suites) {
     assert.deepEqual(registerNativeCoreProjections(), [sibling.symbol]);
     assert.equal(hasCoreProjection(symbol), false);
     fallback();
+    resetNativeCoreProjections();
+    registerCoreProjections(native);
+    assert.equal(hasCoreProjection(symbol), false);
+    assert.equal(getCoreProjections()[sibling.symbol], sibling.bridge);
+    fallback();
     reset();
     for (const failure of [() => { throw new Error('native'); }, () => '', () => '{', () => '{}']) {
       native[symbol] = failure;

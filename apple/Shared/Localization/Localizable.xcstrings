@@ -356192,6 +356192,94 @@
           }
         }
       }
+    },
+    "Compact Resting Composer [Settings Labs]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compact Resting Composer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未フォーカス時の単一行カプセル入力欄"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收起态单行胶囊输入框"
+          }
+        }
+      }
+    },
+    "Off by default. Collapse the unfocused composer into a single-line capsule even when a draft or attachment is staged; tap to expand and show model controls. [Settings Labs]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off by default. Collapse the unfocused composer into a single-line capsule even when a draft or attachment is staged; tap to expand and show model controls."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "既定ではオフです。下書きや添付がある場合でも未フォーカス時は単一行カプセルに折りたたみ、タップで展開してモデル設定を表示します。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认关闭。未聚焦时将输入框收起为单行毛玻璃胶囊（保留草稿与暂存附件），点按聚焦即可展开并显示模型与档位控制。"
+          }
+        }
+      }
+    },
+    "Takes effect immediately in Assistant and Agent chats. [Settings Labs]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Takes effect immediately in Assistant and Agent chats."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アシスタントとエージェントのチャットで即座に反映されます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在主助手与 Agent 对话中立即生效。"
+          }
+        }
+      }
+    },
+    "Turn this off anytime to restore the expanded composer card for drafts and attachments. Your drafts and attachments are kept. [Settings Labs]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn this off anytime to restore the expanded composer card for drafts and attachments. Your drafts and attachments are kept."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "いつでもオフにして、下書きや添付があるときの展開カード表示に戻せます。下書きや添付は保持されます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "随时关闭即可恢复草稿与附件自动展开为卡片的默认样式，已有草稿与附件均会保留。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -74,6 +74,8 @@ fn web_link(raw: &str) -> Option<&str> {
         return None;
     }
     // The reference checks Host, not Hostname: a port alone is nonempty too.
+    // In Go 1.27.1 (server/go.mod), net/url.Parse checks the port from the first
+    // colon in an unbracketed HTTP(S) host, so http://a:1:2/ has invalid port ":1:2".
     if host.is_empty()
         || host
             .split_once(':')
