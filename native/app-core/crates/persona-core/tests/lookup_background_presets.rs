@@ -365,6 +365,81 @@ fn feature_precedes_validation_and_only_known_typed_overrides_are_admitted() {
 }
 
 #[test]
+fn borrowed_and_escaped_queries_count_scalars_after_the_same_rewrite() {
+    for n in 105..=130 {
+        let text = "é".repeat(n);
+        let id = format!("persona://person/{text}");
+        let input = json!({"operation":"client_wire", "input":{"queries":[id, text, "x", "\u{feff}x", "a\0b"]}});
+        let want = if n <= 128 { json!([text, "x"]) } else { json!(["x"]) };
+        let expected = json!({"wire_queries":want}).to_string();
+        let read = people_lookup_bounds::project_json;
+        let raw = input.to_string();
+        assert_eq!(read(&raw).unwrap(), expected);
+        assert_eq!(read(&raw.replacen('é', "\\u00e9", 1)).unwrap(), expected);
+        let scoped = lookup(
+            "provider_wire",
+            json!({"prefixes":["first","T"],"target_source":"t","query":id}),
+        );
+        assert_eq!(scoped["ok"], n <= 109);
+        let href = lookup("parse_href", json!({"href":format!("PERSONA://PERSON/T/%20{text}%20")}));
+        assert_eq!(!href.is_null(), n <= 109);
+    }
+}
+
+#[test]
+fn receipt_keys_preserve_both_duplicate_proof_and_last_non_null_owner_rules() {
+    for escaped in ["note", r"no\u0074e"] {
+        for n in [0, 1, 32, 256] {
+            let metadata = (0..n).map(|i| format!(r#","k{i}":1e400"#)).collect::<String>();
+            let proof = format!(r#"{{"background":true{metadata},"note":null}}"#);
+            assert_eq!(
+                replay(
+                    main_chat_background::project_json,
+                    json!({"has_items":true,
+                "source_kind":"conversation","task_review_verdict":"accepted","task_review_receipt":proof})
+                ),
+                "conversation"
+            );
+            let receipt = format!(r#"{{"background":true{metadata},"note":null,"{escaped}":true}}"#);
+            let evidence = json!({"has_items":true,"source_kind":"conversation","task_review_verdict":"accepted",
+                                  "task_review_receipt":receipt});
+            assert_eq!(replay(main_chat_background::project_json, evidence), "");
+        }
+    }
+    for (token, expected) in [("false", "conversation"), ("null", ""), ("true", "")] {
+        let receipt = format!(r#"{{"NEEDS_START":true,"need\u017f_start":{token}}}"#);
+        assert_eq!(
+            replay(
+                main_chat_background::project_json,
+                json!({"has_items":true,
+            "source_kind":"conversation","task_plan_receipt":receipt})
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn preset_slots_validate_displaced_rows_and_keep_only_the_last_stored_value() {
+    let read = onboard_presets::project_json;
+    let key = "assistant.auto_supervision_mode";
+    let setting = |text: &str| json!({"key":key,"value":{"kind":"text","text":text}});
+    for n in [1, 3, 32, 512] {
+        let mut before = vec![setting(""); n];
+        before.push(setting("<&>\u{2028}"));
+        let mut input = json!({"preset":"daily","enabled":true,"before":before});
+        let raw = read(&input.to_string()).unwrap();
+        assert!(raw.contains(r"\u003c\u0026\u003e\u2028"));
+        input["request_changes"] = json!([setting("off"), setting("off")]);
+        assert_eq!(replay(read, input.clone()), json!({"error":"invalid"}));
+        input["enabled"] = json!(false);
+        assert_eq!(replay(read, input.clone()), json!({"error":"unavailable"}));
+        input["before"][0]["value"]["text"] = json!(false);
+        assert!(read(&input.to_string()).is_err());
+    }
+}
+
+#[test]
 fn malformed_requests_never_look_like_a_negative_answer() {
     let readers: [(Reader, &str, &str); 3] = [
         (

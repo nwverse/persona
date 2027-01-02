@@ -27,7 +27,9 @@ mod readers;
     feature = "screen-tiers",
     feature = "meeting-echo",
     feature = "status-replay",
-    feature = "snapshot-replay"
+    feature = "snapshot-replay",
+    feature = "lookup-background-presets",
+    feature = "handoff-replay"
 ))]
 #[path = "../../../tests/hotpath_projections.rs"]
 mod projections;
@@ -38,7 +40,9 @@ mod projections;
     feature = "screen-tiers",
     feature = "meeting-echo",
     feature = "status-replay",
-    feature = "snapshot-replay"
+    feature = "snapshot-replay",
+    feature = "lookup-background-presets",
+    feature = "handoff-replay"
 ))]
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]

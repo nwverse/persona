@@ -1,8 +1,11 @@
 //! Read-only projection of onboardpreset.Preview. The manager alone owns the feature gate and commits.
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
-use crate::projection_input::{Record, escape_json, replay_record, word};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::projection_input::{Record, encode_sized, escape_json, replay_record, word};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,11 +42,11 @@ enum ValueKind {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredValue {
+struct StoredValue<'a> {
     #[serde(default, deserialize_with = "word")]
     kind: ValueKind,
-    #[serde(default)]
-    text: String,
+    #[serde(default, borrow)]
+    text: Cow<'a, str>,
     #[serde(default)]
     boolean: bool,
 }
@@ -55,7 +58,7 @@ enum Value<'a> {
     Boolean { boolean: bool },
 }
 
-impl StoredValue {
+impl StoredValue<'_> {
     // The old preview wire omits false. Unlike conditional apply, it cannot request an unset.
     fn read(&self) -> Option<Value<'_>> {
         match self.kind {
@@ -68,13 +71,14 @@ impl StoredValue {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Setting {
+struct Setting<'a> {
     #[serde(deserialize_with = "word")]
     key: Preference,
-    value: Record<StoredValue>,
+    #[serde(borrow)]
+    value: Record<StoredValue<'a>>,
 }
 
-impl Setting {
+impl Setting<'_> {
     // Stored values need a known representation, but an override must also belong to its key.
     fn requested(&self) -> Option<Value<'_>> {
         let value = self.value.read()?;
@@ -97,17 +101,62 @@ impl Setting {
     }
 }
 
+impl Preference {
+    fn slot(self) -> Option<usize> {
+        match self {
+            Self::Workspace => Some(0),
+            Self::Supervision => Some(1),
+            Self::Autopull => Some(2),
+            Self::Other => None,
+        }
+    }
+}
+
+// Stored snapshots are last-write-wins. Overrides reject duplicates and unknown
+// keys, but only after the feature gate. Decode even displaced or invalid entries.
+#[derive(Default)]
+struct Settings<'a> {
+    slots: [Option<Record<Setting<'a>>>; 3],
+    invalid_override: bool,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Settings<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = Settings<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of preference records")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut result = Settings::default();
+                while let Some(entry) = seq.next_element::<Record<Setting<'de>>>()? {
+                    if let Some(index) = entry.key.slot() {
+                        result.invalid_override |= result.slots[index].replace(entry).is_some();
+                    } else {
+                        result.invalid_override = true;
+                    }
+                }
+                Ok(result)
+            }
+        }
+        d.deserialize_seq(Entries)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot {
+struct Snapshot<'a> {
     #[serde(deserialize_with = "word")]
     preset: Scenario,
     #[serde(default)]
     enabled: bool,
-    #[serde(default)]
-    before: Vec<Record<Setting>>,
-    #[serde(default)]
-    request_changes: Vec<Record<Setting>>,
+    #[serde(default, borrow)]
+    before: Settings<'a>,
+    #[serde(default, borrow)]
+    request_changes: Settings<'a>,
 }
 
 #[derive(Serialize)]
@@ -132,7 +181,7 @@ enum Preview<'a> {
     Error(Refusal),
 }
 
-impl Snapshot {
+impl Snapshot<'_> {
     fn preview(&self) -> Preview<'_> {
         use Preview::Error;
         use Refusal::{Invalid, Unavailable};
@@ -152,23 +201,20 @@ impl Snapshot {
             (Preference::Supervision, Value::Text { text: supervision }),
             (Preference::Autopull, Value::Boolean { boolean: false }),
         ];
-        let mut overridden = [false; 3];
-        for change in &self.request_changes {
-            let Some(index) = settings.iter().position(|(key, _)| *key == change.key) else {
-                return Error(Invalid);
-            };
-            let Some(value) = change.requested() else {
-                return Error(Invalid);
-            };
-            if overridden[index] {
-                return Error(Invalid);
+        if self.request_changes.invalid_override {
+            return Error(Invalid);
+        }
+        for (slot, (_, after)) in self.request_changes.slots.iter().zip(&mut settings) {
+            if let Some(change) = slot {
+                let Some(value) = change.requested() else {
+                    return Error(Invalid);
+                };
+                *after = value;
             }
-            overridden[index] = true;
-            settings[index].1 = value;
         }
         let mut changes = Vec::new();
-        for (key, after) in settings {
-            let before = match self.before.iter().rfind(|s| s.key == key) {
+        for (slot, (key, after)) in self.before.slots.iter().zip(settings) {
+            let before = match slot {
                 None => None,
                 Some(stored) => match stored.value.read() {
                     None => return Error(Unavailable),
@@ -184,8 +230,22 @@ impl Snapshot {
 
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "onboard_presets: invalid input";
-    let snapshot: Snapshot = replay_record(json).ok_or(INVALID)?;
-    serde_json::to_string(&snapshot.preview())
-        .map(escape_json)
-        .map_err(|_| INVALID)
+    let snapshot: Snapshot<'_> = replay_record(json).ok_or(INVALID)?;
+    let preview = snapshot.preview();
+    let size = match &preview {
+        Preview::Error(_) => 24,
+        Preview::Changes(changes) => {
+            14 + changes
+                .iter()
+                .map(|change| {
+                    110 + match change.before {
+                        Some(Value::Text { text }) => 37 + text.len(),
+                        Some(Value::Boolean { .. }) => 44,
+                        None => 0,
+                    }
+                })
+                .sum::<usize>()
+        }
+    };
+    encode_sized(&preview, size).map(escape_json).ok_or(INVALID)
 }

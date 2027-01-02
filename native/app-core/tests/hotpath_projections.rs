@@ -22,10 +22,16 @@ fn project(name: &str) -> readers::Project {
         "speakers_align" => domain::speakers_align::project_json,
         "agent_highlights" => domain::agent_highlights::project_json,
         "todo_push" => domain::todo_push::project_json,
+        "people_lookup_bounds" => domain::people_lookup_bounds::project_json,
+        "main_chat_background" => domain::main_chat_background::project_json,
+        "onboard_presets" => domain::onboard_presets::project_json,
+        "preview_handoff" => domain::preview_handoff::project_json,
+        "plan_continuation" => domain::plan_continuation::project_json,
+        "persona_cards" => domain::persona_cards::project_json,
         _ => panic!("unknown projection"),
     }
 }
 
 pub(super) fn measure<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(readers::Project, &str) -> T) {
-    readers::measure_suite(prefix, "hotpath_projections.py", 15, project, call);
+    readers::measure_suite(prefix, "hotpath_projections.py", 21, project, call);
 }

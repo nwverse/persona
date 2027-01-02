@@ -1,7 +1,7 @@
 //! Only the start signals that can change a plan card. A retry before the first
 //! write covers the task by title; after a write, use the to-do's work identity.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer};
 
@@ -179,13 +179,14 @@ impl Work {
 // without an explicit snapshot time, a positive deferral stays deferred.
 pub(super) fn covered(todos: &[Record<Work>], now: Option<Time>) -> HashSet<&TodoID> {
     let mut ids = HashSet::new();
-    let failed: Vec<_> = todos
-        .iter()
-        .map(|t| t.failed() || t.reason() == Some("failed_start") || t.superseded())
-        .collect();
-    if !failed.contains(&true) {
+    let failed_start = |t: &Record<Work>| t.failed() || t.reason() == Some("failed_start") || t.superseded();
+    let Some(first) = todos.iter().position(failed_start) else {
         return ids;
-    }
+    };
+    let mut failed = Vec::with_capacity(todos.len());
+    failed.resize(first, false);
+    failed.push(true);
+    failed.extend(todos[first + 1..].iter().map(failed_start));
     let keys: Vec<_> = todos
         .iter()
         .map(|t| {
@@ -217,13 +218,13 @@ pub(super) fn covered(todos: &[Record<Work>], now: Option<Time>) -> HashSet<&Tod
             replacement[i] = open || finished;
             (!concern && (failed[i] || !deferred)).then_some(())
         });
-        let covered: HashSet<_> = roots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &root)| replacement[i].then_some(root))
-            .collect();
+        // Roots are indices in this same page, not arbitrary IDs.
+        let mut covered = vec![false; roots.len()];
+        for (i, &root) in roots.iter().enumerate() {
+            covered[root] |= replacement[i];
+        }
         for (i, root) in roots.into_iter().enumerate() {
-            if failed[i] && covered.contains(&root) {
+            if failed[i] && covered[root] {
                 ids.insert(&todos[i].id);
             }
         }
@@ -231,32 +232,48 @@ pub(super) fn covered(todos: &[Record<Work>], now: Option<Time>) -> HashSet<&Tod
     ids
 }
 
+// Index only when a visible page can ask about an unwritten failure. A title
+// match alone is not enough: continuation IDs and chronology still have to agree.
+pub(super) type Retries<'a> = HashMap<&'a str, Vec<(&'a Dispatch, usize, Option<&'a TodoID>)>>;
+
 impl<'a> Page<'a> {
+    pub(super) fn index_retries(&self, feed: &'a super::Feed) -> Retries<'a> {
+        let mut retries = Retries::new();
+        let local = || feed.plans.iter().filter(|p| p.conversation == feed.conversation);
+        if !local().any(|p| p.tasks.iter().any(|t| !t.error.is_empty() && t.title_key.is_some())) {
+            return retries;
+        }
+        for plan in local().filter(|p| p.state == DispatchState::Started) {
+            for (index, step) in plan.tasks.iter().enumerate() {
+                if let Some(title) = step.title_key.as_deref()
+                    && step.error.is_empty()
+                    && let Some(id) = self.task_id(plan, step, false)
+                    && self
+                        .todos
+                        .get(id)
+                        .is_none_or(|t| !present(&t.start_error) && !t.cancelled() && !t.superseded())
+                {
+                    retries.entry(title).or_default().push((plan, index, step.continued()));
+                }
+            }
+        }
+        retries
+    }
+
     pub(super) fn retried(&self, plan: &Dispatch, index: usize, step: &Step) -> bool {
-        if step.error.is_empty() || step.title_key.is_none() {
+        if step.error.is_empty() {
             return false;
         }
-        self.plans.values().any(|&other| {
-            if other.conversation != plan.conversation
-                || other.state != DispatchState::Started
-                || (other.id != plan.id && !matches!((other.created_at, plan.created_at), (Some(a), Some(b)) if a > b))
-            {
-                return false;
-            }
-            other.tasks.iter().enumerate().any(|(j, retry)| {
-                if (plan.id == other.id && j <= index)
-                    || !retry.error.is_empty()
-                    || retry.title_key != step.title_key
-                    || matches!((step.continued(), retry.continued()), (Some(a), Some(b)) if a != b)
-                {
-                    return false;
-                }
-                self.task_id(other, retry, false).is_some_and(|id| {
-                    self.todos
-                        .get(id)
-                        .is_none_or(|todo| !present(&todo.start_error) && !todo.cancelled() && !todo.superseded())
-                })
-            })
+        let Some(candidates) = step.title_key.as_deref().and_then(|key| self.retries.get(key)) else {
+            return false;
+        };
+        candidates.iter().any(|&(other, j, continued)| {
+            let later = if other.id == plan.id {
+                j > index
+            } else {
+                matches!((other.created_at, plan.created_at), (Some(a), Some(b)) if a > b)
+            };
+            later && !matches!((step.continued(), continued), (Some(a), Some(b)) if a != b)
         })
     }
 }

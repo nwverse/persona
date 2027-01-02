@@ -1,12 +1,14 @@
 //! One opt-in main-chat evidence record, not a transcript splitter or a notification decision.
 //! The empty category keeps the round visible. Only explicit routine evidence may detach it.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 mod receipts;
 
 use crate::background_fold::{cut_off, tools};
-use crate::projection_input::{replay_record, word};
+use crate::projection_input::{Text, encode_sized, replay_record, word};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,20 +40,20 @@ enum Source {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Evidence {
+struct Evidence<'a> {
     has_items: bool,
     #[serde(default, deserialize_with = "word")]
     source_kind: Source,
-    #[serde(default)]
-    source_title: String,
-    #[serde(default)]
-    source_push: String,
-    #[serde(default)]
-    injected_kind: String,
-    #[serde(default)]
-    injected_state: String,
-    #[serde(default)]
-    supervision_level: String,
+    #[serde(default, borrow)]
+    source_title: Cow<'a, str>,
+    #[serde(default, borrow)]
+    source_push: Cow<'a, str>,
+    #[serde(default, borrow)]
+    injected_kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    injected_state: Cow<'a, str>,
+    #[serde(default, borrow)]
+    supervision_level: Cow<'a, str>,
     #[serde(default)]
     quiet_scheduled_run: bool,
     #[serde(default)]
@@ -84,29 +86,29 @@ struct Evidence {
     has_user_facing_ask_escalate: bool,
     #[serde(default)]
     has_terminal_error_or_refusal: bool,
-    #[serde(default)]
-    notice_error_text: String,
-    #[serde(default)]
-    reply_text: String,
-    #[serde(default)]
-    owner_alert: String,
-    #[serde(default)]
-    unrecovered_error: String,
-    #[serde(default)]
-    legacy_fold_tool_names: Vec<String>,
-    #[serde(default)]
-    ask_escalate_receipt: String,
-    #[serde(default)]
-    task_plan_receipt: String,
-    #[serde(default)]
-    task_review_verdict: String,
-    #[serde(default)]
-    task_review_receipt: String,
+    #[serde(default, borrow)]
+    notice_error_text: Cow<'a, str>,
+    #[serde(default, borrow)]
+    reply_text: Cow<'a, str>,
+    #[serde(default, borrow)]
+    owner_alert: Cow<'a, str>,
+    #[serde(default, borrow)]
+    unrecovered_error: Cow<'a, str>,
+    #[serde(default, borrow)]
+    legacy_fold_tool_names: Vec<Text<'a>>,
+    #[serde(default, borrow)]
+    ask_escalate_receipt: Cow<'a, str>,
+    #[serde(default, borrow)]
+    task_plan_receipt: Cow<'a, str>,
+    #[serde(default, borrow)]
+    task_review_verdict: Cow<'a, str>,
+    #[serde(default, borrow)]
+    task_review_receipt: Cow<'a, str>,
 }
 
-impl Evidence {
+impl Evidence<'_> {
     fn fold_veto(&self) -> bool {
-        if !matches!(self.owner_alert.as_str(), "" | "none") || !matches!(self.unrecovered_error.as_str(), "" | "none")
+        if !matches!(self.owner_alert.as_ref(), "" | "none") || !matches!(self.unrecovered_error.as_ref(), "" | "none")
         {
             return true;
         }
@@ -120,7 +122,7 @@ impl Evidence {
             || names.len() >= 10
             || names.iter().any(|name| {
                 matches!(
-                    tools::bare(name),
+                    tools::bare(&name.0),
                     "notify_user"
                         | "phone_notify"
                         | "ask_user"
@@ -162,7 +164,7 @@ impl Evidence {
             || self.has_terminal_error_or_refusal
             || !self.notice_error_text.is_empty()
             || matches!(
-                self.injected_state.as_str(),
+                self.injected_state.as_ref(),
                 "limit_continue" | "limit_fallback" | "wake"
             )
             || cut_off(&self.reply_text)
@@ -176,7 +178,7 @@ impl Evidence {
         } else {
             &self.injected_state
         };
-        match (self.injected_kind.as_str(), state) {
+        match (self.injected_kind.as_ref(), state) {
             ("task_notice", "done") => return Category::Notice,
             ("extension_event", "info") => return Category::Extension,
             ("task_notice" | "extension_event", _) => return Category::Inline,
@@ -206,6 +208,6 @@ impl Evidence {
 
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "main_chat_background: invalid input";
-    let evidence: Evidence = replay_record(json).ok_or(INVALID)?;
-    serde_json::to_string(&evidence.category()).map_err(|_| INVALID)
+    let evidence: Evidence<'_> = replay_record(json).ok_or(INVALID)?;
+    encode_sized(&evidence.category(), 16).ok_or(INVALID)
 }

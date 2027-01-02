@@ -1,12 +1,13 @@
 //! Replay the node's no-lookup handoff fields. An offer is neither consent nor permission to open a URL.
 
 use core::net::IpAddr;
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hub_url::{hub_host, split_authority};
+use crate::hub_url::{check_host_name, hub_host, split_authority};
 use crate::link_routing::{LinkUrlClass, MAX_URL_BYTES, ipv4, ipv6, metadata_host, valid_escapes, valid_port};
-use crate::projection_input::replay_record;
+use crate::projection_input::{encode_sized, replay_record};
 
 // Use the node's policy data, not a list of modules or the caller's installed apps.
 const SCHEMES: &str = include_str!("../../../../../server/internal/node/preview/local/handoff_custom_schemes.txt");
@@ -21,14 +22,17 @@ const SIGN_IN: &[&str] = &[
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Navigation {
+enum Navigation<'a> {
     Blocked {
-        url: String,
-        origin: String,
+        #[serde(borrow)]
+        url: Cow<'a, str>,
+        #[serde(borrow)]
+        origin: Cow<'a, str>,
         allow_private: bool,
     },
     Page {
-        url: String,
+        #[serde(borrow)]
+        url: Cow<'a, str>,
         allow_private: bool,
     },
 }
@@ -52,7 +56,7 @@ struct Offer<'a> {
     handoff_reason: Reason,
     handoff_url: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    handoff_host: Option<String>,
+    handoff_host: Option<Cow<'a, str>>,
 }
 
 fn http(scheme: &str) -> bool {
@@ -80,7 +84,11 @@ fn literal_like(host: &str) -> bool {
 fn static_class(host: &str) -> LinkUrlClass {
     use idna::uts46::{DnsLength, Hyphens, Uts46};
 
-    let dotted = host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
+    let dotted = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], "."))
+    };
     // Go's Lookup checks hyphens and STD3, but not DNS lengths. On error,
     // netaddr still classifies the lowercased, dot-mapped input.
     let ascii = Uts46::new().to_ascii(
@@ -106,7 +114,7 @@ fn static_class(host: &str) -> LinkUrlClass {
     }
 }
 
-fn validated_host(raw: &str, allow_private: bool) -> Option<String> {
+fn validated_host(raw: &str, allow_private: bool) -> Option<Cow<'_, str>> {
     if raw.len() > MAX_URL_BYTES || raw.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
         return None;
     }
@@ -119,7 +127,19 @@ fn validated_host(raw: &str, allow_private: bool) -> Option<String> {
     if !port.is_empty() && !valid_port(port) {
         return None;
     }
-    let host = hub_host(host, authority.starts_with('['))?;
+    // Only reuse a canonical name after the same host-byte check. Brackets,
+    // escaped octets, zones and non-ASCII case mappings still use the full decoder.
+    let bracketed = authority.starts_with('[');
+    let host = if !bracketed && host.is_ascii() && !host.contains('%') {
+        check_host_name(host)?;
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        }
+    } else {
+        Cow::Owned(hub_host(host, bracketed)?)
+    };
     match static_class(&host) {
         LinkUrlClass::Public => Some(host),
         LinkUrlClass::Private if allow_private => Some(host),
@@ -151,13 +171,13 @@ fn blocked<'a>(url: &str, origin: &'a str, allow_private: bool) -> Offer<'a> {
 
 fn page(url: &str, allow_private: bool) -> Offer<'_> {
     let absent = Offer {
-        handoff_host: Some(String::new()),
+        handoff_host: Some(Cow::Borrowed("")),
         ..Offer::default()
     };
-    let Some(host) = validated_host(url, allow_private) else {
+    let Some(original) = validated_host(url, allow_private) else {
         return absent;
     };
-    let host = host.trim();
+    let host = original.trim();
     let host = host.strip_suffix('.').unwrap_or(host);
     let matches = |domains: &[&str]| {
         domains
@@ -175,14 +195,20 @@ fn page(url: &str, allow_private: bool) -> Offer<'_> {
         handoff_eligible: true,
         handoff_reason: reason,
         handoff_url: url,
-        handoff_host: Some(host.to_owned()),
+        handoff_host: Some(match &original {
+            Cow::Borrowed(raw) => {
+                let name = raw.trim();
+                Cow::Borrowed(name.strip_suffix('.').unwrap_or(name))
+            }
+            Cow::Owned(_) => Cow::Owned(host.to_owned()),
+        }),
         ..Offer::default()
     }
 }
 
 pub fn project_json(input: &str) -> Result<String, &'static str> {
     const INVALID: &str = "preview_handoff: invalid input";
-    let request: Navigation = replay_record(input).ok_or(INVALID)?;
+    let request: Navigation<'_> = replay_record(input).ok_or(INVALID)?;
     let offer = match &request {
         Navigation::Blocked {
             url,
@@ -191,5 +217,6 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
         } => blocked(url, origin, *allow_private),
         Navigation::Page { url, allow_private } => page(url, *allow_private),
     };
-    serde_json::to_string(&offer).map_err(|_| INVALID)
+    let size = 120 + offer.handoff_url.len() + offer.handoff_host.as_deref().map_or(0, str::len);
+    encode_sized(&offer, size).ok_or(INVALID)
 }

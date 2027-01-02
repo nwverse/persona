@@ -183,9 +183,11 @@ pub(super) struct SessionKey {
 
 impl SessionKey {
     pub(super) fn valid(&self) -> bool {
-        !self.machine_id.as_str().trim().is_empty()
-            && !self.machine_id.as_str().contains('/')
-            && !self.session_id.as_str().trim().is_empty()
+        Self::valid_parts(self.machine_id.as_str(), self.session_id.as_str())
+    }
+
+    pub(super) fn valid_parts(machine: &str, session: &str) -> bool {
+        !machine.trim().is_empty() && !machine.contains('/') && !session.trim().is_empty()
     }
 }
 
@@ -218,9 +220,16 @@ pub(super) fn web_whitespace(c: char) -> bool {
 }
 
 /// Borrow plain strings even inside Option or Vec. Escapes still decode before matching.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(transparent)]
 pub(super) struct Text<'a>(#[serde(borrow)] pub std::borrow::Cow<'a, str>);
+
+#[cfg(feature = "handoff-replay")]
+impl std::borrow::Borrow<str> for Text<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
 
 // Parse the original decimal once. A one-ULP shift at an interval or box edge changes the branch.
 pub(super) fn finite_number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -371,7 +380,13 @@ impl CardDelivery {
 pub const REPLAY_LIMIT: usize = 512 * 1024;
 
 // Bound the initial reservation, not the response. Serde can grow it for escaping or expanded output.
-#[cfg(any(feature = "meeting-echo", feature = "status-replay", feature = "snapshot-replay"))]
+#[cfg(any(
+    feature = "meeting-echo",
+    feature = "status-replay",
+    feature = "snapshot-replay",
+    feature = "lookup-background-presets",
+    feature = "handoff-replay"
+))]
 pub(super) fn encode_sized(value: &impl Serialize, estimate: usize) -> Option<String> {
     let mut bytes = Vec::with_capacity(estimate.min(REPLAY_LIMIT));
     serde_json::to_writer(&mut bytes, value).ok()?;

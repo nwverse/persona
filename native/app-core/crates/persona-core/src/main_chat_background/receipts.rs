@@ -1,12 +1,16 @@
 //! A tool can prove an internal outcome only with its own receipt, not an arbitrary JSON fragment.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use crate::projection_input::Text;
 
 use crate::projection_input::receipt::{self, body};
 
-fn fields(text: &str, mut read: impl FnMut(String, &str) -> Option<()>) -> bool {
+fn fields<'a>(text: &'a str, mut read: impl FnMut(Cow<'a, str>, &'a str) -> Option<()>) -> bool {
     receipt::fields(text, |key, value| {
-        read(serde_json::from_str(key.get()).ok()?, value.get())
+        let Text(key) = serde_json::from_str::<Text<'a>>(key.get()).ok()?;
+        read(key, value.get())
     })
 }
 
@@ -19,14 +23,14 @@ enum Tool {
 
 // An accepted review tolerates extra metadata, but a custody climb allows only one optional message.
 fn internal(text: &str, tool: Tool) -> bool {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let valid = fields(text, |key, value| {
-        match (tool, key.as_str()) {
+        match (tool, key.as_ref()) {
             (_, "background") if value == "true" => (),
             (_, "background") => return None,
             (Tool::Climb, "message") if value.starts_with('"') => (),
             (Tool::Climb, _) => return None,
-            (Tool::Review, "error") if !serde_json::from_str::<String>(value).ok()?.trim().is_empty() => return None,
+            (Tool::Review, "error") if !serde_json::from_str::<Text>(value).ok()?.0.trim().is_empty() => return None,
             _ => (),
         }
         seen.insert(key).then_some(())
@@ -56,14 +60,16 @@ fn owner_fields(text: &str, tool: Tool) -> bool {
             return Some(());
         }
         if !key.is_ascii() {
-            key = key.replace('ſ', "s").replace('K', "k");
+            key = Cow::Owned(key.replace('ſ', "s").replace('K', "k"));
         }
-        key.make_ascii_lowercase();
-        match (tool, key.as_str()) {
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            key.to_mut().make_ascii_lowercase();
+        }
+        match (tool, key.as_ref()) {
             (Tool::Plan, "needs_start") | (Tool::Review, "needs_user") => needs = serde_json::from_str(value).ok()?,
-            (Tool::Plan, "state") => state = serde_json::from_str::<String>(value).ok()? == "open",
+            (Tool::Plan, "state") => state = serde_json::from_str::<Text>(value).ok()?.0 == "open",
             (Tool::Review, "owner_action") => owner = serde_json::from_str(value).ok()?,
-            (Tool::Review, "verdict") => state = serde_json::from_str::<String>(value).ok()? == "needs_user",
+            (Tool::Review, "verdict") => state = serde_json::from_str::<Text>(value).ok()?.0 == "needs_user",
             _ => (),
         }
         Some(())

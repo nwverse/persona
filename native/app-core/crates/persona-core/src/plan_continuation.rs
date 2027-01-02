@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids_wire::{ConversationID, MachineID, SessionID, TodoID};
-use crate::projection_input::{Record, Text, Time, replay_record, web_whitespace, word};
+use crate::projection_input::{Record, Text, Time, encode_sized, replay_record, web_whitespace, word};
 use crate::state::utc_timestamp;
 use starts::Work;
 
@@ -169,21 +169,88 @@ struct Tenure {
 // A currently linked task is authoritative even if another plan also names it.
 // For cleared links, only later runs bound the time window. A direct holder at
 // any date still decides which conversation has a replacement card.
+// Only this conversation is rendered. Direct holders count even without dates;
+// for indirect claims we need the first later timestamp, and whether *any* later
+// claim is local. Equal timestamps never take a line over.
+#[derive(Default)]
+struct Claims<'a> {
+    first: Option<&'a PlanKey>,
+    multiple: bool,
+}
+
+impl<'a> Claims<'a> {
+    fn add(&mut self, plan: &'a Dispatch) {
+        self.multiple |= *self.first.get_or_insert(&plan.id) != &plan.id;
+    }
+
+    fn other_than(&self, plan: &Dispatch) -> bool {
+        self.multiple || self.first.is_some_and(|id| id != &plan.id)
+    }
+}
+
+#[derive(Default)]
+struct Runs<'a> {
+    all: Claims<'a>,
+    direct_here: Claims<'a>,
+    direct_elsewhere: bool,
+    latest_here: Option<i128>,
+    dates: Vec<i128>,
+}
+
+impl<'a> Runs<'a> {
+    fn add(&mut self, plan: &'a Dispatch, here: bool, direct: bool) {
+        self.all.add(plan);
+        if direct {
+            if here {
+                self.direct_here.add(plan);
+            } else {
+                self.direct_elsewhere = true;
+            }
+        }
+        if let Some(at) = plan.created_at {
+            self.dates.push(at);
+            if here {
+                self.latest_here = self.latest_here.max(Some(at));
+            }
+        }
+    }
+
+    fn tenure(&self, plan: &Dispatch) -> Tenure {
+        let until = plan
+            .created_at
+            .and_then(|from| self.dates.get(self.dates.partition_point(|&at| at <= from)).copied());
+        let successor = if self.direct_here.other_than(plan)
+            || plan
+                .created_at
+                .is_some_and(|from| self.latest_here.is_some_and(|at| at > from))
+        {
+            Some(Successor::Here)
+        } else if self.direct_elsewhere || until.is_some() {
+            Some(Successor::Elsewhere)
+        } else {
+            None
+        };
+        Tenure { successor, until }
+    }
+}
+
 struct Page<'a> {
     plans: HashMap<&'a PlanKey, &'a Dispatch>,
     todos: HashMap<&'a TodoID, &'a Work>,
     legacy: HashMap<&'a PlanKey, &'a TodoID>,
-    runs: HashMap<&'a TodoID, Vec<(&'a Dispatch, bool)>>,
+    runs: HashMap<&'a TodoID, Runs<'a>>,
+    retries: starts::Retries<'a>,
     covered: HashSet<&'a TodoID>,
 }
 
 impl<'a> Page<'a> {
     fn new(feed: &'a Feed) -> Result<Self, &'static str> {
         let mut page = Self {
-            plans: HashMap::new(),
-            todos: HashMap::new(),
+            plans: HashMap::with_capacity(feed.plans.len()),
+            todos: HashMap::with_capacity(feed.todos.len()),
             legacy: HashMap::new(),
             runs: HashMap::new(),
+            retries: HashMap::new(),
             covered: HashSet::new(),
         };
         let mut made = HashMap::<&PlanKey, Vec<&TodoID>>::new();
@@ -210,6 +277,14 @@ impl<'a> Page<'a> {
         if steps.saturating_mul(steps + links + feed.plans.len()) > 8_388_608 {
             return Err(INVALID);
         }
+        // Only a missing link on a started, error-free step can consult the
+        // claim index (including legacy joins and reserved IDs).
+        let track_runs = feed.plans.iter().any(|p| {
+            p.state == DispatchState::Started
+                && p.tasks
+                    .iter()
+                    .any(|t| nonempty(&t.todo_id).is_none() && t.error.is_empty())
+        });
         for plan in &feed.plans {
             if plan.id.0.trim().is_empty()
                 || plan.conversation.as_str().trim().is_empty()
@@ -217,15 +292,19 @@ impl<'a> Page<'a> {
             {
                 return Err(INVALID);
             }
-            if plan.state != DispatchState::Started {
+            if !track_runs || plan.state != DispatchState::Started {
                 continue;
             }
+            let here = plan.conversation == feed.conversation;
+            let made_here = made.get(&plan.id);
             let mut held = HashSet::new();
             let mut bare = 0;
             for step in &plan.tasks {
                 let link = nonempty(&step.todo_id);
                 if let Some(id) = link.or_else(|| step.continued()) {
-                    held.insert(id);
+                    if made_here.is_some() {
+                        held.insert(id);
+                    }
                 } else if step.lost_link() {
                     bare += 1;
                 }
@@ -233,19 +312,19 @@ impl<'a> Page<'a> {
                     continue;
                 }
                 if let Some(id) = link {
-                    page.runs.entry(id).or_default().push((plan, true));
+                    page.runs.entry(id).or_default().add(plan, here, true);
                 } else if step.lost_link() {
                     if let Some(id) = step.continued() {
-                        page.runs.entry(id).or_default().push((plan, false));
+                        page.runs.entry(id).or_default().add(plan, here, false);
                     }
                     if let Some(id) = nonempty(&step.reuse_todo).filter(|&id| Some(id) != step.continued()) {
-                        page.runs.entry(id).or_default().push((plan, false));
+                        page.runs.entry(id).or_default().add(plan, here, false);
                     }
                 }
             }
             // Pre-reservation hubs: the join is safe only when both sides are unique.
             if bare == 1
-                && let Some(ids) = made.get(&plan.id)
+                && let Some(ids) = made_here
             {
                 let mut free = ids.iter().copied().filter(|id| !held.contains(id));
                 if let (Some(id), None) = (free.next(), free.next()) {
@@ -253,7 +332,11 @@ impl<'a> Page<'a> {
                 }
             }
         }
+        for runs in page.runs.values_mut() {
+            runs.dates.sort_unstable();
+        }
         page.covered = starts::covered(&feed.todos, feed.now);
+        page.retries = page.index_retries(feed);
         Ok(page)
     }
 
@@ -270,11 +353,7 @@ impl<'a> Page<'a> {
         if let Some(id) = nonempty(&step.reserved_todo_id)
             && (step.marked()
                 || self.todos.contains_key(id)
-                || check_others
-                    && self
-                        .runs
-                        .get(id)
-                        .is_some_and(|runs| runs.iter().any(|(p, _)| p.id != plan.id)))
+                || check_others && self.runs.get(id).is_some_and(|runs| runs.all.other_than(plan)))
         {
             return Some(id);
         }
@@ -282,27 +361,10 @@ impl<'a> Page<'a> {
     }
 
     fn tenure(&self, plan: &Dispatch, step: &Step, id: &TodoID) -> Tenure {
-        let mut run = Tenure::default();
         if nonempty(&step.todo_id).is_some() {
-            return run;
+            return Tenure::default();
         }
-        for &(other, direct) in self.runs.get(id).into_iter().flatten() {
-            if other.id == plan.id {
-                continue;
-            }
-            if let (Some(at), Some(from)) = (other.created_at, plan.created_at)
-                && at > from
-            {
-                run.until = Some(run.until.map_or(at, |end| end.min(at)));
-            } else if !direct {
-                continue;
-            }
-            if other.conversation == plan.conversation {
-                run.successor = Some(Successor::Here);
-            } else {
-                run.successor.get_or_insert(Successor::Elsewhere);
-            }
-        }
+        let mut run = self.runs.get(id).map(|runs| runs.tenure(plan)).unwrap_or_default();
         if run.successor.is_none() && step.marked() {
             run.successor = Some(Successor::Unseen);
         }
@@ -310,30 +372,28 @@ impl<'a> Page<'a> {
     }
 }
 
-fn newest<'a>(links: &[&'a Link]) -> Vec<&'a Link> {
-    let current = links.iter().copied().filter(|a| !a.released());
+fn newest<'a>(links: impl Iterator<Item = &'a Link> + Clone) -> Vec<&'a Link> {
+    let current = links.clone().filter(|a| !a.released());
     let time = |a: &Link| a.linked_at.unwrap_or_default();
     if let Some(last) = current.clone().map(time).max() {
         return current.filter(|a| last - time(a) <= SAME_HANDOFF_MS).collect();
     }
     // The first row wins a release-time tie.
     links
-        .iter()
-        .copied()
         .min_by_key(|a| std::cmp::Reverse(a.released_time()))
         .into_iter()
         .collect()
 }
 
-fn own_agents<'a>(links: &[&'a Link], since: Option<i128>, run: &Tenure) -> Vec<&'a Link> {
-    let undated = links.iter().any(|a| a.linked_at.is_none());
+fn own_agents<'a>(links: impl Iterator<Item = &'a Link> + Clone, since: Option<i128>, run: &Tenure) -> Vec<&'a Link> {
+    let undated = links.clone().any(|a| a.linked_at.is_none());
     if undated && run.successor.is_some() {
         return Vec::new();
     }
     let mut agents = if let Some(from) = since
         && !undated
     {
-        let inside = links.iter().copied().filter(|a| {
+        let inside = links.filter(|a| {
             a.linked_at
                 .is_some_and(|at| at >= from && run.until.is_none_or(|end| at < end))
         });
@@ -393,16 +453,15 @@ impl<'a> Page<'a> {
             .placed_session()
             .filter(|_| todo.is_none_or(|t| t.agents.is_none()));
         if let Some(t) = todo {
-            let links: Vec<_> = t
+            let links = t
                 .links()
                 .iter()
                 .map(|a| &**a)
-                .filter(|a| a.source.as_deref() != Some("spawned") && a.start_error.is_empty())
-                .collect();
-            let own = own_agents(&links, plan.created_at, &run);
+                .filter(|a| a.source.as_deref() != Some("spawned") && a.start_error.is_empty());
+            let own = own_agents(links.clone(), plan.created_at, &run);
             let superseded = run.successor.is_some() && !own.is_empty();
             let shown = if own.is_empty() && matches!(run.successor, Some(Successor::Elsewhere | Successor::Unseen)) {
-                newest(&links)
+                newest(links)
             } else {
                 own
             };
@@ -455,8 +514,10 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
     let page = Page::new(&feed)?;
     let mut output = BTreeMap::new();
     let mut remaining = crate::REPLAY_LIMIT;
+    let mut estimate = 2;
     for plan in feed.plans.iter().filter(|p| p.conversation == feed.conversation) {
-        let mut line = Vec::new();
+        estimate += plan.id.0.len() + 6;
+        let mut line = Vec::with_capacity(plan.tasks.len());
         for (index, step) in plan.tasks.iter().enumerate() {
             for card in page.cards(plan, index, step) {
                 // Repeated links and IDs must not amplify a bounded request without limit.
@@ -466,10 +527,11 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
                 };
                 let size = 32 + todo.map_or(0, |id| id.as_str().len()) + agent.len();
                 remaining = remaining.checked_sub(size).ok_or(INVALID)?;
+                estimate += size + 18;
                 line.push(card);
             }
         }
         output.insert(&plan.id, line);
     }
-    serde_json::to_string(&output).map_err(|_| INVALID)
+    encode_sized(&output, estimate).ok_or(INVALID)
 }

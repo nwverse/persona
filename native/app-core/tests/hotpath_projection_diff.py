@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 src = runpy.run_path(str(HERE / 'hotpath_projections.py'))
 clients = runpy.run_path(str(HERE / 'hotpath_reader_diff.py'))
 decisions = runpy.run_path(str(HERE / 'hotpath_decision_diff.py'))
+handoffs = runpy.run_path(str(HERE / 'hotpath_handoff_diff.py'))
 encode = src['encode']
 SEED = 53223
 FRAMES = ('screen_link', 'screen_video')
@@ -98,10 +99,12 @@ def generated(suites):
         rng.shuffle(trace['steps'])
         yield 'screen_tier_policy', trace
     yield from decisions['generated'](src['decisions'], suites)
+    yield from handoffs['generated'](src['handoffs'])
 
 
 def mutations(suites):
     yield from decisions['mutations'](src['decisions'], suites, encode)
+    yield from handoffs['mutations'](src['handoffs'], suites, encode)
     for name, rows in suites.items():
         for row in rows:
             item = row['input']
@@ -223,6 +226,8 @@ def check_load(batch, got):
         assert len(got['changes']) == 448 and any(got['changes']) and None in got['changes']
     elif batch == 'screen_tier_policy.rebuild512':
         assert len(got['changes']) == 512 and all(got['changes'])
+    elif batch.partition('.')[0] in src['handoffs']['COUNTS']:
+        handoffs['check_load'](batch, got)
     else:
         decisions['check_load'](batch, got)
 
@@ -254,6 +259,8 @@ def compare(builds, section, requests):
         assert not errors, (section, errors)
     if section == 'generated':
         assert counts == dict.fromkeys(src['COUNTS'], 4096)
+    if section == 'references':
+        assert set(counts) == set(src['handoffs']['COUNTS'])
     print(section, sum(counts.values()), 'rejected', sum(errors.values()), 'differences 0', dict(counts))
 
 
@@ -261,6 +268,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path, nargs='?', help='omit for single-build preflight only')
+    parser.add_argument('--references', action='store_true',
+                        help='also replay both Go/Web differentials (Linux, Node 24, locked Web and Go dependencies)')
     args = parser.parse_args()
     builds = [path.resolve() for path in [args.before, args.after] if path]
     if len(builds) == 1:
@@ -281,6 +290,8 @@ def main():
                                 for item in rows))
     for generate in (generated, mutations):
         compare(builds, generate.__name__, ((d, item, None) for d, item in generate(suites)))
+    if args.references:
+        compare(builds, 'references', handoffs['references'](builds[-1] / 'examples/host_replay'))
 
 
 if __name__ == '__main__':
