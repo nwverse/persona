@@ -70,7 +70,7 @@ func TestExternalInboxLegacyForwardCutoverAndRollback(t *testing.T) {
 	for range 2 {
 		f.collect(t, w.InboxSource{ID: "command", Things: []connector.InboxThing{command}})
 		f.Service.forwardInboxToTodos(t.Context())
-		if queued, _ := f.Service.queuedRelays(); len(queued) != 0 || len(f.sent()) != 0 || len(f.feed(t, target)) != 0 {
+		if queued, _ := f.Service.relays.WaitingSenders(context.Background()); len(queued) != 0 || len(f.sent()) != 0 || len(f.feed(t, target)) != 0 {
 			t.Fatal("an informational command reached a task via a matching PR")
 		}
 	}
@@ -93,7 +93,7 @@ func TestExternalInboxLarkTopicKeepsNativeOwnerMessageAndRoutesNewUpdatesOnce(t 
 	f := newExternalRoutingFixture(t)
 	target := f.todo(t, "todo_topic", "topic_agent")
 	ref := w.ExternalRef{Provider: "lark", Container: inboxview.ExternalNode("chat", testChat), Item: inboxview.ExternalNode("thread", testThread)}
-	thread := TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread}
+	thread := db.TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread}
 	if _, err := f.Service.bindThread(t.Context(), string(target.ID), thread, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestExternalInboxLarkTopicKeepsNativeOwnerMessageAndRoutesNewUpdatesOnce(t 
 	for _, id := range []string{"om_chatter", "om_update"} {
 		f.sweep(t, collect(id, "ou_other"))
 	}
-	queued, _ := f.Service.queuedRelays()
+	queued, _ := f.Service.relays.WaitingSenders(context.Background())
 	if got := f.feed(t, target); len(got) != 1 || len(f.sent()) != 0 || len(queued) != 0 {
 		t.Fatalf("topic chatter was not filtered or FYI was not passive: %+v, %+v", got, queued)
 	}
@@ -337,7 +337,7 @@ func TestExternalInboxDigestNewWorkAndChatter(t *testing.T) {
 			ask = it
 		}
 	}
-	if ask == nil || ask.NowKey() != NowConfirmTodo {
+	if ask == nil || ask.NowKey() != record.NowConfirmTodo {
 		f.Service.inbox.Release()
 		t.Fatal("new work did not produce an Inbox confirmation")
 	}
@@ -397,7 +397,7 @@ func TestExternalInboxDirectionReusesTheSupervisorConversation(t *testing.T) {
 	f.hub.sessions["server"] = []proto.Session{{SessionID: "dir_source", Assistant: true, Status: proto.StatusWorking}}
 	f.hub.mu.Unlock()
 	f.sweep(t, externalCodeSignal(f, t, "merge_conflict"))
-	queued, ok := f.Service.queuedRelays()
+	queued, ok := f.Service.relays.WaitingSenders(context.Background())
 	if !ok || len(queued["dir_source"]) != 1 || queued["dir_source"][0] != "收件箱更新的通知" || len(f.sent()) != 0 || len(f.feed(t, target)) != 1 { // i18n-ignore: expected localized notice
 		t.Fatalf("direction update did not append once to its supervisor: %+v", queued)
 	}

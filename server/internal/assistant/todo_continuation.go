@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -28,7 +30,7 @@ type ownerTodoHandoffPlan struct {
 	targetAgent    string
 }
 
-func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req todoHandoffPostRequest) (ownerTodoHandoffPlan, int, string, error) {
+func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo todobook.Todo, req todoHandoffPostRequest) (ownerTodoHandoffPlan, int, string, error) {
 	pred, hasPred := s.todoPredecessor(ctx, todo)
 	if source := req.expectedSource; source.SessionID != "" {
 		if !hasPred || pred.agent.SessionID != source.SessionID || pred.agent.MachineID != source.MachineID ||
@@ -165,7 +167,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 }
 
 func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, req todoHandoffPostRequest) (*TodoContextHandoff, int, string, error) {
-	markUnchanged := s.todos.marks.Unchanged(todoID)
+	markUnchanged := s.book().SomedayUnchanged(todoID)
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, http.StatusServiceUnavailable, "todos_unavailable", errTodosUnavailable
 	}
@@ -220,7 +222,7 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 	}
 	task := &plan.task
 	if req.ownerTakesUp {
-		task.handedOver = func(Todo) bool { return markUnchanged() } // a mark put on since the owner asked stays
+		task.handedOver = func(todobook.Todo) bool { return markUnchanged() } // a mark put on since the owner asked stays
 	}
 	if req.Rerun {
 		original, err := s.todoRerunPrompt(ctx, todo)
@@ -311,7 +313,7 @@ type handoffLaunchResult struct {
 	agent   string
 }
 
-func (s *Service) launchOwnerContinuation(ctx context.Context, task *PlanTask, todo Todo, stopped []TodoAgent, targetAgent string) handoffLaunchResult {
+func (s *Service) launchOwnerContinuation(ctx context.Context, task *PlanTask, todo todobook.Todo, stopped []todobook.TodoAgent, targetAgent string) handoffLaunchResult {
 	defer s.releaseTaskWorkspace(task.TodoID)
 	start, cancel := context.WithTimeout(ctx, task.planStartTimeout())
 	mid, sid, err := s.startTaskAgent(start, task, false)
@@ -374,7 +376,7 @@ func continuationBlockerCode(err error, fallback string) string {
 	return fallback
 }
 
-func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todoPredecessorInfo, task PlanTask, launcher, agent, operationID string, refresh bool) TodoContextHandoff {
+func (s *Service) continuationSnapshot(ctx context.Context, todo todobook.Todo, pred todoPredecessorInfo, task PlanTask, launcher, agent, operationID string, refresh bool) TodoContextHandoff {
 	var supersedes assistantwire.TodoHandoffID
 	if prev := s.latestTodoContextHandoff(ctx, todo.ID); prev != nil {
 		supersedes = prev.ID
@@ -400,7 +402,7 @@ func (s *Service) continuationSnapshot(ctx context.Context, todo Todo, pred todo
 }
 
 // prepareContinuationHandoff runs under the plan's takeover claim, before any predecessor is stopped.
-func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask, todo Todo) (*TodoContextHandoff, error) {
+func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask, todo todobook.Todo) (*TodoContextHandoff, error) {
 	pred, found := s.todoPredecessor(ctx, todo)
 	if !found {
 		return nil, nil
@@ -451,6 +453,7 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 	// the launcher's defaults can fill it, and keep an explicitly read-only plan read-only.
 	task.Permission = cmp.Or(task.Permission, pred.permission(), "default")
 	task.Readonly = task.Readonly || dispatchcap.ReadonlyIntent(false, task.Permission, task.Capability)
+	task.Permission, _ = permconfirm.ReadonlyCeiling(pred.permission(), task.Permission, task.preservePermission || refresh || !task.Readonly)
 	task.preservePermission = true
 	if refresh && task.HandoffID != "" {
 		// A retried refresh reuses the artifact built against the same predecessor.
@@ -467,7 +470,7 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 	return &saved, nil
 }
 
-func (s *Service) stopPlannedPredecessor(ctx context.Context, conversation string, task *PlanTask) ([]TodoAgent, error) {
+func (s *Service) stopPlannedPredecessor(ctx context.Context, conversation string, task *PlanTask) ([]todobook.TodoAgent, error) {
 	todo, err := s.taskTodoForConversation(ctx, conversation, task.ReuseTodo)
 	if err != nil {
 		return nil, err
@@ -509,23 +512,23 @@ func (s *Service) recordPlannedHandoff(ctx context.Context, task *PlanTask, mid,
 		s.recordTodoHandoffDelivery, s.logf)
 }
 
-func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTask, snapshot TodoContextHandoff) (Todo, error) {
+func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTask, snapshot TodoContextHandoff) (todobook.Todo, error) {
 	todo, ok, err := s.todo(ctx, snapshot.TodoID.String())
 	if err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	if !ok {
-		return Todo{}, errors.New("to-do disappeared during handoff")
+		return todobook.Todo{}, errors.New("to-do disappeared during handoff")
 	}
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok || pred.agent.MachineID != snapshot.SourceMachine.String() || pred.agent.SessionID != snapshot.SourceSession.String() {
-		return Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
+		return todobook.Todo{}, handoffBlockerError{code: "source_changed", msg: i18n.Err("assistant-machine_handoff.agent_changed").Error()}
 	}
 	if err := s.checkContinuationScope(task); err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	if err := checkHandoffBrief(task, snapshot); err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	// The predecessor can change modes while the transcript and workspace are read.
 	if live, ok := s.session(ctx, snapshot.SourceMachine.String(), snapshot.SourceSession.String()); ok && live.PermissionMode != "" {
@@ -541,7 +544,7 @@ func (s *Service) recheckContinuationSnapshot(ctx context.Context, task *PlanTas
 }
 
 func checkHandoffBrief(task *PlanTask, snapshot TodoContextHandoff) error {
-	if snapshot.BriefRevision != "" && snapshot.BriefRevision != handoffBriefRevision(task.Brief) {
+	if snapshot.BriefRevision != "" && snapshot.BriefRevision != task.Brief.HandoffRevision() {
 		return continuationScopeChanged(task.Continues)
 	}
 	return nil
@@ -552,7 +555,7 @@ func checkHandoffBrief(task *PlanTask, snapshot TodoContextHandoff) error {
 func (s *Service) dispatchExecutor() *dc.Executor {
 	return dc.NewExecutor(s.ext, s.store(), s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.ReworkRouting,
 		func(id, machine, session string) ([]string, bool) {
-			todo, ok := s.todoNow(id)
+			todo, ok := s.book().Now(id)
 			if !ok {
 				return nil, false
 			}

@@ -20,9 +20,13 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
 
-	portable "github.com/nwverse/persona/server/extensions/mail"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
+	"github.com/nwverse/persona/server/internal/connector/conformance/mailtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -31,15 +35,19 @@ import (
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
-func mailMarketManifest() []byte {
-	return bytes.Replace(portable.Manifest, []byte("1.0.0"), []byte("2.0.0"), 1)
-}
+func init() { mailtest.RunChildIfRequested() }
 
-// The real registered program runs in the test subprocess, once per generation.
-func init() {
-	if len(os.Args) == 3 && os.Args[1] == "mail" && os.Args[2] == "2.0.0" {
-		portable.Manifest = mailMarketManifest()
+func retiredMailManifest(t *testing.T) []byte                   { return mailtest.RetiredManifest(t) }
+func mailMarketManifest(t *testing.T) []byte                    { return mailtest.RetiredManifest(t) }
+func writeMailBinHint(t *testing.T, m *Manager)                 { mailtest.WriteBinHint(t, m.cfg.dir) }
+func runIsolatedMailHandoffTest(t *testing.T, name string) bool { return mailtest.RunIsolated(t, name) }
+func registerMailBuiltinForHandoffTest(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(mailID); !ok {
+		builtinext.RegisterStandard(mailtest.StandardDescriptor(t))
 	}
+}
+func stageStandaloneMailPackageDir(t *testing.T, m []byte) string {
+	return mailtest.StagePackageDir(t, m)
 }
 
 // Stall one IMAP LIST or SELECT on the socket until the retiring process closes it. A
@@ -154,6 +162,10 @@ func TestMailLegacyHistoryRequiresDurableSameInstallOwnership(t *testing.T) {
 }
 
 func TestMailStandardHandoffPostgres(t *testing.T) {
+	if runIsolatedMailHandoffTest(t, "TestMailStandardHandoffPostgres") {
+		return
+	}
+	registerMailBuiltinForHandoffTest(t)
 	ctx, id := t.Context(), mailID
 	store := isolatedExtensionStore(t)
 	h := newTestManagerWithModules(t, moduleswitch.Set{})
@@ -179,20 +191,21 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	must(err)
 	pw, err := h.secret.Seal("secret")
 	must(err)
-	must(store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "acc1", Email: "me@example.com", Data: data, PasswordEnc: pw}}))
+	must(accountstore.NewFromDB(store).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "acc1", Email: "me@example.com", Data: data, PasswordEnc: pw}}))
 	must(store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Archive: map[string]bool{id: true}, Inbox: map[string]bool{id: false}}))
 	lease, err := store.AcquireManagerWriterLease(ctx, "retired-backfill-test", 15*time.Minute)
 	must(err)
 	store.SetWriterLease(lease)
-	written, err := store.BackfillRetiredBuiltin(ctx, id, portable.Manifest, []extension.RetiredEvidence{extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "mail_accounts")}, false)
+	written, err := store.BackfillRetiredBuiltin(ctx, id, retiredMailManifest(t), []extension.RetiredEvidence{extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "mail_accounts")}, false)
 	must(err)
 	if !written {
 		t.Fatal("mail accounts must restore the predecessor row")
 	}
 	clock := &stepClock{t: time.Now()}
 	start := func(m *Manager) {
+		writeMailBinHint(t, m)
 		startHostedMail(m)
-		opts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		opts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		opts.Clock = clock
 		m.subs.Use(subscriptions.New(opts))
 	}
@@ -236,7 +249,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 		if code, out := call(t, h.routes(), "GET", "/api/v1/mail/accounts", h.cfg.Token, ""); code != 200 || !strings.Contains(fmt.Sprint(out), "acc1") || strings.Contains(fmt.Sprint(out), "secret") {
 			t.Fatalf("old route %d", code)
 		}
-		rows, err := store.MailAccounts(ctx)
+		rows, err := accountstore.NewFromDB(store).MailAccounts(ctx)
 		must(err)
 		if len(rows) != 1 || rows[0].PasswordEnc != pw {
 			t.Fatal("changed sealed credential")
@@ -257,7 +270,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 		}
 		var keys map[string]uint32
 		must(json.Unmarshal([]byte(next), &keys))
-		if more || len(batches) != want || keys["acc1"] != 3 || keys["previous"] != 19 || keys["previous#v"] != 7 || keys[portable.FolderKey("acc1", folder)] != 1 {
+		if more || len(batches) != want || keys["acc1"] != 3 || keys["previous"] != 19 || keys["previous#v"] != 7 || keys[assistantwire.MailFolderKey("acc1", folder)] != 1 {
 			t.Fatalf("archive: %d batches, next %s", len(batches), next)
 		}
 		cursor = next
@@ -280,12 +293,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 
 	}
 	check(extension.SourceBuiltin, "1.0.0")
-	dir := t.TempDir()
-	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), mailMarketManifest(), 0644))
-	must(os.Mkdir(filepath.Join(dir, "bin"), 0755))
-	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"} {
-		must(os.WriteFile(filepath.Join(dir, "bin", "mail-"+target), []byte(fmt.Sprintf("#!/bin/sh\nexec %q mail 2.0.0\n", selfExecutable())), 0755))
-	}
+	dir := stageStandaloneMailPackageDir(t, mailMarketManifest(t))
 	if _, err := reg.Preview(ctx, "dir:"+dir, id); err == nil {
 		t.Fatal("unsigned handoff")
 	}
@@ -303,7 +311,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("unofficial source")
 	}
 	extra := *entry
-	extra.Parsed, err = extension.Parse(mailMarketManifest())
+	extra.Parsed, err = extension.Parse(mailMarketManifest(t))
 	must(err)
 	extra.Parsed.Permissions.HubAPI = true
 	if h.builtinMarketUpgrade(rec, &extra) {
@@ -357,7 +365,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	if !<-done {
 		t.Fatal("canceled archive published state")
 	}
-	check(extension.SourceInstalled, "2.0.0")
+	check(extension.SourceInstalled, "1.0.0")
 	if poll.overlap.Load() {
 		t.Fatal("overlapping IMAP generations")
 	}
@@ -401,25 +409,25 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	disabled()
 	retired(second)
 	h.SyncModules(moduleswitch.Set{})
-	check(extension.SourceInstalled, "2.0.0")
+	check(extension.SourceInstalled, "1.0.0")
 	prev := h.extensions.get(id)
 	_, err = reg.Rollback(ctx, id, "test")
 	must(err)
 	retired(prev)
 	check(extension.SourceBuiltin, "1.0.0")
-	ledger, err := store.SentAsUsersForInteractions(ctx, []string{card.ID}, card.CreatedAt.Add(-time.Second))
+	ledger, err := sentstore.NewFromDB(store).SentAsUsersForInteractions(ctx, []string{card.ID}, card.CreatedAt.Add(-time.Second))
 	must(err)
 	if len(ledger) != 1 || ledger[0].MessageRef == "" || !strings.Contains(sent, "<"+ledger[0].MessageRef+">") || attempts.Load() != 1 {
 		t.Fatal("lost send receipt or duplicate delivery")
 	}
 	upgrade()
-	check(extension.SourceInstalled, "2.0.0")
+	check(extension.SourceInstalled, "1.0.0")
 	prev = h.extensions.get(id)
 	must(reg.SetEnabled(ctx, id, false, "test"))
 	disabled()
 	retired(prev)
 	must(reg.SetEnabled(ctx, id, true, "test"))
-	check(extension.SourceInstalled, "2.0.0")
+	check(extension.SourceInstalled, "1.0.0")
 	prev = h.extensions.get(id)
 	must(reg.Uninstall(ctx, id, true, "test"))
 	disabled()
@@ -451,10 +459,15 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 // An official package with no built-in predecessor must be admitted on the manager path while staying isolated:
 // it receives no legacy global account, Microsoft setting or connector-secret authority.
 func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
+	if runIsolatedMailHandoffTest(t, "TestMailFreshOfficialRuntimeAdmissionIsScoped") {
+		return
+	}
+	registerMailBuiltinForHandoffTest(t)
 	ctx, id := t.Context(), mailID
 	store := isolatedExtensionStore(t)
 	h := newTestManagerWithModules(t, moduleswitch.Set{})
 	h.ctx, h.store, h.opts.Store = ctx, store, store
+	writeMailBinHint(t, h)
 	startHostedMail(h)
 	t.Cleanup(func() { stopHostedMail(h) })
 	must := func(err error) {
@@ -477,7 +490,7 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 	must(err)
 	connEnc, err := h.secret.Seal(connectorSecret)
 	must(err)
-	must(store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{
+	must(accountstore.NewFromDB(store).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{
 		ID: "legacy", Email: "legacy@example.com", Data: json.RawMessage(`{"id":"legacy","email":"legacy@example.com"}`),
 		PasswordEnc: pw, OAuthEnc: oauthEnc,
 	}}))
@@ -486,12 +499,7 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 	// If the scoped path attempted the one-time file import this malformed file would fail the first load.
 	must(os.WriteFile(filepath.Join(h.cfg.dir, "mail_accounts.json"), []byte("{"), 0o600))
 
-	dir := t.TempDir()
-	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), mailMarketManifest(), 0o644))
-	must(os.Mkdir(filepath.Join(dir, "bin"), 0o755))
-	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"} {
-		must(os.WriteFile(filepath.Join(dir, "bin", "mail-"+target), []byte(fmt.Sprintf("#!/bin/sh\nexec %q mail 2.0.0\n", selfExecutable())), 0o755))
-	}
+	dir := stageStandaloneMailPackageDir(t, mailMarketManifest(t))
 	mid := stageOfficialVoice(t, h, deviceToken("dev_phone", roleFull), dir)
 	rec, entry, err := h.marketEntry(mid, id)
 	must(err)
@@ -501,7 +509,7 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 	// Install the same signed package as a row without a built-in predecessor, as on a build without the compiled
 	// Mail registration. The registry has no built-in to treat it as a handoff.
 	must(store.DeleteExtension(ctx, id))
-	parsed, err := extension.Parse(mailMarketManifest())
+	parsed, err := extension.Parse(mailMarketManifest(t))
 	must(err)
 	raw, err := json.Marshal(parsed)
 	must(err)
@@ -514,7 +522,7 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 	must(store.PutExtension(ctx, installed))
 	packageDir := filepath.Join(h.extensions.root, "installed", id, parsed.Version)
 	must(os.MkdirAll(packageDir, 0o755))
-	must(os.WriteFile(filepath.Join(packageDir, extension.ManifestFile), mailMarketManifest(), 0o644))
+	must(os.WriteFile(filepath.Join(packageDir, extension.ManifestFile), mailMarketManifest(t), 0o644))
 	reg := extension.NewRegistry(h.extensions.root, store, hubSealer{h}, h.build.Number)
 	reg.VerifyContribution = h.verifyContribution
 	must(reg.Load(ctx))
@@ -564,19 +572,19 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 
 	// The scope-bound store is empty even though the legacy table, Microsoft setting and connector secret exist.
 	scope := db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt)
-	scoped, err := store.ForInstallation(scope)
+	scoped, err := accountstore.NewFromDB(store).ForInstallation(scope)
 	must(err)
 	scopedRows, err := scoped.MailAccounts(ctx)
 	must(err)
 	if len(scopedRows) != 0 {
 		t.Fatalf("fresh scope saw legacy accounts: %+v", scopedRows)
 	}
-	found, enc, err := store.MailClientSettingScoped(ctx, scope)
+	found, enc, err := accountstore.NewFromDB(store).MailClientSettingScoped(ctx, scope)
 	must(err)
 	if found || enc != "" {
 		t.Fatalf("fresh scope saw the legacy Microsoft setting: %q", enc)
 	}
-	legacyRows, err := store.MailAccounts(ctx)
+	legacyRows, err := accountstore.NewFromDB(store).MailAccounts(ctx)
 	must(err)
 	if len(legacyRows) != 1 || legacyRows[0].ID != "legacy" || legacyRows[0].PasswordEnc != pw || legacyRows[0].OAuthEnc != oauthEnc {
 		t.Fatalf("legacy rows changed: %+v", legacyRows)
@@ -587,6 +595,10 @@ func TestMailFreshOfficialRuntimeAdmissionIsScoped(t *testing.T) {
 }
 
 func TestMailStandardCredentialsAndUnknownSendPostgres(t *testing.T) {
+	if runIsolatedMailHandoffTest(t, "TestMailStandardCredentialsAndUnknownSendPostgres") {
+		return
+	}
+	registerMailBuiltinForHandoffTest(t)
 	ctx := t.Context()
 	db := isolatedExtensionStore(t)
 	h := newTestManagerWithModules(t, moduleswitch.Set{})
@@ -607,16 +619,16 @@ func TestMailStandardCredentialsAndUnknownSendPostgres(t *testing.T) {
 	client, err := h.secret.Seal("fixture-client")
 	must(err)
 	must(db.PutSetting(ctx, mailwire.MicrosoftClientSetting, map[string]string{"enc": client}))
-	must(db.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "two", Email: "two@example.com", Data: json.RawMessage(`{"id":"two","email":"two@example.com","auth":"oauth2","provider":"outlook"}`), OAuthEnc: enc}}))
+	must(accountstore.NewFromDB(db).ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "two", Email: "two@example.com", Data: json.RawMessage(`{"id":"two","email":"two@example.com","auth":"oauth2","provider":"outlook"}`), OAuthEnc: enc}}))
+	writeMailBinHint(t, h)
 	startHostedMail(h)
 	t.Cleanup(func() { stopHostedMail(h) })
 	ready := func() { waitLong(t, "Mail ready", func() bool { return h.connectors.Offers(mailwire.ToolSend) }) }
 	ready()
-	code, config := call(t, h.routes(), "GET", "/api/v1/mail/oauth/microsoft/config", h.cfg.Token, "")
-	if code != 200 || config["client_id"] != "fixture-client" {
+	if code, config := call(t, h.routes(), "GET", "/api/v1/mail/oauth/microsoft/config", h.cfg.Token, ""); code != 200 || config["client_id"] != "fixture-client" {
 		t.Fatal("missing Microsoft setting")
 	}
-	rows, err := db.MailAccounts(ctx)
+	rows, err := accountstore.NewFromDB(db).MailAccounts(ctx)
 	must(err)
 	if len(rows) != 1 || rows[0].OAuthEnc != enc {
 		t.Fatal("grant changed on load")
@@ -634,7 +646,7 @@ func TestMailStandardCredentialsAndUnknownSendPostgres(t *testing.T) {
 			t.Fatal("account isolation lost")
 		}
 	}
-	rows, err = db.MailAccounts(ctx)
+	rows, err = accountstore.NewFromDB(db).MailAccounts(ctx)
 	must(err)
 	if len(rows) != 2 {
 		t.Fatal("missing account")

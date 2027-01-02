@@ -465,6 +465,7 @@ func (s *countingDailySource) counts() map[string]int {
 
 func (s *countingDailySource) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 	s.bump("List")
+	s.bump("List:" + kind)
 	return s.Source.List(ctx, kind)
 }
 

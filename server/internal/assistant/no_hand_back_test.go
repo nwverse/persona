@@ -28,7 +28,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 
 	ft := newFleetTest(t)
 	s := ft.s
-	m, ok := s.fleetMachine("mac")
+	m, ok := s.fleetMachineByID("mac", false)
 	if !ok {
 		t.Fatal("expected test machine mac")
 	}
@@ -259,7 +259,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 	prepDone := make(chan struct{})
 	go func() {
 		defer close(prepDone)
-		_, _ = s.waitPreparedCard(ctx, proto.Interaction{
+		_, _ = preparedFor(s).Wait(ctx, proto.Interaction{
 			ID: "ix_own_prep", MachineID: "mac", SessionID: "asst-codex", Kind: proto.IxPermission,
 			ToolName: "persona_settings", ExpiresAt: time.Now().Add(time.Hour),
 		}, approvalops.Operation{

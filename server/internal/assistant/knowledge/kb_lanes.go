@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 )
@@ -86,6 +86,16 @@ func newKBLanes(lanes ...*Lane) *kbLanes {
 func (k *kbLanes) tick() {
 	for _, l := range k.lanes {
 		l.due = true
+	}
+}
+
+// A maintenance resume leaves the other lanes on their own schedules. As
+// with tick, a busy lane keeps the request until its current run finishes.
+func (k *kbLanes) resumeArchive() {
+	for _, l := range k.lanes {
+		if l.name == "archive" || l.name == "chat-compression" {
+			l.due = true
+		}
 	}
 }
 
@@ -193,7 +203,7 @@ type kbScanMaintenance struct {
 func (c *Component) kbMaintainScans(ctx context.Context, e *kb.Engine, scans *kbScanMaintenance) {
 	policy, _ := parseKBArchiveMaintenance(os.Getenv(kbArchiveMaintenanceEnv)) // archive lane logs invalid settings
 	now := time.Now()
-	if policy.paused || (policy.interval > 0 && now.Sub(scans.last) < policy.interval) {
+	if c.archiveControl.paused() || policy.paused || (policy.interval > 0 && now.Sub(scans.last) < policy.interval) {
 		return
 	}
 	scans.last = now
@@ -201,13 +211,19 @@ func (c *Component) kbMaintainScans(ctx context.Context, e *kb.Engine, scans *kb
 	// cadence, before either pressure gate, while still yielding to backups and snapshots.
 	if scans.summaries.IsZero() || now.Sub(scans.summaries) >= kbScanEvery {
 		c.guarded(ctx, func() {
-			if c.heavyDiskStep(ctx, e, kbSummaryReceipts, false, e.ReconcileProjectSummaries) {
+			scan, done := c.archiveControl.scan(ctx)
+			defer done()
+			if c.heavyDiskStep(scan, e, kbSummaryReceipts, false, e.ReconcileProjectSummaries) && scan.Err() == nil {
 				scans.summaries = now
 			}
 		})
 	}
-	c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, &scans.compression) })
-	c.kbProjectUpkeep(ctx, e, &scans.projects)
+	if !c.archiveControl.paused() {
+		c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, &scans.compression) })
+	}
+	if !c.archiveControl.paused() {
+		c.kbProjectUpkeep(ctx, e, &scans.projects)
+	}
 }
 
 type kbCompressionScans struct {
@@ -232,14 +248,14 @@ func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *
 	if scans.writer == writer && !scans.due(now) {
 		return
 	}
-	// The full chat scan takes the same heavy-disk lock the archive scan held upstream (kb_heavy_disk.go): a host
-	// tool (backup/snapshot) holding it defers this pass, and because ran is not called the scan stays due.
+	// Host work defers admission. Each disk phase reacquires independently;
+	// settings, extension calls and models never inherit a held session.
 	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
 	if !ok {
 		return
 	}
 	defer session.End()
-	ctx = heavydisk.WithSession(ctx, session)
+	ctx = heavydisk.WithPhases(ctx, session)
 	scans.writer = writer
 	scans.ran(now, c.compressChats(ctx, e, writer, scans))
 }
@@ -249,7 +265,7 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	compressor := writer.compressor
 	if writer.builtin {
 		for scans.startupStep < 2 {
-			if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
+			if c.archiveControl.paused() || ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 				return true
 			}
 			if e.SearchActive() || c.kbPolicy(e).yieldIndex {
@@ -259,25 +275,45 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			if !ok {
 				return true
 			}
-			func() {
+			err := func() error {
 				defer release()
+				defer e.Store.DeferContextCallbacks()()
+				_, end, err := heavydisk.BeginPhase(ctx)
+				if err != nil {
+					return err
+				}
+				defer end()
 				if scans.startupStep == 0 {
-					if n := e.RetagMail(); n > 0 {
+					if n := e.RetagMail(ctx); n > 0 {
 						c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
 					}
-				} else if n := e.ClearStaleCompressBackoff(); n > 0 {
+				} else if n := e.ClearStaleCompressBackoff(ctx); n > 0 {
 					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 				}
+				return nil
 			}()
+			if err != nil {
+				return c.diskRetryImmediately(ctx, kbHeavyScan, err)
+			}
 			scans.startupStep++
 		}
 		compressor = e.ModelChatCompressor()
 	}
+	if c.archiveControl.paused() {
+		return true
+	}
 	if compressor == nil {
 		return false
 	}
-	for i, chat := range e.DueForCompression(time.Now()) {
-		if i >= kbCompressMax {
+	chats, scanErr := e.DueForCompressionContext(ctx, time.Now())
+	if scanErr != nil {
+		immediate := c.diskRetryImmediately(ctx, kbHeavyScan, scanErr)
+		if len(chats) == 0 || ctx.Err() != nil || !errors.Is(scanErr, heavydisk.ErrPhase) || !errors.Is(scanErr, context.DeadlineExceeded) {
+			return immediate
+		}
+	}
+	for i, chat := range chats {
+		if c.archiveControl.paused() || i >= kbCompressMax {
 			return true
 		}
 		if ctx.Err() != nil || !c.chatCompressionEnabled(ctx) {
@@ -291,6 +327,10 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			defer release()
 			return e.CompressWith(ctx, chat, compressor)
 		}()
+		if errors.Is(err, heavydisk.ErrPhase) || errors.Is(err, heavydisk.ErrBusy) {
+			c.diskRetryImmediately(ctx, kbHeavyScan, err)
+			return true // Stop further model calls; the uncommitted chat stays due.
+		}
 		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
 			break // keep the work due until a model is available
 		}
@@ -298,7 +338,10 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			c.host.Logf("kb: compress %s: %v", chat.ID, err)
 		}
 	}
-	return false
+	if ctx.Err() == nil {
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyScan+"_phase")
+	}
+	return scanErr != nil || ctx.Err() != nil
 }
 
 type kbProjectScans struct {
@@ -307,33 +350,70 @@ type kbProjectScans struct {
 }
 
 func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kbProjectScans) {
+	// Project scans check their context between candidates. A cancelled
+	// refresh leaves its project dirty and an admitted commit finishes.
+	ctx, done := c.archiveControl.scan(ctx)
+	defer done()
 	now := time.Now()
 	if scans.due(now) {
-		// Share the disk lock with compression, but keep independent pressure deadlines.
+		// Admit the scan, then release the lock before any model or hub work.
 		session, ok := c.beginHeavyDisk(ctx, e, kbHeavyProjects, true)
 		if !ok {
 			return
 		}
 		defer session.End()
-		ctx = heavydisk.WithSession(ctx, session)
+		ctx = heavydisk.WithPhases(ctx, session)
 		more := false
-		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
-		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		var refreshErr error
 		c.guarded(ctx, func() {
-			if done := e.FinishProjects(now, c.ProjectBusy(ctx, e)); len(done) > 0 {
+			var n int
+			n, refreshErr = e.RefreshProjectsWithError(ctx, kbRefreshProjectsMax)
+			more = refreshErr != nil || n >= kbRefreshProjectsMax
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if refreshErr != nil {
+			scans.ran(now, c.diskRetryImmediately(ctx, kbHeavyProjects, refreshErr))
+			return
+		}
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyProjects+"_phase")
+		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		var finishErr error
+		c.guarded(ctx, func() {
+			busy := c.ProjectBusy(ctx, e)
+			if ctx.Err() != nil {
+				return
+			}
+			done, err := e.FinishProjectsWithError(ctx, now, busy)
+			finishErr = err
+			if len(done) > 0 {
 				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
 			}
 		})
+		if ctx.Err() != nil {
+			return
+		}
+		if finishErr != nil {
+			immediate := c.diskRetryImmediately(ctx, kbHeavyProjects, finishErr)
+			scans.ran(now, immediate)
+			return
+		}
 		scans.ran(now, more)
 	}
-	if now.Sub(scans.links) >= kbItemsPoll {
-		scans.links = now
+	if ctx.Err() == nil && now.Sub(scans.links) >= kbItemsPoll {
 		c.guarded(ctx, func() {
 			if n := e.DedupeProjects(ctx, 4); n > 0 {
 				c.host.Logf("kb: merged %d duplicate project(s)", n)
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			if n := e.LinkMoments(ctx, 3); n > 0 {
 				c.host.Logf("kb: linked %d Moments post(s) to projects", n)
+			}
+			if ctx.Err() == nil {
+				scans.links = now
 			}
 		})
 	}
@@ -392,23 +472,45 @@ type kbIndexRuns struct {
 // whether it ran. A run cut short (the manager stops) keeps what it read. The log says counts and times, and an
 // error names at most a file of the index: never a file of the archive, never a word.
 func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRuns) bool {
-	since := time.Since(r.last)
-	if since < r.wait {
+	now := c.heavyDisk.clock()
+	since := now.Sub(r.last)
+	if !r.last.IsZero() && since < r.wait {
 		return false
 	}
 	wanted := e.Store.SearchIndexWanted()
-	if !wanted && since < kbIndexEvery {
+	if !wanted && !r.last.IsZero() && since < kbIndexEvery {
 		return false // before the least ordinary interval; no host sample needed on every kick
 	}
 	policy := c.kbPolicy(e)
-	// A search already in flight, recent foreground reads or current host pressure stop a run before it stats the
-	// archive. A first build/purge also waits for the stable-quiet window: it is the heaviest scan of all. The run
-	// stays due and no failure backoff is recorded for this deferral.
-	if policy.yieldIndex || wanted && policy.restricted {
+	// Foreground activity (active search, recent KB reads, or foreground DB pool saturation) always defers a run
+	// before it stats the archive. The run stays due and no failure backoff is recorded. Clear any stale ambient
+	// host-pressure streak when host pressure itself has subsided so a later transient spike cannot trigger an
+	// immediate override.
+	if e.SearchActive() || policy.interactive || policy.foregroundPressured {
+		if !policy.pressured {
+			c.heavyDisk.pressureDefers(kbHeavyIndex, false)
+		}
 		return false
 	}
-	if !wanted && since < policy.indexEvery {
+	if !wanted && !r.last.IsZero() && since < policy.indexEvery {
+		if !policy.pressured {
+			c.heavyDisk.pressureDefers(kbHeavyIndex, false)
+		}
 		return false
+	}
+	// Ambient host load / IO PSI defers up to kbHeavyDiskPressureMax in a row (consistent with heavy-disk
+	// maintenance steps in kb_heavy_disk.go), so a persistently busy host cannot starve the search index or keep
+	// searchDirectory unpublished indefinitely.
+	hostBlocked := policy.yieldIndex || wanted && policy.restricted
+	hostOverride := false
+	if hostBlocked {
+		if c.heavyDisk.pressureDefers(kbHeavyIndex, true) {
+			c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "host_pressure")
+			return false
+		}
+		hostOverride = true
+	} else {
+		c.heavyDisk.pressureDefers(kbHeavyIndex, false)
 	}
 	// The run holds the heavy-disk lock (kb_heavy_disk.go): a host tool holding it defers the run, which stays due. The
 	// run gives the lock back while it waits out pressure; a host tool that took it meanwhile ends the run early, as
@@ -420,13 +522,14 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 	defer session.End() // a panic in the update, recovered by RunLane, must not leak this process's share
 	// A stopped manager still goes through the update, which returns at its first check without touching the disk:
 	// the run is neither done nor failed, as before the lock.
-	stats, err := e.UpdateSearchIndex(heavydisk.WithSession(ctx, session))
+	runCtx := withKBIndexHostPressureState(heavydisk.WithSession(ctx, session), hostOverride)
+	stats, err := e.UpdateSearchIndex(runCtx)
 	session.End()
 	if errors.Is(err, heavydisk.ErrBusy) {
 		c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "lock_held")
 		return true
 	}
-	r.last = time.Now()
+	r.last = c.heavyDisk.clock()
 	switch {
 	case err != nil && (ctx.Err() != nil || errors.Is(err, memorypurge.ErrRevoked)): // shutdown or a purge stopped the run
 	case err != nil:

@@ -157,7 +157,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 // DirectionExists says whether direction id exists: in the direction book, or named a leader in the saved settings
 // before the book is reconciled.
 func (c *Component) DirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
-	_, exists, loaded := c.host.Direction(ctx, string(id))
+	_, exists, loaded := c.directionSnapshot(ctx, string(id))
 	if !loaded {
 		return false, errors.New("could not read directions")
 	}
@@ -165,7 +165,7 @@ func (c *Component) DirectionExists(ctx context.Context, id assistantwire.Extern
 		return true, nil
 	}
 	// A newly named leader can be in settings before the direction book is reconciled.
-	leaders, ok := c.host.Leaders(ctx)
+	leaders, ok := c.savedLeaderIDs(ctx)
 	if !ok {
 		return false, errors.New("could not read direction membership")
 	}
@@ -177,7 +177,7 @@ func (x externalSourceRoutes) deleteBinding(w http.ResponseWriter, r *http.Reque
 		x.storeError(w, err)
 		return
 	}
-	x.service.host.TodosChanged(r.Context())
+	x.service.todosChanged(r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }
 

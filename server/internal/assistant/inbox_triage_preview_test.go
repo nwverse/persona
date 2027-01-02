@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -24,7 +23,7 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 		return connector.InboxThing{Thread: "sub:x:" + title, Kind: "sub_notice", Title: title, Context: title + "\nnews@example.com · 11-12 09:00",
 			At: time.Now(), Last: title, Rules: "Newsletters are noise"}
 	}
-	v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Name: "News",
+	v := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{Name: "News",
 		Kinds:  map[string]string{"sub_notice": "A notice from the News subscription"},
 		Things: []connector.InboxThing{thing("one"), thing("two"), thing("three"), thing("four")}})
 	if len(v) != 3 || v[0].Tier != "noise" || v[0].Summary != "A newsletter" || v[2].Reason != "bulk" {
@@ -49,34 +48,8 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 		t.Errorf("a preview left %d items, %d stored", n, stored)
 	}
 	model.mode.Store("quota")
-	if v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
+	if v := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
 		v[0].Tier != "" || v[0].State != assist.Paused || v[0].Why == "" {
 		t.Errorf("a model out of quota says why: %+v", v)
-	}
-}
-
-// The Inbox Sources pages read a source's mutes and unmute one through the bus, as the Muted list does.
-func TestInboxSourceMutes(t *testing.T) {
-	h := newInboxHub(t)
-	ctx := context.Background()
-	m, _, err := h.Service.inbox.AddMute(ctx, ledger.InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.Service.inbox.AddMute(ctx, ledger.InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
-		t.Fatal(err)
-	}
-	mail, err := h.Service.InboxSourceMutes(ctx, "mail")
-	if err != nil || len(mail) != 1 || mail[0].ID != m.ID || mail[0].Name != "Shop" {
-		t.Fatalf("mail's mutes: %+v %v", mail, err)
-	}
-	if all, _ := h.Service.InboxSourceMutes(ctx, ""); len(all) != 2 {
-		t.Errorf("every source's: %+v", all)
-	}
-	if err := h.Service.InboxUnmute(ctx, m.ID); err != nil {
-		t.Fatal(err)
-	}
-	if mail, _ := h.Service.InboxSourceMutes(ctx, "mail"); len(mail) != 0 {
-		t.Errorf("unmuted, still: %+v", mail)
 	}
 }

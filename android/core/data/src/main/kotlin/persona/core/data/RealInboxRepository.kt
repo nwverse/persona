@@ -26,6 +26,8 @@ import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentSession
+import persona.core.domain.sort.fromSide
+import persona.core.domain.sort.named
 import persona.core.domain.tasks.ownerPendingCards
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -390,9 +392,12 @@ class RealInboxRepository(
             combine(sessions.sessions, interactions.pending, sessions.listStatus) { agents, waiting, status ->
                 Triple(agents.map { AgentSession(it) }, waiting.ownerPendingCards().map {
                     val askLine = inboxInteractionAskLine(it)
+                    val listed = agents.firstOrNull { agent -> agent.key == it.sessionKey }
+                    val card = it.named(listed)
+                    val bot = card.bot?.takeIf { bot -> bot.name.isNotBlank() }
                     InboxInteraction(it.id, it.machineId, it.sessionId, it.createdAt,
-                        agents.firstOrNull { agent -> agent.key == it.sessionKey }?.displayTitle.orEmpty(), it.summary, it.headline.shown,
-                        manager = it.manager, kind = it.kind, askLine = askLine)
+                        (if (card.bot != null) card.sessionTitle else listed?.displayTitle).orEmpty(), it.summary, it.headline.shown,
+                        manager = it.manager, kind = it.kind, askLine = askLine, bot = bot, side = it.fromSide)
                 }, status.loaded)
             }.collect { (agents, waiting, targetsReady) ->
                 current.update { it.copy(sessions = agents, interactions = waiting, targetsReady = targetsReady) }

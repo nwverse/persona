@@ -36,7 +36,7 @@ func (c *Component) ToolCaller(ctx context.Context, machine, session string) boo
 	if machine == "" || session == "" {
 		return false
 	}
-	return c.host.MainOn(ctx, machine, session)
+	return c.isMainOn(ctx, machine, session)
 }
 
 // ReadToolCaller says whether external_sources_read serves session on machine:
@@ -54,10 +54,10 @@ func (c *Component) ReadToolCaller(ctx context.Context, machine, session string)
 // SourceTools are the external source tools: main gets read and write; direction leaders get read-only access.
 func (c *Component) SourceTools(ctx context.Context, machine, session string) []proto.Tool {
 	if c.ToolCaller(ctx, machine, session) {
-		return c.host.ToolsNamed(ctx, ReadTool, WriteTool)
+		return c.toolsNamed(ctx, ReadTool, WriteTool)
 	}
 	if c.ReadToolCaller(ctx, machine, session) {
-		return c.host.ToolsNamed(ctx, ReadTool)
+		return c.toolsNamed(ctx, ReadTool)
 	}
 	return nil
 }
@@ -199,10 +199,10 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 	card := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: WriteTool, Summary: change.summary,
-		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(c.host.CardWait()),
+		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(c.cardWaitDuration()),
 	}
 	deniedText := i18n.T(l, "assistant-external_sources.declined")
-	outcome, err := c.host.WaitPreparedCard(ctx, card, approvalops.Operation{
+	outcome, err := c.waitPreparedCard(ctx, card, approvalops.Operation{
 		Denied:  deniedText,
 		Durable: buildExternalSourcesDurable(call, in, change.before, card, deniedText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
@@ -352,7 +352,7 @@ func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTarg
 	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	if _, exists := c.host.TodoTitle(string(id)); !exists {
+	if _, exists := c.todoTitle(string(id)); !exists {
 		return db.ErrTodoNotFound
 	}
 	return nil
@@ -384,17 +384,17 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 			}
 		}
 	} else if binding.TargetKind == w.ExternalTargetTodo {
-		if title, ok := c.host.TodoTitle(label); ok && title != "" {
+		if title, ok := c.todoTitle(label); ok && title != "" {
 			label = title
 		}
-	} else if name, exists, loaded := c.host.Direction(ctx, label); loaded && exists && name != "" {
+	} else if name, exists, loaded := c.directionSnapshot(ctx, label); loaded && exists && name != "" {
 		label = name
 	}
 	return externalSourceLabel(binding.ExternalRef) + " → " + textfmt.Clip(textfmt.OneLine(label), 120)
 }
 
 // LookupBindingLabels returns privacy-safe (targetKind, title) pairs for explicit external
-// bindings matching path, resolving direction names and to-do titles through the Host.
+// bindings matching path, resolving direction names and to-do titles through the wired collaborators.
 func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRef) [][2]string {
 	if c == nil || len(path) == 0 {
 		return nil
@@ -411,11 +411,11 @@ func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRe
 	for _, m := range res.Matches {
 		label := strings.TrimSpace(m.TargetTitle)
 		if label == "" && m.TargetKind == w.ExternalTargetDirection {
-			if name, exists, loaded := c.host.Direction(ctx, string(m.TargetID)); loaded && exists {
+			if name, exists, loaded := c.directionSnapshot(ctx, string(m.TargetID)); loaded && exists {
 				label = strings.TrimSpace(name)
 			}
 		} else if label == "" && m.TargetKind == w.ExternalTargetTodo {
-			if title, found := c.host.TodoTitle(string(m.TargetID)); found {
+			if title, found := c.todoTitle(string(m.TargetID)); found {
 				label = strings.TrimSpace(title)
 			}
 		}

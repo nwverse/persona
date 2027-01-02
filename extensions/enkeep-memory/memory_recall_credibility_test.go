@@ -73,11 +73,20 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:   "s8_openwechat_empty_authority_and_session_class_admitted",
+			name:   "s8_wechat_empty_authority_and_session_class_admitted",
 			domain: "work",
 			evs: []entry.Evidence{
 				noiseEv,
-				{Source: entry.SrcChat, Ref: "chats/openwechat-room-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+				{Source: entry.SrcChat, Ref: "chats/wechat-room-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
+			},
+			wantOK: true,
+		},
+		{
+			name:   "s8_wechat_connector_suffix_empty_authority_and_session_class_admitted",
+			domain: "work",
+			evs: []entry.Evidence{
+				noiseEv,
+				{Source: entry.SrcChat, Ref: "chats/customwechat-room-1", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
 			wantOK: true,
 		},

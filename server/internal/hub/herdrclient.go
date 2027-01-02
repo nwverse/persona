@@ -58,7 +58,7 @@ func (h *Hub) herdrOpen(ctx context.Context, c *client, machineID, id, sessionID
 		end("bad request", "bad_request")
 		return
 	}
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil {
 		end("unknown machine", "")
 		return
@@ -208,7 +208,7 @@ func (h *Hub) drainTerminalCommands(q *terminalQueue) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	q.Drain(&t.mu, func(cmd terminalCommand) {
-		if m := h.localMachine(cmd.view.machineID); m != nil {
+		if m := h.reg().MachineByID(cmd.view.machineID); m != nil {
 			_ = m.notify(cmd.event, cmd.params)
 		}
 	}, func(cmd terminalCommand) {
@@ -222,7 +222,7 @@ func (h *Hub) drainTerminalCommands(q *terminalQueue) {
 
 // fullStopNode tells the node to end a view's client.
 func (h *Hub) fullStopNode(r *fullRelay) {
-	if m := h.localMachine(r.machineID); m != nil {
+	if m := h.reg().MachineByID(r.machineID); m != nil {
 		stop := func() { _ = m.notify("herdr.client.close", map[string]any{"client_id": r.nodeID}) }
 		h.fulls.mu.Lock()
 		defer h.fulls.mu.Unlock()
@@ -399,7 +399,7 @@ func (h *Hub) fullKeepalive(ctx context.Context) {
 		}
 		t.mu.Unlock()
 		for mid, ids := range byMachine {
-			if m := h.localMachine(mid); m != nil {
+			if m := h.reg().MachineByID(mid); m != nil {
 				_ = m.notify("herdr.client.keepalive", map[string]any{"client_ids": ids})
 			}
 		}

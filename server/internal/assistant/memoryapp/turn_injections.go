@@ -93,10 +93,11 @@ func SanitizeTurnMemorySummary(raw string) string {
 // Both hold the same entries, without a count or size limit of their own.
 // An optional callback receives the closed reason when nothing survives; it
 // never receives entry text or source ids.
-func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string, note ...func(reason string)) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection) {
+func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string, note ...func(reason string)) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection, map[string]int) {
 	d := prompts.StandingMemory{Language: lang}
 	var sent []proto.AssistantEntry
 	var injected []proto.TurnMemoryInjection
+	rendered := map[string]int{}
 	skippedDedup, skippedContent := 0, 0
 	for _, e := range entries {
 		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
@@ -108,10 +109,12 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 			skippedContent++
 			continue
 		}
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: FactLine(e.PromptText(lang))})
+		line := FactLine(e.PromptText(lang))
+		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		dedup.Add(id, key)
 		sent = append(sent, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
 		injected = append(injected, proto.TurnMemoryInjection{Source: ClassifyInjectionSource(e)})
+		rendered[id] = len(line)
 	}
 	section := ""
 	if len(d.Entries) > 0 {
@@ -127,7 +130,7 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 		}
 		note[0](reason)
 	}
-	return section, sent, injected
+	return section, sent, injected, rendered
 }
 
 func normalizeInjectionSource(src proto.MemoryInjectionSource) proto.MemoryInjectionSource {

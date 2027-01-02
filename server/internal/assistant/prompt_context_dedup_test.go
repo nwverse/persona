@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,14 +73,14 @@ func TestPromptContextDedupSettings(t *testing.T) {
 
 func TestPromptContextDedupSuperviseWakeup(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
-	conflict := prompts.SuperviseEntry{ID: "todo_one", Title: "Update the build", Kind: sigPRConflict, Detail: "The delivery PR conflicts",
+	conflict := prompts.SuperviseEntry{ID: "todo_one", Title: "Update the build", Kind: supervisequeue.SigPRConflict, Detail: "The delivery PR conflicts",
 		DoneWhen: []string{"Build passes"}, Asked: "Use the updated build inputs.", Last: "Previous worker preview", LastAt: time.Unix(100, 0),
 		Evidence: []string{"Current criterion evidence"}}
 	idle := conflict
-	idle.Kind, idle.Detail, idle.Last, idle.LastAt = sigIdle, "The worker left a checkpoint", "Latest worker answer", time.Unix(200, 0)
+	idle.Kind, idle.Detail, idle.Last, idle.LastAt = supervisequeue.SigIdle, "The worker left a checkpoint", "Latest worker answer", time.Unix(200, 0)
 	idle.Evidence = []string{"Current criterion evidence", "Checkpoint evidence"}
-	other := prompts.SuperviseEntry{ID: "todo_two", Title: "Another task", Kind: sigIdle}
-	untasked := prompts.SuperviseEntry{Title: "Unbound signal", Kind: sigAgentSendReplies}
+	other := prompts.SuperviseEntry{ID: "todo_two", Title: "Another task", Kind: supervisequeue.SigIdle}
+	untasked := prompts.SuperviseEntry{Title: "Unbound signal", Kind: supervisequeue.SigAgentSendReplies}
 	render := func() string {
 		return s.renderQueuedDigest(t.Context(), s.settings(t.Context()).Main, []prompts.SuperviseEntry{conflict, other, idle, untasked, untasked})
 	}

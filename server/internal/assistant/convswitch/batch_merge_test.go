@@ -164,7 +164,7 @@ func TestBatchConfirmationAndAdmissionRace(t *testing.T) {
 		t.Run(when, func(t *testing.T) {
 			ctx := t.Context()
 			base := platformtest.NewBase(t)
-			c := New(chatHost{fakeHost: fakeHost{base}, switches: &chatSwitches{}})
+			c := New(fakeHost{base}, testOpts(&chatSwitches{})...)
 			other := New(fakeHost{base})
 			compete := func() {
 				var state ConversationSwitchState
@@ -202,7 +202,7 @@ func TestBatchAdmissionFailureDoesNotRunChat(t *testing.T) {
 	base := platformtest.NewBase(t)
 	base.SetSessions("server", proto.Session{SessionID: "one", Assistant: true})
 	switches := &chatSwitches{}
-	c := New(chatHost{fakeHost: fakeHost{base}, switches: switches})
+	c := New(fakeHost{base}, testOpts(switches)...)
 	q := assistantwire.ChatModelSwitchReq{Target: assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: "server", SessionID: "one"}, MessageID: "one", Reset: true}
 	injected := errors.New("write failed")
 	base.MemStore().FailPuts(injected)
@@ -213,7 +213,7 @@ func TestBatchAdmissionFailureDoesNotRunChat(t *testing.T) {
 
 func TestBatchConfirmationCannotAddResolvedMember(t *testing.T) {
 	base := platformtest.NewBase(t)
-	c := New(chatHost{fakeHost: fakeHost{base}, switches: &chatSwitches{}})
+	c := New(fakeHost{base}, testOpts(&chatSwitches{})...)
 	// The same prefix resolves to another conversation while approval is open.
 	member := "first"
 	resolve := func(context.Context, string, string) (proto.Session, error) {
@@ -266,7 +266,7 @@ func TestBatchSettlesInThePassAfterAdmission(t *testing.T) {
 		return changed
 	}
 	observer := batchObserver{observe: func(k OperationKey) Receipt { return k.Accepted(proto.SwitchHandoff) }}
-	c := New(chatHost{fakeHost{base}, observer}, settle)
+	c := New(fakeHost{base}, testOpts(observer, WithPolicies(settle))...)
 	b := queuedBatch("rotation", "one")
 	b.AutoFresh = &ConversationSwitchAutoFresh{ActivityAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("local", 0))}
 	var state ConversationSwitchState

@@ -16,12 +16,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 var (
@@ -112,11 +118,11 @@ func TestCodexHeldOpenTurnDegradesWhenStalled(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			n.codices.scan = func() []codexProcess {
-				return []codexProcess{{pid: os.Getpid(), home: home, endpoint: tc.endpoint}}
-			}
-			n.discoverCodex()
-			id := n.registerCodex(home, remoteRaw, path)
+			setProcesses(n, func() []codexdiscovery.Process {
+				return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: tc.endpoint}}
+			})
+			n.codexPool.Discover()
+			id := n.codexPool.Register(home, remoteRaw, path)
 			s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 			if s.Status != tc.wantStatus || s.ReadOnlyReason != tc.wantReason || s.Capabilities.Send {
 				t.Fatalf("status=%q reason=%q send=%v, want status=%q reason=%q",
@@ -146,17 +152,16 @@ func TestCodexHeldSharedAppServerSurfacesConnectionReason(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: os.Getpid(), home: home, endpoint: endpoint}}
-		}
-		n.discoverCodex()
-		n.ensureCodexRemote(t.Context(), proto.CodexServer{ID: "srv-unreachable", Home: canonicalCodexHome(home, n.home), Endpoint: endpoint})
-		waitFor(t, "unreachable diagnostic recorded", func() bool {
-			n.codices.mu.Lock()
-			defer n.codices.mu.Unlock()
-			return n.codices.remoteDiags[endpoint] == codexDiagUnreachable
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: endpoint}}
 		})
-		id := n.registerCodex(home, remoteRaw, path)
+		n.codexPool.Discover()
+		n.codexPool.AttachServers(t.Context(), []proto.CodexServer{{ID: "srv-unreachable", Home: canonicalCodexHome(home, n.home), Endpoint: endpoint}})
+		waitFor(t, "unreachable diagnostic recorded", func() bool {
+
+			return n.codexPool.SharedReadOnlyReason(home, endpoint) == i18n.T(i18n.Default, "codex-history.shared_unreachable")
+		})
+		id := n.codexPool.Register(home, remoteRaw, path)
 		s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 		want := i18n.T(i18n.Default, "codex-history.shared_unreachable")
 		if s.ReadOnlyReason != want {
@@ -169,8 +174,8 @@ func TestCodexHeldSharedAppServerSurfacesConnectionReason(t *testing.T) {
 		home := t.TempDir()
 		otherHome := t.TempDir()
 		cwd := t.TempDir()
-		fix := &remoteFixture{home: otherHome}
-		srv := httptest.NewServer(http.HandlerFunc(fix.serve))
+		fix := &codexdriver.Server{Home: otherHome}
+		srv := httptest.NewServer(http.HandlerFunc(fix.Serve))
 		defer srv.Close()
 		endpoint := "ws" + strings.TrimPrefix(srv.URL, "http")
 
@@ -181,17 +186,16 @@ func TestCodexHeldSharedAppServerSurfacesConnectionReason(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: os.Getpid(), home: home, endpoint: endpoint}}
-		}
-		n.discoverCodex()
-		n.ensureCodexRemote(t.Context(), proto.CodexServer{ID: "srv-mismatch", Home: canonicalCodexHome(home, n.home), Endpoint: endpoint})
-		waitFor(t, "home mismatch diagnostic recorded", func() bool {
-			n.codices.mu.Lock()
-			defer n.codices.mu.Unlock()
-			return n.codices.remoteDiags[endpoint] == codexDiagHomeMismatch
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: endpoint}}
 		})
-		id := n.registerCodex(home, remoteRaw, path)
+		n.codexPool.Discover()
+		n.codexPool.AttachServers(t.Context(), []proto.CodexServer{{ID: "srv-mismatch", Home: canonicalCodexHome(home, n.home), Endpoint: endpoint}})
+		waitFor(t, "home mismatch diagnostic recorded", func() bool {
+
+			return n.codexPool.SharedReadOnlyReason(home, endpoint) == i18n.T(i18n.Default, "codex-history.shared_home_mismatch")
+		})
+		id := n.codexPool.Register(home, remoteRaw, path)
 		s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 		want := i18n.T(i18n.Default, "codex-history.shared_home_mismatch")
 		if s.ReadOnlyReason != want {
@@ -211,17 +215,18 @@ func TestCodexHeldSharedAppServerSurfacesConnectionReason(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: os.Getpid(), home: home, endpoint: "unix://"}}
-		}
-		n.discoverCodex()
-		id := n.registerCodex(home, remoteRaw, path)
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: "unix://"}}
+		})
+		n.codexPool.Discover()
+		id := n.codexPool.Register(home, remoteRaw, path)
 		s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 		want := i18n.T(i18n.Default, "codex-history.shared_endpoint_invalid")
 		wantEP := codexhome.ResolvedEndpoint(canonicalCodexHome(home, n.home), "unix://", codexhome.ControlEndpoint(canonicalCodexHome(home, n.home)))
-		n.codices.mu.Lock()
-		gotEP := n.codices.liveEndpoints[id]
-		n.codices.mu.Unlock()
+
+		_, _, _, _, _, endpoints := n.codexPool.ListSnapshot(n.codexPool.Inventory())
+		gotEP := endpoints[id]
+
 		if s.ReadOnlyReason != want || gotEP != wantEP {
 			t.Fatalf("ReadOnlyReason = %q (want %q), endpoint=%q (want %q)", s.ReadOnlyReason, want, gotEP, wantEP)
 		}
@@ -239,11 +244,11 @@ func TestCodexHeldSharedAppServerSurfacesConnectionReason(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: os.Getpid(), home: home, endpoint: remote.spec.Endpoint}}
-		}
-		n.discoverCodex()
-		id := n.registerCodex(home, remoteRaw, path)
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: remote.Spec().Endpoint}}
+		})
+		n.codexPool.Discover()
+		id := n.codexPool.Register(home, remoteRaw, path)
 		s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 		want := i18n.T(i18n.Default, "codex-history.shared_not_loaded")
 		if s.ReadOnlyReason != want {
@@ -288,16 +293,16 @@ func TestCodexTakeoverHostSelectsAvailableLauncher(t *testing.T) {
 
 			gotCtx, err := n.takeoverHost(context.Background())
 			if tc.wantKind != "" {
-				if err != nil || n.startKind(gotCtx) != tc.wantKind {
-					t.Fatalf("takeoverHost = (%q, %v), want %q", n.startKind(gotCtx), err, tc.wantKind)
+				if err != nil || n.StartKind(gotCtx) != tc.wantKind {
+					t.Fatalf("takeoverHost = (%q, %v), want %q", n.StartKind(gotCtx), err, tc.wantKind)
 				}
 			} else if err == nil {
-				t.Fatalf("expected error from takeoverHost, got %q", n.startKind(gotCtx))
+				t.Fatalf("expected error from takeoverHost, got %q", n.StartKind(gotCtx))
 			}
 
 			cwd := t.TempDir()
 			path := writeCodexTestRollout(t, n.codexHome(), startThread, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-			id := n.registerCodex(n.codexHome(), startThread, path)
+			id := n.codexPool.Register(n.codexHome(), startThread, path)
 			s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 			if (s.Capabilities.Takeover != nil) != tc.wantCapability {
 				t.Fatalf("takeover cap = %+v, want present=%v", s.Capabilities.Takeover, tc.wantCapability)
@@ -314,18 +319,18 @@ func TestCodexTakeoverColdActivatesOnSharedRemoteWithoutTerminalEngine(t *testin
 	home := n.codexHome()
 	cwd := t.TempDir()
 	path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 
 	f, remote := connectRemoteFixture(t, n, home, "shared-cold")
-	f.mu.Lock()
-	f.response = func(method string, p map[string]any) (any, bool) {
+	f.Mu.Lock()
+	f.Response = func(method string, p map[string]any) (any, bool) {
 		if method == "thread/resume" {
 			tid, _ := p["threadId"].(string)
-			f.mu.Lock()
-			if !slices.Contains(f.threads, tid) {
-				f.threads = append(f.threads, tid)
+			f.Mu.Lock()
+			if !slices.Contains(f.Threads, tid) {
+				f.Threads = append(f.Threads, tid)
 			}
-			f.mu.Unlock()
+			f.Mu.Unlock()
 			return map[string]any{
 				"thread": map[string]any{
 					"id":     tid,
@@ -338,27 +343,27 @@ func TestCodexTakeoverColdActivatesOnSharedRemoteWithoutTerminalEngine(t *testin
 		}
 		return nil, false
 	}
-	f.mu.Unlock()
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
+	f.Mu.Unlock()
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
 	s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 	if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.CanResume || s.Capabilities.Takeover.Running {
 		t.Fatalf("expected cold-activatable takeover cap, got %+v", s.Capabilities.Takeover)
 	}
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume || plan.Running {
 		t.Fatalf("prepare = (%+v, %v)", plan, err)
 	}
-	activated, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+	activated, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 	if err != nil {
 		t.Fatalf("commit cold activation failed: %v", err)
 	}
-	if activated.SessionID != id || activated.SourceKind != "codex_app_server" || activated.SourceInstanceID != remote.spec.ID || !activated.Capabilities.Send || !activated.Attached || activated.ReadOnlyReason != "" {
+	if activated.SessionID != id || activated.SourceKind != "codex_app_server" || activated.SourceInstanceID != remote.Spec().ID || !activated.Capabilities.Send || !activated.Attached || activated.ReadOnlyReason != "" {
 		t.Fatalf("activated session = %+v, caps = %+v", activated, activated.Capabilities)
 	}
-	if f.count("thread/resume") != 1 {
-		t.Fatalf("thread/resume calls = %d, want 1", f.count("thread/resume"))
+	if f.Count("thread/resume") != 1 {
+		t.Fatalf("thread/resume calls = %d, want 1", f.Count("thread/resume"))
 	}
 }
 
@@ -368,15 +373,15 @@ func TestSendCodexDoesNotColdResumeOnSharedRemote(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	path := writeCodexTestRollout(t, home, remoteRaw, t.TempDir(), "codex-tui", "cli", time.Now())
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 	f, _ := connectRemoteFixture(t, n, home, "shared-cold")
 	row := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 	if row.Capabilities.Send || row.Capabilities.Takeover == nil || !row.Capabilities.Takeover.CanResume {
 		t.Fatalf("cold history should be read-only with its takeover offered: %+v (%+v)", row.Capabilities, row.Capabilities.Takeover)
 	}
-	err := n.send(t.Context(), id, "continue", nil, sendOpts{})
-	if refusalCode(err) == "" || f.count("thread/resume") != 0 || f.count("turn/start") != 0 {
-		t.Fatalf("send = %v, resumes = %v, turns = %v", err, f.sent("thread/resume"), f.sent("turn/start"))
+	err := n.sender().Send(t.Context(), id, "continue", nil, inputwire.SendOptions{})
+	if refusalCode(err) == "" || f.Count("thread/resume") != 0 || f.Count("turn/start") != 0 {
+		t.Fatalf("send = %v, resumes = %v, turns = %v", err, f.Sent("thread/resume"), f.Sent("turn/start"))
 	}
 }
 
@@ -386,21 +391,21 @@ func TestCodexTakeoverColdActivateMapsWriterConflictAndEncryptedFailure(t *testi
 		home := n.codexHome()
 		cwd := t.TempDir()
 		path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-		id := n.registerCodex(home, remoteRaw, path)
+		id := n.codexPool.Register(home, remoteRaw, path)
 		f, _ := connectRemoteFixture(t, n, home, "shared-conflict")
-		f.mu.Lock()
-		f.reject = "thread/resume"
-		f.rejectCode = -32600
-		f.rejectMessage = "thread already has an active writer"
-		f.mu.Unlock()
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		f.Mu.Lock()
+		f.Reject = "thread/resume"
+		f.RejectCode = -32600
+		f.RejectMessage = "thread already has an active writer"
+		f.Mu.Unlock()
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false); refusalCode(err) != "codex_takeover_writer_busy" {
+		if _, err := n.handoff().Commit(context.Background(), id, plan.Token, false); refusalCode(err) != "codex_takeover_writer_busy" {
 			t.Fatalf("writer conflict err = %v, want codex_takeover_writer_busy", err)
 		}
 	})
@@ -410,21 +415,21 @@ func TestCodexTakeoverColdActivateMapsWriterConflictAndEncryptedFailure(t *testi
 		home := n.codexHome()
 		cwd := t.TempDir()
 		path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-		id := n.registerCodex(home, remoteRaw, path)
+		id := n.codexPool.Register(home, remoteRaw, path)
 		f, _ := connectRemoteFixture(t, n, home, "shared-encrypted")
-		f.mu.Lock()
-		f.reject = "thread/resume"
-		f.rejectCode = -32000
-		f.rejectMessage = "invalid_encrypted_content: unable to decrypt"
-		f.mu.Unlock()
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		f.Mu.Lock()
+		f.Reject = "thread/resume"
+		f.RejectCode = -32000
+		f.RejectMessage = "invalid_encrypted_content: unable to decrypt"
+		f.Mu.Unlock()
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false); refusalCode(err) != "codex_takeover_continue_only" {
+		if _, err := n.handoff().Commit(context.Background(), id, plan.Token, false); refusalCode(err) != "codex_takeover_continue_only" {
 			t.Fatalf("encrypted failure err = %v, want codex_takeover_continue_only", err)
 		}
 		s := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
@@ -440,7 +445,7 @@ func TestCodexTakeoverSupportsNonDefaultCodexHome(t *testing.T) {
 		altHome := t.TempDir()
 		rawThread := remoteOther
 		path := writeCodexTestRollout(t, altHome, rawThread, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-		id := n.registerCodex(altHome, rawThread, path)
+		id := n.codexPool.Register(altHome, rawThread, path)
 		if id == rawThread || !strings.HasPrefix(id, "c0de-") {
 			t.Fatalf("expected opaque non-default id, got %q", id)
 		}
@@ -449,29 +454,27 @@ func TestCodexTakeoverSupportsNonDefaultCodexHome(t *testing.T) {
 		f.setScreen("w1:p2", cxReady)
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
-				src, _ := n.codexSource(id)
-				n.codices.mu.Lock()
-				n.codices.remotes["takeover-alt"] = &codexRemote{n: n, ready: true,
-					spec:    proto.CodexServer{ID: "takeover-alt", Home: src.home},
-					threads: map[string]remoteThread{rawThread: {id: rawThread, publicID: id, joined: true}}}
-				n.codices.mu.Unlock()
+				src, _ := n.codexPool.Source(id)
+
+				fixtureOwner(t, n, src.Home(), "takeover-alt", rawThread, true)
+
 			}
 		})
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
-		n.takeovers.shared = func(context.Context, codexSource) ([]string, error) {
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
+		n.writerSystem = sharedFixture{n.handoff().OS, func(context.Context, codexdaemon.Source) ([]string, error) {
 			return []string{"codex", "--remote", "unix:///shared/alt.sock"}, nil
-		}
+		}}
 
 		s := requireCodexSession(t, listSessions(t, n), id)
 		if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.CanResume {
 			t.Fatalf("non-default home takeover cap = %+v", s.Capabilities.Takeover)
 		}
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil || !plan.CanResume {
 			t.Fatalf("prepare = (%+v, %v)", plan, err)
 		}
-		resumed, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+		resumed, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -491,29 +494,29 @@ func TestCodexTakeoverSupportsNonDefaultCodexHome(t *testing.T) {
 		cwd := t.TempDir()
 		rawThread := remoteOther
 		path := writeCodexTestRollout(t, altHome, rawThread, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-		id := n.registerCodex(altHome, rawThread, path)
+		id := n.codexPool.Register(altHome, rawThread, path)
 		if !strings.HasPrefix(id, "c0de-") {
 			t.Fatalf("expected opaque id, got %q", id)
 		}
 		f, _ := connectRemoteFixture(t, n, altHome, "shared-alt")
 		var resumedRaw string
-		f.mu.Lock()
-		f.response = func(method string, p map[string]any) (any, bool) {
+		f.Mu.Lock()
+		f.Response = func(method string, p map[string]any) (any, bool) {
 			if method == "thread/resume" {
 				resumedRaw, _ = p["threadId"].(string)
 				return map[string]any{"thread": map[string]any{"id": resumedRaw, "cwd": cwd, "path": path, "status": map[string]any{"type": "idle"}}}, true
 			}
 			return nil, false
 		}
-		f.mu.Unlock()
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		f.Mu.Unlock()
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil || !plan.CanResume {
 			t.Fatalf("prepare = (%+v, %v)", plan, err)
 		}
-		sess, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+		sess, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -527,14 +530,14 @@ func TestCodexTakeoverInteractiveAndDesktopViewOnlyOrigins(t *testing.T) {
 	t.Run("interactive non-tui originator is eligible", func(t *testing.T) {
 		n, _, cwd := codexHistoryNode(t)
 		path := writeCodexTestRollout(t, n.codexHome(), remoteOther, cwd, "persona", "cli", time.Now().Add(-time.Minute))
-		id := n.registerCodex(n.codexHome(), remoteOther, path)
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		id := n.codexPool.Register(n.codexHome(), remoteOther, path)
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 		s := requireCodexSession(t, listSessions(t, n), id)
 		if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.CanResume {
 			t.Fatalf("interactive originator cap = %+v", s.Capabilities.Takeover)
 		}
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil || !plan.CanResume || plan.ContinuationPrompt == "" {
 			t.Fatalf("prepare = (%+v, %v)", plan, err)
 		}
@@ -548,20 +551,20 @@ func TestCodexTakeoverInteractiveAndDesktopViewOnlyOrigins(t *testing.T) {
 		}
 		at := time.Now().Add(-time.Minute)
 		path := writeCodexTestRollout(t, home, remoteOther, cwd, originator, "vscode", at, codexEventAt("task_started", at), codexEventAt("task_complete", at))
-		id := n.registerCodex(home, remoteOther, path)
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		id := n.codexPool.Register(home, remoteOther, path)
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
 		// The App's bundled stdio app-server keeps the App thread in continuation-only mode.
 		desktopRunning := true
-		n.codices.scan = func() []codexProcess {
+		setProcesses(n, func() []codexdiscovery.Process {
 			if desktopRunning {
-				return []codexProcess{{pid: 999999, home: home, endpoint: "stdio://", desktop: true}}
+				return []codexdiscovery.Process{{PID: 999999, Home: home, Endpoint: "stdio://", Desktop: true}}
 			}
 			return nil
-		}
-		n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
-		n.discoverCodex()
+		})
+
+		n.codexPool.Discover()
 
 		s := requireCodexSession(t, listSessions(t, n), id)
 		if s.Capabilities.Terminal {
@@ -570,14 +573,14 @@ func TestCodexTakeoverInteractiveAndDesktopViewOnlyOrigins(t *testing.T) {
 		if takeover := s.Capabilities.Takeover; takeover == nil || takeover.CanResume || takeover.Reason != "app_running" || !takeover.AppOwned {
 			t.Fatalf("running App takeover cap = %+v", takeover)
 		}
-		plan, err := n.prepareCodexTakeover(context.Background(), id)
+		plan, err := n.handoff().Prepare(context.Background(), id)
 		if err != nil || plan.CanResume || plan.Reason != "app_running" || plan.ContinuationPrompt == "" {
 			t.Fatalf("running App prepare = (%+v, %v)", plan, err)
 		}
 
 		// Desktop closed, no writer lock, no conflict: CanResume becomes true.
 		desktopRunning = false
-		n.discoverCodex()
+		n.codexPool.Discover()
 		s = requireCodexSession(t, listSessions(t, n), id)
 		if s.Capabilities.Terminal != terminalWhenClosed {
 			t.Fatalf("closed App terminal cap = %t, want %t", s.Capabilities.Terminal, terminalWhenClosed)
@@ -585,14 +588,14 @@ func TestCodexTakeoverInteractiveAndDesktopViewOnlyOrigins(t *testing.T) {
 		if takeover := s.Capabilities.Takeover; takeover == nil || !takeover.CanResume || !takeover.AppOwned {
 			t.Fatalf("closed App takeover cap = %+v", takeover)
 		}
-		plan, err = n.prepareCodexTakeover(context.Background(), id)
+		plan, err = n.handoff().Prepare(context.Background(), id)
 		if err != nil || !plan.CanResume || !plan.AppOwned {
 			t.Fatalf("closed App prepare = (%+v, %v)", plan, err)
 		}
 
 		// If desktop app starts between prepare and commit, commit must refuse writer_busy.
 		desktopRunning = true
-		if _, err := n.commitCodexTakeover(context.Background(), id, plan.Token, true); refusalCode(err) != "codex_takeover_writer_busy" {
+		if _, err := n.handoff().Commit(context.Background(), id, plan.Token, true); refusalCode(err) != "codex_takeover_writer_busy" {
 			t.Fatalf("desktop started mid-takeover err = %v, want codex_takeover_writer_busy", err)
 		}
 	}
@@ -613,8 +616,8 @@ func TestCodexTakeoverInteractiveAndDesktopViewOnlyOrigins(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				tid := newUUID()
 				path := writeCodexTestRollout(t, n.codexHome(), tid, cwd, tc.originator, tc.source, time.Now().Add(-time.Minute))
-				id := n.registerCodex(n.codexHome(), tid, path)
-				if _, err := n.prepareCodexTakeover(context.Background(), id); refusalCode(err) != "codex_takeover_unsupported" {
+				id := n.codexPool.Register(n.codexHome(), tid, path)
+				if _, err := n.handoff().Prepare(context.Background(), id); refusalCode(err) != "codex_takeover_unsupported" {
 					t.Fatalf("%s accepted: %v", tc.name, err)
 				}
 			})
@@ -631,7 +634,7 @@ func TestCodexTakeoverColdResumeSurvivesConcurrentRefresh(t *testing.T) {
 	home := n.codexHome()
 	cwd := t.TempDir()
 	path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 
 	readEntered := make(chan struct{})
 	releaseRead := make(chan struct{})
@@ -705,45 +708,25 @@ func TestCodexTakeoverColdResumeSurvivesConcurrentRefresh(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	rctx, rcancel := context.WithCancel(context.Background())
-	t.Cleanup(rcancel)
-	spec := proto.CodexServer{ID: "shared-race", Home: canonicalCodexHome(home, n.home), Endpoint: "ws" + strings.TrimPrefix(srv.URL, "http")}
-	n.ensureCodexRemote(rctx, spec)
-	var remote *codexRemote
-	waitFor(t, "concurrent remote connected", func() bool {
-		n.codices.mu.Lock()
-		c := n.codices.remotes[spec.ID]
-		n.codices.mu.Unlock()
-		if c == nil {
-			return false
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if !c.ready {
-			return false
-		}
-		remote = c
-		return true
-	})
-
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
+	remote := connectFixtureEndpoint(t, n, home, "shared-race", "ws"+strings.TrimPrefix(srv.URL, "http"))
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
 	mu.Lock()
 	blockNextRead = true
 	mu.Unlock()
 	refreshDone := make(chan error, 1)
 	go func() {
-		refreshDone <- remote.refresh()
+		refreshDone <- fixtureRefresh(remote)
 	}()
 	<-readEntered
 
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume {
 		close(releaseRead)
 		t.Fatalf("prepare = (%+v, %v)", plan, err)
 	}
-	activated, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+	activated, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 	if err != nil {
 		close(releaseRead)
 		t.Fatalf("commit cold activation failed: %v", err)
@@ -753,8 +736,8 @@ func TestCodexTakeoverColdResumeSurvivesConcurrentRefresh(t *testing.T) {
 		t.Fatalf("concurrent refresh failed: %v", err)
 	}
 
-	owner, thread, err := n.codexOwner(id)
-	if err != nil || owner != remote || !thread.joined || !activated.Capabilities.Send {
+	owner, thread, err := n.codexPool.Owner(id)
+	if err != nil || owner != remote || !thread.Joined() || !activated.Capabilities.Send {
 		t.Fatalf("cold-resumed thread lost after concurrent refresh: owner=%v thread=%+v err=%v", owner, thread, err)
 	}
 }
@@ -765,24 +748,24 @@ func TestCodexTakeoverColdResumeReceivesImmediateApprovalRequest(t *testing.T) {
 	home := n.codexHome()
 	cwd := t.TempDir()
 	path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 
 	f, _ := connectRemoteFixture(t, n, home, "shared-ask")
-	f.mu.Lock()
-	f.resumeRequest = true
-	f.mu.Unlock()
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
+	f.Mu.Lock()
+	f.ResumeRequest = true
+	f.Mu.Unlock()
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume {
 		t.Fatalf("prepare = (%+v, %v)", plan, err)
 	}
-	if _, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false); err != nil {
+	if _, err := n.handoff().Commit(context.Background(), id, plan.Token, false); err != nil {
 		t.Fatalf("commit cold activation failed: %v", err)
 	}
 	waitFor(t, "immediate approval request delivered on cold resume", func() bool {
-		return f.replyCount() == 1 && len(hub.interactions()) == 1
+		return f.ReplyCount() == 1 && len(hub.interactions()) == 1
 	})
 }
 
@@ -794,21 +777,21 @@ func TestCodexTakeoverRowReusesListPassDesktopProbe(t *testing.T) {
 	}
 	at := time.Now().Add(-time.Minute)
 	path := writeCodexTestRollout(t, home, remoteOther, cwd, "Codex Desktop", "vscode", at, codexEventAt("task_started", at), codexEventAt("task_complete", at))
-	id := n.registerCodex(home, remoteOther, path)
-	src, _ := n.codexSource(id)
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
+	id := n.codexPool.Register(home, remoteOther, path)
+	src, _ := n.codexPool.Source(id)
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
 	// A bus seen by the list pass still reports app_running even though a fresh probe would find no live socket.
 	pass := newListRound()
-	pass.codex.desktop[src.home] = true
-	got := n.codexTakeoverRowIn(id, src, quickMeta{}, false, pass.codexFacts())
+	pass.codex.desktop[src.Home()] = true
+	got := n.handoff().Row(id, src, codexhandoff.Turn{}, false, n.inspectRound(pass.codexFacts()))
 	if got == nil || got.CanResume || got.Reason != "app_running" || !got.AppOwned {
 		t.Fatalf("pass-cached desktop probe was bypassed: got %+v", got)
 	}
 
 	// prepareCodexTakeover always performs a fresh live probe (sees no bus) and permits idle activation.
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume {
 		t.Fatalf("prepare should perform live desktop probe, got (%+v, %v)", plan, err)
 	}
@@ -819,7 +802,7 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 	home := n.codexHome()
 	cwd := t.TempDir()
 	path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 
 	resumeEntered := make(chan struct{})
 	releaseResume := make(chan struct{})
@@ -890,37 +873,17 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 	}))
 	t.Cleanup(srv.Close)
 
-	rctx, rcancel := context.WithCancel(context.Background())
-	t.Cleanup(rcancel)
-	spec := proto.CodexServer{ID: "shared-rollback", Home: canonicalCodexHome(home, n.home), Endpoint: "ws" + strings.TrimPrefix(srv.URL, "http")}
-	n.ensureCodexRemote(rctx, spec)
-	var remote *codexRemote
-	waitFor(t, "rollback remote connected", func() bool {
-		n.codices.mu.Lock()
-		c := n.codices.remotes[spec.ID]
-		n.codices.mu.Unlock()
-		if c == nil {
-			return false
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if !c.ready {
-			return false
-		}
-		remote = c
-		return true
-	})
+	remote := connectFixtureEndpoint(t, n, home, "shared-rollback", "ws"+strings.TrimPrefix(srv.URL, "http"))
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
-
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume {
 		t.Fatalf("prepare = (%+v, %v)", plan, err)
 	}
 	commitDone := make(chan error, 1)
 	go func() {
-		_, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+		_, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 		commitDone <- err
 	}()
 	<-resumeEntered
@@ -932,7 +895,7 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 	mu.Unlock()
 	refreshDone := make(chan error, 1)
 	go func() {
-		refreshDone <- remote.refresh()
+		refreshDone <- fixtureRefresh(remote)
 	}()
 	<-readEntered
 
@@ -948,8 +911,8 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 	}
 
 	// Thread loaded on the server must be visible to codexOwner as non-provisional and unjoined.
-	owner, thread, err := n.codexOwner(id)
-	if err != nil || owner != remote || thread.provisional || thread.joined {
+	owner, thread, err := n.codexPool.Owner(id)
+	if err != nil || owner != remote || thread.Provisional() || thread.Joined() {
 		t.Fatalf("rolled-back provisional state resurrected: owner=%v thread=%+v err=%v", owner, thread, err)
 	}
 }
@@ -957,10 +920,11 @@ func TestCodexTakeoverColdResumeRollbackNotResurrectedByConcurrentRefresh(t *tes
 func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *testing.T) {
 	n := remoteTestNode(t)
 	hub := withFakeHub(t, n)
+	n.codexPool.Connect(n.peer, n.state, n.execution())
 	home := n.codexHome()
 	cwd := t.TempDir()
 	path := writeCodexTestRollout(t, home, remoteRaw, cwd, "codex-tui", "cli", time.Now().Add(-time.Minute))
-	id := n.registerCodex(home, remoteRaw, path)
+	id := n.codexPool.Register(home, remoteRaw, path)
 
 	releaseResume := make(chan struct{})
 	replyGot := make(chan agentexec.CodexMessage, 1)
@@ -1030,29 +994,27 @@ func TestCodexTakeoverColdResumeDeliversApprovalAnsweredBeforeResumeReply(t *tes
 	rctx, rcancel := context.WithCancel(context.Background())
 	t.Cleanup(rcancel)
 	spec := proto.CodexServer{ID: "shared-early-ask", Home: canonicalCodexHome(home, n.home), Endpoint: "ws" + strings.TrimPrefix(srv.URL, "http")}
-	n.ensureCodexRemote(rctx, spec)
+	n.codexPool.AttachServers(rctx, []proto.CodexServer{spec})
 	waitFor(t, "early-ask remote connected", func() bool {
-		n.codices.mu.Lock()
-		c := n.codices.remotes[spec.ID]
-		n.codices.mu.Unlock()
+
+		c := fixtureRemote(n, spec.ID)
+
 		if c == nil {
 			return false
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.ready
+		return c.LoadedThreads() != nil
 	})
 
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-	n.takeovers.lockHeld = func(codexSource) bool { return false }
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return false }}
 
-	plan, err := n.prepareCodexTakeover(context.Background(), id)
+	plan, err := n.handoff().Prepare(context.Background(), id)
 	if err != nil || !plan.CanResume {
 		t.Fatalf("prepare = (%+v, %v)", plan, err)
 	}
 	commitDone := make(chan error, 1)
 	go func() {
-		_, err := n.commitCodexTakeover(context.Background(), id, plan.Token, false)
+		_, err := n.handoff().Commit(context.Background(), id, plan.Token, false)
 		commitDone <- err
 	}()
 	// Wait until the hub received & answered the approval while thread/resume is still blocked!

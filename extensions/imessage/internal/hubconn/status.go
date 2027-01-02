@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/imessage/internal/imessagewire"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // Connector status states, the exact wire vocabulary of persona's server/internal/connectorwire at the pinned
@@ -156,7 +157,7 @@ func (c *Conn) Check(ctx context.Context) {
 		}
 		// Hand-to-Persona gates content reads; connector.list is a status read and is never gated. If a host still
 		// answers not_handed here, the last status stands rather than being replaced by an error.
-		if errors.Is(err, ErrNotHanded) {
+		if isNotHanded(err) {
 			return
 		}
 	}
@@ -228,6 +229,16 @@ func (c *Conn) Check(ctx context.Context) {
 			c.WakeWatch()
 		}
 	}
+}
+
+// isNotHanded recognizes both the local ErrNotHanded sentinel and the wire error code "not_handed".
+// ext.Error does not implement Is/Unwrap, so a coded error must be matched with errors.As.
+func isNotHanded(err error) bool {
+	if errors.Is(err, ErrNotHanded) {
+		return true
+	}
+	var coded *ext.Error
+	return errors.As(err, &coded) && coded.Code == "not_handed"
 }
 
 // explain is a failed call in the built-in's exact Chinese words for the app. The four original mappings are

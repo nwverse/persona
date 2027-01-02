@@ -108,44 +108,6 @@ func mcpTool(name string) proto.Tool {
 	return proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}
 }
 
-// compactJSON drops media / avatar noise and cuts long answers so they fit in the model's context.
-func compactJSON(raw json.RawMessage, max int) string {
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return clip(string(raw), max)
-	}
-	v = prune(v)
-	b, _ := json.Marshal(v)
-	if len(b) > max {
-		return cutUTF8(string(b), max) + "…(cut; narrow the query or page)"
-	}
-	return string(b)
-}
-
-// prune drops what a tool result does not need: avatars, thumbnails, highlights, emoji keys and empty values.
-func prune(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, val := range t {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "avatar") || strings.HasSuffix(lk, "thumbnail") || lk == "highlights" || lk == "emojikey" {
-				delete(t, k)
-				continue
-			}
-			if val == nil || val == "" || val == false {
-				delete(t, k)
-				continue
-			}
-			t[k] = prune(val)
-		}
-	case []any:
-		for i := range t {
-			t[i] = prune(t[i])
-		}
-	}
-	return v
-}
-
 func qrRows(text string) ([]string, int, error) {
 	code, err := qr.Encode(text, qr.L)
 	if err != nil {

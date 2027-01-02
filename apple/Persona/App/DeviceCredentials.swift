@@ -247,6 +247,16 @@ nonisolated enum DeviceCredentialTrade {
     }
 }
 
+extension AppModel {
+    /// This device's pairing with `group`'s hub, as what it keeps for that hub alone is filed under.
+    func phoneAccount(in group: String) -> String? {
+        if link(group)?.isDemo == true { return NavigationCounts.demo }
+        guard let pairing = registry.primary(group) else { return nil }
+        // Retain the account through a pairing-to-device credential trade, not a replacement pairing.
+        return pairing.id + "-" + (pairing.tradedPairing ?? DeviceCredentialTrade.fingerprint(pairing.config.token))
+    }
+}
+
 /// Grouping and ordering for Settings › Devices, shared with web and Android (pure, for the tests).
 nonisolated enum DeviceGroupKind: String, CaseIterable, Hashable, Sendable {
     case devices, browsers, links, integrations

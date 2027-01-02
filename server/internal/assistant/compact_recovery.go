@@ -7,12 +7,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -22,10 +25,6 @@ import (
 const compactRecoveryBytes = 6 * 1024
 
 type compactRecoveryData = prompts.CompactRecovery
-
-func recoveryTodoInScope(t Todo, session string, main bool) bool {
-	return main || truth.InScope(session, "", t.Origin, t.DirectionID, t.ConversationID) || t.Supervision != nil && t.Supervision.Supervisor == session
-}
 
 // compactRecoverySource reads only records in this managed conversation's scope. Agent outcomes are deliberately
 // excluded from user decisions. Thread/card/manual choices retain their own durable provenance.
@@ -38,7 +37,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	main := cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID
 	leader := s.runtimeLeadEligible(ctx, p.SessionID) && s.sameMachine(p.MachineID, s.directionMachine(ctx, cfg, p.SessionID))
 	loadErr := s.ensureTodosLoaded(ctx)
-	worker, isWorker := s.openTodoOfAgent(p.MachineID, p.SessionID)
+	worker, isWorker := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID})
 	// The owner's other conversations read their own scope, as a leader does, once the budget admits them (#24669).
 	if !main && !leader && !isWorker && s.compactRecoveryBudget(ctx, p) == 0 {
 		return out
@@ -48,7 +47,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		out.Unknown = "visibility"
 		return out
 	}
-	slices.SortFunc(todos, func(a, b Todo) int {
+	slices.SortFunc(todos, func(a, b todobook.Todo) int {
 		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
 			return c
 		}
@@ -56,7 +55,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	})
 	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden, nil})
 	waits.Apply(&out)
-	out.Waits = s.approvalDurable().AppendOwnPendingMessageSendWaits(ctx, out.Waits, p.MachineID, p.SessionID, s.physicalAliases)
+	out.Waits = s.Durable().AppendOwnPendingMessageSendWaits(ctx, out.Waits, p.MachineID, p.SessionID, s.PhysicalAliases)
 	slugs := []string{}
 	lead := p.SessionID
 	if isWorker {
@@ -137,7 +136,13 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		if leader {
 			projectSlug, _ = s.leaderBoundProject(ctx, p.SessionID)
 		}
-		for _, entry := range s.scopedLedgerUserDecisions(ctx, p.MachineID, p.SessionID, main, projectSlug, leaderDecisionsMax) {
+		ledger := s.visibleLedgerUserDecisions(ctx, p.MachineID, p.SessionID, main, projectSlug)
+		if main && loadErr == nil && s.mainStateAllowed(ctx, p.MachineID, p.SessionID) {
+			state := mainchat.NewRollingState(p.MachineID, p.SessionID, time.Now().In(s.location(ctx)), todos)
+			state.Decisions(decisions)
+			out.MainState = s.mainState(ctx, p.MachineID, p.SessionID, state, ledger)
+		}
+		for _, entry := range formatLedgerDecisions(ledger.Entries, leaderDecisionsMax) {
 			if norm := normalizeMemoryLine(entry.Text); norm != "" && !seenDecisions[norm] {
 				seenDecisions[norm] = true
 				out.Decisions = append(out.Decisions, entry)
@@ -187,7 +192,7 @@ func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) in
 		return compactRecoveryBytes
 	}
 	if s.ensureTodosLoaded(ctx) == nil {
-		if _, ok := s.openTodoOfAgent(p.MachineID, p.SessionID); ok {
+		if _, ok := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID}); ok {
 			return 3 * 1024
 		}
 	}
@@ -211,7 +216,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 }
 
 func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) ContextResult {
-	if p.RecoveryID == "" || s.schedule().CleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
+	if p.RecoveryID == "" || s.schedule().OwnerRunOmitsSnapshot(ctx, p.MachineID, p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
 		return ContextResult{}
 	}
 	budget := s.compactRecoveryBudget(ctx, p)
@@ -226,6 +231,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	}
 	if !cached {
 		data = s.compactRecoverySource(ctx, p)
+	} else if data.MainState != "" && !s.mainStateAllowed(ctx, p.MachineID, p.SessionID) {
+		data.MainState = ""
 	}
 	if p.RecoveryOnly {
 		if entry, ok := s.topics().RecoveryEntry(ctx, p); ok {
@@ -240,12 +247,12 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	}
 	data.Evidence = compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p))
 	cfg := s.settings(ctx)
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup(cfg.promptAutonomous()))}
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup())}
 }
 
 type waitHost struct {
 	s            *Service
-	todos        []Todo
+	todos        []todobook.Todo
 	machine, sid string
 	loadErr      error
 	hidden       map[string]bool
@@ -267,9 +274,9 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if lists == nil {
 		lists = machineSessions{}
 	}
-	refs := map[a2aRef][]string{}
+	refs := map[a2ahop.Ref][]string{}
 	if h.machine != "" && h.sid != "" {
-		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
+		refs[a2ahop.Ref{h.machine, h.sid}] = []string{h.sid}
 	}
 	cfg := s.settings(ctx)
 	if !s.accept.Ready(ctx) {
@@ -277,7 +284,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return
 	}
 	var queued map[string]*PlanTask
-	if slices.ContainsFunc(h.todos, func(t Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
+	if slices.ContainsFunc(h.todos, func(t todobook.Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
 		var err error
 		if queued, err = s.queuedTodoTasks(ctx); err != nil {
 			p.MissingLaunch()
@@ -292,13 +299,13 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		if a, readable, ok := s.accept.Read(t.ID); !readable {
 			p.Missing("acceptance")
-		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.OrchestrationPolicy, false) {
+		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.Permissions.SavedPolicy(), false) {
 			p.Acceptance(t.ID, a.IsDecision(), a.Held())
 		}
 		if t.DoneAt != nil {
 			continue
 		}
-		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
+		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todobook.TodoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
 			p.Launching(t.ID)
 		}
 		if t.Origin != "" && currentDelivery(t).WaitsForOwner() {
@@ -310,7 +317,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				ref := a2aRef{a.MachineID, a.SessionID}
+				ref := a2ahop.Ref{a.MachineID, a.SessionID}
 				refs[ref] = append(refs[ref], t.ID)
 			}
 		}
@@ -324,11 +331,11 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	// recorded in the question book, including workers of visible tasks.
 	main := cfg.Main
 	open := func(id string) bool {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return ok && t.DoneAt == nil && t.CancelledAt == nil
 	}
 	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), open, func(askTodo) bool { return false }) {
-		related := refs[a2aRef{a.AskerMachine, a.Asker}]
+		related := refs[a2ahop.Ref{a.AskerMachine, a.Asker}]
 		if !h.hidden[a.Asker] && (len(related) > 0 || h.sid == main && h.machine == cfg.mainRouteMachine()) {
 			p.Ask(a.TodoID, related...)
 		}
@@ -353,13 +360,13 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if len(refs) == 0 {
 		return
 	}
-	if batch, ok := s.store().(truth.ParticipantReader); ok {
-		truth.ReadParticipants(ctx, p, batch, refs, func(r a2aRef) db.A2AParticipant {
-			return db.A2AParticipant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
+	if batch, ok := s.a2aHop.A2AParticipantReader(); ok {
+		truth.ReadParticipants(ctx, p, batch, refs, func(r a2ahop.Ref) a2ahop.Participant {
+			return a2ahop.Participant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
 		})
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		p.Missing("a2a")
 		return
@@ -369,18 +376,56 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	}
 }
 
-func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, worker Todo, isWorker bool) ([]Todo, map[string]bool) {
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if isWorker && t.ID == worker.ID || !isWorker && recoveryTodoInScope(*t, sid, main) {
-			todos = append(todos, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, worker todobook.Todo, isWorker bool) ([]todobook.Todo, map[string]bool) {
+	todos := s.book().RecoveryTasks(sid, main, worker.ID, isWorker)
 	hidden := s.privateSeats(ctx, sid)
-	todos = slices.DeleteFunc(todos, func(t Todo) bool {
+	todos = slices.DeleteFunc(todos, func(t todobook.Todo) bool {
 		return hidden[t.Origin] || hidden[t.DirectionID] || hidden[t.ConversationID] || t.Supervision != nil && hidden[t.Supervision.Supervisor]
 	})
 	return todos, hidden
+}
+
+// RollingState reads the old main conversation while it is still selected.
+// Unlike the owner's general recovery view, this crosses a conversation boundary.
+func (h mainChatHost) RollingState(ctx context.Context, machine, sid string) string {
+	s := h.s
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if !s.mainStateAllowed(ctx, machine, sid) || s.ensureTodosLoaded(ctx) != nil {
+		return ""
+	}
+	hidden := s.privateSeats(ctx, sid)
+	if hidden == nil {
+		return ""
+	}
+	state := mainchat.NewRollingState(machine, sid, time.Now().In(s.location(ctx)), s.book().SegmentTasks(sid, hidden))
+	state.ReadDecisions(ctx, s.todoDB())
+	return s.mainState(ctx, machine, sid, state, s.visibleLedgerUserDecisions(ctx, machine, sid, true, ""))
+}
+
+func (s *Service) mainStateAllowed(ctx context.Context, machine, sid string) bool {
+	cfg, ok := s.savedSettings(ctx)
+	if !ok || sid == "" || sid != cfg.Main || machine != s.effective(ctx, cfg).mainRouteMachine() || !s.canReadPersonalMemory(ctx, machine, sid) {
+		return false
+	}
+	if other, known := s.notOwnerSession(ctx, machine, sid); !known || other {
+		return false
+	}
+	space, known := s.conversationSpace(ctx, sid)
+	return known && space == "" && !s.supervisionRoleOf(ctx, sid).IsLeader()
+}
+
+func (s *Service) mainState(ctx context.Context, machine, sid string, state *mainchat.RollingState, ledger assembled) string {
+	state.Ledger(ledger.Entries, ledger.Sensitive)
+	if row, ok := s.session(ctx, machine, sid); ok && row.Assistant && runSpace(row) == "" {
+		state.Workflows(row.Workflows)
+	}
+	if sc, err := s.schedule().LockedSchedule(ctx); err == nil {
+		state.Followups(sc.Tasks)
+		sc.Mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	return state.Summary()
 }

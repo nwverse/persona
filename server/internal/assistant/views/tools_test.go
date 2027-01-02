@@ -31,7 +31,7 @@ func TestRoutinePageWritable(t *testing.T) {
 	hub := newFakeHub().withMachine()
 	hub.base.SetSessions("server", proto.Session{SessionID: "side-1", Assistant: true}, proto.Session{SessionID: "side-2", Assistant: true})
 	h := &contractViewsHost{onStore: onStore{fakeHub: hub, store: st}, dashboards: true, routines: &contractPageRoutines{}}
-	writable := func(self string) error { return New(h).RoutinePageWritable(t.Context(), "server", self, id) }
+	writable := func(self string) error { return h.newComponent().RoutinePageWritable(t.Context(), "server", self, id) }
 	if err := writable("side-1"); err != nil {
 		t.Errorf("the dashboard's own conversation: %v", err)
 	}

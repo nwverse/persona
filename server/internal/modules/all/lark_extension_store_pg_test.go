@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,29 +23,13 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
+	botsyncstore "github.com/nwverse/persona/server/internal/botport/syncstore"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
-
-func storageDB(t *testing.T) *db.DB {
-	t.Helper()
-	address := os.Getenv(dbtest.Env)
-	if address == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	d, err := db.Open(t.Context(), address, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	if err := d.TruncateForTest(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
 
 // extensionRecords is one process of an installed extension on the host's real record storage.
 type extensionRecords struct {
@@ -134,10 +117,7 @@ func (r *extensionRecords) RecordsCommit(ctx context.Context, b ext.RecordBatch)
 		if err != nil {
 			return wire.RecordsCommitResult{}, err
 		}
-		kind := extension.RecordOpRemove
-		if op.Op == "put" {
-			kind = extension.RecordOpPut
-		}
+		kind := map[string]extension.RecordOpKind{"check": extension.RecordOpCheck, "put": extension.RecordOpPut, "remove": extension.RecordOpRemove}[op.Op]
 		ops[i] = extension.RecordOperation{Op: kind, Collection: extension.RecordCollection(op.Collection),
 			Key: extension.RecordLogicalKey(op.Key), Expected: extension.RecordRevision(rev)}
 		if op.Op == "put" {
@@ -172,11 +152,11 @@ type tables struct {
 }
 
 func (s tables) Cursors(ctx context.Context) (map[string]string, error) {
-	return s.d.LarkSyncCursors(ctx, s.key)
+	return botsyncstore.NewFromDB(s.d).LarkSyncCursors(ctx, s.key)
 }
 
 func (s tables) Index(ctx context.Context, keys []string) (map[string]syncread.IndexRecord, error) {
-	got, err := s.d.LarkSyncIndex(ctx, keys)
+	got, err := botsyncstore.NewFromDB(s.d).LarkSyncIndex(ctx, keys)
 	out := map[string]syncread.IndexRecord{}
 	for k, r := range got {
 		rec := syncread.IndexRecord{Key: r.Key, Kind: syncread.RecordKind(r.Kind), Revision: r.Revision, BodyHash: r.BodyHash}
@@ -189,7 +169,7 @@ func (s tables) Index(ctx context.Context, keys []string) (map[string]syncread.I
 }
 
 func (s tables) OutboxAfter(ctx context.Context, kind syncrun.Kind, after int64, limit int) ([]syncrun.Row, error) {
-	got, err := s.d.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxKind(kind), after, limit)
+	got, err := botsyncstore.NewFromDB(s.d).LarkSyncOutboxAfter(ctx, larksyncwire.OutboxKind(kind), after, limit)
 	var out []syncrun.Row
 	for _, o := range got {
 		out = append(out, syncrun.Row{Seq: o.Seq, Kind: syncrun.Kind(o.Kind), CanonicalKey: o.CanonicalKey, Payload: syncrun.RowPayload(o.Payload)})
@@ -210,7 +190,7 @@ func (s tables) Commit(ctx context.Context, cursors map[string]string, recs []sy
 	for _, o := range rows {
 		outbox = append(outbox, larksyncwire.OutboxRow{Kind: larksyncwire.OutboxKind(o.Kind), CanonicalKey: o.CanonicalKey, Payload: larksyncwire.OutboxPayload(o.Payload)})
 	}
-	return s.d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), s.key, cursors, index, outbox)
+	return botsyncstore.NewFromDB(s.d).CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), s.key, cursors, index, outbox)
 }
 
 // stored is everything a store holds that must be the same on both sides: not the times of the writes. Sequence numbers

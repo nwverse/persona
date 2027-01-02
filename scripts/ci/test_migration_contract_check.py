@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import io
 import os
@@ -673,6 +674,17 @@ class ShippedMembershipTests(unittest.TestCase):
     def test_missing_mirror_lists_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(frozenset(), mcc.grandfathered_keys(tmp))
+
+
+class ModuleDefinitionTests(unittest.TestCase):
+    def test_no_duplicate_top_level_definitions(self):
+        tree = ast.parse(Path(mcc.__file__).read_text(encoding="utf-8"), filename=mcc.__file__)
+        seen = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                seen.setdefault(node.name, []).append(node.lineno)
+        duplicates = {name: lines for name, lines in seen.items() if len(lines) > 1}
+        self.assertEqual({}, duplicates, "duplicate top-level definitions in migration_contract_check.py")
 
 
 if __name__ == "__main__":

@@ -78,13 +78,13 @@ func TestMoveCarriesEngineChoice(t *testing.T) {
 	orca := proto.EngineChoice{Hosts: []string{"orca"}, Default: "orca"}
 	a.set(func(k *engineKeeper) { k.choices["mb"] = orca })
 
-	if _, err := h.moveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	if c, ok := b.choice("mb"); !ok || !slices.Equal(c.Hosts, orca.Hosts) || c.Default != "orca" {
 		t.Fatalf("moved: the new manager has %v %v, want orca", c, ok)
 	}
-	if _, err := h.moveMachine(ctx, "plain", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "plain", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	if c, ok := b.choice("plain"); ok {
@@ -94,7 +94,7 @@ func TestMoveCarriesEngineChoice(t *testing.T) {
 	// Changed under the new manager, then moved back to the carrier: the carrier's older choice is replaced.
 	both := proto.EngineChoice{Hosts: []string{"herdr", "orca"}, Default: "herdr"}
 	b.set(func(k *engineKeeper) { k.choices["mb"] = both })
-	if _, err := h.moveMachine(ctx, "mb", assistantwire.AssistantID); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "mb", assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ := a.choice("mb"); !slices.Equal(c.Hosts, both.Hosts) || c.Default != "herdr" {
@@ -103,19 +103,19 @@ func TestMoveCarriesEngineChoice(t *testing.T) {
 
 	// A manager that can't store it: the computer stays where it is, with its engine.
 	b.set(func(k *engineKeeper) { k.refuse = true })
-	if _, err := h.moveMachine(ctx, "mb", "m-0b0b0b"); err == nil {
+	if _, err := h.reg().MoveMachine(ctx, "mb", "m-0b0b0b"); err == nil {
 		t.Fatal("moved to a manager that could not keep its engine choice")
 	}
-	if o := h.entryOwner("mb"); o != assistantwire.AssistantID {
+	if o := h.reg().EntryOwner("mb"); o != assistantwire.AssistantID {
 		t.Fatalf("owner %s after a refused move", o)
 	}
 
 	// An older manager on either side: the move goes, without the choice (as before).
 	b.set(func(k *engineKeeper) { k.refuse, k.old = false, true })
-	if _, err := h.moveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
 		t.Fatalf("to an older manager: %v", err)
 	}
-	if _, err := h.moveMachine(ctx, "mb", assistantwire.AssistantID); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "mb", assistantwire.AssistantID); err != nil {
 		t.Fatalf("from an older manager: %v", err)
 	}
 }

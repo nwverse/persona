@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/clock/clocktest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,7 +61,7 @@ func TestAgentsHighlightsSettingsLifecycle(t *testing.T) {
 
 	// Seed engagement before toggling to prove rollback is lossless.
 	tOpen := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
-	s.recordSessionOpenedAt(t.Context(), "m1", "s-keep", tOpen)
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "m1", "s-keep", tOpen)
 
 	// Enable with matching expected_agents_highlights=false -> persists and broadcasts assistant_settings.
 	f.mu.Lock()
@@ -97,7 +98,7 @@ func TestAgentsHighlightsSettingsLifecycle(t *testing.T) {
 	if w.Code != http.StatusOK || view.AgentsHighlights {
 		t.Fatalf("disable agents_highlights: code=%d on=%t body=%s", w.Code, view.AgentsHighlights, w.Body.String())
 	}
-	snap := s.engagementSnapshot(t.Context())
+	snap := s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	if !snap[[2]string{"m1", "s-keep"}].LastOpenedAt.Equal(tOpen) {
 		t.Fatalf("toggling off lost engagement data: %+v", snap)
 	}
@@ -110,9 +111,9 @@ func TestSessionEngagementIsolationAndEMA(t *testing.T) {
 
 	// 1. EMA dampening: first open adds 1.0; second open within 5 minutes does not double-count; open after 5 minutes adds again.
 	t0 := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
-	s.recordSessionOpenedAt(t.Context(), "m1", "s1", t0)
-	s.recordSessionOpenedAt(t.Context(), "m1", "s1", t0.Add(2*time.Minute))
-	snap := s.engagementSnapshot(t.Context())
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "m1", "s1", t0)
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "m1", "s1", t0.Add(2*time.Minute))
+	snap := s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	if got := snap[[2]string{"m1", "s1"}].OpenEMA; math.Abs(got-1.0) > 1e-6 {
 		t.Fatalf("open within 5m should not inflate open_ema: got %.4f, want 1.0", got)
 	}
@@ -121,8 +122,8 @@ func TestSessionEngagementIsolationAndEMA(t *testing.T) {
 	}
 
 	tLater := t0.Add(10 * time.Minute)
-	s.recordSessionOpenedAt(t.Context(), "m1", "s1", tLater)
-	snap = s.engagementSnapshot(t.Context())
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "m1", "s1", tLater)
+	snap = s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	if got := snap[[2]string{"m1", "s1"}].OpenEMA; got <= 1.9 || got >= 2.01 {
 		t.Fatalf("open after 5m should increment decayed open_ema (~2.0): got %.4f", got)
 	}
@@ -132,14 +133,14 @@ func TestSessionEngagementIsolationAndEMA(t *testing.T) {
 		Viewing: []assistantwire.SessionRef{{MachineID: "m1", SessionID: "s-viewed"}},
 	})
 	s.FleetEvent(t.Context(), assistantwire.EventClients, raw1)
-	snap = s.engagementSnapshot(t.Context())
+	snap = s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	if snap[[2]string{"m1", "s-viewed"}].LastOpenedAt.IsZero() {
 		t.Fatal("EventClients.Viewing did not record last_opened_at")
 	}
 
 	// 3. markSeen / bulk read MUST NEVER touch last_opened_at, last_user_msg_at, or open_ema.
 	s.markSeen(t.Context(), "m1", "s-bulk-read")
-	snap = s.engagementSnapshot(t.Context())
+	snap = s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	bulk := snap[[2]string{"m1", "s-bulk-read"}]
 	if bulk.SeenAt.IsZero() {
 		t.Fatal("markSeen did not record seen_at")
@@ -150,8 +151,8 @@ func TestSessionEngagementIsolationAndEMA(t *testing.T) {
 
 	// 4. User message updates last_user_msg_at and last_opened_at.
 	tMsg := t0.Add(20 * time.Minute)
-	s.recordSessionUserMessageAt(t.Context(), "m1", "s-spoke", tMsg)
-	snap = s.engagementSnapshot(t.Context())
+	s.fleet.list.UserMessage(t.Context(), activityHost{s}, "m1", "s-spoke", tMsg)
+	snap = s.fleet.list.HighlightActivity(t.Context(), activityHost{s})
 	spoke := snap[[2]string{"m1", "s-spoke"}]
 	if !spoke.LastUserMsgAt.Equal(tMsg) || !spoke.LastOpenedAt.Equal(tMsg) {
 		t.Fatalf("recordSessionUserMessageAt mismatch: %+v", spoke)
@@ -196,21 +197,21 @@ func TestAgentsHighlightsHTTPEndpoint(t *testing.T) {
 		{MachineID: "box", SessionID: "s-own-todo", Title: "My To-do", Cwd: "/workspace/mine", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-59 * time.Hour)},
 		{MachineID: "box", SessionID: "s-own", Title: "My Session", Cwd: "/workspace/mine", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-59 * time.Hour)},
 	})
-	agents := func(ids ...string) (out []TodoAgent) {
+	agents := func(ids ...string) (out []todobook.TodoAgent) {
 		for _, id := range ids {
-			out = append(out, TodoAgent{MachineID: "box", SessionID: id})
+			out = append(out, todobook.TodoAgent{MachineID: "box", SessionID: id})
 		}
 		return out
 	}
 	done := time.Now().Add(-24 * time.Hour) // todoReport keeps a done task's agents supervised for quietKeep
-	putTodo(s, Todo{ID: "td-task", Title: "Task", Origin: "conv-1", Supervision: &Supervision{Supervisor: "conv-1"}, Agents: agents("s-task-work", "s-task")})
-	putTodo(s, Todo{ID: "td-done", Title: "Done", Origin: "conv-1", Supervision: &Supervision{Supervisor: "conv-1"}, DoneAt: &done, Agents: agents("s-task-done")})
-	putTodo(s, Todo{ID: "td-own", Title: "Mine", Supervision: &Supervision{Supervisor: "conv-1"}, Agents: agents("s-own-todo")})
+	putTodo(s, todobook.Todo{ID: "td-task", Title: "Task", Origin: "conv-1", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, Agents: agents("s-task-work", "s-task")})
+	putTodo(s, todobook.Todo{ID: "td-done", Title: "Done", Origin: "conv-1", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, DoneAt: &done, Agents: agents("s-task-done")})
+	putTodo(s, todobook.Todo{ID: "td-own", Title: "Mine", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, Agents: agents("s-own-todo")})
 
-	s.recordSessionOpenedAt(t.Context(), "box", "s-pin", now.Add(-12*time.Hour))
-	s.recordSessionOpenedAt(t.Context(), "box", "s-quiet", now.Add(-24*time.Hour))
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "box", "s-pin", now.Add(-12*time.Hour))
+	s.fleet.list.Opened(t.Context(), activityHost{s}, "box", "s-quiet", now.Add(-24*time.Hour))
 	for _, id := range []string{"s-task", "s-task-done", "s-own-todo", "s-own"} {
-		s.recordSessionUserMessageAt(t.Context(), "box", id, now.Add(-60*time.Hour)) // the owner wrote to each 2.5 days ago
+		s.fleet.list.UserMessage(t.Context(), activityHost{s}, "box", id, now.Add(-60*time.Hour)) // the owner wrote to each 2.5 days ago
 	}
 
 	// Deterministic projection check via agentsHighlightsAt. The owner's own sessions they wrote to stay in Focused

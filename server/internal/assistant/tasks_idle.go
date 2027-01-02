@@ -22,17 +22,7 @@ func idlePrimed(machine string) [2]string { return [2]string{machine, ""} }
 // openTaskOf reports the activeBySession owner's open task, its last activity, and whether personal verification
 // protects it. Other callers (custody and archival) keep this single-owner meaning; idle sweeps use sessionTodoGate.
 func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userCheck bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	id, ok := s.todos.activeBySession[key]
-	if !ok {
-		return false, time.Time{}, false
-	}
-	t := s.todos.todos[id]
-	if t == nil {
-		return true, time.Time{}, false
-	}
-	return true, t.UpdatedAt, t.Supervision.state(*t) == reviewUserCheck
+	return s.book().OpenTaskOf(key)
 }
 
 // sessionTodoProtection collects pure facts for every open to-do linked to c (SessionID or alias), optionally excluding one to-do ID.
@@ -41,27 +31,7 @@ func (s *Service) sessionTodoProtection(machine string, c proto.Session, exclude
 	if len(excludeTodo) > 0 {
 		exclude = excludeTodo[0]
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	activeIDs, missingActive := map[string]bool{}, false
-	for k, activeID := range s.todos.activeBySession {
-		if activeID != "" && activeID != exclude && s.sameMachine(k[0], machine) && slices.Contains(ids, k[1]) {
-			activeIDs[activeID], missingActive = true, missingActive || s.todos.todos[activeID] == nil
-		}
-	}
-	var facts []idleclose.TodoGateFact
-	for id, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || id == exclude {
-			continue
-		}
-		if !activeIDs[id] && !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.active() && s.sameMachine(a.MachineID, machine) && slices.Contains(ids, a.SessionID)
-		}) {
-			continue
-		}
-		facts = append(facts, idleclose.NewTodoGateFact(t.UpdatedAt, orphanWaitsOnDecision(*t), t.Supervision.state(*t) == reviewUserCheck))
-	}
-	return idleclose.EvaluateTodoGateProtection(facts, missingActive)
+	return s.book().SessionProtection(machine, ids, exclude, s.sameMachine)
 }
 
 func rolePipelineHoldsSession(p *assistantwire.RolePipeline, machine string, ids []string, same func(string, string) bool) bool {
@@ -80,47 +50,16 @@ func rolePipelineHoldsSession(p *assistantwire.RolePipeline, machine string, ids
 	return false
 }
 
-func rolePipelineSummaryHoldsSession(p *assistantwire.RolePipelineSummary, machine string, ids []string, same func(string, string) bool) bool {
-	if p == nil || p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
-		return false
-	}
-	if h := p.Handler; h != nil && h.Kind == assistantwire.RolePipelineHandlerKindStageAgent &&
-		same(h.MachineID, machine) && slices.Contains(ids, h.SessionID) {
-		return true
-	}
-	return false
-}
-
 // sessionReleasedFromTasks reports whether c is unpinned by any active open-to-do/current stage and carries at
 // least one explicitly released (non-dismissed) task link, allowing idle superseded stage workers to retire on the
 // completed-tier schedule instead of remaining resident for IdleCloseHours.
 func (s *Service) sessionReleasedFromTasks(machine string, c proto.Session) bool {
 	ids := idleclose.SessionIDs(c)
-	released := false
-	var openTodoIDs []string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		if t.DoneAt == nil {
-			if rolePipelineSummaryHoldsSession(t.RolePipeline, machine, ids, s.sameMachine) {
-				s.todos.mu.RUnlock()
-				return false
-			}
-			openTodoIDs = append(openTodoIDs, t.ID)
-		}
-		for _, a := range t.Agents {
-			if a.DismissedAt == nil && a.ReleasedAt != nil && s.sameMachine(a.MachineID, machine) && slices.Contains(ids, a.SessionID) {
-				released = true
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
+	openIDs, released := s.book().ReleasedFromTasks(machine, ids, s.sameMachine)
 	if !released {
 		return false
 	}
-	for _, id := range openTodoIDs {
+	for _, id := range openIDs {
 		if rolePipelineHoldsSession(s.rolePipelines.Cached(id), machine, ids, s.sameMachine) {
 			return false
 		}
@@ -232,7 +171,7 @@ func (s *Service) sessionMemoryReclaimEligible(ctx context.Context, machineID st
 		return false
 	}
 	ids := idleclose.SessionIDs(c)
-	parkedTodoIDs, eligible := s.todos.memoryReclaimTasks(machineID, ids, s.sameMachine)
+	parkedTodoIDs, eligible := s.book().MemoryReclaimTasks(machineID, ids, s.sameMachine)
 	if !eligible {
 		return false
 	}
@@ -242,42 +181,6 @@ func (s *Service) sessionMemoryReclaimEligible(ctx context.Context, machineID st
 		}
 	}
 	return idleclose.RetirableAfter(c, c.UpdatedAt, now, 0)
-}
-
-// memoryReclaimTasks checks all session bindings in one snapshot and returns parked tasks for pipeline checks.
-func (b *todoBook) memoryReclaimTasks(machineID string, ids []string, sameMachine func(string, string) bool) ([]string, bool) {
-	var parkedTodoIDs []string
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	activeIDs := map[string]bool{}
-	for k, activeID := range b.activeBySession {
-		if activeID != "" && sameMachine(k[0], machineID) && slices.Contains(ids, k[1]) {
-			if b.todos[activeID] == nil {
-				return nil, false
-			}
-			activeIDs[activeID] = true
-		}
-	}
-	for id, t := range b.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() {
-			continue
-		}
-		linked := activeIDs[id] || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.active() && sameMachine(a.MachineID, machineID) && slices.Contains(ids, a.SessionID)
-		})
-		if !linked {
-			continue
-		}
-		if rolePipelineSummaryHoldsSession(t.RolePipeline, machineID, ids, sameMachine) {
-			return nil, false
-		}
-		// Preserve user_check and any non-parked open task; allow parked idle agents to reclaim under RAM pressure.
-		if t.Supervision == nil || t.Supervision.state(*t) != reviewParked || t.Supervision.parking() == nil {
-			return nil, false
-		}
-		parkedTodoIDs = append(parkedTodoIDs, id)
-	}
-	return parkedTodoIDs, true
 }
 
 // reclaimIdleAgentsOnMemoryPressure performs an immediate active reclaim pass over eligible completed and parked idle

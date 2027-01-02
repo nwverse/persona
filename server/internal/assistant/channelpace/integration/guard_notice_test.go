@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
@@ -167,8 +166,8 @@ func waitChannelState(t *testing.T, store *platformtest.ChannelStore, cond func(
 }
 
 type channelsJSON struct {
-	Runs          []*channel.Run       `json:"runs,omitempty"`
-	ChannelAnchor channelroute.Anchors `json:"channel_anchor,omitempty"`
+	Runs          []*channel.Run  `json:"runs,omitempty"`
+	ChannelAnchor channel.Anchors `json:"channel_anchor,omitempty"`
 }
 
 func newGuardService(t *testing.T, h *guardHub, store assistant.Store) *assistant.Service {
@@ -400,13 +399,13 @@ func (l *noticeLedger) LogicalConversation(context.Context, string, string) (*db
 func (l *noticeLedger) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
 	return []db.LogicalConversation{*l.conv}, nil
 }
-func (l *noticeLedger) RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error {
+func (l *noticeLedger) RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error {
 	return nil
 }
-func (l *noticeLedger) RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error {
+func (l *noticeLedger) RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error {
 	return nil
 }
-func (l *noticeLedger) RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte) error {
+func (l *noticeLedger) RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error {
 	return nil
 }
 func (l *noticeLedger) RecordTurnStop(context.Context, string, string) error { return nil }

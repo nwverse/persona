@@ -34,8 +34,11 @@ import PersonaWire
 /// A waiting session pushes only on its own hub's Assistant stack. Another group's card keeps the old open, which
 /// selects that group's Persona for an assistant conversation instead of leaving a foreign route on this hub's stack.
 @MainActor enum InboxWaitingOpen {
-    static func session(_ key: SessionKey, currentHub: String?, push: ((InboxChatRoute) -> Void)?, open: () -> Void) {
+    /// `asked`: the chat that asks is the one that opens, also where another page switched away from it (`AppModel.askedFor`).
+    static func session(_ key: SessionKey, currentHub: String?, push: ((InboxChatRoute) -> Void)?, open: () -> Void,
+                        asked: (SessionKey) -> Void = { AppModel.shared.askedFor($0) }) {
         if let push, key.group == currentHub {
+            asked(key)
             push(InboxChatRoute(key: key, manager: nil))
         } else {
             open()

@@ -20,12 +20,15 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"golang.org/x/sys/windows"
 )
 
 // Run Agent Here against a real herdr on Windows (#9854): the hub's panes.agent request, through the node's own
@@ -61,10 +64,10 @@ func TestLiveWindowsRunAgentHere(t *testing.T) {
 	// What TestMain and the test files' init changed for the unit tests goes back to production for this run: herdr on
 	// Windows names no pane shell (herdrstart_windows.go), claude's version is asked of the login shell (it decides
 	// --plugin-dir), and herdr orders the node's reports by time.
-	oldPaneShell, oldVersion, oldSeq := herdrPaneShell, claudeVersionOf, herdr.ReportSeq
-	herdrPaneShell, claudeVersionOf = func() string { return "" }, claudeVersion
+	oldPaneShell, oldVersion, oldSeq := termherdr.PaneShell, claudeVersionOf, herdr.ReportSeq
+	termherdr.PaneShell, claudeVersionOf = func() string { return "" }, claudeVersion
 	herdr.ReportSeq = func() int64 { return time.Now().UnixNano() }
-	t.Cleanup(func() { herdrPaneShell, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldVersion, oldSeq })
+	t.Cleanup(func() { termherdr.PaneShell, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldVersion, oldSeq })
 	cases := map[string]bool{}
 	for _, c := range strings.Split(os.Getenv("PERSONA_LIVE_CASES"), ",") {
 		if c = strings.TrimSpace(c); c != "" {
@@ -197,7 +200,7 @@ func TestLiveWindowsRunAgentHere(t *testing.T) {
 
 			switch tc.want {
 			case "refused":
-				if err == nil || rpcCode(err) != "pane_not_at_prompt" || !strings.Contains(err.Error(), "PING.EXE") {
+				if err == nil || runtimeextras.RPCCode(err) != "pane_not_at_prompt" || !strings.Contains(err.Error(), "PING.EXE") {
 					t.Errorf("want pane_not_at_prompt naming PING.EXE, got %v", err)
 				}
 				if len(typed) != 0 {
@@ -231,7 +234,7 @@ func TestLiveWindowsRunAgentHere(t *testing.T) {
 			if tc.under != "" && !strings.Contains(low, "bash.exe ← "+tc.under) {
 				t.Errorf("claude.exe's Git Bash does not run under %s: %s", tc.under, ch)
 			}
-			left, _ := filepath.Glob(filepath.Join(n.dir, startScriptPrefix+"*.sh"))
+			left, _ := filepath.Glob(filepath.Join(n.dir, startfile.StartScriptPrefix+"*.sh"))
 			if len(left) != 0 {
 				t.Errorf("start files left in the node's directory: %d", len(left))
 			}
@@ -254,8 +257,10 @@ func newRunHereNode(t *testing.T, dir, bin string, c *herdr.Client) *Node {
 	n.home, n.dir, n.bin = home, dir, bin
 	n.hosts = herdrHosts(c)
 	n.shellSettled, n.readyPoll = false, 0 // the production waits for the shell and for claude
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	ctx, cancel := context.WithCancel(context.Background())
 	n.firstPromptParent = ctx
 	t.Cleanup(n.engLists.Wait)
@@ -315,7 +320,7 @@ func runHereForeground(t *testing.T, c *herdr.Client, pane string) []string {
 	}
 	var out []string
 	for _, p := range procs {
-		out = append(out, runHereRedact(herdrProcessName(p)))
+		out = append(out, runHereRedact(classic.HerdrProcessName(p)))
 	}
 	return out
 }

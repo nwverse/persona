@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -99,20 +101,10 @@ func TestClaudeSimMatchesRecordedScreens(t *testing.T) {
 	}
 }
 
-func withFastRewind(t *testing.T) {
-	t.Helper()
-	tick, step, open, done, draft := rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait
-	rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait = time.Millisecond, 60*time.Millisecond, 400*time.Millisecond, 400*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() {
-		rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait = tick, step, open, done, draft
-	})
-}
-
 func rewindNode(t *testing.T, sim *claudeSim, agent, status string) *Node {
 	t.Helper()
-	withFastRewind(t)
 	a := host.Agent{PaneID: "w1:p1", Agent: agent, AgentStatus: status}
-	return &Node{hosts: herdrHosts(sim.serve(t)), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": a}, nil), state: newState()}
+	return &Node{hosts: herdrHosts(sim.serve(t)), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": a}, nil), state: newRecords()}
 }
 
 func rewindCode(t *testing.T, err error) string {
@@ -193,9 +185,9 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				if _, err := f.Refresh(); err != nil {
 					t.Fatal(err)
 				}
-				n.files = map[string]*transcript.File{"s1": f}
-				n.watches = map[string]*watch{}
-				n.metas = map[string]quickMeta{}
+				n.localTranscripts.Files().Replace(map[string]*transcript.File{"s1": f})
+				n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
+				n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{})
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -252,7 +244,7 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 			if f != nil {
 				followUp = c.prompt
 			}
-			if err := n.sendText(context.Background(), "w1:p1", followUp); err != nil {
+			if err := n.paneIO().SendText(context.Background(), "w1:p1", followUp); err != nil {
 				t.Fatal(err)
 			}
 			if sim.box != followUp {
@@ -272,7 +264,7 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				if err := os.WriteFile(transcriptPath, []byte(strings.Join(transcriptLines, "\n")+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := n.refresh("s1", f); err != nil {
+				if err := n.output().Refresh("s1", f); err != nil {
 					t.Fatal(err)
 				}
 				items, _, after := f.Page(0, 100)
@@ -287,25 +279,6 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// If Claude restores nothing, an empty box is still a successful end state, but only after the ordinary key-effect
-// grace. The grace shares the existing draft budget rather than extending the rewind.
-func TestRewindWaitsForEmptyBoxGraceWhenNothingIsRestored(t *testing.T) {
-	sim := newClaudeSim(threePrompts()...)
-	sim.restoreNothing = true
-	n := rewindNode(t, sim, "claude", proto.StatusIdle)
-	started := time.Now()
-	res, err := n.rewind(context.Background(), "s1", rewindOpts{Prompt: "Reply with only: ok5", Occurrence: 1, PromptsAfter: after(0), Restore: RestoreConversation})
-	if err != nil || res["input_cleared"] != true {
-		t.Fatalf("result %v, error %v", res, err)
-	}
-	if elapsed := time.Since(started); elapsed < rewindStepWait {
-		t.Fatalf("accepted the first empty read after %v, before the %v grace", elapsed, rewindStepWait)
-	}
-	if sim.box != "" || strings.Contains(sim.pressed(), "ctrl+k") {
-		t.Fatalf("an empty box was cleared: box %q, keys %q", sim.box, sim.pressed())
 	}
 }
 
@@ -554,7 +527,8 @@ func TestRewindLeavesTheRewoundTurnsOutOfTheTranscript(t *testing.T) {
 	if _, err := f.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{files: map[string]*transcript.File{"s1": f}, watches: map[string]*watch{}, metas: map[string]quickMeta{}}
+	n := &Node{}
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{"s1": f})
 	n.forgetRewound("s1", rewindOpts{Prompt: "二", Occurrence: 1})
 	items, _, span := f.Page(0, 100)
 	var got []string
@@ -593,15 +567,15 @@ func TestQuickMetaAfterATerminalRewindDropsTheRewoundError(t *testing.T) {
 		st, _ := os.Stat(path)
 		return st
 	}
-	prev := readQuickMeta(path, write())
-	if !strings.HasPrefix(prev.lastText, "API Error:") {
-		t.Fatalf("before the rewind: %q", prev.lastText)
+	prev := metadata.Read(path, write())
+	if !strings.HasPrefix(prev.Tail().LastText, "API Error:") {
+		t.Fatalf("before the rewind: %q", prev.Tail().LastText)
 	}
 	// Rewound in the terminal; a while later Claude writes a recap hanging from where the user went back to.
 	lines = append(lines, `{"type":"system","subtype":"away_summary","uuid":"s1","parentUuid":"t1","timestamp":"2026-11-05T12:13:00Z","content":"刚才在做的事"}`)
-	m := readQuickMetaSince(path, write(), prev)
-	if m.lastText != "答一" || !m.lastTextAt.Equal(time.Date(2026, 11, 5, 12, 0, 5, 0, time.UTC)) {
-		t.Fatalf("after the rewind: %q at %v", m.lastText, m.lastTextAt)
+	m := metadata.ReadSince(path, write(), prev)
+	if m.Tail().LastText != "答一" || !m.Tail().LastTextAt.Equal(time.Date(2026, 11, 5, 12, 0, 5, 0, time.UTC)) {
+		t.Fatalf("after the rewind: %q at %v", m.Tail().LastText, m.Tail().LastTextAt)
 	}
 }
 
@@ -622,13 +596,14 @@ func TestSessionListRewindKeepsVisibleFailureWhenHiddenTurnSucceeded(t *testing.
 		sim := newClaudeSim(simPrompt{"A", noCode}, simPrompt{"B", noCode})
 		n := rewindNode(t, sim, "claude", proto.StatusDone)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n
 	}
 	lastText := func(n *Node) string {
 		t.Helper()
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s.LastText
 			}
@@ -693,17 +668,17 @@ func TestQuickMetaAfterATerminalRewindOverBigLines(t *testing.T) {
 				st, _ := os.Stat(path)
 				return st
 			}
-			prev := readQuickMeta(path, write())
-			if !strings.HasPrefix(prev.lastText, "API Error:") {
-				t.Fatalf("before the rewind: %q", prev.lastText)
+			prev := metadata.Read(path, write())
+			if !strings.HasPrefix(prev.Tail().LastText, "API Error:") {
+				t.Fatalf("before the rewind: %q", prev.Tail().LastText)
 			}
 			lines = append(lines, `{"type":"system","subtype":"away_summary","uuid":"s1","parentUuid":"t1","timestamp":"2026-11-05T12:13:00Z","content":"刚才在做的事"}`)
-			m := readQuickMetaSince(path, write(), prev)
-			if m.lastText != "答一" {
-				t.Fatalf("after the rewind: %q", m.lastText)
+			m := metadata.ReadSince(path, write(), prev)
+			if m.Tail().LastText != "答一" {
+				t.Fatalf("after the rewind: %q", m.Tail().LastText)
 			}
-			if m.lastPromptAt != prev.lastPromptAt || m.activity.Before(prev.activity) {
-				t.Fatalf("prompt at %v (was %v), activity %v (was %v)", m.lastPromptAt, prev.lastPromptAt, m.activity, prev.activity)
+			if m.Tail().LastPromptAt != prev.Tail().LastPromptAt || m.Tail().Activity.Before(prev.Tail().Activity) {
+				t.Fatalf("prompt at %v (was %v), activity %v (was %v)", m.Tail().LastPromptAt, prev.Tail().LastPromptAt, m.Tail().Activity, prev.Tail().Activity)
 			}
 		})
 	}
@@ -725,7 +700,7 @@ func TestAppRewindLeavesTheRewoundTurnOutOfTheSessionList(t *testing.T) {
 		`{"type":"assistant","uuid":"e2","parentUuid":"k2","timestamp":"2026-11-05T12:10:09Z","isApiErrorMessage":true,"message":{"id":"m3","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: the reply ended during reasoning"}]}}`,
 		`{"type":"system","subtype":"turn_duration","uuid":"t2","parentUuid":"e2","timestamp":"2026-11-05T12:10:10Z","durationMs":10000}`,
 	}
-	big := strings.Repeat("x", quickTail+(16<<10))
+	big := strings.Repeat("x", metadata.QuickTail+(16<<10))
 	for name, turn := range map[string][]string{
 		"in the tail": {
 			`{"type":"assistant","uuid":"k2","parentUuid":"u2","timestamp":"2026-11-05T12:10:05Z","message":{"id":"m2","role":"assistant","content":[{"type":"thinking","thinking":"想一想"}]}}`,
@@ -745,11 +720,12 @@ func TestAppRewindLeavesTheRewoundTurnOutOfTheSessionList(t *testing.T) {
 			sim := newClaudeSim(simPrompt{"一", noCode}, simPrompt{"按这个做", noCode})
 			n := rewindNode(t, sim, "claude", proto.StatusIdle)
 			seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-			n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-			n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+			n.transcriptMetaCache.ClearMetaAndScans()
+			n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 			row := func() proto.Session {
 				t.Helper()
-				for _, s := range n.sessionList(context.Background(), false) {
+				for _, s := range n.listing().List(context.Background(), false) {
 					if s.SessionID == id {
 						return s
 					}
@@ -801,8 +777,9 @@ func TestRewindOverALocalCommand(t *testing.T) {
 		sim := newClaudeSim(simPrompt{"first", noCode}, simPrompt{"second", noCode}, simPrompt{"third", noCode})
 		n := rewindNode(t, sim, "claude", proto.StatusIdle)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n, sim
 	}
 
@@ -893,8 +870,9 @@ func TestRewindTerminalByTargetItemID(t *testing.T) {
 		)
 		n := rewindNode(t, sim, "claude", proto.StatusIdle)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n, sim
 	}
 
@@ -907,7 +885,7 @@ func TestRewindTerminalByTargetItemID(t *testing.T) {
 		if res["prompt"] != "again" || res["input_cleared"] != true || sim.rewound != 1 {
 			t.Fatalf("rewound to %d: %v", sim.rewound, res)
 		}
-		f, err := n.file(id)
+		f, err := n.files().Open(id)
 		if err != nil {
 			t.Fatal(err)
 		}

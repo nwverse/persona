@@ -10,24 +10,25 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
 
 type reviewShareStore interface {
 	publicshare.Store
 	reviewshares.Store
-	ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope db.ReviewSnapshotListScope) ([]db.ReviewSnapshot, error)
+	ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope reviewstore.ReviewSnapshotListScope) ([]reviewstore.ReviewSnapshot, error)
 }
 
-var _ reviewShareStore = (*db.DB)(nil)
+var _ reviewShareStore = (*reviewstore.Store)(nil)
 
 func (h *Hub) reviewStore() reviewShareStore {
-	s, _ := h.store.(reviewShareStore)
+	s, _ := reviewstore.Resolve[reviewShareStore](h.store)
 	return s
 }
 
@@ -60,7 +61,7 @@ func (h *Hub) externalReviewDisabledFor(id string) bool {
 }
 
 type reviewRuntimeState struct {
-	ingress       shareIngress
+	ingress       publicshare.Ingress
 	access        publicshare.Access
 	inviteKeyOnce sync.Once
 	inviteKey     []byte
@@ -112,7 +113,7 @@ func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 type reviewHost struct{ hub *Hub }
 
 func (host reviewHost) Admit(w http.ResponseWriter, r *http.Request, tokenHash string, now time.Time) (string, func(), bool) {
-	sourceKey, release, admitted := host.hub.admitShareIngress(&host.hub.review.ingress, w, r, tokenHash, now)
+	sourceKey, release, admitted := publicshare.AdmitReviewIngress(sharingHost{h: host.hub}.Config(), &host.hub.review.ingress, w, r, tokenHash, now)
 	ipHash := host.hub.review.access.IPHash(sourceKey, host.hub.hubID)
 	return ipHash, release, admitted
 }
@@ -145,8 +146,8 @@ func (host reviewHost) BeginDigest(ctx context.Context) (func(), bool) {
 }
 
 func (host reviewHost) Notify(request extwire.NotifyRequest) (string, bool, error) {
-	request.Body = fitBody(request, "")
-	result, err := host.hub.deliverNotify(request, "", "", "")
+	request.Body = push.FitNotifyBody(request, "")
+	result, err := host.hub.notices().DeliverRequest(request, "", "", "", nil)
 	return request.Body, result.Sent, err
 }
 

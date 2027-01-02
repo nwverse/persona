@@ -4,7 +4,7 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -28,6 +28,10 @@ import { connect, flushPushes, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { agentRowMenuItems } from "./AgentRowMenu";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+import { preloadSidebarDirections } from "./SidebarDirectionsLazy";
+
+beforeAll(() => Promise.all([preloadSidebarTree(), preloadSidebarDirections()]));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -80,6 +84,7 @@ let placementCalls: Array<{ id: string; placement: string }>;
 beforeEach(async () => {
   await initI18n("en");
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   endPlacementDrag();
   reset();
@@ -202,12 +207,13 @@ describe("Sidebar Lark conversation drag-and-drop placement", () => {
     expect(agentsZone.dataset.placementOver).toBe("true");
     await act(async () => {
       agentsZone.dispatchEvent(makeDragEvent("drop", dt1));
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.dynamicImportSettled();
     });
-
-    expect(placementCalls).toContainEqual({ id: "lark-agent-1", placement: "agents" });
-    expect(chatsZone.querySelector('a[href="/persona/lark-agent-1"]')).toBeNull();
-    expect(agentsZone.querySelector('a[href="/persona/lark-agent-1"]')).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(placementCalls).toContainEqual({ id: "lark-agent-1", placement: "agents" });
+      expect(chatsZone.querySelector('a[href="/persona/lark-agent-1"]')).toBeNull();
+      expect(agentsZone.querySelector('a[href="/persona/lark-agent-1"]')).toBeTruthy();
+    });
 
     // Drag lark-in-agents from Agents back onto Persona chats dropzone.
     const dt2 = new Map<string, string>();
@@ -218,12 +224,13 @@ describe("Sidebar Lark conversation drag-and-drop placement", () => {
     await act(async () => {
       chatsZone.dispatchEvent(makeDragEvent("dragover", dt2));
       chatsZone.dispatchEvent(makeDragEvent("drop", dt2));
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.dynamicImportSettled();
     });
-
-    expect(placementCalls).toContainEqual({ id: "lark-in-agents", placement: "chats" });
-    expect(chatsZone.querySelector('a[href="/persona/lark-in-agents"]')).toBeTruthy();
-    expect(agentsZone.querySelector('a[href="/persona/lark-in-agents"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(placementCalls).toContainEqual({ id: "lark-in-agents", placement: "chats" });
+      expect(chatsZone.querySelector('a[href="/persona/lark-in-agents"]')).toBeTruthy();
+      expect(agentsZone.querySelector('a[href="/persona/lark-in-agents"]')).toBeNull();
+    });
   });
 
   it("exposes Move back to Persona chats in AgentRowMenu only for moved Lark conversations", () => {

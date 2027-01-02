@@ -12,7 +12,10 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -87,12 +90,12 @@ func TestSendFactFromRowMalformedLetThroughFailsClosed(t *testing.T) {
 
 type nonAtomicReconcileStore struct {
 	*platformtest.MemStore
-	rows       []db.SentAsUser
+	rows       []connectorwire.SentAsUser
 	sendState  error
 	settledIDs []int64
 }
 
-func (s *nonAtomicReconcileStore) PendingSentAsUsers(_ context.Context, _ int) ([]db.SentAsUser, error) {
+func (s *nonAtomicReconcileStore) PendingSentAsUsers(_ context.Context, _ int) ([]connectorwire.SentAsUser, error) {
 	return slices.Clone(s.rows), nil
 }
 
@@ -111,7 +114,7 @@ func TestReconcileInterruptedSendsSkipsRowWhenSendStateFails(t *testing.T) {
 	h := newFakeHost(t)
 	st := &nonAtomicReconcileStore{
 		MemStore: &platformtest.MemStore{},
-		rows: []db.SentAsUser{{
+		rows: []connectorwire.SentAsUser{{
 			ID:         7,
 			Connector:  "lark",
 			LetThrough: json.RawMessage(`{"outcome":"pending","boot_epoch":"prior-boot","claim_key":"inbox:k7"}`),
@@ -189,9 +192,12 @@ func TestJournalBookApplyingAndAdoptRollBackOnSaveError(t *testing.T) {
 }
 
 type summaryBackfillRecoverPort struct {
+	cards cardbook.Book
 	*handoverPort
 	onRetainDurable func(JournalEntry) (bool, error)
 }
+
+func (p *summaryBackfillRecoverPort) Cards() *cardbook.Book { return &p.cards }
 
 func (p *summaryBackfillRecoverPort) RetainDurableWaiting(_ context.Context, entry JournalEntry) (bool, error) {
 	if p.onRetainDurable != nil {
@@ -213,29 +219,29 @@ func TestJournalFlowRecoverKeepsWaitingEntryAfterConcurrentSummaryBackfill(t *te
 	base := newHandoverPort(t, nil, false)
 	port := &summaryBackfillRecoverPort{handoverPort: base}
 	port.onRetainDurable = func(entry JournalEntry) (bool, error) {
-		// Concurrent summary backfill while Recover does not hold flow.Mu.
+		// Concurrent summary backfill while Recover does not hold flow.mu.
 		flow.RecordRestartInvalidation(port, ctx, ix)
 		return true, nil
 	}
 
-	flow.Mu.Lock()
-	if !flow.LoadLocked(port, ctx) {
-		t.Fatal("LoadLocked failed")
+	flow.mu.Lock()
+	if !flow.loadLocked(port, ctx) {
+		t.Fatal("loadLocked failed")
 	}
-	flow.Journal.SetList([]JournalEntry{{
+	flow.journal.SetList([]JournalEntry{{
 		ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 		CreatedAt: now, WaitingUntil: now.Add(time.Hour), UpdatedAt: now,
 	}})
-	if err := flow.SaveLocked(port, ctx); err != nil {
+	if err := flow.saveLocked(port, ctx); err != nil {
 		t.Fatal(err)
 	}
-	flow.Mu.Unlock()
+	flow.mu.Unlock()
 
-	flow.Recover(port, ctx)
+	flow.recover(port, ctx)
 
-	flow.Mu.Lock()
-	defer flow.Mu.Unlock()
-	list := flow.Journal.List()
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	list := flow.journal.List()
 	if len(list) != 1 {
 		t.Fatalf("journal list len = %d, want 1", len(list))
 	}
@@ -397,11 +403,11 @@ func TestDetachedGrantBookExpiredPutAndBlockedOlderGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Ensure ix2 sorts after ix1.
-		b.Lock()
+		b.mu.Lock()
 		g1 := b.grants[ix1.ID]
 		g1.CreatedAt = now.Add(-10 * time.Minute)
 		b.grants[ix1.ID] = g1
-		b.Unlock()
+		b.mu.Unlock()
 		if err := b.Put(ctx, st, ix2, proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
@@ -427,8 +433,8 @@ func commandgateFingerprintForTest(ix proto.Interaction) (string, error) {
 	if err := b.Put(context.Background(), st, ix, proto.Resolution{}); err != nil {
 		return "", err
 	}
-	b.Lock()
-	defer b.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.grants[ix.ID].Fingerprint, nil
 }
 
@@ -468,7 +474,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 	t.Run("AuthorizeMessageSendWithdraw rejects non-message_send liveIx without durable row", func(t *testing.T) {
 		h := newFakeHost(t)
 		h.SetStore(&platformtest.MemStore{})
-		c := New(h)
+		c := newTestComponent(h)
 		bashIx := proto.Interaction{
 			ID: "ix_bash_live", Kind: proto.IxPermission, ToolName: "Bash",
 			MachineID: "m1", SessionID: "s1", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
@@ -487,13 +493,13 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 		writeBoom := errors.New("finish write failed")
 		st := &plainPreparedStore{
 			MemStore:  &platformtest.MemStore{},
-			state:     db.PreparedApprovalPending,
+			state:     approvalstore.PreparedApprovalPending,
 			createdAt: now,
 			expiresAt: now.Add(time.Hour),
 			finishErr: writeBoom,
 		}
 		h.SetStore(st)
-		c := New(h)
+		c := newTestComponent(h)
 		ix := proto.Interaction{ID: "ix_plain_fail", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 		won, _, _, err := c.WithdrawLive(ctx, ix.ID, ix, true, "obsolete", now.Add(time.Second))
 		if won || !errors.Is(err, writeBoom) {
@@ -505,12 +511,12 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 		h := newFakeHost(t)
 		st := &plainPreparedStore{
 			MemStore:  &platformtest.MemStore{},
-			state:     db.PreparedApprovalPending,
+			state:     approvalstore.PreparedApprovalPending,
 			createdAt: now.Add(-10 * time.Minute),
 			expiresAt: now.Add(time.Hour),
 		}
 		h.SetStore(st)
-		c := New(h)
+		c := newTestComponent(h)
 		ix := proto.Interaction{ID: "ix_plain_occ", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 		won, _, _, err := c.WithdrawLive(ctx, ix.ID, ix, true, "obsolete", now.Add(time.Second))
 		if err != nil || !won {
@@ -549,10 +555,10 @@ func (s *nonGuardedFinishStore) ScanPreparedApprovalsByState(context.Context, st
 
 type dirtyDefaultAliasStore struct {
 	*sendFactMemStore
-	rows []db.OutboundTargetAlias
+	rows []sentstore.OutboundTargetAlias
 }
 
-func (s *dirtyDefaultAliasStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, _ connectorwire.TargetKind, _, _, _ string) ([]db.OutboundTargetAlias, error) {
+func (s *dirtyDefaultAliasStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, _ connectorwire.TargetKind, _, _, _ string) ([]sentstore.OutboundTargetAlias, error) {
 	return s.rows, nil
 }
 
@@ -565,16 +571,16 @@ func TestSymmetricAliasFilterWakeKeyCollisionAndNoticeUpdateEviction(t *testing.
 		h := newFakeHost(t)
 		h.SetStore(&dirtyDefaultAliasStore{
 			sendFactMemStore: newSendFactMemStore(),
-			rows: []db.OutboundTargetAlias{
+			rows: []sentstore.OutboundTargetAlias{
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindUserP2P, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "u1"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "u1"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusConflicted,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_bad"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_bad"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 			},
 		})
@@ -587,16 +593,16 @@ func TestSymmetricAliasFilterWakeKeyCollisionAndNoticeUpdateEviction(t *testing.
 		h2 := newFakeHost(t)
 		h2.SetStore(&dirtyDefaultAliasStore{
 			sendFactMemStore: newSendFactMemStore(),
-			rows: []db.OutboundTargetAlias{
+			rows: []sentstore.OutboundTargetAlias{
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_1"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_1"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 				{
 					AccountScope: "acct_2", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_2"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_2"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 			},
 		})

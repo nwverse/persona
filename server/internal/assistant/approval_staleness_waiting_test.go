@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,7 +45,7 @@ func TestPreparedApproval75sReleaseStalenessAndLateExecution(t *testing.T) {
 
 		done := make(chan preparedTestResult, 1)
 		go func() {
-			out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{
+			out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{
 				Apply: func(context.Context, proto.Resolution) (string, error) {
 					applies.Add(1)
 					return "Mail sent to someone@example.com.", nil
@@ -168,7 +169,7 @@ func TestPreparedApproval24hExpiryAndStrictDeadlineCheck(t *testing.T) {
 			// The card is kept for the owner for a second, and the timer that ends it is late.
 			v, _ := ft.s.fleet.cards.View("ix_deadline_race")
 			late := lateTimerPort{resolvePort: resolvePortFor(ft.s), left: time.Second}
-			if !clarifyFlow.KeepForOwner(late, cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_deadline_race"), v.PreparedGen(), true) {
+			if !(approvaldurable.ClarifyFlow{}).KeepForOwner(late, cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_deadline_race"), v.PreparedGen(), true) {
 				t.Fatal("the card was not kept for the owner")
 			}
 			if first := awaitPreparedTest(t, done); first.err != nil || first.out.Text != approvalops.WaitingText {

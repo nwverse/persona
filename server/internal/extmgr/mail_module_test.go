@@ -9,49 +9,26 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/extensions/mail/program"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/connector/conformance/mailtest"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
-// programFixture adapts the standalone program's result type in tests that
-// inject local storage, SMTP failures or a prepared move. No provider is registered.
-type programFixture struct{ *program.Service }
+type programFixture = mailtest.Fixture
 
-func (programFixture) BindRun(ctx context.Context) (context.Context, context.CancelFunc, bool) {
-	bound, cancel := context.WithCancel(ctx)
-	return bound, cancel, true
-}
-
-func openTestMail(t *testing.T, dir string, rows mailwire.Store) programFixture {
+func openTestMail(t *testing.T, dir string, rows mailwire.Store) *programFixture {
 	t.Helper()
-	box := secretkey.NewWithFallback(filepath.Join(dir, "secret.key"))
-	s, err := program.Open(dir, rows, box)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return programFixture{s}
+	return mailtest.Open(t, dir, rows, secretkey.NewWithFallback(filepath.Join(dir, "secret.key")))
 }
 
-func (s programFixture) CallApprovedSend(ctx context.Context, args json.RawMessage, files func(context.Context, string, json.RawMessage) bool) (proto.ToolResult, string) {
-	result, ref := s.Service.CallApprovedSend(program.WithLanguage(ctx, string(i18n.From(ctx))), args, files)
-	return proto.TextResult(result.Content[0].Text, result.IsError), ref
-}
-
-func (s programFixture) PrepareMove(ctx context.Context, args json.RawMessage) (string, mailwire.PreparedMove, error) {
-	return s.Service.PrepareMove(program.WithLanguage(ctx, string(i18n.From(ctx))), args)
-}
-
-func testMail(t *testing.T) programFixture {
+func testMail(t *testing.T) *programFixture {
 	return openTestMail(t, t.TempDir(), &mailRows{})
 }
 
-// The registry fixture uses the program's public tools and the real host gate.
-// Changes uses CollectArchive with the test's mailbox, including injected faults.
+// The registry fixture uses the standalone extensions/mail tool catalog and the
+// real host gate.
 type mailFixture struct{ h *Manager }
 
 func (mailFixture) ID() string   { return mailID }
@@ -64,10 +41,11 @@ func (mailFixture) Manifest() connector.Manifest {
 	return m
 }
 func (mailFixture) tools(writes bool) []proto.Tool {
+	src, _ := mailtest.Tools()
 	var tools []proto.Tool
-	for _, t := range (*program.Service)(nil).Tools() {
-		if isMailAction(t.Name) == writes {
-			tools = append(tools, proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+	for _, tl := range src {
+		if isMailAction(tl.Name) == writes {
+			tools = append(tools, tl)
 		}
 	}
 	return tools
@@ -75,9 +53,7 @@ func (mailFixture) tools(writes bool) []proto.Tool {
 func (c mailFixture) Tools() []proto.Tool   { return c.tools(false) }
 func (c mailFixture) Actions() []proto.Tool { return c.tools(true) }
 func (c mailFixture) Call(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	s := c.h.mail.(programFixture)
-	result := s.Call(program.WithLanguage(ctx, string(i18n.From(ctx))), name, args, nil)
-	return toolText(proto.TextResult(result.Content[0].Text, result.IsError))
+	return c.h.mail.(*programFixture).CallTool(ctx, name, args)
 }
 func (c mailFixture) CallJSON(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, bool, error) {
 	return c.h.mail.CallJSON(ctx, name, args)
@@ -97,12 +73,10 @@ func (c mailFixture) Do(ctx context.Context, name string, args json.RawMessage) 
 func (m *mailRows) Setting(context.Context, string, any) (bool, error) { return false, nil }
 func (m *mailRows) PutSetting(context.Context, string, any) error      { return nil }
 
-// unknownMailAccount stands for the mail module's error for an account no longer connected (its UnknownAccountError):
-// the same code and status, an error the core sees only through them.
 type unknownMailAccount string
 
 func (u unknownMailAccount) Error() string {
-	return i18n.T(i18n.En, "mail-errors.account_unknown", i18n.Args{"account": string(u)})
+	return `The mail account "` + string(u) + `" isn't connected to this assistant any more.`
 }
 func (unknownMailAccount) Code() string    { return "mail_account_unknown" }
 func (unknownMailAccount) HTTPStatus() int { return http.StatusNotFound }
@@ -111,7 +85,6 @@ func (unknownMailAccount) HTTPStatus() int { return http.StatusNotFound }
 // routes answer 404, no mail_* tool reaches the agents or the assistant, and persona_settings has no mail.accounts.
 func TestManagerWithoutMail(t *testing.T) {
 	h := newTestManager(t)
-	// The stable HTTP forwarder exists even when there is no approved installation.
 	h.mail = h.mailClient(nil)
 	h.connectors = connector.NewRegistry(nil)
 	h.registerConfiguredConnectors()
@@ -136,8 +109,6 @@ func TestManagerWithoutMail(t *testing.T) {
 	}
 }
 
-// Tests that inject an in-memory account service use a local connector.
-// Production only registers the standard program via attachExtensions.
 func (h *Manager) registerConnectors() {
 	if h.mail != nil {
 		if err := h.addConnector(mailFixture{h: h}); err != nil {

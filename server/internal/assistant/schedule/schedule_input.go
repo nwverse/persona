@@ -119,7 +119,7 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 	if t.ContinuesSource() {
 		c, ok := s.host.Session(ctx, t.MachineID, t.SessionID)
 		d, online := s.host.Device(ctx, t.MachineID)
-		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.host.IsGuest(ctx, t.MachineID, t.SessionID) {
+		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
 			return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 		}
 		sourceCwd := "" // Ordinary continuations use the source conversation's directory.
@@ -129,15 +129,19 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			var canonical struct {
 				Cwd string `json:"cwd"`
 			}
-			if s.host.SpaceCwd(ctx, d, t.Space) == "" {
+			if s.spaceCwd(ctx, d, t.Space) == "" {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
-			if c.Space != t.Space || s.host.Call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.host.SpaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
+			if c.Space != t.Space || s.host.Call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.spaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
 			sourceCwd = canonical.Cwd
 		}
-		params, err := s.taskSourceParams(ctx, t, "", sourceCwd, s.host.Models().RequestCtxLang(ctx))
+		lang := s.host.Lang(ctx)
+		if m := s.modelsComp(); m != nil {
+			lang = m.RequestCtxLang(ctx)
+		}
+		params, err := s.taskSourceParams(ctx, t, "", sourceCwd, lang)
 		if err != nil {
 			return TaskInputTarget{}, err
 		}
@@ -147,7 +151,11 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			profile: profile, strict: params["task_execution"] == true}, nil
 	}
 	if record == nil {
-		stored, err := s.host.Models().ModelRecord(ctx, "task."+t.ID)
+		m := s.modelsComp()
+		if m == nil {
+			return TaskInputTarget{}, errModelsUnavailable
+		}
+		stored, err := m.ModelRecord(ctx, "task."+t.ID)
 		if err != nil {
 			return TaskInputTarget{}, err
 		}
@@ -201,7 +209,7 @@ func (c *Component) taskInputDefaultDirectory(ctx context.Context, machine, spac
 	if !ok || !d.Online {
 		return "", i18n.Err("assistant-schedule.execution_offline")
 	}
-	cwd := c.host.SpaceCwd(ctx, d, space)
+	cwd := c.spaceCwd(ctx, d, space)
 	if space != "" && cwd == "" {
 		// A space without a directory (spaceCwd) never falls back to the assistant's.
 		return "", i18n.Err("assistant-schedule.input_context_unavailable")
@@ -223,7 +231,7 @@ func (c *Component) taskInputDefaultDirectory(ctx context.Context, machine, spac
 	if !errors.As(err, &nodeErr) || nodeErr.Code != assistantwire.CodeTaskDirectoryMissing {
 		return path, err
 	}
-	prepared, err := c.host.PrepareSpace(ctx, machine, space)
+	prepared, err := c.prepareSpace(ctx, machine, space)
 	if err != nil {
 		return "", err
 	}
@@ -268,13 +276,13 @@ func (c *Component) CheckTaskContent(ctx context.Context, ex TaskInputTarget, pr
 		Valid bool `json:"valid"`
 	}
 	params := ex.environmentParams()
-	params["text"], params["skill_owner"] = prefix, c.host.SkillOwner()
+	params["text"], params["skill_owner"] = prefix, c.skillOwner()
 	if ex.strict {
 		params["task_execution"] = true
 	}
 	if ex.Session != "" {
 		params["session_id"] = ex.Session
-		if origin, known := c.host.ManagerOriginDecision(ctx, ex.MachineID, ex.Session, "", false); known {
+		if origin, known := c.managerOriginDecision(ctx, ex.MachineID, ex.Session, "", false); known {
 			params["origin"], params["origin_known"] = origin, true
 		}
 	}
@@ -333,7 +341,7 @@ func (s *Component) taskInputRoutes() {
 		if catalog {
 			params := ex.environmentParams()
 			params["task_execution"] = true // use the task's resolved directory for a new conversation
-			c, e := s.host.SkillCatalogFor(r.Context(), ex.MachineID, ex.Session, params)
+			c, e := s.skillCatalogFor(r.Context(), ex.MachineID, ex.Session, params)
 			if e != nil {
 				result["skill_error"] = e.Error()
 			} else {

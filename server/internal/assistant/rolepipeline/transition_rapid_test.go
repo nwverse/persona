@@ -209,7 +209,7 @@ func TestRapidStageTransitionsBoundsReworkCapAndTerminalAbsorption(t *testing.T)
 				snap := rapidSnapshot(p)
 				active := rapidActiveState(p.State)
 				stage := p.Stages[p.Current]
-				dec, err := Decide(p, in, now)
+				dec, err := decideClean(p, in, now)
 				switch {
 				case !active:
 					if !errors.Is(err, ErrInvalid) {
@@ -355,7 +355,7 @@ func TestRapidStageTransitionsBoundsReworkCapAndTerminalAbsorption(t *testing.T)
 				// Terminal absorption: earned by CloseForTask above; the next
 				// Decide must fail closed and leave the document intact.
 				closedSnap := rapidSnapshot(p)
-				if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "x"}, now); !errors.Is(err, ErrInvalid) {
+				if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "x"}, now); !errors.Is(err, ErrInvalid) {
 					rt.Fatalf("step %d: Decide on cancelled pipeline error = %v, want ErrInvalid", step, err)
 				}
 				if got := rapidSnapshot(p); got != closedSnap {
@@ -389,7 +389,7 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 			cp := Clone(p)
 			cp.Delivery = &assistantwire.RoleStageDelivery{Target: assistantwire.RolePipelineStageSession{StageIndex: 0}}
 			snap := rapidSnapshot(cp)
-			if _, err := Decide(cp, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrConflict) {
+			if _, err := decideClean(cp, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrConflict) {
 				rt.Fatalf("delivery conflict error = %v, want ErrConflict", err)
 			}
 			if got := rapidSnapshot(cp); got != snap || cp.Delivery == nil || len(cp.Attempts) != snap.attempts {
@@ -402,7 +402,7 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 				assistantwire.RolePipelineCompleted, assistantwire.RolePipelineNeedsUser, assistantwire.RolePipelineCancelled,
 			}).Draw(rt, "state")
 			snap := rapidSnapshot(cp)
-			if _, err := Decide(cp, assistantwire.RolePipelineReceipt{StageIndex: cp.Current, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(cp, assistantwire.RolePipelineReceipt{StageIndex: cp.Current, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("state %q error = %v, want ErrInvalid", cp.State, err)
 			}
 			if got := rapidSnapshot(cp); got != snap || len(cp.Attempts) != snap.attempts {
@@ -411,7 +411,7 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 		case "stage":
 			bad := (p.Current + rapid.IntRange(1, len(p.Stages)-1).Draw(rt, "offset")) % len(p.Stages)
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: bad, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: bad, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("wrong stage_index %d (current %d) error = %v, want ErrInvalid", bad, p.Current, err)
 			}
 			if got := rapidSnapshot(p); got != snap {
@@ -420,7 +420,7 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 		case "kind":
 			bad := rapid.SampledFrom([]assistantwire.RoleReceiptKind{"", "maybe", "DONE", "blocked?"}).Draw(rt, "kind")
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: bad, ArtifactRef: "a", Summary: "s"}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: p.Current, Kind: bad, ArtifactRef: "a", Summary: "s"}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("invalid kind %q error = %v, want ErrInvalid", bad, err)
 			}
 			if got := rapidSnapshot(p); got != snap {
@@ -428,19 +428,19 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 			}
 		case "artifact":
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Summary: "s"}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Summary: "s"}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("missing artifact_ref error = %v, want ErrInvalid", err)
 			}
 			if p.State != assistantwire.RolePipelineState(snap.state) || p.Current != snap.current || p.ReworkRounds != snap.rounds || len(p.Reworks) != snap.reworks {
 				rt.Fatalf("missing artifact_ref moved pipeline: %+v", p)
 			}
 		case "commit_head":
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
 				rt.Fatalf("advance to commit stage: %v", err)
 			}
 			head := rapid.SampledFrom([]string{"", "abc123", strings.Repeat("a", 39), strings.Repeat("g", 40)}).Draw(rt, "bad_head")
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("invalid commit head %q error = %v, want ErrInvalid", head, err)
 			}
 			if p.State != assistantwire.RolePipelineState(snap.state) || p.Current != snap.current || p.ReworkRounds != snap.rounds {
@@ -448,15 +448,15 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 			}
 		case "verdict":
 			head := rapidFullHead(40, 'a')
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
 				rt.Fatalf("advance to commit stage: %v", err)
 			}
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
 				rt.Fatalf("advance to verdict stage: %v", err)
 			}
 			bad := rapid.SampledFrom([]string{"", "maybe", "PASS", "passes"}).Draw(rt, "bad_verdict")
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: bad}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: bad}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("invalid verdict %q error = %v, want ErrInvalid", bad, err)
 			}
 			if p.State != assistantwire.RolePipelineState(snap.state) || p.Current != snap.current || p.ReworkRounds != snap.rounds {
@@ -468,7 +468,7 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 				rt.Fatalf("Normalize(custom) error = %v", err)
 			}
 			snap := rapidSnapshot(custom)
-			if _, err := Decide(custom, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, now); !errors.Is(err, ErrInvalid) {
+			if _, err := decideClean(custom, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("missing summary/artifact error = %v, want ErrInvalid", err)
 			}
 			if got := rapidSnapshot(custom); got.state != snap.state || got.current != snap.current || got.rounds != snap.rounds {
@@ -478,15 +478,15 @@ func TestRapidDecideRefusesInvalidTransitions(t *testing.T) {
 			// Reaching the verdict stage with budget left; an out-of-range
 			// rework target is refused fail-closed.
 			head := rapidFullHead(40, 'a')
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a"}, now); err != nil {
 				rt.Fatalf("advance to commit stage: %v", err)
 			}
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
 				rt.Fatalf("advance to verdict stage: %v", err)
 			}
 			bad := rapid.SampledFrom([]int{-3, -1, 2, 3, 9}).Draw(rt, "bad_target")
 			snap := rapidSnapshot(p)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head,
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head,
 				Verdict: assistantwire.RoleVerdictChanges, ReworkToStage: &bad}, now); !errors.Is(err, ErrInvalid) {
 				rt.Fatalf("invalid rework_to_stage %d error = %v, want ErrInvalid", bad, err)
 			}
@@ -588,7 +588,7 @@ func TestRapidPrepareResumeBranches(t *testing.T) {
 			rt.Fatalf("Normalize error = %v", err)
 		}
 		head := rapidFullHead(40, byte('a'+rapid.IntRange(0, 5).Draw(rt, "head")))
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
 			rt.Fatalf("advance to verdict stage error = %v", err)
 		}
 		if p.Current != 1 {
@@ -600,7 +600,7 @@ func TestRapidPrepareResumeBranches(t *testing.T) {
 			if rounds > maxRounds+3 {
 				rt.Fatal("rework budget exhaustion did not terminate")
 			}
-			dec, err := Decide(p, assistantwire.RolePipelineReceipt{
+			dec, err := decideClean(p, assistantwire.RolePipelineReceipt{
 				StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head,
 				Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"finding"},
 			}, now)
@@ -612,7 +612,7 @@ func TestRapidPrepareResumeBranches(t *testing.T) {
 					rt.Fatalf("rework state = %q current=%d, want rework at stage 0", p.State, p.Current)
 				}
 				head = rapidFullHead(40, byte('a'+rapid.IntRange(0, 5).Draw(rt, "rework_head")))
-				if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
+				if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
 					rt.Fatalf("re-advance to verdict stage error = %v", err)
 				}
 				if p.Current != 1 {
@@ -657,17 +657,17 @@ func TestRapidPrepareResumeBranches(t *testing.T) {
 		plainHead := rapidFullHead(40, byte('a'+rapid.IntRange(0, 5).Draw(rt, "plain_head")))
 		afterRework := rapid.Bool().Draw(rt, "after_rework")
 		if afterRework {
-			if _, err := Decide(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: plainHead}, now); err != nil {
+			if _, err := decideClean(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: plainHead}, now); err != nil {
 				rt.Fatalf("advance error = %v", err)
 			}
-			dec, err := Decide(q, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: plainHead, Verdict: assistantwire.RoleVerdictChanges}, now)
+			dec, err := decideClean(q, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: plainHead, Verdict: assistantwire.RoleVerdictChanges}, now)
 			if err != nil || !dec.Rework {
 				rt.Fatalf("rework error = %v decision=%+v", err, dec)
 			}
-			if _, err := Decide(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "blocked"}, now); err != nil {
+			if _, err := decideClean(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "blocked"}, now); err != nil {
 				rt.Fatalf("blocked receipt error = %v", err)
 			}
-		} else if _, err := Decide(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "blocked"}, now); err != nil {
+		} else if _, err := decideClean(q, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "blocked"}, now); err != nil {
 			rt.Fatalf("blocked receipt error = %v", err)
 		}
 		if q.State != assistantwire.RolePipelineNeedsUser {

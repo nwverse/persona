@@ -17,6 +17,9 @@ func TestVisitorAgentDefaultsAcrossStarts(t *testing.T) {
 		t.Helper()
 		starts := w.hub.agentStarts()
 		p := starts[len(starts)-1]
+		if (where == "spawned" || where == "dispatched") && (p["permission_mode"] != "plan" || p["enforce_readonly"] != true) {
+			t.Errorf("%s: expected an isolated read-only start, got mode %v and guard %v", where, p["permission_mode"], p["enforce_readonly"])
+		}
 		if p["model"] != model || (p["visitor"] == true) != visitor {
 			t.Errorf("%s: model %v, visitor %v; want %s, %v", where, p["model"], p["visitor"], model, visitor)
 		}

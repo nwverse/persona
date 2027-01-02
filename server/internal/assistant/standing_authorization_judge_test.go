@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing/standingtest"
@@ -182,9 +184,7 @@ func TestStandingAuthorizationNaturalCardsDatabase(t *testing.T) {
 				agents[0].Cwd = fixture.Tree
 				e.sessions("mac", agents...)
 				e.f.setSessions("mac", agents...)
-				e.s.todos.mu.Lock()
-				e.s.todos.todos[e.todo.ID].Agents[0].Cwd = fixture.Tree
-				e.s.todos.mu.Unlock()
+				bookEditFull(e.s, e.todo.ID, func(t *todobook.Todo) { t.Agents[0].Cwd = fixture.Tree })
 			} else {
 				e.f.answerNode("git.status", func(_ string, args json.RawMessage) (any, error) {
 					var params struct {
@@ -245,8 +245,8 @@ func TestStandingAuthorizationNaturalCardsDatabase(t *testing.T) {
 				}
 			}
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)

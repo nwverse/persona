@@ -1,19 +1,30 @@
-//go:build !persona_core_only && !persona_without_weekly_review && !persona_without_cache_monitor && !persona_without_briefing
+//go:build !persona_core_only
 
 package all
 
 import (
-	"github.com/nwverse/persona/server/internal/db"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extension"
 )
 
 // The program table is populated at build time. If registration failed,
-// neither the importer nor the missing-row backfill may take its place.
+// neither the importer nor the missing-row backfill may take its place. The
+// bundled github program was retired (#51965), so the compiled-but-unregistered
+// state is simulated through the build-presence lookup; the real list and
+// lookup are restored when the test ends.
 func TestRetiredRegistrationFailure(t *testing.T) {
+	entries := retiredBuiltins(extension.NewRetiredEvidence(extension.RetiredEvidencePriorManager, ""))
+	entries["cache-monitor"] = extension.NewRetiredImport(retiredCacheMonitorManifest)
+	entries["weekly-review"] = extension.NewRetiredImport(retiredWeeklyReviewManifest)
+	extension.SetRetiredBuiltins(entries, func(id string) bool { return id == "github" })
+	t.Cleanup(func() {
+		extension.SetRetiredBuiltins(entries, programInBuild)
+	})
+
 	d := retiredUninstallDB(t)
-	seedRelease(t, d, "v0.17.0")
-	mustImport(t, d.PutSetting(t.Context(), db.ModulesSettingKey, db.ModuleSwitch{Enabled: []string{cacheID}}))
-	mustImport(t, d.PutSetting(t.Context(), "migrations.default_on_builtin.briefing", true))
+	proofs, _ := extension.RetiredBuiltinEvidence("github")
+	seedRetiredEvidence(t, d, "github", proofs)
 	before := importSnapshot(t, d)
 	restartImport(t, d, t.TempDir())
 	if importSnapshot(t, d) != before {

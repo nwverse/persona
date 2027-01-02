@@ -18,7 +18,7 @@ import (
 // read-only HTTP and WebSocket rules as roleReadOnly, cannot be exchanged via POST /api/v1/auth/tokens for
 // a permanent credential, and expire automatically after their TTL.
 const (
-	viewLinkPrefix = "jv_"
+	viewLinkPrefix = httpauth.ViewLinkPrefix
 
 	viewLinkDefaultTTL = 4 * time.Hour
 	viewLinkMaxTTL     = 4 * time.Hour

@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/changelogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -16,8 +18,8 @@ func (s *Service) summarizeChangelog(ctx context.Context, input assistantwire.Ch
 	for i := range input.Settings {
 		setting := &input.Settings[i]
 		switch setting.Key {
-		case orchestrationPolicyKey:
-			setting.Enabled = changelogwire.SettingStateFor(s.settings(ctx).autonomousOn())
+		case permissions.OrchestrationPolicyKey:
+			setting.Enabled = changelogwire.SettingStateFor(s.settings(ctx).Permissions.Autonomous())
 		case standing.CommunicationKey:
 			if enabled, err := standing.Enabled(ctx, s); err == nil {
 				setting.Enabled = changelogwire.SettingStateFor(enabled)

@@ -96,6 +96,14 @@ struct CoreTaskDetailView: View {
             .navigationDestination(item: $openedTask) { route in
                 CoreTaskDetailView(address: route.address, session: session)
             }
+            .onChange(of: openedTask != nil) { _, active in
+                guard inSplitDetail else { return }
+                session.setNestedStackPush("core.\(address.manager.rawValue)::\(address.id.rawValue).task", active: active)
+            }
+            .onChange(of: pushedAgent != nil) { _, active in
+                guard inSplitDetail else { return }
+                session.setNestedStackPush("core.\(address.manager.rawValue)::\(address.id.rawValue).agent", active: active)
+            }
             .sheet(item: $openedLink) { target in
                 LinkSheet(target: target)
             }
@@ -485,7 +493,7 @@ struct CoreTaskDetailView: View {
                         TodoDetailAskCard(ask: detailAsk,
                                           todo: TodoStore.shared.todo(id: address.id.rawValue) ?? fallbackTodo(row),
                                           group: model.hub?.group ?? "",
-                                          openAgent: { openAgent($0) },
+                                          onOpenAgent: { openAgent($0) },
                                           discuss: { ask in
                                               let todo = TodoStore.shared.todo(id: address.id.rawValue) ?? fallbackTodo(row)
                                               AskAboutDecision.open(todo, ask: ask, model: model)

@@ -1,13 +1,18 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"pgregory.net/rapid"
 )
 
 func mediaParams(ref string) wire.ChannelSendParams {
@@ -85,6 +90,7 @@ func TestPartialSuccessRetriesOnlyFailedSegment(t *testing.T) {
 	s := buildService(t, feishu, recs, &fakeHost{})
 
 	p := mediaParams("ref-partial")
+	p.Kind = "push"         // This exercises separate segments. An illustrated answer now uses one card.
 	p.Images = p.Images[:1] // text + one image
 	if _, err := s.send(context.Background(), p); err == nil {
 		t.Fatal("image rejection must fail the send")
@@ -128,7 +134,7 @@ func TestTokenFailureIsDefiniteNotSentAndRetryable(t *testing.T) {
 	s := newService(config{
 		appID: testAppID, domain: feishu.server.URL, contribution: "feishu",
 		platform: &tokenFailPlatform{fakePlatform: &fakePlatform{bot: testBotOpenID}},
-		host:     &fakeHost{}, identity: id, httpClient: feishu.server.Client(),
+		host:     &fakeHost{}, identity: id.read, httpClient: feishu.server.Client(),
 		records: recs, now: time.Now, logf: func(string, ...any) {},
 	})
 	_, err := s.send(context.Background(), sendParams("ref-token", "hi", ""))
@@ -191,25 +197,227 @@ func TestCancelBeforeDispatchIsDefinite(t *testing.T) {
 }
 
 func TestNoOwnerFailureIsRetryableAfterPairing(t *testing.T) {
+	ctx := t.Context()
 	feishu := newFeishuFake(t)
-	id := &fakeIdentity{owner: ""}
-	recs := newFakeRecords()
-	s := newService(config{
-		appID: testAppID, domain: feishu.server.URL, contribution: "feishu",
-		platform: &fakePlatform{bot: testBotOpenID}, host: &fakeHost{}, identity: id,
-		httpClient: feishu.server.Client(), records: recs, now: time.Now, logf: func(string, ...any) {},
-	})
-	if _, err := s.send(context.Background(), sendParams("ref-owner", "hi", "")); err == nil {
-		t.Fatal("missing owner must error")
+	h := &managedHost{fakeRecords: newFakeRecords(), pressHost: &pressHost{}}
+	who := policy{App: testAppID, Generation: 2}
+	h.seed(receiptCollection, "bot/policy", mustJSON(who))
+	s, err := New(ctx, testAppID, "feishu", &fakePlatform{bot: testBotOpenID}, h, WithDomain(feishu.server.URL))
+	if err != nil {
+		t.Fatal(err)
 	}
-	id.owner = testOwnerOpenID
-	if _, err := s.send(context.Background(), sendParams("ref-owner", "hi", "")); err != nil {
+	p := sendParams("ref-owner", "hi", "")
+	if _, err := s.send(ctx, p); !errors.Is(err, errNoOwner) {
+		t.Fatalf("unpaired send: %v", err)
+	}
+	if h.get(receiptCollection, receiptKeyOf(p.Ref)) != nil {
+		t.Error("unpaired send occupied the receipt")
+	}
+	who.Owner, who.Chat, who.Pair = testOwnerOpenID, "oc_dm", "2026-12-01T00:00:00Z"
+	h.seed(receiptCollection, "bot/policy", mustJSON(who))
+	if _, err := s.send(ctx, p); err != nil {
 		t.Fatalf("retry after pairing: %v", err)
+	}
+	if doc := receiptForRef(t, h.fakeRecords, p.Ref); doc.Pair != who.Pair || doc.Generation != who.Generation {
+		t.Fatalf("receipt has pair %q, generation %d", doc.Pair, doc.Generation)
 	}
 	sends, _, _, _, _ := feishu.counts()
 	if sends != 1 {
 		t.Fatalf("sends = %d, want 1", sends)
 	}
+}
+
+func TestPairingOnlyRecoversUnsentUnpairedReceipts(t *testing.T) {
+	who := policy{Owner: testOwnerOpenID, Chat: "oc_dm", Pair: "2026-12-01T00:00:00Z", Generation: 2}
+	for _, tc := range []struct {
+		name       string
+		pair       string
+		generation int64
+		first      string
+		batchID    string
+		segmentID  string
+		retry      bool
+	}{
+		{"unpaired", "", 2, segFailed, "", "", true},
+		{"unpaired without generation", "", 0, segFailed, "", "", true},
+		{"batch message ID", "", 0, segFailed, "om_batch", "", false},
+		{"last segment message ID", "", 0, segFailed, "", "om_segment", false},
+		{"partial send", "", 0, segSent, "", "", false},
+		{"in flight", "", 0, segSending, "", "", false},
+		{"unknown", "", 0, segUnknown, "", "", false},
+		{"previous pair", "2026-11-01T00:00:00Z", 2, segFailed, "", "", false},
+		{"sent under previous pair", "2026-11-01T00:00:00Z", 2, segSent, "", "", false},
+		{"unknown under previous pair", "2026-11-01T00:00:00Z", 2, segUnknown, "", "", false},
+		{"previous generation", who.Pair, 1, segFailed, "", "", false},
+		{"in flight under previous generation", who.Pair, 1, segSending, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feishu := newFeishuFake(t)
+			recs := newFakeRecords()
+			s := buildService(t, feishu, recs, &fakeHost{})
+			s.cfg.identity = func(context.Context, string) (policy, error) { return who, nil }
+			p := mediaParams("ref-before-pairing")
+			plans, err := s.planSegments(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := receiptDoc{Ref: p.Ref, Fingerprint: fingerprintOfOrFail(t, p), Pair: tc.pair, Generation: tc.generation,
+				State: segFailed, MessageID: tc.batchID, Segments: newSegmentDocs(plans)}
+			for i := range doc.Segments {
+				doc.Segments[i].State = segFailed
+			}
+			doc.Segments[0].State = tc.first
+			doc.Segments[len(doc.Segments)-1].MessageID = tc.segmentID
+			recs.seed(receiptCollection, receiptKeyOf(p.Ref), mustJSON(doc))
+			_, err = s.send(t.Context(), p)
+			if !tc.retry {
+				if !errors.Is(err, errFingerprintConflict) || len(feishu.eventOrder()) != 0 {
+					t.Fatalf("expected conflict before platform calls, got %v, events %v", err, feishu.eventOrder())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := receiptForRef(t, recs, p.Ref)
+			if got.Pair != who.Pair || got.Generation != who.Generation || got.State != segSent {
+				t.Fatalf("recovered receipt: %+v", got)
+			}
+		})
+	}
+}
+
+// A transient failure of the receipt+message-index commit at the primary
+// message must not lose the index: the trailing persist re-attaches the
+// pending index, so later edit kind resolution and button callbacks find the
+// receipt.
+func TestFailedIndexedCommitIsRetriedByTrailingPersist(t *testing.T) {
+	feishu := newFeishuFake(t)
+	recs := &failIndexOnceRecords{fakeRecords: newFakeRecords()}
+	host := overPressResult("answered")
+	s := buildService(t, feishu, recs.fakeRecords, host)
+	s.cfg.records = recs
+
+	p := overCardAskParams("ref-index-retry")
+	res, err := s.send(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recs.failed {
+		t.Fatal("the indexed commit failure was never injected")
+	}
+	if res.MessageID == "" {
+		t.Fatal("send returned no message id")
+	}
+	if sends, _, _, _, _ := feishu.counts(); sends != 1 {
+		t.Fatalf("platform sends = %d, want 1 (no resend)", sends)
+	}
+
+	// The index is attached by the trailing persist and resolves the receipt.
+	ref, err := s.receiptForMessage(context.Background(), res.MessageID)
+	if err != nil || ref != receiptKeyOf(p.Ref) {
+		t.Fatalf("message index missing after trailing persist: ref=%q err=%v", ref, err)
+	}
+	kind, found, err := s.segmentKindForMessage(context.Background(), res.MessageID)
+	if err != nil || !found || kind != "card" {
+		t.Fatalf("segment kind = %q found=%v err=%v", kind, found, err)
+	}
+
+	// The button callback resolves the receipt through the recovered index.
+	data, err := s.handlePayload(context.Background(), cardEvent(
+		map[string]any{"token": "tok", "action": "ok"}, testOwnerOpenID, res.MessageID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, card := parseCardAck(t, data)
+	if !strings.Contains(card, overQuestion) {
+		t.Fatalf("button callback must resolve the receipt body, got %s", data)
+	}
+
+	// channel.edit resolves the same kind through the index and PATCHes the card.
+	if err := s.edit(context.Background(), wire.ChannelEditParams{
+		MessageID: res.MessageID, Text: "done",
+	}); err != nil {
+		t.Fatalf("edit after recovered index: %v", err)
+	}
+	ups := feishu.updates()
+	if len(ups) != 1 || ups[0].method != "PATCH" {
+		t.Fatalf("edit must PATCH the card, got %+v", ups)
+	}
+}
+
+func TestReceiptRebindingProperty(t *testing.T) {
+	who := policy{Owner: testOwnerOpenID, Chat: "oc_dm", Pair: "2026-12-01T00:00:00Z", Generation: 2}
+	rapid.Check(t, func(rt *rapid.T) {
+		// Bias toward the only safe case so individual guards also get exercised in isolation.
+		vary := func(field string) bool { return rapid.IntRange(0, 7).Draw(rt, field) == 1 }
+		outcome := func(label string) (state, id string) {
+			state = segFailed
+			if vary(label + " state") {
+				state = pick(rt, segPending, segSending, segSent, segUnknown, "")
+			}
+			if vary(label + " message ID") {
+				id = "om_existing"
+			}
+			return state, id
+		}
+
+		feishu := newFeishuFake(t)
+		defer feishu.server.Close()
+		recs := newFakeRecords()
+		s := buildService(t, feishu, recs, &fakeHost{})
+		s.cfg.identity = func(context.Context, string) (policy, error) { return who, nil }
+		p := mediaParams("ref-rebind")
+		if vary("reply") {
+			p.ReplyTo = "om_parent"
+		}
+		plans, err := s.planSegments(p)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		doc := receiptDoc{Ref: p.Ref, Fingerprint: fingerprintOfOrFail(t, p), Segments: newSegmentDocs(plans)}
+		changed := vary("different payload")
+		if changed {
+			p.Text = "different body"
+		}
+		doc.Pair = pick(rt, "", who.Pair, "2026-11-01T00:00:00Z")
+		// An exact pair and generation match is an ordinary replay, outside the rebinding gate.
+		doc.Generation = rapid.SampledFrom([]int64{0, who.Generation, 1}).Filter(func(g int64) bool {
+			return doc.Pair != who.Pair || g != who.Generation
+		}).Draw(rt, "generation")
+		doc.State, doc.MessageID = outcome("batch")
+		allow := p.ReplyTo == "" && !changed && doc.Pair == "" && doc.State == segFailed && doc.MessageID == ""
+		for i := range doc.Segments {
+			seg := &doc.Segments[i]
+			seg.State, seg.MessageID = outcome(fmt.Sprintf("segment %d", i))
+			allow = allow && seg.State == segFailed && seg.MessageID == ""
+		}
+		key, before := receiptKeyOf(p.Ref), mustJSON(doc)
+		recs.seed(receiptCollection, key, before)
+		// Count every HTTP attempt, including token requests before an upload or send.
+		var calls atomic.Int32
+		ctx := httptrace.WithClientTrace(rt.Context(), &httptrace.ClientTrace{
+			GetConn: func(string) { calls.Add(1) },
+		})
+		_, err = s.send(ctx, p)
+		if !allow {
+			if !errors.Is(err, errFingerprintConflict) || calls.Load() != 0 {
+				rt.Fatalf("expected conflict before platform calls, got %v and %d calls", err, calls.Load())
+			}
+			if !bytes.Equal(before, recs.get(receiptCollection, key)) {
+				rt.Fatal("rejected send changed the receipt")
+			}
+			return
+		}
+		if err != nil {
+			rt.Fatal(err)
+		}
+		got := receiptForRef(t, recs, p.Ref)
+		sends, _, _, _, _ := feishu.counts()
+		if got.Pair != who.Pair || got.Generation != who.Generation || got.State != segSent || sends != len(plans) {
+			rt.Fatalf("expected rebinding and %d sends, got %+v and %d sends", len(plans), got, sends)
+		}
+	})
 }
 
 func TestTextEditUsesPutWithMsgTypeCardUsesPatch(t *testing.T) {

@@ -3,18 +3,26 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 )
 
 // Exercise the production helper across native process boundaries: its help
 // probe and final OS-decoded argv are observed by a disposable fake CLI.
 func TestWindowsReadonlyStartFileProbesDaemonWithModelAndEffort(t *testing.T) {
-	ro := codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()
+	ro := codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()
 	with := func(extra ...string) []string { return append(slices.Clone(ro), extra...) }
 	cases := []struct {
 		name          string
@@ -23,9 +31,9 @@ func TestWindowsReadonlyStartFileProbesDaemonWithModelAndEffort(t *testing.T) {
 		probe, daemon bool
 	}{
 		{"readonly", ro, "--no-daemon", true, true},
-		{"model and high effort", codexExecutionArgs(append([]string{"codex"}, ro...), modelExecution{Model: "gpt-6", Effort: "high"})[1:], "--no-daemon", true, true},
+		{"model and high effort", codexterminal.ExecutionArgs(append([]string{"codex"}, ro...), modelswitch.Execution{Model: "gpt-6", Effort: "high"})[1:], "--no-daemon", true, true},
 		{"unrelated provider override", with("-c", `model_provider="fixture"`), "--no-daemon", true, true},
-		{"compatible explicit permissions", with("-P", codexReadOnlyNetworkProfile), "--no-daemon", true, true},
+		{"compatible explicit permissions", with("-P", codex.ReadOnlyNetworkProfile), "--no-daemon", true, true},
 		{"workspace", []string{"--sandbox", "workspace-write"}, "--no-daemon", false, false},
 		{"sandbox conflict", with("--sandbox", "workspace-write"), "--no-daemon", false, false},
 		{"bypass conflict", with("--dangerously-bypass-approvals-and-sandbox"), "--no-daemon", false, false},
@@ -45,7 +53,7 @@ func TestWindowsReadonlyStartFileProbesDaemonWithModelAndEffort(t *testing.T) {
 			t.Setenv("NODE_TEST_READONLY_CLI_OUTPUT", output)
 			t.Setenv("NODE_TEST_READONLY_CLI_HELP", tc.help)
 			file := filepath.Join(dir, "start.json")
-			start := codexStartFile{Argv: append([]string{os.Args[0]}, tc.args...), Dir: dir}
+			start := codexstart.StartFile{Argv: append([]string{os.Args[0]}, tc.args...), Dir: dir}
 			data, _ := json.Marshal(start)
 			if err := os.WriteFile(file, data, 0o600); err != nil {
 				t.Fatal(err)

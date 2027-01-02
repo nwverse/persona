@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -143,7 +144,7 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	if where == "" {
 		where = c.host.Settings(ctx).machineID
 	}
-	am, ok := c.host.MachineByName(ctx, where)
+	am, ok := c.machineByName(ctx, where)
 	if !ok || !am.Reachable {
 		return fmt.Errorf("the machine to repair from (%s) is not reachable", where)
 	}
@@ -193,9 +194,9 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	}
 	prompt := prompts.RenderLauncherRepair(in)
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "tab_name": "launcher-repair", "permission_mode": cfg.Repair.Permission}
-	sctx, cancel := context.WithTimeout(ctx, c.host.TaskStartTimeout())
+	sctx, cancel := context.WithTimeout(ctx, c.taskStartTimeout())
 	defer cancel()
-	resolved, _, err := c.ResolveLaunch(c.host.WithRequestDevices(sctx, am), LaunchResolveReq{
+	resolved, _, err := c.ResolveLaunch(devicelist.WithSeededDevices(sctx, am), LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: am.ID, Workdir: cwd, Launcher: launcher, LegacyPermissionMode: cfg.Repair.Permission,
 		},
@@ -205,18 +206,17 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	if err != nil {
 		return err
 	}
-	started, err := c.host.StartResolvedFrom(sctx, resolved, params, "launcher_repair")
+	// A quiet todo with no conversation: the hub pushes nothing about its agent, and nothing tells a conversation.
+	title := fmt.Sprintf("修复 %s 上的启动器", broken.Name)
+	started, todoID, todoErr, err := c.host.StartResolvedFrom(ctx, sctx, resolved, params, "launcher_repair", title, prompt, am.ID, cwd)
 	if err != nil {
 		c.RecordStartFailure(ctx, am.ID, launcher, err)
 		return err
 	}
 	c.RecordStartSuccess(ctx, am.ID, launcher)
 	sid := started.SessionID
-	// A quiet todo with no conversation: the hub pushes nothing about its agent, and nothing tells a conversation.
-	title := fmt.Sprintf("修复 %s 上的启动器", broken.Name)
-	todoID, err := c.host.NewLinkedTodo(ctx, title, prompt, am.ID, sid, cwd, started.Agent)
-	if err != nil {
-		c.host.Logf("launcher health: %s: repair todo: %v", broken.ID, err)
+	if todoErr != nil {
+		c.host.Logf("launcher health: %s: repair todo: %v", broken.ID, todoErr)
 	}
 	fixed := launcherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todoID}
 	for _, name := range names {

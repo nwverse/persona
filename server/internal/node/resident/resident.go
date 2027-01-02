@@ -14,10 +14,10 @@
 // Lock-order contract (every compound section must still take locks in this
 // order):
 //
-//	Node.mu -> assistantKeeper.mu -> assistantrecovery.Registry.mu
+//	Node.mu -> assistant.Resident.mu -> assistant.Recoveries.mu
 //	Output.Order.mu -> Node.mu
 //	Node.mu -> state.mu
-//	titleMu -> switchShare.mu
+//	the lock of one book (Books) is a leaf: none is held while another lock is taken
 //
 // The kernel never calls back into the node root package while holding a lock,
 // so it introduces no new edge in the order above.
@@ -26,11 +26,13 @@
 package resident
 
 import (
+	"log"
 	"path/filepath"
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
@@ -41,6 +43,9 @@ type Resident struct {
 	// directory is the process-long execution directory shared by every Node
 	// generation (sessionexec.Directory).
 	directory *sessionexec.Directory
+
+	// books are what sessions wait with across Node generations.
+	books *Books
 
 	// approvals is the process-long Claude plugin permission ledger: pending
 	// requests and completion receipts survive every Connection reconnect in
@@ -54,7 +59,8 @@ type Resident struct {
 	activeAsks hooks.ActiveAsks
 
 	// keptAnswers has the approvals of owners that Codex has not confirmed yet, across Node generations.
-	keptAnswers codexask.KeptAnswers
+	keptAnswers  codexask.KeptAnswers
+	archiveWatch codexask.ArchiveWatch
 
 	// metricsEpoch issues a process-monotonic connection epoch for node metrics samples.
 	metricsEpoch atomic.Uint64
@@ -67,6 +73,10 @@ type Resident struct {
 
 	// handoverHold buffers outbound node events and marks planned manager handover disconnects.
 	handoverHold *HandoverHold
+
+	// modelRelay owns the process-long loopback proxy for hub-relayed model gateways (#52666), keeping
+	// per-provider 127.0.0.1 URLs stable across Node reconnects while hot-swapping the underlying streams.Mux.
+	modelRelay *netdiag.ModelRelayProxy
 }
 
 // New builds the kernel with its process-long execution directory. The
@@ -75,16 +85,23 @@ type Resident struct {
 // cross-exec hint file for Claude plugin permission CreatedAt values; pass ""
 // for an in-memory-only ledger (tests and standalone Nodes that do not exec).
 func New(permOccurrencesPath string) *Resident {
-	var managerEpochsPath string
+	var managerEpochsPath, modelRelayPath string
+	var modelRelayLogf func(string, ...any)
 	if permOccurrencesPath != "" {
-		managerEpochsPath = filepath.Join(filepath.Dir(permOccurrencesPath), "manager-epochs.json")
+		runDir := filepath.Dir(permOccurrencesPath)
+		managerEpochsPath = filepath.Join(runDir, "manager-epochs.json")
+		modelRelayPath = filepath.Join(runDir, netdiag.ModelRelayStateFile)
+		modelRelayLogf = log.Printf
 	}
+	directory := sessionexec.NewDirectory()
 	return &Resident{
-		directory:     sessionexec.NewDirectory(),
+		directory:     directory,
+		books:         newBooks(directory),
 		approvals:     NewPermLedgerWithOccurrences(permOccurrencesPath),
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
 		handoverHold:  NewHandoverHold(),
+		modelRelay:    netdiag.NewModelRelayProxyWithState(modelRelayPath, modelRelayLogf),
 	}
 }
 
@@ -95,6 +112,9 @@ func (r *Resident) Directory() *sessionexec.Directory {
 	}
 	return r.directory
 }
+
+// Books returns what sessions wait with across Node generations.
+func (r *Resident) Books() *Books { return r.books }
 
 // Approvals returns the process-long Claude plugin permission ledger. A nil
 // kernel or a zero-value kernel yields a fresh usable private ledger (the
@@ -122,6 +142,11 @@ func (r *Resident) KeptAnswers() *codexask.KeptAnswers {
 		return &codexask.KeptAnswers{}
 	}
 	return &r.keptAnswers
+}
+
+// QuestionArchives keeps the published question deadlines when the resident reconnects.
+func (r *Resident) QuestionArchives() *codexask.ArchiveWatch {
+	return &r.archiveWatch
 }
 
 // NextMetricsEpoch advances and returns the process-monotonic connection epoch for metrics samples.
@@ -154,4 +179,21 @@ func (r *Resident) HandoverHold() *HandoverHold {
 		return nil
 	}
 	return r.handoverHold
+}
+
+// Close releases process-long resources owned by the Resident kernel (handover hold and model relay proxy).
+func (r *Resident) Close() {
+	if r == nil {
+		return
+	}
+	r.handoverHold.Close()
+	_ = r.modelRelay.Close()
+}
+
+// ModelRelay returns the process-long loopback model-relay proxy, or nil on a standalone/nil kernel.
+func (r *Resident) ModelRelay() *netdiag.ModelRelayProxy {
+	if r == nil {
+		return nil
+	}
+	return r.modelRelay
 }

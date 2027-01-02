@@ -848,7 +848,7 @@ export function PersonalTodosPage({ path, manager: routeManager, onToggleSidebar
           />
         )}
         <div className="mr-auto min-w-0">
-          <h1 className="truncate text-base font-semibold tracking-tight text-ink">
+          <h1 className="truncate text-card-title font-semibold text-ink">
             {t("personal-todos.title")}
           </h1>
           <p className="truncate text-submeta text-ink-3 max-sm:hidden">

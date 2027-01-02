@@ -828,7 +828,9 @@ private fun SettingsPageContent(
         )
         "triage" -> TriageSettingsPage(mine.triage.takeUnless { services.demo }, mine.models.takeUnless { services.demo }, onBack = back,
             onModel = { onNavigate?.invoke(persona.core.navigation.ModelPurposeRoute("agent.triage", owner)) ?: run {
-                purposeManager = owner; purpose = "agent.triage"; page = "models" } })
+                purposeManager = owner; purpose = "agent.triage"; page = "models" } },
+            assistantManagement = mine.assistantManagement.takeUnless { services.demo },
+            onOpenPermissions = { open(SettingsPage.StandingAuthorizations) })
         // The hub's mail module is off (#15995): a link or a saved page lands on one line, and offers the marketplace install page.
         "mail", "mail-add" -> if (mailAccess == MailAccess.StoredOnly) ModuleOffPage(
             title = stringResource(R.string.settings_src_mail_title),

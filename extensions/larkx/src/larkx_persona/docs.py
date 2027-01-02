@@ -8,10 +8,12 @@ legacy Etherpad doc (`collab_client_vars` from `/space/api/doc/client_vars`) int
 - Persona Messaging Document (`GET /api/v1/messaging/larkx/documents`, `MessagingDocument` schema)
 - Compact Markdown (`GET /api/v1/lark/raw/documents/read?format=markdown` and `larkx_read_doc`)
 """
+import contextvars
 import json
 import re
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
+collection_guard = contextvars.ContextVar("collection_guard", default=None)
 TRUSTED_DOC_ROOTS = ("feishu.cn", "larkoffice.com", "larksuite.com")
 ALLOWED_DOWNLOAD_ROOTS = (
     "feishu.cn",
@@ -991,7 +993,11 @@ def to_markdown(raw_doc, *, include_title=True, include_image_urls=True):
         lines.append("")
 
     def render(bid, depth=0, indent=0):
-        if not bid or bid in visited or depth > MAX_DEPTH or budget[0] >= MAX_BLOCKS:
+        if depth > MAX_DEPTH or budget[0] >= MAX_BLOCKS:
+            if collection_guard.get():
+                raw_doc["partial"] = True
+            return
+        if not bid or bid in visited:
             return
         visited.add(bid)
         budget[0] += 1

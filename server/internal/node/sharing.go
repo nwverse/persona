@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,81 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func creationFailureReason(err error) string {
-	if err == nil {
-		return ""
-	}
-	var re *rpc.Error
-	code := ""
-	if errors.As(err, &re) {
-		code = re.Code
-	}
-	return devicewire.ClassifyCreationFailureCode(
-		code,
-		errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, context.Canceled),
-		errors.Is(err, rpc.ErrClosed) || errors.Is(err, rpc.ErrDropped),
-	)
-}
-
-// creationResultWithTodo persists an opaque sharing creation receipt and/or an
-// assistant to-do correlation ID in one atomic state update. It covers synchronous
-// terminal, async registration, launcher runtimes and engine runtimes. Resume never
-// establishes new ownership or to-do correlation.
-func (n *Node) creationResultWithTodo(s *proto.Session, err error, resume, creation, incarnation, todoCreationID string, spaces ...*taskSpace) (any, error) {
-	if err == nil && s != nil && !s.Starting && s.PaneID != "" && !s.Assistant {
-		n.recordRunning(s.SessionID)
-	}
-	out := map[string]any{"session": s}
-	if len(spaces) > 0 {
-		withTaskSpaceReply(out, spaces[0])
-	}
-	result, id := "start_failed", ""
-	if s != nil {
-		id = s.SessionID
-	}
-	wantReceipt := creation != "" && incarnation != ""
-	wantTodo := todoCreationID != ""
-	if err != nil || s == nil || resume != "" || (!wantReceipt && !wantTodo) {
-		if err == nil && s != nil {
-			result = "identity_missing"
-			switch {
-			case resume != "":
-				result = "resume_skipped"
-			case creation == "" && incarnation == "":
-				result = "receipt_not_requested"
-			}
-		}
-		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, creationFailureReason(err))
-		return out, err
-	}
-	shown, persistAvailable, agreed := n.state.confirmCreation(s, n.resolveAlias, creation, incarnation, todoCreationID)
-	if !agreed {
-		devicewire.ShareCreationLog(n.logf, id, "node_receipt", "identity_conflict")
-		return out, err
-	}
-	s.SetCreationID(shown)
-	if !wantReceipt {
-		result = "identity_missing"
-		if creation == "" && incarnation == "" {
-			result = "receipt_not_requested"
-		}
-		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, "")
-		return out, nil
-	}
-	result = "state_updated"
-	if !persistAvailable {
-		result = "persist_unavailable"
-	}
-	devicewire.ShareCreationLog(n.logf, id, "node_receipt", result)
-	out["creation_id"], out["incarnation"] = creation, incarnation
-	return out, nil
-}
 
 func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string) bool {
 	if n.isAssistantSession(sessionID) || n.ownedAssistantSource(sessionID) {
@@ -94,7 +21,7 @@ func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string
 	if runtimeTranscript != "" && (n.isAssistantSession(runtimeTranscript) || n.ownedAssistantSource(runtimeTranscript)) {
 		return true
 	}
-	if s, _, ok := n.runtimes.rowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
+	if s, _, ok := n.runtimes.RowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
 		return true
 	}
 	return path != "" && compat.IsAssistantTranscript(path)
@@ -118,7 +45,7 @@ func (n *Node) agyDesktopRootFor(conversation string) string {
 	if len(roots) == 0 {
 		return ""
 	}
-	if !uuidRe.MatchString(conversation) {
+	if !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return roots[0]
 	}
 	for _, root := range roots {
@@ -167,19 +94,19 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 		return devicewire.ShareProjection{Reason: reason, Messages: []devicewire.ShareProjectionMessage{}}, nil
 	}
 	sessionID := string(p.SessionID)
-	runtimeTranscript := n.runtimes.transcriptOf(sessionID)
+	runtimeTranscript := n.runtimes.TranscriptOf(sessionID)
 	if n.isAssistantShareSession(sessionID, runtimeTranscript, "") {
 		return deny("source_unsupported")
 	}
-	_, codex := n.codexSource(sessionID)
+	_, codex := n.codexPool.Source(sessionID)
 	agyDir, agyConv, agySupported := n.agyShareSource(sessionID)
 	if p.Incarnation == "" || (!validID(sessionID) && !codex && runtimeTranscript == "" && !agySupported) {
 		return deny("source_unsupported")
 	}
-	if state, ok := n.state.get(sessionID); ok && state.Incarnation != "" {
+	if state, ok := n.state.Get(sessionID); ok && state.Incarnation() != "" {
 		if p.Inspect {
-			p.Incarnation = state.Incarnation
-		} else if state.Incarnation != p.Incarnation {
+			p.Incarnation = state.Incarnation()
+		} else if state.Incarnation() != p.Incarnation {
 			return deny("source_changed")
 		}
 	}
@@ -200,7 +127,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	}
 	// Runtime-native Claude transcripts use the same complete schema-backed
 	// source. Runtime Item streams alone have no complete checkpoint contract.
-	path := n.transcriptPath(sessionID)
+	path := n.TranscriptPath(sessionID)
 	if path == "" {
 		return deny("source_incomplete")
 	}

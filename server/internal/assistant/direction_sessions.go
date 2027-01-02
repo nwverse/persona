@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -78,7 +79,7 @@ func restoreOf(e directionFiling, ok bool, now time.Time) *directionFiling {
 type directionSessionsBook struct {
 	mu     sync.Mutex
 	loaded bool
-	// m is by runtimeListID(machine, session). An entry made before its computer's id was absorbed by another keeps the
+	// m is by archiveread.RuntimeListID(machine, session). An entry made before its computer's id was absorbed by another keeps the
 	// old id until the session's next write (directionEntries).
 	m map[string]*directionFiling
 }
@@ -147,15 +148,6 @@ func (s *Service) directionSessionInfo(ctx context.Context, machine, sid string)
 		return proto.Session{}, "", false
 	}
 	return convpins.ParseDirectionSessionInfo(machine, sid, raw)
-}
-
-func (s *Service) openSupervisedTaskID(taskID string) bool {
-	if taskID == "" {
-		return false
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return openSupervisedTask(s.todos.todos[taskID])
 }
 
 // directionState is what a write's target is: a current direction, an ended one, or none.
@@ -456,7 +448,7 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 			return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 		}
 	}
-	if s.openSupervisedTaskID(ask.taskID) {
+	if s.book().OpenSupervisedTaskID(ask.taskID) {
 		return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 	}
 	if target != "" {
@@ -527,48 +519,6 @@ func (s *Service) directionSpecialSessions(ctx context.Context, cfg Settings) (m
 	return out, knownDirections, nil
 }
 
-// openSupervisedTask: a task placement rule 1 holds an Agent to (#11391): not done or cancelled (a failed start still
-// waiting for its owner is not done) and supervised. Whatever the To-dos page files it under: a shelved task and one
-// the owner has seen hold their Agents too.
-func openSupervisedTask(t *Todo) bool {
-	return t != nil && t.CancelledAt == nil && !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor != ""
-}
-
-// taskFollowers are the sessions placement rule 1 gives to their task: the active Agents of the open supervised tasks,
-// by canonical computer and session. The write, the single-direction read and the tree ask follows, so the three
-// never disagree on which Agents follow a task.
-type taskFollowers map[[2]string]bool
-
-func (s *Service) taskFollowers() taskFollowers {
-	var agents [][2]string
-	add := func(t *Todo) {
-		if !openSupervisedTask(t) {
-			return
-		}
-		for _, a := range t.Agents {
-			if a.active() {
-				agents = append(agents, [2]string{a.MachineID, a.SessionID})
-			}
-		}
-	}
-	s.todos.mu.RLock()
-	if curGen := s.todos.gen.Load(); curGen != 0 {
-		for _, id := range s.todos.indexCache.SnapshotLocked(curGen, s.buildTodoIndexSnapshotLocked).OpenOrFailedIDs() {
-			add(s.todos.todos[id])
-		}
-	} else {
-		for _, t := range s.todos.todos {
-			add(t)
-		}
-	}
-	s.todos.mu.RUnlock()
-	out := make(taskFollowers, len(agents))
-	for _, k := range agents {
-		out[[2]string{s.canonical(k[0]), k[1]}] = true
-	}
-	return out
-}
-
 const directionParentDepth = 8
 
 func (f taskFollowers) follows(k [2]string, parentOf func(sid string) string) bool {
@@ -632,7 +582,7 @@ func (s *Service) directionEntries(records map[string]directionFiling) map[[2]st
 		}
 		k := [2]string{s.canonical(tuple[0]), tuple[1]}
 		e := directionEntry{key: key, directionFiling: record}
-		if had, ok := out[k]; ok && !directionNewer(e, had, runtimeListID(k[0], k[1])) {
+		if had, ok := out[k]; ok && !directionNewer(e, had, archiveread.RuntimeListID(k[0], k[1])) {
 			continue
 		}
 		out[k] = e
@@ -669,7 +619,7 @@ type directionFilingWrite struct {
 // replaces as its Was; an entry taken out stays, marked removed, for its Undo. An unchanged placement still writes when
 // the session's entry is not only under its canonical key: the entry stays, under that key alone.
 func (s *Service) planDirectionFiling(records map[string]directionFiling, k [2]string, next *directionFiling, now time.Time) directionFilingWrite {
-	p := directionFilingWrite{drop: s.directionKeysOf(records, k), key: runtimeListID(k[0], k[1])}
+	p := directionFilingWrite{drop: s.directionKeysOf(records, k), key: archiveread.RuntimeListID(k[0], k[1])}
 	var current *directionFiling // the session's entry, nil: none (or one taken out)
 	e, ok := s.directionEntries(records)[k]
 	if ok && e.live() {
@@ -792,3 +742,8 @@ func (s *Service) dropDirectionSession(ctx context.Context, machine, sid string)
 	s.directionTreeSoon()
 	return nil
 }
+
+// taskFollowers are the sessions placement rule 1 gives to their task: the active Agents of the open supervised tasks,
+// by canonical computer and session. The write, the single-direction read and the tree ask follows, so the three
+// never disagree on which Agents follow a task.
+type taskFollowers map[[2]string]bool

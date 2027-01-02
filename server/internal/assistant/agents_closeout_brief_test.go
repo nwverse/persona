@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -126,12 +128,11 @@ func TestCloseoutStart(t *testing.T) {
 		t.Fatalf("told a session with no id: %q", c)
 	}
 
-	s.todos.mu.Lock()
-	s.todos.todos["todo_r"] = &Todo{ID: "todo_r", Title: "x", Supervision: &Supervision{AutoReview: &AutoReview{ID: "rv_1",
-		State: autoRunning, MachineID: "box", Worktree: "/tmp/review-1"}},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "rev1", Source: sourceReview}}}
-	s.todos.gen.Add(1)
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: "todo_r", Title: "x", Supervision: &todobook.Supervision{AutoReview: &todobook.AutoReview{ID: "rv_1",
+		State: todobook.AutoRunning, MachineID: "box", Worktree: "/tmp/review-1"}}})
+	if err := s.linkTodoAgentWithSource(ctx, "todo_r", "box", "rev1", "", "", "", "", todobook.SourceReview, ""); err != nil {
+		t.Fatal(err)
+	}
 	if c := ask("new", "/tmp/review-1"); c != "" {
 		t.Fatalf("a reviewer was told, by its worktree: %q", c)
 	}
@@ -158,7 +159,7 @@ func TestCloseoutNotDoneIsShown(t *testing.T) {
 	}
 	// In the lists: the work with its line, and still Unread.
 	sess := stopped("s1", "x")
-	if got := workOf(i18n.En, sess, &w, nil); got == nil || got.Line != w.Line || workState(proto.StateUnread, got) != proto.StateUnread {
+	if got := workOf(i18n.En, sess, &w, nil); got == nil || got.Line != w.Line || fleetstate.WorkState(proto.StateUnread, got) != proto.StateUnread {
 		t.Fatalf("listed as %+v", got)
 	}
 

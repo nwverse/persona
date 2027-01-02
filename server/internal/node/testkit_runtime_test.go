@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -76,17 +78,15 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	// A launchers.list here fills the package's launcher cache from this test's home, where no claude is: a later test
 	// in the process would be answered that list for its own home until the cache expires, and refused its claude
 	// launcher (TestScheduledPromptDeliveryThroughNode after TestRuntimeLaunchers). The next list reads its own.
-	t.Cleanup(invalidateLauncherCache)
+	t.Cleanup(localShell.Invalidate)
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = runtimeowner.NewFor(resident.NewCardTimes(""), n.logger.Printf)
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")}) // herdr unreachable: no socket, no binary
 	// No running claude to find: the real scan found the hub's assistant, and the list read its transcripts.
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.modes = map[string]sessionModes{}
-
+	testConfigDirs(n, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	resetSettingsBook(n)
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
 	h2nR, h2nW := io.Pipe()
@@ -175,7 +175,7 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		ownRH.waitDone()
 	})
 	// Drain both list producers while the hub reads, before later tests replace botmuxBin.
-	t.Cleanup(n.listPush.drain)
+	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.engLists.Wait)
 	return n, end
 }

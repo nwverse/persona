@@ -97,6 +97,7 @@ type prefs struct {
 	GroupPolicy    channel.GroupPolicy     `json:"group_policy,omitzero"`
 	GroupOverrides []channel.GroupOverride `json:"group_overrides,omitempty"`
 	Features       map[string]bool         `json:"features,omitempty"`
+	ProgressNotes  bool                    `json:"progress_notes,omitempty"` // private /progress command, off by default
 	// RoutingVersion advances on every accepted settings PUT, including a no-op.
 	RoutingVersion uint64 `json:"routing_version,omitempty"`
 	// Recent are the conversations its messages went to lately (newest first, a few).
@@ -119,8 +120,8 @@ type state struct {
 	Runs         []*channel.Run           `json:"runs,omitempty"`
 	Asks         []*channel.Ask           `json:"asks,omitempty"`
 	// Seen are, by channel, the ids of the latest messages taken (the chat apps deliver some again).
-	Seen          map[string][]string  `json:"seen,omitempty"`
-	ChannelAnchor channelroute.Anchors `json:"channel_anchor,omitempty"`
+	Seen          map[string][]string `json:"seen,omitempty"`
+	ChannelAnchor channel.Anchors     `json:"channel_anchor,omitempty"`
 }
 
 // Book is the channels' settings and state in memory.
@@ -281,7 +282,7 @@ func (b *Book) prefsOfLocked(id string) prefs {
 func (b *Book) prefsWithLocked(id string, next prefs) map[string]*prefs {
 	all := make(map[string]*prefs, len(b.prefs)+1)
 	maps.Copy(all, b.prefs)
-	next.Threads = channelroute.LegacyBindings(next.ThreadTopics)
+	next.Threads = channel.LegacyBindings(next.ThreadTopics)
 	next.legacyTopics = false
 	all[id] = &next
 	return all
@@ -399,7 +400,7 @@ func (b *Book) ForgetList() {
 func (b *Book) forgetListLocked() { b.list, b.listAt = nil, time.Now() }
 
 // Anchors are where each conversation can reply to; an error: they could not be read.
-func (b *Book) Anchors(ctx context.Context) (channelroute.Anchors, error) {
+func (b *Book) Anchors(ctx context.Context) (channel.Anchors, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.loadStateLocked(ctx)
@@ -415,4 +416,25 @@ func (b *Book) AnchorHolds(machine, session, id string, read assistantwire.Chann
 	defer b.mu.Unlock()
 	now, ok := b.st.ChannelAnchor.Resolve(machine, session, id)
 	return b.stLoaded && ok && now == read
+}
+
+// WithTransfer serializes a whole-channel migration with admission, delivery
+// and preference writes. Both caches are discarded on an uncertain commit.
+func WithTransfer(b *Book, change func() error) error {
+	if !b.routing.TryLock() {
+		return ErrSettingsWrite
+	}
+	defer b.routing.Unlock()
+	if !b.mu.TryLock() {
+		return ErrSettingsWrite
+	}
+	defer b.mu.Unlock()
+	if b.settlement != nil || len(b.topicStarting) != 0 {
+		return ErrSettingsWrite
+	}
+	err := change()
+	b.loaded, b.stLoaded = false, false
+	b.st.Asks = slices.DeleteFunc(b.st.Asks, func(a *channel.Ask) bool { return a != nil && a.Channel == channel.Feishu })
+	b.forgetListLocked()
+	return err
 }

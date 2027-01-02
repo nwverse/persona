@@ -38,6 +38,7 @@ func keyOf(scope Scope) scopeKey {
 
 func cloneCapture(capture Capture) Capture {
 	out := capture
+	out.Tags = append([]string(nil), capture.Tags...)
 	out.Classification.Categories = append([]Category(nil), capture.Classification.Categories...)
 	if capture.Notice != nil {
 		notice := *capture.Notice
@@ -96,6 +97,9 @@ func (f *fixtureStore) List(_ context.Context, scope Scope, filter Filter) ([]Ca
 	}
 	var rows []Capture
 	for _, capture := range f.records[keyOf(scope)] {
+		if filter.Project != "" && capture.Project != filter.Project {
+			continue
+		}
 		if len(filter.Statuses) > 0 && !containsStatus(filter.Statuses, capture.Status) {
 			continue
 		}
@@ -123,6 +127,54 @@ func containsStatus(statuses []Status, status Status) bool {
 		}
 	}
 	return false
+}
+
+func (f *fixtureStore) Get(_ context.Context, scope Scope, id CaptureID) (Capture, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row, ok := f.records[keyOf(scope)][id]
+	return cloneCapture(row), ok, nil
+}
+
+func (f *fixtureStore) HistoryPage(_ context.Context, scope Scope, cursor HistoryCursor, limit int, project string) (HistoryPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if limit <= 0 {
+		limit = HistoryPageSize
+	}
+	if limit > historyPageMost {
+		limit = historyPageMost
+	}
+	var position *PagePosition
+	if cursor != "" {
+		parsed, err := parseHistoryCursor(cursor)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		position = &parsed
+	}
+	var rows []Capture
+	for _, capture := range f.records[keyOf(scope)] {
+		if project != "" && capture.Project != project {
+			continue
+		}
+		if position != nil && !isOlderCapture(capture, *position) {
+			continue
+		}
+		rows = append(rows, cloneCapture(capture))
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
+			return rows[i].ID > rows[j].ID
+		}
+		return rows[i].CreatedAt.After(rows[j].CreatedAt)
+	})
+	page := HistoryPage{Rows: rows}
+	if len(rows) > limit {
+		page.Rows = rows[:limit]
+		page.Next = encodeHistoryCursor(page.Rows[len(page.Rows)-1])
+	}
+	return page, nil
 }
 
 func (f *fixtureStore) Pending(_ context.Context, scope Scope, limit int) ([]Capture, error) {
@@ -153,23 +205,17 @@ func (f *fixtureStore) SaveClassification(_ context.Context, scope Scope, id Cap
 	if !exists {
 		return false, ErrCaptureNotFound
 	}
-	if row.Status != StatusNew && row.Status != StatusSorted {
+	if (row.AutoTag != nil && !*row.AutoTag) || (row.Status != StatusNew && row.Status != StatusSorted) {
 		return false, nil
 	}
 	if notify && row.Status == StatusNew {
 		row.Notice = &Notice{}
 	}
-	result.Categories = mergeCategories(row.Classification.Categories, result.Categories)
-	row.Classification = cloneClassification(result)
+	row.mergeClassification(result)
 	row.Status = StatusSorted
 	row.UpdatedAt = at
 	f.records[keyOf(scope)][id] = row
 	return true, nil
-}
-
-func cloneClassification(result Classification) Classification {
-	result.Categories = append([]Category(nil), result.Categories...)
-	return result
 }
 
 func (f *fixtureStore) FailClassification(_ context.Context, scope Scope, id CaptureID, at time.Time) error {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -101,7 +102,7 @@ func TestAskUserNoWaitAnswerQueuesBehindARunningTurn(t *testing.T) {
 		proto.Session{SessionID: "c1x1x1", Title: "Release chat", Assistant: true, Status: proto.StatusWorking})
 	e.mustEnd(ix.ID, `{"answers":{"Merge the release PR now?":"Wait"}}`)
 	checkAskMessages(t, e, 0, "")
-	if n := e.s.queuedFor("c1x1x1"); n != 1 {
+	if n := e.s.relays.QueueCount("c1x1x1"); n != 1 {
 		t.Fatalf("%d queued, want 1", n)
 	}
 	failSupervisionIf(t, len(e.s.pendingQuestions()) != 0, "the question is still out while its answer waits in the queue")
@@ -276,7 +277,7 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 	queued := func(s *Service) string {
 		var out []string
 		for _, m := range queuedRelays(s, "s1") {
-			if m.Tool == askAnswerTool {
+			if m.Tool == relay.AskAnswerTool {
 				out = append(out, m.Text)
 			}
 		}
@@ -349,7 +350,7 @@ func TestAskAnswerAgentDelivery(t *testing.T) {
 	ix, _ := e.askLater(askLaterArgs)
 	e.mustEnd(ix.ID, `{"answers":{"Merge the release PR now?":"Wait"}}`)
 	got := sendOnces(e.f)
-	failSupervisionIf(t, len(got) != 1 || e.s.queuedFor(c.SessionID) != 0, "session sends = %d, queued = %d", len(got), e.s.queuedFor(c.SessionID))
+	failSupervisionIf(t, len(got) != 1 || e.s.relays.QueueCount(c.SessionID) != 0, "session sends = %d, queued = %d", len(got), e.s.relays.QueueCount(c.SessionID))
 	p := got[0]
 	text, _ := p["text"].(string)
 	src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
@@ -366,12 +367,12 @@ func TestAskAnswerAgentRestart(t *testing.T) {
 func checkAgentAnswer(t *testing.T, code string, approval bool, want int) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	c := reviewWorker(proto.StatusIdle)
-	msg := relayMsg{Tool: askAnswerTool, From: "question", Text: "answer", Owner: true, OnceID: "saved-answer", At: time.Now().UTC().Add(-48 * time.Hour)}
+	msg := relay.Message{Tool: relay.AskAnswerTool, From: "question", Text: "answer", Owner: true, OnceID: "saved-answer", At: time.Now().UTC().Add(-48 * time.Hour)}
 	if approval {
-		msg.From, msg.Owner = approvalResultFrom+"watch", false
+		msg.From, msg.Owner = relay.ApprovalResultFrom+"watch", false
 		msg.ApprovalResultMarker = prompts.ApprovalResultMarker("watch", "approved", "approval", "park_watch")
 	}
-	requireSupervisionOK(t, st.PutSetting(t.Context(), relayKey, relayState{Queue: map[string][]relayMsg{c.SessionID: {msg}}}))
+	requireSupervisionOK(t, st.PutSetting(t.Context(), relayStateKey, savedRelay{Queue: map[string][]relay.Message{c.SessionID: {msg}}}))
 	s, f, todo := newSupervisedServiceOn(t, st)
 	f.setSessions(c.MachineID, c)
 	f.beforeNodeCall(DeviceAssistantSend, refuseAssistantAnswer)
@@ -382,18 +383,18 @@ func checkAgentAnswer(t *testing.T, code string, approval bool, want int) {
 	settled := func() bool {
 		return s.taskAgentSettledIn(todo, []proto.Session{c}, c) && !sessionBlocksResumed(t.Context(), s, c, time.Now())
 	}
-	failSupervisionIf(t, s.queuedFor(c.SessionID) != 1 || settled() || park() == nil, "pending answer did not block settlement and parking")
+	failSupervisionIf(t, s.relays.QueueCount(c.SessionID) != 1 || settled() || park() == nil, "pending answer did not block settlement and parking")
 	drainRelayTest(t, s, c)
-	for look := 1; code == assistantwire.CodeChannelSendInDoubt && look < relayLookLimit; look++ {
+	for look := 1; code == assistantwire.CodeChannelSendInDoubt && look < relay.LookLimit; look++ {
 		advanceRelayLook(t, s, c.SessionID, look)
 		drainRelayTest(t, s, c)
 	}
 	got := sendOnces(f)
 	failSupervisionIf(t, len(got) != want || got[0]["client_msg_id"] != msg.OnceID || got[want-1]["client_msg_id"] != msg.OnceID, "unexpected delivery attempts: %v", got)
 	ready, parked := settled(), park()
-	failSupervisionIf(t, s.queuedFor(c.SessionID) != 0 || !ready || parked != nil, "queued=%d, settled=%t, park=%v", s.queuedFor(c.SessionID), ready, parked)
-	var saved relayState
-	_, err := st.Setting(t.Context(), relayKey, &saved)
+	failSupervisionIf(t, s.relays.QueueCount(c.SessionID) != 0 || !ready || parked != nil, "queued=%d, settled=%t, park=%v", s.relays.QueueCount(c.SessionID), ready, parked)
+	var saved savedRelay
+	_, err := st.Setting(t.Context(), relayStateKey, &saved)
 	requireSupervisionOK(t, err)
 	failSupervisionIf(t, len(saved.Queue[c.SessionID]) != 0, "answer survived retirement")
 }

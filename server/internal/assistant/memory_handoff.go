@@ -23,7 +23,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if err != nil {
 		s.logf("task %s: memory: %v", t.TodoID, err)
 	}
-	initial, found := s.todoNow(t.TodoID)
+	initial, found := s.book().Now(t.TodoID)
 	explicit := cmp.Or(t.Origin, t.Supervisor)
 	origin := cmp.Or(explicit, initial.Origin)
 	bound, agrees := kbtools.HandoffLeader(origin, t.Project, initial.Origin, initial.Project, found, s.isLeader, s.leaderBoundProject)
@@ -61,7 +61,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				return false
 			}
 			if t.TodoID != "" {
-				todo, ok := s.todoNow(t.TodoID)
+				todo, ok := s.book().Now(t.TodoID)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
@@ -75,7 +75,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
 				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Prompt, t.Project, f.MemoryLang, authorize)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck).WithTodoStateIf(f.MemoryCheck, memoryapp.TodoStateLookup(s.store(), s.location))
 	a.project = t.Project
@@ -93,7 +93,7 @@ func (s *Service) noteHandOffMemory(ctx context.Context, supervisor, todoID stri
 	if len(a.Entries) == 0 {
 		return
 	}
-	s.journalMemory(ctx, supervisor, "worker", "handoff", a.Entries, a.project, todoID)
+	s.journalMemory(ctx, supervisor, "worker", "handoff", a.Entries, nil, a.project, todoID)
 	brief, ok := s.tbriefs.OfTodo(s, todoID)
 	if todoID == "" || !ok {
 		s.logf("task %s: memory: %d entries carried, no brief to note them in", todoID, len(a.Entries))

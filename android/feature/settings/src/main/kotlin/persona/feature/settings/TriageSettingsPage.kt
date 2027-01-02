@@ -21,7 +21,14 @@ import persona.core.designsystem.icons.PhIcons
  * it is the same on every device.
  */
 @Composable
-internal fun TriageSettingsPage(triage: AgentTriage?, models: ModelConfiguration?, onBack: () -> Unit, onModel: () -> Unit) {
+internal fun TriageSettingsPage(
+    triage: AgentTriage?,
+    models: ModelConfiguration?,
+    onBack: () -> Unit,
+    onModel: () -> Unit,
+    assistantManagement: AssistantManagement? = null,
+    onOpenPermissions: (() -> Unit)? = null,
+) {
     BackHandler(onBack = onBack)
     if (triage == null) {
         JListPage(title = stringResource(R.string.settings_triage_title), onBack = onBack) { item { JNotice(stringResource(R.string.settings_triage_demo)) } }
@@ -32,7 +39,17 @@ internal fun TriageSettingsPage(triage: AgentTriage?, models: ModelConfiguration
     val triageModel = remember(triage) { TriageSettingsModel(triage) }
     val state by triageModel.state.collectAsState()
     var model by remember { mutableStateOf<String?>(null) }
+    var permissionConfig by remember { mutableStateOf<AssistantConfig?>(null) }
     LaunchedEffect(triageModel) { triageModel.load() }
+    LaunchedEffect(assistantManagement) {
+        permissionConfig = try {
+            assistantManagement?.config()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
     LaunchedEffect(models) {
         model = try { models?.purpose("agent.triage")?.let { d -> d.purpose.summaryParts(d.providers).joinToString(resources.getString(R.string.settings_list_separator)).ifEmpty { resources.getString(R.string.settings_not_configured) } } }
         catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -66,6 +83,86 @@ internal fun TriageSettingsPage(triage: AgentTriage?, models: ModelConfiguration
         item("about") {
             SettingsCaption(stringResource(R.string.settings_triage_about),
                 Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s))
+        }
+        if (assistantManagement != null) {
+            val summary = permissionConfig?.permissionAutomationSummary
+            val summaryPreset = summary?.preset
+            val summaryLegacy = summary?.legacyOrchestration
+            val summaryAutomation = summary?.automationTier
+            val summaryExternal = summary?.externalTier
+            val summaryHasPolicy = summary?.hasPolicy == true
+            item("automation-summary-header") {
+                JSectionHeader(stringResource(persona.core.designsystem.R.string.designsystem_perm_automation_summary_title))
+            }
+            item("automation-summary-caption") {
+                SettingsCaption(
+                    stringResource(persona.core.designsystem.R.string.designsystem_perm_automation_summary_detail),
+                    Modifier.testTag("triage-automation-summary-caption"),
+                )
+            }
+            val rows = mutableListOf<@Composable () -> Unit>()
+            rows += {
+                val presetLabel = when {
+                    summaryPreset != null -> PermissionPolicyCopy.presetTitle(summaryPreset)
+                    summaryLegacy != null -> PermissionPolicyCopy.legacyOrchestrationLabel(summaryLegacy, resources)
+                    else -> stringResource(persona.core.designsystem.R.string.designsystem_perm_summary_not_set)
+                }
+                JRow(
+                    title = stringResource(persona.core.designsystem.R.string.designsystem_perm_policy_preset),
+                    value = presetLabel,
+                    chevron = false,
+                    modifier = Modifier.testTag("triage-automation-preset"),
+                )
+            }
+            if (summaryHasPolicy) {
+                if (summaryAutomation != null) {
+                    rows += {
+                        JRow(
+                            title = stringResource(persona.core.designsystem.R.string.designsystem_perm_trigger_automation_rules),
+                            value = PermissionPolicyCopy.automationTierTitle(summaryAutomation),
+                            chevron = false,
+                            modifier = Modifier.testTag("triage-automation-tier"),
+                        )
+                    }
+                }
+                if (summaryExternal != null) {
+                    rows += {
+                        JRow(
+                            title = stringResource(persona.core.designsystem.R.string.designsystem_perm_trigger_external_input),
+                            value = PermissionPolicyCopy.externalTierTitle(summaryExternal),
+                            chevron = false,
+                            modifier = Modifier.testTag("triage-external-tier"),
+                        )
+                    }
+                }
+            } else if (summaryLegacy != null) {
+                rows += {
+                    JRow(
+                        title = stringResource(persona.core.designsystem.R.string.designsystem_perm_legacy_orchestration),
+                        value = PermissionPolicyCopy.legacyOrchestrationLabel(summaryLegacy, resources),
+                        chevron = false,
+                        modifier = Modifier.testTag("triage-legacy-orchestration"),
+                    )
+                }
+            }
+            rows += {
+                JRow(
+                    title = stringResource(persona.core.designsystem.R.string.designsystem_perm_open_permissions),
+                    leadingIcon = PersonaIcons.privacy,
+                    enabled = onOpenPermissions != null,
+                    chevron = onOpenPermissions != null,
+                    modifier = Modifier.testTag("triage-open-permissions"),
+                    onClick = onOpenPermissions,
+                )
+            }
+            rows.forEachIndexed { index, row ->
+                item("automation-summary-$index") {
+                    JGroupItem(
+                        GroupPosition.of(index, rows.size),
+                        Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+                    ) { row() }
+                }
+            }
         }
         item("actions-header") { JSectionHeader(stringResource(R.string.settings_triage_actions_header)) }
         item("decide") {

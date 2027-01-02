@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,14 +46,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 		return nil, err
 	}
 	eventPlans := maps.Clone(planRefs)
-	todos := map[string]Todo{}
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if todoRefs[id] || planRefs[t.PlanID] {
-			todos[id] = copyTodoLocked(t)
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.book().CardTodos(todoRefs, planRefs)
 	for _, t := range todos {
 		if t.PlanID != "" {
 			planRefs[t.PlanID] = true
@@ -79,7 +73,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 	// contain hundreds of events from the same computer.
 	machines := map[string]map[string]proto.Session{}
 	var machineErr error
-	agentsFor := func(t Todo) []proto.Session {
+	agentsFor := func(t todobook.Todo) []proto.Session {
 		var agents []proto.Session
 		for _, a := range t.Agents {
 			if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -170,9 +164,9 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 	return feed.ProjectCards(items, cards), nil
 }
 
-func taskCardState(card *TaskCard, t Todo, agents []proto.Session) {
-	card.State, card.Audience, card.OwnerRequested = taskState(t, agents), assistantwire.ParseTaskAudience(t.Audience), t.OwnerRequested
-	if t.DoneAt != nil && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted && !t.Cancelled() {
+func taskCardState(card *TaskCard, t todobook.Todo, agents []proto.Session) {
+	card.State, card.Audience, card.OwnerRequested = t.TaskState(agents), assistantwire.ParseTaskAudience(t.Audience), t.OwnerRequested
+	if t.DoneAt != nil && t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted && !t.Cancelled() {
 		card.State = "accepted"
 	}
 	if t.UpdatedAt.After(card.UpdatedAt) {

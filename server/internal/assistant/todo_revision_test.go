@@ -8,15 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
@@ -29,11 +35,9 @@ func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
 			s.tpush.SetAfter(clock.After)
 			s.viewBook.SetClockForTest(nil, clock.After)
 			pendingAt := now.Add(-15 * time.Hour)
-			s.todos.mu.Lock()
-			s.todos.todos["todo_pending"] = &Todo{ID: "todo_pending", Title: "Ready for review",
+			putTodoAt(s, "todo_pending", todobook.Todo{ID: "todo_pending", Title: "Ready for review",
 				CreatedAt: pendingAt.Add(-time.Hour), UpdatedAt: pendingAt, Origin: "conv_main",
-				Supervision: &Supervision{State: reviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt}}
-			s.todos.mu.Unlock()
+				Supervision: &todobook.Supervision{State: todobook.ReviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt}})
 			setSettings(t, s, func(v *Settings) { v.TodosV2PendingReviewSLAHours = new(hours) })
 			s.viewBook.SetClockForTest(func() time.Time { return now }, clock.After)
 			before := serve(s, "GET", "/api/v1/todos", "")
@@ -92,9 +96,7 @@ func readTodosRevision(s *Service, tag string) *httptest.ResponseRecorder {
 // list does, including marks that deliberately leave updated_at alone.
 func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 	s := manyTodos(40)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_bench000003"].DoneAt = nil // Someday accepts only an open to-do.
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo_bench000003", func(t *todobook.Todo) { t.DoneAt = nil }) // Someday accepts only an open to-do.
 	full := httptest.NewRecorder()
 	s.ServeHTTP(full, httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil))
 	tag := full.Header().Get("X-Persona-Todos-Revision")
@@ -309,9 +311,7 @@ func TestTodosRevisionUnchangedDoesNotReadTheStore(t *testing.T) {
 	if tag == "" {
 		t.Fatal("full list has no revision")
 	}
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 
 	w := readTodosRevision(s, tag)
 	if w.Code != http.StatusNotModified {
@@ -383,4 +383,236 @@ func TestTodoCreatePushPrecedesFeedAndExposesWriteSeq(t *testing.T) {
 	if got, err := strconv.ParseUint(w.Header().Get(assistantwire.TodoWriteSeqHeader), 10, 64); err != nil || got == 0 {
 		t.Fatalf("write-seq header %q: %v", w.Header().Get(assistantwire.TodoWriteSeqHeader), err)
 	}
+}
+
+// The service must publish both sides of a committed move before accepting
+// another edit, even when a plan writer offers only individual row reads.
+func TestLinkTodoAgentSyncsStateRevision(t *testing.T) {
+	t.Run("full todoStore", func(t *testing.T) {
+		s, rows := linkFixture(t, false)
+		if err := s.linkTodoAgent(t.Context(), "todoB", "box", "s1", "Worker", "/code", "claude"); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"todoA", "todoB"} {
+			checkLinkRevision(t, s, rows, id, 2)
+			checkLinkEdit(t, t.Context(), s, id, 2)
+		}
+		if err := s.linkTodoAgent(t.Context(), "todoB", "box", "s2", "Worker 2", "/code", "claude"); err != nil {
+			t.Fatal(err)
+		}
+		checkLinkRevision(t, s, rows, "todoC", 4) // s3 is still running.
+	})
+	t.Run("partial planTaskSettlementStore with GetTodo", func(t *testing.T) {
+		st := &struct {
+			Store
+			platformtest.PlanLinkRows
+		}{Store: &memStore{}}
+		e := newTodoEnv(t, st)
+		s, ctx := e.s, t.Context()
+		if s.todoDB() != nil {
+			t.Fatal("plan store must not implement todoStore")
+		}
+		e.f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusIdle})
+		a := mustCreateTodo(t, ctx, s, "Todo A", "").ID
+		b := mustCreateTodo(t, ctx, s, "Todo B", "").ID
+		if err := s.linkTodoAgent(ctx, a, "box", "s1", "Worker", "/code", "claude"); err != nil {
+			t.Fatal(err)
+		}
+		revA, revB := todoNow(s, a).StateRevision, todoNow(s, b).StateRevision
+		st.Seed(db.TodoRow{ID: a, StateRevision: revA}, db.TodoRow{ID: b, StateRevision: revB})
+		pt := PlanTask{TodoID: b, Title: "Todo B", Cwd: "/code", startedAgent: "claude", planID: "plan-1"}
+		if err := s.linkPlanAgent(ctx, pt, "box", "s1", false); err != nil {
+			t.Fatal(err)
+		}
+		checkLinkRevision(t, s, st, a, revA+1)
+		checkLinkRevision(t, s, st, b, revB+1)
+		checkLinkEdit(t, t.Context(), s, a, revA+1)
+	})
+}
+
+type linkRows struct {
+	Store
+	unusedTodoMethods
+	*platformtest.LinkRows
+}
+
+func linkFixture(t *testing.T, done bool) (*Service, *linkRows) {
+	t.Helper()
+	now := time.Now().UTC()
+	b := db.TodoRow{ID: "todoB", Title: "Todo B", CreatedAt: now, UpdatedAt: now, StateRevision: 1}
+	if done {
+		b.DoneAt, b.StateRevision = &now, 4
+	}
+	st := &linkRows{Store: &memStore{}, LinkRows: platformtest.NewLinkRows([]db.TodoAgentRow{
+		{TodoID: "todoA", MachineID: "box", SessionID: "s1", LinkedAt: now, Source: "manual"},
+		{TodoID: "todoC", MachineID: "box", SessionID: "s2", LinkedAt: now, Source: "manual"},
+		{TodoID: "todoC", MachineID: "box", SessionID: "s3", LinkedAt: now, Source: "manual"},
+	}, db.TodoRow{ID: "todoA", Title: "Todo A", CreatedAt: now, UpdatedAt: now, StateRevision: 1}, b,
+		db.TodoRow{ID: "todoC", Title: "Todo C", CreatedAt: now, UpdatedAt: now, StateRevision: 4})}
+	e := newTodoEnv(t, st)
+	e.f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusIdle},
+		proto.Session{SessionID: "s2", MachineID: "box", Status: proto.StatusIdle},
+		proto.Session{SessionID: "s3", MachineID: "box", Status: proto.StatusIdle})
+	if err := e.s.ensureTodosLoaded(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return e.s, st
+}
+
+func checkLinkRevision(t *testing.T, s *Service, rows interface {
+	GetTodo(context.Context, string) (*db.TodoRow, error)
+}, id string, want int64) {
+	t.Helper()
+	row, err := rows.GetTodo(t.Context(), id)
+	current, ok := s.book().Now(id)
+	if err != nil || row == nil || !ok || row.StateRevision != want || current.StateRevision != want {
+		t.Fatalf("%s: stored=%+v err=%v found=%t memory=%d, want revision %d", id, row, err, ok, current.StateRevision, want)
+	}
+}
+
+func checkLinkEdit(t rapid.TB, ctx context.Context, s *Service, id string, rev int64) {
+	t.Helper()
+	if rev > 0 {
+		_, err := s.editTodo(ctx, id, db.TodoEdit{Title: ptr("stale"), ExpectedVersion: ptr(rev - 1)})
+		var conflict *db.TodoVersionConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("%s at %d: stale edit returned %v, want version conflict", id, rev, err)
+		}
+	}
+	updated, err := s.editTodo(ctx, id, db.TodoEdit{Title: ptr("fresh-" + id), ExpectedVersion: &rev})
+	if err != nil || updated.StateRevision != rev+1 {
+		t.Fatalf("%s: edit at %d returned revision %d, err=%v", id, rev, updated.StateRevision, err)
+	}
+}
+
+func TestWriteDelayedDoneCreationSyncsStateRevision(t *testing.T) {
+	s, rows := linkFixture(t, true)
+	session := proto.Session{SessionID: "s1", MachineID: "box", Title: "Worker", Cwd: "/code", Agent: "claude"}
+	bookDeleteActiveSession(s, "box", "s1") // the store alone still has it working for another task
+	if handled, linked := s.linkDelayedDoneCreation("box", session, "todoB", "", nil); !handled || !linked {
+		t.Fatalf("delayed link = %t, %t", handled, linked)
+	}
+	checkLinkRevision(t, s, rows, "todoA", 2)
+	checkLinkEdit(t, t.Context(), s, "todoA", 2)
+}
+
+func TestAutoLinkTodoStateRevision(t *testing.T) {
+	autoLink := func(t *testing.T, s *Service, id, sid string, at time.Time) {
+		t.Helper()
+		if !s.autoLinkTodos("box", []proto.Session{{SessionID: sid, MachineID: "box", Status: proto.StatusWorking,
+			Hierarchy: &proto.SessionHierarchy{CreationID: id}, UpdatedAt: at}}) {
+			t.Fatal("expected auto-link")
+		}
+	}
+	t.Run("store-less", func(t *testing.T) {
+		s := newTodoEnv(t, nil).s
+		task := mustCreateTodo(t, t.Context(), s, "Auto link target", "")
+		autoLink(t, s, task.ID, "s_auto", time.Now().UTC())
+		if got := todoNow(s, task.ID).StateRevision; got != task.StateRevision+1 {
+			t.Fatalf("auto-link revision = %d, want %d", got, task.StateRevision+1)
+		}
+	})
+	t.Run("store", func(t *testing.T) {
+		s, st := linkFixture(t, false)
+		autoLink(t, s, "todoB", "s_auto_db", time.Now().UTC().Add(time.Second))
+		waitFor(t, "auto-link revision", func() bool {
+			row, err := st.GetTodo(t.Context(), "todoB")
+			return err == nil && row.StateRevision == 2 && todoNow(s, "todoB").StateRevision == 2
+		})
+	})
+}
+
+func TestLinkTodoAgentPartialStoreWithoutGetTodoStateRevision(t *testing.T) {
+	st := newCtxAwareLinkStore() // Only inventory is implemented. A direct GetTodo would panic.
+	now := time.Now().UTC()
+	st.rows = []db.TodoRow{{ID: "partial", Title: "Partial store link", CreatedAt: now, UpdatedAt: now, StateRevision: 1}}
+	s := newTodoEnv(t, st).s
+	if err := s.linkTodoAgent(t.Context(), "partial", "box", "s_partial", "Worker", "/code", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	a := agentOf(todoNow(s, "partial"), "s_partial")
+	if st.linkCount() != 1 || a == nil || a.MachineID != "box" || !a.Active() {
+		t.Fatalf("link attempts=%d, agent=%+v", st.linkCount(), a)
+	}
+}
+
+func TestTodoLinkRevisionConcurrentReaders(t *testing.T) {
+	s, rows := linkFixture(t, false)
+	ctx := t.Context()
+	read := func(id string) int64 { return todoNow(s, id).StateRevision }
+	snapshot := func() {
+		s.book().ConversationHistory(ctx, "")
+		s.snapshot(ctx)
+	}
+	link := func(id string) error { return s.linkTodoAgent(ctx, id, "box", "s1", "Worker", "/code", "claude") }
+	edit := func(id string, rev int64) error {
+		_, err := s.editTodo(ctx, id, db.TodoEdit{Title: ptr("concurrent"), ExpectedVersion: &rev})
+		return err
+	}
+	platformtest.RaceLinks(t, read, snapshot, link, edit)
+	for _, id := range []string{"todoA", "todoB"} {
+		checkLinkRevision(t, s, rows, id, read(id))
+	}
+}
+
+type linkTrial struct {
+	testing.TB
+	trial *rapid.T
+}
+
+func (tb linkTrial) Cleanup(f func()) { tb.trial.Cleanup(f) }
+
+func TestTodoStorelessLinkRevisionRapidProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		s := storelessService(linkTrial{t, rt}, newFakeHub().withMachine())
+		if s.todoDB() != nil {
+			rt.Fatal("expected store-less service")
+		}
+		ids := []string{"t0", "t1", "t2"}
+		model := platformtest.LinkModel{}
+		states := []string{"", todobook.ReviewParked, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewRework}
+		for _, id := range ids {
+			if _, err := s.createTaskTodoAs(t.Context(), id, "Task "+id, "", "conv1", "", "", "", "", ""); err != nil {
+				rt.Fatal(err)
+			}
+			state := rapid.SampledFrom(states).Draw(rt, "sup_"+id)
+			someday := rapid.Bool().Draw(rt, "someday_"+id)
+			bookEditFull(s, id, func(task *todobook.Todo) {
+				if state != "" {
+					task.Supervision = &todobook.Supervision{State: state, Supervisor: "conv1"}
+				}
+				if someday {
+					task.SomedayUntil = ptr(time.Now().UTC().Add(24 * time.Hour))
+				}
+			})
+			task, _ := s.book().Resident(id)
+			model.Add(id, task.StateRevision, someday, state == "" || state == todobook.ReviewRework)
+		}
+		for step := range rapid.IntRange(5, 25).Draw(rt, "steps") {
+			op := rapid.IntRange(0, 2).Draw(rt, "op")
+			target := rapid.SampledFrom(ids).Draw(rt, "target")
+			if op < 2 {
+				sid := rapid.SampledFrom([]string{"s1", "s2"}).Draw(rt, "sid")
+				handover := rapid.Bool().Draw(rt, "handedOver")
+				failure := ""
+				if rapid.IntRange(0, 4).Draw(rt, "errRoll") == 0 {
+					failure = "launch failed"
+				}
+				mode := todoAgentLinkMode{handedOver: func(todobook.Todo) bool { return handover }}
+				if err := s.linkTodoAgentMembership(t.Context(), target, "box", sid, "Worker", "/code", "claude", failure, "manual", "", mode); err != nil {
+					rt.Fatalf("step %d: %v", step, err)
+				}
+				model.Link(target, sid, handover, failure == "")
+			} else {
+				checkLinkEdit(rt, t.Context(), s, target, model[target].Revision)
+				model[target].Revision++
+			}
+			for _, id := range ids {
+				task, ok := s.book().Now(id)
+				if !ok || task.StateRevision != model[id].Revision {
+					rt.Fatalf("step %d %s found=%t revision=%d want %d", step, id, ok, task.StateRevision, model[id].Revision)
+				}
+			}
+		}
+	})
 }

@@ -150,7 +150,7 @@ func (a *Admin) HandleOverview(w http.ResponseWriter, r *http.Request) {
 		Hub: adminHubInfo{
 			HubID:       d.HubID(),
 			Name:        d.HubName(),
-			NameSet:     d.ConfiguredName() != "",
+			NameSet:     a.ConfiguredName() != "",
 			DefaultName: d.DefaultName(),
 			Version:     d.Version(),
 			StartedAt:   d.StartedAt(),
@@ -203,13 +203,13 @@ func (a *Admin) HandleHubName(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		d.ApplyHubName(name)
+		a.applyHubName(name)
 		a.logf("admin: hub name set to %q", name)
 		d.SendLinkEndpoints() // the links show it (the Mac menu bar)
 	}
 	writeJSON(w, adminHubNameResponse{
 		Name:    d.HubName(),
-		NameSet: d.ConfiguredName() != "",
+		NameSet: a.ConfiguredName() != "",
 		Restart: d.PendingRestart(d.RequestLang(r)),
 	})
 }

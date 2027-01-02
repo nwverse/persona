@@ -141,13 +141,13 @@ f.register(h)'`, want: ""},
 			if mode == "" {
 				mode = proto.ModeDefault
 			}
-			n.persistModes(testThread, mode, "")
+			n.writeModes(testThread, "", mode, "", false, false)
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			checkCwd := cwd
 			if tc.changeCwd {
 				checkCwd = t.TempDir()
 			}
-			decision, reason, err := n.larkCheck(context.Background(), testThread, checkCwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, checkCwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want {
 				t.Fatalf("decision=%q reason=%q err=%v, want %q", decision, reason, err, tc.want)

@@ -9,9 +9,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
-	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
@@ -42,6 +42,7 @@ import (
 // the recommendation is taken at the deadline, "never" when it never is; responses, the fixed answers the accept route
 // takes besides an option. A decision from before #3804 has none of them.
 type todoAsk struct {
+	Depth string `json:"depth,omitempty"`
 	assistantwire.TodoDecisionAsk
 	SourceCheck assistantwire.DecisionCheck `json:"-"`
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
@@ -66,7 +67,7 @@ const (
 // does not know it never reads), and, while it is open and nobody works on it, why (`orphaned`, tasks_orphan.go); on
 // the routes, its view (todo_view_routes.go).
 type listedTodo struct {
-	Todo
+	todobook.Todo
 	stateSection           string
 	taskSummary            *assistantwire.TaskSummary
 	hasChildren            bool
@@ -84,6 +85,7 @@ type listedTodo struct {
 	Ask                    *todoAsk                             `json:"ask,omitempty"`
 	DecisionReview         *projection.DecisionReview           `json:"decision_review,omitempty"`
 	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
+	StoryProgress          *assistantwire.TaskStoryProgress     `json:"story_progress,omitempty"`
 	Orphaned               *orphans.Observation                 `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
@@ -134,7 +136,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 // from diverging on responses, defaults, risk, evidence detail, or unclipped option/cost text.
 func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awaitingAccept) todoAsk {
 	l, web := s.botLang(ctx), s.webBase(ctx)
-	a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+	a := todoAsk{Depth: w.ask.Depth, TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 		Outcome: w.ask.Outcome,
 		Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 		AskedAt: w.ask.AskedAt,
@@ -142,7 +144,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 	if w.ask.Blocked() { // recorded, refused before anything was typed: open until answered again (#25490)
 		a.Delivery, a.Chosen = "blocked", w.ask.Chosen
 	}
-	var agents []TodoAgent
+	var agents []todobook.TodoAgent
 	if !w.ask.Conclusion {
 		a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
 		a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
@@ -156,7 +158,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 	if w.ask.IsDecision() {
 		a.Recommend = w.ask.Recommend
 		if w.ask.OutsideID == "" {
-			if task, ok := s.todoNow(w.todo); ok {
+			if task, ok := s.book().Now(w.todo); ok {
 				agents = task.Agents
 				for _, option := range w.ask.Options {
 					if target := decisionTerminal(task, option.Label, w.ask.AskedAt); target != nil {
@@ -174,13 +176,13 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
 		a.Headline, a.Detail = decisionHeadlineAndDetail(&w.ask)
 		// question goes on with the follow-up preview and the visual evidence, which the parts leave to their own fields.
-		a.FollowUpPreview = formatCompositeFollowUpsSection(l, &w.ask, nil, false)
+		a.FollowUpPreview = w.ask.FollowUpsSection(l, nil, false)
 		if a.FollowUpPreview != "" {
 			a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
 		}
 		if w.ask.VisualEvidence.HasAny() {
 			a.VisualEvidence = visualEvidenceView(w.ask.VisualEvidence)
-			if task, ok := s.todoNow(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
+			if task, ok := s.book().Now(w.todo); a.VisualEvidence != nil && ok && !s.askPolicyBlocked(ctx, task, &w.ask) {
 				for i := range a.VisualEvidence.Screenshots {
 					shot := &a.VisualEvidence.Screenshots[i]
 					if shot.FileIndex > 0 {
@@ -195,12 +197,9 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		}
 		a.ForBriefing = w.ask.ForBriefing
 		a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
-		if hasFindingDropOption(a.Options) {
-			a.Options, a.Question = decisionformat.NoteFindingDrops(l, a.Options, a.Question)
-		}
 		if w.ask.Answer == nil {
 			a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
-				task, _ := s.todoNow(w.todo)
+				task, _ := s.book().Now(w.todo)
 				return s.executionOffer(ctx, task)
 			})
 		}
@@ -211,7 +210,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
+		takes := !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
 		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", w.ask.Blocked())
 	}
 	a.Risk = askRisk(&w.ask, agents)
@@ -222,24 +221,17 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 // triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
 // CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
-func askRisk(a *acceptance.Ask, agents []TodoAgent) string {
-	if a.IsFindingDrop() || manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+func askRisk(a *acceptance.Ask, agents []todobook.TodoAgent) string {
+	if manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || a.HasFollowUps() || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
 }
 
-// briefingHolds is each decision held for a briefing at the current Can wait SLA and when the hold ends (zero when
-// aging is disabled), read once from the book: call it before taking s.todos.mu, never under it (#39237).
-func (s *Service) briefingHolds() func(string) (bool, time.Time) {
-	cfg, _ := s.cachedSettingsRead()
-	return projection.BriefingHolds(s.accept.HeldSince(), cfg.todosV2CanWaitSLAHours(), time.Now)
-}
-
 // askChanged: a to-do's ask came up, was taken or ended: the apps read the to-dos again ({"type":"todos"}) and the board
 // follows.
 func (s *Service) askChanged(ctx context.Context) {
-	s.todos.workCache.Invalidate()
+	s.book().InvalidateWork()
 	s.revision.Changed()
 	s.todosPushSoon() // with the rest of the write that changed it
 	s.boardChanged()
@@ -260,7 +252,7 @@ func (s *Service) pushDecisionErr(ctx context.Context, id string) (*NotifyResult
 // A direct to-do edit can end the decision after the sweep claimed its deadline.
 func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound time.Time) (*NotifyResult, error) {
 	a, ok := s.accept.Ask(id)
-	t, found := s.todoNow(id)
+	t, found := s.book().Now(id)
 	if !ok || !found || t.DoneAt != nil || !a.IsDecision() || a.Recommend == "" || !a.AcceptedAt.IsZero() ||
 		a.OutsideID == "" && t.Origin == "" || !a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision) {
 		return nil, nil
@@ -341,4 +333,8 @@ func (s *Service) todoPushOver(id string) {
 	if id != "" {
 		s.resolveCard(assistantwire.TodoAskCardID(id))
 	}
+}
+func (s *Service) briefingHolds() func(string) (bool, time.Time) {
+	cfg, _ := s.cachedSettingsRead()
+	return projection.BriefingHolds(s.accept.HeldSince(), cfg.todosV2CanWaitSLAHours(), time.Now)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,23 +27,22 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The knowledge base's wiring in the root (knowledge_wire.go): what the component (internal/assistant/knowledge)
-// takes from the Service and how the Service reaches it. What the knowledge base does is tested in the component's
-// own package (#22701); the root keeps the fixtures other root tests build a knowledge base with.
+// The knowledge base's root wiring tests (internal/assistant/knowledge owns behavior tests).
 
-// kbStore is an in-memory store with the knowledge base's index, whose settings can stop being readable (the
-// database down).
 type kbStore struct {
 	*memStore
-	mu   sync.Mutex
-	rows map[string]string // "kind/id" → name
-	down bool
+	mu    sync.Mutex
+	rows  map[string]string
+	down  bool
+	reads int
 }
 
 func newKBStore() *kbStore { return &kbStore{memStore: &memStore{}, rows: map[string]string{}} }
-
 func (k *kbStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	k.mu.Lock()
+	if key == settingsKey {
+		k.reads++
+	}
 	down := k.down
 	k.mu.Unlock()
 	if down {
@@ -50,14 +50,12 @@ func (k *kbStore) Setting(ctx context.Context, key string, out any) (bool, error
 	}
 	return k.memStore.Setting(ctx, key, out)
 }
-
 func (k *kbStore) PutKBEntity(_ context.Context, kind, id, name, _ string, _ int, _ []string, _ string, _ time.Time) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.rows[kind+"/"+id] = name
 	return nil
 }
-
 func (k *kbStore) DeleteKBEntities(_ context.Context, kind string, ids []string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -66,15 +64,10 @@ func (k *kbStore) DeleteKBEntities(_ context.Context, kind string, ids []string)
 	}
 	return nil
 }
-
-// kbServiceOn is an assistant on f keeping its knowledge base in dir, with st as its database.
 func kbServiceOn(t *testing.T, f *fakeHub, st Store, dir string, logf func(string, ...any)) *Service {
 	t.Helper()
 	return kbServiceOnOpts(t, f, st, dir, logf, Options{})
 }
-
-// kbServiceOnOpts is kbServiceOn with caller-supplied Options (such as Devices) installed before New starts any
-// background work.
 func kbServiceOnOpts(t *testing.T, f *fakeHub, st Store, dir string, logf func(string, ...any), opts Options) *Service {
 	t.Helper()
 	if logf == nil {
@@ -102,9 +95,7 @@ func kbServiceOnOpts(t *testing.T, f *fakeHub, st Store, dir string, logf func(s
 	return s
 }
 
-// The knowledge base's routes go through the Service (the kernel it registers them with), with the sessions the hub
-// has; an assistant given no knowledge base answers them 503 kb_disabled. Which agents a project lists is the
-// component's (TestKBRouteProjectAgents there).
+// TestKBRouteProjectAgents checks KB routes through Service and 503 kb_disabled when absent.
 func TestKBRouteProjectAgents(t *testing.T) {
 	f := newFakeHub()
 	f.sessions["server"] = []proto.Session{{SessionID: "a1", Cwd: "/code/persona/ios", Status: proto.StatusIdle}}
@@ -128,8 +119,7 @@ func TestKBRouteProjectAgents(t *testing.T) {
 	}
 }
 
-// The user's time zone reaches the knowledge base from the saved settings (SavedZone): it opens in it, and not while
-// the settings cannot be read. How the archive moves into the zone is the component's (TestKBZoneAtStart there).
+// TestKBZoneFromTheSettings verifies SavedProfile propagates saved zone and blocks open when unreadable.
 func TestKBZoneFromTheSettings(t *testing.T) {
 	st := newKBStore()
 	s := kbServiceOn(t, newFakeHub(), st, t.TempDir(), nil)
@@ -137,7 +127,7 @@ func TestKBZoneFromTheSettings(t *testing.T) {
 	st.mu.Lock()
 	st.down = true
 	st.mu.Unlock()
-	s.prefs.profile.Expire() // read the settings again
+	s.prefs.profile.Expire()
 	if _, err := s.knowledge.Get(context.Background()); !errors.Is(err, knowledge.ErrKBNotOpen) {
 		t.Fatalf("opened without the user's zone: %v", err)
 	}
@@ -149,9 +139,7 @@ func TestKBZoneFromTheSettings(t *testing.T) {
 	}
 }
 
-// The owner's aliases the settings route saves reach kb.owner (SavedOwnerAliases): trimmed and once each, kept by a
-// change of another setting, cleared by an empty list; the profile shows no raw identity. What kb.owner answers is the
-// component's (TestKBOwnerLiveMailAndEditableAliases there).
+// TestKBOwnerAliasesFromTheSettings checks saved owner aliases reach kb.owner without leaking raw identities.
 func TestKBOwnerAliasesFromTheSettings(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.answerApp(AppConnectors, assistantwire.ConnectorsOwner, func(json.RawMessage) (any, error) {
@@ -189,26 +177,22 @@ func TestKBOwnerAliasesFromTheSettings(t *testing.T) {
 	}
 }
 
-// A project with an unfinished to-do filed under it is busy, so FinishProjects leaves it (#9427); a done to-do does not
-// hold it. Which to-dos count is the root's (OpenTodoProjects); a merged project's is the component's
-// (TestKBProjectBusyFollowsMergedProjects there).
+// TestKBProjectBusyFollowsOpenTodos checks open to-dos hold a project busy (#9427).
 func TestKBProjectBusyFollowsOpenTodos(t *testing.T) {
 	s := withKnowledge(&Service{})
 	done := time.Now()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{
 		"t1": {ID: "t1", Project: "open-work"},
 		"t2": {ID: "t2", Project: "finished-work", DoneAt: &done},
 		"t3": {ID: "t3"},
-	}
+	})
 	busy := s.knowledge.ProjectBusy(context.Background(), nil)
 	if !busy("open-work") || busy("finished-work") || busy("other") || busy("") {
 		t.Fatalf("busy: open-work %v, finished-work %v, other %v", busy("open-work"), busy("finished-work"), busy("other"))
 	}
 }
 
-// A reference-only project whose source closed starts no maintenance and leaves the cancelled to-do filed under it
-// closed, its timeline untouched (the root's to-dos with the component's busy).
+// TestKBProjectPolicyAndSourceClosureLeaveCancelledTaskClosed checks reference-only projects skip maintenance.
 func TestKBProjectPolicyAndSourceClosureLeaveCancelledTaskClosed(t *testing.T) {
 	ctx := context.Background()
 	s := newKBService(t, newFakeHub())
@@ -243,17 +227,31 @@ func TestKBProjectPolicyAndSourceClosureLeaveCancelledTaskClosed(t *testing.T) {
 	}
 }
 
-// The Service's run-time module switch reaches the knowledge base (ModuleSwitch), which asks it one thing: whether
-// lark-cli is there for the Lark minutes import (kb_lark.go). Switched off, the component finds no adapter and never
-// runs it; what it then does is the component's (TestKBLarkMinutesWithoutTheLarkModule there).
+// TestKBLarkMinutesFollowTheModuleSwitch checks Service.moduleSwitch reaches knowledge and RecordingRetention reads settingsLastGood once.
 func TestKBLarkMinutesFollowTheModuleSwitch(t *testing.T) {
-	off := New(Options{Hub: newFakeHub(), Logf: testLogf(t), ModulesOff: []string{"lark"}})
-	if cliport.Available(knowledgeHost{off, off}.ModuleSwitch()) {
-		t.Error("lark-cli is available to the knowledge base with the lark module switched off")
+	if off := New(Options{Hub: newFakeHub(), Logf: testLogf(t), ModulesOff: []string{"lark"}}); cliport.Available(off.moduleSwitch) {
+		t.Error("lark-cli is available with the lark module switched off")
 	}
-	on := New(Options{Hub: newFakeHub(), Logf: testLogf(t)})
-	if got := cliport.Available(knowledgeHost{on, on}.ModuleSwitch()); got != cliport.InBuild() {
-		t.Errorf("lark-cli available %v with the module on, this build has the adapter %v", got, cliport.InBuild())
+	if on := New(Options{Hub: newFakeHub(), Logf: testLogf(t)}); cliport.Available(on.moduleSwitch) != cliport.InBuild() {
+		t.Errorf("lark-cli available %v with the module on, this build has the adapter %v", cliport.Available(on.moduleSwitch), cliport.InBuild())
+	}
+	st := newKBStore()
+	s := New(Options{Hub: newFakeHub(), Store: func() Store { return st }, Logf: testLogf(t)})
+	check := func(down bool, want knowledge.RecordingRetentionView) {
+		t.Helper()
+		s.prefs.profile.Expire()
+		st.mu.Lock()
+		st.down, st.reads = down, 0
+		st.mu.Unlock()
+		if got := (knowledgeHost{s, s}).RecordingRetention(); got != want || st.reads != 1 {
+			t.Fatalf("down=%v: got=%+v want=%+v reads=%d", down, got, want, st.reads)
+		}
+	}
+	check(true, knowledge.NewRecordingRetentionView(0, kb.DefaultRecordingDays, 0))
+	d90, d180, d365 := 90, 180, 365
+	_ = st.PutSetting(context.Background(), settingsKey, Settings{RecordingDays: &d90, RecordingTextDays: &d180, MinutesDays: &d365})
+	for _, down := range []bool{false, true} {
+		check(down, knowledge.NewRecordingRetentionView(180, 90, 365))
 	}
 }
 

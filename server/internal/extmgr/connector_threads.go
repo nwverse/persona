@@ -19,7 +19,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -274,7 +273,7 @@ func (h *Manager) recordDirectThreadReply(ctx context.Context, connectorID, acti
 		origin["device_id"] = dev
 	}
 	clean := cutRunes(cleanText(text), connector.SentTextMost)
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		At:         sentLedgerNow(),
 		Connector:  connectorID,
 		Action:     action,

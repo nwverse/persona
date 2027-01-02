@@ -14,11 +14,12 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"golang.org/x/sys/windows"
-
+	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
+	"golang.org/x/sys/windows"
 )
 
 // The Recycle Bin these tests use is the user's own. They recycle only what is in their temp folders, and
@@ -35,7 +36,7 @@ func keepNothingRecycled(t *testing.T, dir string) {
 			t.Errorf("can't look in the Recycle Bin for what the test left there: %v", err)
 		}
 		for i, item := range items {
-			if err := filelocal.Unrecycle(item, filepath.Join(back, strconv.Itoa(i)), renameExcl); err != nil {
+			if err := filelocal.Unrecycle(item, filepath.Join(back, strconv.Itoa(i)), workspace.RenameExclusive); err != nil {
 				t.Errorf("%s is still in the Recycle Bin: %v", item, err)
 			}
 		}
@@ -52,7 +53,7 @@ func recycledFrom(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	in := []string{dir, longPath(dir)}
+	in := []string{dir, localpath.LongPath(dir)}
 	if r, err := filepath.EvalSymlinks(dir); err == nil {
 		in = append(in, r)
 	}
@@ -167,6 +168,7 @@ func TestRecycleBinTrashAndRestore(t *testing.T) {
 	}
 
 	fresh := &Node{dir: t.TempDir(), home: home, logger: n.logger}
+
 	res, err := editCall(t, fresh, "file.restore", map[string]any{"trash_ids": ids})
 	if err != nil {
 		t.Fatal(err)

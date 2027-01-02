@@ -42,6 +42,8 @@ import {
   visibleCapabilityCategories,
 } from "../../entry/src/main/ets/core/IntegrationsV2.ts";
 
+import { CoreSyncDriver, syncFrameMeta, registerSyncCoreFactory, hasSyncCoreFactory } from '../../entry/src/main/ets/core/CoreSyncDriver.ts';
+
 const fixtureRoot = new URL("../../../spec/fixtures/", import.meta.url);
 const continuityFiles = [
   "continuity/adjacency.json",
@@ -54,6 +56,62 @@ const continuityFiles = [
 function readJson(relativePath) {
   return JSON.parse(readFileSync(new URL(relativePath, fixtureRoot), "utf8"));
 }
+
+test('sync: admit only stream metadata and safe sequence numbers, preserving opaque stream identity', () => {
+  const input = { type: 'hello', event_stream: '  ', event_seq: 21, resumed: true, body: 'not metadata' };
+  assert.deepEqual(syncFrameMeta(input), { kind: { kind: 'hello' }, stream: '  ', seq: 21, resumed: true });
+  assert.equal(syncFrameMeta({ ...input, event_seq: 2 ** 53 }).seq, null);
+  assert.equal(syncFrameMeta({ ...input, event_seq: 2 ** 53 }).stream, null);
+  assert.equal(syncFrameMeta({ ...input, event_stream: 'a'.repeat(513) }).stream, null);
+  assert.equal(syncFrameMeta({ ...input, type: 'hub_restarting' }).kind.kind, 'restarting');
+  assert.equal(syncFrameMeta({ ...input, type: 'extension_ui_stream' }).kind.kind, 'private_extension');
+  assert.deepEqual(syncFrameMeta({ type: 'todos', event_seq: 3 }),
+    { kind: { kind: 'broadcast' }, stream: null, seq: 3, resumed: false });
+});
+
+test('sync: unavailable factory, partial open and failed start all leave the original host in charge', async t => {
+  t.after(() => registerSyncCoreFactory(null));
+  let closed = 0, fallback = 0;
+  const host = { phase: assert.fail, retry: assert.fail, fallback() { fallback++; } };
+  assert.equal(hasSyncCoreFactory(), false);
+  assert.equal(CoreSyncDriver.open(host), null);
+  registerSyncCoreFactory(() => ({ open() { throw new Error('open'); }, close() { closed++; } }));
+  assert.equal(hasSyncCoreFactory(), true);
+  assert.equal(CoreSyncDriver.open(host), null);
+  assert.equal(closed, 1);
+  registerSyncCoreFactory(() => ({ now: () => 0, open() {}, async sync() { throw new Error('start'); }, close() { closed++; } }));
+  const driver = CoreSyncDriver.open(host);
+  await Promise.all([driver.step({ kind: 'foreground' }), driver.step({ kind: 'background' })]);
+  assert.equal(driver.active, false);
+  driver.close();
+  assert.equal(closed, 2);
+  assert.equal(fallback, 1);
+});
+
+test('sync: closing fences an in-flight reply, timers and further calls even if native close fails', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  let calls = 0, closed = 0, late = 0;
+  const unexpected = () => { late++; };
+  const driver = CoreSyncDriver.open({ phase: unexpected, retry: unexpected, fallback: unexpected }, () => ({
+    now: () => 0, open() {}, close() { closed++; throw new Error('close'); },
+    async sync(command) {
+      calls++;
+      if (command.kind === 'start') return { state: {}, actions: [] };
+      entered.resolve();
+      return reply.promise;
+    }
+  }));
+  const pending = driver.step({ kind: 'foreground' });
+  await entered.promise;
+  driver.close(); driver.close();
+  reply.resolve({ actions: [{ kind: 'show_phase', phase: { kind: 'waiting' } },
+    { kind: 'schedule', timer: { kind: { kind: 'reconnect' }, id: 1, at: 0 } }] });
+  assert.deepEqual(await pending, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await driver.step({ kind: 'background' }), []);
+  assert.deepEqual({ calls, closed, late }, { calls: 2, closed: 1, late: 0 });
+});
 
 function batchFrom(event) {
   const batch = { items: event.items ?? [] };
@@ -559,18 +617,7 @@ test("tab stacks and selected tabs remain scoped by group and manager", () => {
   assert.equal(routes.stack(worker, "agents")[0].requestId, "request-a");
 });
 
-function loadRewindEligibilityFixture() {
-  const base = readJson("rewind-edit/eligibility.json");
-  const overlay = readJson("rewind-edit/assistant-offline/eligibility.json");
-  const byName = new Map(overlay.cases.map((c) => [c.name, c]));
-  const cases = base.cases.map((c) => byName.get(c.name) ?? c);
-  for (const c of overlay.cases) {
-    if (!base.cases.some((b) => b.name === c.name)) cases.push(c);
-  }
-  return { version: base.version, cases };
-}
-
-const rewindEligibilityFixture = loadRewindEligibilityFixture();
+const rewindEligibilityFixture = readJson("rewind-edit/eligibility.json");
 for (const scenario of rewindEligibilityFixture.cases) {
   test(`rewind-edit eligibility fixture ${scenario.name}`, () => {
     const rawSession = scenario.input.session;

@@ -6,28 +6,113 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
-// SpareMaxAge is how long a warm spare may sit before the sweep lets it go.
+// SpareMaxAge is how long a process kept warm may be adopted, and is kept: what it loaded at its start (CLAUDE.md,
+// memory, tools) may have changed since. A new one is warmed once it is half as old.
 const SpareMaxAge = 10 * time.Minute
 
 // Owner has the assistant processes of one connection: the conversations' index, the provisional keys a process has
-// before its thread is named, and the warm spare. The zero Owner has none.
+// before its thread is named, the warm spare, and what it knows of their models (Holds). The zero Owner has none.
 //
-// Whoever changes the tables holds the Node's mutex too, so a caller that has it sees them stand still between a check
-// and what it does next. Reading does without that mutex. mu covers one look or one change, with what a process says of
-// itself (Process.mu) when the answer puts it beside a name from the tables. Atomic removals hold it across
-// Process.mu, CodexConn.mu and the idle-commit callback; that callback does no I/O or wait. No other call or wait
-// is made under it.
+// mu serializes a lookup or change together with the process state that
+// authorizes it. The session life queue serializes replacement and retirement.
+// The idle-commit callback only edits the in-memory record.
 type Owner struct {
+	profileSeedMu sync.Mutex // serializes first starts without holding the process index lock
+
 	mu        sync.Mutex
 	bySession map[string]*Process
 	byKey     map[string]*Process
 	spare     *Process
+	holds     Holds
+	marks     map[string]*proto.ModelRecovery  // nil for a mark that was ended; no entry: only the record can say
+	recording sync.Mutex                       // RecordMark; taken before mu
+	last      map[string]weak.Pointer[Process] // the process that had each conversation last, also after it left
+
+	roundForks map[string]string // native supervision branch to logical conversation
+
+	carried        []Carried // failed turns delivered while the previous connection handed its processes over
+	exitErrors     map[string]ExitError
+	recoveryClosed bool
+
+	// usageRetries bounds usage-repair resends from this connection.
+	usageRetries UsageRetries
+	// external contains only this connection's pending external-adapter initializations.
+	external startflow.ExternalStarts
+
+	resident        atomic.Pointer[Resident]
+	recoveriesOnce  sync.Once
+	localRecoveries *Recoveries
+	warmOnce        sync.Once
+	localWarm       *WarmPool
+
+	connectionState
+	stops stoploss.NodeState
+}
+
+// StopLoss returns this connection's authoritative stop-loss gate and evaluator.
+func (o *Owner) StopLoss() *stoploss.NodeState { return &o.stops }
+
+// JoinResident binds the process-long handover owner before this connection starts serving.
+func (o *Owner) JoinResident(resident *Resident) { o.resident.Store(resident) }
+
+// Resident is the process-long handover owner, or nil for a standalone connection.
+func (o *Owner) Resident() *Resident { return o.resident.Load() }
+
+// WarmPool returns the resident-shared prompt cache pool, or this standalone
+// connection's single pool.
+func (o *Owner) WarmPool() *WarmPool {
+	if resident := o.Resident(); resident != nil {
+		return resident.warm
+	}
+	o.warmOnce.Do(func() { o.localWarm = NewWarmPool() })
+	return o.localWarm
+}
+
+// Recoveries returns the resident node's shared chains, or this generation's private table.
+// It does not take o.mu: detachment calls it while that lock is held.
+func (o *Owner) Recoveries() *Recoveries {
+	if resident := o.Resident(); resident != nil {
+		return resident.recoveries
+	}
+	o.recoveriesOnce.Do(func() { o.localRecoveries = NewRecoveries() })
+	return o.localRecoveries
+}
+
+// CloseRecovery stops this connection generation from beginning another recovery. The shared table remains available
+// to the next connection, which owns the decision after adoption.
+func (o *Owner) CloseRecovery() {
+	o.mu.Lock()
+	o.recoveryClosed = true
+	o.mu.Unlock()
+}
+
+// RecoveryClosed says whether this connection generation has ended its recovery work.
+func (o *Owner) RecoveryClosed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.recoveryClosed
+}
+
+// TakeCarried removes the failures taken over by this connection, once its records have loaded.
+func (o *Owner) TakeCarried() []Carried {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	carried := o.carried
+	o.carried = nil
+	return carried
 }
 
 // Register has p found by conversation id and by its provisional key; "" leaves that name out.
@@ -42,13 +127,62 @@ func (o *Owner) registerLocked(id, key string, p *Process) {
 		if o.bySession == nil {
 			o.bySession = map[string]*Process{}
 		}
+		if old := o.bySession[id]; old != nil && old != p {
+			old.retireQueue()
+		}
 		o.bySession[id] = p
+		if before := o.last[id].Value(); before != nil && before != p {
+			before.outlived.Store(true)
+		}
+		if o.last == nil {
+			o.last = map[string]weak.Pointer[Process]{}
+		}
+		o.last[id] = weak.Make(p)
 	}
 	if key != "" {
 		if o.byKey == nil {
 			o.byKey = map[string]*Process{}
 		}
 		o.byKey[key] = p
+	}
+}
+
+// Install has p found by its conversation and its app-server's provisional key. It does not when p was asked to end or its
+// Wait returned, since its exit may have looked for it here already; a name p has here goes then too. p is looked at and
+// registered under both locks, so its conversation is not named in between, and an exit that comes later finds it.
+func (o *Owner) Install(p *Process) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Stopped() || !p.Attributable() {
+		o.leaveAllLocked(p.ID(), p)
+		return false
+	}
+	key := ""
+	if p.cx != nil {
+		key = p.cx.key
+	}
+	o.registerLocked(p.ID(), key, p)
+	return true
+}
+
+// passLast has o go on from last, and returns what it knew itself.
+func (o *Owner) passLast(last map[string]weak.Pointer[Process]) map[string]weak.Pointer[Process] {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	was := o.last
+	o.last = last
+	return was
+}
+
+// StaysAfterRewind keeps p as conversation id's process when it did not end in time for a rewind. It does not when
+// another one has the conversation, or when p's Wait returned meanwhile. Exit removal and this identity check use mu.
+func (o *Owner) StaysAfterRewind(id string, p *Process) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, taken := o.bySession[id]; !taken && p.Attributable() {
+		o.registerLocked(id, "", p)
 	}
 }
 
@@ -69,6 +203,10 @@ func (o *Owner) Forget(id, key string, p *Process) bool {
 func (o *Owner) ForgetProc(id string, p *Process) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.leaveAllLocked(id, p)
+}
+
+func (o *Owner) leaveAllLocked(id string, p *Process) bool {
 	maps.DeleteFunc(o.byKey, func(_ string, current *Process) bool { return current == p })
 	return o.leaveLocked(id, p)
 }
@@ -77,6 +215,7 @@ func (o *Owner) leaveLocked(id string, p *Process) bool {
 	if current, ok := o.bySession[id]; !ok || current != p {
 		return false
 	}
+	p.retireQueue()
 	delete(o.bySession, id)
 	return true
 }
@@ -86,33 +225,11 @@ func (o *Owner) Drain() map[string]*Process {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	active := o.bySession
+	for _, p := range active {
+		p.retireQueue()
+	}
 	o.bySession, o.byKey = nil, nil
 	return active
-}
-
-// Take removes id's current process from the session index and from the provisional key it was registered under,
-// retires its runner and returns it. The caller holds the Node's mutex, so a check-then-remove sees the same tables.
-func (o *Owner) Take(id string) *Process {
-	p := o.Session(id)
-	if p == nil {
-		return nil
-	}
-	p.RetireRunner()
-	key := ""
-	if cx := p.Codex(); cx != nil {
-		key = cx.StartedWith().Key
-	}
-	o.Forget(id, key, p)
-	return p
-}
-
-// ReleaseIdle re-checks that p still has conversation id and asks p whether it may be let go now. A different process
-// under the id answers the zero release, whose LetGo is false. The Node's mutex is held by the caller.
-func (o *Owner) ReleaseIdle(id string, p *Process, now time.Time, subagent, held, skipped bool) IdleRelease {
-	if o.Session(id) != p {
-		return IdleRelease{}
-	}
-	return p.ReleaseIdle(now, subagent, held, skipped)
 }
 
 // TakeStaleSpare takes the warm spare when it has outlived SpareMaxAge; nil when there is none or it is still fresh.
@@ -144,6 +261,61 @@ func (o *Owner) Provisional(key string) *Process {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.byKey[key]
+}
+
+// NativeCodexGateEligible reports whether p is a live, non-guest, non-visitor,
+// non-router, non-inbox native Codex assistant process.
+func (p *Process) NativeCodexGateEligible() bool {
+	if p == nil || p.NativeCodex() == nil || p.Stopped() || !p.Attributable() {
+		return false
+	}
+	started := p.StartedWith()
+	_, _, model, origin := p.StartedAs()
+	return !started.Guest && !started.Visitor && started.Origin != modelswitch.OriginInbox && origin != modelswitch.OriginInbox && !model.IsRouter()
+}
+
+// NativeCodexGate returns the live, non-guest, non-visitor, non-router,
+// non-inbox native Codex assistant process for id, or nil. allowProvisional
+// allows startup discovery while p is only indexed under its provisional key
+// (both before and after Named(id), prior to formal session registration).
+func (o *Owner) NativeCodexGate(id string, allowProvisional bool) *Process {
+	if o == nil || id == "" {
+		return nil
+	}
+	p := o.lookupNativeCodex(id, allowProvisional)
+	if !p.NativeCodexGateEligible() {
+		return nil
+	}
+	return p
+}
+
+func (o *Owner) lookupNativeCodex(id string, allowProvisional bool) *Process {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if p := o.bySession[id]; p != nil {
+		return p
+	}
+	if !allowProvisional {
+		return nil
+	}
+	if p := o.byKey[id]; p != nil {
+		return p
+	}
+	for _, p := range o.byKey {
+		if p != nil && p.NativeCodex() != nil && !p.Stopped() && p.Attributable() && string(p.Identity().ID) == id {
+			return p
+		}
+	}
+	return nil
+}
+
+// NativeCodexCwd returns the launch working directory of a live native Codex
+// assistant eligible for gate tools, or "" if none exists.
+func (o *Owner) NativeCodexCwd(id string) string {
+	if p := o.NativeCodexGate(id, false); p != nil {
+		return p.StartedWith().Cwd
+	}
+	return ""
 }
 
 // Has: conversation id has a process here, running or not.
@@ -181,11 +353,16 @@ func (o *Owner) Spare() *Process {
 	return o.spare
 }
 
-// KeepSpare keeps p warm for the next conversation, in place of the one there was.
-func (o *Owner) KeepSpare(p *Process) {
+// KeepSpare keeps p warm for the next conversation. It does not when another one is kept already, or when p exited
+// meanwhile: its exit has looked for it here before it came.
+func (o *Owner) KeepSpare(p *Process) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.spare != nil || !p.Attributable() {
+		return false
+	}
 	o.spare = p
+	return true
 }
 
 // TakeSpare takes the warm process out.
@@ -195,18 +372,6 @@ func (o *Owner) TakeSpare() *Process {
 	p := o.spare
 	o.spare = nil
 	return p
-}
-
-// AdoptSpare gives the warm process its conversation. Whoever looks finds it before and after, and never in between.
-func (o *Owner) AdoptSpare() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.spare == nil {
-		return
-	}
-	id, _ := ExitSnapshot(o.spare)
-	o.registerLocked(id, "", o.spare)
-	o.spare = nil
 }
 
 func identityOf(p *Process, key string) (agentexec.ProcessIdentity, bool) {
@@ -353,4 +518,23 @@ func (o *Owner) UpdateSet() ([]Ref, string) {
 	slices.Sort(keys)
 	slices.SortFunc(out, func(a, b Ref) int { return strings.Compare(fmt.Sprintf("%p", a.p), fmt.Sprintf("%p", b.p)) })
 	return out, doctor.UpdateDigest(keys)
+}
+
+// ResolveKey turns the key a Codex conversation's MCP server was started with into its session id (the
+// thread id, known only after thread/start). Anything else is returned as it is.
+func (o *Owner) ResolveKey(id string) string {
+	if !strings.HasPrefix(id, "proc-") {
+		return id
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if p := o.byKey[id]; p != nil {
+		if p.Codex() != nil && p.Codex().StartedWith().VisitorID != "" {
+			return string(p.Codex().StartedWith().VisitorID)
+		}
+		if named, _ := ExitSnapshot(p); named != "" {
+			return named
+		}
+	}
+	return id
 }

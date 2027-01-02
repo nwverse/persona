@@ -1,16 +1,10 @@
 package persona.feature.assistant
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -18,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -30,12 +25,11 @@ import persona.core.contracts.DirectionCounts
 import persona.core.contracts.DirectionTask
 import persona.core.contracts.DirectionTaskState
 import persona.core.contracts.DirectionTree
-import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantSnapshot
+import persona.core.contracts.api.LeaderCounts
 import persona.core.designsystem.PersonaTheme
-import java.io.File
 import java.time.Instant
 
 @RunWith(AndroidJUnit4::class)
@@ -50,68 +44,75 @@ class SidebarConversationTreesTest {
     private val main = chat("main")
     private val agent = DirectionAgent("workstation", "worker", title = "Research Agent", state = "working")
 
-    @Test fun pendingDeduplicatesMirrorsAndTasksAcrossHomesAndCountsUserCheckOnce() {
-        val ownTaskAgent = DirectionAgent("hub", "asking", title = "Agent waiting")
-        val secretary = Direction("main", secretary = true, running = true,
-            counts = DirectionCounts(needsYou = 1, stuck = 2, review = 3, userCheck = 1),
-            tasks = listOf(DirectionTask("own-task", state = DirectionTaskState.NeedsYou, agents = listOf(ownTaskAgent))),
-            sessions = listOf(DirectionAgent("hub", "filed-agent")))
-        val ordinary = Direction("ordinary", tasks = listOf(DirectionTask("separately-owned", agents = listOf(agent))))
-        val direct = Interaction("direct", "hub", "main", kind = "question")
-        val requests = listOf(
-            direct, direct.copy(id = "mirror", mirrorOf = "direct"),
-            Interaction("task-ask", "hub", "asking", foldedUnder = "main", kind = "question"),
-            Interaction("task-ask-mirror", "hub", "main", kind = "question", mirrorOf = "task-ask"),
-            Interaction("filed-ask", "hub", "filed-agent", foldedUnder = "main", kind = "question"),
-            Interaction("ordinary-ask", "workstation", "worker", foldedUnder = "main",
-                foldedUnderMachineId = "hub", kind = "question"),
-        )
-        val activity = mainSidebarActivity(chat("main", pending = 99), main.key, secretary, listOf(ordinary), requests)
-        assertEquals(MainSidebarActivity(running = true, needsYou = 3, stuck = 2, review = 2, userCheck = 1), activity)
-        assertEquals(8, activity.pending)
-        assertEquals(3, mainSidebarActivity(chat("main", pending = 3), main.key, secretary, emptyList(), emptyList()).needsYou)
-    }
-
-    @Test fun runningConversationStaysInRecentOnlyWhileOptedInAndPreservesOrder() {
+    @Test fun recentConversationsIgnoreConversationHomesAndRespectLimit() {
         val now = Instant.now()
         val chats = (0..6).map { chat("recent-$it").copy(updatedAt = now.minusSeconds(it.toLong()).toString()) }
         val oldRunning = chats.last()
         val tree = DirectionTree(conversations = listOf(Direction(oldRunning.sessionId, running = true)), conversationHomes = true)
         val snapshot = AssistantSnapshot(mainSession = main.key, conversations = listOf(main) + chats, directionTree = tree)
         assertEquals(chats.take(5), recentConversations(snapshot))
-        assertEquals(chats.take(5) + oldRunning, recentConversations(snapshot, conversationTreeEnabled = true))
-        assertEquals(chats.take(5), recentConversations(snapshot.copy(
-            directionTree = tree.copy(conversationHomes = false)), conversationTreeEnabled = true))
     }
 
-    @Test fun narrowDrawerTogglesLiveAndOpensBothTheSingleAgentAndItsBackingTask() {
+    @Test fun sidebarTreeNodeResolvesOnlyDirectionsNeverOrdinaryConversations() {
+        val dir = chat("dir", "Pinned direction")
         val regular = chat("regular", "Weekend planning")
-        val pinned = chat("pinned", "Pinned chat")
-        val secretary = Direction("main", secretary = true, running = true, counts = DirectionCounts(needsYou = 1),
-            tasks = listOf(DirectionTask("secretary-task", "Prepare the brief", DirectionTaskState.NeedsYou)))
-        val pinnedHome = Direction("pinned", tasks = listOf(DirectionTask("pinned-task", "Pinned delivery")))
-        val conversation = Direction("regular", running = true,
-            tasks = listOf(DirectionTask("research-task", "Research a route", agents = listOf(agent))), sessions = listOf(agent))
-        val tree = DirectionTree(listOf(pinnedHome, secretary), listOf(conversation), conversationHomes = true)
-        assertEquals(1, directionLines(conversation, emptySet(), SidebarTreeMode.Conversation).size)
-        assertTrue(directionLines(conversation, emptySet(), SidebarTreeMode.Main).first() is DirectionLine.Task)
-        val withNestedAgent = conversation.copy(tasks = listOf(conversation.tasks.single().copy(
-            agents = listOf(agent.copy(children = listOf(DirectionAgent("workstation", "helper")))),
-        )))
-        assertTrue(directionLines(withNestedAgent, emptySet(), SidebarTreeMode.Conversation).first() is DirectionLine.Task)
+        val dirHome = Direction("dir", tasks = listOf(DirectionTask("t1", "Ship")))
+        val conversationHome = Direction("regular", running = true, tasks = listOf(DirectionTask("t2", "Plan")))
+        val tree = DirectionTree(
+            directions = listOf(dirHome, Direction("main", secretary = true)),
+            conversations = listOf(conversationHome),
+            conversationHomes = true,
+        )
+        val groups = ConversationGroups(
+            main = main,
+            directions = listOf(dir),
+            recent = listOf(regular),
+            tree = tree,
+        )
+        assertEquals(dirHome, groups.sidebarTreeNode(dir))
+        assertNull(groups.sidebarTreeNode(regular))
+    }
 
-        var enabled by mutableStateOf(false)
-        var dark by mutableStateOf(false)
+    @Test fun narrowDrawerExpandsPinnedDirectionTreeWhileKeepingMainAndUnpinnedCompact() {
+        val regular = chat("regular", "Weekend planning")
+        val pinned = chat("pinned", "Pinned direction")
+        val secretary = Direction(
+            "main", secretary = true, running = true, counts = DirectionCounts(needsYou = 1),
+            tasks = listOf(DirectionTask("secretary-task", "Prepare the brief", DirectionTaskState.NeedsYou)),
+        )
+        val pinnedHome = Direction(
+            "pinned",
+            counts = DirectionCounts(needsYou = 1),
+            tasks = listOf(
+                DirectionTask("pinned-task", "Pinned delivery", agents = listOf(agent)),
+                DirectionTask("pinned-planned", "Draft checklist", DirectionTaskState.Planned),
+                DirectionTask("pinned-review", "Verify rollout", DirectionTaskState.Review, agents = listOf(agent)),
+            ),
+        )
+        val conversation = Direction(
+            "regular", running = true,
+            counts = DirectionCounts(needsYou = 2, review = 1, userCheck = 1),
+            tasks = listOf(DirectionTask("research-task", "Research a route", agents = listOf(agent))),
+            sessions = listOf(agent),
+        )
+        val tree = DirectionTree(listOf(pinnedHome, secretary), listOf(conversation), conversationHomes = true)
+        assertTrue(directionLines(pinnedHome, emptySet()).first() is DirectionLine.Task)
+
         var openedAgent: SessionKey? = null
         var openedTask: String? = null
         var openedChat: SessionKey? = null
         compose.setContent {
-            PersonaTheme(darkTheme = dark, reduceMotion = true) {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
                 Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background).testTag("sidebar-tree-shot")) {
                     AssistantDrawer(
                         query = "", onQuery = {},
-                        groups = ConversationGroups(main, directions = listOf(pinned), recent = listOf(regular), tree = tree,
-                            conversationTreeEnabled = enabled),
+                        groups = ConversationGroups(
+                            main = main,
+                            directions = listOf(pinned),
+                            recent = listOf(regular),
+                            counts = mapOf("pinned" to LeaderCounts(needsYou = 1, running = true)),
+                            tree = tree,
+                        ),
                         active = null, hasMain = true, onEnd = null, onMain = {}, onOpen = { openedChat = it },
                         onInfo = {}, onNew = {}, onSettings = {}, onInbox = {}, onCopy = {},
                         onOpenTodo = { openedTask = it }, onOpenAgent = { openedAgent = it },
@@ -119,86 +120,55 @@ class SidebarConversationTreesTest {
                 }
             }
         }
-        compose.onNodeWithTag("sidebar-header-main").assertExists()
-        compose.onNodeWithContentDescription("To-dos of Pinned chat").performClick()
-        compose.onNodeWithText("Pinned delivery").assertExists()
-        compose.onNodeWithContentDescription("To-dos of Weekend planning").assertDoesNotExist()
-
-        compose.runOnIdle { enabled = true }
-        compose.onNodeWithTag("sidebar-header-main").assertDoesNotExist()
-        compose.onNodeWithTag("sidebar-main-progress", useUnmergedTree = true).assertExists()
-        compose.onNodeWithContentDescription("1 need you", useUnmergedTree = true).assertExists()
-        compose.onNodeWithContentDescription("To-dos of Main chat").performClick()
-        compose.onNodeWithText("Prepare the brief").assertExists()
-        compose.onNodeWithContentDescription("To-dos of Weekend planning").performClick()
-        compose.onNodeWithText("Research Agent").performClick()
-        compose.onNodeWithContentDescription("Open task Research a route").performClick()
-        compose.onNodeWithText("Weekend planning").performClick()
-        assertEquals(agent.openKey, openedAgent)
-        assertEquals("research-task", openedTask)
-        assertEquals(regular.key, openedChat)
-        compose.onNodeWithText("Pinned delivery").assertExists()
-        capture("light")
-        compose.runOnIdle { dark = true }
-        capture("dark")
-
-        compose.runOnIdle { enabled = false }
+        // Main chat stays in the compact header shortcut with no tree disclosure or progress ring.
         compose.onNodeWithTag("sidebar-header-main").assertExists()
         compose.onNodeWithTag("sidebar-main-progress", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNodeWithText("Research Agent").assertDoesNotExist()
+        compose.onNodeWithContentDescription("To-dos of Main chat").assertDoesNotExist()
+
+        // Unpinned ordinary conversation stays a compact single-line row with no disclosure or conversation-home counts.
+        compose.onNodeWithContentDescription("To-dos of Weekend planning").assertDoesNotExist()
+        compose.onNodeWithText("2 need you · 1 to verify", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Weekend planning").performClick()
+        assertEquals(regular.key, openedChat)
+
+        // Pinned direction still expands to its tasks and agents, keeping counts intact.
+        // Tapping a task row with an active Agent opens that Agent directly; tasks with no Agent or in Review open the task.
+        compose.onNodeWithText("1 need you", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("To-dos of Pinned direction").performClick()
         compose.onNodeWithText("Pinned delivery").assertExists()
+        compose.onNodeWithText("Pinned delivery").performClick()
+        assertEquals(agent.openKey, openedAgent)
+        assertNull(openedTask)
+        openedAgent = null
+
+        compose.onNodeWithText("Draft checklist").performClick()
+        assertEquals("pinned-planned", openedTask)
+        assertNull(openedAgent)
+        openedTask = null
+
+        compose.onNodeWithText("Verify rollout").performClick()
+        assertEquals("pinned-review", openedTask)
+        assertNull(openedAgent)
+        openedTask = null
+
+        compose.onNodeWithContentDescription("Agents of Pinned delivery").performClick()
+        compose.onNodeWithText("Research Agent").performClick()
+        assertEquals(agent.openKey, openedAgent)
     }
 
-    @Test fun ordinaryConversationRowShowsAttentionCountsConsistentWithWebAndApple() {
-        val regular = chat("regular", "Weekend planning")
-        val pinnedAgent = DirectionAgent("workstation", "pinned-chat", title = "Pinned chat", state = "needs_you", assistant = true)
-        val looseWaiting = DirectionAgent("workstation", "loose-agent", title = "Loose agent", state = "needs_you")
-        val taskWaiting = DirectionAgent("workstation", "task-agent", title = "Task agent", state = "needs_you")
-        val conversation = Direction(
-            id = "regular",
-            running = true,
-            counts = DirectionCounts(needsYou = 1, review = 2, userCheck = 1),
-            tasks = listOf(DirectionTask("t-need", "Confirm flights", DirectionTaskState.NeedsYou, agents = listOf(taskWaiting))),
-            sessions = listOf(taskWaiting, looseWaiting, pinnedAgent),
-        )
-        val tree = DirectionTree(
-            directions = listOf(Direction("main", secretary = true)),
-            conversations = listOf(conversation),
-            conversationHomes = true,
-        )
-        val pinnedChat = Session(machineId = "workstation", sessionId = "pinned-chat", title = "Pinned chat", status = "idle")
-        var enabled by mutableStateOf(true)
-        compose.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true) {
-                AssistantDrawer(
-                    query = "", onQuery = {},
-                    groups = ConversationGroups(
-                        main = main,
-                        pinned = listOf(pinnedChat),
-                        recent = listOf(regular),
-                        tree = tree,
-                        conversationTreeEnabled = enabled,
-                    ),
-                    active = null, hasMain = true, onEnd = null, onMain = {}, onOpen = {},
-                    onInfo = {}, onNew = {}, onSettings = {}, onInbox = {}, onCopy = {},
-                    onOpenTodo = {}, onOpenAgent = {},
-                )
-            }
-        }
-        // Matches Web conversationDirectionCounts & Apple countsWithLooseRequests:
-        // counts.needsYou (1) + looseWaiting (1) + pinnedAgent (1) = 3 need you (taskWaiting deduplicated) + 1 to verify.
-        compose.onNodeWithText("3 need you · 1 to verify", useUnmergedTree = true).assertExists()
+    @Test fun primaryDirectionTaskAgentPicksMostUrgentLaunchableAgentAndSkipsReview() {
+        val idle = DirectionAgent("workstation", "idle-worker", title = "Idle", state = "idle")
+        val working = DirectionAgent("workstation", "work-worker", title = "Working", state = "working")
+        val waiting = DirectionAgent("workstation", "wait-worker", title = "Waiting", state = "needs_you")
+        val blank = DirectionAgent("", "", title = "Blank", state = "needs_you")
 
-        compose.runOnIdle { enabled = false }
-        compose.onNodeWithText("3 need you · 1 to verify", useUnmergedTree = true).assertDoesNotExist()
-    }
+        val multi = DirectionTask("t-multi", "Multi agent", DirectionTaskState.Working, listOf(blank, idle, working, waiting))
+        assertEquals(waiting.openKey, primaryDirectionTaskAgent(multi)?.openKey)
 
-    private fun capture(theme: String) {
-        val output = System.getenv("PERSONA_SIDEBAR_SHOTS")?.let(::File) ?: return
-        output.mkdirs()
-        File(output, "drawer-conversation-tree-$theme.png").outputStream().use {
-            compose.onNodeWithTag("sidebar-tree-shot").captureToImage().asAndroidBitmap()
-                .compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
+        val review = DirectionTask("t-review", "Personal check", DirectionTaskState.Review, listOf(working))
+        assertNull(primaryDirectionTaskAgent(review))
+
+        val empty = DirectionTask("t-empty", "Planned work", DirectionTaskState.Planned)
+        assertNull(primaryDirectionTaskAgent(empty))
     }
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 
 	"github.com/nwverse/persona/server/internal/assistant"

@@ -43,6 +43,7 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/conversation.terminal", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.git", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.background-activity", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.bot-chats", visibility = UIPlacementVisibility.Hidden),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -62,6 +63,7 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/conversation.terminal", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.git", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.background-activity", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.bot-chats", visibility = UIPlacementVisibility.Hidden),
                 ),
             ),
         ),
@@ -249,6 +251,7 @@ object UIPlacementsReleasedGen {
                 scope = "android:compact",
                 countRule = UIPlacementCountRule.Content,
                 entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.conversation-row-origin", visibility = UIPlacementVisibility.Hidden),
                     UIPlacementReleasedEntry(id = "core/navigation.conversation-row-direction-badge", visibility = UIPlacementVisibility.Hidden),
                 ),
             ),
@@ -257,6 +260,7 @@ object UIPlacementsReleasedGen {
                 scope = "android:regular",
                 countRule = UIPlacementCountRule.Content,
                 entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.conversation-row-origin", visibility = UIPlacementVisibility.Hidden),
                     UIPlacementReleasedEntry(id = "core/navigation.conversation-row-direction-badge", visibility = UIPlacementVisibility.Hidden),
                 ),
             ),

@@ -55,6 +55,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.run-history", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/conversation.bot-chats", visibility: .hidden),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -70,6 +71,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.bot-chats", visibility: .hidden),
                 ]
             ),
             "macos:regular": UIPlacementReleasedRegion(

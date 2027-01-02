@@ -220,16 +220,25 @@ final class SessionRegistry {
                 if cell.value != next { cell.value = next }
             }
         }
-        if !spaceCells.isEmpty {
-            let watched = allSessions.filter { $0.spaceKey.map { spaceCells[$0] != nil } ?? false }
-            let spaces = liveBySpace(watched)
-            for (space, cell) in spaceCells where !sameForTheirPages(cell.value, spaces[space] ?? []) {
-                cell.value = spaces[space] ?? []
-            }
+        syncSpaceCells(allSessions: allSessions, touching: nil, liveBySpace: liveBySpace, sameForTheirPages: sameForTheirPages)
+    }
+
+    /// The watched spaces, only those in `touching` where it is given.
+    func syncSpaceCells(
+        allSessions: [Session],
+        touching: Set<String>?,
+        liveBySpace: ([Session]) -> [String: [Session]],
+        sameForTheirPages: ([Session], [Session]) -> Bool
+    ) {
+        let cells = touching.map { touching in spaceCells.filter { touching.contains($0.key) } } ?? spaceCells
+        guard !cells.isEmpty else { return }
+        let spaces = liveBySpace(allSessions.filter { $0.spaceKey.map { cells[$0] != nil } ?? false })
+        for (space, cell) in cells where !sameForTheirPages(cell.value, spaces[space] ?? []) {
+            cell.value = spaces[space] ?? []
         }
     }
 
-    /// Updates `sessionLineCells` for the O(1) single-session fast path.
+    /// Updates `sessionLineCells` for the incremental path (`AppModel.trySessionsChangedFastPath`).
     func syncFastPathLineCell(_ new: Session) {
         if let cell = sessionLineCells[new.key], !Session.sameApartFromTicks(cell.value, new) {
             cell.value = new
@@ -313,9 +322,18 @@ final class SessionRegistry {
     var liveCellCountsForTests: (liveRetry: Int, liveCompaction: Int) {
         (liveRetryCells.count, liveCompactionCells.count)
     }
+
+    private(set) var trimRunsForTests = 0
+    private(set) var trimSortRunsForTests = 0
     #endif
 
     // MARK: Bounded LRU trimming
+
+    /// Low-water target after a high-water breach so burst inserts evict in batches instead of sorting on every miss.
+    static func trimTargetLimit(for highWater: Int) -> Int {
+        guard highWater > 0 else { return 0 }
+        return highWater - (highWater / 4)
+    }
 
     private func touchCell<Key: Hashable>(_ key: Key, in uses: inout [Key: UInt64]) {
         cellTouchTick &+= 1
@@ -330,17 +348,69 @@ final class SessionRegistry {
         isLive: (Key) -> Bool
     ) {
         guard cells.count > limit else { return }
-        let removable = cells.keys.filter { !protected($0) }
-        let excess = cells.count - limit
-        guard excess > 0, !removable.isEmpty else { return }
-        let dropCount = min(excess, removable.count)
-        let ordered = removable.sorted { a, b in
-            let aLive = isLive(a)
-            let bLive = isLive(b)
-            if aLive != bLive { return !aLive }
-            return uses[a, default: 0] < uses[b, default: 0]
+        #if DEBUG
+        trimRunsForTests += 1
+        #endif
+        let targetLimit = Self.trimTargetLimit(for: limit)
+        let excess = cells.count - targetLimit
+        guard excess > 0 else { return }
+
+        var dead: [Key] = []
+        var live: [Key] = []
+        var removableCount = 0
+        for key in cells.keys where !protected(key) {
+            removableCount += 1
+            if isLive(key) {
+                live.append(key)
+            } else {
+                dead.append(key)
+            }
         }
-        for key in ordered.prefix(dropCount) {
+        guard removableCount > 0 else { return }
+
+        let dropCount = min(excess, removableCount)
+        if dropCount >= removableCount {
+            for key in dead {
+                cells[key] = nil
+                uses[key] = nil
+            }
+            for key in live {
+                cells[key] = nil
+                uses[key] = nil
+            }
+            return
+        }
+
+        if dead.count >= dropCount {
+            if dead.count == dropCount {
+                for key in dead {
+                    cells[key] = nil
+                    uses[key] = nil
+                }
+            } else {
+                #if DEBUG
+                trimSortRunsForTests += 1
+                #endif
+                let ordered = dead.sorted { uses[$0, default: 0] < uses[$1, default: 0] }
+                for key in ordered.prefix(dropCount) {
+                    cells[key] = nil
+                    uses[key] = nil
+                }
+            }
+            return
+        }
+
+        for key in dead {
+            cells[key] = nil
+            uses[key] = nil
+        }
+        let remaining = dropCount - dead.count
+        guard remaining > 0 else { return }
+        #if DEBUG
+        trimSortRunsForTests += 1
+        #endif
+        let orderedLive = live.sorted { uses[$0, default: 0] < uses[$1, default: 0] }
+        for key in orderedLive.prefix(remaining) {
             cells[key] = nil
             uses[key] = nil
         }
@@ -637,47 +707,42 @@ struct ChildReveal: Equatable {
     }
 }
 
-/// Pure classification for `AppModel.sessionsChanged(from:)` O(1) incremental fast path.
+/// Pure classification for the incremental path of `AppModel.sessionsChanged(from:)`.
 nonisolated enum SessionIncrementalUpdate {
     case unchanged
-    case singleUpdate(old: Session, new: Session)
+    /// The rows replaced in place, all of them safe (`canFastPath`).
+    case updates([(old: Session, new: Session)])
     case fullRebuild
 
     static func classify(from previous: [MachineRef: [Session]],
                          to current: [MachineRef: [Session]],
                          foldsSidesGroups: Set<String>) -> Self {
         guard previous.count == current.count else { return .fullRebuild }
-        var changed: (old: Session, new: Session)?
+        var changed: [(old: Session, new: Session)] = []
         for (machine, newList) in current {
             guard let oldList = previous[machine] else { return .fullRebuild }
-            if oldList == newList { continue }
             guard oldList.count == newList.count else { return .fullRebuild }
-            for i in newList.indices where oldList[i] != newList[i] {
-                guard changed == nil else { return .fullRebuild }
-                changed = (oldList[i], newList[i])
+            // A computer the push says nothing of keeps its very array: no row of it is compared.
+            if oldList.withUnsafeBufferPointer({ $0.baseAddress }) == newList.withUnsafeBufferPointer({ $0.baseAddress }) { continue }
+            let folds = foldsSidesGroups.contains(machine.group)
+            for (old, new) in zip(oldList, newList) where old != new {
+                guard canFastPath(old: old, new: new, foldsSides: folds) else { return .fullRebuild }
+                changed.append((old, new))
             }
         }
-        guard let (old, new) = changed else { return .unchanged }
-        let folds = foldsSidesGroups.contains(new.group)
-        return canFastPath(old: old, new: new, foldsSides: folds) ? .singleUpdate(old: old, new: new) : .fullRebuild
+        return changed.isEmpty ? .unchanged : .updates(changed)
     }
 
     static func canFastPath(old: Session, new: Session, foldsSides: Bool) -> Bool {
-        guard old.key == new.key, !old.assistant, !new.assistant else { return false }
+        guard old.key == new.key, old.assistant == new.assistant else { return false }
         if foldsSides,
            SideFold.isSideRow(old) || SideFold.isSideRow(new)
             || (old.children?.sides ?? 0) > 0 || (new.children?.sides ?? 0) > 0 {
             return false
         }
-        // Tick-only (`rev`, `updatedAt`) is always safe; preview/activityAt-only changes are safe when fields read
-        // by `SideFold`, `DockAgent.going`, `countBadges`, `sessionCells`, `workflowCells`, and `spaceCells` are equal.
-        if Session.sameApartFromTicks(old, new) { return true }
-        guard Session.sameForItsPage(old, new) else { return false }
-        return old.activity == new.activity
-            && old.activitySummary == new.activitySummary
-            && old.activityOriginal == new.activityOriginal
-            && old.checklist == new.checklist
-            && old.subagents == new.subagents
+        // The ticks, the last line, the step a working agent is on and its checklist: only the rows show them, and
+        // `SideFold`, `DockAgent.going`, `countBadges`, `sessionCells`, `workflowCells` and `spaceCells` read none of them.
+        return Session.sameForItsPage(old, new)
     }
 }
 

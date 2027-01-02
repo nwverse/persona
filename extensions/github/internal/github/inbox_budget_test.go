@@ -82,8 +82,26 @@ func TestIncrementalPollUsesSinceAndOnlyFullPollSettles(t *testing.T) {
 	if _, ok := got["example-org/example-repo#7"]; ok {
 		t.Fatal("full poll failed to expire an absent item past retention")
 	}
-	if !got[discussionThread].Read {
-		t.Fatal("full poll failed to mark an absent discussion read")
+	if got[discussionThread].Read {
+		t.Fatal("one full scan must not mark an absent discussion read yet")
+	}
+
+	// The missing discussion forces the next poll to read the whole list without the conditional window.
+	if !c.inbox.unsure() {
+		t.Fatal("a missing thing should force the next poll to read in full")
+	}
+	f.mu.Lock()
+	f.queries, f.sinceSeen = nil, nil
+	f.mu.Unlock()
+	pollInbox(t, c)
+	f.mu.Lock()
+	queries, validators = slices.Clone(f.queries), slices.Clone(f.sinceSeen)
+	f.mu.Unlock()
+	if strings.Contains(strings.Join(queries, " "), "since=") || strings.Join(validators, "") != "" {
+		t.Fatalf("unsure poll should omit the window and validator: queries=%v, headers=%v", queries, validators)
+	}
+	if !things(t, c)[discussionThread].Read {
+		t.Fatal("two consecutive full scans should mark the absent discussion read")
 	}
 }
 

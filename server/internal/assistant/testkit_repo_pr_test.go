@@ -21,9 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -170,7 +174,7 @@ func followupRows(t *testing.T, s *Service) []repository.PRFollowup {
 }
 
 // newLinkedDeliveryTask is a supervised task whose stage names no PR: its delivery PRs are only repository links.
-func newLinkedDeliveryTask(t *testing.T, links ...repository.TaskLink) (*Service, *fakeHub, *todoReadyRepoStore, Todo) {
+func newLinkedDeliveryTask(t *testing.T, links ...repository.TaskLink) (*Service, *fakeHub, *todoReadyRepoStore, todobook.Todo) {
 	t.Helper()
 	st := &todoReadyRepoStore{memStore: &memStore{}}
 	s, f := newQuietServiceOn(t, st)
@@ -185,16 +189,16 @@ func newLinkedDeliveryTask(t *testing.T, links ...repository.TaskLink) (*Service
 	return s, f, st, todoNow(s, task.ID)
 }
 
-func pendingPRMerged(s *Service, id, url string) (superviseSignal, bool) {
+func pendingPRMerged(s *Service, id, url string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range b.pending {
-		if g.Todo == id && g.Kind == sigPRMerged && normalizePRKey(g.PRURL) == normalizePRKey(url) {
+		if g.Todo == id && g.Kind == supervisequeue.SigPRMerged && taskapp.NormalizePRURL(g.PRURL) == taskapp.NormalizePRURL(url) {
 			return g, true
 		}
 	}
-	return superviseSignal{}, false
+	return supervisequeue.Signal{}, false
 }
 
 const (
@@ -306,7 +310,7 @@ func prWorker(id string, stopped ...proto.StopCause) proto.Session {
 	return c
 }
 
-func newBoundPRTask(t *testing.T, st Store, agentSession proto.Session) (*Service, *fakeHub, Todo) {
+func newBoundPRTask(t *testing.T, st Store, agentSession proto.Session) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	holdDigest(s)
@@ -348,7 +352,7 @@ func feedbackTestSendReceipt(f *fakeHub, reply agentSendReply) {
 	})
 }
 
-func feedbackTestCursors(t *testing.T, st Store, task Todo) map[string]prFeedbackCursor {
+func feedbackTestCursors(t *testing.T, st Store, task todobook.Todo) map[string]prFeedbackCursor {
 	t.Helper()
 	var saved prFeedbackCursors
 	if _, err := st.Setting(t.Context(), prFeedbackCursorsKey, &saved); err != nil {
@@ -377,7 +381,7 @@ func (s *feedbackTestFaultStore) PutSetting(ctx context.Context, key string, v a
 }
 
 func (s *feedbackTestFaultStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
-	if s.key == relayKey && strings.HasPrefix(key, "assistant.todo_outbox/") && s.fail.Load() {
+	if s.key == relayStateKey && strings.HasPrefix(key, "assistant.todo_outbox/") && s.fail.Load() {
 		return nil, errors.New("injected Outbox write failure")
 	}
 	return s.feedbackTestBackend.UpdateSetting(ctx, key, edit)
@@ -408,14 +412,14 @@ func pendingReviewSignal(s *Service, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, signal := range b.pending {
-		if signal.Todo == id && signal.Kind == sigReview {
+		if signal.Todo == id && signal.Kind == supervisequeue.SigReview {
 			return true
 		}
 	}
 	return false
 }
 
-func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -426,16 +430,16 @@ func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	return s, f, todoNow(s, task.ID)
 }
 
-func pendingPRConflict(s *Service, id string) (superviseSignal, bool) {
+func pendingPRConflict(s *Service, id string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range b.pending {
-		if g.Todo == id && g.Kind == sigPRConflict {
+		if g.Todo == id && g.Kind == supervisequeue.SigPRConflict {
 			return g, true
 		}
 	}
-	return superviseSignal{}, false
+	return supervisequeue.Signal{}, false
 }
 
 // Advance both the shared and recipient clocks without sleeps or a timer racing the state changes under test.
@@ -450,8 +454,8 @@ func sendPendingPRConflicts(t testing.TB, s *Service) {
 	clear(b.told)
 	clear(b.batch)
 	for id, g := range b.pending {
-		g.batchTo, g.batchUntil = "", time.Time{}
-		g.At, g.hold = time.Now().Add(-2*time.Hour), superviseSignal{}.hold // past any put-back's hold too
+		g.BatchTo, g.BatchUntil = "", time.Time{}
+		g.At, g.RetryHold = time.Now().Add(-2*time.Hour), supervisequeue.Signal{}.RetryHold // past any put-back's hold too
 		b.pending[id] = g
 	}
 	b.last = time.Time{}
@@ -638,9 +642,8 @@ func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls .
 
 // waitOnPR puts task id's Agent in its own wait on pr, from since.
 func waitOnPR(s *Service, id, pr string, since time.Time) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	w := s.todos.todos[id]
-	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
-	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
+	bookEditRuntime(s, id, func(st *stages.TodoStage) {
+		st.Phase, st.RuntimeAt = assistantwire.TaskPhaseWaiting, since
+		st.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
+	})
 }

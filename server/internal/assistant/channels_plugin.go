@@ -10,9 +10,11 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
+	"github.com/nwverse/persona/server/internal/assistant/channelimages/channelfiles"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
@@ -29,21 +31,12 @@ import (
 // talks to its chat app through the hub — the owner's messages come as channels.receive, what is sent goes as
 // channels.send — and everything else is here: commands, where a message goes, the turn (channels_runs.go), what is
 // asked answered in text, pushes and the sync mirror.
-// channelSend sends text to channel id's owner: in pieces its messages hold, each once by its ref. To a channel that
-// sends pictures, an answer's or a push's pictures on lines of their own go with the last piece.
-func (s *Service) channelSend(ctx context.Context, id, ref, text, kind, replyTo string) error {
-	return s.channelSendFrom(ctx, id, channel.SendParams{Ref: ref, Text: text, Kind: kind, ReplyTo: replyTo}, "", "", proto.ToneCardRef{}, nil, nil)
-}
-
-// channelSendFrom is channelSend for an answer of a conversation on machine, whose pictures may also be files there,
+// channelSendFrom delivers a channel message or an answer of a conversation on machine, whose pictures may also be files there,
 // written with tone card card (the ledger row of a mention channel's answer names it).
 func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.SendParams, machine, session string, card proto.ToneCardRef, current func() bool, into func(map[string]any) bool) error {
-	collect := func(v channel.View, text string) (string, []channel.Blob) {
-		var local channelimages.Root
-		if reply.Kind == channel.OutAnswer && v.Kind != channel.KindMention {
-			local = s.channelLocalRoot(ctx, machine)
-		}
-		return channelimages.Collect(ctx, id, text, s.lang(ctx), local, s.remoteImages, s.channelPicture, s.logf)
+	collect := func(v channel.View, text string) (string, []channel.Blob, []channel.Blob) {
+		d, ok := s.device(ctx, machine)
+		return channelfiles.CollectAll(ctx, id, text, reply.Kind, v, s.lang(ctx), ok && d.Kind == "local", s.assistantCwd(d), d.Home, d.Name, s.remoteImages, s.channelPicture, s.logf)
 	}
 	ports := channelPorts{s}
 	err := s.channels().SendPieces(ctx, ports, ports.channelsApp, id, reply, session, card, collect, current, into)
@@ -54,22 +47,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.workCache.Supervising(session, p.s.todos.gen.Load(), p.s.withTodoWorkSource)
-}
-func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
-	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
-		return channelimages.NewRoot(s.assistantCwd(d), d.Home)
-	}
-	return channelimages.Root{}
-}
-
-// channelTell sends a line to channel id's owner, logging a failure (never the text).
-func (s *Service) channelTell(ctx context.Context, id, replyTo, text, kind string) error {
-	err := s.channelSend(ctx, id, randomHex(8), text, kind, replyTo)
-	if err != nil {
-		s.logf("channels: %s: send: %v", id, err)
-	}
-	return err
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.book().Supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
 }
 
 // extensionSink is a plugin's channel as the pipeline's sink: text, and progress or "typing" when it has them.
@@ -99,6 +77,9 @@ func (e extensionSink) folded(ctx context.Context, o *channel.Run, _ any) {
 }
 func (e extensionSink) progress(ctx context.Context, r *channel.Run, took time.Duration, steps []string, live string) {
 	if id := e.message(ctx, r).Show(ctx, took, steps, live); id != "" {
+		if r.Ext["card"] != "" {
+			e.s.channels().SetExt(r, "card_rebuilt", "1")
+		}
 		e.s.channels().SetExt(r, "card", id)
 	}
 }
@@ -127,6 +108,8 @@ type receivePorts struct {
 	delivery *channelbook.Delivery
 }
 
+func (p receivePorts) SetProgressNotes(on bool) { p.delivery.SetProgressNotes(on) }
+
 func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m channel.Message, text, action string, reply func(string)) (bool, error) {
 	return p.s.channels().Answer(ctx, p.channelPorts, r, p.delivery, m, text, action, reply)
 }
@@ -134,20 +117,16 @@ func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m ch
 // channelReceiveHooks builds the delivery-bound callbacks the receive and command stages share; channelpace owns only
 // the ordering. A command that moves the route moves binding too, for what the later callbacks do.
 func (s *Service) channelReceiveHooks(ctx context.Context, binding *channelpace.Binding, messageID string, delivery *channelbook.Delivery) channelpace.ReceiveHooks {
-	reply := func(t string) {
-		if delivery == nil {
-			_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-		} else {
-			delivery.Tell(t)
-		}
+	tell := func(t string) {
+		_ = (channelPorts{s}).Tell(ctx, binding.Channel(), messageID, t, channel.OutNote)
+	}
+	reply, only := tell, tell
+	if delivery != nil {
+		reply, only = delivery.Tell, delivery.TellOnly
 	}
 	commandReply := func(t string) {
 		if s.channels().Current(*binding) {
-			if delivery != nil {
-				delivery.TellOnly(t)
-			} else {
-				_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-			}
+			only(t)
 		}
 	}
 	applyRoute := func(target channel.Target) (_ channelpace.Binding, err error) {
@@ -304,27 +283,10 @@ func (s *Service) channelDrives(ctx context.Context, id, machine, session string
 	return err == nil && !rt.isNew && rt.machine == machine && rt.session.SessionID == session
 }
 
-// channelInteraction: a new card (interaction.announced): sent as text to the plugin channels that drive its
-// conversation (or take every agent's).
-func (s *Service) channelInteraction(ix proto.Interaction) {
-	channelpace.InteractionFanout(context.Background(), channelPorts{s}, ix)
-}
-
-func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	s.channels().Ask(ctx, channelPorts{s}, id, ix)
-}
-
-// channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
-// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
-// taken back because the user wrote in the conversation, so their next words are no late answer to it.
-func (s *Service) channelInteractionEnded(ix proto.Interaction, how string, inChat bool) {
-	s.channels().CardEnded(context.Background(), channelPorts{s}, ix, how, inChat)
-}
-
 // channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
 func (s *Service) channelInteractionBack(ix proto.Interaction) {
 	s.channels().CardBack(context.Background(), channelPorts{s}, ix)
-	s.larkModule().AskBack(ix)
+	s.nativeAsks(context.Background()).AskBack(ix)
 }
 
 // resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
@@ -359,10 +321,7 @@ func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, client
 // --- pushes and the sync mirror ---
 // channelPush sends what notify_user pushed to the phone to the plugin channels with pushes on too.
 func (s *Service) channelPush(machine, session, title, body string) {
-	_, _ = s.channelPushTo(context.Background(), machine, session, title, body, "", nil)
-}
-func (s *Service) channelsCopied(machine, session, title, body string) *pushgrade.CopyReport {
-	return s.channelsCopiedFor("", machine, session, title, body)
+	_, _ = channelpace.PushTold(context.Background(), channelPorts{s}, machine, session, title, body, "", nil, nil)
 }
 func (s *Service) channelsCopiedFor(notifID, machine, session, title, body string) *pushgrade.CopyReport {
 	report := pushgrade.NewCopyReport(2)
@@ -371,24 +330,13 @@ func (s *Service) channelsCopiedFor(notifID, machine, session, title, body strin
 		defer cancel()
 		_ = s.feishuPushToldFor(ctx, notifID, machine, session, title, body, "", report)
 	}()
-	go func() { _, _ = s.channelPushTold(context.Background(), machine, session, title, body, "", nil, report) }()
+	go func() {
+		results, _ := channelpace.PushTold(context.Background(), channelPorts{s}, machine, session, title, body, "", nil, report)
+		if err, sent := results[channel.Feishu]; sent && err == nil {
+			s.markNotificationFeishuCopied(notifID)
+		}
+	}()
 	return report
-}
-
-// channelPushTo is channelPush, each channel's send with its own channelSendTimeout from parent, for a push that may
-// be sent again when ref is set: it goes to every channel with ref and the channel's id (ref:id, which that channel
-// takes once: a program of several channels tells their copies apart), and to none that took is true of. It returns
-// each channel's result, by id; the error is the list's when it could not be read while the hub is away (nothing was
-// sent then).
-func (s *Service) channelPushTo(parent context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error) {
-	return s.channelPushTold(parent, machine, session, title, body, ref, took, nil)
-}
-
-// channelPushTold is channelPushTo telling r which channels the push goes to and how each send went (notify_user's
-// answer, pushgrade/copies.go).
-func (s *Service) channelPushTold(parent context.Context, machine, session, title, body, ref string, took func(id string) bool,
-	r *pushgrade.CopyReport) (map[string]error, error) {
-	return channelpace.PushTold(parent, channelPorts{s}, machine, session, title, body, ref, took, r)
 }
 
 // extensionMirror sends a turn that ended without being asked for in a channel: the main conversation's to those
@@ -430,10 +378,14 @@ func (p channelPorts) PluginView(ctx context.Context, id string) (channel.View, 
 }
 func (p channelPorts) TextChannels(ctx context.Context) []channel.View { return p.s.textChannels(ctx) }
 func (p channelPorts) Tell(ctx context.Context, id, replyTo, text, kind string) error {
-	return p.s.channelTell(ctx, id, replyTo, text, kind)
+	err := p.Send(ctx, id, randomHex(8), text, kind, replyTo)
+	if err != nil {
+		p.s.logf("channels: %s: send: %v", id, err)
+	}
+	return err
 }
 func (p channelPorts) Send(ctx context.Context, id, ref, text, kind, replyTo string) error {
-	return p.s.channelSend(ctx, id, ref, text, kind, replyTo)
+	return p.s.channelSendFrom(ctx, id, channel.SendParams{Ref: ref, Text: text, Kind: kind, ReplyTo: replyTo}, "", "", proto.ToneCardRef{}, nil, nil)
 }
 func (p channelPorts) MarkPushed(ch, m, sid string) { p.s.channels().Pushed(ch, m, sid) }
 func (p channelPorts) PushedLately(ch, m, sid string) bool {
@@ -443,8 +395,12 @@ func (p channelPorts) RepliedLately(ch, m, sid string) bool {
 	return p.s.channels().RepliedLately(ch, p.s.canonical(m), sid)
 }
 func (p channelPorts) IsMainOn(c context.Context, m, s string) bool { return p.s.isMainOn(c, m, s) }
-func (p channelPorts) TaskOfConversation(ctx context.Context, machine, session string) string {
-	return p.s.taskOfConversation(ctx, machine, session)
+func (p channelPorts) TaskOfConversation(ctx context.Context, machine, session string) (string, string) {
+	label, d := p.s.schedule().TaskDeliveryForConversation(ctx, machine, session)
+	if d != nil && d.ChatID != "" {
+		return label, string(d.Channel)
+	}
+	return label, ""
 }
 func (p channelPorts) QuietTaskTurn(ctx context.Context, machine, session string) bool {
 	return p.s.quietTaskTurn(ctx, machine, session)
@@ -479,7 +435,7 @@ func (p channelPorts) Drives(ctx context.Context, id, machine, session string) b
 	return p.s.channelDrives(ctx, id, machine, session)
 }
 func (p channelPorts) AskInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	p.s.askInChannel(ctx, id, ix)
+	p.s.channels().Ask(ctx, p, id, ix)
 }
 func (p channelPorts) Logf(format string, args ...any) { p.s.logf(format, args...) }
 func (p channelPorts) PrefTarget(ctx context.Context, id string) (channel.Target, bool) {
@@ -507,8 +463,8 @@ func (p channelPorts) DeviceName(ctx context.Context, machine string) (string, s
 	return d.ID, d.Name, true
 }
 func (p channelPorts) MainSetting(ctx context.Context) string { return p.s.settings(ctx).Main }
-func (p channelPorts) ConversationLabel(sess proto.Session, main string) string {
-	return conversationName(sess, main)
+func (p channelPorts) ConversationLabel(ctx context.Context, sess proto.Session, main string) string {
+	return p.s.conversationDisplayName(ctx, sess, p.s.settings(ctx))
 }
 func (p channelPorts) ThreadSessionGet(ctx context.Context, machine, session string) (proto.Session, bool, error) {
 	var res struct {
@@ -563,7 +519,7 @@ func (s *Service) ChannelPress(ctx context.Context, decode func(any) error) (any
 	if err := decode(&in); err != nil {
 		return nil, err
 	}
-	return s.channels().Press(ctx, channelPorts{s}, in), nil
+	return s.channels().Press(ctx, channelPorts{s}, in)
 }
 
 // --- CommandPort ---
@@ -589,7 +545,10 @@ func (p channelPorts) Hello(ctx context.Context) (string, string, string) {
 }
 func (p channelPorts) AnswerLanguage(locale string) string { return answerLanguage(locale) }
 func (p channelPorts) LocalRoot(ctx context.Context, machine string) channelimages.Root {
-	return p.s.channelLocalRoot(ctx, machine)
+	if d, ok := p.s.device(ctx, machine); ok && d.Kind == "local" {
+		return channelimages.NewRoot(p.s.assistantCwd(d), d.Home)
+	}
+	return channelimages.Root{}
 }
 func (p channelPorts) MentionBlock(ctx context.Context, public bool, channelID, chatKind, chatID string, members int) (string, proto.ToneCardRef) {
 	return p.s.tonecards().MentionBlock(ctx, public, channelID, chatKind, chatID, members)
@@ -626,7 +585,13 @@ func (d channelData) Conversations(ctx context.Context) ([]proto.Session, string
 	return d.s.conversations(ctx, false, "")
 }
 func (d channelData) ConversationName(sess proto.Session, main string) string {
-	return conversationName(sess, main)
+	return d.ConversationNames([]proto.Session{sess}, main)[sess.SessionID]
+}
+func (d channelData) ConversationNames(sessions []proto.Session, main string) map[string]string {
+	ctx := d.s.runCtx()
+	titles, _ := d.s.titles.Snapshot()
+	titles = titlebook.WithLiveSessions(titles, sessions)
+	return botcard.DisplayNames(d.s.directionSessionNames(ctx, d.s.settings(ctx), titles), sessions, func(sess proto.Session) string { return conversationName(sess, main) })
 }
 func (d channelData) Devices(ctx context.Context) []Device { return d.s.devices(ctx) }
 func (d channelData) Device(ctx context.Context, id string) (Device, bool) {

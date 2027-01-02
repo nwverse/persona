@@ -57,7 +57,7 @@ type execution struct {
 	// the authoritative gate for the lead's idle/unattended-delivery compaction state; unlike a
 	// carried policy it cannot be set by a caller. It is role metadata, not a process launch
 	// setting, so it never enters the fingerprint (a lead's window already keys the process) and
-	// a role change does not restart it; the persisted sessionState.IsLeader survives restarts.
+	// a role change does not restart it; the persisted record.View.IsLeader survives restarts.
 	IsLeader bool `json:"-"`
 	// FollowsSetting: a leader/background supervisor conversation the manager sends with the main chat's model
 	// setting (#7824). With IsMain it identifies conversations that must keep their configured model;
@@ -121,7 +121,7 @@ type execution struct {
 	// origin. Trusted in-process model plumbing may carry an existing execution without setting this per-entry gate.
 	OriginDecisionRequired bool `json:"-"`
 	// Public: this message answers in someone else's chat. Per message, never persisted or included in the execution
-	// fingerprint; assistantSend leaves the owner's live snapshot out of this input.
+	// fingerprint; admitAssistant leaves the owner's live snapshot out of this input.
 	Public bool `json:"-"`
 	// Interject: a message this one carries, sent while the conversation answers, moves its foreground work to the
 	// background (assistant_interject.go). Per message, never part of the fingerprint.
@@ -140,14 +140,14 @@ type execution struct {
 	// NewModelChoice classifies this request against the previous recovery chain. It is per-turn provenance, never
 	// persisted or included in the execution fingerprint, and is committed only when the input is delivered.
 	NewModelChoice bool `json:"-"`
-	// PersistedModel marks a model restored from sessionState.Model when the caller supplied no model choice on this
+	// PersistedModel marks a model restored from record.View.Model when the caller supplied no model choice on this
 	// turn (for example after cross-engine launcher fallback cleared options). Per-turn provenance only: never
 	// persisted or included in the execution fingerprint.
 	PersistedModel bool `json:"-"`
 	// FromRecovery marks a model chosen by automatic recovery or a temporary fallback hold rather than an explicit
 	// user/hub choice. Per-turn provenance only: never persisted or included in the execution fingerprint.
 	FromRecovery bool `json:"-"`
-	// SecretTicket: the hand-off a new Claude Code start puts in its environment (secretenv.go). Per start, never
+	// SecretTicket: the hand-off a new Claude Code start puts in its environment (node/secgate/secrets). Per start, never
 	// part of a fingerprint, never kept for a resume.
 	SecretTicket string `json:"-"`
 	// External is a manager-resolved, explicit main-chat pick. Nil preserves older fingerprints.

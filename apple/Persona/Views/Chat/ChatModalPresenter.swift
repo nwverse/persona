@@ -27,9 +27,7 @@ extension ChatView {
         .sheet(isPresented: Binding(get: { style == .assistant && TasksStore.shared.showBoard },
                                     set: { TasksStore.shared.showBoard = $0 }),
                onDismiss: {
-                   let tasks = TasksStore.shared
-                   if let id = tasks.openAfterBoard { tasks.openAfterBoard = nil; tasks.detailTask = id }
-                   if let key = tasks.openAgentAfterBoard { tasks.openAgentAfterBoard = nil; tasks.detailAgent = key }
+                   TaskNavigationRouter.shared.promoteAfterBoardDismissal()
                }) {
             TaskBoardSheet(conversation: key.sessionID, key: key, itemManager: itemManager)
         }
@@ -138,6 +136,8 @@ extension ChatView {
     @inline(never) func applyChatSheetModals(_ base: AnyView) -> AnyView {
         base
         .sheet(item: $link) { t in LinkSheet(target: t, key: key, choosePreview: { openPort($0.link, name: $0.name) }) }
+        .personCardPresentation(personCard, onOpenExternalURL: actions.openLink)
+        .stackSegment()
         .readinessSheets($readinessRoute)
         .onChange(of: showAssistantModel) { _, on in
             if on, assistantPanel?.key != key {

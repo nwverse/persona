@@ -13,6 +13,7 @@
       "machine_id": "x"
     }
   ],
+  "agent_memory_cross_project": true,
   "agent_memory_search": true,
   "agent_notes_dispatch": true,
   "agent_notes_dispatch_bytes": 7,
@@ -195,6 +196,7 @@
   "idle_release_minutes": 7,
   "inbox_post": true,
   "inbox_recheck_minutes": 7,
+  "inbox_reconcile_override": true,
   "inbox_signals": true,
   "inbox_todo_forward": true,
   "inbox_translate_enabled": true,
@@ -307,7 +309,6 @@
   "prompt_worker_slim": true,
   "question_timeout_minutes": 7,
   "readable_work_rows": true,
-  "readonly_mode": "x",
   "recent_task_chats": true,
   "recording_audio_days": 7,
   "recording_days": 7,
@@ -374,6 +375,7 @@
   "session_insights": true,
   "settings_v2": true,
   "side_workspace": true,
+  "extension_conversation": true,
   "sidebar_derived_click_popover": true,
   "sidebar_derived_nav": true,
   "sidebar_keep_place": true,

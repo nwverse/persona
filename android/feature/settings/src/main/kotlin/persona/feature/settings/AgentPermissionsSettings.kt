@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
@@ -31,12 +32,29 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.ModelConfiguration
 import persona.core.contracts.api.ModelConfigurationDraft
 import persona.core.contracts.api.ModelPurpose
+import persona.core.contracts.api.ModelPurposeSave
 import persona.core.contracts.api.ModelRole
 import persona.core.contracts.api.ModelRoleSave
 import persona.core.contracts.api.ModelRoleSaveInput
 import persona.core.contracts.api.ModelRolesView
-import persona.core.contracts.api.ModelPurposeSave
+import persona.core.contracts.api.PermissionAutomationTier
+import persona.core.contracts.api.PermissionCredentialDomain
+import persona.core.contracts.api.PermissionCredentialTier
+import persona.core.contracts.api.PermissionExternalTier
+import persona.core.contracts.api.PermissionMigrationNotice
+import persona.core.contracts.api.PermissionMigrationView
+import persona.core.contracts.api.PermissionPersonalDomain
+import persona.core.contracts.api.PermissionPersonalTier
+import persona.core.contracts.api.PermissionPolicy
+import persona.core.contracts.api.PermissionPolicyProjection
+import persona.core.contracts.api.PermissionPolicyWrite
+import persona.core.contracts.api.PermissionPreset
 import persona.core.contracts.api.PermissionTier
+import persona.core.contracts.api.PermissionWorkspaceTier
+import persona.core.contracts.api.permissionMatchingPreset
+import persona.core.contracts.api.permissionMigrationNotice
+import persona.core.contracts.api.permissionPolicyEscalates
+import persona.core.contracts.api.permissionPresetPolicy
 import persona.core.designsystem.AgentPermissionCopy
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JAction
@@ -46,15 +64,23 @@ import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
 import persona.core.designsystem.JDialog
 import persona.core.designsystem.JGroupItem
+import persona.core.designsystem.JLoading
 import persona.core.designsystem.JNotice
 import persona.core.designsystem.JRadio
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
+import persona.core.designsystem.JSwitchRow
 import persona.core.designsystem.JTag
+import persona.core.designsystem.PermissionPolicyCopy
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.R as DsR
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.designsystem.pagePadding
+import persona.core.designsystem.text
+import persona.core.hub.PermissionPolicyWriteResult
+import persona.core.hub.PermissionPolicyWrites
 
 internal val SUPERVISION_SCOPES = listOf("main_only", "supervised", "all", "off")
 
@@ -67,6 +93,8 @@ internal data class AgentPermissionsUiState(
     val rolesView: ModelRolesView? = null,
     val notice: ResText? = null,
     val noticeError: Boolean = false,
+    /** Set when the last refresh failed; cached values stay visible and the Reload action retries. */
+    val loadError: ResText? = null,
 ) {
     private val modelConfigHasTier: Boolean
         get() = catalogPermissionTier?.wire?.isNotBlank() == true
@@ -145,11 +173,13 @@ internal class AgentPermissionsModel(
 
     suspend fun load() {
         if (!available) return
-        mutable.update { it.copy(loading = true) }
-        var purpose: ModelPurpose? = mutable.value.agentDefaultPurpose
-        var catalogTier: PermissionTier? = mutable.value.catalogPermissionTier
-        var config: AssistantConfig? = mutable.value.config
-        var roles: ModelRolesView? = mutable.value.rolesView
+        mutable.update { it.copy(loading = true, loadError = null) }
+        val cached = mutable.value
+        var purpose: ModelPurpose? = cached.agentDefaultPurpose
+        var catalogTier: PermissionTier? = cached.catalogPermissionTier
+        var config: AssistantConfig? = cached.config
+        var roles: ModelRolesView? = cached.rolesView
+        var failed = false
         try {
             if (models != null) {
                 try {
@@ -159,8 +189,7 @@ internal class AgentPermissionsModel(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
-                    purpose = null
-                    catalogTier = null
+                    failed = true
                 }
             }
             if (assistant != null) {
@@ -169,15 +198,15 @@ internal class AgentPermissionsModel(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
-                    config = null
+                    failed = true
                 }
-                if (config?.supportsPermissionTier != true && catalogTier == null) {
+                if (config?.supportsPermissionTier != true && config?.supportsPermissionPolicy != true && catalogTier == null) {
                     try {
                         roles = assistant.modelRoles()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Throwable) {
-                        roles = null
+                        failed = true
                     }
                 } else {
                     roles = null
@@ -189,6 +218,7 @@ internal class AgentPermissionsModel(
                     catalogPermissionTier = catalogTier,
                     config = config,
                     rolesView = roles,
+                    loadError = if (failed) ResText.of(persona.core.designsystem.R.string.designsystem_perm_refresh_failed) else null,
                 )
             }
         } finally {
@@ -200,6 +230,8 @@ internal class AgentPermissionsModel(
         val api = assistant ?: return
         val currentState = mutable.value
         if (currentState.saving || tier !in currentState.unifiedTiers) return
+        // A manager that projects the canonical 3+1 policy only accepts writes through the policy flow.
+        if (currentState.config?.supportsPermissionPolicy == true) return
         if (currentState.unifiedTierExplicit && tier == currentState.unifiedTier) return
         if (tier == PermissionTier.FullAccess && !confirmFullAccess) return
         val expectedManager = currentState.config?.manager?.takeIf(String::isNotBlank)
@@ -369,9 +401,28 @@ internal fun LazyListScope.agentPermissionsSections(
     onResetRole: (String) -> Unit,
     onPickPersonaDefault: () -> Unit,
     onSelectUnifiedTier: (PermissionTier) -> Unit = {},
+    policyState: PermissionPolicyUiState? = null,
+    policyActions: PermissionPolicyActions = PermissionPolicyActions(),
+    onReloadAgentPermissions: () -> Unit = {},
 ) {
-    if (!state.hasAnySection) return
+    val policySupported = policyState?.supported == true
+    // The manager's own config can already carry the canonical 3+1 policy even when the policy
+    // model's separate config read failed; never fall back to legacy tier writes in that case.
+    val canonicalPolicyPresent = policySupported || (policyState != null && state.config?.supportsPermissionPolicy == true)
+    if (!state.hasAnySection && !canonicalPolicyPresent && state.loadError == null) return
     val enabled = !state.saving
+
+    state.loadError?.let { error ->
+        item("agent-perm-load-error") {
+            JNotice(
+                text = error.text(),
+                status = Status.NeedsYou,
+                actionLabel = stringResource(persona.core.designsystem.R.string.designsystem_perm_reload),
+                onAction = onReloadAgentPermissions,
+                modifier = Modifier.testTag("agent-perm-load-error"),
+            )
+        }
+    }
 
     state.notice?.let { notice ->
         item("agent-perm-notice") {
@@ -381,6 +432,16 @@ internal fun LazyListScope.agentPermissionsSections(
                 modifier = Modifier.testTag("agent-perm-notice"),
             )
         }
+    }
+
+    if (policyState != null && canonicalPolicyPresent) {
+        // Unsupported policy state renders its own load error and Reload action; legacy tier
+        // controls stay hidden so the owner cannot write a legacy tier over a canonical policy.
+        permissionPolicySections(policyState, policyActions)
+        state.supervisionScope?.let { scope ->
+            supervisionScopeSection(scope, enabled, onPickSupervision)
+        }
+        return
     }
 
     val currentTier = state.unifiedTier
@@ -701,6 +762,888 @@ internal fun AgentPermissionActionSheets(
                 ) { onSelectRole(sheet.id, mode) }
             }
             JActionSheet(actions, onDismiss, title = stringResource(R.string.settings_agent_perm_sheet_role_title, sheet.label))
+        }
+    }
+}
+
+internal enum class PermissionPolicyBlock { Workspace, Personal, Credentials, Trigger }
+
+/** What the server has versus what the owner has selected in the unsaved draft. */
+internal enum class PermissionPolicySaveStatus { Saved, Unsaved, NeedsConfirmation }
+
+/**
+ * State of the canonical 3+1 Permissions home. [saved] is the server's projection (or null on an
+ * older hub without one), [draft] is the owner's unsaved edit. The draft is only ever shown as
+ * saved after the server echoes it back; untouched legacy/unmigrated state is never marked modified.
+ */
+internal data class PermissionPolicyUiState(
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val loaded: Boolean = false,
+    val saved: PermissionPolicyProjection? = null,
+    val migration: PermissionMigrationView? = null,
+    val draft: PermissionPolicy? = null,
+    val draftPreset: PermissionPreset? = null,
+    val loadError: ResText? = null,
+    val notice: ResText? = null,
+    val noticeError: Boolean = false,
+    val pendingConfirmation: PermissionPolicyWrite? = null,
+    val manager: String? = null,
+) {
+    /** True when the hub projects the 3+1 policy and the home can render it. */
+    val supported: Boolean get() = saved != null && draft != null
+
+    val savedPolicy: PermissionPolicy? get() = saved?.policy
+    val savedPreset: PermissionPreset? get() = saved?.preset
+
+    /** True only after the owner changed the draft; untouched legacy projections stay clean. */
+    val dirty: Boolean get() = supported && draft != savedPolicy
+
+    val migrationNotice: PermissionMigrationNotice get() = permissionMigrationNotice(migration)
+
+    /** True when the server asks for a one-time confirmation of legacy/unmigrated settings. */
+    val reconciliationPending: Boolean get() = supported && migrationNotice != PermissionMigrationNotice.None
+
+    val status: PermissionPolicySaveStatus
+        get() = when {
+            dirty -> PermissionPolicySaveStatus.Unsaved
+            reconciliationPending -> PermissionPolicySaveStatus.NeedsConfirmation
+            else -> PermissionPolicySaveStatus.Saved
+        }
+
+    /** The preset the draft currently represents: the tapped preset, else the one its axes match. */
+    val selectedPreset: PermissionPreset
+        get() = draftPreset ?: draft?.let(::permissionMatchingPreset) ?: PermissionPreset.Custom
+
+    val saveEnabled: Boolean get() = supported && !saving && (dirty || reconciliationPending)
+    val discardEnabled: Boolean get() = supported && !saving && dirty
+    val confirming: Boolean get() = pendingConfirmation != null
+}
+
+/**
+ * Model behind the 3+1 Permissions home. One write entry: [save], [reconfirmMigration] and
+ * [downgradeToStrictControl] all go through [PermissionPolicyWrites] and adopt the hub's complete
+ * echoed assistant view, then refresh the rest of the store so derived views stay consistent.
+ *
+ * Refresh preserves unsaved work: after the network read returns, dirtiness is rechecked against
+ * the live state, so edits made while Reload is in flight are never overwritten. Discard resets the
+ * draft to the saved policy, so a refresh that returns a newer hub policy adopts it for both saved
+ * and draft. A failed refresh keeps the cached server projection and draft, and exposes
+ * [PermissionPolicyUiState.loadError] with a working Reload action.
+ */
+internal class PermissionPolicyModel(
+    private val assistant: AssistantManagement,
+    private val expectedManager: String? = null,
+) {
+    private val mutable = MutableStateFlow(PermissionPolicyUiState())
+    val state: StateFlow<PermissionPolicyUiState> = mutable.asStateFlow()
+    private var loadCounter = 0L
+
+    suspend fun load() {
+        val request = ++loadCounter
+        mutable.update { it.copy(loading = true) }
+        val config = try {
+            assistant.config()
+        } catch (cancelled: CancellationException) {
+            if (request == loadCounter) mutable.update { it.copy(loading = false) }
+            throw cancelled
+        } catch (_: Throwable) {
+            if (request == loadCounter) {
+                mutable.update { it.copy(loading = false, loadError = ResText.of(DsR.string.designsystem_perm_refresh_failed)) }
+            }
+            return
+        }
+        if (request != loadCounter) return
+        mutable.update { current ->
+            val projection = config.permissionPolicy
+            val migration = config.permissionMigration
+            val manager = config.manager?.takeIf(String::isNotBlank) ?: current.manager
+            if (projection == null) {
+                // N-1 hub without the 3+1 projection: the legacy sections take over again.
+                return@update current.copy(
+                    loading = false,
+                    loaded = true,
+                    saved = null,
+                    migration = null,
+                    draft = null,
+                    draftPreset = null,
+                    loadError = null,
+                    pendingConfirmation = null,
+                    manager = manager,
+                )
+            }
+            // Recheck after the refresh completes instead of trusting only what was captured before
+            // the await: a draft that still holds unsaved changes wins. Discard resets the draft to
+            // the saved policy, so a discarded draft is not preserved and adopts the newer hub
+            // projection; edits made after a discard differ from the saved policy again and win.
+            val keepDraft = current.draft != null && current.draft != current.savedPolicy
+            current.copy(
+                loading = false,
+                loaded = true,
+                saved = projection,
+                migration = migration,
+                draft = if (keepDraft) current.draft else projection.policy,
+                draftPreset = if (keepDraft) current.draftPreset else projection.preset,
+                loadError = null,
+                manager = manager,
+            )
+        }
+    }
+
+    private fun edit(transform: (PermissionPolicy) -> PermissionPolicy) {
+        mutable.update { current ->
+            val draft = current.draft ?: return@update current
+            if (current.saving || !current.supported) return@update current
+            val next = transform(draft)
+            if (next == draft) return@update current
+            current.copy(
+                draft = next,
+                draftPreset = permissionMatchingPreset(next),
+                pendingConfirmation = null,
+                notice = null,
+                noticeError = false,
+            )
+        }
+    }
+
+    fun selectPreset(preset: PermissionPreset) {
+        if (!preset.selectable) return
+        val preview = permissionPresetPolicy(preset) ?: return
+        mutable.update { current ->
+            if (!current.supported || current.saving) return@update current
+            if (current.draft == preview && current.draftPreset == preset) return@update current
+            current.copy(
+                draft = preview,
+                draftPreset = preset,
+                pendingConfirmation = null,
+                notice = null,
+                noticeError = false,
+            )
+        }
+    }
+
+    fun setWorkspaceTier(tier: PermissionWorkspaceTier) = edit { policy ->
+        val workspace = policy.workspace
+        val confirm = if (tier == PermissionWorkspaceTier.FullAccess) workspace.confirmHighRiskChanges else true
+        if (workspace.tier == tier && workspace.confirmHighRiskChanges == confirm) return@edit policy
+        policy.copy(workspace = workspace.copy(tier = tier, confirmHighRiskChanges = confirm))
+    }
+
+    /** High-risk confirmation only applies under Full access; other tiers ignore the change. */
+    fun setConfirmHighRisk(enabled: Boolean) = edit { policy ->
+        if (policy.workspace.tier != PermissionWorkspaceTier.FullAccess) return@edit policy
+        if (policy.workspace.confirmHighRiskChanges == enabled) return@edit policy
+        policy.copy(workspace = policy.workspace.copy(confirmHighRiskChanges = enabled))
+    }
+
+    fun setPersonalTier(domain: PermissionPersonalDomain, tier: PermissionPersonalTier) =
+        edit { domain.withTier(it, tier) }
+
+    fun setCredentialTier(domain: PermissionCredentialDomain, tier: PermissionCredentialTier) =
+        edit { domain.withTier(it, tier) }
+
+    fun setAutomationTier(tier: PermissionAutomationTier) = edit { policy ->
+        if (policy.trigger.automationTier == tier) return@edit policy
+        policy.copy(trigger = policy.trigger.copy(automationTier = tier))
+    }
+
+    fun setExternalTier(tier: PermissionExternalTier) = edit { policy ->
+        if (policy.trigger.externalTier == tier) return@edit policy
+        policy.copy(trigger = policy.trigger.copy(externalTier = tier))
+    }
+
+    fun discard() {
+        mutable.update { current ->
+            val saved = current.saved ?: return@update current
+            if (current.saving || !current.dirty) return@update current
+            current.copy(
+                draft = saved.policy,
+                draftPreset = saved.preset,
+                pendingConfirmation = null,
+                notice = null,
+                noticeError = false,
+            )
+        }
+    }
+
+    /**
+     * Saves the draft (or, for an untouched legacy projection that needs reconciliation, the
+     * unchanged complete document). An escalation opens [PermissionPolicyUiState.pendingConfirmation]
+     * instead of writing; the hub's own confirmation-required refusal is handled the same way.
+     */
+    suspend fun save() {
+        val current = mutable.value
+        if (!current.supported || current.saving) return
+        val draft = current.draft ?: return
+        val saved = current.saved ?: return
+        val write: PermissionPolicyWrite
+        val target: PermissionPolicy
+        if (!current.dirty) {
+            if (!current.reconciliationPending) return
+            write = PermissionPolicyWrite.Document(saved.policy)
+            target = saved.policy
+        } else {
+            val matched = current.draftPreset?.takeIf { it.selectable && permissionPresetPolicy(it) == draft }
+                ?: permissionMatchingPreset(draft).takeIf { it.selectable }
+            val presetPolicy = matched?.let(::permissionPresetPolicy)
+            if (matched != null && presetPolicy != null && presetPolicy == draft) {
+                write = PermissionPolicyWrite.Preset(matched)
+                target = presetPolicy
+            } else {
+                write = PermissionPolicyWrite.Document(draft)
+                target = draft
+            }
+        }
+        if (permissionPolicyEscalates(current = saved.policy, next = target)) {
+            mutable.update { it.copy(pendingConfirmation = write, notice = null, noticeError = false) }
+            return
+        }
+        send(write, confirmed = false)
+    }
+
+    /** One-tap reconciliation of an untouched legacy/unmigrated projection; never escalates. */
+    suspend fun reconfirmMigration() {
+        val current = mutable.value
+        if (!current.supported || current.saving || current.dirty || !current.reconciliationPending) return
+        val saved = current.saved ?: return
+        send(PermissionPolicyWrite.Document(saved.policy), confirmed = false)
+    }
+
+    /** One-tap downgrade to the safest preset (Strict control). */
+    suspend fun downgradeToStrictControl() {
+        val current = mutable.value
+        if (!current.supported || current.saving) return
+        send(PermissionPolicyWrite.Preset(PermissionPreset.StrictControl), confirmed = false)
+    }
+
+    suspend fun confirmEscalation() {
+        val pending = mutable.value.pendingConfirmation ?: return
+        if (mutable.value.saving) return
+        send(pending, confirmed = true)
+    }
+
+    fun cancelEscalation() {
+        mutable.update { if (it.saving) it else it.copy(pendingConfirmation = null) }
+    }
+
+    private suspend fun send(write: PermissionPolicyWrite, confirmed: Boolean) {
+        val current = mutable.value
+        if (!current.supported || current.saving) return
+        mutable.update { it.copy(saving = true, notice = null, noticeError = false) }
+        try {
+            val writes = PermissionPolicyWrites(assistant, expectedManager = current.manager ?: expectedManager)
+            when (val result = writes.save(write, confirmed)) {
+                is PermissionPolicyWriteResult.Saved -> {
+                    adopt(result.config)
+                    // Refresh the rest of the settings store so derived badges and views stay consistent.
+                    load()
+                }
+                is PermissionPolicyWriteResult.ConfirmationRequired -> mutable.update {
+                    if (confirmed) {
+                        it.copy(
+                            saving = false,
+                            pendingConfirmation = null,
+                            notice = ResText.of(DsR.string.designsystem_perm_save_unconfirmed),
+                            noticeError = true,
+                        )
+                    } else {
+                        it.copy(saving = false, pendingConfirmation = result.write)
+                    }
+                }
+                is PermissionPolicyWriteResult.Failed -> mutable.update {
+                    val unconfirmed = result.code == PermissionPolicyWrites.PERMISSION_POLICY_UNCONFIRMED
+                    it.copy(
+                        saving = false,
+                        pendingConfirmation = null,
+                        notice = ResText.of(
+                            if (unconfirmed) DsR.string.designsystem_perm_save_unconfirmed else DsR.string.designsystem_perm_save_failed,
+                        ),
+                        noticeError = true,
+                    )
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            mutable.update { it.copy(saving = false) }
+            throw cancelled
+        } finally {
+            mutable.update { it.copy(saving = false) }
+        }
+    }
+
+    private fun adopt(config: AssistantConfig) {
+        val projection = config.permissionPolicy ?: return
+        mutable.update { current ->
+            current.copy(
+                loaded = true,
+                saved = projection,
+                migration = config.permissionMigration,
+                draft = projection.policy,
+                draftPreset = projection.preset,
+                loadError = null,
+                pendingConfirmation = null,
+                manager = config.manager?.takeIf(String::isNotBlank) ?: current.manager,
+                notice = ResText.of(DsR.string.designsystem_perm_saved_toast),
+                noticeError = false,
+            )
+        }
+    }
+}
+
+/** Callbacks the Permissions home hands to [permissionPolicySections]. */
+internal data class PermissionPolicyActions(
+    val onReload: () -> Unit = {},
+    val onSelectPreset: (PermissionPreset) -> Unit = {},
+    val onSetWorkspaceTier: (PermissionWorkspaceTier) -> Unit = {},
+    val onSetConfirmHighRisk: (Boolean) -> Unit = {},
+    val onSetPersonalTier: (PermissionPersonalDomain, PermissionPersonalTier) -> Unit = { _, _ -> },
+    val onSetCredentialTier: (PermissionCredentialDomain, PermissionCredentialTier) -> Unit = { _, _ -> },
+    val onSetAutomationTier: (PermissionAutomationTier) -> Unit = {},
+    val onSetExternalTier: (PermissionExternalTier) -> Unit = {},
+    val onSave: () -> Unit = {},
+    val onDiscard: () -> Unit = {},
+    val onReconfirm: () -> Unit = {},
+    val onDowngrade: () -> Unit = {},
+    val onOpenSheet: (PermissionPolicySheet) -> Unit = {},
+)
+
+internal sealed interface PermissionPolicySheet {
+    data object AutomationTier : PermissionPolicySheet
+    data object ExternalTier : PermissionPolicySheet
+    data class Personal(val domain: PermissionPersonalDomain) : PermissionPolicySheet
+    data class Credential(val domain: PermissionCredentialDomain) : PermissionPolicySheet
+}
+
+/**
+ * The unified 3+1 Permissions home sections: saved/selected preset status, unsaved banner, legacy
+ * migration banner with one-tap reconfirm/downgrade, the three presets, the four orthogonal blocks
+ * (Workspace & Device, Outward & Personal Domains, Credentials & Sovereignty, Trigger Trust &
+ * Automation), hard boundaries, the five-boolean copy boundary, and what each scope covers.
+ */
+internal fun LazyListScope.permissionPolicySections(
+    state: PermissionPolicyUiState,
+    actions: PermissionPolicyActions,
+) {
+    if (!state.supported) {
+        state.loadError?.let { error ->
+            item("permission-policy-refresh-error") {
+                JNotice(
+                    text = error.text(),
+                    status = Status.NeedsYou,
+                    actionLabel = stringResource(DsR.string.designsystem_perm_reload),
+                    onAction = actions.onReload,
+                    modifier = Modifier.testTag("permission-policy-refresh-error"),
+                )
+            }
+        }
+        if (state.loading && !state.loaded) {
+            item("permission-policy-loading") { JLoading(text = stringResource(DsR.string.designsystem_perm_loading)) }
+        }
+        return
+    }
+    val draft = state.draft ?: return
+    val savedPreset = state.savedPreset ?: PermissionPreset.Custom
+    val enabled = !state.saving
+
+    state.loadError?.let { error ->
+        item("permission-policy-refresh-error") {
+            JNotice(
+                text = error.text(),
+                status = Status.NeedsYou,
+                actionLabel = stringResource(DsR.string.designsystem_perm_reload),
+                onAction = actions.onReload,
+                modifier = Modifier.testTag("permission-policy-refresh-error"),
+            )
+        }
+    }
+    state.notice?.let { notice ->
+        item("permission-policy-notice") {
+            JNotice(
+                text = notice.text(),
+                status = if (state.noticeError) Status.NeedsYou else Status.Unknown,
+                modifier = Modifier.testTag("permission-policy-notice"),
+            )
+        }
+    }
+
+    // Saved server state versus the unsaved draft: the saved preset is always named explicitly.
+    item("permission-policy-status") {
+        val statusLabel = when (state.status) {
+            PermissionPolicySaveStatus.Saved -> stringResource(DsR.string.designsystem_perm_status_saved)
+            PermissionPolicySaveStatus.Unsaved -> stringResource(DsR.string.designsystem_perm_status_unsaved)
+            PermissionPolicySaveStatus.NeedsConfirmation -> stringResource(DsR.string.designsystem_perm_status_needs_confirmation)
+        }
+        val headline = if (state.dirty) {
+            stringResource(DsR.string.designsystem_perm_selected_preset, PermissionPolicyCopy.presetTitle(state.selectedPreset))
+        } else {
+            stringResource(DsR.string.designsystem_perm_saved_preset, PermissionPolicyCopy.presetTitle(savedPreset))
+        }
+        val subtitle = if (state.dirty) {
+            stringResource(DsR.string.designsystem_perm_saved_preset, PermissionPolicyCopy.presetTitle(savedPreset))
+        } else {
+            stringResource(DsR.string.designsystem_perm_home_intro)
+        }
+        JGroupItem(GroupPosition.Single, Modifier.testTag("permission-policy-status")) {
+            JRow(
+                title = headline,
+                subtitle = subtitle,
+                subtitleLines = Int.MAX_VALUE,
+                titleLines = 2,
+                chevron = false,
+                trailing = {
+                    JTag(
+                        statusLabel,
+                        status = if (state.status == PermissionPolicySaveStatus.Saved) Status.Unknown else Status.NeedsYou,
+                        modifier = Modifier.testTag("permission-policy-status-tag"),
+                    )
+                },
+            )
+        }
+    }
+
+    if (state.dirty) {
+        item("permission-policy-unsaved-banner") {
+            Spacer(Modifier.height(Tokens.Space.s))
+            JNotice(
+                text = stringResource(DsR.string.designsystem_perm_unsaved_banner),
+                status = Status.NeedsYou,
+                modifier = Modifier.testTag("permission-policy-unsaved-banner"),
+            )
+        }
+    }
+
+    if (state.reconciliationPending) {
+        item("permission-policy-migration") {
+            Spacer(Modifier.height(Tokens.Space.s))
+            JNotice(
+                title = PermissionPolicyCopy.migrationTitle(state.migrationNotice),
+                text = PermissionPolicyCopy.migrationMessage(state.migrationNotice),
+                status = Status.NeedsYou,
+                modifier = Modifier.testTag("permission-policy-migration"),
+            )
+        }
+        item("permission-policy-migration-actions") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = Tokens.Space.s),
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            ) {
+                JButton(
+                    text = stringResource(DsR.string.designsystem_perm_migration_reconfirm),
+                    onClick = actions.onReconfirm,
+                    kind = JButtonKind.Primary,
+                    size = JButtonSize.Medium,
+                    enabled = enabled && !state.dirty,
+                    modifier = Modifier.testTag("permission-policy-reconfirm"),
+                )
+                JButton(
+                    text = stringResource(DsR.string.designsystem_perm_migration_downgrade),
+                    onClick = actions.onDowngrade,
+                    kind = JButtonKind.Secondary,
+                    size = JButtonSize.Medium,
+                    enabled = enabled,
+                    modifier = Modifier.testTag("permission-policy-downgrade"),
+                )
+            }
+        }
+    }
+
+    // Presets
+    item("permission-policy-presets-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_presets_title)) }
+    item("permission-policy-presets-hint") { SettingsCaption(stringResource(DsR.string.designsystem_perm_presets_hint)) }
+    val presets = PermissionPreset.SELECTABLE
+    presets.forEachIndexed { index, preset ->
+        item("permission-policy-preset-${preset.wire}") {
+            val selected = state.selectedPreset == preset
+            val isSaved = savedPreset == preset
+            val isUnsaved = state.dirty && selected && !isSaved
+            JGroupItem(
+                GroupPosition.of(index, presets.size),
+                Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+            ) {
+                JRow(
+                    title = PermissionPolicyCopy.presetTitle(preset),
+                    subtitle = PermissionPolicyCopy.presetDetail(preset),
+                    subtitleLines = Int.MAX_VALUE,
+                    titleLines = 2,
+                    leading = { JRadio(selected = selected, onClick = null, enabled = enabled) },
+                    chevron = false,
+                    selected = selected,
+                    enabled = enabled,
+                    role = Role.RadioButton,
+                    titleAccessory = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                            // The server defines Developer velocity as RecommendedPreset; keep the
+                            // recommendation visible alongside the saved/unsaved state tags.
+                            if (preset == PermissionPreset.DeveloperVelocity) {
+                                JTag(stringResource(DsR.string.designsystem_perm_preset_recommended), status = Status.Unknown)
+                            }
+                            if (isSaved) JTag(stringResource(DsR.string.designsystem_perm_saved), status = Status.Unknown)
+                            if (isUnsaved) JTag(stringResource(DsR.string.designsystem_perm_unsaved), status = Status.NeedsYou)
+                        }
+                    },
+                    modifier = Modifier.testTag("permission-policy-preset-${preset.wire}"),
+                    onClick = if (enabled) ({ actions.onSelectPreset(preset) }) else null,
+                )
+            }
+        }
+    }
+    item("permission-policy-save-actions") {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = Tokens.Space.m),
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+        ) {
+            JButton(
+                text = stringResource(DsR.string.designsystem_perm_save_changes),
+                onClick = actions.onSave,
+                kind = JButtonKind.Primary,
+                size = JButtonSize.Medium,
+                enabled = state.saveEnabled,
+                loading = state.saving,
+                loadingText = stringResource(DsR.string.designsystem_perm_saving),
+                modifier = Modifier.testTag("permission-policy-save"),
+            )
+            JButton(
+                text = stringResource(DsR.string.designsystem_perm_discard_changes),
+                onClick = actions.onDiscard,
+                kind = JButtonKind.Quiet,
+                size = JButtonSize.Medium,
+                enabled = state.discardEnabled,
+                modifier = Modifier.testTag("permission-policy-discard"),
+            )
+        }
+    }
+
+    // Block 1: Workspace & Device
+    item("permission-policy-workspace-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_workspace_title)) }
+    item("permission-policy-workspace-hint") { SettingsCaption(stringResource(DsR.string.designsystem_perm_workspace_hint)) }
+    val workspaceTiers = PermissionWorkspaceTier.ALL
+    workspaceTiers.forEachIndexed { index, tier ->
+        item("permission-policy-workspace-${tier.wire}") {
+            val selected = draft.workspace.tier == tier
+            JGroupItem(
+                GroupPosition.of(index, workspaceTiers.size),
+                Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+            ) {
+                JRow(
+                    title = PermissionPolicyCopy.workspaceTierTitle(tier),
+                    subtitle = PermissionPolicyCopy.workspaceTierDetail(tier),
+                    subtitleLines = Int.MAX_VALUE,
+                    titleLines = 2,
+                    leading = { JRadio(selected = selected, onClick = null, enabled = enabled) },
+                    chevron = false,
+                    selected = selected,
+                    enabled = enabled,
+                    role = Role.RadioButton,
+                    modifier = Modifier.testTag("permission-policy-workspace-${tier.wire}"),
+                    onClick = if (enabled) ({ actions.onSetWorkspaceTier(tier) }) else null,
+                )
+            }
+        }
+    }
+    item("permission-policy-confirm-high-risk") {
+        val fullAccess = draft.workspace.tier == PermissionWorkspaceTier.FullAccess
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+            JSwitchRow(
+                title = stringResource(DsR.string.designsystem_perm_confirm_high_risk),
+                checked = draft.workspace.confirmHighRiskChanges,
+                onCheckedChange = { actions.onSetConfirmHighRisk(it) },
+                subtitle = if (fullAccess) {
+                    stringResource(DsR.string.designsystem_perm_confirm_high_risk_hint)
+                } else {
+                    stringResource(DsR.string.designsystem_perm_confirm_high_risk_full_access_only)
+                },
+                subtitleLines = Int.MAX_VALUE,
+                titleLines = 2,
+                enabled = enabled && fullAccess,
+                modifier = Modifier.testTag("permission-policy-confirm-high-risk"),
+            )
+        }
+    }
+
+    // Block 2: Outward & Personal Domains
+    item("permission-policy-personal-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_personal_title)) }
+    item("permission-policy-personal-hint") { SettingsCaption(stringResource(DsR.string.designsystem_perm_personal_hint)) }
+    val personalDomains = PermissionPersonalDomain.ALL
+    personalDomains.forEachIndexed { index, domain ->
+        item("permission-policy-personal-${domain.wire}") {
+            val resources = LocalResources.current
+            val domainPolicy = domain.policyIn(draft)
+            val scopeSummary = if (domainPolicy.tier == PermissionPersonalTier.AutoWithinScope) {
+                PermissionPolicyCopy.personalScopeSummary(domain, domainPolicy.scope, resources)
+            } else {
+                null
+            }
+            val subtitle = listOfNotNull(
+                resources.getString(PermissionPolicyCopy.personalDomainHintRes(domain)),
+                scopeSummary,
+            ).joinToString("\n")
+            JGroupItem(
+                GroupPosition.of(index, personalDomains.size),
+                Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+            ) {
+                JRow(
+                    title = resources.getString(PermissionPolicyCopy.personalDomainTitleRes(domain)),
+                    value = PermissionPolicyCopy.personalTierTitle(domainPolicy.tier),
+                    subtitle = subtitle,
+                    subtitleLines = Int.MAX_VALUE,
+                    titleLines = 2,
+                    enabled = enabled,
+                    modifier = Modifier.testTag("permission-policy-personal-${domain.wire}"),
+                    onClick = if (enabled) ({ actions.onOpenSheet(PermissionPolicySheet.Personal(domain)) }) else null,
+                )
+            }
+        }
+    }
+
+    // Block 3: Credentials & Sovereignty
+    item("permission-policy-credentials-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_credentials_title)) }
+    item("permission-policy-credentials-hint") { SettingsCaption(stringResource(DsR.string.designsystem_perm_credentials_hint)) }
+    val credentialDomains = PermissionCredentialDomain.ALL
+    credentialDomains.forEachIndexed { index, domain ->
+        item("permission-policy-credential-${domain.wire}") {
+            val resources = LocalResources.current
+            val domainPolicy = domain.policyIn(draft)
+            val vaultSummary = if (domainPolicy.tier == PermissionCredentialTier.ManagedVaultAutoFill) {
+                PermissionPolicyCopy.vaultTargetsSummary(domainPolicy.allowedVaultTargets, resources)
+            } else {
+                null
+            }
+            val subtitle = listOfNotNull(
+                resources.getString(PermissionPolicyCopy.credentialDomainHintRes(domain)),
+                vaultSummary,
+            ).joinToString("\n")
+            JGroupItem(
+                GroupPosition.of(index, credentialDomains.size),
+                Modifier.padding(top = if (index == 0) Tokens.Space.s else Tokens.Space.flush),
+            ) {
+                JRow(
+                    title = resources.getString(PermissionPolicyCopy.credentialDomainTitleRes(domain)),
+                    value = PermissionPolicyCopy.credentialTierTitle(domainPolicy.tier),
+                    subtitle = subtitle,
+                    subtitleLines = Int.MAX_VALUE,
+                    titleLines = 2,
+                    enabled = enabled,
+                    modifier = Modifier.testTag("permission-policy-credential-${domain.wire}"),
+                    onClick = if (enabled) ({ actions.onOpenSheet(PermissionPolicySheet.Credential(domain)) }) else null,
+                )
+            }
+        }
+    }
+
+    // Block 4: Trigger Trust & Automation
+    item("permission-policy-trigger-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_trigger_title)) }
+    item("permission-policy-trigger-hint") { SettingsCaption(stringResource(DsR.string.designsystem_perm_trigger_hint)) }
+    item("permission-policy-owner-direct") {
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+            JRow(
+                title = stringResource(DsR.string.designsystem_perm_trigger_owner_direct),
+                subtitle = stringResource(DsR.string.designsystem_perm_trigger_owner_direct_desc),
+                subtitleLines = Int.MAX_VALUE,
+                titleLines = 2,
+                chevron = false,
+                modifier = Modifier.testTag("permission-policy-owner-direct"),
+            )
+        }
+    }
+    item("permission-policy-automation-tier") {
+        val resources = LocalResources.current
+        val trigger = draft.trigger
+        val subtitle = listOf(
+            resources.getString(PermissionPolicyCopy.automationTierDetailRes(trigger.automationTier)),
+            resources.getString(DsR.string.designsystem_perm_trigger_automation_rules_hint),
+            PermissionPolicyCopy.automationRulesSummary(trigger.automationRules, resources),
+        ).joinToString("\n")
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+            JRow(
+                title = resources.getString(DsR.string.designsystem_perm_trigger_automation_rules),
+                value = PermissionPolicyCopy.automationTierTitle(trigger.automationTier, resources),
+                subtitle = subtitle,
+                subtitleLines = Int.MAX_VALUE,
+                titleLines = 2,
+                enabled = enabled,
+                modifier = Modifier.testTag("permission-policy-automation-tier"),
+                onClick = if (enabled) ({ actions.onOpenSheet(PermissionPolicySheet.AutomationTier) }) else null,
+            )
+        }
+    }
+    item("permission-policy-external-tier") {
+        val resources = LocalResources.current
+        val trigger = draft.trigger
+        val subtitle = listOf(
+            resources.getString(PermissionPolicyCopy.externalTierDetailRes(trigger.externalTier)),
+            resources.getString(DsR.string.designsystem_perm_trigger_external_input_hint),
+            PermissionPolicyCopy.externalAllowedActionsSummary(trigger.externalAllowedActions, resources),
+        ).joinToString("\n")
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+            JRow(
+                title = resources.getString(DsR.string.designsystem_perm_trigger_external_input),
+                value = PermissionPolicyCopy.externalTierTitle(trigger.externalTier, resources),
+                subtitle = subtitle,
+                subtitleLines = Int.MAX_VALUE,
+                titleLines = 2,
+                enabled = enabled,
+                modifier = Modifier.testTag("permission-policy-external-tier"),
+                onClick = if (enabled) ({ actions.onOpenSheet(PermissionPolicySheet.ExternalTier) }) else null,
+            )
+        }
+    }
+
+    // Hard boundaries
+    item("permission-policy-hard-boundaries-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_boundaries_title)) }
+    item("permission-policy-hard-boundaries") {
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s).testTag("permission-policy-hard-boundaries")) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = pagePadding, vertical = Tokens.Space.m),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            ) {
+                PermissionPolicyCopy.hardBoundaryResources.forEach { res ->
+                    Text(stringResource(res), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+                }
+            }
+        }
+    }
+    item("permission-policy-copy-boundary") {
+        SettingsCaption(
+            stringResource(PermissionPolicyCopy.copyBoundaryResource),
+            Modifier.padding(horizontal = pagePadding, vertical = Tokens.Space.s).testTag("permission-policy-copy-boundary"),
+        )
+    }
+
+    // What each scope covers
+    item("permission-policy-scopes-header") { JSectionHeader(stringResource(DsR.string.designsystem_perm_scopes_title)) }
+    item("permission-policy-scopes") {
+        JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s).testTag("permission-policy-scopes")) {
+            Column(Modifier.fillMaxWidth()) {
+                PermissionPolicyCopy.scopeNoteResources.forEachIndexed { index, (titleRes, detailRes) ->
+                    JRow(
+                        title = stringResource(titleRes),
+                        subtitle = stringResource(detailRes),
+                        subtitleLines = Int.MAX_VALUE,
+                        titleLines = 2,
+                        chevron = false,
+                        modifier = Modifier.testTag("permission-policy-scope-$index"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Option sheets for the four-tier personal/credential domains and the two trigger tiers. */
+@Composable
+internal fun PermissionPolicyActionSheets(
+    sheet: PermissionPolicySheet?,
+    state: PermissionPolicyUiState,
+    onDismiss: () -> Unit,
+    onSelectPersonalTier: (PermissionPersonalDomain, PermissionPersonalTier) -> Unit,
+    onSelectCredentialTier: (PermissionCredentialDomain, PermissionCredentialTier) -> Unit,
+    onSelectAutomationTier: (PermissionAutomationTier) -> Unit,
+    onSelectExternalTier: (PermissionExternalTier) -> Unit,
+) {
+    val draft = state.draft
+    when (sheet) {
+        null -> Unit
+        is PermissionPolicySheet.Personal -> {
+            if (draft == null) return
+            val current = sheet.domain.policyIn(draft).tier
+            val actions = PermissionPersonalTier.ALL.map { tier ->
+                JAction(
+                    PermissionPolicyCopy.personalTierTitle(tier),
+                    subtitle = PermissionPolicyCopy.personalTierDetail(tier),
+                    checked = current == tier,
+                ) { onSelectPersonalTier(sheet.domain, tier) }
+            }
+            JActionSheet(
+                actions,
+                onDismiss,
+                title = stringResource(PermissionPolicyCopy.personalDomainTitleRes(sheet.domain)),
+                multilineActions = true,
+            )
+        }
+        is PermissionPolicySheet.Credential -> {
+            if (draft == null) return
+            val current = sheet.domain.policyIn(draft).tier
+            val actions = PermissionCredentialTier.ALL.map { tier ->
+                JAction(
+                    PermissionPolicyCopy.credentialTierTitle(tier),
+                    subtitle = PermissionPolicyCopy.credentialTierDetail(tier),
+                    checked = current == tier,
+                ) { onSelectCredentialTier(sheet.domain, tier) }
+            }
+            JActionSheet(
+                actions,
+                onDismiss,
+                title = stringResource(PermissionPolicyCopy.credentialDomainTitleRes(sheet.domain)),
+                multilineActions = true,
+            )
+        }
+        PermissionPolicySheet.AutomationTier -> {
+            if (draft == null) return
+            val current = draft.trigger.automationTier
+            val actions = PermissionAutomationTier.ALL.map { tier ->
+                JAction(
+                    PermissionPolicyCopy.automationTierTitle(tier),
+                    subtitle = PermissionPolicyCopy.automationTierDetail(tier),
+                    checked = current == tier,
+                ) { onSelectAutomationTier(tier) }
+            }
+            JActionSheet(
+                actions,
+                onDismiss,
+                title = stringResource(DsR.string.designsystem_perm_trigger_automation_rules),
+                multilineActions = true,
+            )
+        }
+        PermissionPolicySheet.ExternalTier -> {
+            if (draft == null) return
+            val current = draft.trigger.externalTier
+            val actions = PermissionExternalTier.ALL.map { tier ->
+                JAction(
+                    PermissionPolicyCopy.externalTierTitle(tier),
+                    subtitle = PermissionPolicyCopy.externalTierDetail(tier),
+                    checked = current == tier,
+                ) { onSelectExternalTier(tier) }
+            }
+            JActionSheet(
+                actions,
+                onDismiss,
+                title = stringResource(DsR.string.designsystem_perm_trigger_external_input),
+                multilineActions = true,
+            )
+        }
+    }
+}
+
+/** Second-step owner confirmation shown before a write that widens authority is sent. */
+@Composable
+internal fun PermissionPolicyConfirmDialog(
+    state: PermissionPolicyUiState,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!state.confirming) return
+    JDialog(
+        onDismiss = onDismiss,
+        title = stringResource(DsR.string.designsystem_perm_confirm_title),
+        text = stringResource(DsR.string.designsystem_perm_confirm_intro),
+        confirm = stringResource(DsR.string.designsystem_perm_confirm_allow_action) to onConfirm,
+        confirmEnabled = !state.saving,
+        confirmLoading = state.saving,
+        dismissEnabled = !state.saving,
+    ) {
+        Column(
+            modifier = Modifier.testTag("permission-policy-confirm-dialog"),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            Text(
+                stringResource(DsR.string.designsystem_perm_confirm_boundary_secrets),
+                style = PersonaTheme.type.caption,
+                color = PersonaTheme.palette.ink2,
+            )
+            Text(
+                stringResource(DsR.string.designsystem_perm_confirm_boundary_copy),
+                style = PersonaTheme.type.caption,
+                color = PersonaTheme.palette.ink2,
+            )
         }
     }
 }

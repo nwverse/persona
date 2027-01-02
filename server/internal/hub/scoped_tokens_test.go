@@ -27,8 +27,7 @@ func TestScopedDeviceToken(t *testing.T) {
 		{SessionID: "health", Space: "health"},
 	}
 	machine.hub = h
-	h.machines = append(h.machines, machine)
-	h.byID[machine.cfg.ID] = machine
+	h.reg().AddRosterMachine(machine.cfg.ID, machine)
 	mux := h.routes()
 	master := h.cfg.Token
 

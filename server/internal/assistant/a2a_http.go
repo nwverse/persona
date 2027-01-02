@@ -31,12 +31,12 @@ type a2aPart struct {
 }
 
 type a2aMessage struct {
-	ID        string       `json:"messageId"`
-	ContextID string       `json:"contextId,omitempty"`
-	TaskID    string       `json:"taskId,omitempty"`
-	Role      string       `json:"role"`
-	Parts     []a2aPart    `json:"parts"`
-	Metadata  *a2aSendMeta `json:"metadata,omitempty"`
+	ID        string           `json:"messageId"`
+	ContextID string           `json:"contextId,omitempty"`
+	TaskID    string           `json:"taskId,omitempty"`
+	Role      string           `json:"role"`
+	Parts     []a2aPart        `json:"parts"`
+	Metadata  *a2ahop.SendMeta `json:"metadata,omitempty"`
 }
 
 type a2aStatus struct {
@@ -61,11 +61,10 @@ type a2aWireTask struct {
 }
 
 // a2aTaskWire projects a task to the A2A wire shape. It is a package function
-// rather than a method because a2aTask is now an alias of the non-local
-// a2ahop.Task type, on which root cannot declare methods.
-func a2aTaskWire(t *a2aTask, history *int, artifacts bool) a2aWireTask {
+// rather than a method because the root cannot declare one on a2ahop.Task.
+func a2aTaskWire(t *a2ahop.Task, history *int, artifacts bool) a2aWireTask {
 	meta := map[string]any{"personaRevision": t.Revision, "personaTargetDisconnected": t.Disconnected}
-	if t.State == a2aQueued {
+	if t.State == relaypriority.A2AQueued {
 		meta["personaQueued"] = true
 	}
 	if t.Priority != "" {
@@ -99,7 +98,7 @@ func a2aTaskWire(t *a2aTask, history *int, artifacts bool) a2aWireTask {
 		if e.State != "" {
 			out.Status = a2aStatus{State: relaypriority.A2AWireState(e.State), Timestamp: e.At, Message: m}
 		}
-		if e.State == a2aComplete && artifacts && m != nil {
+		if e.State == a2ahop.Complete && artifacts && m != nil {
 			out.Artifacts = append(out.Artifacts, a2aArtifact{ID: e.ID, Name: "Result", Parts: m.Parts})
 		}
 	}
@@ -116,14 +115,14 @@ func a2aHTTPAllowed(r *http.Request) bool {
 }
 
 func (s *Service) a2aCard(w http.ResponseWriter, r *http.Request) {
-	cfg := s.a2aConfig(r.Context())
+	cfg := s.a2aHop.A2AConfig(r.Context())
 	base := a2aBase(cfg)
-	ref := a2aRef{r.PathValue("mid"), r.PathValue("sid")}
+	ref := a2ahop.Ref{r.PathValue("mid"), r.PathValue("sid")}
 	if base == nil || !a2aHTTPAllowed(r) {
 		http.NotFound(w, r)
 		return
 	}
-	sess, err := s.a2aSession(r.Context(), cfg, ref)
+	sess, err := s.a2aHop.A2ASession(r.Context(), cfg, ref)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -190,7 +189,7 @@ var (
 // a2aRPCErrors binds the root session sentinels (declared beside the A2A task
 // machinery in a2a.go) to the protocol error table.
 func a2aRPCErrors() relaypriority.RPCErrors {
-	return relaypriority.NewRPCErrors(errA2ANotFound, errA2AUnavailable, errA2ACancel, errA2AInvalid, errA2ADuplicate, errA2AConflict)
+	return relaypriority.NewRPCErrors(a2ahop.ErrA2ANotFound, a2ahop.ErrA2AUnavailable, a2ahop.ErrA2ACancel, a2ahop.ErrA2AInvalid, a2ahop.ErrA2ADuplicate, a2ahop.ErrA2AConflict)
 }
 
 func a2aRPCFailure(err error) *a2aRPCError {
@@ -205,14 +204,14 @@ func a2aJSON(w http.ResponseWriter, value any) {
 
 func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	cfg := s.a2aConfig(ctx)
-	to := a2aRef{r.PathValue("mid"), r.PathValue("sid")}
+	cfg := s.a2aHop.A2AConfig(ctx)
+	to := a2ahop.Ref{r.PathValue("mid"), r.PathValue("sid")}
 	device := r.Header.Get(extwire.HeaderDevice)
 	if !a2aHTTPAllowed(r) || device == "" {
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
-	if a2aBase(cfg) == nil || !s.a2aMachineAllowed(ctx, cfg, to.Machine) {
+	if a2aBase(cfg) == nil || !s.a2aHop.A2AMachineAllowed(ctx, cfg, to.Machine) {
 		http.NotFound(w, r)
 		return
 	}
@@ -234,7 +233,7 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.ID = req.ID
-	if req.Method != "GetTask" && req.Method != "SubscribeToTask" && !s.a2aAllowed(ctx, cfg, to) {
+	if req.Method != "GetTask" && req.Method != "SubscribeToTask" && !s.a2aHop.A2AAllowed(ctx, cfg, to) {
 		http.NotFound(w, r)
 		return
 	}
@@ -248,12 +247,12 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 		fail(relaypriority.CodeInvalidParams, "Invalid parameters")
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		fail(relaypriority.CodeInternal, "Task storage is unavailable")
 		return
 	}
-	c := a2aCaller{Owner: "device:" + device}
+	c := a2ahop.Caller{Owner: "device:" + device}
 	switch req.Method {
 	case "SendMessage", "SendStreamingMessage":
 		t, err := s.a2aSendRPC(ctx, st, cfg, c, to, p)
@@ -277,7 +276,7 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err != nil:
 		case req.Method == "CancelTask":
-			t, err = s.a2aMutate(ctx, st, cfg, c, t.ID, a2aCancel)
+			t, err = s.a2aHop.A2AMutate(ctx, st, cfg, c, t.ID, a2ahop.Cancel)
 		case req.Method == "SubscribeToTask":
 			if relaypriority.A2ATerminal(t.State) {
 				err = errA2AUnsupported
@@ -307,18 +306,18 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 	a2aJSON(w, resp)
 }
 
-func (s *Service) a2aHTTPTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id string) (*a2aTask, error) {
+func (s *Service) a2aHTTPTask(ctx context.Context, st a2ahop.Store, cfg assistantwire.A2AConfig, c a2ahop.Caller, to a2ahop.Ref, id string) (*a2ahop.Task, error) {
 	if !relaypriority.ValidA2AID(id) {
-		return nil, errA2AInvalid
+		return nil, a2ahop.ErrA2AInvalid
 	}
-	t, err := s.a2aGet(ctx, st, cfg, c, id)
+	t, err := s.a2aHop.A2AGet(ctx, st, cfg, c, id)
 	if err == nil && t.Target() != to {
-		return nil, errA2ANotFound
+		return nil, a2ahop.ErrA2ANotFound
 	}
 	return t, err
 }
 
-func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, p a2aRPCParams) (*a2aTask, error) {
+func (s *Service) a2aSendRPC(ctx context.Context, st a2ahop.Store, cfg assistantwire.A2AConfig, c a2ahop.Caller, to a2ahop.Ref, p a2aRPCParams) (*a2ahop.Task, error) {
 	if len(p.Configuration.Push) > 0 && string(p.Configuration.Push) != "null" {
 		return nil, errA2APush
 	}
@@ -327,7 +326,7 @@ func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire
 	}
 	m := p.Message
 	if m.Role != "ROLE_USER" || !relaypriority.ValidA2AID(m.ID) || len(m.Parts) == 0 || len(m.Parts) > 32 {
-		return nil, errA2AInvalid
+		return nil, a2ahop.ErrA2AInvalid
 	}
 	var parts []string
 	for _, part := range m.Parts {
@@ -338,20 +337,20 @@ func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire
 	}
 	text := strings.Join(parts, "\n\n")
 	if m.TaskID == "" {
-		var opts a2aSendOpts
+		var opts a2ahop.SendOpts
 		if m.Metadata != nil {
-			opts = a2aSendOpts{Priority: m.Metadata.Priority, OwnerAuthorized: m.Metadata.OwnerAuthorized, Interrupt: m.Metadata.Interrupt}
+			opts = a2ahop.SendOpts{Priority: m.Metadata.Priority, OwnerAuthorized: m.Metadata.OwnerAuthorized, Interrupt: m.Metadata.Interrupt}
 		}
-		return s.a2aStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil, opts)
+		return s.a2aHop.A2AStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil, opts)
 	}
-	return s.a2aContinueTask(ctx, st, cfg, c, m.TaskID, m.ID, text, a2ahop.ContinueOpts{
+	return s.a2aHop.A2AContinueTask(ctx, st, cfg, c, m.TaskID, m.ID, text, a2ahop.ContinueOpts{
 		ExpectedTarget:  &to,
 		ExpectedContext: m.ContextID,
 	})
 }
 
-func (s *Service) a2aListRPC(ctx context.Context, st a2aStore, c a2aCaller, to a2aRef, p a2aRPCParams) (any, error) {
-	limit, state, err := relaypriority.ParseA2AListParams(p.PageSize, p.PageToken, p.Status, errA2AInvalid)
+func (s *Service) a2aListRPC(ctx context.Context, st a2ahop.Store, c a2ahop.Caller, to a2ahop.Ref, p a2aRPCParams) (any, error) {
+	limit, state, err := relaypriority.ParseA2AListParams(p.PageSize, p.PageToken, p.Status, a2ahop.ErrA2AInvalid)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +365,7 @@ func (s *Service) a2aListRPC(ctx context.Context, st a2aStore, c a2aCaller, to a
 			next = rows[i-1].ID
 			break
 		}
-		t, err := decodeA2A(&row, nil)
+		t, err := a2ahop.DecodeA2A(&row, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -381,7 +380,7 @@ func a2aSettled(state string) bool {
 	return relaypriority.Settled(state)
 }
 
-func (s *Service) a2aWait(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, t *a2aTask) (*a2aTask, error) {
+func (s *Service) a2aWait(ctx context.Context, st a2ahop.Store, cfg assistantwire.A2AConfig, c a2ahop.Caller, t *a2ahop.Task) (*a2ahop.Task, error) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for !a2aSettled(t.State) {
@@ -390,7 +389,7 @@ func (s *Service) a2aWait(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			return nil, ctx.Err()
 		case <-tick.C:
 			var err error
-			t, err = s.a2aGet(ctx, st, cfg, c, t.ID)
+			t, err = s.a2aHop.A2AGet(ctx, st, cfg, c, t.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -399,7 +398,7 @@ func (s *Service) a2aWait(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	return t, nil
 }
 
-func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, t *a2aTask, resp a2aRPCResponse, history *int) {
+func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2ahop.Store, cfg assistantwire.A2AConfig, c a2ahop.Caller, t *a2ahop.Task, resp a2aRPCResponse, history *int) {
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -427,7 +426,7 @@ func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2aStore,
 			return
 		case <-tick.C:
 			var err error
-			t, err = s.a2aGet(ctx, st, cfg, c, t.ID)
+			t, err = s.a2aHop.A2AGet(ctx, st, cfg, c, t.ID)
 			if err != nil {
 				return
 			}
@@ -441,7 +440,7 @@ func (s *Service) a2aStream(w http.ResponseWriter, r *http.Request, st a2aStore,
 			prefix := *t
 			prefix.Events = t.Events[:i+1]
 			wire := a2aTaskWire(&prefix, history, true)
-			if event.State == a2aComplete && len(wire.Artifacts) != 0 &&
+			if event.State == a2ahop.Complete && len(wire.Artifacts) != 0 &&
 				!write(map[string]any{"artifactUpdate": map[string]any{"taskId": t.ID, "contextId": t.Context, "artifact": wire.Artifacts[0], "lastChunk": true}}) {
 				return
 			}

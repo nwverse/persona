@@ -70,7 +70,7 @@ func (h *host) went() []string {
 
 func admit(t *testing.T, b *Book, id, thread string) *Admission {
 	t.Helper()
-	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "")
+	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "", 0)
 	if err != nil || a == nil {
 		t.Fatalf("admit %s: %v, %v", id, a, err)
 	}
@@ -79,7 +79,7 @@ func admit(t *testing.T, b *Book, id, thread string) *Admission {
 
 func admitMessage(t *testing.T, b *Book, m channel.Message) *Admission {
 	t.Helper()
-	a, err := b.Admit(t.Context(), im, m, "")
+	a, err := b.Admit(t.Context(), im, m, "", 0)
 	if err != nil || a == nil {
 		t.Fatalf("admit %s: %v, %v", m.ID, a, err)
 	}
@@ -428,7 +428,7 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 		t.Helper()
 		b.Report() // reads the state
 		if err := b.SendPieces(t.Context(), work, call, im, channel.SendParams{Ref: ref, Text: "On it.", Kind: channel.OutAnswer, ReplyTo: ref},
-			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob) { return text, nil }, nil, nil); err != nil {
+			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob, []channel.Blob) { return text, nil, nil }, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -457,5 +457,34 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 	b.SettleWork(t.Context(), work, call)
 	if len(settled) != 1 {
 		t.Fatalf("an unbound channel was still told: %v", settled)
+	}
+}
+
+func TestReceiptDeadlineRetriesAreThrottledAndBounded(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	b := New(&host{ctx: t.Context(), store: &platformtest.ChannelStore{}}, func() time.Time { return now })
+	r := &channel.Run{ID: im + "_r1", Channel: im, MachineID: "box", SessionID: "s1", MsgIDs: []string{"m1"}, Started: now.Add(-channel.RunMost - time.Second), ReceiptPending: true}
+	b.st.Runs = []*channel.Run{r}
+	turn := b.turnOf(r)
+	if !turn.Watch() {
+		t.Fatal("expected watch")
+	}
+	if !turn.ReceiptDue(true, now) {
+		t.Fatal("first deadline look must run immediately")
+	}
+	if !turn.RetryReceiptDeadline(2) {
+		t.Fatal("first retry should be allowed")
+	}
+	if turn.ReceiptDue(true, now.Add(time.Second)) {
+		t.Fatal("deadline retry must be throttled by lookEvery")
+	}
+	if !turn.ReceiptDue(true, now.Add(lookEvery)) {
+		t.Fatal("deadline retry should run after lookEvery")
+	}
+	if !turn.RetryReceiptDeadline(2) {
+		t.Fatal("second retry should be allowed")
+	}
+	if turn.RetryReceiptDeadline(2) {
+		t.Fatal("retry budget must be exhausted after 2 attempts")
 	}
 }

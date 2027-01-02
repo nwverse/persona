@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/graph"
@@ -588,10 +589,7 @@ func evidenceRowSections(t tr, st *store.State, rows []evidenceRow, sub, title s
 		target := evidenceOpenTarget(x.Ref)
 		linkLabel := ""
 		if target != "" {
-			linkLabel = t.s("打开原会话", "Open session")
-			if strings.HasPrefix(target, "persona://task/") {
-				linkLabel = t.s("打开待办", "Open to-do")
-			}
+			linkLabel = evidenceOpenLabel(t, target)
 		}
 		quote := x.Quote
 		if st != nil {
@@ -675,7 +673,44 @@ func evidenceOpenTarget(ref string) string {
 			return "persona://task/" + url.PathEscape(id)
 		}
 	}
+	kind, id, ok := strings.Cut(strings.TrimSpace(ref), "/")
+	if !ok || id == "" {
+		return ""
+	}
+	if kind == "chats" {
+		if conversation, ok := strings.CutPrefix(id, convsrc.Prefix); ok {
+			target := "persona://open/persona/" + url.PathEscape(conversation)
+			if wire.CheckExtensionOpen(target) == nil {
+				return target
+			}
+			return ""
+		}
+	}
+	switch kind {
+	case "chats", "docs", "meetings", "events", "recordings":
+		target := "persona://open/kb/" + kind + "/" + url.PathEscape(id)
+		if wire.CheckExtensionOpen(target) == nil {
+			return target
+		}
+	}
 	return ""
+}
+
+func evidenceOpenLabel(t tr, target string) string {
+	zh, en := "打开原会话", "Open session"
+	switch {
+	case strings.HasPrefix(target, "persona://task/"):
+		zh, en = "打开待办", "Open to-do"
+	case strings.HasPrefix(target, "persona://open/kb/docs/"):
+		zh, en = "打开文档", "Open document"
+	case strings.HasPrefix(target, "persona://open/kb/meetings/"):
+		zh, en = "打开会议", "Open meeting"
+	case strings.HasPrefix(target, "persona://open/kb/recordings/"):
+		zh, en = "打开录音", "Open recording"
+	case strings.HasPrefix(target, "persona://open/kb/events/"):
+		zh, en = "打开日程", "Open event"
+	}
+	return t.s(zh, en)
 }
 
 func nonEmpty(xs ...string) []string {

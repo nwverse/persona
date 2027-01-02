@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +26,7 @@ func TestQueuedEffortWaitsForTheTurnAndConfirmation(t *testing.T) {
 		t.Fatalf("busy row = %q current, %v pending, failed=%v", row.Effort, row.PendingEffort, row.EffortChangeFailed)
 	}
 	code, fields := refusalOf(t, sendWaitingForEffort(t, n))
-	if code != proto.CodeEffortChangePending || fields["delivered"] != deliveredNone || fields["effort"] != "high" {
+	if code != proto.CodeEffortChangePending || fields["delivered"] != sessionexec.DeliveredNone || fields["effort"] != "high" {
 		t.Fatalf("send refusal = %q %v", code, fields)
 	}
 	if got := drove(f); len(got) != 0 {
@@ -45,10 +48,10 @@ func TestQueuedEffortWaitsForTheTurnAndConfirmation(t *testing.T) {
 
 func TestQueuedEffortConfirmationSurvivesReconnect(t *testing.T) {
 	worker, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	share := worker.switches()
+	share := worker.books()
 	const pane = "w1:p1"
-	share.SetEffortChange(sidA, modelpool.NewEffortChange("high", pane, false))
-	readRow := func(n *Node, pane string, m quickMeta) proto.Session {
+	share.Picks().SetEffortChange(sidA, modelpool.NewEffortChange("high", pane, false))
+	readRow := func(n *Node, pane string, m metadata.Meta) proto.Session {
 		row := proto.Session{SessionID: sidA, PaneID: pane, Agent: "claude"}
 		n.terminalModesRow(&row, m)
 		return row
@@ -56,9 +59,10 @@ func TestQueuedEffortConfirmationSurvivesReconnect(t *testing.T) {
 
 	// The new Node starts serving before the old connection's worker finishes the picker.
 	serving, _ := testNode(t)
-	serving.share.Store(share)
-	share.receive(serving)
-	old := quickMeta{effort: "low", effortAt: time.Now().Add(-time.Hour)}
+	serving.carriedBooks = share
+	share.Switches().Join(switchConnection{serving})
+	share.Switches().Receive(switchConnection{serving}, serving.state)
+	old := metadata.FromTail(transcripttail.QuickMeta{Effort: "low", EffortAt: time.Now().Add(-time.Hour)})
 	if row := readRow(serving, pane, old); row.PendingEffort == nil || row.Effort != "low" {
 		t.Fatalf("reconnect lost the pending pick: %+v", row)
 	}
@@ -67,21 +71,22 @@ func TestQueuedEffortConfirmationSurvivesReconnect(t *testing.T) {
 	done := empty + "\n  ⎿  Set effort level to high (this session only)\n"
 	f.screenSteps(pane, func(c herdrCall) bool { return isKeys("enter")(c) || isKeys("s")(c) }, empty, listPicker, done)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, pane, "w1:t1", "w1", cwd, "")}, nil))
-	worker.tryEffortChange(sidA)
+	worker.terminalEdits().TryEffortChange(sidA)
 	if row := readRow(serving, pane, old); row.PendingEffort != nil || row.Effort != "high" {
 		t.Fatalf("serving Node lost the confirmation: %+v", row)
 	}
 
 	later, _ := testNode(t)
-	later.share.Store(share)
-	share.receive(later)
+	later.carriedBooks = share
+	share.Switches().Join(switchConnection{later})
+	share.Switches().Receive(switchConnection{later}, later.state)
 	if row := readRow(later, pane, old); row.PendingEffort != nil || row.Effort != "high" {
 		t.Fatalf("later connection lost the confirmation: %+v", row)
 	}
 	if row := readRow(later, "w1:p2", old); row.Effort != "low" {
 		t.Fatalf("confirmation leaked to a different pane: %+v", row)
 	}
-	newer := quickMeta{mode: "plan", effort: "medium", effortAt: time.Now().Add(time.Second)}
+	newer := metadata.FromTail(transcripttail.QuickMeta{Mode: "plan", Effort: "medium", EffortAt: time.Now().Add(time.Second)})
 	if row := readRow(later, pane, newer); row.Effort != "medium" || row.PermissionMode != "plan" {
 		t.Fatalf("confirmation overwrote newer metadata: %+v", row)
 	}
@@ -119,14 +124,14 @@ func TestQueuedEffortRechecksIdleBeforeTyping(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate a list built from an idle snapshot just before another turn started.
-	n.wakeEffortChange(&proto.Session{SessionID: sidA, PaneID: "w1:p1", Status: proto.StatusIdle, PendingEffort: new("high")})
+	n.terminalEdits().WakeEffortChange(&proto.Session{SessionID: sidA, PaneID: "w1:p1", Status: proto.StatusIdle, PendingEffort: new("high")})
 	waitCalls(t, f, "session.snapshot", 2)
-	unlock, err := n.inputTurn(context.Background(), sidA)
+	unlock, err := n.execution().InputTurn(context.Background(), sidA, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		t.Fatal(err)
 	}
 	unlock()
-	if change := n.switches().EffortChange(sidA); change.Target() != "high" || change.Failed() {
+	if change := n.books().Picks().EffortChange(sidA); change.Target() != "high" || change.Failed() {
 		t.Fatalf("the effort request did not stay pending: %+v", change)
 	}
 	if got := drove(f); len(got) != 0 {
@@ -144,10 +149,10 @@ func sendWaitingForEffort(t *testing.T, n *Node) error {
 
 func TestFailedQueuedEffortClearsWhenPaneCloses(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusBlocked, nil)
-	n.switches().SetEffortChange(sidA, modelpool.NewEffortChange("high", "w1:p1", true))
+	n.books().Picks().SetEffortChange(sidA, modelpool.NewEffortChange("high", "w1:p1", true))
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	n.tryEffortChange(sidA)
-	if change := n.switches().EffortChange(sidA); change.Target() != "" || change.Failed() {
+	n.terminalEdits().TryEffortChange(sidA)
+	if change := n.books().Picks().EffortChange(sidA); change.Target() != "" || change.Failed() {
 		t.Fatalf("closed pane left a failed effort change: %+v", change)
 	}
 }

@@ -9,11 +9,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { ApiError, errorText } from "../../lib/api";
 import {
-  channelLabel, deleteExecutionChannel, detachExecutionChannelExtension, executionChannels, executionHealth, isRevisionConflict, rollbackExecutionChannels,
+  CHANNEL_PROXY_PRESERVE_FEATURE, channelLabel, deleteExecutionChannel, detachExecutionChannelExtension, executionChannels, executionHealth, isRevisionConflict, rollbackExecutionChannels,
   refreshExecutionChannelModels, saveExecutionChannel, syncExecutionChannelExtension,
   type ChannelCatalogView, type ChannelConfig, type ChannelEndpoint, type ChannelRevision, type ExecutionCatalog, type ModelPolicyMode,
 } from "../../lib/execution";
-import { launcherFailing, launcherHealthStale, launcherNotLoggedIn, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { ago } from "../../lib/format";
 import { BUILTIN_MANAGER, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
@@ -124,6 +124,9 @@ export function healthPillProps(r: LauncherHealthRecord): { tone: "green" | "red
   }
   if (launcherNotLoggedIn(r)) {
     return { tone: undefined, text: t("execution.health_not_logged_in"), title: t("execution.not_logged_in_managed_hint") };
+  }
+  if (launcherModelLimited(r)) {
+    return { tone: "orange", text: t("execution.health_model_limited"), title: r.error };
   }
   if (r.state === "repairing") {
     return { tone: "orange", text: t("execution.health_repairing"), title: r.error };
@@ -337,6 +340,11 @@ export function NativeChannelsHealthGroup({
             )}
             {recs.some((r) => launcherFailing(r)) && (
               <p className="text-submeta text-red">{recs.find((r) => launcherFailing(r))?.error}</p>
+            )}
+            {!recs.some((r) => launcherFailing(r)) && recs.some((r) => launcherModelLimited(r)) && (
+              <p className="text-submeta text-ink-3" data-testid="model-quota-note">
+                {recs.find((r) => launcherModelLimited(r))?.error}
+              </p>
             )}
           </div>
         );
@@ -801,6 +809,7 @@ export function ChannelEditor({
   actionsBusy?: boolean;
 }) {
   const machines = useStore((s) => s.machines);
+  const hubFeatures = useStore((s) => s.features);
   const ids = useId();
   const initialDraft = (c: ChannelConfig | null): ChannelConfig => (c
     ? { ...c, api_key: "", headers: "", endpoints: c.endpoints.map((e) => ({ ...e })), model_policy: { ...c.model_policy, mode: policyOf(c) } }
@@ -811,6 +820,7 @@ export function ChannelEditor({
   const busyRef = useRef(false);
   const prevChannelKeyRef = useRef(channelKey);
   const [draft, setDraft] = useState<ChannelConfig>(() => initialDraft(channel));
+  const [proxyTouched, setProxyTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [problem, setProblem] = useState("");
@@ -863,6 +873,7 @@ export function ChannelEditor({
     const nextDiscover = channel?.model_policy?.discover;
     const nextRuntimes = runtimeForms(channel);
     setDraft(initialDraft(channel));
+    setProxyTouched(false);
     setBusy(false);
     setConfirmDelete(false);
     setProblem("");
@@ -884,6 +895,11 @@ export function ChannelEditor({
     if (policyOf(draft) === "fixed" && !draft.models?.length && refreshMode !== "save" && refreshMode !== "hourly") return t("execution.err_fixed_needs_models");
     if (runtimeProblem === "window") return t("execution.err_runtime_window");
     if (runtimeProblem === "args") return t("execution.err_runtime_args");
+    // N-1 hubs have no proxy_changed preservation. They accept the view's masked/host-only value and would replace
+    // a stored credentialed proxy, so block an unrelated save whenever a proxy is present and the field was untouched.
+    if (!isNew && channel?.proxy && !proxyTouched && !hubFeatures.includes(CHANNEL_PROXY_PRESERVE_FEATURE)) {
+      return t("execution.channel_proxy_upgrade_required");
+    }
     return "";
   };
   const save = async () => {
@@ -904,7 +920,7 @@ export function ChannelEditor({
       // only when one of its fields changed, and only those fields, so an older hub or a field no one touched keeps its value.
       const models = modelsChanged(channel?.models, draft.models ?? []) ? draft.models ?? [] : channel?.models;
       const runtime_settings = runtimeSettingsPatch(runtimes0, runtimes);
-      await saveExecutionChannel({ ...draft, models, runtime_settings, model_policy: policy, name: draft.name.trim() }, revision);
+      await saveExecutionChannel({ ...draft, models, runtime_settings, model_policy: policy, name: draft.name.trim() }, revision, proxyTouched);
       if (!mountedRef.current || epochRef.current !== epoch) return;
       toast(t("execution.channel_saved", { channel: draft.name.trim() }), "ok");
       onSaved();
@@ -1035,7 +1051,7 @@ export function ChannelEditor({
           </div>
           <label className="block">
             {label("proxy", t("execution.channel_proxy"))}
-            <input className={field} value={draft.proxy ?? ""} disabled={disabled} onChange={(e) => set({ proxy: e.target.value })} spellCheck={false} />
+            <input data-testid="channel-proxy" className={field} value={draft.proxy ?? ""} disabled={disabled} onChange={(e) => { setProxyTouched(true); set({ proxy: e.target.value }); }} spellCheck={false} />
           </label>
         </div>
         <fieldset className="flex flex-col gap-2">

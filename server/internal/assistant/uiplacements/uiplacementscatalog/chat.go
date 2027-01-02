@@ -8,6 +8,7 @@ import (
 
 // Chat region and entry IDs shared across server packages.
 const (
+	ConversationBotChats assistantwire.UIPlacementID       = "core/conversation.bot-chats"
 	ConversationHeader   assistantwire.UIPlacementRegionID = "core/conversation.header"
 	ConversationTasks    assistantwire.UIPlacementID       = "core/conversation.tasks"
 	ConversationLocate   assistantwire.UIPlacementID       = "core/conversation.locate-in-sidebar"
@@ -63,11 +64,12 @@ func webHeaderReleasedOrder(includeChatWidth bool) []assistantwire.UIPlacementID
 		"core/conversation.background-activity",
 		"core/conversation.direction-handoff",
 		"core/conversation.rewind-list",
+		"core/conversation.extension-panels",
 	}
 	if includeChatWidth {
 		order = append(order, "core/conversation.chat-width")
 	}
-	return order
+	return append(order, ConversationBotChats)
 }
 
 const composerActions assistantwire.UIPlacementRegionID = "core/composer.actions"
@@ -101,12 +103,12 @@ func chatRegionDecls() []regionDecl {
 					ConversationOverview, ConversationNewChat, ConversationShare,
 					ConversationFiles, "core/conversation.rename", ConversationTerminal,
 					"core/conversation.knowledge", ConversationFind,
-					"core/conversation.context-details", "core/conversation.run-history",
+					"core/conversation.context-details", "core/conversation.run-history", ConversationBotChats,
 				},
 				"ios:regular": {
 					ConversationOverview, ConversationShare, ConversationFiles,
 					"core/conversation.rename", ConversationTerminal, "core/conversation.knowledge",
-					ConversationFind, "core/conversation.context-details",
+					ConversationFind, "core/conversation.context-details", ConversationBotChats,
 				},
 				"harmony:compact": {
 					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
@@ -187,7 +189,9 @@ func chatRegionDecls() []regionDecl {
 					hostPreAdoption("harmony", more),
 				webEntry("core/conversation.direction-handoff", hidden),
 				webEntry("core/conversation.rewind-list", hidden),
+				webEntry("core/conversation.extension-panels", hidden),
 				scopedOnlyEntry("core/conversation.chat-width", "web:regular", hidden, "web"),
+				hostedEntry(ConversationBotChats, hidden, "web", "android", "ios"),
 			},
 		},
 		{
@@ -481,6 +485,13 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/message.selection-translate", pinned),
 				webEntry("core/message.selection-ask-on-side", pinned),
 				webEntry("core/message.selection-add-image", pinned).webBoth(hidden),
+			},
+		},
+		{
+			id: "core/link-routing", domain: "chat", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/link-routing.choose-machine", hidden),
+				webEntry("core/link-routing.remember-rule", hidden),
 			},
 		},
 		{

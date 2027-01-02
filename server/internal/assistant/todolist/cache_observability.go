@@ -73,9 +73,9 @@ func NewVersion(rows, categories, view uint64, store string) Version {
 	return Version{rows: rows, categories: categories, view: view, store: store}
 }
 
-func (v Version) validatorKey(moves uint64) string {
+func (v Version) validatorKey() string {
 	return strconv.FormatUint(v.rows, 10) + "|" + strconv.FormatUint(v.categories, 10) +
-		"|" + strconv.FormatUint(v.view, 10) + "|" + strconv.FormatUint(moves, 10) + "|" + v.store
+		"|" + strconv.FormatUint(v.view, 10) + "|" + v.store
 }
 
 // CacheSkipReason classifies a request that must build without entering the response cache. Role values are not
@@ -173,7 +173,13 @@ func WithInputs(ctx context.Context, inputs *Inputs) context.Context {
 // InputsFromContext returns the dependency recorder attached to ctx.
 func InputsFromContext(ctx context.Context) (*Inputs, bool) {
 	inputs, ok := ctx.Value(inputsKey{}).(*Inputs)
-	return inputs, ok
+	return inputs, ok && inputs != nil
+}
+
+// ObservingInputs reports whether ctx has an active, non-validating cache observer.
+func ObservingInputs(ctx context.Context) bool {
+	inputs, ok := InputsFromContext(ctx)
+	return ok && !inputs.validating
 }
 
 // ObserveInput records observed and re-reads it on a later lookup. A validation read does not append another check.

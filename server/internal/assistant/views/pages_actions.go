@@ -217,7 +217,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 	}
 	for attempt := 0; ; attempt++ {
 		if toMain {
-			machine, conversation = c.host.MainChat(ctx)
+			machine, conversation = c.mainChat(ctx)
 			if conversation == "" || machine == "" {
 				d.Status, d.Error = db.AssistantPageTapFailed, "no main conversation"
 				return d
@@ -228,7 +228,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 			if interject, _ := params["interject_background"].(bool); interject {
 				c.pages.preempted.Add(1) // counted, so the daily line would show it: never (PageTapParams)
 			}
-			err = c.host.SendOnce(ctx, machine, params)
+			err = c.sendOnce(ctx, machine, params)
 		}
 		switch {
 		case err == nil:
@@ -252,12 +252,10 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 // setting says, and the owner's preemption of a background round (ownerInterjects) is never asked.
 func (c *Component) PageTapParams(ctx context.Context, machine, conversation string, a *db.AssistantPageActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := c.host.SendModel(ctx, machine, conversation, params, c.host.Lang(ctx)); err != nil {
+	if err := c.prepareOwnerSend(ctx, machine, conversation, params, c.host.Lang(ctx), false); err != nil {
 		return nil, err
 	}
 	params["interject_background"] = false // sendModel set it when the owner moves work aside for their messages
-	c.host.UserSpoke(ctx, assistantwire.SessionRef{MachineID: machine, SessionID: conversation})
-	c.host.DetachPendingApprovalsOnOwnerMessage(machine, conversation)
 	return params, nil
 }
 
@@ -293,7 +291,7 @@ func (c *Component) awaitPageTurn(machine, conversation string) {
 	if r.awaitAt == nil {
 		r.awaitAt = map[[2]string]uint64{}
 	}
-	key := [2]string{c.host.CanonicalMachine(machine), conversation}
+	key := [2]string{c.canonicalMachine(machine), conversation}
 	r.awaitGen++
 	r.awaiting[key] = machine
 	r.awaitAt[key] = r.awaitGen
@@ -314,7 +312,7 @@ func (c *Component) loadPageTurns(ctx context.Context, st PageStore) {
 	next := make(map[[2]string]string, len(targets))
 	nextAt := make(map[[2]string]uint64, len(targets))
 	for _, t := range targets {
-		key := [2]string{c.host.CanonicalMachine(t.Machine), t.Conversation}
+		key := [2]string{c.canonicalMachine(t.Machine), t.Conversation}
 		next[key] = t.Machine
 	}
 	for key, machine := range r.awaiting {
@@ -333,7 +331,7 @@ func (c *Component) PageTurnMachine(machine, conversation string) (string, bool)
 	r := &c.pages
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stored, ok := r.awaiting[[2]string{c.host.CanonicalMachine(machine), conversation}]
+	stored, ok := r.awaiting[[2]string{c.canonicalMachine(machine), conversation}]
 	return stored, ok
 }
 
@@ -433,7 +431,7 @@ func (c *Component) CleanPages(ctx context.Context, st PageStore, now time.Time)
 		c.host.Logf("assistant pages: purging: %v", err)
 	} else {
 		for _, routine := range routines {
-			c.host.PageRoutines().Deleted(ctx, "", routine) // their routines go with them
+			c.pageRoutines().Deleted(ctx, "", routine) // their routines go with them
 		}
 		if n > 0 {
 			c.PagesListChanged(ctx) // Recently removed lost them
@@ -449,7 +447,7 @@ func (c *Component) CleanPages(ctx context.Context, st PageStore, now time.Time)
 // LogPageTaps logs yesterday's taps (once a day): how many, the queue time (tap to delivered) and the turn wait
 // (delivered to the turn that took them up), and the deliveries that would have interrupted a turn (always 0).
 func (c *Component) LogPageTaps(ctx context.Context, st PageStore, now time.Time) {
-	zone := c.host.ZoneName(ctx) // a name the database knows too; "Local" is Go's alone
+	zone := c.viewSettings(ctx).zone() // a name the database knows too; "Local" is Go's alone
 	loc, err := time.LoadLocation(zone)
 	if zone == "" || err != nil {
 		zone, loc = "UTC", time.UTC

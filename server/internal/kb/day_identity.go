@@ -41,15 +41,15 @@ func sourceArchivedAuthorType(t kbwire.SourceAuthorType) kbwire.SourceAuthorType
 // DayWithIdentity reads a day and its receipt metadata under the archive locks.
 // Legacy receipts only contain timestamps; those cannot establish a message ID.
 func (e *Engine) DayWithIdentity(chatID, day string) (msgs []DayMessage, prev, next string, identity DayIdentity, err error) {
-	if e.ArchiveHidden(KindChat, chatID) {
-		return nil, "", "", DayIdentity{}, ErrNotFound
-	}
 	revision := memorypurge.Revision()
 	defer func() {
 		if revision != memorypurge.Revision() {
 			msgs, prev, next, identity, err = nil, "", "", DayIdentity{}, memorypurge.ErrRevoked
 		}
 	}()
+	if e.ArchiveHidden(KindChat, chatID) {
+		return nil, "", "", DayIdentity{}, ErrNotFound
+	}
 	s := e.Store
 	s.lockArchive()
 	defer s.unlockArchive()
@@ -61,7 +61,7 @@ func (e *Engine) DayWithIdentity(chatID, day string) (msgs []DayMessage, prev, n
 	}
 	var c Chat
 	var ok bool
-	if ok, err = readJSON(s.entityPath(KindChat, chatID), &c); err != nil {
+	if ok, err = s.readCodecJSON(s.entityPath(KindChat, chatID), &c); err != nil {
 		return
 	}
 	if !ok {

@@ -27,7 +27,7 @@ import persona.platform.phonetools.control.PhoneControlAccessibilityService
 import persona.platform.phonetools.control.PrivacySafePauseStore
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(application = Application::class, sdk = [34])
 class AccessibilityRecoveryTest {
     private lateinit var context: Context
     private lateinit var capsuleComponent: String

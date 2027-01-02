@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/threadguard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -19,8 +20,8 @@ type threadPoster struct {
 	asked func()
 }
 
-func (s *Service) threadOf(id string) *TodoThread {
-	if t, ok := s.todos.resident(id); ok && t.Thread != nil {
+func (s *Service) threadOf(id string) *db.TodoThread {
+	if t, ok := s.book().Resident(id); ok && t.Thread != nil {
 		th := *t.Thread
 		return &th
 	}
@@ -37,8 +38,8 @@ func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoD
 }
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {
-	s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
-	s.todoDecisionEvent(row)
+	s.dbridge.Decision(ctx, decisionbridge.Created, row)
+	s.tevents.Decision(row)
 	if row.Source == db.DecisionManual {
 		s.askTodoDecided(context.WithoutCancel(ctx), row)
 	}
@@ -82,7 +83,7 @@ func (s *Service) threadPostBlocked(ctx context.Context, todoID, sourceMachine, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return true
 	}
@@ -141,7 +142,7 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 func threadName(s string) string { return threadguard.AgentName(s) }
 
 func (s *Service) ActiveTodoOf(machine, session string) string {
-	id, _ := s.todos.activeTodoForSession(machine, session)
+	id, _ := s.book().ActiveTodoForSession(machine, session)
 	return id
 }
 

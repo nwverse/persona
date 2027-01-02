@@ -33,8 +33,8 @@ func (w *searchWatch) add(path, rel string) bool {
 		return false
 	}
 	const flags = unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_CREATE | unix.IN_DELETE | unix.IN_ATTRIB | unix.IN_MODIFY | unix.IN_CLOSE_WRITE | unix.IN_MOVE | unix.IN_MOVE_SELF | unix.IN_DELETE_SELF
-	w.bytes += 128 + len(rel)
-	if w.bytes > 12<<20 {
+	w.bytes += searchWatchEntryOverhead + len(rel)
+	if w.bytes > searchWatchMaxBytes {
 		return false
 	}
 	raw, err := w.file.SyscallConn()

@@ -12,13 +12,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const testUnlinkedReason = "assistant-tasks.check_agy_unlinked"
 
-func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo, proto.Session) {
+func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, todobook.Todo, proto.Session) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.hello.Locale = locale
@@ -28,9 +32,9 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 	s := newServiceOn(t, f, nil)
 	linked := time.Now().UTC().Add(-time.Hour)
 	pane := proto.Session{SessionID: "agy-w1-p1", Agent: "agy", PaneID: "w1:p1", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: linked}
-	todo := Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: "conv1"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: "conv1"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	f.setSessions("box", pane)
 	f.setItems(proto.Item{ID: "agy#0", Seq: 1, Role: "system", Kind: proto.KindNotice, Text: "Transcript unavailable"})
@@ -40,9 +44,9 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 // Render through the same last-mile recipient check used by supervisor delivery.
 func unlinkedSupervisorMessage(t *testing.T, s *Service, todoID string) string {
 	t.Helper()
-	g, _ := pendingSuperviseSignal(s, todoID, sigUnjudged)
-	message := s.agyRelayText(context.Background(), "server", "conv1", relayMsg{
-		Tool: superviseTool, Text: g.Detail, Signals: encodeDigestSignals([]superviseSignal{g}),
+	g, _ := pendingSuperviseSignal(s, todoID, supervisequeue.SigUnjudged)
+	message := s.agyRelayText(context.Background(), "server", "conv1", relay.Message{
+		Tool: relay.SuperviseTool, Text: g.Detail, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}),
 	})
 	var block struct {
 		XMLName xml.Name `xml:"persona-context"`
@@ -77,7 +81,7 @@ func TestAgyUnlinkedKeepsOrdinaryNoReply(t *testing.T) {
 				f.setItems(tc.item)
 			}
 			c, err := s.judgeTaskDone(context.Background(), todo)
-			if err != nil || c.Verdict != verdictUnsure || c.reasonKey != checkReasonNoReply {
+			if err != nil || c.Verdict != verdictUnsure || c.ReasonKey != checkReasonNoReply {
 				t.Fatalf("ordinary no-reply check = %+v, error %v", c, err)
 			}
 		})
@@ -105,7 +109,7 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 	codex.Agent = "codex"
 	aliased := row("agy-already-assigned", time.Minute)
 	aliased.SetAliases([]string{"agy-old-pane"})
-	putTodo(s, Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []TodoAgent{
+	putTodo(s, todobook.Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []todobook.TodoAgent{
 		{MachineID: "box", SessionID: "agy-old-pane"}, {MachineID: "box", SessionID: "agy-taken"},
 	}})
 	f.setSessions("other-box", row("agy-other-computer", time.Minute))
@@ -114,7 +118,7 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 		row("agy-taken", time.Minute), hidden, otherSpace, otherDir, anotherPane, aliased, codex)
 	ctx := context.Background()
 	c, err := s.judgeTaskDone(ctx, todo)
-	if err != nil || c.reasonKey != testUnlinkedReason || c.Verdict != verdictUnsure {
+	if err != nil || c.ReasonKey != testUnlinkedReason || c.Verdict != verdictUnsure {
 		t.Fatalf("unlinked agy pane = %+v, error %v", c, err)
 	}
 	short := i18n.T(i18n.En, testUnlinkedReason)
@@ -169,7 +173,7 @@ func TestGoldenAgyUnlinked(t *testing.T) {
 			check := func(work time.Time) string {
 				t.Helper()
 				c, err := s.judgeTaskDone(ctx, todo)
-				if err != nil || c.reasonKey != testUnlinkedReason {
+				if err != nil || c.ReasonKey != testUnlinkedReason {
 					t.Fatalf("missing unlinked reason: %+v, %v", c, err)
 				}
 				s.superviseJudged(ctx, todo, work, c, nil)
@@ -204,7 +208,7 @@ func TestAgyUnlinkedWithAnotherAgent(t *testing.T) {
 			s, f, todo, pane := unlinkedPaneFixture(t, "en")
 			pane.LastText = "Stale text from the previous conversation."
 			other := proto.Session{SessionID: "codex-other", Agent: "codex", Cwd: pane.Cwd}
-			todo.Agents = append(todo.Agents, TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
+			todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
 			putTodo(s, todo)
 			f.setSessions("box", pane, other)
 			f.judge = `{"verdict":"not_done","reason":"One step remains."}`
@@ -222,7 +226,7 @@ func TestAgyUnlinkedWithAnotherAgent(t *testing.T) {
 				return map[string]any{"items": []proto.Item{item}}, nil
 			})
 			got, err := s.judgeTaskDone(context.Background(), todo)
-			if err != nil || got.Verdict != tc.verdict || got.reasonKey != tc.reasonKey {
+			if err != nil || got.Verdict != tc.verdict || got.ReasonKey != tc.reasonKey {
 				t.Fatalf("judgment = %+v, error %v", got, err)
 			}
 			out, _ := s.outcomeAgents(context.Background(), todo)
@@ -253,13 +257,13 @@ func TestAgyUnlinkedJudgmentReplaysAfterRestart(t *testing.T) {
 		SourceInstanceID: "agy", Cwd: pane.Cwd, UpdatedAt: time.Now().UTC()}
 	f.setSessions("box", pane, candidate)
 	f.setItems(proto.Item{ID: "agy#0", Role: "system", Kind: proto.KindNotice})
-	s.takeTurn(ctx, todo, pane, nil, turnClose{}, false, todo.CreatedAt, turnDone)
+	s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, pane, nil, turns.TurnClose{}, false, todo.CreatedAt, turns.Done, "", "", nil)
 	check, err := s.judgeTaskDone(ctx, todo)
-	if err != nil || check.reasonKey != testUnlinkedReason {
+	if err != nil || check.ReasonKey != testUnlinkedReason {
 		t.Fatalf("before restart: %+v, error %v", check, err)
 	}
 	s.keepTaskCheck(ctx, todo, todo.CreatedAt, check)
-	s.turnJudged(ctx, todo.ID, check, nil, "")
+	s.tasks.turns.RecordJudgment(ctx, todo.ID, todo.Supervision != nil, check, nil, "")
 
 	// The process stopped after the judgment write, before a signal was registered.
 	// The sweep must recover it without a new start, using the current inventory.
@@ -271,7 +275,7 @@ func TestAgyUnlinkedJudgmentReplaysAfterRestart(t *testing.T) {
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	saved, ok := again.turnOf(ctx, todo.ID)
+	saved, ok, _ := again.tasks.turns.Lookup(ctx, todo.ID)
 	if !ok || saved.Judged == nil || saved.Signal != nil {
 		t.Fatalf("expected an undelivered judgment from storage: %+v", saved)
 	}
@@ -291,7 +295,7 @@ func TestAgyUnlinkedJudgmentReplaysAfterRestart(t *testing.T) {
 		t.Fatalf("unexpected recovered pane or candidates: %q", notice)
 	}
 	sweeps(t, again, todo.ID, 2)
-	if turn, _ := again.turnOf(ctx, todo.ID); countNotices() != 1 || turn.Signal == nil || turn.Signal.Told == nil {
+	if turn, _, _ := again.tasks.turns.Lookup(ctx, todo.ID); countNotices() != 1 || turn.Signal == nil || turn.Signal.Told == nil {
 		t.Fatalf("signal was not delivered exactly once: %+v, %v", turn.Signal, hub.notices())
 	}
 }
@@ -307,7 +311,7 @@ func TestAgyUnlinkedManualCheckLanguage(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	var public struct {
-		TodoCheck
+		todobook.TodoCheck
 		Applied bool `json:"applied"`
 	}
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &public) != nil || !public.Applied ||
@@ -330,15 +334,15 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 	candidate := proto.Session{SessionID: "agy-private-conversation", Agent: "agy", SourceKind: proto.SourceRuntime,
 		SourceInstanceID: "agy", Cwd: pane.Cwd, UpdatedAt: time.Now()}
 	f.setSessions("box", pane, candidate)
-	todo := Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: root, SupervisorSource: "explicit"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: root, SupervisorSource: "explicit"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	reason := i18n.T(s.lang(ctx), checkReasonAgyUnlinked)
-	g := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Detail: reason,
-		Unlinked: []unlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,
+		Unlinked: []supervisequeue.UnlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
 	const otherContext = `<persona-context kind="context" title="another notice">Original context.</persona-context>`
-	msg := relayMsg{From: superviseTool, Tool: superviseTool, Text: otherContext + "\n" + reason, Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+	msg := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: otherContext + "\n" + reason, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 	if rendered := s.agyRelayText(ctx, machine, root, msg); !strings.Contains(rendered, candidate.SessionID) {
 		t.Fatalf("fixture did not resolve the candidate for the original recipient: %s", rendered)
 	}
@@ -384,7 +388,7 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 		received = p.Text
 		return map[string]bool{"ok": true}, nil
 	})
-	if err := s.drainLogicalInput(ctx, st, c); err != nil {
+	if err := s.logicalHistory().DrainLogicalInput(ctx, st, c); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(received, reason) || !strings.Contains(received, otherContext) || strings.Contains(received, candidate.SessionID) {

@@ -300,12 +300,12 @@ func TestRapidDetachedGrantBookExpiryAndSingleConsume(t *testing.T) {
 			if err := b.Put(ctx, st, ix, proto.Resolution{}); err != nil {
 				t.Fatal(err)
 			}
-			b.Lock()
+			b.mu.Lock()
 			g := b.grants[ix.ID]
 			g.CreatedAt = now.Add(-48 * time.Hour)
 			g.ExpiresAt = now.Add(-24 * time.Hour)
 			b.grants[ix.ID] = g
-			b.Unlock()
+			b.mu.Unlock()
 			journalStatus[ix.ID] = "approved"
 		}
 		for i := 0; i < nBlocked; i++ {
@@ -315,11 +315,11 @@ func TestRapidDetachedGrantBookExpiryAndSingleConsume(t *testing.T) {
 			if err := b.Put(ctx, st, ix, proto.Resolution{}); err != nil {
 				t.Fatal(err)
 			}
-			b.Lock()
+			b.mu.Lock()
 			g := b.grants[ix.ID]
 			g.CreatedAt = now.Add(-time.Duration(10-i) * time.Minute)
 			b.grants[ix.ID] = g
-			b.Unlock()
+			b.mu.Unlock()
 			journalStatus[ix.ID] = rapid.SampledFrom([]string{"denied", "failed", "cancelled"}).Draw(t, "blkStatus")
 		}
 		for i := 0; i < nApproved; i++ {

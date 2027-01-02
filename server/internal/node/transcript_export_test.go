@@ -27,7 +27,7 @@ func TestStrictExportRefusesCachedTranscriptWhenTheSourceDisappears(t *testing.T
 	if err := os.WriteFile(path, append(line, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.setPath(id, path)
+	n.localTranscripts.Paths().SetNow(id, path)
 	request := func(method string, values map[string]any) (map[string]any, error) {
 		values["session_id"] = id
 		params, err := json.Marshal(values)
@@ -108,7 +108,7 @@ func TestStrictExportRefusesCachedDatabaseProjectionAfterRefreshFailure(t *testi
 	if err := os.WriteFile(db, []byte("unreadable database fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.refreshCodexAppHistory(id); err == nil {
+	if err := n.RefreshCodexAppHistory(id); err == nil {
 		t.Fatal("test did not force a projection refresh failure")
 	}
 	for _, method := range []string{"session.items", "session.item"} {

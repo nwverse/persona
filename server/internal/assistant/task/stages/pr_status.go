@@ -24,6 +24,7 @@ type TodoPRStatus struct {
 	MergedAt           *time.Time `json:"merged_at,omitempty"` // see DatedMerge; absent on merges observed before it was kept
 	Checks             string     `json:"checks"`
 	Conflicts          bool       `json:"conflicts"`
+	Mergeable          bool       `json:"mergeable,omitempty"`
 	CheckedAt          time.Time  `json:"checked_at"`
 	FailureEpisodeAt   time.Time  `json:"failure_episode_at,omitempty"` // failure episode start for stable CI event identity; zero before arming
 
@@ -53,7 +54,7 @@ func (p TodoPRStatus) DatedMerge(previous *TodoPRStatus) TodoPRStatus {
 // SameRuntimeFacts reports whether p says of the work what o says.
 func (p TodoPRStatus) SameRuntimeFacts(o TodoPRStatus) bool {
 	return p.State == o.State && p.HeadOID == o.HeadOID && p.Draft == o.Draft &&
-		p.Checks == o.Checks && p.Review == o.Review && p.Conflicts == o.Conflicts
+		p.Checks == o.Checks && p.Review == o.Review && p.Conflicts == o.Conflicts && p.Mergeable == o.Mergeable
 }
 
 // SameListedFacts reports whether p shows what o shows in the to-do list, whenever each was checked.
@@ -83,6 +84,7 @@ type PrActionableReview struct {
 
 // PrFailingCheck summarizes the failing checks of the current head.
 type PrFailingCheck struct {
+	Branch     string
 	ID         int64
 	Name       string
 	Conclusion string
@@ -100,4 +102,19 @@ func (p TodoPRStatus) NeedsWork() bool {
 // supersededBy reports whether next may replace p: a later observation, and never one that undoes a merge.
 func (p *TodoPRStatus) supersededBy(next TodoPRStatus) bool {
 	return p == nil || !next.CheckedAt.Before(p.CheckedAt) && (p.State != "merged" || next.State == "merged")
+}
+
+// PRStatusFromFacts projects a prfacts.GitHubPRStatus observation into a TodoPRStatus.
+func PRStatusFromFacts(got prfacts.GitHubPRStatus, branch string) TodoPRStatus {
+	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
+	return TodoPRStatus{
+		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
+		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
+		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
+		Checks: got.Checks(), Conflicts: got.Conflicts(),
+		TerminalAt: got.TerminalAt(), MergeProof: got.MergeProof(), CurrentHeadReviewed: got.CurrentHeadReviewed(),
+		SubmittedReview:  PrSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
+		ActionableReview: PrActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
+		FailingCheck:     PrFailingCheck{Branch: branch, ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
+	}
 }

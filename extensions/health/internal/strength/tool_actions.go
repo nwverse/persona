@@ -150,8 +150,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 	}
 	out := make([]toolFindItem, 0)
 	for _, exercise := range exercises {
-		hay := exercise.Name + " " + strings.Join(exercise.Aliases, " ") + " " + exercise.Equipment
-		if !toolMatch(hay, query) {
+		if !matchesExercise(exercise, query) {
 			continue
 		}
 		sets, err := s.store.ListSets(ctx, SetFilter{ExerciseID: exercise.ID, ActiveOnly: true})
@@ -176,7 +175,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 				continue
 			}
 			best.Weight = math.Max(best.Weight, set.WeightKg)
-			e1rm := set.WeightKg * (1 + float64(set.Reps)/30)
+			e1rm := EstimatedOneRM(set.WeightKg, set.Reps)
 			best.E1RM = math.Max(best.E1RM, e1rm)
 		}
 		out = append(out, toolFindItem{
@@ -312,7 +311,7 @@ func (s *Strength) validatedToolSets(req ToolRequest, exercises map[ExerciseID]E
 			return nil, errors.New("each set needs a valid exercise id")
 		}
 		exercise, ok := exercises[id]
-		if !ok || exercise.DeletedAt != nil {
+		if !ok || !exercise.selectable() {
 			return nil, errors.New("exercise not found")
 		}
 		if exercise.WeightRule == "" {
@@ -425,11 +424,11 @@ func (s *Strength) toolDraft(ctx context.Context, req ToolRequest, conversationI
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}
-	if _, err := s.store.CreateDraft(ctx, draft); err != nil {
+	view, err := s.cardView(draft, exercises, lang)
+	if err != nil {
 		return ToolOutcome{}, err
 	}
-	view, err := s.cardView(draft, nil, lang)
-	if err != nil {
+	if _, err := s.store.CreateDraft(ctx, draft); err != nil {
 		return ToolOutcome{}, err
 	}
 	return ToolOutcome{
@@ -513,7 +512,7 @@ func (s *Strength) toolShow(ctx context.Context, id, conversationID, lang string
 	if conversationID != "" && draft.Card.ConversationID != "" && draft.Card.ConversationID != conversationID {
 		return ToolOutcome{}, ErrToolConversation
 	}
-	view, err := s.cardView(*draft, nil, lang)
+	view, err := s.loadCardView(ctx, *draft, lang)
 	if err != nil {
 		return ToolOutcome{}, err
 	}
@@ -545,7 +544,7 @@ func (s *Strength) CardSettlementView(ctx context.Context, cardID CardID, lang s
 	if draft == nil {
 		return nil, nil, nil
 	}
-	view, err := s.CardView(ctx, draft.ID, lang)
+	view, err := s.loadCardView(ctx, *draft, lang)
 	if err != nil {
 		return draft, nil, err
 	}

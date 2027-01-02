@@ -49,12 +49,15 @@ internal fun rememberExtensionConversationPage(
     val connection = session.connection
     val socket by connection.currentHello.collectAsState()
     val hello = socket ?: return null
+    val online by connection.state.collectAsState()
+    if (online != ConnectionState.Online || "sessions_lookup" !in hello.hello.features) return null
     val host = presenter.negotiatedFor(hello.hello) ?: return null
     if (!host.available(origin)) return null
     val binding = services.binding ?: return null
     val pairing by binding.collectAsState()
     if (pairing?.identity != origin.account) return null
     val namespace = assistant.group
+    if (namespace != session.knowledgeNamespace) return null
     val generation = assistant.choice.generation
     return remember(session, navigator, host, host.presentations, origin, defaultManager, hello, generation, namespace) {
         ExtensionConversationPage(origin, host, ownerCurrent = {
@@ -62,29 +65,41 @@ internal fun rememberExtensionConversationPage(
                 connection.state.value == ConnectionState.Online && AssistantManagerChoice.current.value.generation == generation &&
                 session.groups.groups.value.any { it.selected && it.namespace == namespace }
         }) { visit, key ->
-            val actions = session.actions ?: return@ExtensionConversationPage false
-            if ("sessions_lookup" !in hello.hello.features) return@ExtensionConversationPage false
-            openExtensionConversation(visit, key, namespace, defaultManager, actions::completeRow, navigator::navigate)
+            // verifiedSession re-resolves and checks the exact row before handing back the raw key.
+            if (!visit.isCurrent()) return@ExtensionConversationPage false
+            val local = GroupKeys.key(key, namespace)
+            navigator.navigate(ChatRoute(local.machineId, local.sessionId, ConversationKind.Assistant))
+            true
         }
     }
 }
 
-/** The host verified the object binding. Confirm its exact Assistant row on the originating hub before navigating. */
-internal suspend fun openExtensionConversation(
+/** Assistant space attested by the binding or a completed turn for the same target. */
+internal data class ExtensionSpace(val assistantSpace: String) {
+    init {
+        require(assistantSpace.isNotBlank())
+    }
+
+    fun matches(row: Session): Boolean = row.space == assistantSpace
+}
+
+/** Shared by embedded history and explicit full-screen navigation. */
+internal suspend fun verifiedExtensionConversationKey(
     visit: ExtensionConversationVisit,
     bound: SessionKey,
     namespace: String?,
     defaultManager: String,
+    space: ExtensionSpace? = null,
+    archived: Boolean = false,
     lookup: suspend (Session) -> Session?,
-    navigate: (ChatRoute) -> Unit,
-): Boolean {
+): SessionKey? {
     if (!visit.isCurrent() || bound.machineId.isBlank() || bound.sessionId.isBlank() ||
-        GroupKeys.namespaceOf(bound.machineId) != null) return false
+        GroupKeys.namespaceOf(bound.machineId) != null) return null
     val key = GroupKeys.key(bound, namespace)
-    val row = lookup(Session(key.machineId, key.sessionId)) ?: return false
+    val row = lookup(Session(key.machineId, key.sessionId)) ?: return null
     currentCoroutineContext().ensureActive()
-    if (!visit.isCurrent() || row.key != key || !row.assistant || row.deleted || row.isSpace ||
-        (row.manager ?: defaultManager) != visit.origin.manager) return false
-    navigate(ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant))
-    return true
+    if (!visit.isCurrent() || row.key != key || !row.assistant || row.deleted || (!archived && row.archived) ||
+        (row.manager ?: defaultManager) != visit.origin.manager) return null
+    if (space?.matches(row) ?: !row.isSpace) return key
+    return null
 }

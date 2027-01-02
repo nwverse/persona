@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,7 +50,7 @@ func runHereOn(t *testing.T, fg []any, procs map[int]proc) (inputs []string, fil
 		}
 		// Whatever was typed, the agent comes up, so a start that typed the wrong line fails below instead of waiting
 		// for an agent that never comes.
-		left, _ := filepath.Glob(filepath.Join(n.dir, startScriptPrefix+"*"))
+		left, _ := filepath.Glob(filepath.Join(n.dir, startfile.StartScriptPrefix+"*"))
 		mu.Lock()
 		for _, path := range left {
 			if b, err := os.ReadFile(path); err == nil {
@@ -134,7 +136,7 @@ func TestWindowsRunAgentHereReadsBelowHerdrsShell(t *testing.T) {
 					t.Fatalf("typed %q (start files %q), want one native script invocation", inputs, files)
 				}
 				for path, body := range files {
-					if !strings.HasPrefix(filepath.Base(path), startScriptPrefix) || filepath.Ext(path) != ".ps1" ||
+					if !strings.HasPrefix(filepath.Base(path), startfile.StartScriptPrefix) || filepath.Ext(path) != ".ps1" ||
 						strings.TrimSpace(inputs[0]) != "& "+powerShellQuote(path) {
 						t.Fatalf("typed %q for %q, want only & '<agent-start-*.ps1>'", inputs, path)
 					}
@@ -148,7 +150,7 @@ func TestWindowsRunAgentHereReadsBelowHerdrsShell(t *testing.T) {
 					if err == nil || !strings.Contains(err.Error(), "must run PowerShell 7 (pwsh.exe)") {
 						t.Fatalf("error %v, want the PowerShell 7 requirement", err)
 					}
-				} else if rpcCode(err) != tc.want {
+				} else if runtimeextras.RPCCode(err) != tc.want {
 					t.Fatalf("error %v, want %s", err, tc.want)
 				}
 				if len(inputs) != 0 || len(files) != 0 {
@@ -166,7 +168,7 @@ func TestRunAgentHereOffWindowsReadsHerdrOnly(t *testing.T) {
 	windowsHerdrFront = false
 	t.Cleanup(func() { windowsHerdrFront = old })
 	inputs, _, err := runHereOn(t, []any{shellProc(100, `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`)}, nil)
-	if rpcCode(err) != "pane_not_at_prompt" || len(inputs) != 0 {
+	if runtimeextras.RPCCode(err) != "pane_not_at_prompt" || len(inputs) != 0 {
 		t.Fatalf("typed %q, error %v; want main's refusal", inputs, err)
 	}
 }

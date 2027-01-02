@@ -76,7 +76,7 @@ func queueOf(t interface{ Fatal(...any) }, texts ...string) (*Process, *queueCLI
 	c.p = newProcess(agentexec.ProcessStart{Agent: "claude", Stdin: c})
 	for i, text := range texts {
 		in := agentexec.ProcessInput{Text: text, Content: agentexec.MessageContent(contentOf([]map[string]any{{"type": "text", "text": fmt.Sprint(i)}}))}
-		if err := c.p.WriteInput(in); err != nil {
+		if err := c.p.writeInput(in); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -87,16 +87,16 @@ func queueOf(t interface{ Fatal(...any) }, texts ...string) (*Process, *queueCLI
 // out only its target.
 func TestQueueEditRefusesAnotherQueueThanExpected(t *testing.T) {
 	p, cli := queueOf(t, "A", "B")
-	_, edited, err := p.EditQueue(t.Context(), []int{}, []string{"A"})
+	_, edited, err := p.EditQueue(t.Context(), []int{}, []string{"A"}, "")
 	if wantQueueChanged(t, err); edited || !slices.Equal(cli.tags, []string{"0", "1"}) {
 		t.Fatalf("queue %q; want both kept", cli.tags)
 	}
-	if edit, edited, err := p.EditQueue(t.Context(), []int{1}, []string{"A", "B"}); err != nil || !edited || !slices.Equal(edit.Queue, []string{"A", "B"}) || !slices.Equal(cli.tags, []string{"1"}) {
+	if edit, edited, err := p.EditQueue(t.Context(), []int{1}, []string{"A", "B"}, ""); err != nil || !edited || !slices.Equal(edit.Queue, []string{"A", "B"}) || !slices.Equal(cli.tags, []string{"1"}) {
 		t.Fatalf("edit = %+v, %v, queue %q; want only B kept", edit, err, cli.tags)
 	}
-	_, _, err = p.EditQueue(t.Context(), []int{}, []string{}) // an empty expected queue is one too
+	_, _, err = p.EditQueue(t.Context(), []int{}, []string{}, "") // an empty expected queue is one too
 	wantQueueChanged(t, err)
-	if _, _, err := p.EditQueue(t.Context(), []int{}, nil); err != nil || len(cli.tags) != 0 {
+	if _, _, err := p.EditQueue(t.Context(), []int{}, nil, ""); err != nil || len(cli.tags) != 0 {
 		t.Fatalf("an app that names no queue = %v, queue %q; want it emptied as before", err, cli.tags)
 	}
 }
@@ -108,7 +108,7 @@ func TestCodexQueueEditRefusesAnotherQueueThanExpected(t *testing.T) {
 		methods = append(methods, method)
 		return json.Unmarshal([]byte(`{"data":[{"id":"1","input":[{"type":"text","text":"A"}]},{"id":"2","input":[{"type":"text","text":"B"}]}]}`), out)
 	}
-	_, err := CodexEditQueue(t.Context(), call, nil, "thread", []int{1}, []string{"B"}, func() string { return "" })
+	_, err := CodexEditQueue(t.Context(), call, nil, "thread", []int{1}, []string{"B"}, "")
 	if wantQueueChanged(t, err); len(methods) != 1 {
 		t.Fatalf("calls %q; want the read only", methods)
 	}

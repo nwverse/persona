@@ -123,7 +123,7 @@ export interface AdminMachine {
   state: MachineState;
   tailcat?: boolean;
   address?: string; // service: the connector's host:port
-  proxy?: string; // service: socks5://… it is dialed through (no password)
+  proxy?: string; // service: http:// or socks5://… it is dialed through (no password)
   hub_id?: string; // the hub it is reached through now
   paths?: MachinePath[];
   link_switch?: MachineLinkSwitch; // switching this ssh computer to Persona Link (#10662); absent from older hubs
@@ -520,7 +520,32 @@ export interface ExtensionRollbackAffordance {
   target?: "previous" | "builtin" | string;
 }
 
+export interface StorageOffer {
+  items: { source: string; request_id?: string; retired_at: string; bytes: number; records?: number; managed_keys?: boolean }[];
+  empty_request_id?: string;
+  occupied?: boolean;
+}
+
+export interface MailNameCandidate {
+  generation: string;
+  display_name: string;
+}
+
+export interface MailNameAccount {
+  account_id: string;
+  email: string;
+  provider: string;
+  candidates: MailNameCandidate[];
+}
+
+export interface MailNameRecoveryView {
+  accounts: MailNameAccount[];
+  pending: boolean;
+}
+
 export interface AdminExtension {
+  reconnect?: StorageOffer;
+  keep_data_reason?: string;
   id: string;
   name: string;
   kind: string;
@@ -559,6 +584,7 @@ export interface AdminExtensions {
 }
 
 export interface ExtensionPreview {
+  reconnect?: StorageOffer;
   bundle?: ExtensionPreview[];
   unresolved?: string[];
   depends?: import("../lib/extension-model").DependencyState[];

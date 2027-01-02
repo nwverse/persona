@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,7 +69,7 @@ func TestMainCompactWindowGoesWithLeaderConversations(t *testing.T) {
 			t.Fatalf("assistant.model: %v %v %v", out, handled, err)
 		}
 		got["assistant.model"] = m["main_compact_window"]
-		if err := s.deliverRelay(ctx, "server", id, relayMsg{Tool: noticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
+		if err := s.deliverRelay(ctx, "server", id, relay.Message{Tool: relay.NoticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
 		got["relay"] = f.lastSend(t)["main_compact_window"]

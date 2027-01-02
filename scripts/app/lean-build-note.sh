@@ -8,8 +8,9 @@
 #   scripts/app/lean-build-note.sh
 cd "$(dirname "$0")/../.." || exit 0
 WATCH=(apple/PersonaWatch apple/PersonaWatchWidgets)
-# Only packages built by the omitted targets belong here (#11250). The lean host still builds PersonaAppCore.
-WATCH_AND_SHARE=(apple/Shared apple/PersonaShare apple/Packages/PersonaWire apple/Packages/PersonaClientInfo)
+# Only packages used by Watch or Share belong here (#11250).
+# The lean host still builds PersonaAppCore, PersonaSettings, PersonaChat and PersonaAssistant.
+WATCH_AND_SHARE=(apple/Shared apple/PersonaShare apple/Packages/PersonaWire apple/Packages/PersonaClientInfo apple/Packages/PersonaDesign)
 base=$(git merge-base HEAD origin/main 2>/dev/null) || exit 0
 changed=$({
   git diff --name-only "$base" -- "${WATCH[@]}" "${WATCH_AND_SHARE[@]}" &&

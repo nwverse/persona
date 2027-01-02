@@ -56,12 +56,12 @@ func TestReadAttachmentBoundsAndAbort(t *testing.T) {
 		}
 	})
 
-	t.Run("phase 1 oversized RFC822.SIZE rejects without BODY.PEEK and keeps conn reusable", func(t *testing.T) {
+	t.Run("oversized RFC822.SIZE aborts promptly without retry and unsolicited fetch is ignored", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		a := &MailAccount{ID: "att-p1", Email: "me@example.com", Username: "me", Password: "pw", IMAPHost: "example.test", IMAPPort: 143, IMAPSecurity: "none"}
-		const oversizedBytes = 60 << 20
-		var dials, bodyFetchesUID1 atomic.Int32
+		const oversizedBytes = maxAttachmentStreamBytes + (2 << 20)
+		var dials atomic.Int32
 		var wg sync.WaitGroup
 		dial := func(context.Context, string) (net.Conn, error) {
 			client, peer := net.Pipe()
@@ -86,25 +86,19 @@ func TestReadAttachmentBoundsAndAbort(t *testing.T) {
 						fmt.Fprint(peer, "* 2 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n")
 					case "UID":
 						uid := fields[3]
-						hasBody := strings.Contains(line, "BODY.PEEK")
 						switch uid {
 						case "1":
-							if hasBody {
-								bodyFetchesUID1.Add(1)
-							}
 							fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE %d)\r\n", oversizedBytes)
 						case "2":
-							if !hasBody {
-								fmt.Fprintf(peer, "* 2 FETCH (UID 2 RFC822.SIZE %d)\r\n", len(smallRaw))
-							} else {
-								// Also verify unsolicited UID 99 before UID 2 is safely drained & ignored.
-								const extra = "From: x@example.com\r\n\r\nunsolicited"
-								fmt.Fprintf(peer, "* 99 FETCH (UID 99 BODY[] {%d}\r\n%s)\r\n", len(extra), extra)
-								fmt.Fprintf(peer, "* 2 FETCH (UID 2 RFC822.SIZE %d BODY[] {%d}\r\n%s)\r\n", len(smallRaw), len(smallRaw), smallRaw)
-							}
+							// Also verify unsolicited UID 99 before UID 2 is safely drained & ignored.
+							const extra = "From: x@example.com\r\n\r\nunsolicited"
+							fmt.Fprintf(peer, "* 99 FETCH (UID 99 BODY[] {%d}\r\n%s)\r\n", len(extra), extra)
+							fmt.Fprintf(peer, "* 2 FETCH (UID 2 RFC822.SIZE %d BODY[] {%d}\r\n%s)\r\n", len(smallRaw), len(smallRaw), smallRaw)
 						}
 					}
-					fmt.Fprintf(peer, "%s OK done\r\n", fields[0])
+					if _, err := fmt.Fprintf(peer, "%s OK done\r\n", fields[0]); err != nil {
+						return
+					}
 				}
 			}()
 			return client, nil
@@ -123,29 +117,29 @@ func TestReadAttachmentBoundsAndAbort(t *testing.T) {
 
 		_, data, err := s.FetchAttachment(ctx, "att-p1", 1, "INBOX", smallAttID, MaxAttachmentBytes)
 		var tooLarge *MessageTooLargeError
-		if !errors.As(err, &tooLarge) || tooLarge.Size != oversizedBytes || tooLarge.Limit != MaxMessageBytes || tooLarge.HTTPStatus() != http.StatusRequestEntityTooLarge || data != nil {
+		if !errors.As(err, &tooLarge) || tooLarge.Size != oversizedBytes || tooLarge.Limit != maxAttachmentStreamBytes || tooLarge.HTTPStatus() != http.StatusRequestEntityTooLarge || data != nil {
 			t.Fatalf("oversized FetchAttachment = %v (%#v) data=%d, want 413 MessageTooLargeError", err, tooLarge, len(data))
 		}
-		if bodyFetchesUID1.Load() != 0 {
-			t.Fatalf("oversized UID 1 issued %d BODY.PEEK fetches, want 0", bodyFetchesUID1.Load())
+		if dials.Load() != 1 || host.cached.client != nil {
+			t.Fatalf("after oversized RFC822.SIZE abort: dials=%d cached=%v, want 1 false", dials.Load(), host.cached.client != nil)
 		}
-		// Follow-up valid attachment reuses the same connection cleanly.
+		// Follow-up valid attachment dials cleanly and ignores unsolicited UID 99.
 		meta, data, err := s.FetchAttachment(ctx, "att-p1", 2, "INBOX", smallAttID, MaxAttachmentBytes)
 		if err != nil || string(data) != "abc" || meta.Filename != "test.pdf" {
 			t.Fatalf("follow-up FetchAttachment = %+v %q %v", meta, data, err)
 		}
-		if dials.Load() != 1 {
-			t.Fatalf("dials = %d, want 1", dials.Load())
+		if dials.Load() != 2 {
+			t.Fatalf("dials = %d, want 2", dials.Load())
 		}
 	})
 
-	t.Run("phase 2 lying size literal and binary section abort promptly without retry", func(t *testing.T) {
+	t.Run("lying size literal and binary section abort promptly without retry", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		dir := t.TempDir()
 		t.Setenv("TMPDIR", dir)
 		a := &MailAccount{ID: "att-p2", Email: "me@example.com", Username: "me", Password: "pw", IMAPHost: "example.test", IMAPPort: 143, IMAPSecurity: "none"}
-		const giantLiteral = 52 << 20
+		const giantLiteral = maxAttachmentStreamBytes + (2 << 20)
 		var dials atomic.Int32
 		var bytesWritten atomic.Int64
 		var wg sync.WaitGroup
@@ -176,43 +170,31 @@ func TestReadAttachmentBoundsAndAbort(t *testing.T) {
 						fmt.Fprint(peer, "* 3 EXISTS\r\n* OK [UIDVALIDITY 6] ok\r\n")
 					case "UID":
 						uid := fields[3]
-						hasBody := strings.Contains(line, "BODY.PEEK")
 						switch uid {
 						case "1":
-							if !hasBody {
-								fmt.Fprint(peer, "* 1 FETCH (UID 1 RFC822.SIZE 100)\r\n")
-							} else {
-								fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODY[] {%d}\r\n", giantLiteral)
-								rem := giantLiteral
-								for rem > 0 {
-									w, err := peer.Write(chunk[:min(len(chunk), rem)])
-									bytesWritten.Add(int64(w))
-									if err != nil {
-										return
-									}
-									rem -= w
+							fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODY[] {%d}\r\n", giantLiteral)
+							rem := giantLiteral
+							for rem > 0 {
+								w, err := peer.Write(chunk[:min(len(chunk), rem)])
+								bytesWritten.Add(int64(w))
+								if err != nil {
+									return
 								}
-								return
+								rem -= w
 							}
+							return
 						case "2":
-							if !hasBody {
-								fmt.Fprint(peer, "* 2 FETCH (UID 2 RFC822.SIZE 100)\r\n")
-							} else {
-								// Unexpected oversized BINARY[] section.
-								fmt.Fprintf(peer, "* 2 FETCH (UID 2 BINARY[] {%d}\r\n", giantLiteral)
-								_, _ = peer.Write(chunk)
-								return
-							}
+							// Unexpected oversized BINARY[] section.
+							fmt.Fprintf(peer, "* 2 FETCH (UID 2 BINARY[] {%d}\r\n", giantLiteral)
+							_, _ = peer.Write(chunk)
+							return
 						case "3":
-							if !hasBody {
-								fmt.Fprintf(peer, "* 3 FETCH (UID 3 RFC822.SIZE %d)\r\n", len(smallRaw))
-							} else if n == 3 {
+							if n == 3 {
 								// Mid-literal drop triggers clean retry on dial 4.
 								fmt.Fprintf(peer, "* 3 FETCH (UID 3 BODY[] {%d}\r\n%s", len(smallRaw), smallRaw[:20])
 								return
-							} else {
-								fmt.Fprintf(peer, "* 3 FETCH (UID 3 BODY[] {%d}\r\n%s)\r\n", len(smallRaw), smallRaw)
 							}
+							fmt.Fprintf(peer, "* 3 FETCH (UID 3 BODY[] {%d}\r\n%s)\r\n", len(smallRaw), smallRaw)
 						}
 					}
 					if _, err := fmt.Fprintf(peer, "%s OK done\r\n", fields[0]); err != nil {
@@ -265,61 +247,6 @@ func TestReadAttachmentBoundsAndAbort(t *testing.T) {
 			t.Fatalf("spool dir retained %d files (err=%v)", len(files), err)
 		}
 	})
-
-	t.Run("phase 1 unexpected literal returns ErrUnexpectedFetchResponse", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		a := &MailAccount{ID: "att-probe", Email: "me@example.com", Username: "me", Password: "pw", IMAPHost: "example.test", IMAPPort: 143, IMAPSecurity: "none"}
-		var dials atomic.Int32
-		var wg sync.WaitGroup
-		dial := func(context.Context, string) (net.Conn, error) {
-			client, peer := net.Pipe()
-			dials.Add(1)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer peer.Close()
-				fmt.Fprint(peer, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
-				sc := bufio.NewScanner(peer)
-				for sc.Scan() {
-					line := sc.Text()
-					fields := strings.Fields(line)
-					if len(fields) < 2 {
-						continue
-					}
-					switch fields[1] {
-					case "CAPABILITY":
-						fmt.Fprint(peer, "* CAPABILITY IMAP4rev1\r\n")
-					case "LOGIN":
-					case "EXAMINE", "SELECT":
-						fmt.Fprint(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n")
-					case "UID":
-						part := strings.Repeat("x", 8<<10)
-						_, _ = fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE 100 BODY[] {%d}\r\n%s)\r\n", len(part), part)
-						return
-					}
-					fmt.Fprintf(peer, "%s OK done\r\n", fields[0])
-				}
-			}()
-			return client, nil
-		}
-		host := newReaderHost(t, a)
-		host.dial = func(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
-			return DialIMAP(ctx, a, dial, func() (string, error) { return "", nil }, nil)
-		}
-		s := NewIMAP(host, IMAPLimits{})
-		t.Cleanup(func() {
-			if host.cached.client != nil {
-				host.cached.client.Close()
-			}
-			wg.Wait()
-		})
-
-		_, _, err := s.FetchAttachment(ctx, "att-probe", 1, "INBOX", smallAttID, MaxAttachmentBytes)
-		if !errors.Is(err, ErrUnexpectedFetchResponse) || errors.Is(err, ErrMessageTooLarge) || dials.Load() != 1 {
-			t.Fatalf("unexpected probe literal err=%v dials=%d, want ErrUnexpectedFetchResponse (1 dial)", err, dials.Load())
-		}
-	})
 }
 
 type literalReader struct {
@@ -333,12 +260,12 @@ func newTestLiteral(s string) imap.LiteralReader {
 	return &literalReader{Reader: strings.NewReader(s), size: int64(len(s))}
 }
 
-type fakeFetchMessage struct {
+type boundedFakeFetchMessage struct {
 	items []imapclient.FetchItemData
 	idx   int
 }
 
-func (m *fakeFetchMessage) Next() imapclient.FetchItemData {
+func (m *boundedFakeFetchMessage) Next() imapclient.FetchItemData {
 	if m.idx >= len(m.items) {
 		return nil
 	}
@@ -347,14 +274,14 @@ func (m *fakeFetchMessage) Next() imapclient.FetchItemData {
 	return item
 }
 
-type fakeFetchStream struct {
-	msgs    []*fakeFetchMessage
+type boundedFakeFetchStream struct {
+	msgs    []*boundedFakeFetchMessage
 	idx     int
 	aborted int
 	closed  bool
 }
 
-func (s *fakeFetchStream) next() fetchMessage {
+func (s *boundedFakeFetchStream) next() fetchMessage {
 	if s.idx >= len(s.msgs) {
 		return nil
 	}
@@ -363,16 +290,16 @@ func (s *fakeFetchStream) next() fetchMessage {
 	return msg
 }
 
-func (s *fakeFetchStream) close() error {
+func (s *boundedFakeFetchStream) close() error {
 	s.closed = true
 	return nil
 }
 
-func (s *fakeFetchStream) abort(fetchMessage, io.Reader, int64) {
+func (s *boundedFakeFetchStream) abort(fetchMessage, io.Reader, int64) {
 	s.aborted++
 }
 
-func (s *fakeFetchStream) waitClosed() {}
+func (s *boundedFakeFetchStream) waitClosed() {}
 
 func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 	const (
@@ -415,11 +342,11 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 	t.Run("unsolicited BODY before UID resets spool and serves subsequent target UID", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
-			msgs []*fakeFetchMessage
+			msgs []*boundedFakeFetchMessage
 		}{
 			{
 				name: "unsolicited BODY-before-UID then target UID-before-BODY",
-				msgs: []*fakeFetchMessage{
+				msgs: []*boundedFakeFetchMessage{
 					{items: []imapclient.FetchItemData{
 						imapclient.FetchItemDataBodySection{Literal: newTestLiteral(unsolicitedRaw)},
 						imapclient.FetchItemDataUID{UID: 99},
@@ -433,7 +360,7 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 			},
 			{
 				name: "unsolicited BODY-before-UID then target BODY-before-UID",
-				msgs: []*fakeFetchMessage{
+				msgs: []*boundedFakeFetchMessage{
 					{items: []imapclient.FetchItemData{
 						imapclient.FetchItemDataBodySection{Literal: newTestLiteral(unsolicitedRaw)},
 						imapclient.FetchItemDataUID{UID: 98},
@@ -446,7 +373,7 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 			},
 			{
 				name: "target UID followed by unsolicited BODY-before-UID preserves target",
-				msgs: []*fakeFetchMessage{
+				msgs: []*boundedFakeFetchMessage{
 					{items: []imapclient.FetchItemData{
 						imapclient.FetchItemDataUID{UID: 1},
 						imapclient.FetchItemDataBodySection{Literal: newTestLiteral(targetRaw)},
@@ -463,7 +390,7 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 				// limit == 3 matches target size ("abc") while smaller than unsolicited's 30 bytes,
 				// proving Truncate(0), Seek(0), and cappedSpool.left restoration all took effect.
 				dst := newFileSpool(f, 3)
-				stream := &fakeFetchStream{msgs: tc.msgs}
+				stream := &boundedFakeFetchStream{msgs: tc.msgs}
 				meta, err := fetchPartFromStream(stream, 1, 1, MaxMessageBytes, dst)
 				if err != nil {
 					t.Fatalf("fetchPartFromStream err = %v, want nil", err)
@@ -484,8 +411,8 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 	t.Run("only unsolicited BODY before UID fails closed with errAttachmentNotFound and empties spool", func(t *testing.T) {
 		f := newSpoolFile(t)
 		dst := newFileSpool(f, 100)
-		stream := &fakeFetchStream{
-			msgs: []*fakeFetchMessage{
+		stream := &boundedFakeFetchStream{
+			msgs: []*boundedFakeFetchMessage{
 				{items: []imapclient.FetchItemData{
 					imapclient.FetchItemDataBodySection{Literal: newTestLiteral(unsolicitedRaw)},
 					imapclient.FetchItemDataUID{UID: 99},
@@ -505,8 +432,8 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 		f := newSpoolFile(t)
 		dst := newFileSpool(f, 100)
 		budget := int64(len(unsolicitedRaw) + len(targetRaw) - 10)
-		stream := &fakeFetchStream{
-			msgs: []*fakeFetchMessage{
+		stream := &boundedFakeFetchStream{
+			msgs: []*boundedFakeFetchMessage{
 				{items: []imapclient.FetchItemData{
 					imapclient.FetchItemDataBodySection{Literal: newTestLiteral(unsolicitedRaw)},
 					imapclient.FetchItemDataUID{UID: 99},
@@ -535,8 +462,8 @@ func TestReadAttachmentUnsolicitedBodyBeforeUID(t *testing.T) {
 			limit:   100,
 			resetFn: func() error { return resetErr },
 		}
-		stream := &fakeFetchStream{
-			msgs: []*fakeFetchMessage{
+		stream := &boundedFakeFetchStream{
+			msgs: []*boundedFakeFetchMessage{
 				{items: []imapclient.FetchItemData{
 					imapclient.FetchItemDataBodySection{Literal: newTestLiteral(unsolicitedRaw)},
 					imapclient.FetchItemDataUID{UID: 99},

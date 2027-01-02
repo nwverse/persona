@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,8 +50,8 @@ func (guardrailDevices) UsageQuotaDocuments() []devices.UsageQuotaDocument {
 }
 func (*guardrailModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return guardrailDevices{} }
 func (*guardrailModelsHost) Logf(string, ...any)                     {}
-func (h *guardrailModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return assistantwire.ModelBinding{Provider: models.LauncherProvider(h.launcher)}, nil
+func (h *guardrailModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("mac", "", "mac", h.launcher, "", nil, false)
 }
 
 type guardrailRunHost struct {
@@ -61,7 +60,9 @@ type guardrailRunHost struct {
 	checked bool
 }
 
-func (*guardrailRunHost) NodeLayer() bool { return false }
+func (h *guardrailRunHost) NodeCall(ctx context.Context, machine, method string, params, out any) error {
+	return h.Call(ctx, machine, method, params, out)
+}
 func (h *guardrailRunHost) Call(ctx context.Context, machine, method string, params, out any) error {
 	if method == proto.MethodRoutineCheck {
 		h.checked = true
@@ -95,7 +96,10 @@ func TestRunTaskOnceGuardrail(t *testing.T) {
 			mh := &guardrailModelsHost{busyModelsHost: &busyModelsHost{store: b.MemStore(), taskID: task.ID}, launcher: "claude"}
 			host := &guardrailRunHost{busyScheduleHost: h, mh: mh}
 			c.host = host
-			h.models = models.New(mh)
+			h.models = models.New(mh,
+				models.WithSchedule(func() models.ScheduleCollaborator { return mh }),
+				models.WithLogicalHistory(nil, mh.PhysicalDeviceLayer),
+			)
 			if tc.refresh {
 				mh.launcher = "codex"
 				task.RunIf = &RoutineCheck{RoutineCheckParams: proto.RoutineCheckParams{Command: "true"}}

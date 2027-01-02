@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -44,9 +45,9 @@ func TestCancelledTodoCarriesItsTimeAndReason(t *testing.T) {
 func TestLegacyCancelledTodoCarriesItsTimeAndReason(t *testing.T) {
 	s, _, _ := newSupervisedService(t)
 	done := time.Date(2026, 11, 10, 8, 0, 0, 0, time.UTC)
-	putTodo(s, Todo{ID: "legacy_cancelled", Title: "旧方案停止", Origin: "conv1", DoneAt: &done, DoneBy: db.DoneByReview,
-		Supervision: &Supervision{Supervisor: "conv1", State: reviewCancelled,
-			Reviews: []TaskReview{{Verdict: reviewCancelled, Note: "由新方案接手"}}}})
+	putTodo(s, todobook.Todo{ID: "legacy_cancelled", Title: "旧方案停止", Origin: "conv1", DoneAt: &done, DoneBy: db.DoneByReview,
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewCancelled,
+			Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewCancelled, Note: "由新方案接手"}}}})
 	got := listedTodos(t, s)["legacy_cancelled"]
 	if got["done_by"] != db.DoneByReview || got["cancelled_reason"] != "由新方案接手" ||
 		got["cancelled_at"] == nil || got["cancelled_at"] != got["done_at"] {
@@ -81,7 +82,7 @@ func TestCancelledReopenedAndCompletedIsNotCancelled(t *testing.T) {
 			if _, err := s.editTodo(context.Background(), todo.ID, db.TodoEdit{Done: ptr(false)}); err != nil {
 				t.Fatal(err)
 			}
-			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.DoneBy != "" || cur.Supervision.State != reviewCancelled {
+			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.DoneBy != "" || cur.Supervision.State != todobook.ReviewCancelled {
 				t.Fatalf("the reopen fixture did not retain only the old supervision verdict: %+v", cur)
 			}
 			tc.finish(t, s, todo.ID)
@@ -109,7 +110,7 @@ func TestScopedGrantRevokedOnCancelAndDelete(t *testing.T) {
 		st := &memStore{}
 		s := newServiceOn(t, newFakeHub(), st)
 		now := time.Now()
-		putTodo(s, Todo{ID: action, DoneAt: &now, StartError: "failed"})
+		putTodo(s, todobook.Todo{ID: action, DoneAt: &now, StartError: "failed"})
 		grants := []map[string]string{{"id": "old", "todo_id": action}, {"id": "other", "todo_id": "other"}}
 		if err := st.PutSetting(ctx, autonomy.AuditStorageKey, map[string]any{"scoped_grants": grants}); err != nil {
 			t.Fatal(err)

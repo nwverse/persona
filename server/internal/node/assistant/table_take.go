@@ -9,7 +9,7 @@ import (
 )
 
 // takeLocked removes p from the conversation and provisional-key indexes and retires its runner. The caller holds the
-// owner mutex and the Node mutex; a re-verification caller additionally holds p.mu, and c.mu while p.cx is used. It must
+// owner mutex. A caller checking turn state also holds p.mu and, for a Codex turn, c.mu. It must
 // not call a Process method that takes p.mu again: use p.id and the *Locked checks instead.
 func (o *Owner) takeLocked(p *Process) {
 	if p == nil {
@@ -73,6 +73,17 @@ func (o *Owner) DetachForRestart(p *Process, tasksRevision *uint64, recovering b
 	}
 	p.invalidateUpdateTasksLocked()
 	o.takeLocked(p)
+	return true
+}
+
+// DetachForReplacement removes p for a replacement while the caller holds Node.mu and records the launch boundary and
+// resident hand-off state. The owner and process checks are atomic with removal; a failed check changes nothing.
+func (s Seat) DetachForReplacement(p *Process, tasksRevision *uint64, recovering bool, launches BoundaryLaunchKeeper) bool {
+	if !s.owner.DetachForRestart(p, tasksRevision, recovering) {
+		return false
+	}
+	p.KeepLaunch(launches)
+	s.Forget(p, true) // replacement: retire session only, keep the chain for the successor rebind (#33387 P1)
 	return true
 }
 

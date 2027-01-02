@@ -10,6 +10,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -28,9 +32,7 @@ const (
 	modelRunMax     = 10 * time.Minute
 )
 
-// modelRunSlots: at most this many runs at a time on this computer; the others wait within their own time.
-// ponytail: a fixed two, a setting if someone's computer takes more.
-var modelRunSlots = make(chan struct{}, 2)
+var modelRunSlots = modelpool.NewRunSlots(proto.DefaultModelRunSlots) // the process's: runs of the last connection's Node may still be ending
 
 // An API purpose's request answered by a launcher here; the handler zeroes the params it is handed.
 func init() { nodeRPC(proto.MethodModelRun, (*Node).modelRun) }
@@ -43,7 +45,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	if err != nil {
 		return nil, errors.New("model.run: bad params") // the decoder's error is not repeated: it may quote them
 	}
-	if !validNodeLauncherName(p.Launcher) && n.runtimeOf(p.Launcher) == nil {
+	if !launchers.ValidName(p.Launcher) && n.runtimeOf(p.Launcher) == nil {
 		return nil, fmt.Errorf("model.run: invalid launcher %q", p.Launcher)
 	}
 	if err := n.runnableLauncher(ctx, p.Launcher, p.Configured); err != nil {
@@ -59,16 +61,14 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timedOut := &rpc.Error{Code: proto.CodeModelRunTimeout, Message: fmt.Sprintf("model.run: no answer in %s", timeout.Round(time.Second))}
-	select {
-	case modelRunSlots <- struct{}{}:
-		defer func() { <-modelRunSlots }()
-	case <-ctx.Done():
+	if !modelRunSlots.Acquire(ctx) {
 		return nil, timedOut
 	}
+	defer modelRunSlots.Release()
 	// Resolve the read-only agent decision through the unified Rules engine at
 	// the model-invocation purpose; the resulting family drives the strict
 	// closed-set parse and the registered headless invoker.
-	plan, err := n.resolveLauncherPlan(ctx, proto.Launcher{Name: p.Launcher}, agentexec.ModelInvocation)
+	plan, err := n.launcherResolver(p.Launcher).Plan(ctx, proto.Launcher{Name: p.Launcher}, agentexec.ModelInvocation)
 	if err != nil {
 		return nil, fmt.Errorf("model.run: %s: %w", p.Launcher, err)
 	}
@@ -86,17 +86,17 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 			return nil, err
 		}
 	}
-	_, managed := n.managedLauncher(p.Launcher)
+	_, managed := n.managed.Launcher(p.Launcher)
 	rt := n.runtimeOf(p.Launcher)
 	req := agentexec.ModelInvokeRequest{Params: p, Timeout: timedOut}
 	// A live dynamic descriptor and invoker dispatch through driver.invoke; otherwise only the existing verified Agy paths remain.
 	if rt != nil && !managed {
-		driver, desc, _, found := agentexec.LookupDynamicModelInvoker(n.driverRegistry, rt.id(), agent)
-		if found && n.runtimes.drives(rt, driver) {
+		driver, desc, _, found := agentexec.LookupDynamicModelInvoker(n.driverRegistry, rt.ID(), agent)
+		if found && n.runtimes.Drives(rt, driver) {
 			return agentexec.InvokeDynamicModel(ctx, driver, desc, req)
 		}
-		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.localAgyRuntime() {
-			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.label())
+		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.LocalAgyRuntime() {
+			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.Label())
 		}
 		req.VerifiedRuntime = true
 	}
@@ -115,11 +115,6 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 // drives: rt is still its runtime's connection and driver, looked up before this, is rt's own. A runtime that
 // reconnects becomes the current connection first and replaces the driver after (RuntimeHost.request), so a driver that
 // passes is never another connection's.
-func (b *runtimeRegistry) drives(rt *runtimeConn, driver agentexec.ModelInvoker) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.byRuntime(rt.id()) == rt && driver == agentexec.ModelInvoker(rt.driverHello.Driver())
-}
 
 func (n *Node) modelInvoker(agent string) (agentexec.ModelInvoker, error) {
 	family, err := agentexec.ParseFamily(agent)
@@ -140,19 +135,16 @@ func WithDriverRegistry(registry *agentexec.Registry) NodeOption {
 	return func(n *Node) { n.driverRegistry = registry }
 }
 
-func (n *Node) isBuiltinAgyRuntime(h *runtimeConn) bool {
+func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 	if h == nil {
 		return false
 	}
-	h.mu.Lock()
-	builtin := h.ready && h.daemon == "" && h.builtinAgy && h.hello.Runtime == agyRuntimeID
-	inst := h.hello.Instance
-	h.mu.Unlock()
-	if !builtin {
+	at := h.Facts()
+	if !at.Ready() || !at.BuiltinCompanion() {
 		return false
 	}
 	if n.runtimeHost != nil {
-		if cur := n.runtimeHost.builtinAgyInstance(); cur != "" && cur != inst {
+		if cur := n.runtimeHost.companions.AgyStatus().Instance(); cur != "" && cur != at.Hello().Instance {
 			return false
 		}
 	}
@@ -161,22 +153,14 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeConn) bool {
 
 // localAgyRuntime: h is a ready external agy companion verified to be the node's own local agy sign-in when it said
 // hello (RuntimeHost.localAgyAccount).
-func (h *runtimeConn) localAgyRuntime() bool {
-	if h == nil {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.ready && h.localAgy
-}
 
 func (n *Node) builtinAgyExecutable() string {
 	if n.runtimeHost != nil {
-		if bin := n.runtimeHost.builtinAgyExecutable(); bin != "" {
+		if bin := n.runtimeHost.companions.AgyStatus().Bin(); bin != "" {
 			return bin
 		}
 	}
-	return findAgyExecutable()
+	return companions.FindAgyExecutable(userHome(), agentSystemDirs)
 }
 
 // tomlString formats s as a TOML basic string (JSON string escaping is a strict subset of TOML basic strings).

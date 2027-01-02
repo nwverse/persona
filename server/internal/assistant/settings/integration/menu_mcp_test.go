@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/link"
@@ -100,7 +103,7 @@ func newMenuManager(t *testing.T, store assistant.Store, restart bool) (*assista
 func newMenuMCP(t *testing.T, auto bool) (*assistant.Service, *menuMCPHub, *menuMCPStore) {
 	t.Helper()
 	st := &menuMCPStore{labsTestStore: &labsTestStore{durableBatchMemStore: newDurableBatchMemStore()}}
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{AutoApproveReversibleSettings: &auto, Lists: pintest.Migrated()})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "auto_approve_reversible_settings", &auto), Lists: pintest.Migrated()})
 	if auto {
 		seedGuidedOwner(t, st, "conv1")
 	}
@@ -271,7 +274,7 @@ func TestMCPMenuAutomaticRecheck(t *testing.T) {
 				t.Fatal("missing audit")
 			}
 			// Another writer changed the row without refreshing this manager's cache.
-			g.Put(t, st, settings.ProfileKey, assistant.Settings{AutoApproveReversibleSettings: &tc.enabled, Features: choicetest.Labs(w.UILabs{MainContextMenu: tc.choice}), Lists: pintest.Migrated()})
+			g.Put(t, st, settings.ProfileKey, assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "auto_approve_reversible_settings", &tc.enabled), Features: choicetest.Labs(w.UILabs{MainContextMenu: tc.choice}), Lists: pintest.Migrated()})
 			close(st.resolvedInsertGate)
 			if got := <-done; !got.IsError || !strings.Contains(labResultText(got), "stale") {
 				t.Fatal(labResultText(got))
@@ -364,13 +367,13 @@ func TestMCPMenuRestartPostgres(t *testing.T) {
 			<-done
 			second, observer, _ := pooltest.OpenObserved(t, url)
 			st := &menuPGStore{Store: repositorystore.New(second)}
-			if state, _, _, envelope, found, err := st.GetPreparedApproval(ctx, card.ID); err != nil || !found || state != db.PreparedApprovalPending || len(envelope) == 0 {
+			if state, _, _, envelope, found, err := st.GetPreparedApproval(ctx, card.ID); err != nil || !found || state != approvalstore.PreparedApprovalPending || len(envelope) == 0 {
 				t.Fatalf("pending approval: %q, found=%v, err=%v", state, found, err)
 			}
-			wantState, wantMenu, count := db.PreparedApprovalCompleted, w.LabOn, int32(1)
+			wantState, wantMenu, count := approvalstore.PreparedApprovalCompleted, w.LabOn, int32(1)
 			if tc.stale {
 				g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
-				wantState, wantMenu, count = db.PreparedApprovalCancelled, w.LabOff, 0
+				wantState, wantMenu, count = approvalstore.PreparedApprovalCancelled, w.LabOff, 0
 			}
 			restarted, hub := newMenuManager(t, st, true)
 			restarted.FleetUp(ctx)

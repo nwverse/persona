@@ -11,6 +11,7 @@ import (
 	"time"
 
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
 // This file is intentionally shard-untagged: fakeProgram writes a hand-written POSIX #! fake and is called by tests
@@ -87,8 +88,8 @@ func TestHerdrAgentReachesClaudeInRealShells(t *testing.T) {
 						if l.startDir != "" {
 							n.claudeStartDir.Store(&l.startDir)
 						}
-						spec := claudeLaunch{Launcher: l.launcher}
-						line := withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin), termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote))
+						spec := termherdr.Launch{Launcher: l.launcher}
+						line := classic.WithHerdrAgent(classic.TypedHerdrAgent(&herdrHost{}, "claude", bin), n.claudeCommandLine(spec, "--session-id "+startID, shellQuote))
 						args := []string{"--session-id", startID}
 						if resume {
 							argv, ok := n.claudeResumeArgv(spec, startID)

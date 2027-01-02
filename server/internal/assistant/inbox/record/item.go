@@ -224,6 +224,18 @@ func (it *InboxItem) FromTrustedSource() bool {
 	return it.SourceTrusted != nil && *it.SourceTrusted
 }
 
+// JoinTrust downgrades a trusted survivor's marker when a member whose body is merged came from the same source name
+// and is itself untrusted. Legacy rows reach the merge only after Stored backfills the built-in Lark connector; a nil
+// marker that survived that backfill means the row is genuinely unrecognized (for example a plugin-only grouping), so
+// FromTrustedSource reads it as untrusted. Other source names never downgrade, and the marker is never upgraded.
+func (it *InboxItem) JoinTrust(member *InboxItem) {
+	if it.Source != member.Source || !it.FromTrustedSource() || member.FromTrustedSource() {
+		return
+	}
+	v := false
+	it.SourceTrusted = &v
+}
+
 type InboxTaskEventMark struct {
 	TaskID assistantwire.TaskID `json:"task_id"`
 	Key    string               `json:"key"`
@@ -306,9 +318,17 @@ func (it *InboxItem) Shown() InboxItem {
 }
 
 // SourceCopy is a read-only deep copy of it for a reply or sender check to read while collection mutates the live item.
-// Under b.mu.
+// Under b.mu. The process-local fields the reflection copy cannot rewrite are detached too: captured moves, the
+// attempts' frozen transport mentions and the live timing stages.
 func (it *InboxItem) SourceCopy() InboxItem {
-	return inboxread.Clone(*it)
+	c := inboxread.Clone(*it)
+	c.externalMoves = inboxread.Clone(it.externalMoves)
+	for i, a := range c.SuggestionAttempts {
+		if a != nil {
+			c.SuggestionAttempts[i] = a.Detached()
+		}
+	}
+	return c
 }
 
 // ExtensionSlotCopy keeps the full inbox.item record except for the draft
@@ -359,6 +379,11 @@ func (it *InboxItem) Listed() InboxItem {
 	if g := CurrentSuggestion(it); g != nil {
 		g := *g
 		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && ReplySuggestionTargetChanged(it, &g)
+		if g.TargetStale {
+			g.TargetToken = ReplyTargetToken(it)
+		} else {
+			g.TargetToken = ""
+		}
 		g.Cwd = ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard, g.DraftSeq, g.DraftSeqKnown = nil, "", "", proto.ToneCardRef{}, 0, false

@@ -2,11 +2,12 @@ package assistant
 
 import (
 	"context"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
-	"time"
 )
 
 type channelSink interface {
@@ -27,14 +28,14 @@ type channelTyping interface {
 }
 
 func (s *Service) sinkFor(ctx context.Context, id string) (channelSink, error) {
-	if id == channel.Feishu {
+	v, err := s.messageChannel(ctx, id)
+	switch v.Source {
+	case channel.SourceBuiltin:
 		return feishuSink{s}, nil
+	case channel.SourcePlugin:
+		return extensionSink{s: s, id: id}, nil
 	}
-	_, ok, err := s.pluginChannelNow(ctx, id)
-	if err != nil || !ok {
-		return nil, err
-	}
-	return extensionSink{s: s, id: id}, nil
+	return nil, err
 }
 
 func (s *Service) finishUnrelatedChannelRun(id string) {
@@ -80,12 +81,12 @@ func (s *Service) sweepChannelRuns() {
 	}
 }
 func (s *Service) sinkReady(ctx context.Context, id string) bool {
-	if id == channel.Feishu {
+	sink, _ := s.sinkFor(ctx, id)
+	if _, native := sink.(feishuSink); native {
 		st, err := s.larkModule().StatusKept(ctx)
 		return err == nil && st.Ready
 	}
-	_, ok := s.pluginChannel(ctx, id)
-	return ok
+	return sink != nil
 }
 
 // FindInterruptibleRun returns the /stop callback for the live run matching match, or nil when none is interruptible.

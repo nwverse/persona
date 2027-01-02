@@ -46,54 +46,44 @@ func TestChatProviderUpdateProtocolGuard(t *testing.T) {
 	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/chat", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"changed"}`); code != 200 {
 		t.Fatalf("same protocol edit: %d %s", code, body)
 	}
-	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"messages","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m"}`); code != 200 {
+	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"messages","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key"}`); code != 200 {
 		t.Fatalf("messages create: %d %s", code, body)
 	}
 }
 
-func TestChatProviderTransportGuard(t *testing.T) {
+func TestChatProviderSupportsTransport(t *testing.T) {
 	s, hub, _ := modelService(t)
+	// Keep unconfigured purposes on an existing provider so the test provider can be deleted.
+	putLaunchers(t, s, StoredLauncher{KeySealed: sealedKeyT5(t, s, fakeKey),
+		ManagedLauncher: proto.ManagedLauncher{Name: "default-api", Kind: "api", BaseURL: "https://api.example.com", Model: "m"}})
 	mux := http.Handler(s.host.(*serviceHost))
 	for _, field := range []string{`"proxy":"http://proxy.example.com"`, `"no_proxy":"example.com"`} {
-		create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m",` + field + `}`
-		if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 400 || !strings.Contains(body, "Chat Completions") {
+		create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key",` + field + `}`
+		if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 200 {
 			t.Fatalf("create %s: %d %s", field, code, body)
 		}
-	}
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		body := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","no_proxy":"example.com"}`
-		res, err := serveHTTP(context.Background(), mux, assistantwire.HTTPRequest{Method: "POST", Path: "/api/v1/launchers", Body: []byte(body), Header: map[string][]string{"Accept-Language": {string(lang)}}}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response struct {
-			Error string `json:"error"`
-		}
-		if err := json.Unmarshal(res.Body, &response); err != nil {
-			t.Fatal(err)
-		}
-		if res.Status != http.StatusBadRequest || response.Error != i18n.T(lang, "assistant-models_launchers.err_chat_transport") {
-			t.Fatalf("lang=%s status=%d body=%s", lang, res.Status, res.Body)
+		if code, body := launcherCall(t, mux, "DELETE", "/api/v1/launchers/chat", ""); code != 200 {
+			t.Fatalf("delete %s: %d %s", field, code, body)
 		}
 	}
-	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m"}`); code != 200 {
+	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key"}`); code != 200 {
 		t.Fatalf("create: %d %s", code, body)
 	}
 	for _, field := range []string{`"proxy":"http://proxy.example.com"`, `"no_proxy":"example.com"`} {
 		update := `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m",` + field + `}`
-		if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/chat", update); code != 400 {
+		if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/chat", update); code != 200 {
 			t.Fatalf("update %s: %d %s", field, code, body)
 		}
 	}
 	hub.presets = []LauncherPreset{{ID: "team/chat", Kind: "api", API: "chat", BaseURL: "https://api.example.com", Model: "m"}}
-	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"preset","preset":"team/chat","proxy":"http://proxy.example.com"}`); code != 400 {
+	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"preset","api_key":"synthetic-key","preset":"team/chat","proxy":"http://proxy.example.com"}`); code != 200 {
 		t.Fatalf("preset: %d %s", code, body)
 	}
 	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"messages","kind":"launcher","api":"messages","base_url":"https://api.example.com","model":"m","headers":"X-Example: value","proxy":"http://proxy.example.com","no_proxy":"example.com"}`); code != 200 {
 		t.Fatalf("messages: %d %s", code, body)
 	}
-	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/messages", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m"}`); code != 400 {
-		t.Fatalf("conversion retained unsupported settings: %d %s", code, body)
+	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/messages", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key"}`); code != 200 {
+		t.Fatalf("conversion retained supported settings: %d %s", code, body)
 	}
 	// A previously stored invalid chat configuration cannot silently retain ignored settings.
 	sealed, err := s.SealKey("X-Example: value")
@@ -101,7 +91,7 @@ func TestChatProviderTransportGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "old", Kind: "api", API: "chat", BaseURL: "https://api.example.com", Model: "m", Proxy: "http://proxy.example.com"}, HeadersSealed: sealed})
-	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m"}`); code != 400 {
+	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key"}`); code != 200 {
 		t.Fatalf("retained settings: %d %s", code, body)
 	}
 	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","headers":"","proxy":""}`); code != 200 {
@@ -122,7 +112,7 @@ func TestChatProviderRejectsLaunchSettings(t *testing.T) {
 			if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 400 {
 				t.Fatalf("create: %d %s", code, body)
 			}
-			create = `{"name":"p","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m",` + field + `}`
+			create = `{"name":"p","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key",` + field + `}`
 			if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 200 {
 				t.Fatalf("messages: %d %s", code, body)
 			}
@@ -149,7 +139,7 @@ func TestChatProviderRejectsLaunchSettings(t *testing.T) {
 			t.Fatalf("lang=%s status=%d body=%s", lang, res.Status, res.Body)
 		}
 	}
-	create := `{"name":"p","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m","env":"EXAMPLE=value","timeout_ms":1000,"compact_window":1000,"max_context":1000,"effort":"high","opus_model":"m","sonnet_model":"m","haiku_model":"m","fable_model":"m","subagent_force":true}`
+	create := `{"name":"p","kind":"api","api":"messages","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key","env":"EXAMPLE=value","timeout_ms":1000,"compact_window":1000,"max_context":1000,"effort":"high","opus_model":"m","sonnet_model":"m","haiku_model":"m","fable_model":"m","subagent_force":true}`
 	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 200 {
 		t.Fatalf("create: %d %s", code, body)
 	}
@@ -161,14 +151,14 @@ func TestChatProviderRejectsLaunchSettings(t *testing.T) {
 	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m"}`); code != 400 {
 		t.Fatalf("retained timeout: %d %s", code, body)
 	}
-	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","timeout_ms":0}`); code != 200 {
+	if code, body := launcherCall(t, mux, "PUT", "/api/v1/launchers/old", `{"kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key","timeout_ms":0}`); code != 200 {
 		t.Fatalf("clear timeout: %d %s", code, body)
 	}
 }
 
 func TestChatProviderAndPurposeAcceptEffort(t *testing.T) {
 	s, mux := launcherTestService(t)
-	create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","effort":"high"}`
+	create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key","effort":"high"}`
 	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 200 {
 		t.Fatalf("create with default effort: %d %s", code, body)
 	}
@@ -215,7 +205,7 @@ func TestChatProviderAndPurposeAcceptEffort(t *testing.T) {
 
 func TestChatModelProviderIncludesStoredCapabilities(t *testing.T) {
 	s, mux := launcherTestService(t)
-	create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","effort":"high","models":[{"id":"m","no_effort":true}]}`
+	create := `{"name":"chat","kind":"api","api":"chat","base_url":"https://api.example.com","model":"m","api_key":"synthetic-key","effort":"high","models":[{"id":"m","no_effort":true}]}`
 	if code, body := launcherCall(t, mux, "POST", "/api/v1/launchers", create); code != 200 {
 		t.Fatalf("create: %d %s", code, body)
 	}
@@ -238,14 +228,14 @@ func TestChatModelProviderIncludesTierAliases(t *testing.T) {
 	}
 }
 
-func TestChatProbeRejectsUnsupportedTransport(t *testing.T) {
+func TestChatProbeSupportsTransport(t *testing.T) {
 	for _, operation := range []string{"test", "discover"} {
 		for _, tc := range []struct {
 			name, api, storedHeaders, inputHeaders, apiOverride string
 			kind                                                string
 			storedProxy, overrideHeaders, allowed, direct       bool
 		}{
-			{name: "stored proxy", api: "chat", storedProxy: true},
+			{name: "stored proxy", api: "chat", storedProxy: true, allowed: true},
 			{name: "clear headers", api: "chat", storedHeaders: "X-Example: value", overrideHeaders: true, allowed: true},
 			{name: "messages launcher headers and proxy", kind: "launcher", api: "messages", storedHeaders: "X-Example: value", storedProxy: true, allowed: true},
 		} {
@@ -303,11 +293,7 @@ func TestChatProbeRejectsUnsupportedTransport(t *testing.T) {
 						t.Fatalf("calls=%d out=%v", calls.Load(), out)
 					}
 				} else {
-					key := "assistant-models_launchers.err_chat_transport"
-					if tc.apiOverride == "messages" {
-						key = "assistant-models_launchers.err_api_transport"
-					}
-					if calls.Load() != 0 || out["error"] != i18n.T(i18n.En, key) {
+					if calls.Load() != 0 || out["error"] == nil {
 						t.Fatalf("blocked: calls=%d out=%v", calls.Load(), out)
 					}
 				}

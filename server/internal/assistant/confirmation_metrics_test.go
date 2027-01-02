@@ -142,8 +142,8 @@ func TestConfirmationMetricsDeliveryBoundary(t *testing.T) {
 	database := managerDB(t)
 	s, _ := newQuietServiceOn(t, database)
 	ix := proto.Interaction{ID: "delivery-boundary", MachineID: "computer", SessionID: "builder", Kind: proto.IxPermission, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
-	s.record(ix)
-	s.show(ix)
+	s.Record(ix)
+	s.ShowCard(ix)
 	s.tellApps(ix)
 	before := s.briefConfirmationsAt(ctx, time.Now(), time.UTC)
 	if before.UserNotified != 0 || before.AutoAuthorized != 0 {

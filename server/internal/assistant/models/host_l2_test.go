@@ -46,8 +46,6 @@ func withRootHostL2(f *serviceHost) {
 	defer f.mu.Unlock()
 	switch inner := f.serviceHostStub.Host.(type) {
 	case rootHostL2:
-	case nil:
-		f.serviceHostStub.Host = rootHostL2{Host: deviceSessionsHostT5{h: f}, h: f}
 	default:
 		f.serviceHostStub.Host = rootHostL2{Host: inner, h: f}
 	}
@@ -56,11 +54,6 @@ func withRootHostL2(f *serviceHost) {
 // AgentStartListTimeout is the root's agentStartListTimeout (tools.go): how long a start waits for its machine's
 // launcher list.
 func (r rootHostL2) AgentStartListTimeout() time.Duration { return 15 * time.Second }
-
-// SettleDelay is the root's settleDelay (tasks.go): how long a finished turn stays still before it counts as the end.
-func (r rootHostL2) SettleDelay(ctx context.Context) time.Duration {
-	return time.Duration(r.h.Hello(ctx).DoneDelayMS) * time.Millisecond
-}
 
 // launcherHealthHubL2 is the root's launcherHealthHub (testkit_launcher): launcherHealthHub with the root's answers
 // (withRootHostL2).

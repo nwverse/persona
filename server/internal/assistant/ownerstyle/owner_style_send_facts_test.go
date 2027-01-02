@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -25,7 +24,7 @@ func TestOwnerStyleRetainsManualOwnerInboxReplyAndExcludesModelAndBot(t *testing
 	userTarget := json.RawMessage(`{"chat":"feed_chat_1","identity":"user"}`)
 	botTarget := json.RawMessage(`{"chat":"feed_chat_1","identity":"bot"}`)
 
-	rows := []db.SentAsUser{
+	rows := []connectorwire.SentAsUser{
 		{
 			ID:         1,
 			At:         now.Add(-5 * time.Minute),

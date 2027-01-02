@@ -41,7 +41,7 @@ func TestTaskInputContextUsesDraftExecutionWithoutSaving(t *testing.T) {
 	if len(s.TasksView(context.Background(), nil)) != 0 {
 		t.Fatal("discovery saved a task")
 	}
-	b, _ := s.host.Models().ModelRecord(context.Background(), "task.__input_draft")
+	b, _ := s.modelsComp().ModelRecord(context.Background(), "task.__input_draft")
 	if b.Revision != 0 {
 		t.Fatal("discovery saved a model override")
 	}
@@ -75,7 +75,7 @@ func TestTaskInputToolCannotChangeApprovedRun(t *testing.T) {
 	} {
 		t.Run(edit.field, func(t *testing.T) {
 			args, _ := json.Marshal(map[string]any{"id": task.ID, edit.field: edit.value})
-			if _, err := s.ToolScheduleRoutine(t.Context(), "server", "", args); !errors.Is(err, ErrTaskSelectionsOwner) {
+			if _, err := s.ToolScheduleRoutine(t.Context(), "server", "main", args); !errors.Is(err, ErrTaskSelectionsOwner) {
 				t.Fatalf("task run settings require owner authorization, got %v", err)
 			}
 			kept, _ := taskByID(s, task.ID)
@@ -84,14 +84,14 @@ func TestTaskInputToolCannotChangeApprovedRun(t *testing.T) {
 			}
 		})
 	}
-	if _, err := s.ToolScheduleRoutine(t.Context(), "server", "", json.RawMessage(`{"id":"job","enabled":false}`)); err != nil {
+	if _, err := s.ToolScheduleRoutine(t.Context(), "server", "main", json.RawMessage(`{"id":"job","enabled":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	disabled, _ := taskByID(s, task.ID)
 	if disabled.Enabled || !disabled.PromptSelections || !disabled.Until.Equal(task.Until) {
 		t.Fatal("disabling the task changed the approved run settings")
 	}
-	if _, err := s.ToolScheduleRoutine(t.Context(), "server", "", json.RawMessage(`{"id":"job","enabled":true}`)); !errors.Is(err, ErrTaskSelectionsOwner) {
+	if _, err := s.ToolScheduleRoutine(t.Context(), "server", "main", json.RawMessage(`{"id":"job","enabled":true}`)); !errors.Is(err, ErrTaskSelectionsOwner) {
 		t.Fatalf("reactivation requires owner authorization, got %v", err)
 	}
 	// This is the last model-write check after the schedule lock was released.

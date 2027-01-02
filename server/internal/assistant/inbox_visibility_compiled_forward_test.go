@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -85,7 +86,7 @@ func TestInboxVisibilityBlocksCompiledReplyPolicyClassification(t *testing.T) {
 		{
 			name: "gateReplyPolicyQueue",
 			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *record.InboxItem) {
-				h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
+				h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
 			},
 		},
 	}
@@ -258,10 +259,8 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 		s, _, _, todoPR := prForwardHub(t, directVis)
 		now := time.Now()
 		doneAt := now.Add(-time.Minute)
-		doneTodo := Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
-		s.todos.mu.Lock()
-		s.todos.todos[doneTodo.ID] = &doneTodo
-		s.todos.mu.Unlock()
+		doneTodo := todobook.Todo{ID: "todo_finished_vis", Title: "Finished task", DoneAt: &doneAt}
+		putTodo(s, doneTodo)
 
 		// Unquarantined excluded DM mentioning an open todo's PR URL.
 		dmUnquarantined := &record.InboxItem{
@@ -315,11 +314,11 @@ func TestInboxVisibilityBlocksTodoForwardAndTaskLinks(t *testing.T) {
 
 		// Also verify superviseInbox does not alias/corrupt the caller's slice and fileTaskDone never files excluded items.
 		kept := []*record.InboxItem{dmPreLinkedDone, groupDone}
-		s.superviseInbox(ctx, kept, map[*record.InboxItem]bool{})
+		s.superviseInbox(ctx, s.inbox.inboxRefs(kept), inboxRefMap(map[*record.InboxItem]bool{}, &s.inbox))
 		if kept[0] != dmPreLinkedDone || kept[1] != groupDone {
 			t.Fatalf("superviseInbox mutated caller slice in place: %v", kept)
 		}
-		s.fileTaskDone(ctx, kept)
+		s.fileTaskDone(ctx, s.inbox.inboxRefs(kept))
 
 		s.inbox.Hold()
 		dmLinkedTodo := ""

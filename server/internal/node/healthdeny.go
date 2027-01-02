@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 )
 
 // healthDenyRules are the permission rules that keep an assistant conversation off the files of the spaces it is not
@@ -67,7 +68,7 @@ func (n *Node) healthDenyRules(cwd string) []string {
 		}
 	}
 	paths := slices.Clone(dirs)
-	for _, root := range n.healthProjectDirs() {
+	for _, root := range n.claudeDirsOwner().HealthProjectDirs() {
 		for _, d := range dirs {
 			paths = append(paths, filepath.Join(root, nonAlnum.ReplaceAllString(d, "-")))
 		}
@@ -104,7 +105,7 @@ func (n *Node) setDenyDirs(source string, list []denyDir) {
 		if !ok || sub == "" || filepath.IsAbs(d.Dir) || strings.Contains(d.Dir, "..") || !identity.ValidTrackSlug(d.Track) {
 			continue
 		}
-		dirs[filepath.Clean(n.assistantDirOf(d.Dir))] = d.Track
+		dirs[filepath.Clean(assistantguest.AssistantDirOf(n.dir, n.home, d.Dir))] = d.Track
 	}
 	identity.SetTrackDirs(source, dirs)
 }

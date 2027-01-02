@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -36,7 +37,7 @@ import (
 )
 
 func (s *Service) claimChannelMessage(id, msg string) (bool, error) {
-	admission, err := s.channels().Admit(context.Background(), id, channel.Message{ID: msg}, "")
+	admission, err := s.channels().Admit(context.Background(), id, channel.Message{ID: msg}, "", 0)
 	return admission != nil, err
 }
 
@@ -70,18 +71,24 @@ func channelReceipt(t *testing.T, store channelbook.AdmissionStore, seq int64) d
 	return row
 }
 
+func recordChannelSend(sent *[]map[string]any) appAnswer {
+	return func(p json.RawMessage) (any, error) {
+		var m map[string]any
+		if err := json.Unmarshal(p, &m); err != nil {
+			return nil, err
+		}
+		*sent = append(*sent, m)
+		return map[string]any{}, nil
+	}
+}
+
 func exampleChannelSink(f *fakeHub, maxText int) *[]map[string]any {
 	var sent []map[string]any
 	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
 		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
 			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: maxText}}}}, nil
 	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
+	f.answerApp(AppChannels, ChannelsSend, recordChannelSend(&sent))
 	return &sent
 }
 
@@ -169,12 +176,7 @@ func newTextAskServiceWithResolve(t *testing.T, resolve appAnswer, ixs ...proto.
 		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
 			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Asks: channel.AsksText}}}}, nil
 	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		notes = append(notes, m)
-		return map[string]any{}, nil
-	})
+	f.answerApp(AppChannels, ChannelsSend, recordChannelSend(&notes))
 	f.answerApp(AppInteractions, InteractionsResolve, func(p json.RawMessage) (any, error) {
 		var m map[string]any
 		_ = json.Unmarshal(p, &m)
@@ -255,12 +257,7 @@ func pluginChannelService(t *testing.T, kind channel.Kind, threads bool) (*Servi
 			Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected,
 			Capabilities: channel.Capabilities{MaxText: 4000, Threads: threads}}}}, nil
 	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
+	f.answerApp(AppChannels, ChannelsSend, recordChannelSend(&sent))
 	return newTestService(t, f), f, &sent
 }
 
@@ -538,7 +535,7 @@ func boundThread(s *Service, thread string) string {
 // threadBindingForTest is the place of a message that comes in now: it is taken, and called off before it is delivered.
 func (s *Service) threadBindingForTest(ctx context.Context, id string, m channel.Message) (channelpace.Binding, error) {
 	m.ID = cmp.Or(m.ID, fmt.Sprint("probe-", time.Now().UnixNano()))
-	a, err := s.channels().Admit(ctx, id, m, "")
+	a, err := s.channels().Admit(ctx, id, m, "", 0)
 	if err != nil {
 		return channelpace.Binding{}, err
 	}
@@ -602,7 +599,7 @@ func (s *Service) channelForward(ctx context.Context, id string, m channel.Messa
 
 // channelDeliver takes m and delivers it as ChannelReceive does, but waits until it is.
 func (s *Service) channelDeliver(ctx context.Context, id string, m channel.Message, action string) error {
-	a, err := s.channels().Admit(ctx, id, m, action)
+	a, err := s.channels().Admit(ctx, id, m, action, 0)
 	if a != nil {
 		a.Deliver()
 	}
@@ -831,7 +828,8 @@ func newBoardEnvOn(t *testing.T, st *memStore) *boardEnv {
 	e.d.setSessions("server", []proto.Session{{SessionID: "asm", Cwd: "/home/u/.persona/assistant"}})
 	e.d.setSessions("box", []proto.Session{{SessionID: "ag1", Cwd: "/code", PaneID: "%1", Title: "登录修复"}, {SessionID: "ag2", Cwd: "/code2", PaneID: "%2"}})
 	e.s = withSettings(t, e.f, New(Options{Hub: e.f, Store: func() Store { return e.st }, Logf: testLogf(t), Devices: e.d}))
-	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
+	replaceTodoRowsForTest(e.s, map[string]*todobook.Todo{})
+	replaceActiveForTest(e.s, map[[2]string]string{})
 	e.s.setBoardTimer(t, e.clk.Now, e.clk.After)
 	e.s.fleetUp.Store(true) // the fleet is up; the tests of a start before it say otherwise
 	return e
@@ -1109,7 +1107,7 @@ func ownerAsk(id, text string) botcard.MessageEvent {
 func (e *askEnv) ask(ev botcard.MessageEvent) {
 	e.t.Helper()
 	feishuHand(e.t, e.s, e.f, ev, assistantwire.FeishuFromElsewhere)
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 }
 
 // textsTo are the texts the bot wrote into chat (feishu.text with that chat_id).
@@ -1694,7 +1692,7 @@ func rootEvent(id, text string) botcard.MessageEvent {
 func (e *threadEnv) deliver(ev botcard.MessageEvent) {
 	e.t.Helper()
 	feishuSay(e.t, e.s, e.f, nil, ev, "")
-	e.s.todos.titling.Wait() // the model naming a to-do a topic opened (the fake has none to ask: the title stays)
+	e.s.tasks.titling.Wait() // the model naming a to-do a topic opened (the fake has none to ask: the title stays)
 }
 
 // handoff is a message sent on to a conversation.
@@ -1794,7 +1792,7 @@ func (s *Service) feishuCardWanted(ctx context.Context, ix proto.Interaction) bo
 }
 
 // newLarkBatchDecisionEnv: an in-memory Service with n supervised tasks, each with an active agent, for -race tests of Feishu batch decision cards.
-func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
+func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, nil)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -1824,24 +1822,20 @@ func newLarkBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
 		}
 	}
 	waitFor(t, "all task agent links", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
 		linked := 0
-		for _, td := range s.todos.todos {
+		for _, td := range todoRowsForTest(s) {
 			if len(td.Agents) == 1 {
 				linked++
 			}
 		}
 		return linked == n
 	})
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
+	var todos []todobook.Todo
+	for _, td := range todoRowsForTest(s) {
 		if len(td.Agents) == 1 {
 			todos = append(todos, *td)
 		}
 	}
-	s.todos.mu.RUnlock()
 	if len(todos) != n {
 		t.Fatalf("got %d linked todos, want %d", len(todos), n)
 	}

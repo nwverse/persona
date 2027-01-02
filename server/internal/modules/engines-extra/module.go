@@ -1,7 +1,7 @@
 // Package enginesextra provides the manager manifest for the node's optional Tern and Rex drivers.
 // The node composition root (internal/modules/all/node) registers the trusted ternhost and rexhost
-// adapters through internal/node/engineport. Their CLI clients live in the standalone Go module
-// at server/extensions/engines-extra.
+// adapters through internal/node/engineport; their CLI clients live alongside them in rexcli and
+// terncli under server/internal/modules/engines-extra.
 //
 //persona:layer library
 package enginesextra

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "legacy_offline_errors",
+      "description": "A failed start or turn matches idle and earns the live bonus, but a stopped turn stays offline.",
+      "source": "web/src/lib/legacy-agent-view.ts:inferAgentView and web/src/lib/format.ts:activityOf",
+      "derived": true,
+      "input": {
+        "query": "state:idle",
+        "now": "2026-01-02T12:00:00Z",
+        "machines": [],
+        "pins": { "sessions": [] },
+        "interactions": [],
+        "sessions": [
+          { "machine_id": "m", "session_id": "turn", "state": null, "status": "offline", "turn_error": "retry", "turn_error_kind": "transient" },
+          { "machine_id": "m", "session_id": "stop", "status": "offline", "turn_error": "cancelled", "turn_error_kind": "stopped" },
+          { "machine_id": "m", "session_id": "start", "status": "offline", "start_error": "unavailable" }
+        ]
+      },
+      "expected": [
+        { "machine_id": "m", "session_id": "start", "score": 35 },
+        { "machine_id": "m", "session_id": "turn", "score": 35 }
+      ]
+    },
+    {
+      "name": "herdr_display_titles",
+      "description": "A tab name can be a title prefix, a title substring or just location evidence depending on the original title.",
+      "source": "web/src/lib/format.ts:sessionTitle and web/src/lib/agent-search.ts:agentSearchHit (preferTab=false)",
+      "derived": true,
+      "input": {
+        "query": "orch",
+        "now": "2026-01-02T12:00:00Z",
+        "machines": [],
+        "pins": { "sessions": [] },
+        "interactions": [],
+        "sessions": [
+          { "machine_id": "m", "session_id": "named", "status": "working", "space_kind": "herdr", "slot_id": "a", "slot_name": "Orchard", "title": "Review" },
+          { "machine_id": "m", "session_id": "prompt", "status": "working", "space_kind": "herdr", "tab_id": "b", "slot_name": "Red Orchard", "title": "user@host:~/work" },
+          { "machine_id": "m", "session_id": "blank", "status": "working", "space_kind": "herdr", "slot_id": "c", "slot_name": " Orchard ", "title": "  " }
+        ]
+      },
+      "expected": [
+        { "machine_id": "m", "session_id": "blank", "score": 105 },
+        { "machine_id": "m", "session_id": "prompt", "score": 85 },
+        { "machine_id": "m", "session_id": "named", "score": 65 }
+      ]
+    }
+  ]
+}

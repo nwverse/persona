@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
@@ -31,14 +33,14 @@ func TestHerdrCoreNativeVersionCacheIgnoresShellRefresh(t *testing.T) {
 				return tc.native
 			}
 			n := &Node{dir: t.TempDir(), home: t.TempDir()}
-			ctx := withStartHost(context.Background(), host.HerdrCore)
+			ctx := startflow.WithHost(context.Background(), host.HerdrCore)
 			for i := 0; i < 2; i++ {
 				n.claudeV.set(tc.shell) // the node.info write, including a fresh empty result
 				plugins := n.claudeLoadsPlugins(ctx)
 				if plugins != tc.plugins {
 					t.Fatalf("after shell refresh %d: plugins=%v, want %v (native probes=%d)", i, plugins, tc.plugins, probes)
 				}
-				command := termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude", Plugins: plugins}, "--session-id "+sidA, shellQuote)
+				command := n.claudeCommandLine(termherdr.Launch{Launcher: "claude", Plugins: plugins}, "--session-id "+sidA, shellQuote)
 				if strings.Contains(command, " --plugin-dir ") != tc.plugins {
 					t.Fatalf("plugin flag does not follow native CLI support: %s", command)
 				}

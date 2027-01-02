@@ -1,8 +1,9 @@
 import BeautifulUI
+import PersonaAssistant
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import SwiftUI
 
 /// The Persona tab: one personal assistant (a Claude session in ~/.persona/assistant on the hub's machine) that can reach the
@@ -444,10 +445,15 @@ struct AssistantView: View {
     }
 
     /// The conversation with its top bar and the lift layer. The open iPhone Duo upright has room for the bar beside the
-    /// status bar (#7682); the iPad keeps its bar where it is (#2564), and a compact page has the drawer's or the shell's.
+    /// status bar (#7682); the iPad keeps its bar where it is (#2564), unfolded Duo landscape uses vertical side bars,
+    /// and a compact page has the drawer's or the shell's.
     private var conversationPage: some View {
         conversationWithBar
+            #if os(iOS)
+            .readsStatusBarRow(enabled: phonePage && widthClass == .regular && shell == nil && !drawerPage && split?.sideBars != true)
+            #else
             .readsStatusBarRow(enabled: phonePage && widthClass == .regular && shell == nil && !drawerPage)
+            #endif
     }
 
     private var conversationWithBar: some View {
@@ -1277,7 +1283,7 @@ struct AssistantView: View {
         // From an open conversation, New chat is the welcome page. The empty page after Clear context stays only
         // when New chat is tapped from that page (nothing is open) (#5100).
         model.forgetMainClearForNewChat(from: current)
-        if shell?.phoneChats == true { model.noteNewAssistantChat() }
+        if model.usesPhoneChats || shell?.phoneChats == true { model.noteNewAssistantChat() }
         withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.standard) {
             starterEffort = nil
             model.assistantCurrent = nil

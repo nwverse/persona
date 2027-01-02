@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -74,29 +76,22 @@ var secretRunCardWait = 10 * time.Minute
 func (s *Service) secretCards() *secrets.Component {
 	return assembly.NewSecrets(s, &s.storeApprovals, assembly.SecretsPorts{
 		AskSecretForm: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-			return s.ask(withCard(ctx, cardSecretForm), ix)
+			return s.Ask(withCard(ctx, cardSecretForm), ix)
 		},
 		HandoffApprover: func(id string) (string, bool) {
 			claim, ok := s.takeHandoffClaim(id)
 			return claim.approver.DeviceID, ok
 		},
-		OwnerCardMaxWait: func() time.Duration { return ownerCardMaxWait },
-		HandoffCardWait:  func() time.Duration { return handoffCardWait },
-		RunCardWait:      func() time.Duration { return secretRunCardWait },
-		KnowsMachine: func(machine string) bool {
-			return s.devs != nil && s.devs.Has(machine)
-		},
-		MachineByName:   s.machineByName,
-		MachineIDs:      s.machineIDs,
-		MachineName:     s.machineName,
 		VerifySession:   s.verifySecretSession,
 		AssistantCaller: s.assistantCaller,
-		IsGuestSession: func(ctx context.Context, machine, session string) (bool, error) {
-			_, guest, err := s.guestOf(ctx, machine, session)
-			return guest, err
-		},
-		Refs: func() models.LauncherSecrets { return s.refs },
-	})
+	}, secrets.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		func() models.LauncherSecrets { return s.refs },
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		func() time.Duration { return ownerCardMaxWait },
+		func() time.Duration { return handoffCardWait },
+		func() time.Duration { return secretRunCardWait },
+	))
 }
 
 // toolSecretRun is the secret_run tool (tools.go).
@@ -267,7 +262,7 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 		Summary:     summary,
 		AlwaysLabel: i18n.T(l, "assistant-secret_handoff.always", i18n.Args{"launcher": h.launcher, "machine": h.machineName}),
 		CreatedAt:   now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(handoffCardWait)}
-	r, err := s.ask(withCard(ctx, cardSecretForm), ix)
+	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	claim, vouched := s.takeHandoffClaim(ix.ID)
 	push, pushed := s.takeHandoffPush(ix.ID)
 	if err != nil {
@@ -309,19 +304,9 @@ func (s *Service) handoffUserTurn(ctx context.Context, machine, self string) boo
 const handoffTurnMost = sharedelegation.HandoffTurnMost
 
 type humanSends struct {
-	mu         sync.Mutex
-	m          map[string]map[string]humanSend
+	book       sharedelegation.HumanSends
 	share      sharedelegation.Book
 	planGrants sharedelegation.PlanGrantBook
-}
-
-type humanSend struct {
-	words      string
-	at         time.Time
-	line       string
-	void       bool
-	replyAsked bool
-	replyOnly  bool
 }
 
 func withoutContext(text string) string       { return sharedelegation.WithoutContext(text) }
@@ -410,43 +395,15 @@ func (s *Service) issuePlanShareGrants(ctx context.Context, p *TaskPlan, ownerCl
 	}
 }
 
-func (h *humanSends) note(session, id, text string)         { h.record(session, id, text, false) }
-func (h *humanSends) noteForReply(session, id, text string) { h.record(session, id, text, true) }
+func (h *humanSends) note(session, id, text string)         { h.book.Note(session, id, text) }
+func (h *humanSends) noteForReply(session, id, text string) { h.book.NoteForReply(session, id, text) }
 
 func (h *humanSends) markReplyOnly(session, id string) {
 	if session == "" || id == "" {
 		return
 	}
 	h.share.Clear(session, id)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := h.m[session]
-	sent, ok := ids[id]
-	if !ok || sent.void {
-		return
-	}
-	sent.replyOnly = true
-	ids[id] = sent
-}
-
-func (h *humanSends) record(session, id, text string, replyOnly bool) {
-	if session == "" || id == "" {
-		return
-	}
-	words := humanWords(withoutContext(text), humanWordsMost)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := h.sessionLocked(session)
-	if sent, ok := ids[id]; ok { // the same id again: the same message (the node sends it once), else nothing
-		if sent.words != words {
-			sent.void = true
-		}
-		sent.replyOnly = sent.replyOnly || replyOnly
-		ids[id] = sent
-		return
-	}
-	makeRoomLocked(ids, true)
-	ids[id] = humanSend{words: words, at: time.Now(), replyOnly: replyOnly}
+	h.book.MarkReplyOnly(session, id)
 }
 
 func (h *humanSends) voidSend(session, id string) {
@@ -454,154 +411,19 @@ func (h *humanSends) voidSend(session, id string) {
 		return
 	}
 	h.share.Clear(session, id)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.m[session]) == 0 {
-		return
-	}
-	ids := h.sessionLocked(session)
-	sent, ok := ids[id]
-	if !ok {
-		if len(ids) == 0 || !makeRoomLocked(ids, false) {
-			return
-		}
-		sent.at = time.Now()
-	}
-	sent.void = true
-	ids[id] = sent
+	h.book.VoidSend(session, id)
 }
 
-// sessionLocked is session's sends, the stale ones dropped; a conversation not known yet first drops the
-// conversations all of whose sends are stale. h.mu held.
-func (h *humanSends) sessionLocked(session string) map[string]humanSend {
-	now := time.Now()
-	if h.m == nil {
-		h.m = map[string]map[string]humanSend{}
-	}
-	ids := h.m[session]
-	if ids == nil {
-		for k, other := range h.m {
-			fresh := false
-			for _, sent := range other {
-				if now.Sub(sent.at) <= humanSendsKeep {
-					fresh = true
-					break
-				}
-			}
-			if !fresh {
-				delete(h.m, k)
-			}
-		}
-		ids = map[string]humanSend{}
-		h.m[session] = ids
-	}
-	for k, sent := range ids {
-		if now.Sub(sent.at) > humanSendsKeep {
-			delete(ids, k)
-		}
-	}
-	return ids
-}
-
-// makeRoomLocked makes room for one more in ids, which holds at most humanSendsMost: the oldest void id goes first,
-// then, when vouched ones may (vouched), the oldest of all; false when there is no room. h.mu held.
-func makeRoomLocked(ids map[string]humanSend, vouched bool) bool {
-	if len(ids) < humanSendsMost {
-		return true
-	}
-	oldest, oldestAt := "", time.Time{}
-	for _, voidOnly := range []bool{true, false} {
-		if !voidOnly && !vouched {
-			break
-		}
-		for k, sent := range ids {
-			if voidOnly && !sent.void {
-				continue
-			}
-			if oldest == "" || sent.at.Before(oldestAt) {
-				oldest, oldestAt = k, sent.at
-			}
-		}
-		if oldest != "" {
-			delete(ids, oldest)
-			return true
-		}
-	}
-	return false
-}
-
-// has: id is a send the hub vouched for into session, text (the line the node tied to it) holds its words, and line is
-// the transcript line it counts for: the first one it was read on (a picture of it, picture, is tied by the id alone,
-// on the same line).
 func (h *humanSends) has(session, id, text string, picture bool, line string) bool {
-	if session == "" || id == "" || id == firstReplySendID {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sent, ok := h.m[session][id]
-	if !ok || sent.replyOnly || !sent.matches(text, picture, line) {
-		return false
-	}
-	if sent.line == "" {
-		sent.line = line
-		h.m[session][id] = sent
-	}
-	return true
+	return h.book.Has(session, id, text, picture, line)
 }
 
-// hasFirst verifies the very first human message of a brand-new user-opened
-// conversation (recorded by Start under firstReplySendID because the first
-// transcript line has no client_msg_id; #5200). It succeeds only while no
-// subsequent SendParams has been recorded for the session, so a later turn can
-// never reuse the first message.
 func (h *humanSends) hasFirst(session, text, line string) bool {
-	if session == "" || line == "" {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := h.m[session]
-	if len(ids) != 1 {
-		return false
-	}
-	sent, ok := ids[firstReplySendID]
-	if !ok || sent.words == "" || !sent.matches(text, false, line) {
-		return false
-	}
-	if sent.line == "" {
-		sent.line = line
-		ids[firstReplySendID] = sent
-	}
-	return true
+	return h.book.HasFirst(session, text, line)
 }
 
-func (sent humanSend) matches(text string, picture bool, line string) bool {
-	return line != "" && !sent.void && time.Since(sent.at) <= humanSendsKeep &&
-		(sent.line == "" || sent.line == line) &&
-		(picture || strings.Contains(humanWords(withoutContext(text), 1<<20), sent.words))
-}
-
-// claimReply checks the input and records the attempt together, independently of other chats.
-// The caller accepts an ID-less input only on the conversation's first transcript page.
 func (h *humanSends) claimReply(session string, owner proto.Item) bool {
-	id := owner.ClientMsgID
-	if id == firstReplySendID {
-		return false
-	}
-	if id == "" {
-		id = firstReplySendID
-	}
-	line := handoffLine(owner.ID)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sent, ok := h.m[session][id]
-	if !ok || sent.replyAsked || !sent.matches(owner.Text, false, line) {
-		return false
-	}
-	sent.line, sent.replyAsked = line, true
-	h.m[session][id] = sent
-	return true
+	return h.book.ClaimReply(session, owner)
 }
 
 // userOpened: conversation id is one the user opened, as noted when it was started (never a backfill's guess), and no
@@ -619,33 +441,43 @@ type handoffClaim struct {
 	at       time.Time
 }
 
+// handoffReceipts is the secret-handoff claim and push receipts with their own lock, independent of the session list
+// and card locks.
+type handoffReceipts struct {
+	mu   sync.Mutex
+	by   map[string]handoffClaim
+	push map[string]handoffPushOutcome
+}
+
 // noteHandoffClaim records, once hand-off card id is claimed with r and before that is told, whether r is an approval from a
 // device the hub vouched for. Claims left behind by a tool that stopped waiting go after an hour.
 func (s *Service) noteHandoffClaim(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !approver.AllowsHandoff() || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
-		delete(s.fleet.handoffBy, id)
+		delete(h.by, id)
 		return
 	}
 	now := time.Now()
-	if s.fleet.handoffBy == nil {
-		s.fleet.handoffBy = map[string]handoffClaim{}
+	if h.by == nil {
+		h.by = map[string]handoffClaim{}
 	}
-	for k, c := range s.fleet.handoffBy {
+	for k, c := range h.by {
 		if now.Sub(c.at) > time.Hour {
-			delete(s.fleet.handoffBy, k)
+			delete(h.by, k)
 		}
 	}
-	s.fleet.handoffBy[id] = handoffClaim{approver: *approver, r: r, at: now}
+	h.by[id] = handoffClaim{approver: *approver, r: r, at: now}
 }
 
 // takeHandoffClaim is the approval that claimed hand-off card id, and forgets it.
 func (s *Service) takeHandoffClaim(id string) (handoffClaim, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	c, ok := s.fleet.handoffBy[id]
-	delete(s.fleet.handoffBy, id)
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, ok := h.by[id]
+	delete(h.by, id)
 	return c, ok
 }
 
@@ -664,25 +496,27 @@ func (s *Service) noteHandoffPush(id string, res NotifyResult, err error) {
 		return
 	}
 	now := time.Now()
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.handoffPush == nil {
-		s.fleet.handoffPush = map[string]handoffPushOutcome{}
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.push == nil {
+		h.push = map[string]handoffPushOutcome{}
 	}
-	for k, o := range s.fleet.handoffPush {
+	for k, o := range h.push {
 		if now.Sub(o.at) > time.Hour {
-			delete(s.fleet.handoffPush, k)
+			delete(h.push, k)
 		}
 	}
-	s.fleet.handoffPush[id] = handoffPushOutcome{res: res, err: err, at: now}
+	h.push[id] = handoffPushOutcome{res: res, err: err, at: now}
 }
 
 // takeHandoffPush is the hub's answer to hand-off card id's push, and forgets it; false when none came.
 func (s *Service) takeHandoffPush(id string) (handoffPushOutcome, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	o, ok := s.fleet.handoffPush[id]
-	delete(s.fleet.handoffPush, id)
+	h := &s.fleet.handoff
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	o, ok := h.push[id]
+	delete(h.push, id)
 	return o, ok
 }
 

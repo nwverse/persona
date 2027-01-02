@@ -64,14 +64,24 @@ func (r ownerGrantRoutines) Grant(context.Context, string, string, string, strin
 	return r.page, "server", "slot-run", "run-1", nil
 }
 
-func (h ownerGrantHost) PageRoutines() PageRoutines {
-	return ownerGrantRoutines{slotPageRoutines: slotPageRoutines{id: h.id}, page: h.page}
+func (h ownerGrantHost) newComponent() *Component {
+	return New(h,
+		WithPageRoutines(func() PageRoutines {
+			return ownerGrantRoutines{slotPageRoutines: slotPageRoutines{id: h.id}, page: h.page}
+		}),
+		WithViewSettings(func(ctx context.Context) SettingsView {
+			if h.pagesHost != nil {
+				return h.ViewSettings(ctx)
+			}
+			return SettingsView{}
+		}),
+	)
 }
 
 func TestDashboardOwnerRoutine(t *testing.T) {
 	const id = "pg_0123456789abcdef"
 	for _, page := range []*db.AssistantPageRow{nil, {ID: id, OwnerKind: "space"}, {ID: id, OwnerKind: db.AssistantPageOwnerMain}} {
-		s := New(ownerGrantHost{slotHost: slotHost{id: id}, page: page})
+		s := (ownerGrantHost{slotHost: slotHost{id: id}, page: page}).newComponent()
 		tools, err := s.PageToolListedChecked(t.Context(), "server", "slot-run", []proto.Tool{{Name: PageToolName}, {Name: "kb_search"}})
 		listed := page != nil && page.OwnerKind == db.AssistantPageOwnerMain
 		if err != nil || !hasToolNamed(tools, "kb_search") || hasToolNamed(tools, PageToolName) != listed {
@@ -100,7 +110,7 @@ func (st ownerTitleStore) AssistantPage(context.Context, string) (*db.AssistantP
 }
 
 func TestDashboardOwnerTitleConflict(t *testing.T) {
-	s := New(createHost{&pagesHost{fakeHub: newFakeHub(), store: &fakeViewsStore{}}})
+	s := (createHost{&pagesHost{fakeHub: newFakeHub(), store: &fakeViewsStore{}}}).newComponent()
 	main := PageCaller{machine: "server", session: "main-1", main: true}
 	in := pageToolInput{Action: "create", Title: "Count", Watch: json.RawMessage(`{"display":"number","question":"Count"}`)}
 	page := &db.AssistantPageRow{ID: "pg_0123456789abcdef", Status: db.AssistantPageActive, OwnerKind: db.AssistantPageOwnerMain}
@@ -135,7 +145,8 @@ func TestDashboardOwnerAlert(t *testing.T) {
 func TestDashboardOwnerTapRouting(t *testing.T) {
 	node := newNodeHubL5()
 	node.setSessions("server", proto.Session{SessionID: "conv-1", Assistant: true})
-	s := New(&pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}})
+	h := &pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}}
+	s := New(h, h.options()...)
 	for _, tc := range []struct {
 		name, kind, machine, ref, target string
 		redirect                         bool

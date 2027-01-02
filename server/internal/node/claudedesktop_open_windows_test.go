@@ -15,7 +15,7 @@ import (
 // Exercise the Windows directory discovery, app opener and authenticated pipe as one send to the original session.
 func TestSendThroughClaudeDesktopWindows(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	noPaneEnv(t)
 	shortPeerWait(t, 3*time.Second)
 	const id = "eeeeeeee-0000-4000-8000-000000000031"
@@ -29,7 +29,7 @@ func TestSendThroughClaudeDesktopWindows(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"user","message":{"role":"user","content":"hello"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	inbox := newFakeInbox(t, path)
 	opened := 0
 	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {

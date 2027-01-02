@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
@@ -24,7 +26,7 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 	t.Run("side_handover_no_owner_push", func(t *testing.T) {
 		s, f := newQuietService(t)
 		ctx := context.Background()
-		s.sideHandoverNotice(ctx, Todo{ID: "todo_handover_1", Title: "Fix build"}, "side1", "conv1", "archived")
+		s.sideHandoverNotice(ctx, todobook.Todo{ID: "todo_handover_1", Title: "Fix build"}, "side1", "conv1", "archived")
 		if got := f.pushed(); len(got) != 0 {
 			t.Fatalf("sideHandoverNotice pushed to owner: %+v", got)
 		}
@@ -38,23 +40,6 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 		}
 		if tally := todayLedgerTally(t, s); tally.Total != 0 || tally.ByKind[cardCatNone] != 0 {
 			t.Fatalf("sideHandoverNotice recorded ledger entries: %+v", tally)
-		}
-	})
-
-	t.Run("health_tell_failure_counts_as_in_person", func(t *testing.T) {
-		s, f, st := healthTellService(t)
-		_ = tellHealth(t, s, "failure-ledger", "private note")
-		st.Rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
-		s.healthTell().TellRound(t.Context(), st)
-		if len(f.pushed()) != 1 {
-			t.Fatalf("expected 1 health failure push, got %d", len(f.pushed()))
-		}
-		tally := todayLedgerTally(t, s)
-		if tally.ByKind[cardCatNone] != 0 {
-			t.Fatalf("TellRound recorded category-0 bugs: %+v", tally.Bugs)
-		}
-		if tally.ByKind[cardCatInPerson] != 1 || tally.BySource[cardCatInPerson][cardHealthTellFailed] != 1 {
-			t.Fatalf("TellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
 		}
 	})
 }

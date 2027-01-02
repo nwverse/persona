@@ -57,7 +57,7 @@ func TestInboxGroupSkipsMergedMember(t *testing.T) {
 			h.collectInbox(context.Background(), roundPoll)
 			h.waitGrouping()
 
-			for _, event := range h.Service.groupEvents("lark", "chat:F1", "", nil) {
+			for _, event := range h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil) {
 				if event.ID == member.ID {
 					t.Fatalf("merged member is a candidate: %+v", event)
 				}
@@ -112,7 +112,7 @@ func TestInboxGroupPutEventDoesNotReopenMergedMember(t *testing.T) {
 	if len(g.appends) != 1 || g.appends[0].Event != member.ID {
 		t.Fatalf("appends %+v, want the forced member append", g.appends)
 	}
-	if member.DoneAt != nil || slices.Contains(chainKinds(member), ChainReopened) {
+	if member.DoneAt != nil || slices.Contains(chainKinds(member), record.ChainReopened) {
 		t.Fatalf("merged member was reopened: %+v, chain %v", member, chainKinds(member))
 	}
 	if !survivor.Open() || survivor.DoneBy != "" {

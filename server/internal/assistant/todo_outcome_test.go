@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -159,7 +160,7 @@ func TestReviewAcceptedRecordsOutcome(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 				s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
 				args := map[string]any{"todo_id": todo.ID, "verdict": c.verdict, "note": "看过了"}
-				if c.verdict == reviewAccepted {
+				if c.verdict == todobook.ReviewAccepted {
 					args["checks"] = completeReviewChecks(todoNow(s, todo.ID))
 				}
 				raw, _ := json.Marshal(args)
@@ -167,7 +168,7 @@ func TestReviewAcceptedRecordsOutcome(t *testing.T) {
 					t.Fatalf("%s: %v", c.verdict, err)
 				}
 				doneBy := db.DoneByReview
-				if c.verdict == reviewCancelled {
+				if c.verdict == todobook.ReviewCancelled {
 					doneBy = db.DoneByCancelled
 				}
 				if done := todoNow(s, todo.ID); done.DoneAt == nil || done.DoneBy != doneBy {
@@ -337,7 +338,7 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 	if err := e.Store.PutProject(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.PutSummary(kb.KindProject, p.Slug, strings.Repeat("界", projectSummaryLongRunes+100)); err != nil {
+	if err := e.Store.PutSummary(kb.KindProject, p.Slug, strings.Repeat("界", kb.ProjectSummaryReadLimit(p)+100)); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.AppendProjectMemory(p.Slug, kb.ProjectMemoryRecord{ID: "one", Type: kb.ProjectMemoryOutcome, Conclusion: "result"}); err != nil {
@@ -350,8 +351,8 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 		t.Fatalf("summary section = %q", got)
 	}
 	_, summary, _ := strings.Cut(strings.TrimSpace(got[start+len("Project summary:\n"):end]), "\n")
-	if len([]rune(summary)) != projectSummaryLongRunes || !strings.HasSuffix(summary, "…") {
-		t.Fatalf("summary has %d runes, want %d with an ellipsis", len([]rune(summary)), projectSummaryLongRunes)
+	if len([]rune(summary)) != kb.ProjectSummaryReadLimit(p) || !strings.HasSuffix(summary, "…") {
+		t.Fatalf("summary has %d runes, want %d with an ellipsis", len([]rune(summary)), kb.ProjectSummaryReadLimit(p))
 	}
 }
 
@@ -420,11 +421,7 @@ func TestTodoOutcomeAfterReopening(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	setDone := func(at *time.Time) {
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].DoneAt = at
-		s.todos.mu.Unlock()
-	}
+	setDone := func(at *time.Time) { bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = at }) }
 	read := func() (string, []any) {
 		t.Helper()
 		output, err := s.toolTodoGet(ctx, "", "", json.RawMessage(`{"id":"td_phases"}`))

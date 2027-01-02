@@ -495,6 +495,7 @@ func isPermanentTurnErrorCode(code, text string) bool {
 	switch code {
 	case proto.TurnErrorNotLoggedIn,
 		proto.TurnErrorAuthFailed,
+		proto.TurnErrorAccountRestricted,
 		proto.TurnErrorModelFallbackUnavailable,
 		proto.TurnErrorImagesTooLarge,
 		proto.TurnErrorMediaBudgetExceeded,
@@ -522,12 +523,7 @@ func isRecoverableWorkerInterrupt(text string) bool {
 	if strings.EqualFold(text, "the Antigravity CLI signed in again") {
 		return true
 	}
-	switch text {
-	case "agy acp exited (0)", "agy acp exited (SIGTERM)", "agy acp exited (SIGKILL)":
-		return true
-	default:
-		return false
-	}
+	return turnrecovery.WorkerKillInterrupt(text, "") || text == "agy acp exited (0)"
 }
 
 // EvaluateLookingSweep decides how sweepInboxAgents should handle a Looking processing session.
@@ -547,7 +543,7 @@ func EvaluateLookingSweep(wake, hasReadyPending bool, sess proto.Session, found,
 	}
 	if sess.Status == proto.StatusWorking || sess.Status == proto.StatusBlocked || sess.Status == proto.StatusUnknown ||
 		sess.Starting || sess.State == proto.StateWorking || sess.State == proto.StateNeedsYou ||
-		sess.State == proto.StateUnknown || sess.PendingInteractions > 0 || sess.BackgroundWorking || len(sess.Queued) > 0 {
+		sess.State == proto.StateUnknown || sess.PendingInteractions > 0 || sess.BackgroundWorking || proto.HasQueuedInput(sess) {
 		return SweepWait()
 	}
 	return ClassifyLookingTurnError(sess)
@@ -694,7 +690,7 @@ func AgentStopState(sess proto.Session, turnError string, queuedRelay int, bgRun
 		return false, false, ""
 	}
 	failed = strings.TrimSpace(turnError) != ""
-	if !failed && (queuedRelay > 0 || len(sess.Queued) > 0 || bgRunning) {
+	if !failed && (queuedRelay > 0 || proto.HasQueuedInput(sess) || bgRunning) {
 		return false, false, ""
 	}
 	detail = sess.LastText

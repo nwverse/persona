@@ -1,6 +1,6 @@
 # Mail
 
-Mail connects the app and Assistant to the user's accounts over IMAP and SMTP. The built-in connector and its official market package run the same program in `server/extensions/mail/program`. The `persona_without_mail` build omits the embedded program.
+Mail connects the app and Assistant to the user's accounts over IMAP and SMTP. The built-in connector and its official market package run the same program in `extensions/mail/internal/program`. The `persona_without_mail` build omits the embedded program.
 Gmail uses "Sign In with Google" (OAuth2 + XOAUTH2) and additionally supports searching with Gmail search syntax (`X-GM-RAW`). Credentials are encrypted with the manager's `secret.key` (AES-GCM) and stored in the Postgres `mail_accounts` table; only the key stays on disk, in the manager's own directory, and a legacy `mail_accounts.json` found in the data directory is imported once and renamed. See "Credential storage" below.
 
 ## Capabilities
@@ -178,7 +178,7 @@ the system browser opens Microsoft sign-in and authorization → back to the App
   "Sent" itself, so the hub doesn't append another copy.
 - **Refresh tokens rotate**: Microsoft issues a new one on every refresh (and the old one becomes invalid), so the hub encrypts and stores it back into `oauth_enc` right away (Google doesn't rotate).
 - Credentials: `{provider: "microsoft", client_id, refresh_token}` encrypted in `mail_accounts.oauth_enc`, same as Gmail.
-- The sign-in flow lives in `server/extensions/mail/microsoft.go`. The app uses `apple/Persona/Views/Mail/MailOutlookViews.swift`.
+- The sign-in flow lives in `extensions/mail/internal/mail/microsoft.go`. The app uses `apple/Persona/Views/Mail/MailOutlookViews.swift`.
 - API: `GET` / `PUT /api/v1/mail/oauth/microsoft/config` (`{configured, client_id, source: app|config, redirect_uri}`; PUT `{client_id}`, an empty string clears it),
   `POST …/microsoft/start` (`{login_hint?}` → `{auth_url, callback_scheme, state}`), `POST …/microsoft/finish` (the callback's `{state, code}` or
   `{state, error, error_description}` → `{account}`). A callback carrying an error is still passed to the hub: it turns Microsoft's error code into what to do (see below).
@@ -219,7 +219,7 @@ the system browser opens Microsoft sign-in and authorization → back to the App
 ## Letting Persona add it
 
 The App's "Add Mail Account" page dropped "AI one-tap add" (paste some text for the model to recognize; `POST /api/v1/ai/mail-account` is gone too). Now you just tell Persona
-"add a mail account for me": the assistant adds it through `mail.accounts` of `persona_settings` (`hub/self_settings.go`, assistant only), a card on the phone asks the user for the password / authorization code,
+"add a mail account for me": the assistant adds it through `mail.accounts` of `persona_settings` (`hub/httpauth/self_settings.go`, assistant only), a card on the phone asks the user for the password / authorization code,
 and after confirmation the hub connects once with `AddAccount` before saving, the same path as the App's form. The password never passes through the model or enters the chat; the interaction history only stores `<redacted>`.
 Cards that need input have no quick-allow button in the notification; the watch and Siri prompt you to fill it in on the iPhone; an approval missing required fields doesn't consume the card. Gmail can still only be signed in from the App.
 

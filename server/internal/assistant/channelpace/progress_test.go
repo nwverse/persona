@@ -34,11 +34,13 @@ func (a *progressApp) call(_ context.Context, method string, params, result any)
 }
 
 func (a *progressApp) progress(message string, most int) Progress {
-	run := channel.Run{ID: "r1", ReplyTo: "m1", Ext: map[string]string{"chat_kind": "direct"}}
+	run := channel.Run{ID: "r1", Channel: "c", ReplyTo: "m1", Ext: map[string]string{"chat_kind": "direct"}}
 	if message != "" {
 		run.Ext["card"] = message
 	}
-	return NewProgress(channel.View{ID: "c", Capabilities: channel.Capabilities{MaxText: most, Progress: true}}, run, i18n.En, a.call, func(string, ...any) {})
+	view := channel.View{ID: "c", Kind: channel.KindIM, Source: channel.SourcePlugin, Installed: true, Enabled: true,
+		State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: most, Progress: true}}
+	return NewProgress(view, run, i18n.En, a.call, func(string, ...any) {})
 }
 
 func TestProgressIsOneMessage(t *testing.T) {
@@ -62,11 +64,12 @@ func TestProgressIsOneMessage(t *testing.T) {
 	}
 }
 
-// The answer goes into the message when it is all of it: a piece of several, or one with pictures, is sent.
+// The answer goes into the message when it is all of it: a piece of several, or one with pictures or files, is sent.
 func TestProgressIntoRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		message := rapid.SampledFrom([]string{"", noMessage, "9"}).Draw(rt, "message")
 		pieces, pictures, fails := rapid.IntRange(1, 3).Draw(rt, "pieces"), rapid.Bool().Draw(rt, "pictures"), rapid.Bool().Draw(rt, "fails")
+		files := rapid.Bool().Draw(rt, "files")
 		a := &progressApp{}
 		if fails {
 			a.err = errors.New("away")
@@ -80,7 +83,10 @@ func TestProgressIntoRapid(t *testing.T) {
 			if pictures && i == pieces-1 {
 				params["images"] = []channel.Blob{{}}
 			}
-			if took, want := into(params), message == "9" && pieces == 1 && !pictures && !fails; took != want {
+			if files && i == pieces-1 {
+				params["files"] = []channel.Blob{{}}
+			}
+			if took, want := into(params), message == "9" && pieces == 1 && !pictures && !files && !fails; took != want {
 				rt.Fatalf("piece %d of %d went into the message: %v, want %v", i, pieces, took, want)
 			}
 		}
@@ -110,6 +116,35 @@ func TestProgressTextRapid(t *testing.T) {
 		}
 		if live != "" && !strings.HasSuffix(text, "word word") && !strings.HasSuffix(text, "\nword") {
 			rt.Fatalf("the last words are missing: %q", text)
+		}
+	})
+}
+
+func TestRapidProgressRebuildsOnlyOnce(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		a := &progressApp{id: "replacement"}
+		p := a.progress("original", 0)
+		p.view.ID = channel.Feishu
+		// Draws matches the view and the run's channel identity (connectedIM/canDeliver).
+		p.run.Channel = channel.Feishu
+		edits, sends := 0, 0
+		p.call = func(ctx context.Context, method string, params, result any) error {
+			if result == nil {
+				edits++
+				return errors.New("this message is NOT a card")
+			}
+			sends++
+			return a.call(ctx, method, params, result)
+		}
+		ticks := rapid.IntRange(2, 50).Draw(rt, "ticks")
+		for range ticks {
+			if id := p.Show(t.Context(), time.Second, nil, ""); id != "" {
+				p.run.Ext["card"] = id
+				p.run.Ext["card_rebuilt"] = "1"
+			}
+		}
+		if edits != 2 || sends != 1 || p.run.Ext["card"] != noMessage {
+			rt.Fatalf("edits=%d sends=%d", edits, sends)
 		}
 	})
 }

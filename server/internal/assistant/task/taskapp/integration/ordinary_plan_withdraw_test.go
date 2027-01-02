@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -285,5 +287,180 @@ func TestOrdinaryConversationWaitingPlanGuidanceAndWithdrawal(t *testing.T) {
 	}
 	if !strings.Contains(sideAfter.Text, planID) || !strings.Contains(sideAfter.Text, "已取消") { // i18n-ignore: existing Chinese snapshot recent plan state
 		t.Fatalf("ordinary snapshot missing recent dismissed plan entry for %s:\n%s", planID, sideAfter.Text)
+	}
+}
+
+type interactiveTurnsHub struct {
+	*cleanupTestHub
+	sessions map[string]bool
+}
+
+func (h *interactiveTurnsHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == w.DeviceSessionItems {
+		var in struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(p.Params, &in) == nil && h.sessions[in.SessionID] {
+			return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Proceed"}]}`), nil
+		}
+	}
+	return h.cleanupTestHub.DeviceCall(ctx, p)
+}
+
+// TestVerifiedOwnerOrdinaryConversationStartsWritablePlanDirectly verifies that an active,
+// start-verified owner ordinary conversation (not in assistant.leaders) holds a plan supervision role
+// and starts its writable task_plan without a Start card, while backfilled/unverified, guest, and
+// external-origin ordinary conversations keep waiting on the Start card.
+func TestVerifiedOwnerOrdinaryConversationStartsWritablePlanDirectly(t *testing.T) {
+	ctx := context.Background()
+	base := &cleanupTestHub{workspaceStartHub: newWorkspaceStartHub("/example/home", "/code/app")}
+	h := &interactiveTurnsHub{
+		cleanupTestHub: base,
+		sessions: map[string]bool{
+			"owner-side": true, "backfill-side": true, "ext-side": true, "guest-side": true,
+		},
+	}
+	now := time.Now().UTC()
+	h.setSessions("server",
+		proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant"},
+		proto.Session{SessionID: "owner-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/owner-side"},
+		proto.Session{SessionID: "backfill-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/backfill-side"},
+		proto.Session{SessionID: "ext-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/ext-side"},
+		proto.Session{SessionID: "guest-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/guest"},
+	)
+	st := newOrdinaryPlanStore()
+	if err := st.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "main0001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, "assistant.origins", map[string]any{
+		"owner-side":    map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": now},
+		"backfill-side": map[string]any{"machine_id": "server", "origin": "user", "by": "backfill", "at": now},
+		"ext-side":      map[string]any{"machine_id": "server", "origin": "extension", "ref": "demo", "ext": "demo", "by": "start", "at": now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, "assistant.guests", map[string]any{
+		"guest-side": map[string]any{"machine_id": "server", "tools": []string{"kb_search"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := newService(assistant.Options{Hub: h, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
+
+	// 1. Start-verified owner ordinary conversation starts writable plan directly without Start card,
+	//    and becomes the task's supervisor without being added to assistant.leaders.
+	out, err := planCleanup(t, s, "owner-side", "", "Write a summary of the sample files.")
+	if err != nil || !strings.Contains(out, "without asking") {
+		t.Fatalf("verified owner ordinary writable plan did not start directly: %s (%v)", out, err)
+	}
+	waitWorkspaceCond(t, "owner-side worker to start", func() bool { return h.cleanupStarts() == 1 })
+
+	// 2. Backfilled, extension-opened, and guest conversations still pause on the Start card.
+	for _, blocked := range []string{"backfill-side", "ext-side", "guest-side"} {
+		res, err := planCleanup(t, s, blocked, "", "Write a summary of the sample files.")
+		if blocked == "guest-side" {
+			if err == nil && !strings.Contains(res, "needs the user's Start") {
+				t.Fatalf("guest-side unexpectedly auto-started writable plan: %s", res)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(res, "needs the user's Start") {
+			t.Fatalf("%s writable plan did not pause on Start card: %s (%v)", blocked, res, err)
+		}
+	}
+	if h.cleanupStarts() != 1 {
+		t.Fatalf("blocked callers started %d extra worker(s)", h.cleanupStarts()-1)
+	}
+}
+
+type failOriginsStore struct {
+	*ordinaryPlanStore
+	failOrigins bool
+}
+
+func (s *failOriginsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if s.failOrigins && key == "assistant.origins" {
+		return false, errors.New("simulated origin store outage")
+	}
+	return s.ordinaryPlanStore.Setting(ctx, key, out)
+}
+
+// TestOrdinaryContextExcludesInboxAndAlignsAutoStartBoundaries verifies that:
+//  1. Read-only Inbox sessions (and fail-closed unreadable origin books) never receive the Ordinary notice
+//     recommending task_plan / conversation_send / task_plan_withdraw.
+//  2. Start-verified eligible ordinary owner conversations (with plan supervision role from #50272) do not
+//     receive the Ordinary notice.
+//  3. Owner-opened channel / lark_agent conversations and backfilled/unverified ordinary conversations receive
+//     the updated Ordinary notice qualifying autonomous-eligible owner channel plans without overclaiming authority.
+func TestOrdinaryContextExcludesInboxAndAlignsAutoStartBoundaries(t *testing.T) {
+	ctx := context.Background()
+	h := &cleanupTestHub{workspaceStartHub: newWorkspaceStartHub("/example/home", "/code/app")}
+	now := time.Now().UTC()
+	h.setSessions("server",
+		proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant"},
+		proto.Session{SessionID: "lead0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/lead0001"},
+		proto.Session{SessionID: "owner-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/owner-side"},
+		proto.Session{SessionID: "inbox-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/inbox/item-1"},
+		proto.Session{SessionID: "channel-owner", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/channel-owner"},
+		proto.Session{SessionID: "lark-owner", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/lark-owner"},
+		proto.Session{SessionID: "backfill-side", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/conversations/backfill-side"},
+	)
+	st := newOrdinaryPlanStore()
+	if err := st.PutSetting(ctx, "assistant", map[string]any{
+		"machine_id": "server",
+		"main":       "main0001",
+		"leaders":    []string{"lead0001"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, "assistant.origins", map[string]any{
+		"owner-side":    map[string]any{"machine_id": "server", "origin": conversationhistory.OriginUser, "by": "start", "at": now},
+		"inbox-side":    map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "ref": "item-1", "by": "start", "at": now},
+		"channel-owner": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "feishu", "by": "start", "at": now},
+		"lark-owner":    map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": now},
+		"backfill-side": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginUser, "by": "backfill", "at": now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := newService(assistant.Options{Hub: h, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
+
+	// Read-only Inbox session, verified ordinary owner supervisor, Main, and direction leaders must NOT get Ordinary guidance.
+	for _, sid := range []string{"inbox-side", "owner-side", "main0001", "lead0001"} {
+		res := s.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: sid})
+		if strings.Contains(res.Text, "Ordinary conversation") {
+			t.Fatalf("%s unexpectedly received Ordinary conversation notice:\n%s", sid, res.Text)
+		}
+	}
+	// Inbox session specifically must not be guided toward task_plan / conversation_send / task_plan_withdraw.
+	inboxCtx := s.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "inbox-side"})
+	for _, forbidden := range []string{"task_plan_withdraw", "conversation_send"} {
+		if strings.Contains(inboxCtx.Text, forbidden) {
+			t.Fatalf("inbox-side context unexpectedly recommended %q:\n%s", forbidden, inboxCtx.Text)
+		}
+	}
+
+	// Owner-opened channel / lark_agent sessions and backfilled ordinary sessions DO get the aligned Ordinary notice.
+	for _, sid := range []string{"channel-owner", "lark-owner", "backfill-side"} {
+		res := s.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: sid})
+		for _, want := range []string{
+			"Ordinary conversation",
+			"without direct plan supervision",
+			"autonomous-eligible owner channel",
+			"task_plan_withdraw(plan_id, reason)",
+		} {
+			if !strings.Contains(res.Text, want) {
+				t.Fatalf("%s context missing %q:\n%s", sid, want, res.Text)
+			}
+		}
+	}
+
+	// Fail-closed origin store outage: isInboxSession returns true, so Ordinary guidance is suppressed rather than leaked into an unknown Inbox session.
+	failingStore := &failOriginsStore{ordinaryPlanStore: st, failOrigins: true}
+	sFail := newService(assistant.Options{Hub: h, Store: func() assistant.Store { return failingStore }, Logf: func(string, ...any) {}})
+	failCtx := sFail.Context(ctx, assistant.ContextParams{MachineID: "server", SessionID: "backfill-side"})
+	if strings.Contains(failCtx.Text, "Ordinary conversation") {
+		t.Fatalf("unreadable origin book unexpectedly injected Ordinary guidance:\n%s", failCtx.Text)
 	}
 }

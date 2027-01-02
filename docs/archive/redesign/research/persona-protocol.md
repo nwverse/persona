@@ -238,7 +238,7 @@ accounts (GET / POST / DELETE / test / mailboxes), `oauth/google/start`, `oauth/
 | `inbox` | No contents; app fetches | All | `inbox.go:241` |
 | `lark` | `feed_ids` (400 ms throttle) | All | `lark_events.go:12-44` |
 | `assistant_schedule` | No contents: scheduled tasks / follow-ups changed **[Undocumented]** | All | `assistant_schedule.go:683-689` |
-| `hook_event` | `machine_id, session_id, event, tool_name, message, last_assistant_message, cwd` **[Undocumented]** (iOS decodes then ignores) | All | `machine.go:434-441`, `server/internal/node/hooks.go:201-206` |
+| `hook_event` | `machine_id, session_id, event, tool_name, message, last_assistant_message, cwd` **[Undocumented]** (iOS decodes then ignores) | All | `machine.go:434-441`, `server/internal/node/hooks/event.go` |
 | `error` | `machine_id, session_id, error`: subscription replay failed **[Undocumented]** | This connection | `http.go:743-745` |
 
 protocol.md's `session` (single state change) has **no emitter** in code and need not be implemented.
@@ -296,7 +296,7 @@ protocol.md's `session` (single state change) has **no emitter** in code and nee
 - iOS notification actions (`ios/Persona/App/NotificationActions.swift`): authorization Allow `{allow:true}` / Deny `{allow:false}`, plan Approve `{approve:true, mode:"acceptEdits"}` /
   Send back `{approve:false, feedback:<input>}`. Allow, Approve, and Send back for revision require unlocking (`.authenticationRequired`); only permission Deny does not. Questions/terminal cards have no buttons (open to handle). Failure (410 handled, disconnected) shows local notification guidance.
 - Docs say hooks allow immediately if no app online (`docs/server/architecture.md`, "Answering questions / approving plans"), but node `ask` directly calls `interaction.create` and waits until expiry,
-  with no no-app-online bypass found (`server/internal/node/hooks.go:312-336`, `hub.go:396-429`). Code is authoritative; docs may be stale.
+  with no no-app-online bypass found (`server/internal/node/hooks/approvals.go`, `hub.go:396-429`). Code is authoritative; docs may be stale.
 
 ---
 

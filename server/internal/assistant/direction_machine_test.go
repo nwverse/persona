@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
@@ -316,15 +319,15 @@ func TestNonHubLeaderSupervisionDigestAskRoutePlanAndFallback(t *testing.T) {
 	}
 
 	// 4. Supervision digest reaches lead-box on machine "box" (keep lead-box listed on box alongside agent s1).
-	boxSessions := func(agentStatus, agentState, lastText string) {
+	boxSessions := func(agentStatus, state, lastText string) {
 		f.setSessions("box",
 			proto.Session{SessionID: "lead-box", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Box Lead"},
 			proto.Session{SessionID: "lead-no-policy", MachineID: "box", Assistant: true, SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: false}, Status: proto.StatusIdle},
-			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: agentState, LastText: lastText},
+			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: state, LastText: lastText},
 		)
 	}
 	boxSessions(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, "box", agentRef.SessionID, startRow{})
+	s.taskWorking(ctx, "box", agentRef.SessionID, turns.StartRow{})
 	boxSessions(proto.StatusDone, proto.StateUnread, "Done, all tests pass")
 	s.taskTurnEnded(ctx, "box", agentRef.SessionID)
 	waitFor(t, "non-hub lead supervision", func() bool { return len(f.noticesTo("lead-box")) == 1 })
@@ -598,28 +601,22 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 
 	now := time.Now().UTC()
 	reviewStart := now.Add(-sideReviewAfter - time.Minute)
-	todo := Todo{
+	todo := todobook.Todo{
 		ID:     "todo_remote_side",
 		Title:  "Verify build on workstation",
 		Origin: "side-box",
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor:       "side-box",
 			SupervisorSource: "explicit",
-			State:            reviewPending,
+			State:            todobook.ReviewPending,
 			UpdatedAt:        reviewStart,
 		},
 	}
-	e.s.todos.mu.Lock()
-	e.s.todos.loaded = true
-	if e.s.todos.todos == nil {
-		e.s.todos.todos = map[string]*Todo{}
-	}
-	e.s.todos.todos[todo.ID] = &todo
-	e.s.todos.mu.Unlock()
+	putTodo(e.s, todo)
 
 	// 1. Live working side conversation on box must NOT be treated as gone or away.
 	e.s.handOverUnreviewed(ctx, now)
-	if got, ok := e.s.todoNow(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "side-box" {
+	if got, ok := e.s.book().Now(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "side-box" {
 		t.Fatalf("working non-hub side conversation was falsely handed over: %+v", got.Supervision)
 	}
 
@@ -632,7 +629,7 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 	e.f.mu.Unlock()
 	e.f.setSessions("box")
 	e.s.handOverUnreviewed(ctx, now)
-	if got, ok := e.s.todoNow(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "side-box" {
+	if got, ok := e.s.book().Now(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "side-box" {
 		t.Fatalf("offline non-hub side conversation was falsely handed over: %+v", got.Supervision)
 	}
 
@@ -647,29 +644,27 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 		proto.Session{SessionID: "side-box", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Remote Side"},
 	)
 	e.s.handOverUnreviewed(ctx, now)
-	if got, ok := e.s.todoNow(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "conv1" {
+	if got, ok := e.s.book().Now(todo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "conv1" {
 		t.Fatalf("idle non-hub side conversation past review timeout should hand over to main, got %+v", got.Supervision)
 	}
 	// 4. When box is online and side-box is gone from box's ready assistant inventory, open tasks hand over to main.
-	goneTodo := Todo{
+	goneTodo := todobook.Todo{
 		ID:     "todo_remote_side_gone",
 		Title:  "Track gone side conversation",
 		Origin: "side-box",
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor:       "side-box",
 			SupervisorSource: "explicit",
 			UpdatedAt:        now,
 		},
 	}
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[goneTodo.ID] = &goneTodo
-	e.s.todos.mu.Unlock()
+	putTodo(e.s, goneTodo)
 	e.f.setSessions("box",
 		proto.Session{SessionID: "other-box", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Other"},
 	)
 	e.s.handOverUnreviewed(ctx, now)
 	e.s.handOverUnreviewed(ctx, now.Add(superviseTick)) // two passes (#33509)
-	if got, ok := e.s.todoNow(goneTodo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "conv1" {
+	if got, ok := e.s.book().Now(goneTodo.ID); !ok || got.Supervision == nil || got.Supervision.Supervisor != "conv1" {
 		t.Fatalf("gone non-hub side conversation should hand over to main after two passes, got %+v", got.Supervision)
 	}
 }

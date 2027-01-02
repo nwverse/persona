@@ -43,16 +43,13 @@ func processProgName(argv0 string) string {
 
 // UpdateProcessCensus lists the owner's agent processes without reading
 // environments or emitting command lines. Failure to enumerate is not an empty
-// source. When readArgv is nil, ProcessArgv is used.
-func UpdateProcessCensus(ctx context.Context, readArgv func(int) ([]string, error)) ([]UpdateProcess, error) {
-	if readArgv == nil {
-		readArgv = ProcessArgv
-	}
-	argvByPID, err := ownerProcessArgv(ctx, readArgv)
+// source.
+func UpdateProcessCensus(ctx context.Context) ([]UpdateProcess, error) {
+	argvByPID, err := ownerProcessArgv(ctx, ProcessArgv)
 	if err != nil {
 		return nil, err
 	}
-	return ClassifyUpdateProcesses(ctx, argvByPID, readArgv)
+	return ClassifyUpdateProcesses(ctx, argvByPID, ProcessArgv)
 }
 
 // ClassifyUpdateProcesses filters an owner process table down to known agent

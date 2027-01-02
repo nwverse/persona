@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskquiet "github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,12 +39,8 @@ func newQuietFixture(t *testing.T, s *Service, f *fakeHub, change func(*schedule
 		change(&task)
 	}
 	setTasks(s, task)
-	basis, err := s.schedule().TaskGrantBasis(context.Background(), task)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	s.schedule().NoteRound("server", task.RunSessionID, task.ID, basis, now)
+	s.schedule().NoteRound("server", task.RunSessionID, task.ID, task.ConfigBasis(), now)
 	working := proto.Session{SessionID: task.RunSessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, Rev: 6, UpdatedAt: now}
 	f.setSessions("server", working)
 	return &quietFixture{s: s, f: f, task: task,
@@ -145,11 +144,12 @@ func TestScheduleRunQuietEndsTheRunSilently(t *testing.T) {
 
 	// A restart rebuilds the mark from the history; a later run that was not quiet ends it.
 	fresh := &schedule.QuietRunBook{}
-	fresh.Restore([]schedule.ScheduleRun{got}, s.quietRowAt)
+	rowAt := func(rev int64, seen time.Time) func(proto.Session) bool { return taskquiet.NewRowAt(rev, seen).Holds }
+	fresh.Restore([]schedule.ScheduleRun{got}, rowAt)
 	if !fresh.Holds(x.done) {
 		t.Fatal("the quiet mark survives a restart")
 	}
-	fresh.Restore([]schedule.ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: schedule.RunOK}}, s.quietRowAt)
+	fresh.Restore([]schedule.ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: schedule.RunOK}}, rowAt)
 	if fresh.Holds(x.done) {
 		t.Fatal("a later ordinary run of that conversation ends the mark")
 	}
@@ -296,10 +296,10 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 		{"quiet", "", true, "", "quiet", true, "", 0},
 		{"normal", "", false, "", "ok", false, "", 0},
 		{"normal, relayed", "", false, "", "ok", true, "", 1},
-		{"normal, autonomous", settings.OrchestrationAutonomous, false, "", "ok", false, "", 1},
+		{"normal, autonomous", permissions.OrchestrationAutonomous, false, "", "ok", false, "", 1},
 		{"failed after the call", "", true, "authentication failed", schedule.RunFailed, true, "", 1}, // not transient; only its failure notice
-		{"failed after acceptance", "", true, "authentication failed", schedule.RunFailed, true, reviewAccepted, 1},
-		{"failed after cancellation", "", true, "authentication failed", schedule.RunFailed, true, reviewCancelled, 1},
+		{"failed after acceptance", "", true, "authentication failed", schedule.RunFailed, true, todobook.ReviewAccepted, 1},
+		{"failed after cancellation", "", true, "authentication failed", schedule.RunFailed, true, todobook.ReviewCancelled, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -307,17 +307,17 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				s := New(Options{Hub: f, Logf: testLogf(t)})
 				endWatchers(t)
 				setSettings(t, s, func(v *Settings) {
-					v.Main, v.OrchestrationPolicy = "main-1", c.policy
+					v.Main, v.Permissions = "main-1", savedtest.With(v.Permissions, "orchestration_policy", c.policy)
 					if c.relayOn {
 						v.Schedules.Turn(schedule.ConclusionRelayKey, true)
 					}
 				})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				x := newQuietFixture(t, s, f, func(task *schedule.Task) {
 					if c.closedState != "" {
 						task.TodoID = "closed"
-						putTodo(s, Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &Supervision{Supervisor: "previous", State: c.closedState}})
+						putTodo(s, todobook.Todo{ID: task.TodoID, DoneAt: new(time.Now()), Supervision: &todobook.Supervision{Supervisor: "previous", State: c.closedState}})
 					}
 				})
 				if c.quiet {
@@ -360,10 +360,10 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				if status != c.want || got.Quiet && got.Summary != "CI on main passed" {
 					t.Fatalf("recorded %s (%+v), want %s", status, got, c.want)
 				}
-				if len(s.relays.st.Later["previous"]) != 0 {
+				if len(laterFor(s, "previous")) != 0 {
 					t.Fatal("a closed task received the failure in addition to the main conversation")
 				}
-				if kept := s.relays.st.Later["main-1"]; len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
+				if kept := laterFor(s, "main-1"); len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
 					t.Fatalf("the main conversation kept %+v, want %d", kept, c.kept)
 				}
 			})
@@ -420,4 +420,11 @@ func runByID(t *testing.T, s *Service, id string) schedule.ScheduleRun {
 	}
 	t.Fatalf("no run %s", id)
 	return schedule.ScheduleRun{}
+}
+
+func endWatchers(t *testing.T) {
+	t.Cleanup(func() {
+		<-time.After(schedule.RunWatchTimeout + time.Hour)
+		synctest.Wait()
+	})
 }

@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -99,14 +101,6 @@ func TestAssistantRunnerHostingAndResume(t *testing.T) {
 	}
 }
 
-func TestAssistantRunnerGateEnvOnlyRewritesLocalBase(t *testing.T) {
-	env := []string{"BASE=http://127.0.0.1:123/key", "OTHER=https://example.com", "PATH=/usr/bin"}
-	got := nodeassistant.RunnerGateEnv(env, "http://127.0.0.1:456", "127.0.0.1:123")
-	if got[0] != "BASE=http://127.0.0.1:456/key" || got[1] != env[1] || got[2] != env[2] || env[0] != "BASE=http://127.0.0.1:123/key" {
-		t.Fatal(got)
-	}
-}
-
 func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 	api := newFakeAPI(t)
 	n, cwd := gateNode(t, api.URL)
@@ -116,7 +110,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	n.dir = dir
-	env, release := n.assistantLarkEnv(cwd, "fixture-session")
+	env, release := n.commandLaunch().Process(cwd, "fixture-session")
 	defer release()
 	if strings.Contains(strings.Join(env, "\n"), "test-token") {
 		t.Fatal("gate credentials in child env")
@@ -137,11 +131,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	gp := n.gates()
-	gp.mu.Lock()
-	local := gp.ln.Addr().String()
-	gp.mu.Unlock()
-	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, local)
+	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	base, _ := envOf(env, "EXAMPLE_BASE")
 	if code, _ := send(t, "GET", base+"/api/v1/me", ""); code != 200 {
 		t.Fatalf("forwarded gate status %d", code)
@@ -192,7 +182,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cwd := t.TempDir()
-	id, err := f.n.assistantSend(ctx, "", cwd, launcher, "initial turn", nil, "", "", e)
+	id, err := f.n.admitAssistant(ctx, assistantMessage{cwd: cwd, launcher: launcher, text: "initial turn"}, e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +193,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	}
 	path := filepath.Join(cwd, id+".jsonl")
 	writeFile(t, path, `{"type":"user","message":{"role":"user","content":"initial turn"}}`+"\n")
-	f.n.setPath(id, path)
+	f.n.localTranscripts.Paths().SetNow(id, path)
 
 	for i := range 2 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cacheBase(first)+"/v1/messages", strings.NewReader(cacheFixtureBody))
@@ -222,7 +212,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	}
 	cliWait(t, "runner cache trip propagates to node", first.CacheWarmTripped)
 
-	if _, err := f.n.assistantSend(ctx, id, cwd, launcher, "continue directly", nil, "", "", e); err != nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "continue directly"}, e); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -270,7 +260,7 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 				}
 				// The node process that launched it is gone, with its control connection, gate listener and launch slot (its
 				// reader closes the listener, then frees the slot). Nothing adopts the runner.
-				if _, ok := p.RunnerProc().HandOff(runnerHandoverWithin); !ok {
+				if _, ok := p.RunnerProc().HandOff(hosted.RunnerHandoverWithin); !ok {
 					t.Fatal("the runner was not handed off")
 				}
 				cliWait(t, "the earlier node to let the runner go", func() bool { return nodeassistant.RunnerIn(id) == nil })
@@ -346,7 +336,7 @@ func TestRunnerStartHandlesADataFolderTooLongForItsSockets(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(long, ".cache"))
 	t.Setenv("LOCALAPPDATA", long)
 	if runtime.GOOS != "windows" {
-		if err := runnerPathsFit(long, newUUID()); err != nil {
+		if err := hosted.RunnerPathsFit(long, newUUID()); err != nil {
 			t.Fatal(err)
 		}
 		root, err := os.ReadFile(filepath.Join(long, "run", "runner-root"))

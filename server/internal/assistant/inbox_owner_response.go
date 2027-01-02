@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -38,30 +38,30 @@ import (
 
 // judgeOwnerResponse asks the triage model what the user's response means for one item: the write when it moved
 // the item (filed, or a to-do offered) and whether CloseHandling queued a stop notice, else nil.
-func (s *Service) judgeOwnerResponse(ctx context.Context, it *record.InboxItem) (*ledger.Write, bool) {
+func (s *Service) judgeOwnerResponse(ctx context.Context, r ledger.Ref) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
+	allowed, visibilityErr := s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil {
-		s.logf("inbox: judging the owner's response on %s: %v; again on the next pass", it.ID, visibilityErr)
-		s.inbox.sources.JudgeAgain(it.ID)
+		s.logf("inbox: judging the owner's response on %s: %v; again on the next pass", r.ID(), visibilityErr)
+		s.inbox.sources.JudgeAgain(r.ID())
 		return nil, false
 	}
 	if !allowed {
 		return nil, false
 	}
-	v, due := s.inbox.sources.Response(it)
+	v, due := s.inbox.sources.Response(r)
 	if !due {
 		return nil, false
 	}
-	was, r := v.Item(), v.Item().OwnerResponse
+	was, resp := v.Item(), v.Item().OwnerResponse
 
-	line := prompts.InboxSettledLine{Mine: true, Text: r.Text, Reaction: r.Reaction, ReplyTo: r.On}
-	if r.Kind == connectorwire.OwnerResponseReaction {
+	line := prompts.InboxSettledLine{Mine: true, Text: resp.Text, Reaction: resp.Reaction, ReplyTo: resp.On}
+	if resp.Kind == connectorwire.OwnerResponseReaction {
 		line.Text = ""
 	}
-	if !r.At.IsZero() {
-		line.At = r.At.In(s.location(ctx)).Format("01-02 15:04")
+	if !resp.At.IsZero() {
+		line.At = resp.At.In(s.location(ctx)).Format("01-02 15:04")
 	}
 	verdict, ok := s.askSettledVerdict(ctx, was.Title, was.Summary, was.Context, []prompts.InboxSettledLine{line})
 	if !ok {
@@ -70,7 +70,7 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *record.InboxItem) 
 
 	w, tell, moved := v.Responded(verdict.state, verdict.why, verdict.todo, time.Now())
 	if moved {
-		s.logf("inbox: %s moved while its owner's response was judged; again on the next pass", it.ID)
+		s.logf("inbox: %s moved while its owner's response was judged; again on the next pass", r.ID())
 	}
 	return w, tell
 }
@@ -78,9 +78,11 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *record.InboxItem) 
 const ownerPromiseClassifications = "inbox.owner_promise_classifications"
 
 type promiseObservationStore interface {
-	HasSentAsUserMessage(context.Context, string, time.Time) (bool, error)
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
+}
+type promiseSentMessageStore interface {
+	HasSentAsUserMessage(context.Context, string, time.Time) (bool, error)
 }
 
 type promiseClassification struct {
@@ -101,6 +103,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 
 	out := make([]connector.InboxThing, 0, len(src.Things))
 	st, _ := s.store().(promiseObservationStore)
+	sentSt, _ := sentstore.Resolve[promiseSentMessageStore](s.store())
 	cfg, cfgErr := s.inboxConfigFresh(ctx)
 	now := time.Now()
 	todosReady := s.ensureTodosLoaded(ctx) == nil
@@ -121,13 +124,17 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 			out = append(out, t)
 			continue
 		}
-		if cfgErr != nil || st == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
+		if cfgErr != nil || st == nil || sentSt == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
 			now.Sub(t.At) > 2*time.Hour || source.ThingItem(src.ID, t).VisibilityMatches(cfg.Visibility) {
 			continue
 		}
 
 		id := source.ItemID(src.ID, t.Thread, t.Last)
-		if s.ownerPromiseCovered(p, t.Last, id) {
+		requestItems, known := s.inbox.sources.PromiseRequestItems(src.ID, p)
+		if !known {
+			continue
+		}
+		if s.ownerPromiseCovered(requestItems, p, t.Last, id) {
 			t.Done = connector.DoneRead
 			out = append(out, t)
 			continue
@@ -135,7 +142,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 		if s.inbox.sources.Recorded(id) {
 			continue
 		}
-		echo, err := st.HasSentAsUserMessage(ctx, t.Last, t.At.Add(-5*time.Minute))
+		echo, err := sentSt.HasSentAsUserMessage(ctx, t.Last, t.At.Add(-5*time.Minute))
 		if err != nil || echo {
 			continue
 		}
@@ -210,34 +217,10 @@ func (s *Service) classifyOwnerPromise(ctx context.Context, t connector.InboxThi
 
 // A topic can carry several unrelated requests. Exact source messages and
 // existing Inbox bindings prove coverage, while a topic or title alone does not.
-func (s *Service) ownerPromiseCovered(p *connectorwire.OwnerPromise, message, itemID string) bool {
+func (s *Service) ownerPromiseCovered(requestItems map[string]bool, p *connectorwire.OwnerPromise, message, itemID string) bool {
 	if p == nil {
 		return false
 	}
-	requestItems := map[string]bool{}
-	if p.RequestID != "" {
-		thread := "larkcli:chat:" + string(p.ChatID) + ":thread:" + string(p.TopicID)
-		requestItems[source.ItemID("larkcli", thread, string(p.RequestID))] = true
-		// The open request can have accumulated multiple messages since the card
-		// was created. Find the exact current move as well as the first-move id.
-		for _, id := range s.inbox.sources.AtMessage("larkcli", thread, string(p.RequestID)) {
-			requestItems[id] = true
-		}
-	}
-
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if !taskOpen(*t) {
-			continue
-		}
-		if t.InboxItem == itemID || requestItems[t.InboxItem] {
-			return true
-		}
-		if from := t.Source; from != nil && from.Channel == "feishu" && from.ChatID == string(p.ChatID) &&
-			(from.MessageID == message || p.RequestID != "" && from.MessageID == string(p.RequestID)) {
-			return true
-		}
-	}
-	return false
+	requestID := string(p.RequestID)
+	return s.book().PromiseCovered(requestID, requestItems, message, itemID, string(p.ChatID))
 }

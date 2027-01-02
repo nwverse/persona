@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/nwverse/persona/server/extensions/engines-extra/rexcli"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modules/engines-extra/rexcli"
 	"pgregory.net/rapid"
 )
 

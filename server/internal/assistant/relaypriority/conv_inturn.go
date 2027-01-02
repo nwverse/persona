@@ -15,7 +15,7 @@ import "strings"
 // keys and the "card:" keys.
 const ConvInTurnKeyPrefix = "conv:"
 
-// ConvInTurnKey returns the in-turn book key for a relay's stable delivery identity (relayMsgID).
+// ConvInTurnKey returns the in-turn book key for a relay's stable delivery identity (relay.MessageID).
 func ConvInTurnKey(onceID string) string { return ConvInTurnKeyPrefix + onceID }
 
 // IsConvInTurnKey reports whether a book key is a conversation-relay entry.

@@ -7,6 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -46,7 +49,7 @@ type agyInputs = agy.InputStore
 func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 	return agy.InputOrchDeps{
 		AgentName:        agyAgent,
-		NotDeliveredCode: notDelivered,
+		NotDeliveredCode: termflow.NotDelivered,
 		AgentRows: func() []agy.InputOrchAgent {
 			v := n.panes.View()
 			rows := make([]agy.InputOrchAgent, 0, v.AgentCount())
@@ -67,9 +70,9 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 			}, true
 		},
 		Conversation:      n.agyConversation,
-		ValidConversation: uuidRe.MatchString,
+		ValidConversation: sessionassistant.UUIDPattern.MatchString,
 		RootFor:           n.agyRootFor,
-		Store:             &n.cx.input,
+		Store:             &n.commandInputs,
 		PaneProcesses:     n.paneProcesses,
 		ProcessChildren: func(ctx context.Context) (map[int][]int, error) {
 			procs, err := listProcs(ctx)
@@ -88,14 +91,14 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		},
 		PaneTitle:        func(s *proto.Session, conversation string) { n.agyPaneTitleIn(s, conversation, nil) },
 		CompanionDriving: n.agyCompanionDriving,
-		Dismiss:          n.cx.dismiss,
+		Dismiss:          n.questionBook.Dismiss,
 		Logf:             n.logf,
 		Refusal: func(code, message string, data json.RawMessage) error {
 			var m map[string]any
 			if len(data) > 0 {
 				_ = json.Unmarshal(data, &m)
 			}
-			return refusal(code, message, m)
+			return sessionexec.Refusal(code, message, m)
 		},
 		Unconfirmed: func(message string) error {
 			data, _ := json.Marshal(map[string]any{"delivered": "unknown"})
@@ -141,10 +144,10 @@ const agyLSService = agyinput.LSService
 // window: nothing from a terminal's language server may go into it then (agy_acp_active).
 func (n *Node) agyCompanionDriving(conversation string) bool {
 	runtimeID := agyAgent + "-" + conversation
-	row, owner, listed := n.runtimes.rowOf(runtimeID)
+	row, owner, listed := n.runtimes.RowOf(runtimeID)
 	now := agyPresenceNow()
-	return n.runtimes.agyCompanionOwnsWrite(conversation, now, now) ||
-		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.agyNativeRows()[runtimeID])
+	return n.runtimes.AgyCompanionOwnsWrite(conversation, now, now) ||
+		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.AgyNativeRows()[runtimeID])
 }
 
 // errAgyUnconfirmed mirrors the leaf sentinel for root callers.

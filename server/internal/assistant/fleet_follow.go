@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -23,8 +24,6 @@ import (
 type fleetQueue struct {
 	lists coalesce.Latest[string, DeviceSessions]
 }
-
-func (s *Service) inOrder(fn func()) { s.logicalHistory().InOrder(fn) }
 
 // follow has the manager follow machine's session (or stop): device.call session.follow / session.unfollow. The mark
 // is what the manager wants whatever the devices answer (the items a reconnect's watch brings are for the channels
@@ -92,7 +91,7 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 	}
 	dc.ObserveSettled(parent, s.store(), machine, session, s.followed(machine, session),
 		func(m, sid string) (dc.SettledTodo, bool) {
-			t, ok := s.openTodoOfAgent(m, sid)
+			t, ok := s.book().ActiveTodo([2]string{m, sid})
 			return settledTodoView(t), ok
 		},
 		func(ctx context.Context, m, sid string) (dc.SettledPage, error) {
@@ -106,18 +105,18 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
 		s.logf)
 }
-func settledTodoView(t Todo) dc.SettledTodo {
+func settledTodoView(t todobook.Todo) dc.SettledTodo {
 	v := dc.NewSettledTodo(t.ID, t.Project, t.DoneAt != nil, string(t.Phase)).WithWaitState(t.WaitState != nil)
 	if s := t.Supervision; s != nil {
 		var lastReviewAt time.Time
 		if len(s.Reviews) > 0 {
 			lastReviewAt = s.Reviews[len(s.Reviews)-1].At
 		}
-		v = v.WithSupervision(s.state(t), s.Waits != nil, s.Round, lastReviewAt, s.DoneWhen)
+		v = v.WithSupervision(s.StateOf(t), s.Waits != nil, s.Round, lastReviewAt, s.DoneWhen)
 	}
 	agents := make([]dc.SettledAgent, 0, len(t.Agents))
 	for _, a := range t.Agents {
-		agents = append(agents, dc.NewSettledAgent(a.MachineID, a.SessionID, a.active(), a.LinkedAt))
+		agents = append(agents, dc.NewSettledAgent(a.MachineID, a.SessionID, a.Active(), a.LinkedAt))
 	}
 	return v.WithAgents(agents)
 }
@@ -135,7 +134,7 @@ func (s *Service) followedItems(machine string, params json.RawMessage) {
 	s.observeInboxTiming(machine, p.SessionID, p.Items)
 	items := proto.WithoutMemoryInjections(p.Items)
 	if !s.followed(machine, p.SessionID) {
-		m, ok := s.fleetMachine(machine)
+		m, ok := s.fleetMachineByID(machine, false)
 		if !ok {
 			return
 		}
@@ -155,7 +154,7 @@ func (s *Service) followedItems(machine string, params json.RawMessage) {
 			return
 		}
 	}
-	s.inOrder(func() {
+	s.logicalHistory().InOrder(func() {
 		s.SessionItems(context.Background(), SessionItems{MachineID: machine, SessionID: p.SessionID, Items: items})
 	})
 }
@@ -169,7 +168,7 @@ func (s *Service) followedDelta(machine string, params json.RawMessage) {
 	if json.Unmarshal(params, &p) != nil || !s.followed(machine, p.SessionID) {
 		return
 	}
-	s.inOrder(func() {
+	s.logicalHistory().InOrder(func() {
 		s.SessionDelta(context.Background(), SessionDelta{MachineID: machine, SessionID: p.SessionID, Text: p.Text})
 	})
 }

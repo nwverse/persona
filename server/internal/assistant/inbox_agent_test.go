@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -31,7 +32,7 @@ func TestInboxEscalates(t *testing.T) {
 	h.Service.inbox.look().Items()[it.ID] = it
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 1 || it.Agent == nil || it.Agent.State != record.AgentQueued ||
 		it.Agent.Task != "张三问 1013 合了没有" || it.Agent.Of != "12" || it.Handling == nil || it.Handling.State != record.HandlingLooking ||
-		it.Section() != StatusWorking {
+		it.Section() != record.StatusWorking {
 		t.Fatalf("escalated %d: agent %+v handling %+v", len(got), it.Agent, it.Handling)
 	}
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 0 {
@@ -178,8 +179,8 @@ func TestInboxAgentDoneWithoutADraft(t *testing.T) {
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{}, time.Now())
-	if it.Agent.State != AgentFailed || it.Agent.Error != "做完了但没有给出建议" || it.Handling == nil || it.Handling.State != HandlingFailed ||
-		it.Section() != StatusAction || it.Chain[len(it.Chain)-1].Kind != ChainFailed {
+	if it.Agent.State != AgentFailed || it.Agent.Error != "做完了但没有给出建议" || it.Handling == nil || it.Handling.State != record.HandlingFailed ||
+		it.Section() != record.StatusAction || it.Chain[len(it.Chain)-1].Kind != record.ChainFailed {
 		t.Fatalf("agent = %+v", it.Agent)
 	}
 }
@@ -261,10 +262,10 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 	it.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "t"}
 	h.Service.inbox.look().Items()[it.ID] = it
 	wantWaits := []time.Duration{time.Minute, 5 * time.Minute}
-	for attempt := 1; attempt <= inboxAgentStartMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= assist.AgentStartMaxAttempts; attempt++ {
 		before := time.Now()
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
-		if attempt < inboxAgentStartMaxAttempts {
+		if attempt < assist.AgentStartMaxAttempts {
 			if it.Agent.State != record.AgentQueued || it.Agent.Attempts != attempt || it.Agent.RetryAfter == nil {
 				t.Fatalf("attempt %d: agent = %+v", attempt, it.Agent)
 			}
@@ -276,7 +277,7 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 			it.Agent.RetryAfter = &due
 		}
 	}
-	if it.Agent.State != AgentFailed || it.Agent.Attempts != inboxAgentStartMaxAttempts {
+	if it.Agent.State != AgentFailed || it.Agent.Attempts != assist.AgentStartMaxAttempts {
 		t.Fatalf("agent = %+v", it.Agent)
 	}
 	if it.Agent.Error != "多次启动都没成功" || strings.Contains(strings.ToLower(it.Agent.Error), "rpc") {
@@ -342,25 +343,6 @@ func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) 
 			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
 		}
 	})
-}
-
-// The retry bookkeeping survives an item's JSON round-trip (stored inbox rows): a restarted manager keeps the
-// attempts and the backoff.
-func TestInboxAgentRetryFieldsPersist(t *testing.T) {
-	retryAfter := time.Now().UTC().Add(5 * time.Minute)
-	a := record.InboxAgent{State: record.AgentQueued, Attempts: 2, RetryAfter: &retryAfter}
-	raw, err := json.Marshal(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got record.InboxAgent
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.State != record.AgentQueued || got.Attempts != 2 || got.RetryAfter == nil ||
-		!got.RetryAfter.Equal(retryAfter) {
-		t.Fatalf("round-trip lost the retry fields: %+v from %s", got, raw)
-	}
 }
 
 // A queued item's agent is the assistant's own conversation, named after the item, on the inbox agent's model and the

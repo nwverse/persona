@@ -28,6 +28,7 @@ struct AppearanceSection: View {
     @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
     @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
     @StoredValue(DuoTrailingActionRailPrefs.enabledKey) private var duoTrailingActionRail = DuoTrailingActionRailPrefs.enabledByDefault
+    @StoredValue(ReplyModelWarningPrefs.hiddenKey) private var hideReplyModelMismatch = ReplyModelWarningPrefs.hiddenByDefault
     #endif
     @StoredValue(ScreenshotBannerPrefs.enabledKey) private var screenshotBanner = ScreenshotBannerPrefs.enabledByDefault
 
@@ -147,6 +148,10 @@ struct AppearanceSection: View {
                                       accessibilityID: "settings-screenshot-banner", isOn: $screenshotBanner)
                     CaptureHeaderSettingsPreview(enabled: screenshotBanner)
                 }
+                SettingsSwitchRow(title: String(localized: "Hide Model Mismatch Warnings"),
+                                  detail: String(localized: "Show replies from a different model name as an ordinary model label instead of a warning banner on this device. Tapping the label still opens the full model details."),
+                                  symbol: Theme.Icon.model, tint: Theme.Hue.orange,
+                                  accessibilityID: "settings-hide-reply-model-mismatch", isOn: $hideReplyModelMismatch)
                 #endif
             }
             .bareListRow()
@@ -160,30 +165,6 @@ struct AppearanceSection: View {
         model.textSize == .standard ? model.style.title : String(localized: "\(model.style.title) · Text \(model.textSize.title)")
     }
 }
-
-#if os(iOS)
-struct SidebarConversationTreeSettingsSection: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        let title = String(localized: "Expand tasks & agents in sidebar")
-        Section {
-            SettingsSwitchRow(
-                title: title,
-                detail: String(localized: "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only."),
-                symbol: Theme.Icon.sidebar,
-                tint: Theme.Hue.teal,
-                accessibilityID: "settings-sidebar-conversation-tree",
-                isOn: Binding(get: { model.sidebarConversationTreeEnabled }, set: { model.setSidebarConversationTreeEnabled($0) })
-            )
-            .bareListRow()
-            SidebarConversationTreeSettingsPreview(title: title, enabled: model.sidebarConversationTreeEnabled)
-        } header: {
-            SettingsHeading(String(localized: "Icons & Navigation"))
-        }
-    }
-}
-#endif
 
 /// Settings › Appearance › Avatar: Persona's name, face, status dot, logo and home screen icon (its colors are the Theme Color Match Avatar).
 struct PersonaSettingsPage: View {

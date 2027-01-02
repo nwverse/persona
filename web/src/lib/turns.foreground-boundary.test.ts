@@ -104,6 +104,21 @@ describe("foreground boundary follows the server's current turn input group (#40
     expect(last(woken).foregroundBoundary?.id).toBe("w3#0");
     expect(hasPendingTool(woken)).toBe(true);
   });
+  it("treats thinking after an answer as live foreground without a boundary", () => {
+    const answer = (seq: number): Item => ({
+      id: `a${seq}#0`, seq, role: "assistant", kind: "text", text: "Done",
+    });
+    const thinking = (seq: number, text = "Thinking"): Item => ({
+      id: `th${seq}#0`, seq, role: "assistant", kind: "thinking", text,
+    });
+
+    const postAnswer = foregroundTurnOf(last([u(1, "go"), answer(2), thinking(3)]));
+    expect(postAnswer?.answer).toBeUndefined();
+    expect(postAnswer?.steps.map((step) => step.kind)).toEqual(["thinking"]);
+
+    const preAnswer = foregroundTurnOf(last([u(1, "go"), thinking(2), answer(3)]));
+    expect(preAnswer?.answer?.id).toBe("a3#0");
+  });
 });
 
 describe("settled input parity", () => {

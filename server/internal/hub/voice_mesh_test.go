@@ -49,12 +49,10 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 		cfg:     cfg,
 		version: "test",
 		logger:  log.New(io.Discard, "", 0),
-		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
-		push:    newPusher(cfg.dir, nil, func(string, ...any) {}),
 	}
+	testPush(h)
 	h.live = newLiveActivities(h)
-	h.push.hubID = h.hubID
 	h.store = st
 	h.public.id = id
 	h.bus.idents = &memIdents{}

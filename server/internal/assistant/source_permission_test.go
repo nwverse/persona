@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -94,8 +96,8 @@ func TestSourcePermissionReportReachesLeaderAndRetryKeepsOriginalClass(t *testin
 	// The source's current list now says default. A delayed/retried digest still
 	// carries the original observation, not this list's new mode.
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusIdle, Agent: "claude", PermissionMode: "default"})
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
-	kept := []superviseSignal{{Session: sid, SourcePermission: proof}}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
+	kept := []supervisequeue.Signal{{Session: sid, SourcePermission: proof}}
 	if err := s.sendToLeaderNow(context.Background(), lead, "synthetic delayed report", kept); err != nil {
 		t.Fatal(err)
 	}
@@ -109,15 +111,15 @@ func TestSourcePermissionReportReachesLeaderAndRetryKeepsOriginalClass(t *testin
 func TestSourcePermissionJoinedReportsFailClosed(t *testing.T) {
 	for _, classes := range [][2]string{{"bypass", ""}, {"", "bypass"}, {"bypass", "prompting"}, {"prompting", "bypass"}, {"bypass", "bypass"}} {
 		t.Run(classes[0]+"-"+classes[1], func(t *testing.T) {
-			a := superviseSignal{Session: "s1", Detail: "First report"}
-			b := superviseSignal{Session: "s1", Detail: "Second report"}
+			a := supervisequeue.Signal{Session: "s1", Detail: "First report"}
+			b := supervisequeue.Signal{Session: "s1", Detail: "Second report"}
 			if classes[0] != "" {
 				a.SourcePermission = testSourcePermission("s1", "report_to_supervisor", json.RawMessage(`{"detail":"first"}`), classes[0])
 			}
 			if classes[1] != "" {
 				b.SourcePermission = testSourcePermission("s1", "report_to_supervisor", json.RawMessage(`{"detail":"second"}`), classes[1])
 			}
-			joined := joinReports(a, b)
+			joined := supervisequeue.JoinReports(a, b)
 			if joined.Detail != "First report\n—\nSecond report" || joined.SourcePermission != (proto.SourcePermission{}) {
 				t.Fatalf("joined report keeps a single call's permission or lost its content: %+v", joined)
 			}
@@ -131,14 +133,14 @@ func TestSourcePermissionMixedDigestFailsClosed(t *testing.T) {
 	other.Session = "s2"
 	for _, tc := range []struct {
 		name    string
-		signals []superviseSignal
+		signals []supervisequeue.Signal
 		want    string
 	}{
-		{"one", []superviseSignal{{Session: "s1", SourcePermission: proof}}, "bypass"},
-		{"two same class", []superviseSignal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}}, "bypass"},
-		{"unknown", []superviseSignal{{Session: "s1", SourcePermission: proof}, {Session: "s2"}}, ""},
+		{"one", []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}}, "bypass"},
+		{"two same class", []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}}, "bypass"},
+		{"unknown", []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}, {Session: "s2"}}, ""},
 		{"empty", nil, ""},
-		{"wrong source", []superviseSignal{{Session: "another", SourcePermission: proof}}, ""},
+		{"wrong source", []supervisequeue.Signal{{Session: "another", SourcePermission: proof}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := devicewire.WithSourcePermission(context.Background(), proof)
@@ -148,7 +150,7 @@ func TestSourcePermissionMixedDigestFailsClosed(t *testing.T) {
 		})
 	}
 	other.Class = "prompting"
-	if devicewire.SourcePermissionFrom(supervisionSourceContext(context.Background(), []superviseSignal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}})).Valid() {
+	if devicewire.SourcePermissionFrom(supervisionSourceContext(context.Background(), []supervisequeue.Signal{{Session: "s1", SourcePermission: proof}, {Session: "s2", SourcePermission: other}})).Valid() {
 		t.Fatal("mixed classes attested")
 	}
 }

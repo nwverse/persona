@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // p0ASCIIClauses mark unbreakable ASCII P0 red lines (send-as-user/personal identity, outbound external messages/emails,
@@ -209,7 +210,7 @@ func DelegateBlockedInteraction(ix proto.Interaction) bool {
 	if ix.DecisionClass != "" && ix.DecisionClass != proto.DecisionDirection {
 		return true
 	}
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if len(ix.ToolInput) == 0 {
 			return true
 		}

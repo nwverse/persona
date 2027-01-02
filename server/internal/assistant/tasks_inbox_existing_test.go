@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func existingInboxArgs(name string, todo Todo, item string) map[string]any {
+func existingInboxArgs(name string, todo todobook.Todo, item string) map[string]any {
 	args := map[string]any{"inbox_item": item}
 	if name == "task_scope" {
 		args["todo_id"], args["change"], args["why"] = todo.ID, "Check the additional reported case", "The owner supplied another example"
@@ -208,7 +209,7 @@ func TestExistingTaskInboxHandoffFailedSendDoesNotClaimAnAgent(t *testing.T) {
 		t.Fatal("failed send claimed task ownership", it.Agent)
 	}
 	for _, entry := range it.Chain {
-		if entry.Kind == ChainAgent {
+		if entry.Kind == record.ChainAgent {
 			t.Fatal("failed send claimed an Agent", entry)
 		}
 	}
@@ -238,7 +239,7 @@ func TestExistingTaskInboxHandoffSaveFailureReportsPartialSuccessAndRollsBack(t 
 				t.Fatal("failed save left a success backlink in memory")
 			}
 			for _, entry := range chain {
-				if entry.Kind == ChainAgent {
+				if entry.Kind == record.ChainAgent {
 					t.Fatal("failed save left an Agent entry in memory")
 				}
 			}

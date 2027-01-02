@@ -289,10 +289,10 @@ func (a *adapter) instance(loc string, h *host, r probeResult) wire.CloudInstanc
 		in.StateDetail = core.T(loc, fmt.Sprintf("The probe got HTTP %d: something answers, but whether the host itself is up is not known.", r.status),
 			fmt.Sprintf("探测收到 HTTP %d：有服务在响应，但无法确定主机本身是否正常。", r.status))
 	case probeRefused:
-		in.State = wire.CloudInstanceStateStopped
+		in.State = h.silentState()
 		in.StateDetail = core.T(loc, "It did not answer the probe: the connection was refused.", "它没有响应探测：连接被拒绝。")
 	case probeSlow:
-		in.State = wire.CloudInstanceStateStopped
+		in.State = h.silentState()
 		in.StateDetail = core.T(loc, "It did not answer the probe in time.", "它没有及时响应探测。")
 	case probeForbidden:
 		in.State = wire.CloudInstanceStateUnknown
@@ -624,4 +624,13 @@ func (a *adapter) callHook(ctx context.Context, h *host, action string, u *url.U
 			"%s Webhook 当前没有容量（HTTP %d）。"))
 	}
 	return hookAnswer{}, core.Failed("%s", say("The %s webhook failed (HTTP %d).", "%s Webhook 调用失败（HTTP %d）。"))
+}
+
+// silentState is the state of a host that does not answer its probe. With a start webhook it reads as stopped, so it
+// can be started; without one nobody can say more than that: the host may be off, or only its port or network.
+func (h *host) silentState() wire.CloudInstanceState {
+	if h.hooks[wire.CloudActionKindStart] != nil {
+		return wire.CloudInstanceStateStopped
+	}
+	return wire.CloudInstanceStateUnknown
 }

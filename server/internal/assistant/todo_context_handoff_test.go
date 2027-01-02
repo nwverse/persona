@@ -16,9 +16,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -85,7 +86,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 
 func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 	pred := todoPredecessorInfo{
-		agent: TodoAgent{MachineID: "box"}, tier: "fast", hasSess: true,
+		agent: todobook.TodoAgent{MachineID: "box"}, tier: "fast", hasSess: true,
 		session: proto.Session{Agent: "runtime", Launcher: "local", Model: "small"},
 	}
 	if got := pred.switchTo("box", "local", "runtime", "small", "fast"); got.any() {
@@ -128,9 +129,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 		},
 	}
 	mustDo(t, e.s.savePlan(t.Context(), plan))
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[todo.ID].PlanID = plan.ID
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.PlanID = plan.ID })
 	role := todoHandoffHTTPReq(t, e.s, http.MethodPut, "/api/v1/model-roles/verify",
 		`{"revision":0,"launcher":"codex","prompt":"Run the focused tests before the full suite."}`, "")
 	if role.Code != http.StatusOK {
@@ -725,7 +724,7 @@ func TestTodoContextHandoffPostgresWriteFailureKeepsPredecessor(t *testing.T) {
 				t.Fatalf("failed snapshot write stopped %d predecessors and launched %d replacements", stopped, started)
 			}
 			current := todoNow(e.s, todo.ID)
-			if len(current.Agents) != 1 || current.Agents[0].SessionID != "agent01" || !current.Agents[0].active() {
+			if len(current.Agents) != 1 || current.Agents[0].SessionID != "agent01" || !current.Agents[0].Active() {
 				t.Fatalf("failed snapshot write changed the predecessor link: %+v", current.Agents)
 			}
 			saved, err := database.ListTodoContextHandoffs(t.Context(), todo.ID)
@@ -1086,7 +1085,7 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	}
 	result := decodeTodoHandoffResponse(t, response)
 	if seen == nil || seen.ID != string(result.Handoff.ID) || seen.DeliveryStatus != handoffDeliveryPending ||
-		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != string(prior.ID) ||
+		seen.BriefRevision != brief.HandoffRevision() || seen.SupersedesID != string(prior.ID) ||
 		seen.Summary != result.Handoff.Summary || !strings.Contains(seen.Summary, "pre-stop failure") ||
 		strings.Contains(seen.Summary, "post-stop failure") {
 		t.Fatalf("snapshot visible at stop = %+v", seen)
@@ -1104,7 +1103,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		ft.sessions("mac", pendingRow)
 
 		// switchPlan refuses immediately instead of queueing.
-		refused, why := ft.s.agentSwitch().SwitchPlanForTest(context.Background(), Device{ID: "mac", Name: "Mac", Reachable: true}, pendingRow, "work")
+		refused, why := switchComponent(ft).SwitchPlanForTest(context.Background(), Device{ID: "mac", Name: "Mac", Reachable: true}, pendingRow, "work")
 		if !refused || !strings.Contains(why, "unresolved approval") {
 			t.Fatalf("agents_switch plan = refused %v (%s), want refused for unresolved approval", refused, why)
 		}
@@ -1112,7 +1111,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		// A queued switch whose session later gains an unresolved approval is dropped by runSwitchQueue.
 		k := ft.s.switchQ.PutQueuedForTest("mac", "s1wait0002", "sub", "work", time.Now().UTC())
 
-		ft.s.agentSwitch().RunQueueForTest(context.Background(), "mac")
+		switchComponent(ft).RunQueueForTest(context.Background(), "mac")
 		_, items, _, _ := ft.s.switchQ.QueueStateForTest()
 		_, stillQueued := items[k]
 		if stillQueued {
@@ -1144,9 +1143,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			}},
 		}
 		mustDo(t, e2.s.savePlan(ctx, roPlan))
-		e2.s.todos.mu.Lock()
-		e2.s.todos.todos[todo2.ID].PlanID = roPlan.ID
-		e2.s.todos.mu.Unlock()
+		bookEditFull(e2.s, todo2.ID, func(t *todobook.Todo) { t.PlanID = roPlan.ID })
 		todo2 = todoNow(e2.s, todo2.ID)
 
 		w2 := todoHandoffHTTPReq(t, e2.s, "POST", "/api/v1/todos/"+todo2.ID+"/handoff",
@@ -1161,7 +1158,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle,
 		})
 		e.s.supervise.mu.Lock()
-		roundBefore := e.s.supervise.roundEpochs[todo.ID]
+		roundBefore := e.s.book().ContinuationSnapshots([]string{todo.ID}).Epochs[todo.ID]
 		e.s.supervise.mu.Unlock()
 		e.f.failStart = &rpc.Error{Code: proto.CodeLauncherMissing, Message: "launcher codex is missing"}
 
@@ -1175,7 +1172,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			t.Fatalf("target_start_rejected released predecessor link (orphaning to-do): %+v", cur.Agents)
 		}
 		e.s.supervise.mu.Lock()
-		roundAfter := e.s.supervise.roundEpochs[todo.ID]
+		roundAfter := e.s.book().ContinuationSnapshots([]string{todo.ID}).Epochs[todo.ID]
 		e.s.supervise.mu.Unlock()
 		if roundAfter != roundBefore {
 			t.Fatalf("target_start_rejected bumped supervision round from %d to %d", roundBefore, roundAfter)
@@ -1550,7 +1547,7 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 	}
 }
 
-func qualityHandoffFixture(t *testing.T) (*db.DB, *threadEnv, Todo, briefs.TaskBrief, func(context.Context) (*TodoContextHandoff, error)) {
+func qualityHandoffFixture(t *testing.T) (*db.DB, *threadEnv, todobook.Todo, briefs.TaskBrief, func(context.Context) (*TodoContextHandoff, error)) {
 	t.Helper()
 	database := taskRecoveryDatabase(t)
 	e, todo, brief := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
@@ -1635,7 +1632,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 		t.Fatalf("a start nobody asked for took the to-do out of Someday: %v", left.SomedayUntil)
 	}
 	report := func(mid, sid string) error {
-		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: upReportDone, Text: "ready"})
+		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "ready"})
 	}
 	if err := report("box", "agent01"); !errors.Is(err, db.ErrTodoRunChanged) {
 		t.Fatalf("old report: %v", err)
@@ -1650,7 +1647,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 
 func TestDispatchPendingTransferPostgres(t *testing.T) {
 	database, _, todo, brief, _ := qualityHandoffFixture(t)
-	plancheck.PendingTransfer(t, database, todo.ID, handoffBriefRevision(&brief))
+	plancheck.PendingTransfer(t, database, todo.ID, brief.HandoffRevision())
 }
 
 func TestDispatchRetryAndReplacementExchangePostgres(t *testing.T) {

@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -227,9 +229,9 @@ func TestRelayedQuoteSaysWhenAndWhereInPlainWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quote := &relayRequest{BriefRequest: briefs.BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
 		Conversation: "conv-owner", MessageID: "m-owner"}}
-	msg := relayMsg{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
+	msg := relay.Message{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
 	var quoteBook titlebook.Book
 	quoteBook.Set("m", "conv-owner", "1205 | 研究 | 导出", "user")
 	quoteTitles, _ := quoteBook.Snapshot()

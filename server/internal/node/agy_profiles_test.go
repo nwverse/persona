@@ -13,9 +13,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,18 +30,18 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture is a Unix shell script")
 	}
-	now := time.Now().UTC()
 	original := []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
-	cacheAgyUsageLaunchers(t, original, nil, now)
+	cacheAgyUsageLaunchers(t, original, nil, true)
 	home := t.TempDir()
 	n := &Node{home: home, dir: t.TempDir()}
+	n.claudeDirs = newTestClaudeDirs(n)
 	if got := n.withAgyProfileLaunchers(original); !reflect.DeepEqual(got, original) {
 		t.Fatalf("zero-profile launcher discovery changed: %+v", got)
 	}
 	if got, err := n.agyChannelForRuntime(t.Context(), nil, "agy"); err != nil || got != nil {
 		t.Fatalf("default agy channel changed: %+v, %v", got, err)
 	}
-	if got := n.agyUsageLaunchers(t.Context()); len(got) != 0 {
+	if got, _ := n.usageAgyLaunchers(t.Context()); len(got) != 0 {
 		t.Fatalf("zero-profile quota discovery changed: %+v", got)
 	}
 	for _, id := range []string{"alpha", "beta"} {
@@ -59,7 +59,7 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 	if err != nil || ch == nil || ch.ID != "agy@alpha" || ch.AuthMode != "oauth" || ch.Env["HOME"] != agyProfileHome(home, "alpha") {
 		t.Fatalf("profile channel = %+v, %v", ch, err)
 	}
-	if _, err := n.agyChannelForRuntime(t.Context(), &runtimeConn{}, "agy@alpha"); err == nil {
+	if _, err := n.agyChannelForRuntime(t.Context(), newRuntimeDir().Add(nil), "agy@alpha"); err == nil {
 		t.Fatal("profile channel accepted an unverified runtime")
 	}
 	if _, err := n.agyChannelForRuntime(t.Context(), nil, "agy@missing"); err == nil {
@@ -84,13 +84,14 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"windo
 		t.Fatal(err)
 	}
 	t.Setenv("GEMINI_API_KEY", "fixture-api-key")
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return bin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	n.quotaWindows().Refresh(t.Context(), orchestrator.Manual)
 	found := map[string]proto.UsageNodeAccount{}
-	updates := n.collectAgyWrapperUsage(t.Context(), nil, nil, found, true)
-	if len(updates) != 2 || len(found) != 2 {
-		t.Fatalf("usage probes = %+v, found = %+v", updates, found)
+	for _, account := range n.quotaWindows().Snapshot().Accounts {
+		found[account.SourceKey] = account
+	}
+	if len(found) != 2 {
+		t.Fatalf("usage probes found = %+v", found)
 	}
 	for id, used := range map[string]float64{"alpha": 75, "beta": 25} {
 		key := "agy-profile:" + id
@@ -151,9 +152,7 @@ printf '%s\n' '` + refresh + `' >&2
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return bin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var login, status bytes.Buffer
 	if err := LoginAgyProfile(t.Context(), home, "work", true, strings.NewReader("fake-verification-code\n"), &login); err != nil {
 		t.Fatal(err)
@@ -193,21 +192,21 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 			mustAgyWarmRun(t, fx.node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 		}
 	}
-	pool := fx.node.agyRuns().agyPool()
+	startups := countAgyStartups(t, fx.tracePath)
 	seen := map[string]string{}
-	for launcherKey, w := range pool.WorkersByLauncher() {
-		worker := agyWarmWorkerFromMP(w)
-		if worker == nil {
-			t.Fatalf("%s has no warm worker", launcherKey)
+	for _, st := range startups {
+		if st.Profile == "" {
+			t.Fatalf("worker startup without a profile: %+v", st)
 		}
-		target, err := os.Readlink(filepath.Join(worker.ISOData(), agyProfileToken))
-		if err != nil || target != filepath.Join(worker.Key().RealDataRoot(), agyProfileToken) {
-			t.Fatalf("worker %s token link = %q, %v", launcherKey, target, err)
+		dataDir := filepath.Join(st.GeminiDir, "antigravity-cli")
+		target, err := os.Readlink(filepath.Join(dataDir, agyProfileToken))
+		wantRoot := agyProfileData(agyProfileHome(fx.home, st.Profile))
+		if err != nil || target != filepath.Join(wantRoot, agyProfileToken) {
+			t.Fatalf("worker %s token link = %q, %v; want %s", st.Profile, target, err, wantRoot)
 		}
-		seen[launcherKey] = worker.ISOData()
+		seen[st.Profile] = dataDir
 	}
-	if len(seen) != 2 || seen["agy-profile:alpha"] == "" || seen["agy-profile:beta"] == "" ||
-		seen["agy-profile:alpha"] == seen["agy-profile:beta"] {
+	if len(seen) != 2 || seen["alpha"] == "" || seen["beta"] == "" || seen["alpha"] == seen["beta"] {
 		t.Fatalf("warm worker homes = %v", seen)
 	}
 }
@@ -221,11 +220,9 @@ func TestModelRunAgyProfileFailureStaysOnItsAccount(t *testing.T) {
 	t.Setenv("ACCOUNTS", asked)
 	addAgyProfileFixture(t, home, "work")
 	writeAgyProfileFixture(t, filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken), `{"refresh_token":"fixture-work"}`)
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return filepath.Join(home, "bin", "agy") }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(filepath.Join(home, "bin", "agy"))+string(os.PathListSeparator)+os.Getenv("PATH"))
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	t.Cleanup(n.agyRuns().close)
+	t.Cleanup(n.adapters.agy.Close)
 	if ans, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: "agy@work", Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
 		t.Fatalf("got %+v, %v, want the account's own error", ans, err)
 	}

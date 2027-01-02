@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
+import { normalizeTree } from "../lib/direction-tree";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -88,6 +89,19 @@ describe("DirectionStateText", () => {
 });
 
 describe("DirectionCountsText", () => {
+  it.each([
+    { executing: false, running: true, spinning: false },
+    { executing: true, running: true, spinning: true },
+    { executing: undefined, running: true, spinning: true },
+    { executing: undefined, running: false, spinning: false },
+  ])("renders active execution $executing with compatibility running $running", ({ executing, running, spinning }) => {
+    const [direction] = normalizeTree({ directions: [{ id: "direction", running, executing }] }).directions;
+    expect(direction?.executing).toBe(executing);
+    expect(direction?.running).toBe(running);
+    act(() => root.render(<DirectionCountsText direction={direction!} />));
+    expect(Boolean(host.querySelector('[data-state="working"]'))).toBe(spinning);
+  });
+
   it("shows no running arc when a direction only has idle waiting tasks", () => {
     act(() => root.render(
       <DirectionCountsText direction={{ counts: { working: 0, waiting: 2, needs_you: 0, stuck: 0, review: 0 }, running: false }} />,

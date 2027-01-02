@@ -448,7 +448,7 @@ func (c *Component) modelProfileSwitched(ctx context.Context, sw modelProfileSwi
 	if launchers {
 		c.PushManaged(context.WithoutCancel(ctx), "")
 	}
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	c.ProfileEvent(ctx, sw.To)
 }
 

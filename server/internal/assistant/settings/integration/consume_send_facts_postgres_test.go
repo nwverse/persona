@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/link"
@@ -278,11 +279,11 @@ func newSendFactsPgService(t *testing.T, st *guidedPgStore, hub *sendFactsPgHub)
 
 func seedAliasPostgres(t *testing.T, database *db.DB, kind connectorwire.TargetKind, larkFeed, larkcliChat string) {
 	t.Helper()
-	_, _, err := database.UpsertOutboundTargetAlias(t.Context(), db.OutboundTargetAlias{
+	_, _, err := sentstore.NewFromDB(database).UpsertOutboundTargetAlias(t.Context(), sentstore.OutboundTargetAlias{
 		AccountScope:   "1",
 		Kind:           kind,
-		Left:           db.OutboundTargetAliasEndpoint{Connector: "lark", Target: larkFeed},
-		Right:          db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: larkcliChat},
+		Left:           sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: larkFeed},
+		Right:          sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: larkcliChat},
 		EvidenceSource: connectorwire.AliasEvidencePrepareCanonical,
 	})
 	if err != nil {
@@ -303,7 +304,8 @@ func recordDeliveredSendPostgres(t *testing.T, database *db.DB, connector, chat,
 		"outcome":  "pending",
 		"identity": identity,
 	})
-	id, err := database.RecordSentAsUser(t.Context(), db.SentAsUser{
+	ss := sentstore.NewFromDB(database)
+	id, err := ss.RecordSentAsUser(t.Context(), connectorwire.SentAsUser{
 		At:         time.Now().UTC(),
 		Connector:  connector,
 		Text:       "Settled outbound message",
@@ -314,7 +316,7 @@ func recordDeliveredSendPostgres(t *testing.T, database *db.DB, connector, chat,
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq, _, err := database.SetSentAsUserSettlementSeq(t.Context(), id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_pg_%d", id), "", nil)
+	seq, _, err := ss.SetSentAsUserSettlementSeq(t.Context(), id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_pg_%d", id), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +429,7 @@ func TestConsumeSendFactsConfirm409AndAsyncProjectionPostgres(t *testing.T) {
 	seedAliasPostgres(t, database, connectorwire.TargetKindGroup, "feed_grp_note", "oc_grp_note")
 
 	// Seed baseline seq before drafts.
-	baseSeq, err := database.CurrentSentAsUserSeq(t.Context())
+	baseSeq, err := sentstore.NewFromDB(database).CurrentSentAsUserSeq(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,10 +731,10 @@ func TestConsumeSendFactsCardCoordinationW0HashAndSilentWakePostgres(t *testing.
 type sendFactsHookStore struct {
 	*guidedPgStore
 	mu          sync.Mutex
-	onWatermark func(q db.SendFactQuery)
+	onWatermark func(q sentstore.SendFactQuery)
 }
 
-func (s *sendFactsHookStore) SentAsUserWatermark(ctx context.Context, q db.SendFactQuery) (int64, error) {
+func (s *sendFactsHookStore) SentAsUserWatermark(ctx context.Context, q sentstore.SendFactQuery) (int64, error) {
 	s.mu.Lock()
 	hook := s.onWatermark
 	s.mu.Unlock()
@@ -894,14 +896,15 @@ func TestConsumeSendFactsReviewFixesScopeSymmetricAndPreLLMDraftSeqPostgres(t *t
 	// P0-1 #2: Legacy sent_as_user row with OMITTED account_scope on larkcli MUST be visible to confirm 409!
 	omitTarget, _ := json.Marshal(map[string]any{"chat": "oc_omitted", "target_kind": "group", "reply_to": "om_omit_1", "identity": "user"})
 	omitLT, _ := json.Marshal(map[string]any{"outcome": "pending", "identity": "user"})
-	omitID, err := database.RecordSentAsUser(t.Context(), db.SentAsUser{
+	omitSS := sentstore.NewFromDB(database)
+	omitID, err := omitSS.RecordSentAsUser(t.Context(), connectorwire.SentAsUser{
 		At: time.Now().UTC(), Connector: "larkcli", Text: "Omitted acct send", OriginKind: connectorwire.SentOriginLeader,
 		Target: omitTarget, LetThrough: omitLT,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := database.SetSentAsUserSettlementSeq(t.Context(), omitID, string(connectorwire.SendFactOutcomeSent), "om_omit_sent", "", nil); err != nil {
+	if _, _, err := omitSS.SetSentAsUserSettlementSeq(t.Context(), omitID, string(connectorwire.SendFactOutcomeSent), "om_omit_sent", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	wOmit := confirmInboxSuggestionHTTP(t, svc, "it_omitted", "Draft omitted")
@@ -1027,7 +1030,7 @@ func TestConsumeSendFactsConfirmTOCTOUUnlockWindowPostgres(t *testing.T) {
 	// MUST observe the mutation and NEVER blindly proceed or send!
 	var fired atomic.Bool
 	hookSt.mu.Lock()
-	hookSt.onWatermark = func(_ db.SendFactQuery) {
+	hookSt.onWatermark = func(_ sentstore.SendFactQuery) {
 		if fired.CompareAndSwap(false, true) {
 			body := `{"action":"instruct","version":1,"text":"Make it shorter"}`
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/it_toctou/suggestion", strings.NewReader(body))
@@ -1079,11 +1082,11 @@ func TestConsumeSendFactsSpaceSupervisorRefusedWakeAndAlternatingDedupPostgres(t
 		t.Fatalf("seed space supervisor: %v", err)
 	}
 	// Seed non-default "work" account alias (where 'd' < 'w', testing P1-7 wake dedup stability!).
-	if _, _, err := database.UpsertOutboundTargetAlias(t.Context(), db.OutboundTargetAlias{
+	if _, _, err := sentstore.NewFromDB(database).UpsertOutboundTargetAlias(t.Context(), sentstore.OutboundTargetAlias{
 		AccountScope:   "work",
 		Kind:           connectorwire.TargetKindGroup,
-		Left:           db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_work_grp"},
-		Right:          db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_work_grp"},
+		Left:           sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_work_grp"},
+		Right:          sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_work_grp"},
 		EvidenceSource: connectorwire.AliasEvidencePrepareCanonical,
 	}); err != nil {
 		t.Fatal(err)
@@ -1298,7 +1301,7 @@ func TestConsumeSendFactsConfirmPaginationOver100InterveningSendsPostgres(t *tes
 
 	// Baseline send so draftSeq > 0.
 	recordDeliveredSendPostgres(t, database, "lark", "feed_pag_100", "1", connectorwire.TargetKindGroup, "", "user")
-	draftSeq, err := database.CurrentSentAsUserSeq(t.Context())
+	draftSeq, err := sentstore.NewFromDB(database).CurrentSentAsUserSeq(t.Context())
 	if err != nil || draftSeq <= 0 {
 		t.Fatalf("CurrentSentAsUserSeq = (%d, %v), want > 0", draftSeq, err)
 	}

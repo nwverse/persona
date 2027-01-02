@@ -129,7 +129,7 @@ func TestOnlyLarkDMTriageNamesLatestPreview(t *testing.T) {
 			if tc.connector {
 				it.Connector = &InboxConnector{}
 			}
-			got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, ""))
+			got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, ""))
 			if strings.Contains(got, "本次新消息："+it.Preview) != tc.want || !strings.HasSuffix(strings.TrimSpace(got), it.Context) {
 				t.Fatalf("triage input names the newest preview incorrectly:\n%s", got)
 			}
@@ -167,7 +167,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 			model, calls = captureModel(t, `{"task_id":"","evidence":""}`)
 			h.in.setModel(model)
 			tasks := []prompts.InboxTask{{ID: "todo_example", Title: "Investigate the screenshot"}}
-			if _, err := h.Service.judgeInboxTask(ctx, it, tasks); err != nil {
+			if _, _, _, err := h.Service.judgeInboxAssociation(ctx, h.Service.inbox.inboxRef(it), nil, tasks, false, "link_auto"); err != nil {
 				t.Fatal(err)
 			}
 			want = prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: plain.Language, Summary: it.Summary, Item: plain, Tasks: tasks})
@@ -175,7 +175,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 				t.Errorf("the judge input gained triage-only content:\n%s", got)
 			}
 
-			agent := h.Service.inbox.inboxAgentFor(it, "Example owner", nil, 1, time.UTC)
+			agent := h.Service.inbox.sorter.AgentFor(it, "Example owner", nil, 1, time.UTC, answerLanguage(string(h.Service.inbox.UserLang())))
 			agent.Item = plain
 			want = prompts.RenderInboxAgent(agent)
 			if got := h.Service.inbox.inboxAgentPrompt(it, "Example owner", nil); got != want {
@@ -193,7 +193,7 @@ func TestLarkDMTriagePreviewKeepsLatestMessageBoundary(t *testing.T) {
 	thing := connector.InboxThing{Thread: "larkcli:chat:oc_example", Kind: KindDM,
 		Preview: "[Image: img_example_new_screenshot]", Last: "om_new", At: time.Now(),
 		Context: "Example peer: Thanks, I can see it.\nExample peer: [Image: img_example_new_screenshot]"}
-	verdicts := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{
+	verdicts := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{
 		Source: "larkcli", Things: []connector.InboxThing{thing}})
 	if len(verdicts) != 1 || verdicts[0].Tier != record.TierAction {
 		t.Fatalf("preview verdicts: %+v", verdicts)

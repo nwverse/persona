@@ -36,7 +36,7 @@ func fullTransientModels(c *Component, h *transientTestHost, base *platformtest.
 		return nil, errors.New("unexpected app call")
 	})
 	mh := &transientModelsHost{&modelsHostSM{&modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: base}}, FakeBase: base, schedule: c}}}
-	h.models = models.New(mh)
+	h.models = models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	h.models.SetModelsSecret(secretkey.NewWithFallback(""))
 	h.models.AllowAllDiscovered(true)
 	setModel(h.t, c, "task.patrol", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "test-model"})

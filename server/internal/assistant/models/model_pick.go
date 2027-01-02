@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -71,7 +71,7 @@ func (p ModelPick) ProtoPick() *proto.ModelPick {
 // snapshot, every message) never wait on.
 type ModelPickBook struct {
 	// Serialize edits including discovery per conversation, not across the whole book.
-	edits  sessionexec.Queue
+	edits  keyqueue.Queue
 	mu     sync.Mutex
 	Write  sync.Mutex `json:"-"`
 	loaded bool
@@ -112,8 +112,8 @@ func (s *Component) ModelPicksSet() (map[string]ModelPick, bool) {
 	}
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
-	if s.host.StoreInstalled() {
-		rows, _, err := s.host.LogicalIndex()
+	if s.storeInstalled() {
+		rows, _, err := s.logicalIndex(true)
 		if err != nil {
 			return out, false
 		}
@@ -145,7 +145,7 @@ func (c *Component) ModelPickOf(ctx context.Context, machine, sid string) (Model
 // assistant-model_pick.err_unreadable error rather than a raw database error.
 // A pick kept under another id of the conversation's computer is returned as machine's.
 func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (ModelPick, bool, error) {
-	if c, err := s.host.LogicalPickConversation(ctx, machine, sid); err != nil {
+	if c, err := s.logicalPickConversation(ctx, machine, sid); err != nil {
 		s.host.Logf("load conversation model pick (%s/%s): %v", machine, textfmt.Short(sid), err)
 		return ModelPick{}, false, i18n.Err("assistant-model_pick.err_unreadable")
 	} else if c != nil {
@@ -171,7 +171,7 @@ func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (Mod
 // sameMachine says whether a and b name conversation sid's computer. A pick, pin or mark keeps the id it was made with,
 // and the next caller may use another id of that computer.
 func (c *Component) sameMachine(sid, a, b string) bool {
-	return a == b || c.host.SameConversationMachine(sid, a, b)
+	return a == b || c.sameConversationMachine(sid, a, b)
 }
 
 type ChatSendModel func(context.Context, string, string, map[string]any, i18n.Lang) error
@@ -187,7 +187,7 @@ func (c *Component) BotMainModel(ctx context.Context, machine, sid string, lang 
 		return "", "", "", err
 	}
 	if ok && proto.IsExternalLauncher(pick.Launcher) {
-		if !c.host.ExternalScope(ctx, machine, sid) && !c.host.ExternalStartScope(ctx, machine, sid, pick) {
+		if allowed, starting := c.host.ExternalScope(ctx, machine, sid, pick); !allowed && !starting {
 			return "", "", "", i18n.Err("external-adapter.scope_required")
 		}
 		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
@@ -233,7 +233,7 @@ type pickVersionStore interface {
 
 func (c *Component) PickVersion(ctx context.Context, machine, sid string) (db.PickVersion, error) {
 	if st, ok := c.host.Store().(pickVersionStore); ok {
-		return st.ConversationPickVersion(ctx, c.host.RootMachine(sid, machine), sid)
+		return st.ConversationPickVersion(ctx, c.rootMachine(sid, machine), sid)
 	}
 	return db.PickVersion{}, nil
 }
@@ -271,7 +271,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 		if err != nil {
 			return err
 		}
-		return writer.PutOriginalConversationPick(ctx, c.host.RootMachine(sid, machine), sid, book, SwitchPick(ctx))
+		return writer.PutOriginalConversationPick(ctx, c.rootMachine(sid, machine), sid, book, SwitchPick(ctx))
 	}
 	return st.PutSetting(ctx, ModelPicksKey, next)
 }
@@ -280,7 +280,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 // next pick (nil: none) and whether anything changed. For a switched conversation (active segment ordinal > 1), the
 // conversation switch owner commits the segment pick; otherwise CommitOriginalModelPick updates the epoch-1 pick book.
 func (c *Component) UpdateModelPick(ctx context.Context, sid string, change func(p ModelPick, had bool) (*ModelPick, bool)) error {
-	if handled, err := c.host.LogicalUpdatePick(ctx, sid, change); handled {
+	if handled, err := c.logicalUpdatePick(ctx, sid, change); handled {
 		return err
 	}
 	return c.CommitOriginalModelPick(ctx, sid, change)
@@ -532,7 +532,7 @@ func (s *Component) applyRelayDefault(ctx context.Context, machine, sid string, 
 		err = s.OtherKindPick(ctx, machine, sid, target)
 		compatible = err == nil && !s.defaultLeaves(ctx, machine, c.Launcher, target)
 		if compatible && (def.id == PurposeMain || dedicated) {
-			err = s.host.LogicalAdapterPick(ctx, machine, c, target)
+			err = s.logicalAdapterPick(ctx, machine, c, target)
 			compatible = err == nil
 		}
 	}
@@ -689,7 +689,7 @@ func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in p
 			return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-conversation_segments.visitor_switch_unsupported"))
 		}
 	}
-	launcherMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
+	launcherMachine := c.logicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)
 	if external {
 		pick, err := c.ResolveExternalPick(ctx, sid, ModelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model})
@@ -800,12 +800,16 @@ func (c *Component) ApplyLogicalSegmentDefault(
 	if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
 		p["permission_mode"] = curPermMode
 	}
+	keepEffort, _ := p["effort"].(string)
 	delete(p, "model")
 	if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
 		return launcher, true, err
 	}
 	if askedLauncher != "" {
-		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, p)
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, map[string]any{
+			"launcher": p["launcher"],
+			"effort":   keepEffort,
+		})
 	}
 	return launcher, true, nil
 }
@@ -1585,6 +1589,8 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, p
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
 		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindTerminalReview, ErrKindOther}
+	} else if req.explicitReviewTarget() {
+		req.DeferUnhealthyKinds = []string{ErrKindTerminalReview}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {
@@ -1801,8 +1807,8 @@ func (c *Component) pickMachineMatches(ctx context.Context, sid, machine, stored
 	if stored == "" {
 		return true
 	}
-	id := c.host.Canonical(machine)
-	return id != "" && id == c.host.Canonical(stored)
+	id := c.canonicalMachine(machine)
+	return id != "" && id == c.canonicalMachine(stored)
 }
 
 // UnscopedReset distinguishes a reset that relied on routing from edits that
@@ -1845,7 +1851,7 @@ func (c *Component) pruneConversationPick(ctx context.Context, sid, machine stri
 		}
 		execMachine := cur.MachineID
 		if hasLogical {
-			execMachine = cmp.Or(c.host.LogicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
+			execMachine = cmp.Or(c.logicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
 		}
 		if !match(execMachine, cur.Launcher) {
 			return nil, false
@@ -1881,8 +1887,8 @@ func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(ma
 	_, hasLogical := c.host.Store().(interface {
 		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	})
-	if hasLogical && c.host.StoreInstalled() {
-		if rows, _, err := c.host.LogicalIndex(); err == nil {
+	if hasLogical && c.storeInstalled() {
+		if rows, _, err := c.logicalIndex(true); err == nil {
 			for _, lc := range rows {
 				if lc.Deleted {
 					continue

@@ -3,6 +3,7 @@ import { act } from "react";
 import { writeSidebarDerivedNav } from "../../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadSidebarParts } from "../../test/sidebar-parts";
 import { seedAgentsDisplay } from "../../lib/agents-display";
 import { setToken } from "../../lib/api";
 vi.hoisted(() => {
@@ -71,10 +72,11 @@ let host: HTMLDivElement;
 let root: Root;
 
 // the menu, and the chat-list rows, chips and filter rules it opens, as loaded chunks (both load on intent in the app)
-beforeAll(async () => { await Promise.all([preloadAgentFilterMenu(), chatListParts.load()]); });
+beforeAll(async () => { await Promise.all([preloadAgentFilterMenu(), chatListParts.load(), loadSidebarParts()]); }, 60_000);
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   reset();
   // Establish the fixture's credential before seeding: a later first credential read resets the display store.

@@ -13,14 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
 type cappedZeroTSDevices struct {
-	ports.Devices
+	stubDevices
 	pages int
 }
 
@@ -48,13 +47,6 @@ func (d *cappedZeroTSDevices) CallNode(_ context.Context, _, method string, raw 
 	})
 }
 
-type zeroTSHost struct {
-	fakeHost
-	devs ports.Devices
-}
-
-func (h zeroTSHost) PhysicalDevices() ports.Devices { return h.devs }
-
 type noopLocker struct{}
 
 func (noopLocker) Lock()   {}
@@ -63,7 +55,7 @@ func (noopLocker) Unlock() {}
 func TestGoneMessagesZeroTimestampOnTruncatedReadFailsClosed(t *testing.T) {
 	base := platformtest.NewBase(t)
 	devs := &cappedZeroTSDevices{}
-	c := New(zeroTSHost{fakeHost{base}, devs}, nil, WithRewound(
+	c := New(fakeHost{base}, withTestDevices(devs), WithRewound(
 		noopLocker{},
 		func(context.Context, string, json.RawMessage, time.Time) bool { return true },
 		func(context.Context, string, string, string, time.Time) bool { return true },
@@ -101,7 +93,7 @@ func TestSettleRewindsHandlesEmptyMessagesEntryWithoutPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
-	c := New(memSettingsHost{fakeHost{base}, st}, nil, WithRewound(
+	c := New(memSettingsHost{fakeHost{base}, st}, WithRewound(
 		&mu,
 		func(context.Context, string, json.RawMessage, time.Time) bool { return true },
 		func(context.Context, string, string, string, time.Time) bool { return true },
@@ -126,7 +118,7 @@ func TestNoteToldEvictionDeterministicForTiedTimestamps(t *testing.T) {
 	run := func() []string {
 		base := platformtest.NewBase(t)
 		st := base.MemStore()
-		c := New(memSettingsHost{fakeHost{base}, st}, nil)
+		c := New(memSettingsHost{fakeHost{base}, st})
 		c.NoteTold(t.Context(), "chat", "msg-1", at, signals)
 		var stored map[string]toldSignal
 		if _, err := st.Setting(t.Context(), toldKey, &stored); err != nil {
@@ -160,7 +152,7 @@ func TestRapidNoteToldBoundsAndDeterminism(t *testing.T) {
 		runOnce := func() []string {
 			base := platformtest.NewBase(t)
 			st := base.MemStore()
-			c := New(memSettingsHost{fakeHost{base}, st}, nil)
+			c := New(memSettingsHost{fakeHost{base}, st})
 			c.NoteTold(t.Context(), "chat", "msg-1", at, signals)
 			var stored map[string]toldSignal
 			if _, err := st.Setting(t.Context(), toldKey, &stored); err != nil {

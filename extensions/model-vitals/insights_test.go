@@ -1109,7 +1109,7 @@ func TestDeclarativeUITrilangTrendUIVersionAndBudget(t *testing.T) {
 		}
 		all := strings.Join([]string{
 			strs.title, strs.cardTitle, strs.noMachines, strs.waitingForSync, strs.todayHeader,
-			strs.noStepsToday, strs.stepsUnit, strs.reasonLabel, strs.visibleLabel, strs.activeMeanLabel,
+			strs.noStepsToday, strs.stepsUnit, strs.reasonLabel, strs.visibleLabel, strs.visibleEstLabel, strs.activeMeanLabel,
 			strs.estTPSLabel, strs.ttftLabel, strs.multiToolLabel, strs.perToolStepLabel, strs.callsLabel,
 			strs.footnote, strs.trendLine, strs.trendNoBaseline, strs.cardEmpty, strs.cardSummary,
 			strs.cardTopModel, strs.cardMachines,
@@ -1251,7 +1251,7 @@ func TestManifestL10nAndWebBundleIntegrity(t *testing.T) {
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if m.ID != "model-vitals" || m.Version != "0.2.0" {
+	if m.ID != "model-vitals" || m.Version != "0.3.0" {
 		t.Fatalf("manifest id/version = %q %q", m.ID, m.Version)
 	}
 	if len(m.Contributes.Connectors) != 1 {
@@ -1707,5 +1707,89 @@ func TestInconsistentCountersAreIgnoredInSnapshotAndTools(t *testing.T) {
 	}
 	if !strings.Contains(text, "Vs yesterday: steps -50.0%") {
 		t.Fatalf("summary trend did not use consistent rows: %s", text)
+	}
+}
+
+func TestVisibleThinkingProxyEstimateAndDurationSeparation(t *testing.T) {
+	// Legacy JSON rows omitting reason_est_* and think_ms_* must decode cleanly as 0.
+	var legacy Counters
+	if err := json.Unmarshal([]byte(`{"steps":2,"visible_n":2,"visible":1}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy counters: %v", err)
+	}
+	if !legacy.Valid() || !countersConsistent(legacy) || legacy.ReasonEstN != 0 || legacy.ThinkMsN != 0 {
+		t.Fatalf("unexpected legacy counters: %+v", legacy)
+	}
+
+	// Inconsistent proxy estimate / duration counters must be rejected.
+	for _, bad := range []Counters{
+		{Steps: 1, ReasonEstN: 2, ReasonEst: 100},
+		{Steps: 1, ReasonEstN: 1, ReasonEst: 0},
+		{Steps: 1, ReasonEstN: 0, ReasonEst: 50},
+		{Steps: 1, ThinkMsN: 2, ThinkMs: 1000},
+		{Steps: 1, ThinkMsN: 1, ThinkMs: 0},
+		{Steps: 1, ThinkMsN: 0, ThinkMs: 500},
+	} {
+		if countersConsistent(bad) {
+			t.Fatalf("expected inconsistent counters to be rejected: %+v", bad)
+		}
+	}
+
+	now := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	records := map[string]machineRecord{
+		"m-1": recSnap(now, "Box",
+			row("2026-12-27", RuntimeClaudeCode, "model-proxy", "high", Counters{
+				Steps: 4, VisibleN: 4, Visible: 3, ReasonEstN: 3, ReasonEst: 900, ThinkMsN: 2, ThinkMs: 3200,
+			}),
+			row("2026-12-27", RuntimeCodex, "model-explicit", "high", Counters{
+				Steps: 4, ReasonN: 4, Active: 1, Reason: 400,
+			}),
+		),
+	}
+	a := newInsightApp(now, "UTC", []string{"m-1"}, []hubMachine{{ID: "m-1", Name: "Box", Online: true}}, records)
+
+	// Summary exposes proxy estimates under visible_thinking_proxy and never mixes with reasoning_explicit.
+	out := decodeJSONMap(t, callToolOK(t, a, toolSummary, `{"window":"today","runtime":"claude"}`))
+	cur := subMap(t, out, "current")
+	explicit := subMap(t, cur, "reasoning_explicit")
+	if numOf(t, explicit, "sampled_steps") != 0 || numPtrOf(t, explicit, "trigger_rate") != nil {
+		t.Fatalf("proxy telemetry leaked into reasoning_explicit: %v", explicit)
+	}
+	proxy := subMap(t, cur, "visible_thinking_proxy")
+	if numOf(t, proxy, "est_token_samples") != 3 || numOf(t, proxy, "think_duration_samples") != 2 {
+		t.Fatalf("unexpected proxy sample counts: %v", proxy)
+	}
+	approx(t, *numPtrOf(t, proxy, "est_mean_tokens"), 300.0, 0.1, "est_mean_tokens")
+	approx(t, *numPtrOf(t, proxy, "think_mean_ms"), 1600.0, 0.1, "think_mean_ms")
+
+	// Models sorted by reasoning must rank explicit-counted model first, never substituting proxy.
+	modelsOut := decodeJSONMap(t, callToolOK(t, a, toolModels, `{"window":"today","sort_by":"reasoning"}`))
+	list := modelsOut["models"].([]any)
+	if len(list) != 2 || list[0].(map[string]any)["model"] != "model-explicit" {
+		t.Fatalf("reasoning sort must rank explicit model first: %v", list)
+	}
+
+	// Summary fallback renders proxy estimate/duration cleanly in all 3 locales and obeys ja spacing.
+	jaSpacing := regexp.MustCompile(`[\p{Hiragana}\p{Katakana}\p{Han}][ \t]+[A-Za-z0-9]|[A-Za-z0-9][ \t]+[\p{Hiragana}\p{Katakana}\p{Han}]`)
+	for _, tc := range []struct{ locale, want string }{
+		{"en-US", "Visible est. ~300 tok/1.6 s"},
+		{"zh-Hans", "可见估算 ~300 tok/1.6 s"},
+		{"ja-JP", "可視推定~300tok/1.6s"},
+	} {
+		v, err := a.renderSummary(context.Background(), extUIRequest(tc.locale, 1))
+		if err != nil {
+			t.Fatalf("renderSummary(%s): %v", tc.locale, err)
+		}
+		if err := wire.CheckView(v); err != nil {
+			t.Fatalf("renderSummary(%s) CheckView: %v", tc.locale, err)
+		}
+		txt := viewText(v)
+		if !strings.Contains(txt, tc.want) {
+			t.Fatalf("renderSummary(%s) missing %q in:\n%s", tc.locale, tc.want, txt)
+		}
+		if tc.locale == "ja-JP" {
+			if hit := jaSpacing.FindString(txt); hit != "" {
+				t.Fatalf("ja summary violates spacing rule: %q in %s", hit, txt)
+			}
+		}
 	}
 }

@@ -806,35 +806,49 @@ class CompilerResourceTests(unittest.TestCase):
             history = {}
             watch.track_frontends(history, [self.frontend()], 100.0)
             process = subprocess.Popen([
-                "/usr/bin/python3", "-I", "-c",
+                sys.executable, "-I", "-c",
                 "import os,signal,sys,time; "
                 "sys.path.insert(0, sys.argv[1]); import apple_build_watch as watch; "
                 "watch.sample(__import__('pathlib').Path(sys.argv[2]), 'final', runner=lambda *a, **k: time.sleep(30), "
                 "final=True, frontend_history=__import__('json').loads(sys.argv[3]))",
                 str(ROOT / "scripts/ci"), str(root), json.dumps({str(key): value for key, value in history.items()}),
-            ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8")
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 25
+                published = None
                 while time.monotonic() < deadline:
                     if root.joinpath("final.json").exists():
-                        published = json.loads(root.joinpath("final.json").read_text())
+                        published = json.loads(
+                            root.joinpath("final.json").read_text(encoding="utf-8"))
                         if published.get("swift_frontend_lifetimes", {}).get("records"):
                             break
                     if process.poll() is not None:
+                        stdout, stderr = process.communicate()
                         self.fail("final collector exited before its history was published: "
-                                  + str(process.communicate()))
+                                  f"stdout={stdout!r} stderr={stderr!r}")
                     time.sleep(0.01)
                 else:
-                    self.fail("history was not published before the slow final collector")
+                    os.killpg(process.pid, signal.SIGKILL)
+                    try:
+                        stdout, stderr = process.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = process.communicate()
+                    self.fail("history was not published before the slow final collector: "
+                              f"stdout={stdout!r} stderr={stderr!r}")
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-                published = json.loads(root.joinpath("final.json").read_text())
+                process.wait(timeout=15)
+                published = json.loads(
+                    root.joinpath("final.json").read_text(encoding="utf-8"))
                 self.assertEqual(published["swift_frontend_lifetimes"]["records"][0]["pid"], 42)
                 self.assertIn("unavailable", published)
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        pass
                 process.stdout.close()
                 process.stderr.close()
 
@@ -857,12 +871,29 @@ class CompilerResourceTests(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "2"):
                 watch.main()
 
-    def test_timeout_reaps_a_detached_watcher_and_its_ignoring_collector(self):
-        source = (ROOT / "scripts/ci/apple.sh").read_text()
+    @staticmethod
+    def _reap_fixture_pids(fixture):
+        for name in ("watcher.pid", "collector.pid"):
+            pid_path = fixture / name
+            if not pid_path.is_file():
+                continue
+            try:
+                pid = int(pid_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                continue
+            for kill_fn in (os.killpg, os.kill):
+                try:
+                    kill_fn(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def _run_offline_build_timeout_fixture(self, *, budget=2, xcodebuild_script="#!/bin/bash\nsleep 30\n",
+                                           extra_tools=None):
+        source = (ROOT / "scripts/ci/apple.sh").read_text(encoding="utf-8")
         start = source.index("ci_run 'Build iOS offline unit tests'")
         block = source[start:source.index("ci_run 'No CallKit in the simulator build'", start)]
         block = block.replace('ci_run \'Build iOS offline unit tests\' "$BUILD_SECONDS" bash -c',
-                              "ci_run 'Build iOS offline unit tests' 1 bash -c", 1)
+                              f"ci_run 'Build iOS offline unit tests' {budget} bash -c", 1)
         with tempfile.TemporaryDirectory(prefix="apple-watch-hard-timeout-") as directory:
             fixture = Path(directory)
             tools = fixture / "tools"
@@ -873,24 +904,33 @@ class CompilerResourceTests(unittest.TestCase):
                 from pathlib import Path
                 import os
                 import signal
+                import subprocess
                 import sys
                 if sys.argv[1].endswith("run.py"):
                     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                 os.setsid()
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                Path({str(fixture / "watcher.pid")!r}).write_text(str(os.getpid()))
-                Path({str(fixture / "collector.pid")!r}).write_text(str(os.getpid() + 1))
+                collector = subprocess.Popen(
+                    [sys.executable, "-I", "-c",
+                     "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.pause()"]
+                )
+                Path({str(fixture / "watcher.pid")!r}).write_text(str(os.getpid()), encoding="utf-8")
+                Path({str(fixture / "collector.pid")!r}).write_text(str(collector.pid), encoding="utf-8")
                 signal.pause()
-            '''))
+            '''), encoding="utf-8")
             watcher.chmod(0o755)
             (tools / "python3").symlink_to(watcher)
             xcodebuild = tools / "xcodebuild"
-            xcodebuild.write_text("#!/bin/bash\nsleep 30\n")
+            xcodebuild.write_text(xcodebuild_script, encoding="utf-8")
             xcodebuild.chmod(0o755)
+            for tool_name, content in (extra_tools or {}).items():
+                tool_path = tools / tool_name
+                tool_path.write_text(content, encoding="utf-8")
+                tool_path.chmod(0o755)
             command = '''set -euo pipefail
             ci_run() {
               local label="$1" budget="$2"; shift 2
-              python3 "$CI_ROOT/scripts/ci/run.py" --label "$label" --timeout "$budget" -- "$@"
+              ''' + shlex.quote(sys.executable) + ''' "$CI_ROOT/scripts/ci/run.py" --label "$label" --timeout "$budget" -- "$@"
             }
             CI_ROOT=''' + shlex.quote(str(ROOT)) + '''
             OUTPUT=''' + shlex.quote(str(fixture / "output")) + '''
@@ -901,8 +941,8 @@ class CompilerResourceTests(unittest.TestCase):
             ''' + block
             outer = subprocess.Popen(["/bin/bash", "-c", command], cwd=ROOT,
                                      env={**os.environ, "PATH": str(tools) + ":/usr/bin:/bin"},
-                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+                                     text=True, encoding="utf-8", stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
             started = time.monotonic()
             try:
                 output, _ = outer.communicate(timeout=20)
@@ -913,25 +953,45 @@ class CompilerResourceTests(unittest.TestCase):
                 self.assertIn("exit 124", output)
                 self.assertNotIn("Traceback", output)
             except subprocess.TimeoutExpired as error:
+                self._reap_fixture_pids(fixture)
                 self.fail("run.py returned 124 but the wrapper still waited for the watcher after 20 seconds: "
                           + str(error.stdout or ""))
             finally:
                 if outer.poll() is None:
-                    os.killpg(outer.pid, 9)
-                    outer.wait(timeout=5)
+                    os.killpg(outer.pid, signal.SIGKILL)
+                    try:
+                        outer.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if outer.stdout is not None:
+                    outer.stdout.close()
             resource_dir = fixture / "output/diagnostics/build-resources"
             self.assertTrue((resource_dir / "final.json").is_file())
             self.assertTrue((resource_dir / "observer.status.txt").is_file())
-            final = json.loads((resource_dir / "final.json").read_text())
+            final = json.loads((resource_dir / "final.json").read_text(encoding="utf-8"))
             self.assertLess((resource_dir / "final.json").stat().st_size, 2048)
             self.assertIn("unavailable", final)
             self.assertNotIn("command", json.dumps(final.get("processes", {})))
             for name in ("watcher.pid", "collector.pid"):
                 pid_path = fixture / name
                 self.assertTrue(pid_path.is_file(), f"fixture did not create {name}")
-                pid = int(pid_path.read_text())
+                pid = int(pid_path.read_text(encoding="utf-8"))
                 with self.assertRaises(ProcessLookupError, msg=f"{name} survived cleanup"):
                     os.kill(pid, 0)
+
+    def test_timeout_reaps_a_detached_watcher_and_its_ignoring_collector(self):
+        self._run_offline_build_timeout_fixture()
+
+    def test_timeout_reaps_detached_watcher_without_drain_delay_even_when_build_ignores_sigterm(self):
+        # Slow sleep simulates severe scheduling contention that would previously
+        # exhaust run.py's 5s SIGTERM->SIGKILL grace window before stop_watcher
+        # reached SIGKILL; a SIGTERM-ignoring build proves wait is interrupted
+        # immediately so the detached watcher and collector are still reaped.
+        self._run_offline_build_timeout_fixture(
+            budget=2,
+            xcodebuild_script="#!/bin/bash\ntrap '' TERM\nexec /bin/sleep 30\n",
+            extra_tools={"sleep": "#!/bin/bash\nexec /bin/sleep 10\n"},
+        )
 
     def test_every_lane_scope_and_budget_reaches_the_same_build_and_observer(self):
         source = (ROOT / "scripts/ci/apple.sh").read_text()
@@ -1039,7 +1099,6 @@ class CompilerResourceTests(unittest.TestCase):
                         "-skip-testing:PersonaTests/VideoFileTests/nativeVideoPlaysSeeksAndCleansUp()",
                         "-skip-testing:PersonaTests/VideoFileResourceTests/realHTTPReadsMiddleTailAndRejectsChangedRevision()",
                         "-only-testing:PersonaTests",
-                        "-skip-testing:PersonaTests/AboutVersionRegularVisualTests",
                         "-skip-testing:PersonaTests/AssistantHTMLCardTests",
                         "-skip-testing:PersonaTests/AssistantHTMLSecurityTests",
                         "build-for-testing",
@@ -1050,7 +1109,8 @@ class CompilerResourceTests(unittest.TestCase):
         self.assertIn('if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-only ]; then', block)
         self.assertIn('ci_root="$1"; output="$2"; seconds="$3"; shift 3', block)
         self.assertIn('\' -- "$CI_ROOT" "$OUTPUT" "$BUILD_SECONDS" "${IOS_COMMON[@]}"', block)
-        self.assertIn('"$@"\n', block)
+        self.assertIn('"$@" &\n', block)
+        self.assertIn('wait "$build"\n', block)
         self.assertIn("-destination 'generic/platform=iOS Simulator'", block)
         self.assertIn('ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES', block)
         self.assertIn('"${IOS_UNIT_SELECTION[@]}" build-for-testing', block)

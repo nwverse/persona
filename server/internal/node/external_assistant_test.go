@@ -6,15 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,12 +38,12 @@ func requireExternalCode(t *testing.T, err error, code string) {
 func TestExternalAdapterPersistedPickLoadsColdInventory(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t, false)
 	id := execution.External.SessionID
-	if _, ok := f.n.external.lookup(launcher); ok {
+	if _, ok := f.n.external.Lookup(launcher); ok {
 		t.Fatal("fixture warmed the inventory before the persisted pick")
 	}
 	cwd := t.TempDir()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: execution.Model, IsMain: true})
-	if _, err := f.n.assistantSend(t.Context(), id, cwd, launcher, "cold main-chat pick", nil, "default", "", execution); err != nil {
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, Model: execution.Model, IsMain: true})
+	if _, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "cold main-chat pick", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -55,18 +59,17 @@ func TestExternalAdapterPersistedPickLoadsColdInventory(t *testing.T) {
 func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	f, launcher, execution, update := externalAssistantFixture(t)
 	id, cwd := execution.External.SessionID, t.TempDir()
-	if _, err := f.n.assistantSend(t.Context(), id, cwd, launcher, "before handover", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "before handover", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	p := f.proc(id)
 	pid := nowOf(p).Cmd.Process.Pid
-	state, _ := f.n.state.get(id)
-	keeper := newAssistantKeeper()
-	f.n.keeperState = keeper
-	f.n.handOverAssistants()
+	state, _ := recordtest.Get(f.n.state, id)
+	keeper := residentOf(f.n)
+	f.n.seat().HandOverConnection(f.n.execution())
 	f.n.external.Close()
-	t.Cleanup(keeper.stopAll)
+	t.Cleanup(keeper.end)
 	update("sha256:" + strings.Repeat("2", 64))
 	binding := *execution.External
 	binding.Revision = "sha256:" + strings.Repeat("2", 64)
@@ -74,23 +77,23 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 
 	next := codexTestNode(t)
 	next.home, next.dir, next.bin = f.n.home, f.n.dir, f.n.bin
-	next.keeperState = keeper
-	next.state.put(id, state)
+	keeper.joins(next)
+	recordtest.Put(next.state, id, state)
 	withFakeHub(t, next)
 	var err error
-	next.external, err = loadExternalAdapterRegistry()
+	next.external, err = localext.LoadExternalAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(next.external.Close)
 	t.Cleanup(func() { next.stopAssistant(id) })
-	if _, ok := next.external.lookup(launcher); ok {
+	if _, ok := next.external.Lookup(launcher); ok {
 		t.Fatal("new resident connection unexpectedly inherited the old registry cache")
 	}
-	if adopted := keeper.adopt(next); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
+	if adopted := next.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
 		t.Fatal("resident handover did not adopt the existing process")
 	}
-	if _, err := next.assistantSend(t.Context(), id, cwd, launcher, "after handover", nil, "default", "", execution); err != nil {
+	if _, err := next.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "after handover", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	g := &cliFixture{n: next, dir: f.dir}
@@ -137,7 +140,7 @@ func TestExternalAdapterColdInventoryStillValidatesTarget(t *testing.T) {
 			if err := os.WriteFile(path, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err = f.n.assistantSend(t.Context(), execution.External.SessionID, t.TempDir(), launcher, "must not be delivered", nil, "default", "", execution)
+			_, err = f.n.admitAssistant(t.Context(), assistantMessage{id: execution.External.SessionID, cwd: t.TempDir(), launcher: launcher, text: "must not be delivered", mode: "default"}, execution)
 			requireExternalCode(t, err, test.code)
 			if f.file("external-argv") != "" {
 				t.Fatal("a refused cold binding started the native CLI")
@@ -174,7 +177,7 @@ func TestExternalAdapterAssistantAdmission(t *testing.T) {
 	}
 	requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, true), "adapter_scope_required")
 	for _, value := range []string{"on", "not-a-policy"} {
-		t.Setenv(agentSandboxEnv, value)
+		t.Setenv(doctor.SandboxEnv, value)
 		requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, false), "adapter_sandbox_unsupported")
 	}
 }
@@ -188,16 +191,16 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.file("start.json") != "" || f.file("external-argv") != "" {
 		t.Fatal("unsupported SDK selection started a bridge or silently fell back to CLI")
 	}
-	_, err = f.n.startAsync(id, f.n.home, launcher, "hello", "", "default", "", "")
+	_, err = f.n.startAsyncIn("", id, f.n.home, launcher, "hello", "", "default", "", "", modelswitch.Execution{}, nil, nil)
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
 	_, err = f.n.start(context.Background(), f.n.home, launcher, "hello", "", "", "default", "", "", "", "")
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
-	_, err = f.n.launcherProbe(context.Background(), launcher)
+	_, err = f.n.launcherConfig().Probe(context.Background(), launcher)
 	requireExternalCode(t, err, "adapter_probe_unsupported")
-	if f.n.launcherCommand(launcher) != "false" || f.n.launcherCommandIn(launcher, "", shellQuote) != "false" {
+	if f.n.launcherConfig().LauncherCommand(launcher) != "false" || f.n.profiles().LauncherCommand(launcher, "", shellQuote) != "false" {
 		t.Fatal("an external identity became a shell command")
 	}
-	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), true, "API Error: overloaded") {
+	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), nil, true, "API Error: overloaded") {
 		t.Fatal("an explicit external pick entered automatic model recovery")
 	}
 }
@@ -206,7 +209,7 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 	f, launcher, execution, update := externalAssistantFixture(t)
 	id := execution.External.SessionID
 	cwd := t.TempDir()
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "hello", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "hello", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -220,11 +223,11 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 		t.Fatal("the node did not assign a private settings output path")
 	}
 	update("sha256:" + strings.Repeat("2", 64))
-	f.n.external.launchers(context.Background(), true)
+	_, _ = f.n.external.Launchers(context.Background(), true)
 	binding := *execution.External
 	binding.Revision = "sha256:" + strings.Repeat("2", 64)
 	execution.External = &binding
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "again", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "again", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -241,7 +244,7 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 		t.Fatalf("private settings survived process cleanup: %v", err)
 	}
 	controlTranscript(t, f, id)
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "resume", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "resume", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -262,12 +265,12 @@ func TestExternalAdapterRejectsManagedPolicyPresence(t *testing.T) {
 				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettingsDirs = []string{path}
+				secgate.ClaudeManagedSettingsDirs = []string{path}
 			} else {
 				if err := os.WriteFile(path, []byte(`{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettings = []string{path}
+				secgate.ClaudeManagedSettings = []string{path}
 			}
 			requireExternalCode(t, f.n.externalSettingsModeCheck(t.TempDir(), nil, nil), "adapter_config_conflict")
 		})
@@ -342,7 +345,7 @@ func TestExternalAdapterChecksLowerSettingsWithoutChangingNetworkPolicy(t *testi
 func TestExternalAdapterBusySelectionDoesNotInheritOldAuthority(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id, cwd := execution.External.SessionID, t.TempDir()
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "first", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "first", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -350,7 +353,7 @@ func TestExternalAdapterBusySelectionDoesNotInheritOldAuthority(t *testing.T) {
 	p.HoldTurn()
 	before := f.file("external-stdin")
 	ordinary := modelExecution{IsMain: true, Fingerprint: "ordinary-default"}
-	_, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "must not reach the old connection", nil, "default", "", ordinary)
+	_, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "must not reach the old connection", mode: "default"}, ordinary)
 	requireExternalCode(t, err, "adapter_busy")
 	if f.file("external-stdin") != before {
 		t.Fatal("changing away from an external pick sent new input to its old busy process")
@@ -385,13 +388,13 @@ func TestExternalAdapterConfiguredProgram(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "adapter-config.json"), config, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f.n.external, err = loadExternalAdapterRegistry()
+	f.n.external, err = localext.LoadExternalAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.n.external.Close)
-	launchers := f.n.external.launchers(context.Background(), true)
-	if len(launchers) == 0 {
+	launchers, err := f.n.external.Launchers(context.Background(), true)
+	if err != nil || len(launchers) == 0 {
 		t.Fatal("configured adapter returned no targets")
 	}
 	chosen := launchers[0]
@@ -404,7 +407,7 @@ func TestExternalAdapterConfiguredProgram(t *testing.T) {
 		AdapterID: chosen.External.AdapterID, TargetID: chosen.External.ID, Revision: chosen.External.Revision,
 	}
 	id := execution.External.SessionID
-	if _, err := f.n.assistantSend(context.Background(), id, t.TempDir(), chosen.Name, "synthetic adapter check", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: t.TempDir(), launcher: chosen.Name, text: "synthetic adapter check", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -412,20 +415,6 @@ func TestExternalAdapterConfiguredProgram(t *testing.T) {
 		t.Fatal("configured adapter did not deliver the message to the fake native CLI")
 	}
 	f.n.stopAssistant(id)
-}
-
-func TestExternalAdapterStderrIsSanitized(t *testing.T) {
-	p := testProc(agentexec.ProcessStart{ID: "11111111-2222-4333-8444-555555555555", Launcher: proto.ExternalLauncherName("example", "target"), Born: time.Now()}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
-	buf := &syncBuffer{}
-	f := cliTest(t)
-	f.n.logger.SetOutput(buf)
-	p.WatchStderr(f.n.logger, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
-	if strings.Contains(buf.String(), "synthetic-private-credential") || strings.Contains(strings.Join(p.LastState().Stderr, " "), "synthetic-private-credential") {
-		t.Fatal("adapter stderr leaked a credential to logs or session state")
-	}
-	if len(p.LastState().Stderr) != 2 || p.LastState().Stderr[1] != "adapter_revision_mismatch" {
-		t.Fatalf("safe failure code was not retained: %v", p.LastState().Stderr)
-	}
 }
 
 const externalTestAdapter = `#!/bin/sh
@@ -469,10 +458,14 @@ done
 
 func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, modelExecution, func(string)) {
 	t.Helper()
-	// Under /tmp with a short name, not the run's TMPDIR: a runner-hosted test's gate socket sits below this root
-	// (<root>/pr4-…/run/runners/<id>.gate), and a unix socket address holds 108 bytes on Linux and 104 on macOS. Under
-	// scripts/test/server_test_env.py's /tmp/pst-…/tmp the path came to 120 bytes or more (#23124).
-	trustRoot, err := os.MkdirTemp("/tmp", "ea-")
+	// Keep the root short for Unix sockets. A sandbox may provide a
+	// user-owned sticky /tmp, which correctly fails the adapter trust check.
+	// Use the test runner's private temporary directory in that case.
+	parent := "/tmp"
+	if info, err := os.Stat(parent); err == nil && !localext.TrustedInfo(info, true, false) {
+		parent = ""
+	}
+	trustRoot, err := os.MkdirTemp(parent, "ea-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,17 +477,14 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(trustRoot) })
-	previousRoot := externalAdapterTrustRoot
-	externalAdapterTrustRoot = trustRoot
-	t.Cleanup(func() { externalAdapterTrustRoot = previousRoot })
-	// The fake home, working directories and adapter runtime files must share this boundary too. TMPDIR places the
+	// The fake home, working directories and adapter runtime files must sit below this trusted folder too. TMPDIR places the
 	// node's os.MkdirTemp("", …) directories; t.TempDir() uses GOTMPDIR ahead of TMPDIR when it is set, as
 	// scripts/test/server_test_env.py does (#17172). A test's first t.TempDir() fixes the parent of all its later
 	// ones, so no test calls it before this fixture.
 	t.Setenv("TMPDIR", trustRoot)
 	t.Setenv("GOTMPDIR", trustRoot)
 	f := cliTest(t)
-	t.Setenv(agentSandboxEnv, "off")
+	t.Setenv(doctor.SandboxEnv, "off")
 	isolateManagedClaudeSettings(t)
 	t.Setenv("ProgramFiles", trustRoot)
 	root, err := filepath.EvalSymlinks(f.dir)
@@ -535,15 +525,15 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 		t.Fatal(err)
 	}
 	t.Setenv("PERSONA_LAUNCHER_ADAPTER_CONFIG", configPath)
-	f.n.external, err = loadExternalAdapterRegistry()
+	f.n.external, err = localext.LoadExternalAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.n.external.Close)
 	launcher := proto.ExternalLauncherName("example", target.ID)
 	if len(warm) == 0 || warm[0] {
-		launchers := f.n.external.launchers(context.Background(), true)
-		if len(launchers) != 1 || launchers[0].Name != launcher {
+		launchers, err := f.n.external.Launchers(context.Background(), true)
+		if err != nil || len(launchers) != 1 || launchers[0].Name != launcher {
 			t.Fatalf("external inventory: %+v", launchers)
 		}
 	}
@@ -554,4 +544,19 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 			AdapterID: "example", TargetID: target.ID, Revision: revision},
 	}
 	return f, launcher, execution, writeInventory
+}
+
+func isolateManagedClaudeSettings(t *testing.T) {
+	t.Helper()
+	oldFiles := claudeManagedSettingsFiles
+	oldMac, oldMacDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+	oldLinux, oldLinuxDirs := secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs
+	claudeManagedSettingsFiles = func() []string { return nil }
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+	secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = nil, nil
+	t.Cleanup(func() {
+		claudeManagedSettingsFiles = oldFiles
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = oldMac, oldMacDirs
+		secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = oldLinux, oldLinuxDirs
+	})
 }

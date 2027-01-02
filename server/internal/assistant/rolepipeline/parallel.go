@@ -504,12 +504,27 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 	if in.Verdict != assistantwire.RoleVerdictPass && in.Verdict != assistantwire.RoleVerdictChanges {
 		return refuse("verdict must be pass or changes")
 	}
+	fault, note := judgePass(p, in)
+	if fault != "" && in.Supervisor != "" {
+		return refuse(passWithheldPrefix + fault)
+	}
 	if seat.SessionID == "" {
 		retainSeats(p, []assistantwire.RolePipelineVerifySeat{*seat})
 	}
 	seat.Head = in.Head
 	seat.Summary = cleanSeatSummary(in.Summary)
 	seat.Findings = in.Findings
+	if fault != "" {
+		seat.State = assistantwire.RolePipelineSeatStateFailed
+		attempt.Reason = passWithheldPrefix + fault
+		p.Attempts = appendAttempt(p.Attempts, attempt)
+		decision := settleOrWait(p, st, now)
+		decision.Withheld = true
+		if decision.Waiting || decision.State == assistantwire.RolePipelineNeedsUser {
+			decision.Reason = attempt.Reason
+		}
+		return decision, nil
+	}
 	if in.Verdict == assistantwire.RoleVerdictPass {
 		seat.State = assistantwire.RolePipelineSeatStatePassed
 	} else {
@@ -518,9 +533,11 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 			seat.Findings = []string{seat.Summary}
 		}
 	}
-	attempt.Accepted = true
+	attempt.Accepted, attempt.CheckoutNote = true, note
 	p.Attempts = appendAttempt(p.Attempts, attempt)
-	return settleOrWait(p, st, now), nil
+	settled := settleOrWait(p, st, now)
+	settled.CheckoutNote = note
+	return settled, nil
 }
 
 func settleOrWait(p *assistantwire.RolePipeline, st *assistantwire.RolePipelineStage, now time.Time) assistantwire.RolePipelineDecision {
@@ -708,8 +725,12 @@ func sameParallelReceiptSeat(p, current *assistantwire.RolePipeline, role assist
 
 // ApplyReceipt applies one receipt with compare-and-set retries against the durable document. A conflict reloads
 // the document and decides again, so concurrent receipts from several seats never lose an update.
+//
+// look reads the checkout a pass vouches for. It runs between the read and the write of the document, which the write's
+// revision holds together, and never under a lock.
 func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 	save func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error),
+	look func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout,
 	in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	var initial *assistantwire.RolePipeline
 	for range casAttempts {
@@ -728,6 +749,9 @@ func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 		}
 		if initial == nil && expected == 0 && ParallelStageActive(p, in.StageIndex) {
 			initial = Clone(p)
+		}
+		if isPass(in) && judgesCheckout(p) && ReceiptOpen(p) {
+			in.Checkout = look(p)
 		}
 		decision, err := Decide(p, in, now)
 		if err != nil {

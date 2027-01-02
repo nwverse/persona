@@ -78,10 +78,12 @@ export function useTranscriptWindow(mid: string, sid: string, live: Transcript, 
   const loadEarlier = useCallback(() => load("before"), [load]);
   const loadLater = useCallback(() => void load("after"), [load]);
 
+  // A window says which side of a clear it reads (#42548): only a window opened onto the part before the clear shows that
+  // part. Any other window stays on the part after it, whatever the live transcript has opened.
   const transcript: Transcript = view ? {
-    ...live, items: view.items, streaming: "", streamingInput: undefined, retiredPreviews: undefined, streamEnded: false, streamEndedThrough: undefined,
+    ...live, items: view.items, streaming: "", streamingItemId: undefined, streamingInput: undefined, retiredPreviews: undefined, streamEnded: false, streamEndedThrough: undefined,
     hasMore: view.before !== undefined, loadingEarlier: view.loading === "before", earlierPage: view.earlierPage,
-    loadEarlier, expandFold: noFold, tailBranches: undefined,
+    loadEarlier, expandFold: noFold, tailBranches: undefined, beforeClear: view.beforeClear === true,
   } : live;
   return { transcript, key: view?.key, open, close, loadLater, hasLater: view?.after !== undefined, loadingLater: view?.loading === "after" };
 }

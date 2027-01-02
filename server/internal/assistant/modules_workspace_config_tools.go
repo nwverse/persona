@@ -3,9 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -28,6 +31,107 @@ func (p workspaceConfigPort) ProposeDirectionNotes(ctx context.Context, call mod
 		},
 		set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 			return p.s.setDirectionPromptSetting(ctx, string(id), d.Name, v)
+		},
+	}, raw)
+}
+
+func (p workspaceConfigPort) ProposeDirectionProject(ctx context.Context, call modapi.ToolCall, tool string, id modapi.WorkspaceDirectionID, project string) (string, error) {
+	key := settings.DirectionProjectKey(string(id))
+	caller := ToolCall{MachineID: call.Machine.String(), SessionID: call.Session.String()}
+	if err := p.s.checkPersonaSettingLocation(ctx, caller, personaSettingsInput{Action: "set", Key: key}); err != nil {
+		return "", err
+	}
+	view, err := p.Direction(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if view.External {
+		return "", modapi.ErrWorkspaceConfigInvalid
+	}
+	host := convProjectHost{p.s}
+	raw, _ := json.Marshal(project)
+	return p.proposeConfigSetting(ctx, call, ownSetting{
+		Setting:  Setting{Key: key, Actions: []string{"set"}},
+		toolName: tool,
+		cardTitle: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.title_direction_project", i18n.Args{"name": view.Name})
+		},
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			var wanted string
+			if err := json.Unmarshal(raw, &wanted); err != nil {
+				return nil, modapi.ErrWorkspaceConfigInvalid
+			}
+			slug, err := convproject.Resolve(ctx, host, wanted)
+			if err != nil {
+				return nil, err
+			}
+			before := p.s.convProjects.Project(ctx, p.s.store(), string(id))
+			if before == "" {
+				if d := p.s.directions().Of(string(id)); d != nil {
+					before = d.Project
+				}
+			}
+			if slug == before {
+				if slug == "" {
+					return &ownChange{summary: "The direction is already in no project."}, nil
+				}
+				return &ownChange{summary: "The direction is already in project " + slug + "."}, nil
+			}
+			names, _ := p.s.projectNames(ctx, before, slug)
+			label := func(l i18n.Lang, projectSlug string) string {
+				if projectSlug == "" {
+					return i18n.T(l, "assistant-settings_tool.none")
+				}
+				if name := oneLine(names[projectSlug]); name != "" {
+					return name
+				}
+				return projectSlug
+			}
+			rawLabel := func(projectSlug string) string {
+				if projectSlug == "" {
+					return ""
+				}
+				if name := oneLine(names[projectSlug]); name != "" {
+					return name
+				}
+				return projectSlug
+			}
+			applyFn := func(ctx context.Context) (string, error) {
+				current := p.s.convProjects.Project(ctx, p.s.store(), string(id))
+				if current == "" {
+					if d := p.s.directions().Of(string(id)); d != nil {
+						current = d.Project
+					}
+				}
+				if current != before {
+					return "", fmt.Errorf("%w: the direction project changed since this card was prepared", approvalops.ErrStale)
+				}
+				machine, _, err := host.Conversation(ctx, string(id))
+				if err != nil {
+					return "", err
+				}
+				if machine == "" {
+					return "", convproject.ErrNoConversation
+				}
+				if _, _, err := p.s.convProjects.Bind(ctx, host, machine, string(id), slug, "assistant"); err != nil {
+					return "", err
+				}
+				if slug == "" {
+					return "The direction's knowledge-base project was cleared.", nil
+				}
+				return "The direction's knowledge-base project is now " + slug + ".", nil
+			}
+			return &ownChange{
+				applyChecksProposal: true,
+				proposalDigest:      settingProposalDigest(key, "set", before, slug),
+				preview:             &settingChangePreview{before: rawLabel(before), after: rawLabel(slug)},
+				cardText: func(l i18n.Lang) string {
+					return i18n.T(l, "assistant-settings_tool.change_direction_project", i18n.Args{
+						"name": view.Name, "before": label(l, before), "after": label(l, slug),
+					})
+				},
+				apply: applyFn,
+			}, nil
 		},
 	}, raw)
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -206,8 +207,8 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 
 func answerCrossMachineDecision(t *testing.T, e *threadEnv, todoID, recommend, choice, writableChoice, researchChoice string) {
 	t.Helper()
-	if _, _, err := e.s.updateSupervision(t.Context(), todoID, func(supervision *Supervision) bool {
-		supervision.Supervisor, supervision.State = "m1", reviewPending
+	if _, _, err := e.s.updateSupervision(t.Context(), todoID, func(supervision *todobook.Supervision) bool {
+		supervision.Supervisor, supervision.State = "m1", todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)

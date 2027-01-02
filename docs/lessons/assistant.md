@@ -1,5 +1,15 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A personal Agent reply written back as a to-do run summary must already fit the external-run contract:
+  one line, at most 300 runes and 1000 bytes, valid UTF-8, no control characters. Clipping only to 300
+  runes leaves a long emoji reply over 1000 bytes, and terminal escapes stay as control characters, so
+  the write is refused, the to-do stays running, and the watching conversation is never woken. Sanitize
+  in `clubagentread.RunSummary` and cut leftover bytes on a rune boundary.
+
+- A refreshed workspace can coexist with a frozen opening (#52427). Verify the prepared instructions and
+  the next live snapshot separately. Keep shared rules in one replaceable section so revocation reaches an
+  open conversation without replaying the main assistant's private instructions or changing its prefix.
+
 - A long reply can push the tool error count out of a summary (#48740). Reserve space for the hint
   when sizing the truncation notice. Keep the summary body intact so explicit pages still line up,
   and only reuse the error offset if the prefix through the end of the excerpt survives redaction byte for byte.
@@ -214,7 +224,7 @@
   and restart-restored delivery with the assignment unchanged.
 
 
-- A scheduled-workout fixture must clear unrelated default routines before admission (#15442). `acceptWorkout`
+- A scheduled-workout fixture must clear unrelated default routines before admission (#15442). A workout upload
   appends its task to the existing schedule; unlike `setTasks`, it does not replace the morning and evening routines.
   Near their due time, a catalog test can count both the workout report and a briefing, while waiting for only the
   first recorded run can hide the second dispatch. Isolate the fixture, verify the workout's `RefID`, and reproduce
@@ -333,13 +343,13 @@
 
 - A GitHub number or a saved PR reference is not proof of this task's delivery (#8248). Confirm numbered references through issue metadata, then distinguish an explicit task-owned final closeout PR artifact from ordinary links, documents, quotes and earlier turns. Never promote unproven reference history after removing an issue-as-PR record: a related, unmerged PR can create the same acceptance deadlock without returning 404. A completed non-PR closeout must explicitly say merge/deploy are not applicable before clearing a contaminated delivery; genuine explicit PRs still pass the merge/deployment gate. Do not treat missing evidence or a masked permission 404 as proof of absence. Persist correction before publishing it, and keep item-level misses out of unrelated PR checks' outage cooldown.
 
-- A presence window is not an owner-turn guarantee (#6394). The two-minute `ownerPresentFor` hold and the
-  five-minute `relayDecisionMax` cap let queued relayed/decision messages start new rounds behind the owner's back
+- A presence window is not an owner-turn guarantee (#6394). The two-minute `relay.Timing.Present` hold and the
+  five-minute `relay.Timing.Decision` cap let queued relayed/decision messages start new rounds behind the owner's back
   once the window expires, even while the owner is still waiting on their own round. Keep the ranked queue and the
-  presence window, but add an in-memory per-conversation gate armed when the owner speaks (`relayBook.ownerTurns`)
+  presence window, but add an in-memory per-conversation gate armed when the owner speaks (`relay.Ledger.ownerTurns`)
   that holds every rank until a session list shows the round stopped. Give it two safety releases — a short
-  `ownerTurnStartWait` when the round is never seen working (refused send, dropped conversation) and a hard
-  `ownerTurnMax` once seen working but never stopped — and make an expired gate return immediately rather than fall
+  `relay.Timing.Start` when the round is never seen working (refused send, dropped conversation) and a hard
+  `relay.Timing.MaxTurn` once seen working but never stopped — and make an expired gate return immediately rather than fall
   back onto the presence window, or the cap is not authoritative. The gate is memory-only on purpose: a restart
   degrades to the persisted presence window. Update the time-window tests by shortening the new limits in lockstep
   with the presence timers instead of waiting real minutes.
@@ -547,10 +557,10 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 - `background_tasks_changed` comes only when the set changes, never at start (Claude Code's schema, 2.1.311): a process that never ran a background task has reported no list, which is not the same as an empty one. A repeated `initialize` control request is answered with the current set right behind its success, empty included; the first one is not, and node sends none of its own, so asking means sending two (#3495). A fake CLI that prints an empty list at start hides this: recovery's model switch passed its tests and never ran on the real CLI.
 - Resolve read-only permission from the actual launcher at planning and again at dispatch (#1841, #4864). Claude starts in `bypassPermissions` and receives the read-only constraint in its first prompt; Codex retains `plan` and explicit sandbox flags. Persist a changed permission with the resolved launcher even when machine and why are unchanged, and keep the constraint out of the saved prompt so retries do not duplicate it. Ordinary Codex terminal starts discarded `plan`: map it to explicit sandbox and approval CLI flags, check both alias and managed launcher arguments for conflicts, and retain the constraint across later resumes. Runtime bridges can ignore the mode or fall back to another provider; refuse plan starts without an enforcement guarantee before sending the prompt.
 - Scheduled assistant work needs one table only (2026-10-31, `docs/assistant/assistant.md` “Scheduled tasks”). Separate schedules / follow-ups forced repeated checks to `schedule_followup` each round; entry disappeared on start, invisible / unstopppable during hour-long approval waits. Repeating work uses every; self-reschedule recognized as same task. Only user changes task model / permission in app; assistant cannot elevate itself. Headless `bypassPermissions` only at launch.
-- Lark assistant uses gateway skill (copy formerly `server/internal/assistantskills/`, embedded personad, installed `.claude/skills` at assistant startup, upstream sync script; since 2026-11-04 in Lark plugin). Token formerly process env; since #1317 not even env, below. Node Bash PreToolUse `node/larkgate.go` applies only `assistant-hooks` / assistant-settings.json. Unparsed commands containing `ol POST/PUT/PATCH/DELETE` still require phone confirmation, otherwise bypass permits; credential-proxy gate now rejects them outright.
+- Lark assistant uses gateway skill (copy formerly `server/internal/assistantskills/`, embedded personad, installed `.claude/skills` at assistant startup, upstream sync script; since 2026-11-04 in Lark plugin). Token formerly process env; since #1317 not even env, below. Node Bash PreToolUse `node/larkgate/approval/review.go` applies only `assistant-hooks` / assistant-settings.json. Unparsed commands containing `ol POST/PUT/PATCH/DELETE` still require phone confirmation, otherwise bypass permits; credential-proxy gate now rejects them outright.
   Test hub uses own HOME / port / DB (`/tmp/jt`), never live personad. SSH pkill -f pattern can match own SSH command; use [/]tmp/…. [x] works only if literal absent elsewhere in same SSH command: 2026-11-01 `pkill -f "[d]rive.py x"` followed by `python3 drive.py x …`, and `pgrep -f persona_args` then process-group kill both killed SSH, exit 255. Safest anchor full path, `pgrep -f '^/tmp/jt/…/personad'`, get PID / kill, only that task per SSH.
 - Proving a shell variable constant needs allowlists, not denylists (#16491, 2026-11-27). The gate parses with a bash grammar, but the assistant's Bash may be zsh, which sets variables through builtins and modifiers that leave no assignment in the syntax tree (`print -v`, `zstyle -s`, `set -A`, `emulate -c`, `noglob eval`, `repeat`), and evaluates arithmetic in places bash does not (`-t` / `-v` test operands, `$name[expr]`, integer specials like `HISTSIZE=expr`, `$~name` glob qualifiers). Eight adversarial review rounds each found new bypasses until the rule became: only listed commands and test operators, ordinary names, no arithmetic, `cd /tmp` alone. Extend the gate's reading of the shell only with allowlists, and have a reviewer check each claim in real bash and zsh.
-- Keep credentials out of Agent env, not protected by read-command blacklists (#1317,2026-11-05). Env, split-variable-name printenv, `cat /proc/self/env*`, ${!prefix*}, `python3 -c 'import os…'` bypass; review also nohup env, `compgen -e`, ps eww, eval-built names, `env -u HOME printenv`—unpatchable. Worse, token-bearing scripts bypass write confirmation directly. Credentials stay in node; local proxy checks every actual request against same rules (`node/gateproxy.go`). Proxy belongs to entire persistent `assistantKeeper` process, not per-connection Node: reconnect replaces Node, surviving chat retains old proxy address, new approved calls cannot reach old proxy. One approval allows method + path + body once. Writes in unparsed loops / scripts must be refused and sent as standalone commands; never open timed allow-all windows, which permit unrelated later commands in same chat.
+- Keep credentials out of Agent env, not protected by read-command blacklists (#1317,2026-11-05). Env, split-variable-name printenv, `cat /proc/self/env*`, ${!prefix*}, `python3 -c 'import os…'` bypass; review also nohup env, `compgen -e`, ps eww, eval-built names, `env -u HOME printenv`—unpatchable. Worse, token-bearing scripts bypass write confirmation directly. Credentials stay in node; local proxy checks every actual request against same rules (`node/larkgate/gate_proxy.go`). Proxy belongs to entire persistent resident node process (`residentShare`), not per-connection Node: reconnect replaces Node, surviving chat retains old proxy address, new approved calls cannot reach old proxy. One approval allows method + path + body once. Writes in unparsed loops / scripts must be refused and sent as standalone commands; never open timed allow-all windows, which permit unrelated later commands in same chat.
 - Codex assistant uses `codex app-server` (`docs/assistant/assistant.md` “Codex”). MCP approval arrives as `mcpServer/elicitation/request` with `_meta.codex_approval_kind: mcp_tool_call`, not command approval. Default tool timeout 60 seconds needs larger `tool_timeout_sec` for ask_user. Default command env strips `*KEY*` / `*TOKEN*` (ol lost token). `turn/interrupt` does not stop running commands; `thread/backgroundTerminals/clean` additionally, experimental generate-ts --experimental. Codex owns thread ID, unknown when MCP starts. Lark gate relies on approval arriving; never `approvalPolicy: never`.
 - Codex / Claude share assistant auto-memory (`docs/assistant/assistant.md`). Untrusted Codex approves even head; without separate allowance every memory read prompts phone (tested 2026-11-01). Memory outside assistant directory needs writableRoots. Do not enable machine-wide `~/.codex/memories` for assistant.
 - Mac Codex sandbox rejects symlinked writable roots except top-level `/tmp` `/var`, before every command: symlinked writable roots are not supported (#1751). Legacy `~/.persona`→`.persona` and dotfiles `~/.claude` trigger it. Resolve cwd **and** memory path for `codexDirs`, not cwd alone. `allow_symlinked_codex_home` affects CODEX_HOME only; do not broaden. Verify same parameters with `command/exec` and `thread/fork` with `ephemeral: true`, pwd, preserving original session.
@@ -563,8 +573,8 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 - Headless `claude -p` auto-compacts via `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; idle compaction only interactive. `stream-json` `/compact` manually compacts. First resumed-process message sometimes does not compact, second does; one miss not proof unsupported.
 - `ssh_host` aliases exist only hub ~/.ssh/config. Giving remote assistant ssh <alias> supplies unusable command.
 - Npm lark-cli has `#!/usr/bin/env node`; nvm paths missing systemd personad PATH (2026-11-03,#273). Command name not found; absolute script still fails env node. Node login-shell `command -v` finds absolute path, prepends its directory to PATH (`larkgate/larkcligate.go`); assistant wrappers same.
-- Lark-cli user sending requires app `im:message:send_as_user`, absent in default app (2026-11-04,#273). `auth login --domain all` gets 200+ scopes but not it; `im +messages-send --as user` `missing_scope`, `auth login --scope …` suggested by the error cannot grant app-disabled permission. Bot `im:message` exists, so assistant send / reply `--as bot`; phone card states identity from --as. Failed upstream only after phone approval: gate confirms intent, success depends permissions.
-- Session `last_text` is node preview, whitespace collapsed /200 characters (`node/sessions.go` snippet), not renderable Markdown (2026-11-04,#1508). Completion-card summaries became one-line lists / headings with truncated ** / backticks and web plaintext symbols. Full completion cards read `lastTurn` via `session.items`, `clipMarkdown` by lines without splitting markup. One/two-line progress / pushes strip Markdown (`textfmt.PlainMarkdown` / `textfmt.PushText` in `server/internal/textfmt`, web `lib/plain-markdown.ts`).
+- Lark-cli user sending requires app `im:message.send_as_user` (plus `im:message`), absent in default app (2026-11-04,#273). `auth login --domain all` gets 200+ scopes but not it; `im +messages-send --as user` `missing_scope`, `auth login --scope …` suggested by the error cannot grant app-disabled permission. Bot `im:message` exists, so assistant send / reply `--as bot`; phone card states identity from --as. Failed upstream only after phone approval: gate confirms intent, success depends permissions.
+- Session `last_text` is node preview, whitespace collapsed /200 characters (`node/transcriptindex/metadata/summary.go` snippet), not renderable Markdown (2026-11-04,#1508). Completion-card summaries became one-line lists / headings with truncated ** / backticks and web plaintext symbols. Full completion cards read `lastTurn` via `session.items`, `clipMarkdown` by lines without splitting markup. One/two-line progress / pushes strip Markdown (`textfmt.PlainMarkdown` / `textfmt.PushText` in `server/internal/textfmt`, web `lib/plain-markdown.ts`).
 - Hub feed append-only does not mean later Sent status can stay client-memory (2026-11-04,#1519). GitHub comment sent, refresh reverted card to Draft / Send, nearly duplicate. Persist body.sent_at, rebroadcast same ID, replace body by ID; incremental fetch includes later updates. Same investigation found prompt `查不到的用【】标出来` (“mark unknowns in brackets”), sending literal `【预计今晚 / 几点前】` (“[expected tonight / by what time]”). One-tap drafts must not leave blanks for user completion.
 - MCP `tools/list` failure must not return empty list (2026-11-04,#504). Personad mcp declares `listChanged: false`; Claude lists once per chat. Temporary node failure / startup order returned empty, permanently removing Persona tools without connectivity indication. Retry 15 seconds then JSON-RPC error, visible `/mcp` / logs. Node `{"tools":[],"error":…}` is failure too; only valid empty means no tools.
 - Nor may one part of the list failing drop that part (2026-11-13, #6422). The manager's `mcpTools` asked the hub for the phone's tools, logged a failure and listed the rest, so a conversation that started while the hub restarted had no `phone_*` for its whole life and the model told the user the phone couldn't set a reminder. Ask again briefly, then list what the hub last gave (`phoneTools`, `server/internal/assistant/fleet_tools.go`); each call is still the phone's to refuse.
@@ -591,7 +601,7 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 
 - Machine trust updates can reach the manager placement and device configuration at different times (#5061). Treat either authoritative work restriction as sufficient until both have caught up, including physical aliases and current mesh paths. Keep new restrictions even when rejecting an invalid assistant placement during a handshake: existing node connections survive that rejection. Runtime `mcp.tools` discovery may omit the session even after startup: allow schema discovery from a recorded manager start, while keeping execution bound to its session and refusing node-derived backfilled origins.
 
-- **A space-wide rule must be at every entrance to the write** (#5278): the health space's "confirm every write, whatever a rule says" was in `larkCheck` (the gated command) only; the gate proxy, which a script reaches with no command in front, let a write through when a rule allowed it, with no card. Now the address is marked health when it is opened and takes only the grant a card left. When a rule is added to one check, look for the other route to the same write, and test it by calling the address itself. Both must decide the conversation's space from the same place: the process's own, noted when its address is opened. The hook's directory moves with the model's `cd`; and a grant kept under a conversation id needs the address to have that id, which a new Codex conversation gets only when its thread starts (`codexConn.start`).
+- **A space-wide rule must be at every entrance to the write** (#5278): the health space's "confirm every write, whatever a rule says" was in `Gate.Check` (the gated command) only; the gate proxy, which a script reaches with no command in front, let a write through when a rule allowed it, with no card. Now the address is marked health when it is opened and takes only the grant a card left. When a rule is added to one check, look for the other route to the same write, and test it by calling the address itself. Both must decide the conversation's space from the same place: the process's own, noted when its address is opened. The hook's directory moves with the model's `cd`; and a grant kept under a conversation id needs the address to have that id, which a new Codex conversation gets only when its thread starts (`codexConn.start`).
 
 - **A space-wide read rule must be at every way the data leaves** (#10941): the health space's "an extension never sees its words" was on a to-do's timeline only (#10942); its row (a run's question, title, directory, report, the decision line its review stood on), its decisions, the answer of a write, `todo.changed` and `todo.decision` and the outcome a task wrote to a knowledge-base project still carried them, and the ids the row kept opened other routes. Hiding fields one by one left the next field open; leave the whole thing out instead (`todosHidden`, `todo_scope.go`: one verdict for the list, every route under `/api/v1/todos/{id}` through `s.handle`, the events and the outcome log), and keep what the verdict reads from being erased (a link's directory, a space's links). Test with a list of the space's words over every answer and event an extension's token can get, not with the fields the fix touched. The same records leave by other scopes too: a conversation's feed (`assistant.ask`) carries the to-do's history the timeline hides, `GET /api/v1/assistant` lists the space's conversations, and `agent.needs_you` (no scope at all) a health card's question and id. List every scope's routes and every event, not only the area's own, and do not put off a route because "no route hands out its id": another one will.
 
@@ -896,7 +906,7 @@ leader): one supervised task sent 16 events. The event now goes through `todosPu
 for the rest of the write, so each step sends one. Two traps: `askChanged` and the orphan pass broadcast `todos` on
 their own and kept a step at two until they used the same path, so never call `s.event` with `todos` directly; and tests
 that count events right after a write must wait with `todosTold` first. A pass that runs on a timer and looks only at
-open tasks takes them with `todosWhere`, not `todosOf(ctx, "*")`, which deep-copies every finished one too (27 MB per
+open tasks asks `task/book.Book` for just those, not for every row, which deep-copies every finished one too (27 MB per
 30 s at 4,000). The direction tree is not such a pass: a finished task decides whether a failed start in its row
 still counts, so it reads them all. The To-dos view's pushes (`todo_view_push.go`) need the same answer without that
 copy: their recheck and clock read only the to-dos they are about and take supersession from each to-do's title, PR,
@@ -905,6 +915,19 @@ plan and close alone (`projection.Superseded`).
 Core Tasks shares the view cache with legacy To-dos (#19908). A legacy list read or a clock recheck can replace an
 entry after a Core list read. Decide task membership in the shared projection so each path fingerprints the same set
 for `/api/v1/tasks/revision`. Keep the legacy view and its wake deadline for every row.
+
+## Anything minted into a page's bytes must be stable for an unchanged list (#53238)
+
+`GET /api/v1/tasks` pins its snapshot for `next_cursor` whenever the list is longer than one page, and the pin token is
+part of the page bytes, so part of its ETag. A sequential token re-minted after the 30 s `CursorSnapshotTTL` gave an
+unchanged list a new ETag on the next rebuild: the apps downloaded the same 2,567 rows again instead of getting 304,
+and the early validator recorded the new tag. A token is now derived from the process salt, query, language and
+content key (`cursorSnapshotStore.tokenFor`), so the same content keeps the same bytes. Check any per-response value
+(tokens, timestamps, counters) that reaches a body the same way. A list build runs every step once per row: a
+`Book.Now` there deep-copies each row's supervision and reviews (ask `Book.ClosedForGoodNow` for the flag), a
+`keep` wrapper that is never nil makes a selection grow its result row by row, and a callback that takes a
+`listedTodo` by value copies 1.2 KB per call. Benchmark at production scale on Postgres (`BenchmarkTaskListScale` in
+`todolist/integration`): without a store the list caches are skipped and the numbers mean nothing.
 
 ## Disable ToolSearch per server, not for the whole assistant process (#5838)
 
@@ -1263,7 +1286,7 @@ Cleanup in `watchTurn` is too late when the production restart path drains an id
 
 ## Closing a task and recording delivery need one admission boundary (#5732)
 
-Checking `DoneAt` after a push returns, even again under `supervise.writeMu`, does not make a receipt atomic with `editTodo`: the user close does not take that mutex and can land after the guard but before the stored receipt. The guarded receipt must take `todos.writing` before `writeMu`, matching other todo writers, and hold it through the guard, database write and in-memory mirror. Close then either commits first and makes the guard refuse the receipt, or waits and commits after it. A regression needs a real store gate after the guard; closing while a notification RPC is in flight or merely clearing an earlier `writeMu` does not cover this interleaving.
+Checking `DoneAt` after a push returns, even again under the ledger's writer, does not make a receipt atomic with `editTodo`: the user close does not take that mutex and can land after the guard but before the stored receipt. The guarded receipt must take the to-do writer before the ledger's (`task/book.Book` does both), matching other to-do writes, and hold it through the guard, database write and in-memory mirror. Close then either commits first and makes the guard refuse the receipt, or waits and commits after it. A regression needs a real store gate after the guard; closing while a notification RPC is in flight or merely letting go of an earlier ledger write does not cover this interleaving.
 
 ## Scheduled runs need observable to-do progress (#9755)
 
@@ -1315,6 +1338,14 @@ The short list was not enough (#11193): `calendar +agenda` still went to the pho
 nothing, a command named as a read also counts as one (`larkCLINamedRead`): a shortcut whose name is, ends in or (get /
 list only) starts with fetch, agenda, search, list, get or mget, and a generated method named list, get, search, mget or
 batch_get. Every other name, sends, replies, reactions, create and update included, stays a write.
+
+## lark-cli reads its flags twice, and the two readings differ (#53177)
+
+Cobra first looks for the command, knowing no switches: every bare `--name` or `-x` skips the next word, and a cluster
+such as `-ho` skips none. pflag then parses the flags for that command, and there `-ho out` does take `out`. So
+`-ho api out GET /x`, `-h -o api out GET /x` and `-h GET api /x` all run `api GET /x`. A parser that follows only pflag
+reads another route and misses its deny rule. Returning "unclassified" is not a refusal either: Full access lets such a
+call run, so the gate must return a deny reason. Check a new form against the real binary with `--dry-run`, offline.
 
 ## One `$?` in a literal loop made its lark-cli reads writes (#11193)
 
@@ -1379,7 +1410,7 @@ A session list pushed in that gap could drain the old one's queue into it (found
 conversation archived moments later and no longer the background supervisor, so its `task_review` of a main-chat task
 would be refused, and a message queued before a manager restart, whose signals were not in memory, would leave the queue
 as delivered instead of moving to the replacement. A check that a resource is free is only good while the lock it was read under is held:
-mark the conversation as being replaced under that same lock (`relayBook.replacing`), have every drain and every direct
+mark the conversation as being replaced under that same lock (`relay.Ledger.retiring`), have every drain and every direct
 delivery respect the mark (the direct ones queue), and clear it only where what waited has moved or the replacement
 failed, draining it again then (`TestNothingGoesIntoABackgroundSupervisorBeingReplaced`).
 
@@ -1484,7 +1515,7 @@ In an Antigravity conversation, sending `/compact` reached the model as `/compac
 web composer was not at fault: the hub's `sent_messages` held `/compact` once for every send. The node put the
 `<persona-context>` block in front of the text, and `agy` runs a command only when it is the whole prompt; with a block
 before it, it records the line as plain text. Reproduced with `agy acp` alone: the block plus `/compact` is recorded as
-`/compact/compact`, the bare `/compact` writes a compaction checkpoint. `assistantSendRuntime` now sends a one-line
+`/compact/compact`, the bare `/compact` writes a compaction checkpoint. `sendRuntimeInput` now sends a one-line
 slash-only message on its own, leaves the snapshot unsent for the next message, and after `/compact` forgets the
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
@@ -2139,6 +2170,10 @@ A real sign-in attempt through ego lite ran into four walls in a row:
 - **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
   call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
   or text (#30247).
+  The cause was Persona's own wrapper: it bound downloads through `page.cdp` before every script, and ego forgets a
+  page's refs after every `page.cdp` call. Downloads are now bound through `task.cdp` (the browser session, per call,
+  since each call is its own process), and the site guard takes the main frame from the page's `targetId`. With a site
+  allowlist, `Fetch.enable` on the page still resets refs, so those calls still snapshot in the same call (#30247).
 - **A secret fill is same-origin, not same-site.** A field in a frame of another origin was refused, even on the same site.
   Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it could not be
   filled with `page.fill({secret})`. Since #30246 such a field is filled when the frame's own origin is on every item's
@@ -2193,6 +2228,15 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   day between two refusals would have lost the message at the second one. A stretch of refusals ends with a long pause.
 - A mark for "the owner was told" that is kept for a computer outlives the conversation it was told about, and hides the next
   problem. It is kept with the conversations that wait, and counts while one of them does.
+
+## A question the computer did not answer is not a no (2027-01-02, #52863)
+
+- Choosing a launcher asks the computer about one after another. A question that failed was noted, but the note was read only
+  when the whole choice failed. The computer came back before the next question, and the message ran on the default without a
+  word. Once an answer is missing, nothing that is chosen after it counts, also when the choice succeeds.
+- An empty result hides the same thing: a launcher list that could not be read looked like a launcher of no agent. Return the
+  error beside the value where a choice depends on it.
+- To reproduce it, let only the first question fail. A test that keeps the computer away for all of them passes either way.
 
 ## Do not hold a message back for what only a new process can change
 
@@ -2283,3 +2327,62 @@ Earlier fixes each admitted one kind of asker: a task's Agent, the background su
   added, check every Needs you surface, on every client, for at least one place that lists it.
 - Compare a tray with the hub's count for the same thing. `persona_cards` already counted this card, so Android drew a
   number on the tab over an empty tray.
+- Copy the count's exclusions with its rule. The first fix listed the cards `persona_cards` counts but not the ones it
+  leaves out, so a direction the user had muted, or an Agent a folder rule hides, reached the main chat after all. A
+  tray that starts to take cards from other sessions needs the mutes and the hide rules it could do without before.
+  Read the exclusions in the code that feeds the count, not only in its core or its doc: `visiblePendingCards` drops a
+  hand-hidden Agent's cards before `fleetcount` sees them.
+
+## Asking whether a turn is still yours and ending it is one step (#33387)
+
+A recovery attempt that hung through a take-over asked whether the chain was still its own, let go of the lock, and then
+ended the chain. The next connection could start an attempt of the same chain in between, and lost it.
+
+- Look and act under one lock (`Attempt.End`). Comparing the chain's pointer again does not help: the next attempt is on the
+  same chain. Compare the attempt.
+- What a turn waits for holds it until its outcome is known. A Stop that only asked whether an attempt "is being sent" left
+  the turn held once a take-over had cleared that flag.
+- Each connection has a node, and a lock, of its own. Two connections only exclude each other under a lock they share, here
+  the one of `Recoveries`. The chain and the turn it holds change together under it; `busy` cleared after it was let go took
+  the turn of the attempt that had come in between.
+- Something to be done later is registered when its cause happens, before the turn counts as over, not when it is about to be
+  done. A newer message that came in between has already cancelled whatever it found, and does not look again.
+- To hold such a gap open in a test, keep a lock the second step needs, or act from the line it logs. No seam in the product
+  is needed.
+
+## A retained input has a public conversation and a physical owner (#51723)
+
+A logical conversation's root `(machine, session)` never changes, but its active segment does. Three stores keep
+different keys: manager-kept records live in one session-keyed book and carry the machine that refused them, Agent-held
+rows live under the physical machine and native session, and logical queue rows are keyed by the public root. After a
+move, looking up either of the first two by the root id can miss the record; copying its stale machine into the
+`SessionView` also makes fleet decoration discard an otherwise correct bubble.
+
+- Resolve retained records through the logical segment index before merging them into a root, and keep the root's
+  `MachineID` on that view. If an old record names the public session but a machine no longer present in the segment
+  list, bind it only when that session id identifies exactly one live root; never guess between same-named roots.
+- Owner actions must update the book key that actually holds the message. A kept Retry enters the logical send, relay and
+  transcript-read paths with the public root coordinates; `logicalCall` chooses the active segment. An Agent-held Retry
+  does not cross that boundary, so its wake, readiness check and claim payload are rebound to the active machine/session
+  while the stored key and sequence remain the settlement identity. Delete removes the stored copy and publishes so the
+  derived `input_delivery_failed` block clears after the last failure.
+- Resolve ownership before marking an owner row busy. A public root id may combine with any of that root's machines, but
+  an unrelated machine does not inherit the root; only the display resolver keeps the unique-public stale-machine
+  fallback. A segment session id must match that segment's own machine: testing machine and session membership
+  independently can stitch together two unrelated segments. Search only the resolved root's root/segment pairs,
+  preflight alias-expanded pairs against other roots, and treat multiple roots or multiple matching rows as ambiguous.
+  The physical index's one pointer per key is not enough to prove uniqueness.
+- Merging segment copies is not permission to discard `waiting` records. Only a terminal failure with no logical
+  `reason` produces `input_delivery_failed`; ordinary `receipt_expired` queue rows keep their existing semantics.
+
+## A pipeline review and its author's checkout (#51797)
+
+- **A reviewer's word is not the state of its checkout.** A review that runs on instructions shares the author's
+  directory with the other seats, so a pass is only taken after the manager has read `git.status` there itself: the
+  commit, and the tracked files' state against the one the review began with. Do not ask for a clean directory: an
+  author's stray file or a verifier's test output would block every pass, the supervisor's too, until somebody deletes
+  files that are not theirs. Name such files instead, and leave the supervisor a way on. `worktree.status` is no
+  substitute: it names no commit, and a failed read leaves `Dirty` at zero. Read before the compare-and-set write, never
+  under a lock, and keep an opinion that does not count instead of refusing it.
+- **`readonly_unsupported` does not always mean that nothing started.** A runtime can answer with a session that
+  the node then refuses. Only `delivered: "none"` frees the start key and allows a second start.

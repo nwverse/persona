@@ -32,17 +32,29 @@ func ScreenMethod(m Media, method string, ctx context.Context, params json.RawMe
 	switch method {
 	case "screen.dial":
 		if m != nil {
-			return m.Dial(ctx, params)
+			res, err := m.Dial(ctx, params)
+			if err != nil {
+				return nil, err
+			}
+			return res, nil
 		}
 		return nil, &rpc.Error{Code: "video_unavailable", Message: "no live-screen video helper on this node"}
 	case "screen.phone":
 		if m != nil {
-			return m.Phone(ctx, params)
+			res, err := m.Phone(ctx, params)
+			if err != nil {
+				return nil, err
+			}
+			return res, nil
 		}
 		return nil, &rpc.Error{Code: "unavailable", Message: "phone screen needs a Mac"}
 	case "screen.helper_install":
 		if inst, ok := m.(HelperInstaller); ok {
-			return inst.InstallHelper(ctx, params)
+			res, err := inst.InstallHelper(ctx, params)
+			if err != nil {
+				return nil, err
+			}
+			return res, nil
 		}
 		return nil, &rpc.Error{Code: "video_unavailable", Message: "no live-screen video helper on this node"}
 	}

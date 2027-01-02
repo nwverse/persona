@@ -3,7 +3,6 @@ package supervisionstore_test
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	a "github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func TestLeadersScopeCompatibilityAndPrivacy(t *testing.T) {
@@ -61,7 +61,22 @@ func TestSpaceTreePrivacyAndCounts(t *testing.T) {
 	for _, state := range []string{"working", "needs_you", "review", "stuck", "waiting", "planned"} {
 		a.AddTreeCount(&counts, state)
 	}
-	groups := []wire.SpaceSupervisorProjection{{ID: "lead-space-1", Name: "Secret title", Counts: counts, Running: true, Tasks: []wire.SupervisorProjectionTask{{ID: "todo-1", Title: "Secret work", State: wire.SupervisorProjectionStateWorking, Agents: []wire.SupervisorProjectionAgent{{MachineID: "node-a", SessionID: "agent-1", Title: "Secret agent", State: "working"}}}}}}
+	groups := []wire.SpaceSupervisorProjection{{
+		ID:        "lead-space-1",
+		Name:      "Secret title",
+		Counts:    counts,
+		Running:   true,
+		Executing: wire.SpaceSupervisorProjectionExecutionFalse,
+		Tasks: []wire.SupervisorProjectionTask{{
+			ID:    "todo-1",
+			Title: "Secret work",
+			State: wire.SupervisorProjectionStateWorking,
+			Agents: []wire.SupervisorProjectionAgent{{
+				MachineID: "node-a", SessionID: "agent-1", Title: "Secret agent", State: "working",
+			}},
+		}},
+		Progress: &wire.SupervisorProjectionProgress{Doing: "Secret input progress", At: time.Now().UTC()},
+	}}
 	progress := func(string) *wire.SupervisorProjectionProgress {
 		return &wire.SupervisorProjectionProgress{Doing: "Secret details", Links: []string{"https://example.com/review"}, At: time.Now().UTC()}
 	}
@@ -71,6 +86,9 @@ func TestSpaceTreePrivacyAndCounts(t *testing.T) {
 			t.Fatal(got, err)
 		}
 		raw, _ := json.Marshal(got)
+		if got[0].Executing != wire.SpaceSupervisorProjectionExecutionFalse || !strings.Contains(string(raw), `"executing":false`) {
+			t.Fatal(string(raw))
+		}
 		if hidden && (strings.Contains(string(raw), "Secret") || len(got[0].Tasks) != 0 || got[0].Progress != nil || !got[0].Private) {
 			t.Fatal(string(raw))
 		}

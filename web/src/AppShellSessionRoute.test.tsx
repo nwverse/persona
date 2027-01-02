@@ -49,7 +49,6 @@ import { doneTeamAsk, useTeamAsk } from "./lib/team";
 import { doneSideAsk, useSideAsk } from "./lib/side-panel";
 import { setSideFold } from "./lib/side-fold";
 import { setToken } from "./lib/api";
-import { setModuleSwitchedOff } from "./core/module-switch";
 import { inboxReturnTo } from "./lib/inbox-nav";
 import { clearSidebarLocate, getPendingSidebarLocate } from "./lib/sidebar-api";
 import { currentPlatform, runShortcut } from "./lib/shortcuts";
@@ -136,10 +135,16 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
-  setModuleSwitchedOff("health", false);
   clearSidebarLocate();
   vi.unstubAllGlobals();
 });
+
+// Health on/off is the hub's module.health flag; no browser switch is read for the retired web module.
+const setHealthFlag = (on: boolean) =>
+  Object.assign(getState(), {
+    conn: "online",
+    features: on ? ["modules", "module.health"] : ["modules"],
+  });
 
 describe("locating the active conversation from the shell", () => {
   const olderBridge: DesktopBridge = {
@@ -246,7 +251,7 @@ describe("first-screen gate route effects", () => {
 
 describe("a Health conversation opened at a message with the module off", () => {
   it("moves /s/… to the read-only archive, keeping ?at= and never drawing the writer chat", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     await open("/s/mac/health-c1?at=item-1");
     await flush();
     expect(location.pathname).toBe("/tracks/health/health-c1");
@@ -257,7 +262,7 @@ describe("a Health conversation opened at a message with the module off", () => 
   });
 
   it("moves a cold /persona/… deep link to the same archive", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     await open("/persona/health-c1?at=item-1");
     await flush();
     expect(location.pathname).toBe("/tracks/health/health-c1");
@@ -329,7 +334,7 @@ describe("a cold-start Health deep link under permanent Core read-only archive",
   });
 
   it("a paged hub's summary-only Health row still moves a /s link to the archive after the first list", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     act(() => Object.assign(getState(), {
       loaded: true,
       sessionSummaries: [row("health-c1", { assistant: true, space: "health" })],
@@ -589,8 +594,12 @@ describe("the browser tab's title on an Agent's page (web usability audit item 3
 describe("an address that is no page (web usability audit item 42)", () => {
   it("says the page isn't there, with the way to Overview, and keeps the address", async () => {
     await open("/foo-bar-unknown");
-    for (let i = 0; i < 20 && !host.textContent?.includes(t("not-found.page_title")); i++) await act(() => new Promise((r) => setTimeout(r, 10)));
-    expect(host.textContent).toContain(t("not-found.page_title"));
+    await act(async () => {
+      await import("./views/NotFound");
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(t("not-found.page_title"));
+    }, { timeout: 5000 });
     expect(location.pathname).toBe("/foo-bar-unknown");
     expect(document.title).toMatch(new RegExp(`^(\\(\\d+\\) )?${t("app.title_not_found")} · Persona$`));
     const back = [...host.querySelectorAll("button")].find((b) => b.textContent === t("not-found.page_back"));

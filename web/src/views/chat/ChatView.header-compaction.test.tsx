@@ -11,7 +11,6 @@ import { initI18n, t } from "../../i18n";
 import { openFirstScreenGate } from "../../lib/first-screen-gate";
 import type { Item, Session } from "../../lib/types";
 import { PersistentAssistantStatus } from "../assistant/MainRuntimeSlot";
-import { key as workspaceKey, listeners as workspaceListeners } from "../../lib/project-workspace";
 
 const media = vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -55,13 +54,14 @@ const transcriptState = vi.hoisted(() => ({
   error: "",
   hasMore: false,
   streaming: "",
+  streamEnded: false,
   loadingEarlier: false,
 }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcriptState }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaDot: () => null }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
-const { getState, reset, upsertSession } = await import("../../lib/store");
+const { getState, reset, upsertSession, setOutbox } = await import("../../lib/store");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
@@ -72,14 +72,6 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
   }
-};
-
-const setWorkspaceTrial = async (on: boolean | null) => {
-  await act(async () => {
-    if (on === null) localStorage.removeItem(workspaceKey);
-    else localStorage.setItem(workspaceKey, on ? "1" : "0");
-    workspaceListeners.forEach((listener) => listener());
-  });
 };
 
 const mainSession: Session = {
@@ -207,7 +199,7 @@ describe("ChatView inline runtime status", () => {
     const status = header!.querySelector<HTMLElement>('[data-chat-title-row] [role="status"][aria-live="polite"]');
     const runtime = status?.querySelector<HTMLButtonElement>("button[data-main-runtime]");
     expect(runtime).not.toBeNull();
-    const expected = t("main-runtime.direction_state", { state: t("lib-state-labels.working") });
+    const expected = t("lib-state-labels.working");
     expect(runtime?.getAttribute("aria-label")).toBe(expected);
     expect(host.querySelectorAll("[data-main-runtime]")).toHaveLength(1);
     // No role="status" banner remains beneath the header.
@@ -234,6 +226,148 @@ describe("ChatView inline runtime status", () => {
     expect(headerProbe.renders).toBe(settledHeaderRenders);
   });
 
+  it("hides the header Working pill for supervised-only waits but keeps it for real background work", async () => {
+    const renderDirection = async (session: Session) => {
+      upsertSession(session);
+      await act(async () => {
+        root.render(<ChatView mid="hub" sid="dir-1" assistant onToggleSidebar={noop} />);
+      });
+      await flush();
+      return host.querySelector<HTMLButtonElement>('[data-chat-title-row] button[data-main-runtime]');
+    };
+
+    const supervisedOnly: Session = {
+      ...directionSession,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+      state_since: "2026-12-01T00:00:00Z",
+    };
+    expect(await renderDirection(supervisedOnly)).toBeNull();
+
+    transcriptState.streaming = "Working";
+    expect((await renderDirection(supervisedOnly))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+    transcriptState.streaming = "";
+
+    // A completed answer without an optional turn boundary is history, not a live foreground turn.
+    transcriptState.items = [{
+      id: "old-answer", seq: 1, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:00Z",
+    } as Item];
+    expect(await renderDirection(supervisedOnly)).toBeNull();
+
+    transcriptState.items = [{
+      id: "current-thinking", seq: 2, role: "assistant", kind: "thinking", text: "Thinking", ts: "2026-12-31T00:01:00Z",
+    } as Item];
+    expect((await renderDirection(supervisedOnly))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+    transcriptState.items = [];
+
+    const commandWait: Session = {
+      ...supervisedOnly,
+      background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }],
+    };
+    expect((await renderDirection(commandWait))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+
+    const subagentWork: Session = {
+      ...supervisedOnly,
+      subagents: [{ id: "sub-1", session_id: "dir-1@sub", running: true, background: true }],
+    };
+    expect((await renderDirection(subagentWork))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+  });
+
+  it("keeps title, dock, queue hint and Stop count consistent across wait kind and foreground state", async () => {
+    const { outboxKey } = await import("../../lib/outbox");
+    const key = outboxKey("hub", "dir-1");
+    const userItem = {
+      id: "supervision-user", seq: 1, role: "user", kind: "text", text: "Check the report.",
+      source: { kind: "supervision" }, ts: "2026-12-31T00:00:00Z",
+    } as Item;
+    const thinkingItem = {
+      id: "thinking", seq: 2, role: "assistant", kind: "thinking", text: "Thinking", ts: "2026-12-31T00:00:01Z",
+    } as Item;
+    const toolItem = {
+      id: "tool", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "call-1", tool_name: "Bash",
+      tool_input: { command: "echo done" }, ts: "2026-12-31T00:00:01Z",
+    } as Item;
+    const answerItem = {
+      id: "answer", seq: 3, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:02Z",
+    } as Item;
+    const postAnswerThinkingItem = {
+      id: "post-answer-thinking", seq: 4, role: "assistant", kind: "thinking", text: "One more thought",
+      ts: "2026-12-31T00:00:03Z",
+    } as Item;
+    const activities = [
+      ["idle", false],
+      ["thinking", true],
+      ["outputting", true],
+      ["stream-ended", false],
+      ["tool", true],
+      ["sent", true],
+      ["history-answer", false],
+      ["history-thinking", false],
+      ["post-answer-thinking", true],
+    ] as const;
+
+    for (const waitKind of ["task", "command"] as const) {
+      for (const [activity, foreground] of activities) {
+        transcriptState.streamEnded = activity === "stream-ended";
+        transcriptState.streaming = ["outputting", "stream-ended"].includes(activity) ? "Writing" : "";
+        transcriptState.items = [userItem];
+        setOutbox(key, []);
+        if (activity === "thinking") transcriptState.items.push(thinkingItem);
+        if (activity === "tool") transcriptState.items.push(toolItem);
+        if (activity === "history-answer") transcriptState.items.push(answerItem);
+        if (activity === "history-thinking") transcriptState.items.push(thinkingItem, answerItem);
+        if (activity === "post-answer-thinking") transcriptState.items.push(answerItem, postAnswerThinkingItem);
+        if (activity === "sent") {
+          setOutbox(key, [{ id: "outbox-1", text: "Follow up", images: [], at: Date.now(), state: "sending" }] as never);
+        }
+
+        const session: Session = {
+          ...directionSession,
+          agent: "agy",
+          capabilities: { ...directionSession.capabilities, interrupt: true },
+          status: "done",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+          ...(waitKind === "command" ? { background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }] } : {}),
+        };
+        upsertSession(session);
+        await act(async () => {
+          root.render(<ChatView mid="hub" sid="dir-1" assistant onToggleSidebar={noop} />);
+        });
+        await flush();
+
+        const title = host.querySelector<HTMLButtonElement>('[data-chat-title-row] button[data-main-runtime]');
+        const dock = host.querySelector("[data-running-status]");
+        const queueNotice = host.querySelector("[data-command-waiting]");
+        const placeholder = host.querySelector<HTMLTextAreaElement>("textarea")?.placeholder ?? "";
+        const stops = [...host.querySelectorAll(
+          '[data-running-status] button[aria-label*="Interrupt"], [data-background-stop-fallback] button[data-testid="composer-stop"], [data-testid="composer-stop"]',
+        )].filter((el) => !el.closest('[hidden],[aria-hidden="true"]'));
+
+        const label = `${waitKind}/${activity}`;
+        expect(Boolean(title), `${label}: title`).toBe(waitKind === "command" || foreground);
+        expect(Boolean(queueNotice), `${label}: queue notice`).toBe(waitKind === "command");
+        const backgroundPlaceholder = t("chat-chatview.queue_placeholder_background");
+        if (waitKind === "command") {
+          expect(placeholder, `${label}: placeholder`).toBe(backgroundPlaceholder);
+        } else {
+          expect(placeholder, `${label}: placeholder`).not.toBe(backgroundPlaceholder);
+        }
+        expect(stops.length, `${label}: stop count`).toBeLessThanOrEqual(1);
+        // Assistant Persona chats show active foreground work in the stream while outgoing/streaming, and the background
+        // dock only owns the post-turn state. The stop-count invariant above catches duplicate host controls.
+        const expectedDock = activity !== "sent" && (waitKind === "command" || foreground);
+        expect(Boolean(dock), `${label}: dock`).toBe(expectedDock);
+      }
+    }
+    setOutbox(key, []);
+    transcriptState.items = [];
+    transcriptState.streaming = "";
+    transcriptState.streamEnded = false;
+  });
+
   it("omits the PersistentAssistantStatus banner underneath the header unless a section or rotation notice exists", async () => {
     const slot = document.createElement("span");
     document.body.append(slot);
@@ -257,54 +391,54 @@ describe("ChatView inline runtime status", () => {
     }
   });
 
-  it("swaps the idle direction pill for a neutral title icon only while the project workspace trial is on", async () => {
+  it("hides the header status pill while idle, offline, or unknown and renders concise active states for ordinary assistant chats too", async () => {
     const slot = document.createElement("span");
     document.body.append(slot);
     const idle: Session = { ...directionSession, status: "idle", state: "idle" };
+    const stopped: Session = { ...directionSession, status: "offline", state: "offline", view: undefined };
+    const unknown: Session = { ...directionSession, status: "idle", state: "unknown", view: undefined };
+    const starting: Session = { ...directionSession, starting: true, status: "idle", state: "idle" };
+    const needsYou: Session = { ...directionSession, status: "blocked", state: "needs_you" };
     try {
-      // Default off: the idle summary pill stays.
-      await act(async () => {
-        root.render(<PersistentAssistantStatus sid="dir-1" direction={idle} showRuntime runtimePortal={slot} />);
-      });
-      await flush();
-      expect(slot.querySelector("[data-direction-idle-icon]")).toBeNull();
-      expect(slot.querySelector("button[data-main-runtime]")).not.toBeNull();
+      for (const quiet of [idle, stopped, unknown]) {
+        await act(async () => {
+          root.render(<PersistentAssistantStatus sid="dir-1" direction={quiet} showRuntime runtimePortal={slot} />);
+        });
+        await flush();
+        expect(slot.innerHTML).toBe("");
+        expect(slot.querySelector("button[data-main-runtime]")).toBeNull();
+        expect(slot.querySelector("[data-direction-idle-icon]")).toBeNull();
+      }
 
-      await setWorkspaceTrial(true);
       await act(async () => {
-        root.render(<PersistentAssistantStatus sid="dir-1" direction={idle} showRuntime runtimePortal={slot} />);
+        root.render(<PersistentAssistantStatus sid="dir-1" direction={starting} showRuntime runtimePortal={slot} />);
       });
       await flush();
-      const icon = slot.querySelector("[data-direction-idle-icon]");
-      expect(icon).not.toBeNull();
-      expect(icon?.getAttribute("aria-label")).toBe(t("sidebar.direction_badge"));
-      expect(slot.querySelector("button[data-main-runtime]")).toBeNull();
+      expect(slot.querySelector("button[data-main-runtime]")?.getAttribute("aria-label")).toBe(t("main-runtime.active_starting"));
 
-      const stopped: Session = { ...directionSession, state: "offline", view: undefined };
       await act(async () => {
-        root.render(<PersistentAssistantStatus sid="dir-1" direction={stopped} showRuntime runtimePortal={slot} />);
+        root.render(<PersistentAssistantStatus sid="dir-1" direction={needsYou} showRuntime runtimePortal={slot} />);
       });
       await flush();
-      expect(slot.querySelector("[data-direction-idle-icon]")?.getAttribute("title")).toContain(t("lib-state-labels.offline"));
-      expect(slot.querySelector("button[data-main-runtime]")).toBeNull();
+      expect(slot.querySelector("button[data-main-runtime]")?.getAttribute("aria-label")).toBe(t("lib-state-labels.needs_you"));
 
-      // Working and other live states keep the status pill.
+      // Ordinary non-main assistant conversation gets the same active pill and renders nothing while idle.
+      const ordinaryActive: Session = { ...directionSession, session_id: "ord-1", title: "Trip planning", status: "working", state: "working" };
+      upsertSession(ordinaryActive);
       await act(async () => {
-        root.render(<PersistentAssistantStatus sid="dir-1" direction={directionSession} showRuntime runtimePortal={slot} />);
+        root.render(<ChatView mid="hub" sid="ord-1" assistant onToggleSidebar={noop} />);
       });
       await flush();
-      expect(slot.querySelector("[data-direction-idle-icon]")).toBeNull();
-      expect(slot.querySelector("button[data-main-runtime]")).not.toBeNull();
+      const ordPill = host.querySelector<HTMLButtonElement>('[data-chat-title-row] button[data-main-runtime]');
+      expect(ordPill?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
 
-      await setWorkspaceTrial(false);
+      upsertSession({ ...ordinaryActive, status: "idle", state: "idle" });
       await act(async () => {
-        root.render(<PersistentAssistantStatus sid="dir-1" direction={idle} showRuntime runtimePortal={slot} />);
+        root.render(<ChatView mid="hub" sid="ord-1" assistant onToggleSidebar={noop} />);
       });
       await flush();
-      expect(slot.querySelector("[data-direction-idle-icon]")).toBeNull();
-      expect(slot.querySelector("button[data-main-runtime]")).not.toBeNull();
+      expect(host.querySelector('[data-chat-title-row] button[data-main-runtime]')).toBeNull();
     } finally {
-      await setWorkspaceTrial(null);
       slot.remove();
     }
   });

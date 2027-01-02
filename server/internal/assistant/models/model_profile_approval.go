@@ -233,7 +233,7 @@ func (c *Component) ApplyApprovedModelProfileRemoval(ctx context.Context, tool s
 		return err
 	}
 	if changed {
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, "")
 	}
 	return nil

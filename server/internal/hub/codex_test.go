@@ -18,7 +18,7 @@ func TestCodexHTTPUnknownDeliverySurvivesReconnect(t *testing.T) {
 		sends.Add(1)
 		return &rpc.Error{Code: "delivery_unknown", Message: "synthetic lost response", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 	})
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", SourceKind: "codex_app_server", Capabilities: &proto.SessionCapabilities{Send: true}}}
 	m.mu.Unlock()
@@ -42,7 +42,7 @@ func TestCodexHTTPRequiresDurableOperation(t *testing.T) {
 	h.store = nil
 	var sends atomic.Int32
 	pipeNode(t, h, "box", func(context.Context) error { sends.Add(1); return nil })
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", SourceKind: "codex_app_server"}}
 	m.mu.Unlock()

@@ -2,8 +2,11 @@ package models
 
 import (
 	"context"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,4 +40,23 @@ func selectMigrationLauncher(list []proto.Launcher, preferred string) (
 		}
 	}
 	return "", "unavailable", "unknown", "launcher_not_advertised"
+}
+
+// MissingAssistantLauncher reports launcher when machine's assistant-capable launcher inventory is known and does not
+// include launcher; otherwise it returns "" so unreachable or unstubbed nodes do not trigger false warnings.
+func (c *Component) MissingAssistantLauncher(ctx context.Context, machine, launcher string) string {
+	if c == nil || strings.TrimSpace(launcher) == "" {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	picker, known, err := c.PickerLaunchersKnown(probeCtx, machine, "")
+	if err != nil || !known {
+		return ""
+	}
+	ls, err := c.AssistantLaunchersOf(probeCtx, machine, picker)
+	if err != nil || slices.ContainsFunc(ls, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == launcher }) {
+		return ""
+	}
+	return launcher
 }

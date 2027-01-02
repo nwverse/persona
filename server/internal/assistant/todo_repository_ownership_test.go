@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -489,10 +490,7 @@ func TestTaskRepositoryOwnershipRechecksAgentAfterNodeRead(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	todo := artifactTask(t, s, f)
 	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-		now := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Agents[0].ReleasedAt = &now
-		s.todos.mu.Unlock()
+		bookReleaseFirstAgent(s, todo.ID)
 		return map[string]any{"branch": "fix/parser", "viewer": "contributor", "head_oid": "abc",
 			"pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "fix/parser", "head_oid": "abc"}}, nil
 	})
@@ -544,13 +542,13 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 		t.Fatal("expected refusal")
 	}
 	current := todoNow(s, todo.ID)
-	if current.Supervision.Progress == nil || current.Supervision.Progress.Kind != upReportBlocked || !strings.Contains(current.Supervision.Progress.Detail, artifactPR) {
+	if current.Supervision.Progress == nil || current.Supervision.Progress.Kind != supervisequeue.UpReportBlocked || !strings.Contains(current.Supervision.Progress.Detail, artifactPR) {
 		t.Fatalf("rejected delivery not visible on task: %+v", current.Supervision.Progress)
 	}
 	s.supervise.mu.Lock()
 	found := false
 	for _, g := range s.supervise.pending {
-		if g.Todo == todo.ID && g.Kind == sigReport && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) {
+		if g.Todo == todo.ID && g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportBlocked && strings.Contains(g.Detail, artifactPR) {
 			found = true
 		}
 	}
@@ -562,7 +560,7 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 	durable := storedSupervisePending(t, s)
 	found = false
 	for _, g := range durable {
-		if g.Todo == todo.ID && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) && strings.Contains(g.Detail, "todo_repository_links_add") {
+		if g.Todo == todo.ID && g.Report == supervisequeue.UpReportBlocked && strings.Contains(g.Detail, artifactPR) && strings.Contains(g.Detail, "todo_repository_links_add") {
 			found = true
 		}
 	}

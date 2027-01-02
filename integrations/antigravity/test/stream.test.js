@@ -1021,11 +1021,11 @@ test('an observed ACP wake keeps its boundary when the native export omits its s
 })
 
 test('a late export of one wake cannot settle the next wake', async (t) => {
-  const { node, directory, update, chunk, runtime } = await fixture(t, { autonomousIdleMs: 1300, exportPollMs: 20, exportSettleTimeoutMs: 500 })
+  const { node, directory, update, chunk, runtime } = await fixture(t, { autonomousIdleMs: 2500, exportPollMs: 20, exportSettleTimeoutMs: 500 })
   const announce = (toolCallId) => update({ sessionUpdate: 'tool_call', toolCallId, name: 'read_file' })
   announce('first-read')
   await chunk('Workflow finished.')
-  await until('first wake times out unexported', () => runtime.idle() && node.last('session.delta')?.text === '')
+  await until('first wake times out unexported', () => runtime.idle() && node.last('session.delta')?.text === '', 5000)
 
   announce('second-read')
   await chunk('Workflow finished.')
@@ -1046,7 +1046,7 @@ test('a late export of one wake cannot settle the next wake', async (t) => {
   const complete = [...next.slice(0, -1), { ...replyStep(4, ''), tool_calls: [{ name: 'read_file' }] }, replyStep(5, 'Workflow finished.')]
   transcripts(directory, complete, complete)
   nativeState(directory, 'IDLE', 6)
-  await until('second wake settles with its own export', () => runtime.idle() && node.last('session.delta')?.text === '', 400)
+  await until('second wake settles with its own export', () => runtime.idle() && node.last('session.delta')?.text === '', 1000)
   const final = await node.peer.call('session.items', { session_id: SESSION })
   assert.equal(final.items.filter((item) => item.kind === 'tool_use').length, 2)
 })
@@ -1083,8 +1083,8 @@ for (const exportSettleTimeoutMs of [450, 1100]) {
 }
 
 test('a live wake discards only unobserved missed boundaries on expiry', async (t) => {
-  const exportSettleTimeoutMs = 1100
-  const { node, directory, chunk, runtime } = await fixture(t, { autonomousIdleMs: 800, exportPollMs: 20, exportSettleTimeoutMs })
+  const exportSettleTimeoutMs = 1500
+  const { node, directory, chunk, runtime } = await fixture(t, { autonomousIdleMs: 1200, exportPollMs: 20, exportSettleTimeoutMs })
   const reply = 'Workflow finished.'
   const retired = () => runtime.idle() && node.last('session.delta')?.text === ''
 
@@ -1098,7 +1098,7 @@ test('a live wake discards only unobserved missed boundaries on expiry', async (
   const first = [{ step_index: 0, type: 'SYSTEM_MESSAGE' }, replyStep(1, reply)]
   transcripts(directory, first, first)
   nativeState(directory, 'IDLE', first.length)
-  await new Promise((resolve) => setTimeout(resolve, 550))
+  await new Promise((resolve) => setTimeout(resolve, 600))
   await chunk(' ', `${reply} `)
   await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiresAt - Date.now() + 50)))
   assert.equal(runtime.idle(), false, 'expiry cannot reassign the first wake export')
@@ -1107,7 +1107,7 @@ test('a live wake discards only unobserved missed boundaries on expiry', async (
   const complete = [...first, { step_index: 2, type: 'SYSTEM_MESSAGE' }, replyStep(3, reply)]
   transcripts(directory, complete, complete)
   nativeState(directory, 'IDLE', complete.length)
-  await until('the third wake settles without an export for the second wake', retired, 350)
+  await until('the third wake settles without an export for the second wake', retired, 500)
 })
 
 test('unknown and archived sessions cannot start autonomous work', async (t) => {

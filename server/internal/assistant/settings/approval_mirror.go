@@ -1,8 +1,10 @@
 package settings
 
 import (
-	"github.com/nwverse/persona/server/internal/compat"
+	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/compat"
 )
 
 // DefaultApprovalMirrorTools limits the two new routes to operations that can change something. Read-only runtime tools
@@ -44,4 +46,13 @@ func CleanApprovalMirrorTools(names []string) []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// MirrorToolNames returns the configured mirror allowlist, or a fresh default
+// copy when the setting is absent. An explicit empty list stays empty.
+func MirrorToolNames(custom *[]string) []string {
+	if custom == nil {
+		return slices.Clone(DefaultApprovalMirrorTools())
+	}
+	return CleanApprovalMirrorTools(*custom)
 }

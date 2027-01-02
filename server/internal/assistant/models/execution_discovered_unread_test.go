@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,6 +31,20 @@ type unreadHost struct {
 // SavedLauncher is false while the assistant's settings cannot be read.
 func (h *unreadHost) SavedLauncher(context.Context) (string, bool) {
 	return "", h.unread != "assistant.settings"
+}
+
+func newUnreadTestComponent(h *unreadHost) *Component {
+	return New(h,
+		WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil),
+		WithLogicalHistory(func() LogicalHistoryCollaborator { return h }, nil),
+	)
+}
+
+func (h *unreadHost) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+func (h *unreadHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
 }
 
 func (h *unreadHost) LogicalUpdatePick(_ context.Context, sid string, _ func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
@@ -128,7 +143,7 @@ func TestUnreadSettingsRemoveNothing(t *testing.T) {
 				slices.Sort(out)
 				return out
 			}
-			c := New(h)
+			c := newUnreadTestComponent(h)
 			if got := names(c.HealthRecords(t.Context(), "", "")); !slices.Equal(got, tc.records) {
 				t.Errorf("records = %v, want %v", got, tc.records)
 			}
@@ -170,7 +185,7 @@ func TestOptInIsMadeUpOnlyFromWhatWasRead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := New(h)
+			c := newUnreadTestComponent(h)
 			h.unread = unread
 			if got := c.HealthRecords(t.Context(), "", ""); len(got) != 2 {
 				t.Errorf("records = %+v while %s is unread", got, unread)
@@ -260,7 +275,7 @@ func TestCheckKeepsRecordsWhileSettingsAreUnread(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := New(h)
+			c := newUnreadTestComponent(h)
 			for _, launcher := range []string{"managed", "opted-in", "uninstalled"} {
 				c.RecordHealth(t.Context(), "box", launcher, HealthResult{Kind: ErrKindAuth, Err: "refused", Source: HealthSourceCheck})
 			}

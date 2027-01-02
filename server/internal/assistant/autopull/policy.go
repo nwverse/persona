@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -57,7 +58,7 @@ var AutonomousRiskPhrase = lazyre.New(`(?i)(?:` +
 // RiskPhraseForPolicy is the phrase guard of an orchestration policy: AutonomousRiskPhrase under autonomous, else
 // ExternalOrRiskPhrase, so guided and model_led keep exactly the list they had.
 func RiskPhraseForPolicy(policy string) *lazyre.Regexp {
-	if settings.IsAutonomousOrchestration(policy) {
+	if permissions.IsAutonomousOrchestration(policy) {
 		return AutonomousRiskPhrase
 	}
 	return ExternalOrRiskPhrase
@@ -692,7 +693,7 @@ func SessionWakeable(c proto.Session) bool {
 	if !c.Assistant || c.Archived || c.IsDeleted() || c.Status != proto.StatusOffline {
 		return false
 	}
-	if c.Starting || len(c.Queued) != 0 || c.BackgroundWorking || c.BlockingBackgroundCount() > 0 || c.PendingInteractions > 0 || c.AwaitsReply {
+	if c.Starting || proto.HasQueuedInput(c) || c.BackgroundWorking || c.BlockingBackgroundCount() > 0 || c.PendingInteractions > 0 || c.AwaitsReply {
 		return false
 	}
 	if c.State == proto.StateWorking || c.State == proto.StateNeedsYou {

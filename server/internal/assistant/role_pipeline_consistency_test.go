@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -130,7 +131,7 @@ func TestPipelineConsistencyReviewGuard(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			s := newServiceOn(t, pipelineTestHub(), newPipelineTestStore())
 			enablePipeline(t, s, nil)
-			todo := Todo{ID: "review", Title: "Review", Supervision: &Supervision{Supervisor: "conv1", Round: 1}}
+			todo := todobook.Todo{ID: "review", Title: "Review", Supervision: &todobook.Supervision{Supervisor: "conv1", Round: 1}}
 			putTodo(s, todo)
 			p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@codeinsight", Prompt: "investigate"}})
 			final, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{Kind: "done", ArtifactRef: "report.md"}, p.Revision, time.Now())
@@ -146,9 +147,9 @@ func TestPipelineConsistencyReviewGuard(t *testing.T) {
 				_, err := s.saveRolePipeline(t.Context(), newer, newer.Revision, time.Now())
 				require(t, err == nil, "%v", err)
 			case "owner":
-				live.Supervision.State = reviewNeedsUser
+				live.Supervision.State = todobook.ReviewNeedsUser
 			case "question":
-				live.Supervision.Waits = &OwnerWait{InteractionID: "open"}
+				live.Supervision.Waits = &todobook.OwnerWait{InteractionID: "open"}
 			case "round":
 				live.Supervision.Round++
 			}
@@ -164,7 +165,7 @@ func TestPipelineConsistencyReviewWriteFailure(t *testing.T) {
 	st := newPipelineTestStore()
 	s := newServiceOn(t, pipelineTestHub(), st)
 	enablePipeline(t, s, nil)
-	todo := Todo{ID: "review", Title: "Review", Supervision: &Supervision{Supervisor: "conv1"}}
+	todo := todobook.Todo{ID: "review", Title: "Review", Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, todo)
 	saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@codeinsight", Prompt: "investigate"}})
 	fail := &pipelineFailureStore{pipelineTestStore: st, review: func(db.TodoSupervisionRow) error { return errors.New("ledger unavailable") }}
@@ -175,24 +176,24 @@ func TestPipelineConsistencyReviewWriteFailure(t *testing.T) {
 		t.Errorf("reported success despite failed ledger: %+v", out)
 	}
 	saved := mustRolePipeline(t, s, todo.ID)
-	require(t, saved.State == assistantwire.RolePipelinePendingReview && len(saved.Attempts) == 1 && todoNow(s, todo.ID).Supervision.State != reviewPending, "receipt and ledger were not distinguished")
+	require(t, saved.State == assistantwire.RolePipelinePendingReview && len(saved.Attempts) == 1 && todoNow(s, todo.ID).Supervision.State != todobook.ReviewPending, "receipt and ledger were not distinguished")
 	fail.review = func(row db.TodoSupervisionRow) error {
 		guard := row.StateGuard.Pipeline
 		require(t, guard != nil && guard.ExpectedRevision == saved.Revision && len(guard.Pipeline) == 0, "ledger write did not check the saved pipeline revision")
 		return nil
 	}
 	out = s.rolePipelineReport(t.Context(), todo, "", "", "done", "", "other.md", "", "done", nil, nil, time.Now())
-	require(t, !out.WaitReview && todoNow(s, todo.ID).Supervision.State != reviewPending, "a different receipt triggered a review")
+	require(t, !out.WaitReview && todoNow(s, todo.ID).Supervision.State != todobook.ReviewPending, "a different receipt triggered a review")
 	out = s.rolePipelineReport(t.Context(), todo, "", "", "done", "", "report.md", "", "done", nil, nil, time.Now())
 	latest := mustRolePipeline(t, s, todo.ID)
-	require(t, out.WaitReview && todoNow(s, todo.ID).Supervision.State == reviewPending && len(latest.Attempts) == 1 && latest.Revision == saved.Revision, "could not repair review without replaying the receipt")
+	require(t, out.WaitReview && todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending && len(latest.Attempts) == 1 && latest.Revision == saved.Revision, "could not repair review without replaying the receipt")
 }
 
 func TestPipelineConsistencyReviewReadFailure(t *testing.T) {
 	st := newPipelineTestStore()
 	s := newServiceOn(t, pipelineTestHub(), st)
 	enablePipeline(t, s, nil)
-	todo := Todo{ID: "broken", Supervision: &Supervision{Supervisor: "conv1"}}
+	todo := todobook.Todo{ID: "broken", Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, todo)
 	if blocked, _ := s.rolePipelineBlocksReview(t.Context(), todo); blocked {
 		t.Fatal("missing pipeline blocked ordinary review")
@@ -222,8 +223,7 @@ func TestPipelineConsistencyProducerRelease(t *testing.T) {
 			called := false
 			fail := &pipelineFailureStore{pipelineTestStore: st, unlink: func() error {
 				called = true
-				if s.todos.writing.TryLock() {
-					s.todos.writing.Unlock()
+				if bookWriterFree(s) {
 					t.Error("relink can commit during unlink")
 				}
 				if scenario == "failed" {
@@ -238,9 +238,7 @@ func TestPipelineConsistencyProducerRelease(t *testing.T) {
 				t.Fatalf("release error = %v", err)
 			}
 			a := todoNow(s, todo.ID).Agents[0]
-			s.todos.mu.RLock()
-			active := s.todos.activeBySession[[2]string{"box", "worker"}] == todo.ID
-			s.todos.mu.RUnlock()
+			active := todoActiveForTest(s)[[2]string{"box", "worker"}] == todo.ID
 			released := scenario == "success"
 			if called != (scenario != "relinked") || (a.ReleasedAt != nil) != released || (a.DismissedAt != nil) != released || active == released {
 				t.Fatalf("unlink=%v, agent=%+v, active=%v", called, a, active)
@@ -300,7 +298,7 @@ func TestPipelineConsistencyRouteReviewRepair(t *testing.T) {
 	st := newPipelineTestStore()
 	s := newServiceOn(t, pipelineTestHub(), st)
 	enablePipeline(t, s, nil)
-	todo := Todo{ID: "review", Title: "Review", Supervision: &Supervision{Supervisor: "conv1"}}
+	todo := todobook.Todo{ID: "review", Title: "Review", Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, todo)
 	saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@codeinsight", Prompt: "investigate"}})
 	fail := &pipelineFailureStore{pipelineTestStore: st, review: func(db.TodoSupervisionRow) error { return errors.New("ledger unavailable") }}
@@ -318,7 +316,7 @@ func TestPipelineConsistencyRouteReviewRepair(t *testing.T) {
 	w = pipelinePost(t, s, path, body)
 	require(t, w.Code == http.StatusOK, "retry of recorded receipt: %d %s", w.Code, w.Body)
 	latest := mustRolePipeline(t, s, todo.ID)
-	require(t, latest.Revision == saved.Revision && len(latest.Attempts) == 1 && todoNow(s, todo.ID).Supervision.State == reviewPending, "expected only the missing supervision write")
+	require(t, latest.Revision == saved.Revision && len(latest.Attempts) == 1 && todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending, "expected only the missing supervision write")
 	fail.pipelines = func() error { return errors.New("pipeline store unavailable") }
 	for _, p := range []string{"/api/v1/todos/" + todo.ID + "/timeline", "/api/v1/tasks/" + todo.ID + "/rounds"} {
 		rec := httptest.NewRecorder()

@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -218,7 +221,7 @@ func TestBackendWorkspacePreservesAgyRefusalAndReconcilesLateRuntimeSession(t *t
 		cancel()
 		select {
 		case <-callCtx.Done():
-			return nil, refusal("cancelled", "cancelled before session creation", nil)
+			return nil, sessionexec.Refusal("cancelled", "cancelled before session creation", nil)
 		case <-time.After(3 * time.Second):
 			return nil, errors.New("runtime did not receive cancellation")
 		}
@@ -258,7 +261,7 @@ func TestBackendWorkspacePreservesAgyRefusalAndReconcilesLateRuntimeSession(t *t
 		t.Fatal(err)
 	}
 	waitFor(t, "late runtime session listed", func() bool {
-		_, active := n.liveSessionInWorkspace(root)
+		_, active := startflow.LiveSessionInWorkspace(root, n.runtimes, &n.panes)
 		return active
 	})
 	// The hub inspects the receipt before it can retry or release the launch.

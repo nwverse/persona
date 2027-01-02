@@ -34,7 +34,7 @@ import (
 // is left out.
 //
 // It reads one level of calls and no more, so it does not see: a branch two calls down (a helper of a helper), behind an
-// interface or a function value, or in another dispatcher that handleMethod hands every method to (runtimeHandle,
+// interface outside dispatchParts or a function value, or in another dispatcher that handleMethod hands every method to (runtimeHandle,
 // workAgentCalls, terminalOnlyCalls, ompOfflineCalls); a name in a map key, a prefix or a call's argument; and a
 // predicate such as externalCodex, whose own body is read only when the operation calls it directly.
 
@@ -56,20 +56,37 @@ var sessionOpDrivers = map[string]string{
 	generalPart:         "agentexec's interface for the operation, and give sessionexec its outcome, as InterruptReply takes one,",
 }
 
-// dispatchParts are the functions that handleMethod's own code was split into, each with what its code counts as: what it
-// counted as in handleMethod. A start's branch became startSession, so the root functions startSession calls are read
-// too, as they were. The steps before it were code that every method passed, "any", whose calls were never read; a start
-// has a copy of some of them now, which counts beside the original.
-var dispatchParts = map[string]string{
-	"startSession":        "session.start",
-	"prepareSessionStart": anyMethod,
-	"admitCall":           anyMethod,
-	"settleSessionStart":  anyMethod,
-	"startOwnerRefusal":   anyMethod,
-	"pinBackend":          anyMethod,
-	"resolveCallAliases":  anyMethod,
-	"identityConflict":    anyMethod,
-	"callRoute":           anyMethod,
+// Inline steps are part of the dispatcher. Direct calls count at the
+// existing one-call depth. Pin them to their operation so that moving one
+// behind a different helper cannot silently take it out of the scan.
+type dispatchPlan struct {
+	inline map[string]string
+	direct map[string]string
+}
+
+// dispatchParts follows the start assembly into the concrete methods passed
+// to startflow. Owner and visitor checks ran before operation dispatch in
+// handleMethod, so their branches still count against "any".
+var dispatchParts = dispatchPlan{
+	inline: map[string]string{
+		"Reserve":         "session.start", // the async job passed by startAsyncIn
+		"sessionStarts":   "session.start",
+		"DispatchStart":   "session.start",
+		"CheckStopLoss":   "session.start",
+		"DesktopLauncher": "session.start",
+		"AllowsAliases":   "session.start",
+		"CheckOwner":      anyMethod,
+		"BindVisitor":     anyMethod,
+		"PinBackend":      anyMethod,
+		"EnsureLauncher":  anyMethod,
+		"Workspace":       anyMethod,
+	},
+	direct: map[string]string{
+		"workPlan":                 "session.start",
+		"prepareSessionStartSpeed": "session.start",
+		"checkStartServiceTier":    "session.start",
+		"startAsyncIn":             "session.start",
+	},
 }
 
 // cliDirs are the directories of agentexec that hold one CLI, and sharedDirs those that hold none.
@@ -257,7 +274,7 @@ func (c *typedFiles) methods(cond ast.Expr) []string {
 }
 
 // sessionOpSites are the counted places of a root package whose handleMethod was split into parts.
-func (c *typedFiles) sessionOpSites(parts map[string]string) ([]sessionOpSite, error) {
+func (c *typedFiles) sessionOpSites(parts dispatchPlan) ([]sessionOpSite, error) {
 	decls := map[*types.Func]*ast.FuncDecl{}
 	var dispatch *ast.FuncDecl
 	for _, file := range c.files {
@@ -292,6 +309,37 @@ func (c *typedFiles) sessionOpSites(parts map[string]string) ([]sessionOpSite, e
 	read := map[string]bool{} // the parts read so far
 	// methods nil: every method. Inside an operation's branch, and inside a part, they stay.
 	var walk func(fn string, n ast.Node, methods []string)
+	readPart := func(f *types.Func) {
+		if part := f.Name(); !read[part] {
+			read[part] = true
+			walk(part, decls[f].Body, []string{parts.inline[part]})
+		}
+	}
+	readBindings := func(call *ast.CallExpr, f *types.Func) {
+		// A constructor receives the driver as an interface. Follow
+		// only registered methods that this parameter can call on
+		// the actual argument. An unrelated method with the same
+		// name cannot satisfy the reachability check.
+		params := f.Signature().Params()
+		for i, arg := range call.Args {
+			if i >= params.Len() {
+				break
+			}
+			port, ok := params.At(i).Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			for method := range port.Methods() {
+				if parts.inline[method.Name()] == "" {
+					continue
+				}
+				obj, _, _ := types.LookupFieldOrMethod(c.info.TypeOf(arg), false, c.pkg, method.Name())
+				if impl, ok := obj.(*types.Func); ok && decls[impl] != nil {
+					readPart(impl)
+				}
+			}
+		}
+	}
 	walk = func(fn string, n ast.Node, methods []string) {
 		ast.Inspect(n, func(m ast.Node) bool {
 			if m == nil {
@@ -328,15 +376,15 @@ func (c *typedFiles) sessionOpSites(parts map[string]string) ([]sessionOpSite, e
 			}
 			var callee *types.Func // a root function m calls
 			if call, ok := m.(*ast.CallExpr); ok {
-				if f := c.callee(call); decls[f] != nil {
-					callee = f
+				if f := c.callee(call); f != nil {
+					if decls[f] != nil {
+						callee = f
+					}
+					readBindings(call, f)
 				}
 			}
-			if callee != nil && parts[callee.Name()] != "" {
-				if part := callee.Name(); !read[part] {
-					read[part] = true
-					walk(part, decls[callee].Body, []string{parts[part]})
-				}
+			if callee != nil && parts.inline[callee.Name()] != "" {
+				readPart(callee)
 				return true
 			}
 			if methods == nil {
@@ -346,8 +394,21 @@ func (c *typedFiles) sessionOpSites(parts map[string]string) ([]sessionOpSite, e
 			for op := range sessionOpDrivers {
 				if slices.Contains(methods, op) {
 					note(op, fn, m)
-					if callee != nil && op != anyMethod {
+					if callee != nil && op != anyMethod && !called[op][callee] {
 						called[op][callee] = true
+						if parts.direct[callee.Name()] == op {
+							read[callee.Name()] = true
+						}
+						// A direct helper can itself supply a part, such as
+						// the reservation in the job given to State.Start.
+						ast.Inspect(decls[callee].Body, func(node ast.Node) bool {
+							if call, ok := node.(*ast.CallExpr); ok {
+								if f := c.callee(call); f != nil {
+									readBindings(call, f)
+								}
+							}
+							return true
+						})
 					}
 				}
 			}
@@ -355,9 +416,15 @@ func (c *typedFiles) sessionOpSites(parts map[string]string) ([]sessionOpSite, e
 		})
 	}
 	walk("handleMethod", dispatch.Body, nil)
-	for _, part := range slices.Sorted(maps.Keys(parts)) {
+	for _, part := range slices.Sorted(maps.Keys(parts.inline)) {
 		if !read[part] {
 			return nil, fmt.Errorf("handleMethod no longer calls %s, which held a part of its code: name in dispatchParts where that code is now", part)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(parts.direct)) {
+		op := parts.direct[name]
+		if !read[name] {
+			return nil, fmt.Errorf("%s no longer calls %s directly: register its dispatch path in dispatchParts", op, name)
 		}
 	}
 	for op, fns := range called {
@@ -541,7 +608,10 @@ func TestSessionOperationBranchesPlanted(t *testing.T) {
 		agentexecPrefix + "termhost":          "package termhost; func Open() {}",
 		serverModule + "/internal/devicewire": "package devicewire; func IsSessionStart(m string) bool { return m == \"session.start\" }",
 	}
-	parts := map[string]string{"startSession": "session.start", "prepareSessionStart": anyMethod}
+	parts := dispatchPlan{
+		inline: map[string]string{"startSession": "session.start", "prepareSessionStart": anyMethod, "DispatchStart": "session.start"},
+		direct: map[string]string{"pass": "session.start"},
+	}
 	const list = "any judges agy 1\nany judges codex-app 1\nsession.close judges codex 1\nsession.interrupt calls agentexec/codex 1\nsession.send judges codex 1\nsession.start judges orca 1\n"
 	const src = `package node
 
@@ -598,8 +668,13 @@ func (n *Node) prepareSessionStart(id string) {
 
 func (n *Node) settle(id string) {}
 
+type driver interface { DispatchStart(string) }
+func launch(d driver, id string) { d.DispatchStart(id) }
+func pass(n *Node, id string) { launch(n, id) }
+func (n *Node) DispatchStart(id string) {}
 func (n *Node) startSession(id string) {
 	n.start("orca")
+	pass(n, id)
 }
 
 func (n *Node) send(id string) {
@@ -648,6 +723,8 @@ func (n *Node) closeSession(id string) {
 			[]string{"session.start calls agentexec/codex: 1", "agentexec.Starter"}},
 		{"a comparison in a function startSession calls", "return host == \"orca\" }", "return host == \"orca\" || host == \"cursor\" }",
 			[]string{"session.start judges cursor: 1", "agentexec.Starter", ": start (node.go:"}},
+		{"a comparison in the driver passed to launch", "func (n *Node) DispatchStart(id string) {}", "func (n *Node) DispatchStart(id string) { _ = n.agent(id).Agent == \"cursor\" }",
+			[]string{"session.start judges cursor: 1", "agentexec.Starter", ": DispatchStart (node.go:"}},
 		{"a comparison in startSession", "\tn.start(\"orca\")\n", "\tn.start(\"orca\")\n\t_ = n.agent(id).Agent == \"cursor\"\n",
 			[]string{"session.start judges cursor: 1", "agentexec.Starter", ": startSession (node.go:"}},
 		{"a comparison beside the start's calls", "\tif devicewire.IsSessionStart(method) {\n", "\tif devicewire.IsSessionStart(method) {\n\t\t_ = n.agent(id).Agent == \"cursor\"\n",
@@ -678,7 +755,7 @@ func (n *Node) closeSession(id string) {
 	// Every function, constant and receiver under another name, and the functions in another file.
 	renamed := src
 	for _, r := range [][2]string{{"closeSession(", "endSession("}, {"send(", "deliverTo("}, {"stop(", "halt("}, {"agyAgent", "agyName"},
-		{"n *Node", "nd *Node"}, {"n.", "nd."}} {
+		{"n *Node", "nd *Node"}, {"launch(n,", "launch(nd,"}, {"pass(n,", "pass(nd,"}, {"n.", "nd."}} {
 		renamed = strings.ReplaceAll(renamed, r[0], r[1])
 	}
 	renamed = strings.ReplaceAll(renamed, "sessiond.", "session.") // the methods' names are the wire's
@@ -692,7 +769,7 @@ func (n *Node) closeSession(id string) {
 			t.Errorf("the list %q reports %q, want its format", broken, got)
 		}
 	}
-	for _, gone := range []string{"handleMethod", "\"session.close\"", "startSession", "prepareSessionStart"} {
+	for _, gone := range []string{"handleMethod", "\"session.close\"", "startSession", "prepareSessionStart", "pass"} {
 		c, err := checkFiles(nodePackage, map[string]any{"node.go": strings.ReplaceAll(src, gone, map[bool]string{true: "\"x\"", false: "other"}[gone[0] == '"'])}, imp)
 		if err != nil {
 			t.Fatal(err)

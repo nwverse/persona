@@ -8,16 +8,16 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestTaskReviewOfAlreadyClosedTaskSurvivesRestart(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(verdict, func(t *testing.T) {
 			database := todoTestDB(t)
 			s, f, todo := newSupervisedServiceOn(t, database)
@@ -57,7 +57,7 @@ func TestTaskReviewOfAlreadyClosedTaskSurvivesRestart(t *testing.T) {
 
 func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 	for _, reviewer := range []string{"conversation", "leader", "no ledger"} {
-		for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+		for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 			for _, activity := range []string{"message", "view"} {
 				for _, boundary := range []string{"ledger", "closure"} {
 					if reviewer == "no ledger" && boundary == "ledger" {
@@ -69,20 +69,23 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 					}
 					t.Run(strings.Join([]string{reviewer, verdict, activity, boundary}, "/"), func(t *testing.T) {
 						ctx := context.Background()
+						database := todoTestDB(t)
+						st := &reviewActivityStore{DB: database}
+						store := overrideDB(database, st)
 						var s *Service
-						var todo Todo
-						var lead TodoAgent
+						var todo todobook.Todo
+						var lead todobook.TodoAgent
 						switch reviewer {
 						case "conversation":
-							s, _, todo = newSupervisedService(t)
+							s, _, todo = newSupervisedServiceOn(t, store)
 						case "leader":
-							svc, f := newQuietService(t)
+							svc, f := newQuietServiceOn(t, store)
 							s = svc
 							leader := startTaskLeader(t, s, f)
 							lead = leader.Agents[0]
 							todo = planWorker(t, s, f, nil)
 						case "no ledger":
-							svc, f := newTaskService(t)
+							svc, f := newTaskServiceOn(t, store)
 							s = svc
 							todo = startedTask(t, s, f)
 							if todo.Supervision != nil {
@@ -99,9 +102,9 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						agent := todo.Agents[0]
 						args := map[string]any{"todo_id": todo.ID, "verdict": verdict}
 						if todo.Supervision != nil {
-							checks := []ReviewCheck{}
+							checks := []todobook.ReviewCheck{}
 							for _, criterion := range todo.Supervision.DoneWhen {
-								checks = append(checks, ReviewCheck{Criterion: criterion, Met: true, Evidence: "Verified"})
+								checks = append(checks, todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: "Verified"})
 							}
 							args["checks"] = checks
 						}
@@ -111,16 +114,14 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						decisionBefore := askOf(s, todo.ID)
 						briefBefore, _ := s.tbriefs.OfTodo(s, todo.ID)
 
-						lock, method := &s.supervise.writeMu, "updateSupervisionGuardedWithClose"
-						if boundary == "closure" {
-							lock = &s.todos.writing
-							if reviewer == "no ledger" && verdict == reviewCancelled {
-								method = "commitReviewedTodo"
-							}
+						gate := newCommitGate(t)
+						if boundary == "ledger" {
+							st.beforeLedger = gate.enter
+							// A closing review commits its ledger through ReviewTodo, so either real write is the boundary.
+							st.beforeCommit = gate.enter
+						} else {
+							st.beforeCommit = gate.enter
 						}
-						lock.Lock()
-						unlock := sync.OnceFunc(lock.Unlock)
-						defer unlock()
 						done := make(chan struct{})
 						var reviewErr error
 						go func() {
@@ -132,30 +133,14 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 							close(done)
 						}()
 						defer func() {
-							unlock()
+							gate.unlock()
 							select {
 							case <-done:
 							case <-time.After(5 * time.Second):
 								t.Error("review did not finish after releasing its write boundary")
 							}
 						}()
-						// Observe the actual mutex wait: the initial activity guard has returned, but the commit cannot run.
-						waitFor(t, "the review at its "+boundary+" write boundary", func() bool {
-							for _, stack := range goroutineStacks() {
-								if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-									strings.Contains(stack, "(*Service)."+method) &&
-									strings.Contains(stack, "TestTaskReviewLateOwnerActivityCommitsNothing.func") {
-									return true
-								}
-							}
-							return false
-						})
-						if boundary == "closure" && method == "updateSupervisionGuardedWithClose" {
-							if !s.supervise.writeMu.TryLock() {
-								t.Fatal("terminal review took the ledger lock before the to-do lock")
-							}
-							s.supervise.writeMu.Unlock()
-						}
+						gate.waitEntered(t)
 						if activity == "view" {
 							setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
 						} else {
@@ -163,7 +148,7 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 							// A message can update decision bookkeeping in its own right; the refused review must leave that alone.
 							decisionBefore = askOf(s, todo.ID)
 						}
-						unlock()
+						gate.unlock()
 						select {
 						case <-done:
 						case <-time.After(5 * time.Second):
@@ -194,7 +179,7 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 }
 
 func TestTaskReviewAllowsViewerDuringDatabaseWrite(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(verdict, func(t *testing.T) {
 			ctx := context.Background()
 			st := &reviewActivityStore{DB: todoTestDB(t)}

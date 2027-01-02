@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDate, t } from "../../i18n";
 import {
+  accountLabel,
   actionKey,
   actionLabel,
   actionRequest,
@@ -26,8 +27,10 @@ import {
   hasAction,
   hostKey,
   hostName,
+  nothingSetUp,
   outcomeText,
   patchBinding,
+  problemText,
   reloadCloud,
   runCloudAction,
   shouldPoll,
@@ -38,6 +41,7 @@ import {
   unboundHosts,
   useCloudStore,
   vendorLabel,
+  watchOnly,
   type CloudFailure,
 } from "../../lib/cloud-hosts";
 import type { CloudBinding, CloudHost, CloudHostAction, CloudHosts, CloudMachine, CloudSnapshot } from "../../lib/extension-wire";
@@ -55,7 +59,7 @@ import type { MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { HandoffStep } from "./AlertHandoff";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { ActionConfirm, FailureLine, HostList, InstanceFacts, StateChip, VendorBadge } from "./CloudParts";
+import { ActionConfirm, FailureLine, HostList, InstanceFacts, SettingsLink, StateChip, VendorBadge } from "./CloudParts";
 import { CloudNext, CloudStatus, CloudTargets, useCloudRecovery } from "./CloudRecovery";
 
 /** How often a host on its way is read again, and for how long at most after the last press or change. */
@@ -100,6 +104,7 @@ function Unbound({ mid, machineName, heading }: { mid: string; machineName: stri
 }
 
 function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: string; onClose: () => void }) {
+  const { providers } = useCloudStore(false);
   const [hosts, setHosts] = useState<CloudHosts | null>(null);
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [busy, setBusy] = useState("");
@@ -147,6 +152,7 @@ function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: s
         loading={!hosts && !failure}
         failure={failure}
         empty={t("machines-cloud.link_empty")}
+        firstRun={!!hosts && nothingSetUp(hosts, providers)}
         action={(h) => (
           <Button tone="secondary" busy={busy === hostKey(h)} disabled={!!busy} onClick={() => void link(h)} testId="cloud-link">{t("machines-cloud.link")}</Button>
         )}
@@ -343,7 +349,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
             </div>
             <p className="flex min-w-0 items-center gap-1.5 text-submeta text-ink-3">
               <VendorBadge vendor={vendorLabel(binding)} />
-              <span className="truncate">{[host?.provider_name || binding.provider_name, binding.account].filter(Boolean).join(" · ")}</span>
+              <span className="truncate">{[host?.provider_name || binding.provider_name, accountLabel(binding)].filter(Boolean).join(" · ")}</span>
             </p>
           </div>
           <IconButton icon="more" label={t("machines-cloud.more")} size={32} onClick={menu.open} />
@@ -354,14 +360,23 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
           {problem ? (
             <p className="flex items-start gap-1.5 text-label text-orange" data-cloud-problem={problem.code} data-testid="cloud-problem">
               <Icon name="warning" size={13} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{t("machines-cloud.problem_line", { provider: problem.provider_name || binding.provider_name || binding.provider, error: problem.error })}</span>
+              <span className="min-w-0 break-words">{problemText(problem)}</span>
             </p>
           ) : instance ? (
             <InstanceFacts instance={instance} />
           ) : failure ? null : (
             <Loading />
           )}
+          {problem && ["not_signed_in", "provider_off", "plugin_failed"].includes(problem.code) && <SettingsLink extension={binding.extension} />}
           <FailureLine failure={failure} />
+          {!problem && host && watchOnly(host) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-control bg-field px-3 py-2" data-testid="cloud-watch-only">
+              <p className="min-w-0 flex-1 basis-56 text-label leading-relaxed text-ink-2">{t(consoleUrl(undefined, instance) ? "machines-cloud.watch_only_console" : "machines-cloud.watch_only")}</p>
+              {consoleUrl(undefined, instance) && (
+                <Button tone="secondary" icon="external" disabled={!!busy} onClick={() => press({ action: "console", safety: "read" })} testId="cloud-watch-console">{t("machines-cloud.action_console")}</Button>
+              )}
+            </div>
+          )}
           {!problem && split.row.length > 0 && (
             <div className="flex flex-wrap gap-2" data-testid="cloud-row-actions">
               {split.row.map((a) => (
@@ -448,6 +463,7 @@ function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: st
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [asked, setAsked] = useState(false); // storing one may cost money, so it asks first like every other write
   const [createFailure, setCreateFailure] = useState<CloudFailure | null>(null);
   const [taken, setTaken] = useState("");
   const mountedRef = useRef(true);
@@ -493,6 +509,7 @@ function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: st
       const out = await runCloudAction(mid, actionRequest(create, host.instance.id, { name }));
       if (!mountedRef.current) return;
       setTaken(outcomeText(create, out));
+      setAsked(false);
       setName("");
       onTaken();
       load();
@@ -530,10 +547,10 @@ function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: st
             className={cx(canList && "mt-3 border-t border-line pt-3")}
             onSubmit={(e) => {
               e.preventDefault();
-              void take();
+              setCreateFailure(null);
+              setAsked(true);
             }}
           >
-            <p className="mb-2 text-meta leading-relaxed text-ink-2">{t("machines-cloud.confirm_snapshot_create", { machine: machineName, instance: hostName(host.instance) })}</p>
             <div className="flex flex-wrap items-center gap-2">
               <input
                 value={name}
@@ -544,11 +561,13 @@ function SnapshotsDialog({ mid, machineName, host, onClose, onTaken }: { mid: st
                 className="h-8 min-w-0 flex-1 basis-48 rounded-control bg-inset px-2.5 text-meta text-ink shadow-hairline outline-none placeholder:text-ink-3"
                 data-testid="cloud-snapshot-name"
               />
-              <Button tone="primary" type="submit" busy={busy} testId="cloud-snapshot-take">{t("machines-cloud.action_snapshot_create")}</Button>
+              <Button tone="primary" type="submit" disabled={busy} testId="cloud-snapshot-take">{t("machines-cloud.action_snapshot_create")}</Button>
             </div>
-            <FailureLine failure={createFailure} className="mt-2" />
             {taken && <p role="status" className="mt-2 text-label text-green">{taken}</p>}
           </form>
+        )}
+        {create && asked && (
+          <ActionConfirm action={create} machine={machineName} instance={host.instance} busy={busy} failure={createFailure} onCancel={() => setAsked(false)} onConfirm={() => void take()} />
         )}
       </div>
     </Dialog>

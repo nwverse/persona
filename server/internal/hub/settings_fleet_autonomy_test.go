@@ -239,12 +239,12 @@ func TestFleetAutonomyRefusesAMalformedBody(t *testing.T) {
 // reads, and persona_settings answers "no setting" for it — so no tool, from any conversation, can switch it.
 func TestFleetAutonomyIsNoPersonaSetting(t *testing.T) {
 	h := newTestHub(t)
-	for _, s := range h.selfSettings() {
-		if s.key == fleetAutonomySwitch {
+	for _, s := range h.selfSettings().Catalog() {
+		if s.Key == fleetAutonomySwitch {
 			t.Fatalf("%s is in the persona_settings catalog", fleetAutonomySwitch)
 		}
 	}
-	if _, err := h.toolPersonaSettings(t.Context(), "manager", &Machine{cfg: MachineConfig{ID: "box"}}, "chat-1",
+	if _, err := h.selfSettings().Run(t.Context(), "manager", "box", "chat-1",
 		json.RawMessage(`{"action":"set","key":"`+fleetAutonomySwitch+`","value":true}`), nil); err == nil {
 		t.Fatal("persona_settings took the switch")
 	}

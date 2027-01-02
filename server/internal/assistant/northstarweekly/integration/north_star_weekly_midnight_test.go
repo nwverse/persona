@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Every timestamp contributes once to every weekly row. Private marker strings belong
@@ -22,7 +23,7 @@ func seedWeeklyRows(t *testing.T, database *db.DB, instants []time.Time) {
 	const path = "/synthetic/private/path"
 	older := instants[0].AddDate(0, 0, -60)
 	mustDo(t, database.PutSetting(ctx, agentArchivesKey, map[string]agentArchive{
-		"weekly-private-archive": {Archived: true, Session: proto.Session{UpdatedAt: older}},
+		"weekly-private-archive": {Archived: true, Session: archiveread.StoredSession{UpdatedAt: older}},
 	}))
 	var dispatches []dispatchTask
 	for i, at := range instants {
@@ -35,7 +36,7 @@ func seedWeeklyRows(t *testing.T, database *db.DB, instants []time.Time) {
 		mustDo(t, database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: prefix + "plan", Conversation: "main-chat",
 			Tasks: tasks, State: "started", CreatedAt: at, UpdatedAt: at}))
 		run := prefix + "run"
-		review, err := json.Marshal(AutoReview{ID: run, State: "clean", StartedAt: at, EndedAt: &at})
+		review, err := json.Marshal(todobook.AutoReview{ID: run, State: "clean", StartedAt: at, EndedAt: &at})
 		mustDo(t, err)
 		mustDo(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: todo, DoneWhen: []string{}, AutoReview: review}))
 		mustDo(t, database.LinkTodoReviewer(ctx, todo, prefix+"machine", prefix+"reviewer", prefix+"title", path, "", run, at))

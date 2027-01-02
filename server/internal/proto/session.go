@@ -472,7 +472,7 @@ type Session struct {
 	SuggestionRisky bool `json:"suggestion_risky,omitempty"`
 	// BypassPending: Allow All was picked for this Claude Code while it cannot reach it with shift+tab (BypassAvailable
 	// false), so the node restarts it in that mode once its turn is over: it quits the agent and resumes the same
-	// conversation in the same terminal with --permission-mode bypassPermissions (node/mode_restart.go, #6476). Until
+	// conversation in the same terminal with --permission-mode bypassPermissions (node/sessionexec/switchflow/restart.go, #6476). Until
 	// then PermissionMode is the mode it still runs in. Kept here, in the flags' padding, as SuggestionRisky is.
 	BypassPending bool `json:"bypass_pending,omitempty"`
 	// TurnError: the agent's latest turn ended in a model API error (the connection lost mid-response, overloaded,
@@ -583,6 +583,7 @@ func SilentTurnKind(kind string) bool { return kind == TurnErrorNoOutput || kind
 const (
 	TurnErrorNotLoggedIn              = "not_logged_in"              // Claude Code on that machine is not signed in
 	TurnErrorAuthFailed               = "auth_failed"                // the key or token was refused or has expired
+	TurnErrorAccountRestricted        = "account_restricted"         // the provider explicitly suspended or disabled the account
 	TurnErrorModelRoute               = "model_route"                // the model name is not one the service or gateway knows
 	TurnErrorRateLimited              = "rate_limited"               // too many requests, or a usage limit
 	TurnErrorModelFallbackUnavailable = "model_fallback_unavailable" // a refusal selected a model the service cannot use
@@ -932,12 +933,15 @@ func (s *Session) SetUpdatesPaused(paused bool, count int) {
 	s.SessionPending = &pending
 }
 
+// QueuedModelError holds the reason a queued model change was dropped on the wire.
+type QueuedModelError string
+
 // QueuedModel is an in-place model change waiting for the Agent to rest. Error marks a dropped change.
 type QueuedModel struct {
-	Model  string    `json:"model"`
-	Effort string    `json:"effort,omitempty"`
-	At     time.Time `json:"at"`
-	Error  string    `json:"error,omitempty"`
+	Model  string           `json:"model"`
+	Effort string           `json:"effort,omitempty"`
+	At     time.Time        `json:"at"`
+	Error  QueuedModelError `json:"error,omitempty"`
 }
 
 // PendingSwitch records the launcher the Agent moves to, the model and effort to run it with ("":
@@ -954,7 +958,7 @@ type PendingSwitch struct {
 	At       time.Time `json:"at"`
 }
 
-// Codes a launcher switch of a running Agent refuses with (node/launcher_switch.go, #5035): 409, nothing typed, the
+// Codes a launcher switch of a running Agent refuses with (node/sessionexec/switchflow/launcher.go, #5035): 409, nothing typed, the
 // text in the request's language (apierr.Call, rpc-errors.<code>); the node's own words, with the names, are the
 // body's detail. switch_stale comes only from POST …/modes; the not-stopped and failed ones only from the user's
 // message that carries a switch out; the rest from both, a message's when something changed since the pick. A message

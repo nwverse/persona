@@ -7,7 +7,7 @@ import {
 } from "../../lib/extension-chart-v17";
 import { barPath, dotsFit, glide, readoutOrder, tipTransform, tipWidth } from "../../lib/extension-chart-shape";
 import {
-  chartLabels, chartToneColor, compactNumber, edgeLabels, labelWidth, linear, pointText, seriesColors, thinLabels,
+  chartLabels, chartToneColor, compactNumber, edgeLabels, formatAxisTicks, labelWidth, linear, pointText, seriesColors, thinLabels,
 } from "../../lib/extension-ui-presentation";
 import type { UIItem } from "../../lib/extension-ui";
 import { t } from "../../i18n";
@@ -15,6 +15,10 @@ import { ChartFrame, ChartSeriesTable, LABEL_H, plotHeight } from "./ChartFrame"
 import { useTween } from "../../ui/motion";
 import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
+import { useTextScale } from "../../ui/text-scale-factor";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 const FONT = 10.5;
 const TOP = 6;
@@ -53,6 +57,8 @@ function summaryOf(item: UIItem, n: number): string {
 }
 
 export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: boolean }) {
+  // FONT as drawn at the page's text size (useTextScale), for measuring labels to fit: axis room, thinning, notes.
+  const font = FONT * useTextScale();
   const series = useMemo(() => item.series ?? [], [item.series]);
   const kind = item.kind === "line" || item.kind === "area" ? item.kind : "bar";
   const stacked = !!item.stacked && series.length > 1;
@@ -75,11 +81,13 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
   const leftContent = hasAxisContent(item, "left");
   const leftAxis = useMemo(() => axisModel(item, "left", compact ? 2 : 4), [item, compact]);
   const rightAxis = useMemo(() => axisModel(item, "right", compact ? 2 : 4), [item, compact]);
+  const leftTickLabels = useMemo(() => formatAxisTicks(leftAxis.ticks), [leftAxis.ticks]);
+  const rightTickLabels = useMemo(() => formatAxisTicks(rightAxis.ticks), [rightAxis.ticks]);
   const full = plotHeight(compact);
   const H = full;
-  const axisWidth = (ticks: number[]) => compact ? 0 : Math.max(28, ...ticks.map((v) => labelWidth(compactNumber(v), FONT) + 8));
-  const leftW = right && leftContent ? axisWidth(leftAxis.ticks) : 0;
-  const rightW = axisWidth((right ? rightAxis : leftAxis).ticks);
+  const axisWidth = (tickTexts: readonly string[]) => compact ? 0 : Math.max(28, ...tickTexts.map((text) => labelWidth(text, font) + 8));
+  const leftW = right && leftContent ? axisWidth(leftTickLabels) : 0;
+  const rightW = axisWidth(right ? rightTickLabels : leftTickLabels);
   const plotX = leftW;
   const plotW = Math.max(0, width - leftW - rightW);
   const plotRight = plotX + plotW;
@@ -97,7 +105,7 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
   const band = n ? plotW / n : 0;
   const pad = compact ? 4 : 6;
   const xs = useMemo(() => labels.map((_, i) => plotX + (banded ? band * (i + 0.5) : n === 1 ? plotW / 2 : pad + (i * (plotW - 2 * pad)) / (n - 1))), [labels, plotX, banded, band, n, plotW, pad]);
-  const shown = useMemo(() => plotW > 0 ? (compact ? edgeLabels(labels, plotW, FONT) : thinLabels(labels, xs.map((x) => x - plotX), plotW, FONT)) : [], [compact, labels, xs, plotX, plotW]);
+  const shown = useMemo(() => plotW > 0 ? (compact ? edgeLabels(labels, plotW, font) : thinLabels(labels, xs.map((x) => x - plotX), plotW, font)) : [], [compact, labels, xs, plotX, plotW, font]);
   const bars = useMemo(() => layoutBars(item, marks), [item, marks]);
   const m = bars.length;
   const barW = m ? Math.max(1, Math.min(compact ? 16 : 24, (band * (compact ? 0.66 : 0.62) - 2 * (m - 1)) / m)) : 0;
@@ -187,14 +195,14 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
       if (!band.label) return [];
       const side = band.axis ?? "left";
       const y = scaleFor(side);
-      const text = annotationText(band.label, labelRoom, FONT);
+      const text = annotationText(band.label, labelRoom, font);
       return text ? [{ id: `band-${i}`, kind: "band" as const, axis: side, y: Math.min(y(band.from), y(band.to)) + 12, text, title: band.label }] : [];
     }),
     ...referenceLines.flatMap((line, i) => {
       if (!line.label) return [];
       const side = line.axis ?? "left";
       const yy = scaleFor(side)(line.value);
-      const text = annotationText(line.label, labelRoom, FONT);
+      const text = annotationText(line.label, labelRoom, font);
       return text ? [{ id: `line-${i}`, kind: "line" as const, axis: side, y: yy < TOP + 14 ? yy + 12 : yy - 5, text, title: line.label }] : [];
     }),
   ];
@@ -214,15 +222,16 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
                 return <rect key={i} data-reference-band data-axis={side} x={plotX} y={top} width={plotW} height={height} fill={chartToneColor(band.tone)} fillOpacity={0.07} pointerEvents="none" />;
               })}
             </g>
-            {!compact && gridAxis.ticks.map((v) => (
+            {!compact && gridAxis.ticks.map((v, i) => (
               <g key={`grid-${v}`} data-left-axis={right && leftContent ? "" : undefined}>
                 <line x1={plotX} x2={plotRight} y1={gridY(v)} y2={gridY(v)} stroke={v === 0 ? "var(--line-strong)" : "var(--line)"} strokeWidth={1} shapeRendering="crispEdges" />
-                {right && leftContent && <text x={plotX - 6} y={gridY(v)} dy="0.35em" textAnchor="end" fontSize={FONT} fill="var(--ink-3)" className="tabular-nums">{compactNumber(v)}</text>}
+                {right && leftContent && <text x={plotX - 6} y={gridY(v)} dy="0.35em" textAnchor="end" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{leftTickLabels[i]}</text>}
               </g>
             ))}
-            {!compact && (right ? rightAxis : leftAxis).ticks.map((v) => {
+            {!compact && (right ? rightAxis : leftAxis).ticks.map((v, i) => {
               const y = right ? yRight : yLeft;
-              return <text key={`right-${v}`} data-right-axis x={plotRight + 6} y={y(v)} dy="0.35em" fontSize={FONT} fill="var(--ink-3)" className="tabular-nums">{compactNumber(v)}</text>;
+              const text = (right ? rightTickLabels : leftTickLabels)[i];
+              return <text key={`right-${v}`} data-right-axis x={plotRight + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">{text}</text>;
             })}
             {compact && ([...(leftContent ? ["left"] : []), ...(right ? ["right"] : [])] as ChartAxis[]).map((side) => {
               const axis = side === "right" ? rightAxis : leftAxis;
@@ -283,7 +292,7 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
                 if (!label.visible) return null;
                 const x = label.axis === "right" ? plotRight - 4 : plotX + 4;
                 const anchor = label.axis === "right" ? "end" : "start";
-                return <text key={label.id} data-reference-label={label.kind} data-reference-id={label.id} x={x} y={label.placedY} textAnchor={anchor} fontSize={FONT} fill="var(--ink-3)" stroke="var(--surface)" strokeWidth={3} strokeLinejoin="round" paintOrder="stroke" pointerEvents="none"><title>{label.title}</title>{label.text}</text>;
+                return <text key={label.id} data-reference-label={label.kind} data-reference-id={label.id} x={x} y={label.placedY} textAnchor={anchor} style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" stroke="var(--surface)" strokeWidth={3} strokeLinejoin="round" paintOrder="stroke" pointerEvents="none"><title>{label.title}</title>{label.text}</text>;
               })}
             </g>
 
@@ -318,13 +327,13 @@ export function ExtensionChartV17({ item, compact }: { item: UIItem; compact?: b
             </g>}
 
             {shown.map((i) => {
-              const text = annotationText(labels[i], plotW - 12, FONT);
-              const w = labelWidth(text, FONT);
+              const text = annotationText(labels[i], plotW - 12, font);
+              const w = labelWidth(text, font);
               const local = xs[i] - plotX;
               const anchor = local - w / 2 < 0 ? "start" : local + w / 2 > plotW ? "end" : "middle";
               const tx = anchor === "start" ? plotX : anchor === "end" ? plotRight : xs[i];
               const dim = hover !== null && hover !== i;
-              return <text key={i} x={tx} y={full + 13} textAnchor={anchor} fontSize={FONT} fill="var(--ink-3)" opacity={dim ? 0.55 : 1} className="tabular-nums">{text}</text>;
+              return <text key={i} x={tx} y={full + 13} textAnchor={anchor} style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" opacity={dim ? 0.55 : 1} className="tabular-nums">{text}</text>;
             })}
             <rect ref={hitRef} data-chart-hit x={plotX} y={0} width={plotW} height={totalH} fill="transparent" onPointerMove={move} onPointerDown={down} onPointerLeave={leave} onPointerCancel={cancel} style={{ touchAction: "pan-y" }} />
           </svg>

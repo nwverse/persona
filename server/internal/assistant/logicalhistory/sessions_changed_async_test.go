@@ -15,7 +15,7 @@ import (
 )
 
 type sessionsProjectionPort struct {
-	nodeDeltaWritePort
+	nodeDeltaServices
 
 	mu        sync.Mutex
 	calls     []string
@@ -77,7 +77,7 @@ func sessionsProjectionComponent(t *testing.T, wp *sessionsProjectionPort) *Comp
 		"server": {{MachineID: "server", SessionID: "main", Assistant: true, Status: proto.StatusIdle}},
 	}}
 	wp.devs = devs
-	return New(fakeHost{base}, wp)
+	return New(fakeHost{base}, WithDeviceServices(wp), WithHistoryFeedServices(wp))
 }
 
 // TestSessionsChangedProjectionLeavesTheEventCaller proves a node's sessions.changed returns as soon as the list is

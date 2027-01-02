@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -79,7 +81,7 @@ func TestPlanningLeadOwnsStartupRemediesRetryAndCancellation(t *testing.T) {
 	if _, err := runJSON(t, s, "lead1", "task_review", map[string]any{"todo_id": task.ID, "verdict": "cancelled", "note": "Stop this task"}); err != nil {
 		t.Fatalf("lead could not cancel its planned task: %v", err)
 	}
-	if got := todoNow(s, task.ID); got.DoneAt == nil || got.Supervision.State != reviewCancelled || got.Supervision.Supervisor != "lead1" {
+	if got := todoNow(s, task.ID); got.DoneAt == nil || got.Supervision.State != todobook.ReviewCancelled || got.Supervision.Supervisor != "lead1" {
 		t.Fatalf("cancelled task lost ownership: %+v", got)
 	}
 }
@@ -134,7 +136,7 @@ func TestPlanningLeadOnlyEscalatesOwnerDecisionToMain(t *testing.T) {
 	if n := f.noticesTo("conv1")[0]; !strings.Contains(n, "signal=escalated") || strings.Contains(n, "signal=review") {
 		t.Fatalf("main received worker instructions: %s", n)
 	}
-	if got := todoNow(s, task.ID).Supervision; got.State != reviewNeedsUser || got.Supervisor != "lead1" {
+	if got := todoNow(s, task.ID).Supervision; got.State != todobook.ReviewNeedsUser || got.Supervisor != "lead1" {
 		t.Fatalf("escalation took ownership: %+v", got)
 	}
 	settleService(t, s)
@@ -143,7 +145,7 @@ func TestPlanningLeadOnlyEscalatesOwnerDecisionToMain(t *testing.T) {
 func TestPlanningMainRetainsItsOwnTask(t *testing.T) {
 	s, f, task := newConversationPlanServiceOn(t, todoTestDB(t), "conv1", 999999)
 	failSupervisionIf(t, task.Supervision.Supervisor != "conv1", "main's plan changed owner: %+v", task)
-	s.signal(superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportQuestion, Key: "main-question", Detail: "A main-owned question", At: time.Now()})
+	s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "main-question", Detail: "A main-owned question", At: time.Now()})
 	waitFor(t, "main's question", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	failSupervisionIf(t, len(f.noticesTo("lead1")) != 0, "a main-owned task leaked to a direction")
 	settleService(t, s)
@@ -189,8 +191,8 @@ func TestAssignedLeadLosingRuntimePolicyKeepsSignalsAwayFromMain(t *testing.T) {
 	requireSupervisionOK(t, err)
 	// Represents a lead whose runtime capabilities changed after an accepted assignment.
 	requireSupervisionOK(t, s.superviseTodo(t.Context(), task.ID, "lead1", nil, 0, "plan"))
-	for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, sigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted, sigAsk} {
-		g := superviseSignal{Todo: task.ID, Kind: kind, To: "lead1"}
+	for _, kind := range []string{supervisequeue.SigEstimateDue, supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigUndecidable, supervisequeue.SigAllStopped, supervisequeue.SigOrphaned, supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigAsk} {
+		g := supervisequeue.Signal{Todo: task.ID, Kind: kind, To: "lead1"}
 		if got := s.digestTarget(t.Context(), cfg, g); got != "" {
 			t.Errorf("%s incompatible runtime target: %s", kind, got)
 		}

@@ -5,6 +5,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"github.com/tailscale/go-winio"
 	"io"
 	"log"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -39,8 +39,8 @@ func TestRuntimePipeServesRuntimes(t *testing.T) {
 	if p, _ := rt.helloR["protocol"].(float64); int(p) != RuntimeProtocol {
 		t.Fatalf("hello over the pipe answered %v", rt.helloR)
 	}
-	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.reg.ready()) == 1 })
-	if s := rh.reg.launchers(); len(s) != 1 || s[0].Name != "dsh" {
+	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.reg.Ready()) == 1 })
+	if s := rh.reg.Launchers(); len(s) != 1 || s[0].Name != "dsh" {
 		t.Fatalf("launchers %+v", s)
 	}
 }
@@ -158,19 +158,15 @@ func TestRuntimePipeHandoverRejectsInvalidPipeNames(t *testing.T) {
 }
 
 func TestRuntimeHostWaitClosedReturnsOnTimeout(t *testing.T) {
-	origTimeout := runtimePipeCloseTimeout
-	runtimePipeCloseTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { runtimePipeCloseTimeout = origTimeout })
-
 	var buf bytes.Buffer
-	rh := &RuntimeHost{logger: log.New(&buf, "", 0)}
+	rh := &RuntimeHost{logger: log.New(&buf, "", 0), closeWait: 50 * time.Millisecond}
 	rh.bgWG.Add(1)
 	t.Cleanup(func() { rh.bgWG.Done() })
 
 	started := time.Now()
 	rh.WaitClosed()
 	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("WaitClosed blocked for %s, want bounded return around %s", elapsed, runtimePipeCloseTimeout)
+		t.Fatalf("WaitClosed blocked for %s, want bounded return around %s", elapsed, rh.closeWait)
 	}
 	if !strings.Contains(buf.String(), "timed out") {
 		t.Fatalf("WaitClosed timeout log = %q, want timeout warning", buf.String())

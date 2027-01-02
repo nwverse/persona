@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -13,12 +12,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-func transferPlannedTask(t *testing.T, s *Service, f *fakeHub, task Todo, destination string) {
+func transferPlannedTask(t *testing.T, s *Service, f *fakeHub, task todobook.Todo, destination string) {
 	t.Helper()
 	a := task.Agents[0]
 	f.setSessions(a.MachineID, proto.Session{SessionID: a.SessionID, MachineID: a.MachineID, Status: proto.StatusWorking})
@@ -35,21 +36,21 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 	transferPlannedTask(t, s, f, task, "conv1")
 	transferPlannedTask(t, s, f, task, "lead1")
 	transferPlannedTask(t, s, f, task, "lead1") // same assignment also persists its provenance
-	kinds := append(slices.Clone(backgroundSignals), sigEstimateDue, sigStarted, sigFailed, sigTodoReady, sigParentCloseout, sigHandoffResult, sigLeaderStuck)
+	kinds := append(slices.Clone(backgroundSignals), supervisequeue.SigEstimateDue, supervisequeue.SigStarted, supervisequeue.SigFailed, supervisequeue.SigTodoReady, supervisequeue.SigParentCloseout, supervisequeue.SigHandoffResult, supervisequeue.SigLeaderStuck)
 	// Like escalated, stuck_escalated goes to the main conversation.
 	kinds = slices.DeleteFunc(kinds, func(kind string) bool {
-		return kind == sigAsk || kind == sigStuckEscalated
+		return kind == supervisequeue.SigAsk || kind == supervisequeue.SigStuckEscalated
 	})
 	check := func(s *Service) {
 		t.Helper()
-		for _, state := range []string{"", reviewNeedsUser, reviewPending} {
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
+		for _, state := range []string{"", todobook.ReviewNeedsUser, todobook.ReviewPending} {
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool { v.State = state; return true })))
 			for _, kind := range kinds {
 				for _, pinned := range []string{"", "conv1"} {
-					g := superviseSignal{Todo: task.ID, Kind: kind, To: pinned}
+					g := supervisequeue.Signal{Todo: task.ID, Kind: kind, To: pinned}
 					cfg := s.settings(t.Context())
 					want := "lead1"
-					if kind == sigLeaderStuck {
+					if kind == supervisequeue.SigLeaderStuck {
 						want = cfg.Main
 					}
 					if got := s.digestTarget(t.Context(), cfg, g); got != want {
@@ -64,8 +65,8 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 				}
 			}
 		}
-		for _, kind := range []string{sigEscalated, sigStuckEscalated} {
-			if got := s.digestTo(t.Context(), s.settings(t.Context()), superviseSignal{Todo: task.ID, Kind: kind}); got != "conv1" {
+		for _, kind := range []string{supervisequeue.SigEscalated, supervisequeue.SigStuckEscalated} {
+			if got := s.digestTo(t.Context(), s.settings(t.Context()), supervisequeue.Signal{Todo: task.ID, Kind: kind}); got != "conv1" {
 				t.Errorf("explicit escalation %s went to %s", kind, got)
 			}
 		}
@@ -87,7 +88,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 			e := newRouteEnv(t, database, true)
 			s := e.s
 			// Start with a main-owned task; hold its digest while main is busy.
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 			e.supervisorState(proto.StatusWorking, proto.StatusWorking)
 			card := func(id string) proto.Interaction {
 				ix := askQuestion(id, "worker-1")
@@ -106,13 +107,13 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 				e.waitPendingID(ix.ID)
 			}
 			raise(card("before"))
-			waitFor(t, "main's queued card", func() bool { return s.queuedFor("conv1") == 1 })
+			waitFor(t, "main's queued card", func() bool { return s.relays.QueueCount("conv1") == 1 })
 			transferPlannedTask(t, s, e.f, todoNow(s, e.todo.ID), "lead1")
 			transferPlannedTask(t, s, e.f, todoNow(s, e.todo.ID), "lead1")
 			if _, ok := s.fleet.cards.AnswersFrom("before", "lead1", false); !ok {
 				t.Fatal("card pending before transfer kept its old route")
 			}
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 			raise(card("after"))
 			waitFor(t, "new card's route", func() bool { _, ok := s.fleet.cards.AnswersFrom("after", "lead1", false); return ok })
 			// Let any gather finish while both supervisors are still busy, then restart with the durable queue.
@@ -133,7 +134,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 				idle := proto.Session{SessionID: id, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 				e.f.setSessions("server", idle, proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 				s2.drainRelays("server", []proto.Session{idle})
-				waitFor(t, "drain "+id, func() bool { s2.relays.mu.Lock(); defer s2.relays.mu.Unlock(); return !s2.relays.sending.Sending(id) })
+				waitFor(t, "drain "+id, func() bool { return !drainingNow(s2, id) })
 			}
 			drain("conv1")
 			drain("lead1")
@@ -198,21 +199,21 @@ func TestAgentTransferMovesDeliveredPendingCardsOnceAndKeepsOwnerEscalation(t *t
 
 func TestAgentTransferDoesNotWaitForBusyFormerSupervisor(t *testing.T) {
 	e := newRouteEnv(t, todoTestDB(t), true)
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 	e.supervisorState(proto.StatusWorking, proto.StatusIdle)
 	e.raise(askQuestion("queued", "worker-1"))
-	waitFor(t, "old supervisor queue", func() bool { return e.s.queuedFor("conv1") == 1 })
+	waitFor(t, "old supervisor queue", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
 	transferPlannedTask(t, e.s, e.f, todoNow(e.s, e.todo.ID), "lead1")
 	e.noticeWith("lead1", "interaction_id=queued")
 	e.settle()
-	failSupervisionIf(t, e.s.queuedFor("conv1") != 0 || len(e.f.noticesTo("conv1")) != 0, "old supervisor retained transferred queue")
+	failSupervisionIf(t, e.s.relays.QueueCount("conv1") != 0 || len(e.f.noticesTo("conv1")) != 0, "old supervisor retained transferred queue")
 }
 
 func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Transferred task", "Unchanged task")
 	f.known["lead1"] = true
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = "lead1", "explicit"
 		return true
 	}); err != nil {
@@ -235,17 +236,9 @@ func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T)
 	failSupervisionIf(t, len(f.noticesTo("lead1")) != 1, "queued signals were delivered more than once")
 }
 
-// Persisted provenance has a stable JSON name and is carried by the database row, not a process-local flag.
-func TestAgentTransferAssignmentRowRoundTrip(t *testing.T) {
-	v := &Supervision{Supervisor: "lead1", SupervisorSource: "explicit", UpdatedAt: time.Now()}
-	back := supervisionFromRow(v.row("task"))
-	raw, err := json.Marshal(back)
-	failSupervisionIf(t, err != nil || back.SupervisorSource != "explicit" || !strings.Contains(string(raw), `"supervisor_source":"explicit"`), "assignment lost: %s %v", raw, err)
-}
-
 func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 	for _, mode := range []string{"planned_by_lead", "transferred_from_main"} {
-		for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, sigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted} {
+		for _, kind := range []string{supervisequeue.SigEstimateDue, supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigUndecidable, supervisequeue.SigAllStopped, supervisequeue.SigOrphaned, supervisequeue.SigFailed, supervisequeue.SigStarted} {
 			t.Run(mode+"/"+kind, func(t *testing.T) {
 				database := todoTestDB(t)
 				caller := "lead1"
@@ -257,17 +250,17 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 				if mode == "transferred_from_main" {
 					transferPlannedTask(t, s, f, task, "lead1")
 				}
-				g := superviseSignal{Todo: task.ID, Kind: kind, Key: "transferred-" + kind, Detail: "Evidence for the transferred supervisor"}
-				state := reviewNeedsUser
+				g := supervisequeue.Signal{Todo: task.ID, Kind: kind, Key: "transferred-" + kind, Detail: "Evidence for the transferred supervisor"}
+				state := todobook.ReviewNeedsUser
 				switch kind {
-				case sigEstimateDue:
+				case supervisequeue.SigEstimateDue:
 					state = ""
 					brief, ok := s.tbriefs.OfTodo(s, task.ID)
 					failSupervisionIf(t, !ok, "plan has no estimate brief")
 					g.Key, g.Minutes = estimateDueKey(brief), brief.ExpectNow
-				case sigReport:
-					g.Report = upReportQuestion
-				case sigAllStopped:
+				case supervisequeue.SigReport:
+					g.Report = supervisequeue.UpReportQuestion
+				case supervisequeue.SigAllStopped:
 					now := time.Now()
 					_, agents := stoppedFixture(now.Add(-time.Minute))
 					agents = agents[:1]
@@ -276,15 +269,15 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 					var ok bool
 					g, ok = allStoppedSignal(todoNow(s, task.ID), nil, agents, now)
 					failSupervisionIf(t, !ok, "planned task did not produce all_stopped")
-				case sigIdle:
+				case supervisequeue.SigIdle:
 					state = ""
-				case sigOrphaned:
+				case supervisequeue.SigOrphaned:
 					state = ""
 					orphantest.Look(&s.orphans).SetObservation(task.ID, orphanOffline, time.Time{}, time.Time{}, g.Key)
-				case sigReview:
-					state = reviewPending
+				case supervisequeue.SigReview:
+					state = todobook.ReviewPending
 				}
-				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
+				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool { v.State = state; return true })))
 				f.mu.Lock()
 				f.sends = nil
 				f.mu.Unlock()
@@ -298,7 +291,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 				shortSupervise(t, again)
 				noDirectionsTimers(again)
 				requireSupervisionOK(t, again.ensureTodosLoaded(t.Context()))
-				if kind == sigOrphaned {
+				if kind == supervisequeue.SigOrphaned {
 					orphantest.Look(&again.orphans).SetObservation(task.ID, orphanOffline, time.Time{}, time.Time{}, g.Key)
 				}
 				again.signal(g)
@@ -313,20 +306,17 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 
 func TestAgentTransferInDoubtCardKeepsRelayIdentityAndMovesPendingQuestion(t *testing.T) {
 	e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) { rows[0].Status = proto.StatusWorking })
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 	e.raise(askQuestion("in-doubt", "worker-1"))
-	waitFor(t, "queued question", func() bool { return e.s.queuedFor("conv1") == 1 })
-	e.s.relays.mu.Lock()
-	original := e.s.relays.st.Queue["conv1"][0]
-	original.TriedAt = time.Now().UTC()
-	e.s.relays.st.Queue["conv1"][0] = original
-	e.s.relays.mu.Unlock()
+	waitFor(t, "queued question", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
+	editRelay(t, e.s, func(rs *savedRelay) {
+		rs.Queue["conv1"][0].TriedAt = time.Now().UTC()
+	})
+	original := queuedRelays(e.s, "conv1")[0]
 	transferPlannedTask(t, e.s, e.f, todoNow(e.s, e.todo.ID), "lead1")
 	e.noticeWith("lead1", "interaction_id=in-doubt")
 	e.settle()
-	e.s.relays.mu.Lock()
-	queue := slices.Clone(e.s.relays.st.Queue["conv1"])
-	e.s.relays.mu.Unlock()
+	queue := queuedRelays(e.s, "conv1")
 	failSupervisionIf(t, len(queue) != 1 || queue[0] != original, "transfer changed an uncertain relay's identity")
 	if _, stale, keep := e.s.recheckQueuedDigest(t.Context(), "conv1", original); !stale || keep {
 		t.Fatal("old uncertain card could be replayed after the current supervisor received it")
@@ -339,9 +329,9 @@ func TestAgentTransferQueuedReportDoesNotRepeatAfterRestart(t *testing.T) {
 	s, f, task := newConversationPlanServiceOn(t, database, "conv1", 999999)
 	settleService(t, s)
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}, proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	g := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportQuestion, Key: "queued-report", Detail: "A pending question for the task supervisor"}
+	g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "queued-report", Detail: "A pending question for the task supervisor"}
 	s.signal(g)
-	waitFor(t, "main's pending report", func() bool { return s.queuedFor("conv1") == 1 })
+	waitFor(t, "main's pending report", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	transferPlannedTask(t, s, f, task, "lead1")
 	waitFor(t, "transferred queued report", func() bool { return len(f.noticesTo("lead1")) == 1 })
 	settleService(t, s)

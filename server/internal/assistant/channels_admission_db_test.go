@@ -31,7 +31,7 @@ func TestPluginChannelRecoversCommittedAdmission(t *testing.T) {
 	before, _, _ := admissionChannelService(t, true, firstStore)
 	accepted, err := before.channels().Admit(t.Context(), "examplechat", channel.Message{
 		ID: "queued", Thread: "topic", Text: "Recover this message.", DefaultTags: []string{"recovered"}, MachineID: "worker",
-	}, "")
+	}, "", 0)
 	if err != nil || accepted == nil {
 		t.Fatalf("admission failed: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestPluginChannelReplyRecoversLatestAnchorPostgres(t *testing.T) {
 	var calls sync.WaitGroup
 	for _, message := range []string{"request-group-a", "request-group-b"} {
 		calls.Go(func() {
-			args, _ := json.Marshal(map[string]string{"text": message, "anchor": channelroute.AnchorID("examplechat", message), "ref": "final"})
+			args, _ := json.Marshal(map[string]string{"text": message, "anchor": channel.AnchorID("examplechat", message), "ref": "final"})
 			if result := after.mcpCall(t.Context(), "server", "m1", channelroute.ReplyTool, args, true); result.IsError {
 				t.Errorf("reply for %s after restart: %+v", message, result)
 			}
@@ -482,7 +482,7 @@ func channelManagerForGroups(t *testing.T, gate *grouptest.AdmissionGate, aliase
 	t.Cleanup(func() { _ = s.channels().Unbound("examplechat") })
 	admit := func(id, thread string, tags ...string) grouptest.PendingTurn {
 		t.Helper()
-		a, err := s.channels().Admit(t.Context(), "examplechat", channel.Message{ID: id, Thread: thread, Text: "Request " + id, DefaultTags: tags}, "")
+		a, err := s.channels().Admit(t.Context(), "examplechat", channel.Message{ID: id, Thread: thread, Text: "Request " + id, DefaultTags: tags}, "", 0)
 		if err != nil || a == nil {
 			t.Fatalf("admit %q: %v", id, err)
 		}

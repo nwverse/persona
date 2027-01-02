@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -77,38 +78,37 @@ func (h *supervisionPolicyHost) SupervisionRoleOf(ctx context.Context, id string
 	return h.s.supervisionRoleOf(ctx, id)
 }
 
-func (h *supervisionPolicyHost) SideEligible(ctx context.Context, _ string, id string) (bool, error) {
+func (h *supervisionPolicyHost) SideFacts(ctx context.Context, _ string, id string) (bool, bool, error) {
 	s := h.s
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return false, err
+		return false, false, err
 	}
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo.DoneAt == nil && todo.Supervision != nil && todo.Supervision.Supervisor == id {
-			s.todos.mu.RUnlock()
-			return true, nil
-		}
+	if s.book().HasOpenSupervised(id) {
+		return true, false, nil
 	}
-	s.todos.mu.RUnlock()
-	return s.hasActiveConversationNotes(ctx, id), nil
+	return false, s.hasActiveConversationNotes(ctx, id), nil
 }
 
 func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
 
-func (h *supervisionPolicyHost) DirectionMachine(ctx context.Context, cfg supervisionpolicy.Settings, id string) string {
-	return h.s.directionMachine(ctx, cfg.(Settings), id)
+func (h *supervisionPolicyHost) DirectionTarget(ctx context.Context, cfg supervisionpolicy.Settings, id string) (machine string, directOn bool) {
+	var snap Settings
+	if v, ok := cfg.(Settings); ok {
+		snap = v
+	} else {
+		snap = h.s.settings(ctx)
+	}
+	return h.s.directionMachine(ctx, snap, id), h.s.leaderDirectOn(ctx, id)
 }
 
-func (h *supervisionPolicyHost) IsBackgroundCallerOn(ctx context.Context, machine, session string) bool {
-	return h.s.isBackgroundCallerOn(ctx, machine, session)
-}
-func (h *supervisionPolicyHost) IsBackgroundSession(ctx context.Context, id string) bool {
-	return h.s.isBackgroundSession(ctx, id)
+func (h *supervisionPolicyHost) BackgroundRole(ctx context.Context, machine, id string) (session, caller bool) {
+	return h.s.isBackgroundSession(ctx, id), h.s.isBackgroundCallerOn(ctx, machine, id)
 }
 
-func (h *supervisionPolicyHost) GuestOf(ctx context.Context, machine, session string) (bool, error) {
-	_, guest, err := h.s.guestOf(ctx, machine, session)
-	return guest, err
+func (h *supervisionPolicyHost) ConversationIdentity(ctx context.Context, machine, id string) (supervisionpolicy.ConversationIdentity, error) {
+	_, guest, gerr := h.s.guestOf(ctx, machine, id)
+	o, oerr := h.s.origins().On(ctx, machine, id)
+	return supervisionpolicy.NewConversationIdentity(guest, o.Kind(), o.Ref(), o.Extension(), o.Noted(), oerr, h.s.runsScheduledTask(ctx, id)), gerr
 }
 
 func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, sid string) (supervisionpolicy.AgentCallTarget, bool, error) {
@@ -119,7 +119,7 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 	if err != nil {
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
-	t, open := h.s.openTodoOfAgent(am.ID, c.SessionID)
+	t, open := h.s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 	if !open {
 		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
 	}
@@ -127,9 +127,8 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
 	up, _ := h.s.supervisorAboveTask(ctx, t)
-	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, supervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
+	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, todobook.SupervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
 }
-func (h *supervisionPolicyHost) LeadIdle(c proto.Session, known bool) bool { return leadIdle(c, known) }
 
 func (h *supervisionPolicyHost) RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error {
 	return h.s.directions().RecordRole(ctx, machine, id, role)
@@ -139,12 +138,12 @@ func (h *supervisionPolicyHost) WorkingSupervisionRole(ctx context.Context, mach
 	return h.s.directions().WorkingRole(ctx, machine, id)
 }
 
-func (h *supervisionPolicyHost) LeaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg supervisionpolicy.Settings) (string, error) {
-	return h.s.leaderPolicy(ctx, id, policy, idle, role, cfg.(Settings))
-}
-
-func (h *supervisionPolicyHost) LeaderDirectOn(ctx context.Context, id string) bool {
-	return h.s.leaderDirectOn(ctx, id)
+func (h *supervisionPolicyHost) DirectionNotesForSend(ctx context.Context, id string, idle bool, role supervisionrole.Role) (string, supervisionrole.Role, error) {
+	block := ""
+	if h.s.isLeader(ctx, id) || h.s.hasActiveConversationNotes(ctx, id) {
+		block = prompts.RenderDirectionNotes(h.s.directionPrompt(ctx, id))
+	}
+	return h.s.directions().NotesInEffect(ctx, id, block, idle, role)
 }
 
 // NodeAnnounced asks the physical devices, not the logical ones, which do not promote nodeAnnouncer
@@ -154,25 +153,22 @@ func (h *supervisionPolicyHost) NodeAnnounced(machine, capability string) bool {
 	return ok && nodes.NodeAnnounced(machine, capability)
 }
 
-func (h *supervisionPolicyHost) ConversationOriginOf(ctx context.Context, machine, id string) (origin, ref, ext string, found bool, err error) {
-	o, err := h.s.origins().On(ctx, machine, id)
-	return o.Kind(), o.Ref(), o.Extension(), o.Noted(), err
-}
-
-func (h *supervisionPolicyHost) RunsScheduledTask(ctx context.Context, session string) bool {
-	return h.s.runsScheduledTask(ctx, session)
-}
-
-func (h *supervisionPolicyHost) TwinPlace(sessionID string, twin bool) (assistantwire.TonePlace, proto.ToneCardRef, bool, bool) {
-	return h.s.twinPlace(sessionID, twin)
-}
-
 func (h *supervisionPolicyHost) ToneRevision(ctx context.Context) assistantwire.ToneRevision {
 	return h.s.tonecards().Revision(ctx)
 }
 
-func (h *supervisionPolicyHost) ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool) {
-	return h.s.tonecards().SessionBlockCleared(ctx, v)
+func (h *supervisionPolicyHost) ResolveTone(ctx context.Context, sessionID string, twin bool, v tonecards.Session) (supervisionpolicy.ToneResolution, bool) {
+	if sessionID != "" {
+		place, first, known, busy := h.s.twinPlace(sessionID, twin)
+		if busy {
+			return supervisionpolicy.ToneResolution{}, false
+		}
+		if known {
+			v = v.Item(place).First(first)
+		}
+	}
+	block, owner, carries, ownerCleared := h.s.tonecards().SessionBlockCleared(ctx, v)
+	return supervisionpolicy.NewToneResolution(block, owner, carries, ownerCleared), true
 }
 
 // supervisionPolicy is the guided supervision policy for role: the common policy with only that role's own paragraphs.
@@ -194,8 +190,8 @@ func (v Settings) supervisionParts(role supervisionrole.Role) prompts.Supervisio
 		Leader:           role.IsLeader(),
 		Background:       role.IsBackground(),
 		StartRemedies:    !role.IsBackground(),
-		ModelLed:         v.modelLedOn(),
-		Autonomous:       v.autonomousOn(),
+		ModelLed:         v.Permissions.Autonomous(),
+		Autonomous:       v.Permissions.Autonomous(),
 		TasksKernel:      true,
 		OwnerWaits:       set(v.DirectionDecisionsWait),
 		LeaderAcceptance: v.SupervisionPrompts.LeaderAcceptance(),

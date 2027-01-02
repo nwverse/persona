@@ -13,6 +13,8 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
     case find = "core/conversation.find"
     case contextDetails = "core/conversation.context-details"
     case runHistory = "core/conversation.run-history"
+    /// The chats of the bot whose chat this is, on a server that lists them (#50237).
+    case botChats = "core/conversation.bot-chats"
 
     public static let region = UIPlacementRegion(
         id: UIPlacementRegionID("core/conversation.header"),
@@ -23,6 +25,8 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
 
     public func shows(in projection: UIPlacementProjection?) -> Bool {
         if self == .runHistory { return projection?.visibility(of: id) == .more }
+        // Opt-in: a layout that does not name it, an older server's too, does not show it.
+        if self == .botChats { return (projection?.visibility(of: id) ?? .hidden) != .hidden }
         return projection?.visibility(of: id) != .hidden
     }
 
@@ -41,7 +45,7 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
         case .iPad:
             self == .overview || self == .files || self == .share
                 || self == .knowledge || self == .rename || self == .terminal
-                || self == .find || self == .contextDetails
+                || self == .find || self == .contextDetails || self == .botChats
         case .mac: self == .terminal
         }
     }
@@ -72,7 +76,7 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
         case .overview, .newChat: return .pinned
         case .terminal: return scope == .mac ? .pinned : .more
         case .files, .share, .knowledge, .rename: return .more
-        case .find, .contextDetails, .runHistory: return .hidden
+        case .find, .contextDetails, .runHistory, .botChats: return .hidden
         }
     }
 }

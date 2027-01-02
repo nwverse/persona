@@ -8,18 +8,15 @@ import (
 	"testing"
 )
 
-// The routed queue-edit table moved to
-// agentexec/codex/codexdesktop/queue_edit_whitebox_test.go under the same
-// TestCodexQueueEditUnderAppServerRoute name (#33387, W10-1a3). This node-only
-// case keeps the session route gate: an external Codex without an explicit
-// app-server route is refused before the Driver is reached.
+// Which entry an edit takes off is codexqueue's (act_test.go). An external Codex without an explicit app-server route is
+// refused before its queue is read.
 func TestCodexQueueEditExternalWithoutRouteRefused(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	f.mu.Lock()
-	f.response = func(method string, p map[string]any) (any, bool) {
+	id := n.codexPool.Register(home, remoteRaw, "")
+	f.Mu.Lock()
+	f.Response = func(method string, p map[string]any) (any, bool) {
 		switch method {
 		case "thread/queue/list":
 			return map[string]any{"data": []any{queuedEntryFixture("q1", "one")}}, true
@@ -28,7 +25,7 @@ func TestCodexQueueEditExternalWithoutRouteRefused(t *testing.T) {
 		}
 		return nil, false
 	}
-	f.mu.Unlock()
+	f.Mu.Unlock()
 	body, err := json.Marshal(map[string]any{"session_id": id, "keep": []int{1}, "expected_queue": []string{"one", "two"}})
 	if err != nil {
 		t.Fatal(err)
@@ -37,8 +34,8 @@ func TestCodexQueueEditExternalWithoutRouteRefused(t *testing.T) {
 	if refusalCode(err) != "codex_read_only" {
 		t.Fatalf("want codex_read_only without an app-server route, got %v", err)
 	}
-	if f.count("thread/queue/delete") != 0 || f.count("turn/steer") != 0 {
+	if f.Count("thread/queue/delete") != 0 || f.Count("turn/steer") != 0 {
 		t.Fatalf("unrouted edit reached the wire: delete=%d steer=%d",
-			f.count("thread/queue/delete"), f.count("turn/steer"))
+			f.Count("thread/queue/delete"), f.Count("turn/steer"))
 	}
 }

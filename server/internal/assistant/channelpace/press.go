@@ -61,6 +61,12 @@ func Press(ctx context.Context, p PressPort, in assistantwire.ChannelPress) wire
 	if j := slices.IndexFunc(p.Asks(), func(a *channel.Ask) bool { return a.Channel == in.Channel && names(a.ID, a.CreatedAt) }); j >= 0 {
 		a = p.Asks()[j]
 	}
+	// A current process can still deliver a click from an earlier card. Never
+	// reconstruct an authority-bearing button from the question alone.
+	if in.OwnerGeneration != 0 && p.OwnerGeneration() != 0 && (a == nil || a.MessageID == "" || a.MessageID != string(in.MessageID) || a.OwnerGeneration != in.OwnerGeneration) {
+		p.Unlock()
+		return over
+	}
 	step := 0
 	if a != nil {
 		step = a.Step
@@ -101,19 +107,18 @@ func Press(ctx context.Context, p PressPort, in assistantwire.ChannelPress) wire
 			p.Unlock()
 			return over
 		}
-		if healedNeg {
-			a.Step = 0
-		} else if healedFinal {
-			RewindLastAnswer(a)
-		}
-		if a.Answers == nil {
-			a.Answers = map[string]string{}
-		}
-		maps.Copy(a.Answers, answer.Answers)
+		answers := map[string]string{}
+		maps.Copy(answers, a.Answers)
+		maps.Copy(answers, answer.Answers)
 		if step+1 < len(ix.Questions) {
-			a.Step, a.At = step+1, p.Now()
+			undo := takeBack(a)
+			a.Answers, a.Step, a.At = answers, step+1, p.Now()
 			next := prepareNextAskLocked(l, a)
-			_ = p.SaveStateLocked(ctx)
+			if err := p.SaveStateLocked(ctx); err != nil && p.OwnerGeneration() != 0 {
+				undo()
+				p.Unlock()
+				return tryAgain
+			}
 			p.Unlock()
 			go func() {
 				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ChannelSendTimeout)
@@ -122,7 +127,7 @@ func Press(ctx context.Context, p PressPort, in assistantwire.ChannelPress) wire
 			}()
 			return say(wire.ChannelPressStatusAnswered, channel.Answered(l, answer))
 		}
-		answer.Answers = maps.Clone(a.Answers)
+		answer.Answers = answers // not a.Answers: a last choice that is refused must not be saved with the rest
 		p.Unlock()
 	}
 	done := make(chan wire.ChannelPressResult, 1)

@@ -92,14 +92,42 @@ func (a *app) loadNames(ctx context.Context) error {
 		names, etag = disk.Names, disk.ETag
 	}
 	a.catalog.set(names)
+	a.invalidate()
 	if path != "" {
-		b, _ := json.Marshal(namesOnDisk{ETag: etag, Checked: a.now(), Source: a.catalogURL, Names: names})
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, b, 0o600); err == nil {
-			_ = os.Rename(tmp, path)
+		if err := writeNamesCache(path, namesOnDisk{ETag: etag, Checked: a.now(), Source: a.catalogURL, Names: names}); err != nil {
+			return err
 		}
 	}
-	a.invalidate()
+	return nil
+}
+
+func writeNamesCache(path string, disk namesOnDisk) error {
+	b, err := json.Marshal(disk)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), namesFile+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 

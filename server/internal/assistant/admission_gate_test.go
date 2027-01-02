@@ -12,6 +12,7 @@ import (
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -81,15 +82,14 @@ func TestAdmissionExplicitDirectionCap8DeniesNinth(t *testing.T) {
 	s.admission.cached = &AdmissionSettings{Enabled: ptrBool(true), DirectionCap: &eight}
 	s.admission.at = time.Now()
 	// Eight open tasks of dir-1, each with an agent whose session is working a turn.
-	s.todos.mu.Lock()
 	for i := 0; i < 8; i++ {
 		id := "dir-task-" + string(rune('a'+i))
-		s.todos.todos[id] = &Todo{
-			ID: id, Supervision: &Supervision{Supervisor: "dir-1"},
-			Agents: []TodoAgent{{MachineID: "busy", SessionID: "s" + string(rune('a'+i))}},
-		}
+		seedTodoMap(s, map[string]*todobook.Todo{id: {
+			ID: id, Supervision: &todobook.Supervision{Supervisor: "dir-1"},
+			Agents: []todobook.TodoAgent{{MachineID: "busy", SessionID: "s" + string(rune('a'+i))}},
+		}})
+
 	}
-	s.todos.mu.Unlock()
 	admissionMarkWorking(s, "busy", "sa", "sb", "sc", "sd", "se", "sf", "sg", "sh")
 
 	_, err := s.admitTaskStart(ctx, admissionPlanTask("busy", machineFlexible))
@@ -338,10 +338,8 @@ func TestAdmissionProjectDirectionOverride(t *testing.T) {
 	// Three open tasks stay under the default cap of 8, and the project's line of 8 admits a fourth.
 	for i := 0; i < 3; i++ {
 		id := "p-task-" + string(rune('a'+i))
-		s.todos.mu.Lock()
-		s.todos.todos[id] = &Todo{ID: id, Supervision: &Supervision{Supervisor: "dir-1"},
-			Agents: []TodoAgent{{MachineID: "busy", SessionID: "s" + string(rune('a'+i))}}}
-		s.todos.mu.Unlock()
+		seedTodoMap(s, map[string]*todobook.Todo{id: &todobook.Todo{ID: id, Supervision: &todobook.Supervision{Supervisor: "dir-1"},
+			Agents: []todobook.TodoAgent{{MachineID: "busy", SessionID: "s" + string(rune('a'+i))}}}})
 	}
 	s.admission.cached = &AdmissionSettings{
 		Enabled: ptrBool(true), DirectionCapByProject: map[string]int{"persona": 8}}
@@ -466,37 +464,35 @@ func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := time.Now().Add(time.Hour)
-	put := func(t *Todo) {
-		s.todos.mu.Lock()
-		s.todos.todos[t.ID] = t
-		s.todos.mu.Unlock()
+	put := func(t *todobook.Todo) {
+		seedTodoMap(s, map[string]*todobook.Todo{t.ID: t})
 	}
 	// One genuinely working agent.
 	put(admissionDirTask("work", "dir-1", "busy", "sw", nil))
 	// A linked agent whose session is idle.
 	put(admissionDirTask("idle", "dir-1", "busy", "si", nil))
 	// A parked task.
-	put(admissionDirTask("parked", "dir-1", "busy", "sp", func(t *Todo) {
-		t.Supervision.State = reviewParked
-		t.Supervision.Reviews = []TaskReview{{Verdict: reviewParked, Until: until}}
+	put(admissionDirTask("parked", "dir-1", "busy", "sp", func(t *todobook.Todo) {
+		t.Supervision.State = todobook.ReviewParked
+		t.Supervision.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewParked, Until: until}}
 	}))
 	// A task waiting for the owner's decision.
-	put(admissionDirTask("needs-user", "dir-1", "busy", "sn", func(t *Todo) {
-		t.Supervision.State = reviewNeedsUser
+	put(admissionDirTask("needs-user", "dir-1", "busy", "sn", func(t *todobook.Todo) {
+		t.Supervision.State = todobook.ReviewNeedsUser
 	}))
 	// A task whose done judge is waiting on an owner decision.
-	put(admissionDirTask("owner-wait", "dir-1", "busy", "so", func(t *Todo) {
-		t.Supervision.Waits = &OwnerWait{At: time.Now()}
+	put(admissionDirTask("owner-wait", "dir-1", "busy", "so", func(t *todobook.Todo) {
+		t.Supervision.Waits = &todobook.OwnerWait{At: time.Now()}
 	}))
 	// A finished task held short of live (merged, not deployed).
-	put(admissionDirTask("held", "dir-1", "busy", "sh", func(t *Todo) {
+	put(admissionDirTask("held", "dir-1", "busy", "sh", func(t *todobook.Todo) {
 		t.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged}
 	}))
 	now := time.Now()
-	put(admissionDirTask("released", "dir-1", "busy", "sr", func(t *Todo) {
+	put(admissionDirTask("released", "dir-1", "busy", "sr", func(t *todobook.Todo) {
 		t.Agents[0].ReleasedAt = &now
 	}))
-	put(admissionDirTask("dismissed", "dir-1", "busy", "sd", func(t *Todo) {
+	put(admissionDirTask("dismissed", "dir-1", "busy", "sd", func(t *todobook.Todo) {
 		t.Agents[0].DismissedAt = &now
 	}))
 	// Even a working session takes no slot for a waiting task or an inactive link.
@@ -547,9 +543,9 @@ func TestAdmissionDirectionCapDefaultAllowsMoreThanEight(t *testing.T) {
 	d.samples["busy"] = admissionSample(0.8, 64*1024*1024*1024, 2*1024*1024*1024, 0)
 	ctx := context.Background()
 	cfg := s.admissionSettings(ctx)
-	lim := s.limitsFor(ctx, "busy", "dir-default", "", cfg)
-	if lim.DirectionCap != 0 {
-		t.Fatalf("the default direction line must be unlimited, got %d", lim.DirectionCap)
+	lim := s.limitsForAt(ctx, s.placementNow(), "busy", "dir-default", "", cfg)
+	if lim.DirectionCap() != 0 {
+		t.Fatalf("the default direction line must be unlimited, got %d", lim.DirectionCap())
 	}
 	var releases []func()
 	t.Cleanup(func() {
@@ -589,12 +585,11 @@ func TestAdmissionDirectionCapDeniesThird(t *testing.T) {
 			if err := s.ensureTodosLoaded(ctx); err != nil {
 				t.Fatal(err)
 			}
-			s.todos.mu.Lock()
 			for _, sid := range []string{"s1", "s2"} {
 				id := "cap-task-" + sid
-				s.todos.todos[id] = admissionDirTask(id, "dir-1", "busy", sid, nil)
+				seedTodoMap(s, map[string]*todobook.Todo{id: admissionDirTask(id, "dir-1", "busy", sid, nil)})
+
 			}
-			s.todos.mu.Unlock()
 			admissionMarkWorking(s, "busy", "s1", "s2")
 			settings := tc.settings
 			s.admission.cached = &settings

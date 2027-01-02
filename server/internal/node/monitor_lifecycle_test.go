@@ -14,7 +14,7 @@ import (
 
 func TestBackgroundMonitorEventsAndLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "monitor.jsonl")
-	n := &Node{bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	started := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	appendRecord := func(record map[string]any) {
 		t.Helper()
@@ -45,7 +45,7 @@ func TestBackgroundMonitorEventsAndLifecycle(t *testing.T) {
 	}
 	read := func() []proto.BackgroundTask {
 		t.Helper()
-		tasks, _, _, pending := n.backgroundTasks(path)
+		tasks, _, _, pending := n.metadata().BackgroundTasks(path)
 		if pending {
 			t.Fatal("small synthetic transcript unexpectedly scanned asynchronously")
 		}

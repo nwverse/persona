@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -49,12 +50,12 @@ func TestSupervisionBatchManagerConfigZeroReleasesHeldDigest(t *testing.T) {
 	f.mu.Lock()
 	f.hello.Assistant.SupervisionBatchMinutes = ptr(60)
 	f.mu.Unlock()
-	routine := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "manager-release-on-zero", Minutes: 50}
+	routine := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "manager-release-on-zero", Minutes: 50}
 	s.queueSignal(routine)
 	waitFor(t, "a manager-pinned held batch", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[routine.id()].batchUntil.IsZero()
+		return !s.supervise.pending[routine.ID()].BatchUntil.IsZero()
 	})
 	f.mu.Lock()
 	f.hello.Assistant.SupervisionBatchMinutes = ptr(0)
@@ -141,12 +142,12 @@ func TestSupervisionBatchSettingsZeroReleasesHeldDigest(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	shortSupervise(t, s)
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(60) })
-	routine := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "release-on-zero", Minutes: 50}
+	routine := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "release-on-zero", Minutes: 50}
 	s.queueSignal(routine)
 	waitFor(t, "a held batch", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		return !s.supervise.pending[routine.id()].batchUntil.IsZero()
+		return !s.supervise.pending[routine.ID()].BatchUntil.IsZero()
 	})
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"supervision_batch_minutes":0}`)))

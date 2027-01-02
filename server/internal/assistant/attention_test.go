@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -80,7 +81,7 @@ func TestAttentionRoutes(t *testing.T) {
 		t.Error("immersive: switch off or questions not deferred")
 	}
 	// A question from the session in focus goes at once; one from elsewhere waits.
-	task := Todo{ID: "t1", Supervision: &Supervision{Supervisor: "lead"}}
+	task := todobook.Todo{ID: "t1", Supervision: &todobook.Supervision{Supervisor: "lead"}}
 	if s.attentionDefersQuestion(context.Background(), task, "mac", "s1") {
 		t.Error("the focused session's question was deferred")
 	}
@@ -91,7 +92,7 @@ func TestAttentionRoutes(t *testing.T) {
 	if code, _ := attentionCall(t, s, http.MethodPut, roleFull, `{"mode":"immersive","minutes":30,"focus":{"session_id":"lead"}}`); code != http.StatusOK {
 		t.Fatalf("PUT the supervisor in focus: %d", code)
 	}
-	if s.attentionDefersQuestion(context.Background(), task, "mac", "s2") || !s.attentionDefersQuestion(context.Background(), Todo{ID: "t2"}, "mac", "s2") {
+	if s.attentionDefersQuestion(context.Background(), task, "mac", "s2") || !s.attentionDefersQuestion(context.Background(), todobook.Todo{ID: "t2"}, "mac", "s2") {
 		t.Error("the focused supervisor's task's question was deferred, or one of a task without a supervisor was not")
 	}
 

@@ -351,7 +351,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-base font-semibold text-ink">{t("sidepanel.conversation_tasks")}</h1>
+          <h1 className="truncate text-card-title font-semibold text-ink">{t("sidepanel.conversation_tasks")}</h1>
           {/* where these tasks came from, and the way back to it */}
           {name && (
             <a href={href(chat)} onClick={(e) => onLinkClick(e, chat)} data-conversation-link

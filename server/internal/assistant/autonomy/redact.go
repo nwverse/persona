@@ -404,6 +404,9 @@ func EvaluatePhoneWrite(caller TrustDecision, name string, args json.RawMessage,
 		return denyGate(caller.Reason())
 	}
 	name = canonicalInnerTool(name)
+	if denied, ok := caller.untrustedToolDenial(proto.Interaction{Kind: proto.IxPermission, ToolName: name, ToolInput: args}); ok {
+		return denied
+	}
 	if !IsPhoneWriteTool(name) {
 		return denyGate("not_phone_write_tool")
 	}

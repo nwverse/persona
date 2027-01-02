@@ -9,16 +9,28 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type agentDirectory struct {
+	home, dir string
+	guests    assistantguest.Paths
+}
+
+func (n *Node) agentDirectory() agentDirectory {
+	return agentDirectory{n.home, n.dir, n.guestPaths(nil)}
+}
+
 // The destination owns path resolution: the hub cannot resolve a remote symlink.
-func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
+func (n agentDirectory) GuardAgentDirectory(ctx context.Context, cwd string) error {
 	cwd = proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	resolved, states, blocked := managedworkspace.CheckAgentDirectory(cwd, n.dir, identity.DataDir(n.home))
 	for _, path := range []string{cwd, resolved} {
-		blocked = blocked || identity.IsAssistantDir(path) || n.guestExtensionCwd(path) || n.roomCwd(path)
+		blocked = blocked || identity.IsAssistantDir(path) || n.guests.Extension(path) || n.guests.Room(path)
 	}
 	cwd = resolved
 	candidate, statErr := os.Stat(cwd)
@@ -31,7 +43,7 @@ func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
 				if info, err := os.Stat(meetings); statErr == nil && err == nil {
 					if os.SameFile(candidate, info) {
 						blocked = true
-					} else if uuidRe.MatchString(strings.ToLower(filepath.Base(cwd))) {
+					} else if sessionassistant.UUIDPattern.MatchString(strings.ToLower(filepath.Base(cwd))) {
 						if parent, err := os.Stat(filepath.Dir(cwd)); err == nil && os.SameFile(parent, info) {
 							blocked = true
 						}
@@ -43,7 +55,7 @@ func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
 				continue
 			}
 			expected := filepath.Join(state, dir.Name())
-			if dir.Type()&os.ModeSymlink != 0 && managedworkspace.ProtectedAlias(cwd, expected, low) || foldGuestPath(cwd) == foldGuestPath(expected) || low == "guest" && pathEqualOrUnder(cwd, expected) {
+			if dir.Type()&os.ModeSymlink != 0 && managedworkspace.ProtectedAlias(cwd, expected, low) || sessionassistant.FoldGuestPath(cwd) == sessionassistant.FoldGuestPath(expected) || low == "guest" && sessionassistant.PathEqualOrUnder(cwd, expected) {
 				blocked = true
 			}
 			info, err := os.Stat(expected)
@@ -53,7 +65,7 @@ func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
 		}
 	}
 	if blocked {
-		return refusal("agent_assistant_workspace", i18n.T(i18n.From(ctx), "rpc-errors.agent_assistant_workspace"), nil)
+		return sessionexec.Refusal("agent_assistant_workspace", i18n.T(i18n.From(ctx), "rpc-errors.agent_assistant_workspace"), nil)
 	}
 	return nil
 }
@@ -64,7 +76,7 @@ const agentRulesFile = "agent-rules.md"
 
 // agentStartRules is rules followed by this computer's agent-rules.md when it has text, else rules as they are (no
 // file, an empty one, or one that cannot be read).
-func (n *Node) agentStartRules(rules string) string {
+func (n agentDirectory) agentStartRules(rules string) string {
 	if n.dir == "" {
 		return rules
 	}

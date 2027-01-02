@@ -23,7 +23,7 @@ package secgate
 //
 // The owner can turn the guard off per machine (Settings › Machines, `persona_settings` agents.op_guard; the hub's
 // devices/op_guard.go, #25340): node.configure op_guard false writes <nodeDir>/op-guard/allow, and while it is there no
-// session the node starts gets the environment or the shim, the PreToolUse gate (op_gate.go) lets `op` through, and a
+// session the node starts gets the environment or the shim, the PreToolUse gate (secrets/op_gate.go) lets `op` through, and a
 // shim already on a running session's PATH hands every call to the real `op` without the guard variables. The marker
 // keeps the choice across a node restart until the hub says again; with no marker the guard is on.
 
@@ -42,7 +42,7 @@ const (
 	opGuardDirName       = "op-guard"
 	opGuardBinDirName    = "bin"
 	opGuardConfigDirName = "config"
-	opGuardAllowName     = "allow" // the owner turned the guard off on this machine (setOpGuard)
+	opGuardAllowName     = "allow" // the owner turned the guard off on this machine (SetOpGuardAllowed)
 	opGuardShimMark      = "# Persona 1Password CLI guard (node/secgate/op_guard.go)"
 )
 
@@ -65,7 +65,7 @@ func OpGuardAllowPath(nodeDir string) string {
 	return filepath.Join(nodeDir, opGuardDirName, opGuardAllowName)
 }
 
-// OpGuardAllowed: the owner turned the guard off on this machine (the marker setOpGuard keeps). A marker that cannot
+// OpGuardAllowed: the owner turned the guard off on this machine (the marker SetOpGuardAllowed keeps). A marker that cannot
 // be read as a regular file counts as absent, so the guard stays on.
 func OpGuardAllowed(nodeDir string) bool {
 	if strings.TrimSpace(nodeDir) == "" || !filepath.IsAbs(nodeDir) {
@@ -236,6 +236,49 @@ func OpGuardEnvList(nodeDir string) []string {
 		OpBiometricUnlockEnv + "=false",
 		OpConfigDirEnv + "=" + OpGuardConfigDir(nodeDir),
 	}
+}
+
+// WithOpGuardEnv returns env with the guard variables set and the shim directory prepended to PATH; an env without a
+// PATH gets this process's. PATH is read as a process sees it: the first one in env.
+func WithOpGuardEnv(env []string, nodeDir string) []string {
+	guard := OpGuardEnvList(nodeDir)
+	if guard == nil {
+		return env
+	}
+	path, seen := "", false
+	out := make([]string, 0, len(env)+len(guard)+1)
+	for _, kv := range env {
+		name, value, set := strings.Cut(kv, "=")
+		switch name {
+		case OpBiometricUnlockEnv, OpConfigDirEnv:
+		case "PATH":
+			if set && !seen {
+				path, seen = value, true
+			}
+		default:
+			out = append(out, kv)
+		}
+	}
+	if path == "" {
+		path = os.Getenv("PATH")
+	}
+	return append(append(out, guard...), "PATH="+PrependPathList(path, OpGuardBinDir(nodeDir)))
+}
+
+// PrependPathList puts dir first in a colon/ListSeparator-delimited PATH without duplicating an existing entry.
+func PrependPathList(pathVal, dir string) string {
+	if dir == "" {
+		return pathVal
+	}
+	sep := string(os.PathListSeparator)
+	cleanDir := filepath.Clean(dir)
+	parts := []string{dir}
+	for _, p := range strings.Split(pathVal, sep) {
+		if p != "" && filepath.Clean(p) != cleanDir {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, sep)
 }
 
 // OpGuardCommandPrefix returns inline shell assignments for agentCommand (agentenv.go).

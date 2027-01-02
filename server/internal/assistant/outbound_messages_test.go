@@ -22,9 +22,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -160,7 +162,7 @@ func TestOutboundInboxAutomaticSendAndRevocation(t *testing.T) {
 	// The send tells the conversation in the background (tellSoon), and that prompt opens its next processing turn.
 	// The later suggestion below belongs to that turn: finish the delivery first; the item's delivery lock waits for
 	// one already under way.
-	h.Service.deliverNotes(ctx, it)
+	h.Service.deliverNotes(ctx, h.Service.inbox.inboxRef(it))
 	if w := serve(h.Service, "DELETE", "/api/v1/assistant/standing-authorizations/sa_messages", ""); w.Code != 200 {
 		t.Fatalf("revoke: %d %s", w.Code, w.Body)
 	}
@@ -258,7 +260,7 @@ func TestOutboundAutomaticSendFailsClosedWithoutAudit(t *testing.T) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	a := record.SuggestionAttempt(it, it.SuggestSeq)
-	if a == nil || a.Status != suggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
+	if a == nil || a.Status != record.SuggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
 		t.Fatalf("audit failure should be recorded as unsent: %+v", a)
 	}
 }
@@ -382,7 +384,7 @@ func TestOutboundInboxDuplicateSettlesSentAndFollowUp(t *testing.T) {
 		t.Errorf("delivered duplicate lost sent/waiting state: handling=%+v agent=%+v follow=%+v", it.Handling, it.Agent, it.Follow)
 	}
 	kinds := chainKinds(it)
-	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting {
+	if len(kinds) < 2 || kinds[len(kinds)-2] != record.ChainSent || kinds[len(kinds)-1] != record.ChainWaiting {
 		t.Errorf("delivered duplicate lost sent/waiting chain: %v", kinds)
 	}
 	h.Service.inbox.Release()
@@ -826,7 +828,7 @@ func TestOutboundRegistryAndLedgerPersistInDatabase(t *testing.T) {
 	if _, err := s.toolMessageSend(ctx, "server", "s1", payload); err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err := database.SentAsUsers(ctx, 0, 10, "larkcli")
+	rows, _, err := sentstore.NewFromDB(database).SentAsUsers(ctx, 0, 10, "larkcli")
 	if err != nil || sends != 1 || len(rows) != 1 || rows[0].Text != text || rows[0].MessageRef != "om_example_durable" ||
 		rows[0].OriginKind != connectorwire.SentOriginAPI || rows[0].NodeID != "server" || rows[0].Lang != proto.VoiceLintLangEn ||
 		rows[0].PipelineVersion != "" || rows[0].LintHits != nil || rows[0].EditReason != "" ||
@@ -1382,7 +1384,7 @@ func TestOutboundStandingBotGroupReplyVerificationAndFailClosed(t *testing.T) {
 		})
 		send := botConn.sendFn
 		botConn.sendFn = func(ctx context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
-			if outboundvoice.AllowsDispatch(ctx, botConn.ID(), req.OptionKey, true) {
+			if outboundvoice.AllowsDispatch(ctx, botConn.ID(), req.OptionKey, nil) {
 				t.Error("standing grant lost its host-only restriction before dispatch")
 			}
 			return send(ctx, req)
@@ -1955,7 +1957,7 @@ func TestMessageSendPairedGroupBot(t *testing.T) {
 			switch tc {
 			case "failed probe", "approval":
 				setSettings(t, s, func(v *Settings) {
-					v.Main, v.MachineID, v.OrchestrationPolicy = "s1", "server", orchestrationAutonomous
+					v.Main, v.MachineID, v.Permissions = "s1", "server", savedtest.Autonomous(v.Permissions)
 				})
 				if !s.autonomousCaller(t.Context(), "server", "s1").Allowed() {
 					t.Fatal("expected a trusted caller")

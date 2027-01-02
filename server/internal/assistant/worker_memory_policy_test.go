@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -68,7 +69,7 @@ func TestWorkerMemoryRespectsHealthAndKBWritePolicy(t *testing.T) {
 	releasedAt := turnEnd.Add(-10 * time.Minute)
 	cases := []struct {
 		name       string
-		todo       Todo
+		todo       todobook.Todo
 		cwd        string
 		feed       map[string][]string
 		wantRecord bool
@@ -76,16 +77,16 @@ func TestWorkerMemoryRespectsHealthAndKBWritePolicy(t *testing.T) {
 	}{
 		{
 			name: "health origin",
-			todo: Todo{ID: "todo_health_origin", Title: "Check lab trend", Origin: "h0", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "h0"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_health_origin", Title: "Check lab trend", Origin: "h0", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "h0"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd: "/code/worker",
 		},
 		{
 			name: "health run link released",
-			todo: Todo{ID: "todo_health_run", Title: "Compare sleep", Origin: "conv1", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv1"},
-				Agents: []TodoAgent{
+			todo: todobook.Todo{ID: "todo_health_run", Title: "Compare sleep", Origin: "conv1", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv1"},
+				Agents: []todobook.TodoAgent{
 					{MachineID: "box", SessionID: "h1", Cwd: healthDir, ReleasedAt: &releasedAt},
 					{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"},
 				}},
@@ -93,46 +94,46 @@ func TestWorkerMemoryRespectsHealthAndKBWritePolicy(t *testing.T) {
 		},
 		{
 			name: "health worker cwd",
-			todo: Todo{ID: "todo_health_cwd", Title: "Check report", Origin: "conv1", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv1"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: healthDir + "/reports"}}},
+			todo: todobook.Todo{ID: "todo_health_cwd", Title: "Check report", Origin: "conv1", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv1"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: healthDir + "/reports"}}},
 			cwd: healthDir + "/reports",
 		},
 		{
 			name: "direct health cwd without link cwd",
-			todo: Todo{ID: "todo_direct_health_cwd", Title: "Check report", Origin: "conv1", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv1"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_direct_health_cwd", Title: "Check report", Origin: "conv1", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv1"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd:        healthDir + "/reports",
 			directOnly: true,
 		},
 		{
 			name: "health feed conversation",
-			todo: Todo{ID: "todo_health_feed", Title: "Follow up", Origin: "conv1", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv1"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_health_feed", Title: "Follow up", Origin: "conv1", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv1"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd:  "/code/worker",
 			feed: map[string][]string{"todo_health_feed": {"h0"}},
 		},
 		{
 			name: "sensitive finance track origin",
-			todo: Todo{ID: "todo_finance", Title: "Budget check", Origin: "fin0", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "fin0"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_finance", Title: "Budget check", Origin: "fin0", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "fin0"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd: "/code/worker",
 		},
 		{
 			name: "kb_write-only track origin",
-			todo: Todo{ID: "todo_nokb", Title: "Private notes", Origin: "nokb0", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "nokb0"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_nokb", Title: "Private notes", Origin: "nokb0", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "nokb0"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd: "/code/worker",
 		},
 		{
 			name: "ordinary main-space todo",
-			todo: Todo{ID: "todo_plain", Title: "Fix retry loop", Origin: "conv1", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv1"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
+			todo: todobook.Todo{ID: "todo_plain", Title: "Fix retry loop", Origin: "conv1", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv1"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}},
 			cwd:        "/code/worker",
 			wantRecord: true,
 		},
@@ -201,9 +202,9 @@ func TestWorkerMemoryWaitsForUntoldVerdict(t *testing.T) {
 			if _, err := e.Apply(kb.KindProject, "explicit", kb.Update{Dirs: []string{"box:/code/worker"}}); err != nil {
 				t.Fatal(err)
 			}
-			todo := Todo{ID: "todo_untold", Title: "Pending verdict", Origin: "conv_unlisted", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv_unlisted"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+			todo := todobook.Todo{ID: "todo_untold", Title: "Pending verdict", Origin: "conv_unlisted", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv_unlisted"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 			putTodo(s, todo)
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Cwd: "/code/worker", Status: proto.StatusDone, LastText: workerMemoryConclusion})
 
@@ -318,9 +319,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 
 	t.Run("unlisted origin in kb_write-deny-only track holds then drops", func(t *testing.T) {
 		s, f, e, _, timers := newEnv(t, nil)
-		todo := Todo{ID: "todo_nokb_unlisted", Title: "Private task", Origin: "nokb_unlisted", Project: "explicit",
-			Supervision: &Supervision{Supervisor: "nokb_unlisted"},
-			Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+		todo := todobook.Todo{ID: "todo_nokb_unlisted", Title: "Private task", Origin: "nokb_unlisted", Project: "explicit",
+			Supervision: &todobook.Supervision{Supervisor: "nokb_unlisted"},
+			Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 		putTodo(s, todo)
 
 		s.recordWorkerOutcome(context.Background(), todo, "box", "s1", "/code/worker", 7, 2, "report-call", true,
@@ -351,9 +352,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 
 	t.Run("unlisted feed conversation in kb_write-deny-only track holds then drops", func(t *testing.T) {
 		s, f, e, _, timers := newEnv(t, map[string][]string{"todo_nokb_feed": {"nokb_feed_unlisted"}})
-		todo := Todo{ID: "todo_nokb_feed", Title: "Follow up", Origin: "conv1", Project: "explicit",
-			Supervision: &Supervision{Supervisor: "conv1"},
-			Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+		todo := todobook.Todo{ID: "todo_nokb_feed", Title: "Follow up", Origin: "conv1", Project: "explicit",
+			Supervision: &todobook.Supervision{Supervisor: "conv1"},
+			Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 		putTodo(s, todo)
 
 		s.recordWorkerOutcome(context.Background(), todo, "box", "s1", "/code/worker", 7, 2, "report-call", true,
@@ -390,9 +391,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, e, _, timers := newEnv(t, nil)
-			todo := Todo{ID: "todo_del_retry", Title: "Deleted pending", Origin: "nokb_unlisted", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "nokb_unlisted"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+			todo := todobook.Todo{ID: "todo_del_retry", Title: "Deleted pending", Origin: "nokb_unlisted", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "nokb_unlisted"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 			putTodo(s, todo)
 
 			s.recordWorkerOutcome(context.Background(), todo, "box", "s1", "/code/worker", 7, 2, "report-call", true,
@@ -429,11 +430,11 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 	for _, tc := range []struct {
 		name       string
 		wantRehold bool
-		mutate     func(t *testing.T, s *Service, f *fakeHub, st *trackRegistryStore, todo Todo)
+		mutate     func(t *testing.T, s *Service, f *fakeHub, st *trackRegistryStore, todo todobook.Todo)
 	}{
 		{
 			name: "retry writer re-checks when todo deleted before write",
-			mutate: func(t *testing.T, s *Service, _ *fakeHub, _ *trackRegistryStore, todo Todo) {
+			mutate: func(t *testing.T, s *Service, _ *fakeHub, _ *trackRegistryStore, todo todobook.Todo) {
 				if err := s.deleteTodo(context.Background(), todo.ID); err != nil {
 					t.Fatalf("deleteTodo: %v", err)
 				}
@@ -442,7 +443,7 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 		{
 			name:       "retry writer re-checks when conversation becomes unlisted before write",
 			wantRehold: true,
-			mutate: func(_ *testing.T, _ *Service, f *fakeHub, _ *trackRegistryStore, _ Todo) {
+			mutate: func(_ *testing.T, _ *Service, f *fakeHub, _ *trackRegistryStore, _ todobook.Todo) {
 				f.setSessions("server",
 					proto.Session{MachineID: "server", SessionID: "conv1", Title: "Persona", Assistant: true},
 				)
@@ -450,7 +451,7 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 		},
 		{
 			name: "retry writer re-checks when kb_write-deny feed added before write",
-			mutate: func(_ *testing.T, _ *Service, _ *fakeHub, st *trackRegistryStore, todo Todo) {
+			mutate: func(_ *testing.T, _ *Service, _ *fakeHub, st *trackRegistryStore, todo todobook.Todo) {
 				st.fmu.Lock()
 				st.feed = map[string][]string{todo.ID: {"nokb_known"}}
 				st.fmu.Unlock()
@@ -459,9 +460,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, e, st, timers := newEnv(t, nil)
-			todo := Todo{ID: "todo_race_recheck", Title: "Pending verdict", Origin: "conv_unlisted", Project: "explicit",
-				Supervision: &Supervision{Supervisor: "conv_unlisted"},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+			todo := todobook.Todo{ID: "todo_race_recheck", Title: "Pending verdict", Origin: "conv_unlisted", Project: "explicit",
+				Supervision: &todobook.Supervision{Supervisor: "conv_unlisted"},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 			putTodo(s, todo)
 
 			s.recordWorkerOutcome(context.Background(), todo, "box", "s1", "/code/worker", 7, 2, "report-call", true,
@@ -495,9 +496,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 
 	t.Run("control: main-space conversation still writes when kb_write-deny track exists", func(t *testing.T) {
 		s, f, e, _, timers := newEnv(t, nil)
-		knownTodo := Todo{ID: "todo_ctrl_known", Title: "Known main", Origin: "conv1", Project: "explicit",
-			Supervision: &Supervision{Supervisor: "conv1"},
-			Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+		knownTodo := todobook.Todo{ID: "todo_ctrl_known", Title: "Known main", Origin: "conv1", Project: "explicit",
+			Supervision: &todobook.Supervision{Supervisor: "conv1"},
+			Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 		putTodo(s, knownTodo)
 		s.recordWorkerOutcome(context.Background(), knownTodo, "box", "s1", "/code/worker", 7, 2, "known-call", true,
 			workerMemoryConclusion, []string{workerMemoryPR})
@@ -506,9 +507,9 @@ func TestWorkerMemoryCustomKBWriteTrackFailsClosedOnUnlistedAndDelete(t *testing
 			t.Fatalf("known main-space todo did not write: %+v", records)
 		}
 
-		unlistedMain := Todo{ID: "todo_ctrl_unlisted", Title: "Delayed main", Origin: "conv_late_main", Project: "explicit",
-			Supervision: &Supervision{Supervisor: "conv_late_main"},
-			Agents:      []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+		unlistedMain := todobook.Todo{ID: "todo_ctrl_unlisted", Title: "Delayed main", Origin: "conv_late_main", Project: "explicit",
+			Supervision: &todobook.Supervision{Supervisor: "conv_late_main"},
+			Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 		putTodo(s, unlistedMain)
 		s.recordWorkerOutcome(context.Background(), unlistedMain, "box", "s1", "/code/worker", 8, 2, "late-call", true,
 			workerMemoryConclusion, []string{workerMemoryPR})

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
@@ -60,7 +62,7 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	if err := recordHotCommit(dir, "u-fault", "v2", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	recordRunnersOnce(a.n.keeper())
+	recordRunnersOnce()
 	exitHot(t, a, "u-fault")
 
 	store := handover.NewStore(runnerHandoverStoreDir(dir))
@@ -100,8 +102,8 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	c := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	c.n.installRunnerAdoptions()
-	again := c.n.keeper().adopt(c.n)
-	c.n.resumeAssistants(again)
+	again := c.n.seat().TakeOver()
+	c.n.seat().ResumeAdopted(c.n.state, again, true, adoptionOutput{c.n})
 	if len(again) != 1 || again[0].ID() != id {
 		t.Fatalf("the restored image adopted %v, want the synthetic conversation %s", again, id)
 	}
@@ -126,7 +128,7 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 		t.Fatal("the recovered conversation did not stop")
 	}
 	waitWithin(t, 15*time.Second, "runner gone and its names removed", func() bool {
-		_, err := os.Stat(runnerRecordPath(dir, id))
+		_, err := os.Stat(hosted.RunnerRecordPath(dir, id))
 		return errors.Is(err, os.ErrNotExist) && !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID)
 	})
 }

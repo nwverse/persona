@@ -174,10 +174,10 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 
 // UsageAccounts is the merged usage accounts; nil without a fleet.
 func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
-	if c.host.DeviceLayer() == nil {
+	if c.deviceLayer() == nil {
 		return nil
 	}
-	return c.host.DeviceLayer().UsageAccounts(ctx)
+	return c.deviceLayer().UsageAccounts(ctx)
 }
 
 // CandidateHeadroomAt is the headroom of launcher + model on machine, given the accounts read once for a dispatch. The
@@ -264,22 +264,22 @@ func (c *Component) candidateHeadroom(ctx context.Context, accounts []proto.Usag
 	}
 	accounts, provider, pool, pooled := sel.accounts, sel.provider, sel.pool, sel.pooled
 	h := headroomOfFor(accounts, provider, sel.model, now, policy)
-	if !h.exhaustedUntil.IsZero() && (!sel.attributed || pooled && c.host.DeviceLayer() != nil &&
-		(!poolWindowsCoverInventory(accounts, c.host.DeviceLayer().UsageGatewayAccounts(), pool) || c.poolAccountsAgedOut(pool, now))) {
+	if !h.exhaustedUntil.IsZero() && (!sel.attributed || pooled && c.deviceLayer() != nil &&
+		(!poolWindowsCoverInventory(accounts, c.deviceLayer().UsageGatewayAccounts(), pool) || c.poolAccountsAgedOut(pool, now))) {
 		h.exhaustedUntil = time.Time{}
 	}
-	if h.Known || h.Stale || c.host.DeviceLayer() == nil {
+	if h.Known || h.Stale || c.deviceLayer() == nil {
 		return h
 	}
 	if pooled {
-		return inventoryHeadroom(c.host.DeviceLayer().UsageGatewayAccounts(), pool, sel.requestedModel, now)
+		return inventoryHeadroom(c.deviceLayer().UsageGatewayAccounts(), pool, sel.requestedModel, now)
 	}
 	if !sel.customGateway {
 		return h
 	}
 	// Prefer gateway-only inventory for unmatched custom gateways, and never fall through to CapacitySnapshot when
 	// local-only subscription accounts for the same provider exist (buildCapacitySnapshot folds local accounts in).
-	if gw := c.host.DeviceLayer().UsageGatewayAccounts(); len(gw.Accounts) > 0 {
+	if gw := c.deviceLayer().UsageGatewayAccounts(); len(gw.Accounts) > 0 {
 		if gh := inventoryHeadroom(gw, GatewayQuotaPool{Provider: provider}, sel.requestedModel, now); gh.Known || gh.Stale {
 			return gh
 		}
@@ -366,23 +366,23 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 		}
 	}
 	addID(machine)
-	if c.host.DeviceLayer() != nil {
-		addID(c.host.DeviceLayer().Canonical(machine))
-		if target, canonical, redirected := c.host.LogicalLiveTarget(machine); redirected {
+	if c.deviceLayer() != nil {
+		addID(c.deviceLayer().Canonical(machine))
+		if target, canonical, redirected := c.logicalLiveTarget(machine); redirected {
 			addID(target)
 			addID(canonical)
 		}
-		if phys := c.host.PhysicalDeviceLayer(); phys != nil {
+		if phys := c.physicalDeviceLayer(); phys != nil {
 			addID(phys.Canonical(machine))
 		}
 		for _, id := range slices.Clone(ids) {
-			if sum, ok := c.host.DeviceLayer().Summary(id); ok {
+			if sum, ok := c.deviceLayer().Summary(id); ok {
 				addID(sum.ID)
 				addName(sum.Name)
 			}
 		}
 	}
-	if dev, ok := c.host.MachineByName(ctx, machine); ok {
+	if dev, ok := c.machineByName(ctx, machine); ok {
 		addID(dev.ID)
 		addName(dev.Name)
 	}
@@ -394,29 +394,44 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 
 func isQuotaProvider(p string) bool { return headroom.IsQuotaProvider(p) }
 
+// gatewaySourcesForURLReader is the devices optional read that preserves multi-source URL conflicts.
+type gatewaySourcesForURLReader interface {
+	UsageGatewaySourcesForURL(baseURL string) []string
+}
+
 // GatewayPoolFor resolves launcher's gateway quota pool on machine: an explicit admission-group or channel-alias
 // binding first (gatewayPool), else an unambiguous gateway match by the launcher's custom BaseURL (such as
 // ANTHROPIC_BASE_URL in launchers.zshrc or a managed launcher) against configured channels, admission-group
 // launchers, or enabled usage gateway sources. Official Anthropic endpoints never match a third-party gateway pool.
 func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string) (GatewayQuotaPool, bool) {
-	if pool, ok := s.host.GatewayPool(ctx, launcher); ok {
-		return pool, true
+	pool, ok, _ := s.resolveGatewayPoolFor(ctx, machine, launcher)
+	return pool, ok
+}
+
+func (s *Component) resolveGatewayPoolFor(ctx context.Context, machine, launcher string) (pool GatewayQuotaPool, bound bool, conflict bool) {
+	if p, ok := s.GatewayPool(ctx, launcher); ok {
+		return p, true, false
 	}
 	view, _ := s.managedLaunchersView(ctx)
 	var zshrc zshrcLookupCache
 	baseURL, endpoint := s.launcherBaseURLWith(ctx, view, &zshrc, machine, launcher)
-	return s.gatewayPoolForBaseURL(ctx, view, &zshrc, machine, baseURL, endpoint)
+	return s.resolveGatewayPoolForBaseURL(ctx, view, &zshrc, machine, baseURL, endpoint)
 }
 
 func (s *Component) gatewayPoolForBaseURL(ctx context.Context, view managedLaunchersView, zshrc *zshrcLookupCache, machine, baseURL, want string) (GatewayQuotaPool, bool) {
+	pool, ok, _ := s.resolveGatewayPoolForBaseURL(ctx, view, zshrc, machine, baseURL, want)
+	return pool, ok
+}
+
+func (s *Component) resolveGatewayPoolForBaseURL(ctx context.Context, view managedLaunchersView, zshrc *zshrcLookupCache, machine, baseURL, want string) (GatewayQuotaPool, bool, bool) {
 	if baseURL == "" || proto.AnthropicAPI(baseURL) {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, false
 	}
 	if want == "" {
 		want = NormalGatewayEndpoint(baseURL)
 	}
 	if want == "" {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, false
 	}
 	var (
 		matched  GatewayQuotaPool
@@ -482,20 +497,33 @@ func (s *Component) gatewayPoolForBaseURL(ctx context.Context, view managedLaunc
 		}
 	}
 	if conflict {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, true
 	}
 	if found {
-		return matched, true
+		return matched, true, false
 	}
-	if s.host.DeviceLayer() != nil {
-		if src, ok := s.host.DeviceLayer().UsageGatewaySourceForURL(baseURL); ok {
+	if r, ok := s.physicalDeviceLayer().(gatewaySourcesForURLReader); ok {
+		srcs := r.UsageGatewaySourcesForURL(baseURL)
+		if len(srcs) > 1 {
+			return GatewayQuotaPool{}, false, true
+		}
+		if len(srcs) == 1 {
+			pool := GatewayQuotaPool{Source: srcs[0], Provider: "auto"}
+			if pool.Valid() {
+				return pool, true, false
+			}
+		}
+		return GatewayQuotaPool{}, false, false
+	}
+	if s.deviceLayer() != nil {
+		if src, ok := s.deviceLayer().UsageGatewaySourceForURL(baseURL); ok {
 			pool := GatewayQuotaPool{Source: src, Provider: "auto"}
 			if pool.Valid() {
-				return pool, true
+				return pool, true, false
 			}
 		}
 	}
-	return GatewayQuotaPool{}, false
+	return GatewayQuotaPool{}, false, false
 }
 
 // resolvePoolProvider splits multi-provider gateway readings (Claude vs Codex vs Antigravity) by resolving
@@ -545,7 +573,7 @@ func poolWindowsCoverInventory(accounts []proto.UsageAccount, inventory proto.Ga
 // poolAccountsAgedOut reports whether an extension pool has an account whose reading is too old to be among the usage
 // accounts. The read is optional and asked of the physical devices, as quotaSnapshots' is.
 func (c *Component) poolAccountsAgedOut(pool GatewayQuotaPool, now time.Time) bool {
-	reader, ok := c.host.PhysicalDeviceLayer().(interface {
+	reader, ok := c.physicalDeviceLayer().(interface {
 		UsageAccountsAgedOut(source, provider string, now time.Time) bool
 	})
 	return ok && reader.UsageAccountsAgedOut(pool.Source, pool.Provider, now)

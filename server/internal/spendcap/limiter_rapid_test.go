@@ -138,6 +138,20 @@ func rapidLocalDateStart(year int, month time.Month, day int, loc *time.Location
 				return start.In(loc)
 			}
 		}
+		return t
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		sy, sm, sd := start.In(loc).Date()
+		if sy == y && sm == m && sd == d {
+			prev := start.Add(-time.Nanosecond).In(loc)
+			if py, pm, pd := prev.Date(); py == y && pm == m && pd == d {
+				_, prevOff := prev.Zone()
+				_, curOff := t.Zone()
+				if earlier := t.Add(time.Duration(curOff-prevOff) * time.Second); earlier.Year() == y && earlier.Month() == m && earlier.Day() == d {
+					return earlier
+				}
+			}
+		}
 	}
 	return t
 }
@@ -224,12 +238,34 @@ type rapidModelWindow struct {
 	cacheWriteTokens int64
 	totalTokens      int64
 	estimatedCostUSD float64
+	costComp         float64
 	breached         bool
 	breachMetric     string
 	ownerNotified    bool
 	ownerNotifiedAt  *time.Time
 	inflightCalls    int64
 	inflightGen      uint64
+}
+
+func (w *rapidModelWindow) addCost(delta float64) {
+	if delta <= 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
+	t := w.estimatedCostUSD + delta
+	if math.Abs(w.estimatedCostUSD) >= math.Abs(delta) {
+		w.costComp += (w.estimatedCostUSD - t) + delta
+	} else {
+		w.costComp += (delta - t) + w.estimatedCostUSD
+	}
+	w.estimatedCostUSD = t
+}
+
+func (w rapidModelWindow) costUSD() float64 {
+	return w.estimatedCostUSD + w.costComp
+}
+
+func rapidCostLimitReached(used, limit float64) bool {
+	return used > 0 && limit > 0 && used >= limit*(1-1e-15)
 }
 
 func (w rapidModelWindow) snapshot() assistantwire.SpendingCapWindowUsage {
@@ -245,14 +281,13 @@ func (w rapidModelWindow) snapshot() assistantwire.SpendingCapWindowUsage {
 		CacheReadTokens:  w.cacheReadTokens,
 		CacheWriteTokens: w.cacheWriteTokens,
 		TotalTokens:      w.totalTokens,
-		EstimatedCostUSD: w.estimatedCostUSD,
+		EstimatedCostUSD: w.costUSD(),
 		Breached:         w.breached,
 		BreachMetric:     w.breachMetric,
 		OwnerNotified:    w.ownerNotified,
 	}
 	if w.ownerNotifiedAt != nil {
-		ts := *w.ownerNotifiedAt
-		out.OwnerNotifiedAt = &ts
+		out.OwnerNotifiedAt = assistantwire.OptionalTimeOf(*w.ownerNotifiedAt)
 	}
 	return out
 }
@@ -323,7 +358,7 @@ func (m *rapidModel) clearSafety() {
 
 func (m *rapidModel) evalSafety(now time.Time) bool {
 	if m.policy.Enabled || m.safetyMode == assistantwire.BudgetModeOff || m.safetyDailyUSD <= 0 ||
-		m.daily.estimatedCostUSD < m.safetyDailyUSD {
+		!rapidCostLimitReached(m.daily.costUSD(), m.safetyDailyUSD) {
 		m.clearSafety()
 		return false
 	}
@@ -352,7 +387,7 @@ func (m *rapidModel) rollover(now time.Time) {
 }
 
 func (m *rapidModel) checkExceeded(w *rapidModelWindow, cfg assistantwire.SpendingCapWindowConfig, includeInflight bool) (string, bool) {
-	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.estimatedCostUSD >= *cfg.MaxCostUSD {
+	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && rapidCostLimitReached(w.costUSD(), *cfg.MaxCostUSD) {
 		return assistantwire.SpendingCapMetricCostUSD, true
 	}
 	if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 && w.totalTokens >= *cfg.MaxTokens {
@@ -388,7 +423,7 @@ func (m *rapidModel) buildExceeded(w *rapidModelWindow, cfg assistantwire.Spendi
 		action:    rapidFirstNonEmpty(action, assistantwire.SpendingCapActionStop),
 		resetsAt:  w.resetsAt,
 		source:    source,
-		usedCost:  w.estimatedCostUSD,
+		usedCost:  w.costUSD(),
 		usedTok:   w.totalTokens,
 		usedCalls: w.calls,
 	}
@@ -411,7 +446,7 @@ func (m *rapidModel) buildNotice(w *rapidModelWindow, cfg assistantwire.Spending
 		ResetsAt:    w.resetsAt,
 		Metric:      metric,
 		Action:      rapidFirstNonEmpty(m.policy.Action, assistantwire.SpendingCapActionStop),
-		UsedCostUSD: w.estimatedCostUSD,
+		UsedCostUSD: w.costUSD(),
 		UsedTokens:  w.totalTokens,
 		UsedCalls:   w.calls,
 		Source:      source,
@@ -520,7 +555,7 @@ func (m *rapidModel) recordModel(now time.Time, modelName, source string, usage 
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 	}
 	add(&m.daily)
 	add(&m.monthly)
@@ -559,7 +594,7 @@ func (m *rapidModel) recordAgentUsage(now time.Time, modelName, agent string, in
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 	}
 	add(&m.daily)
 	add(&m.monthly)
@@ -739,11 +774,11 @@ func rapidCompareWindow(tb rapid.TB, label string, got, want assistantwire.Spend
 		got.OwnerNotified != want.OwnerNotified {
 		tb.Fatalf("%s: breach flags got=%+v want=%+v", label, got, want)
 	}
-	if (got.OwnerNotifiedAt == nil) != (want.OwnerNotifiedAt == nil) {
+	if got.OwnerNotifiedAt.IsZero() != want.OwnerNotifiedAt.IsZero() {
 		tb.Fatalf("%s: owner_notified_at presence got=%v want=%v", label, got.OwnerNotifiedAt, want.OwnerNotifiedAt)
 	}
-	if got.OwnerNotifiedAt != nil && !got.OwnerNotifiedAt.Equal(*want.OwnerNotifiedAt) {
-		tb.Fatalf("%s: owner_notified_at got=%v want=%v", label, *got.OwnerNotifiedAt, *want.OwnerNotifiedAt)
+	if !got.OwnerNotifiedAt.Equal(want.OwnerNotifiedAt) {
+		tb.Fatalf("%s: owner_notified_at got=%v want=%v", label, got.OwnerNotifiedAt, want.OwnerNotifiedAt)
 	}
 }
 
@@ -845,7 +880,7 @@ func rapidCheckSnapshotInvariants(tb rapid.TB, label string, snap assistantwire.
 		if !w.PeriodStart.Equal(start) || !w.ResetsAt.Equal(end) {
 			tb.Fatalf("%s: %s window bounds got [%v,%v) want [%v,%v)", label, entry.name, w.PeriodStart, w.ResetsAt, start, end)
 		}
-		if w.OwnerNotifiedAt != nil && !w.OwnerNotified {
+		if !w.OwnerNotifiedAt.IsZero() && !w.OwnerNotified {
 			tb.Fatalf("%s: %s owner_notified_at set while owner_notified false", label, entry.name)
 		}
 	}
@@ -1065,7 +1100,7 @@ func (h *rapidLimiterHarness) predictedAdmissionBlocked(priority string) bool {
 	snap := h.lastSnap
 	if !p.Enabled {
 		if h.safetyMode == assistantwire.BudgetModeEnforce && h.safetyUSD > 0 &&
-			snap.Daily.EstimatedCostUSD >= h.safetyUSD && priority != assistantwire.SpendingCapPriorityP0 {
+			rapidCostLimitReached(snap.Daily.EstimatedCostUSD, h.safetyUSD) && priority != assistantwire.SpendingCapPriorityP0 {
 			return true
 		}
 		return false
@@ -1085,7 +1120,7 @@ func (h *rapidLimiterHarness) predictedAdmissionBlocked(priority string) bool {
 		return n
 	}
 	exceeded := func(w assistantwire.SpendingCapWindowUsage, cfg assistantwire.SpendingCapWindowConfig, window string) bool {
-		if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.EstimatedCostUSD >= *cfg.MaxCostUSD {
+		if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && rapidCostLimitReached(w.EstimatedCostUSD, *cfg.MaxCostUSD) {
 			return true
 		}
 		if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 && w.TotalTokens >= *cfg.MaxTokens {
@@ -1159,7 +1194,7 @@ func (h *rapidLimiterHarness) begin(tb rapid.TB, priority, callerSource, route, 
 	}
 	predicted := h.predictedAdmissionBlocked(priority)
 	preSafetyTripping := !h.model.policy.Enabled && h.safetyUSD > 0 &&
-		h.lastSnap.Daily.EstimatedCostUSD >= h.safetyUSD
+		rapidCostLimitReached(h.lastSnap.Daily.EstimatedCostUSD, h.safetyUSD)
 	mark := h.noticeMark()
 	finish, err := h.lim.BeginModelCall(ctx, modelName, route)
 	now := h.clk.Now()
@@ -1645,7 +1680,7 @@ func rapidCheckStoreRows(tb rapid.TB, label string, store *rapidWindowStore) {
 		if math.IsNaN(row.EstimatedCostUSD) || math.IsInf(row.EstimatedCostUSD, 0) || row.EstimatedCostUSD < 0 {
 			tb.Fatalf("%s: persisted invalid cost: %+v", label, row)
 		}
-		if row.OwnerNotifiedAt != nil && !row.OwnerNotified {
+		if !row.OwnerNotifiedAt.IsZero() && !row.OwnerNotified {
 			tb.Fatalf("%s: persisted owner_notified_at without owner_notified: %+v", label, row)
 		}
 	}
@@ -2381,7 +2416,7 @@ func rapidRunRolloverCase(tb rapid.TB, hits map[string]int, c rapidRolloverCase)
 		snap.Daily.Calls != 0 || snap.Daily.ModelCalls != 0 || snap.Daily.AgentRuns != 0 ||
 		snap.Daily.InputTokens != 0 || snap.Daily.OutputTokens != 0 || snap.Daily.TotalTokens != 0 ||
 		snap.Daily.EstimatedCostUSD != 0 || snap.Daily.Breached || snap.Daily.BreachMetric != "" || snap.Daily.OwnerNotified ||
-		snap.Daily.OwnerNotifiedAt != nil {
+		!snap.Daily.OwnerNotifiedAt.IsZero() {
 		tb.Fatalf("%s: new daily window carried prior usage or bad bounds: got=%+v want [%v,%v) zero", c.name, snap.Daily, c.newDailyStart, c.newDailyEnd)
 	}
 	if c.monthRolls {

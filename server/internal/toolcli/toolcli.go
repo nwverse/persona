@@ -439,7 +439,7 @@ func (f failer) fail(code int, msg string, retry int) int {
 	out := map[string]any{"error": msg, "kind": kind}
 	if f.reportOp != "" && (code == exitUnavailable || code == exitRateLimited || code == exitInterrupted) {
 		out["op_id"] = f.reportOp
-		out["error"] = msg + " Retry the same report with --op-id " + f.reportOp + " before the original arguments."
+		out["error"] = msg + " Retry with the same arguments: personad tool report_to_supervisor --op-id " + f.reportOp + " ..."
 	}
 	if retry > 0 {
 		out["retry_after"] = retry
@@ -469,7 +469,7 @@ func firstText(res proto.ToolResult) string {
 }
 
 // byKind is the exit code of each kind of failure the hub, the node and the connectors name (proto.ToolError*).
-var byKind = map[string]int{proto.ToolErrorDeclined: exitDeclined, proto.ToolErrorUnavailable: exitUnavailable,
+var byKind = map[string]int{proto.ToolErrorInvalidArguments: exitFailed, proto.ToolErrorDeclined: exitDeclined, proto.ToolErrorUnavailable: exitUnavailable,
 	proto.ToolErrorRateLimited: exitRateLimited, proto.ToolErrorUnanswered: exitUnanswered}
 
 // waitFor is how the hub and the connectors say how long a rate limit lasts, for those that do not say it in

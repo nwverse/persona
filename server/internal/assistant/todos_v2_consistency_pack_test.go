@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
@@ -18,21 +21,21 @@ func TestTodosV2ConsistencyPackDirectionTreeDirectionID(t *testing.T) {
 	e := treeEnv(t)
 	setTodosV2Enabled(t, e.s, false)
 
-	explicitMove := e.task("Explicit direction overrides supervisor", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	explicitMove := e.task("Explicit direction overrides supervisor", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DirectionID = "conv_lead_b"
 	})
-	explicitUnknown := e.task("Explicit non-leader direction goes to secretary", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	explicitUnknown := e.task("Explicit non-leader direction goes to secretary", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DirectionID = "dir_non_leader"
 	})
-	originOnly := e.task("Unsupervised task with direction origin", func(todo *Todo) {
+	originOnly := e.task("Unsupervised task with direction origin", func(todo *todobook.Todo) {
 		todo.Origin = "conv_lead_b"
-		todo.directionStored = false
+		todo.DirectionStored = false
 	})
-	supFallback := e.task("Empty direction_id falls back to supervisor", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		todo.directionStored = false
+	supFallback := e.task("Empty direction_id falls back to supervisor", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		todo.DirectionStored = false
 	})
 
 	groupTasks := func(tree directionTree) map[string][]string {
@@ -95,7 +98,7 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		holdDigest(s)
 		waitsForReview(t, s, f, todo.ID, "Ready for review.")
 		cur := todoNow(s, todo.ID)
-		if cur.Supervision == nil || cur.Supervision.State != reviewPending || cur.Supervision.PendingSince == nil {
+		if cur.Supervision == nil || cur.Supervision.State != todobook.ReviewPending || cur.Supervision.PendingSince == nil {
 			t.Fatalf("expected pending_review with PendingSince, got %+v", cur.Supervision)
 		}
 		return s, todo.ID, *cur.Supervision.PendingSince
@@ -113,8 +116,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		s, todoID, since := newPending(t)
 		setSLA(t, s, 0)
 		s.superviseWatch(ctx, since.Add(3*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=0 should suppress %s, got %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=0 should suppress %s, got %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -123,18 +126,18 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		setSLA(t, s, 12)
 		// Before min(2h, 6h) = 2h -> no nudge.
 		s.superviseWatch(ctx, since.Add(2*time.Hour-time.Minute))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 emitted %s early: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 emitted %s early: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 		// At/past 12h ceiling -> no nudge (already escalated to needs_you).
 		s.superviseWatch(ctx, since.Add(12*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 emitted %s at ceiling: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 emitted %s at ceiling: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 		// Between 2h and 12h -> emits nudge.
 		s.superviseWatch(ctx, since.Add(3*time.Hour))
-		if !slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 did not emit %s inside [2h,12h): %v", sigReviewNudge, pendingKinds(s, todoID))
+		if !slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 did not emit %s inside [2h,12h): %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -143,8 +146,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		setSLA(t, s, 48)
 		// Past legacy hardcoded 24h, still < 48h -> must still emit nudge.
 		s.superviseWatch(ctx, since.Add(30*time.Hour))
-		if !slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=48 did not emit %s at 30h: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if !slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=48 did not emit %s at 30h: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -152,8 +155,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		s, todoID, since := newPending(t)
 		setSLA(t, s, 48)
 		s.superviseWatch(ctx, since.Add(48*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=48 emitted %s at 48h ceiling: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=48 emitted %s at 48h ceiling: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 }
@@ -184,20 +187,18 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 	}
 
 	// Set initial part_of and After links.
-	s.todos.mu.Lock()
-	s.todos.todos[step1.ID].PartOf = goalA.ID
-	s.todos.todos[step2.ID].PartOf = goalA.ID
-	s.todos.todos[step2.ID].After = []string{step1.ID}
-	s.todos.todos[step3.ID].PartOf = goalA.ID
-	s.todos.todos[step3.ID].After = []string{step2.ID}
-	s.todos.mu.Unlock()
+	bookEditRow(s, step1.ID, func(t *todobook.Todo) { t.PartOf = goalA.ID })
+	bookEditRow(s, step2.ID, func(t *todobook.Todo) { t.PartOf = goalA.ID })
+	bookEditRow(s, step2.ID, func(t *todobook.Todo) { t.After = []string{step1.ID} })
+	bookEditRow(s, step3.ID, func(t *todobook.Todo) { t.PartOf = goalA.ID })
+	bookEditRow(s, step3.ID, func(t *todobook.Todo) { t.After = []string{step2.ID} })
 
 	// 1. Reparenting step2 from goalA -> goalB must preserve its valid acyclic After=[step1].
 	w := reorganizeRequest(s, "full", fmt.Sprintf(`{"ids":[%q],"part_of":%q}`, step2.ID, goalB.ID))
 	if w.Code != http.StatusOK {
 		t.Fatalf("reparent step2: code=%d body=%s", w.Code, w.Body.String())
 	}
-	got2, _ := s.todoNow(step2.ID)
+	got2, _ := s.book().Now(step2.ID)
 	if got2.PartOf != goalB.ID || !slices.Equal(got2.After, []string{step1.ID}) {
 		t.Fatalf("reparent step2: part_of=%q after=%v, want %q / [%s]", got2.PartOf, got2.After, goalB.ID, step1.ID)
 	}
@@ -207,7 +208,7 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("promote step2: code=%d body=%s", w.Code, w.Body.String())
 	}
-	got2, _ = s.todoNow(step2.ID)
+	got2, _ = s.book().Now(step2.ID)
 	if got2.PartOf != "" || !slices.Equal(got2.After, []string{step1.ID}) {
 		t.Fatalf("promote step2: part_of=%q after=%v, want \"\" / [%s]", got2.PartOf, got2.After, step1.ID)
 	}
@@ -217,7 +218,7 @@ func TestTodosV2ConsistencyPackReorganizePreservesValidAfter(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("reparent step3: code=%d body=%s", w.Code, w.Body.String())
 	}
-	got3, _ := s.todoNow(step3.ID)
+	got3, _ := s.book().Now(step3.ID)
 	if got3.PartOf != goalB.ID || !slices.Equal(got3.After, []string{step2.ID}) {
 		t.Fatalf("reparent step3: part_of=%q after=%v, want %q / [%s]", got3.PartOf, got3.After, goalB.ID, step2.ID)
 	}

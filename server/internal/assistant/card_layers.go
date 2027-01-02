@@ -3,16 +3,18 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // The card ledger records the decision rights behind each card or push. The owner decides only six
@@ -29,38 +31,38 @@ const (
 )
 
 const (
-	cardSecretForm         = "secret_form"        // the manager's own secret or form card (secret_run, secret_store, secret_handoff)
-	cardAgentSecretForm    = "agent_secret_form"  // an Agent's card asking for a password, fields or an MCP form (elicitation)
-	cardConfirmOutbound    = "confirm_outbound"   // outboundonce.Gate: a conversation hands sensitive words to another Agent
-	cardOutboundWrite      = "outbound_write"     // a connector's write the gate left to the owner (mail_send, a chat message, a comment)
-	cardLeaderNeedsUser    = "leader_needs_user"  // a task waited on the owner (needs_user); before decision rights it was pushed straight to them, kept for the history it counts
-	cardDecision           = "decision"           // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
-	cardTodoRemind         = "todo_remind"        // todo_plan.go: a reminder the owner set
-	cardHealthWater        = "health_water"       // health_water.go: the water reminders the owner switched on
-	cardHealthClaim        = "health_claim"       // service_run.go, healthtell.TellToClaim: Health needs its extension after an upgrade
-	cardPageAlert          = "page_alert"         // views/pages_alert.go: a watch page's alert rule newly tripped
-	cardExternalWatch      = "external_watch"     // inbox_external_watch.go: a deterministic external watch rule matched
-	cardMinutesReady       = "minutes_ready"      // kb_minutes.go: a recording's minutes
-	cardWeeklyReview       = "weekly_review"      // a saved weekly review notification
-	cardDayRecap           = "day_recap"          // kb_day.go: the day's recap
-	cardBriefFallback      = "brief_fallback"     // briefing_fallback.go: the briefing itself, when its run failed
-	cardNodeUpdateFailed   = "node_update_failed" // main.go, nodeupdate.FailedNotice: an automatic update failed (#24921)
-	cardAgentDone          = "agent_done"         // fleet_push.go: a turn finished (the devices' "done" pushes setting)
-	cardAskEscalated       = "ask_escalated"      // ask_route.go: legacy/fallback ask_escalate source kept for historical rows and untagged escalations
-	cardPlanWaiting        = "plan_waiting"       // tasks_plan.go: a plan waits for Start
-	cardPlanMoney          = "plan_money"         // tasks_plan.go: a plan waits for Start: a task spends money
-	cardPlanOutward        = "plan_outward"       // tasks_plan.go: a plan waits for Start: a task speaks outward as the owner
-	cardPlanIrreversible   = "plan_irreversible"  // tasks_plan.go: a plan waits for Start: an irreversible step not agreed
-	cardAgentPlan          = "agent_plan"         // an Agent's plan approval card
-	cardTaskFailed         = "task_failed"        // supervise_events.go notifyTaskFailed
-	cardAgentPermission    = "agent_permission"   // an Agent's tool approval
-	cardAgentQuestion      = "agent_question"     // an Agent's question or screen dialog
-	cardAgentReply         = "agent_reply"        // agents_reply.go: an Agent still waits for an answer
-	cardRelayRefusal       = "relay_refusal"      // relay_refusal.go
-	cardAskHeld            = "ask_held"           // ask_route.go quietRemind
-	cardAskUser            = "ask_user"           // a conversation's ask_user question
-	cardManagerQuestion    = "manager_question"   // another question card of the manager's own tools
-	cardToolPermission     = "tool_permission"    // an approval card of the manager's own tools (ask)
+	cardSecretForm         = "secret_form"                // the manager's own secret or form card (secret_run, secret_store, secret_handoff)
+	cardAgentSecretForm    = "agent_secret_form"          // an Agent's card asking for a password, fields or an MCP form (elicitation)
+	cardConfirmOutbound    = "confirm_outbound"           // outboundonce.Gate: a conversation hands sensitive words to another Agent
+	cardOutboundWrite      = "outbound_write"             // a connector's write the gate left to the owner (mail_send, a chat message, a comment)
+	cardLeaderNeedsUser    = "leader_needs_user"          // a task waited on the owner (needs_user); before decision rights it was pushed straight to them, kept for the history it counts
+	cardDecision           = "decision"                   // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
+	cardTodoRemind         = "todo_remind"                // todo_plan.go: a reminder the owner set
+	cardHealthWater        = "health_water"               // health_water.go: the water reminders the owner switched on
+	cardHealthClaim        = "health_claim"               // service_run.go, healthtell.TellToClaim: Health needs its extension after an upgrade
+	cardPageAlert          = platform.CardSourcePageAlert // views/pages_alert.go: a watch page's alert rule newly tripped
+	cardExternalWatch      = "external_watch"             // inbox_external_watch.go: a deterministic external watch rule matched
+	cardMinutesReady       = "minutes_ready"              // kb_minutes.go: a recording's minutes
+	cardWeeklyReview       = "weekly_review"              // a saved weekly review notification
+	cardDayRecap           = "day_recap"                  // kb_day.go: the day's recap
+	cardBriefFallback      = "brief_fallback"             // briefing_fallback.go: the briefing itself, when its run failed
+	cardNodeUpdateFailed   = "node_update_failed"         // main.go, nodeupdate.FailedNotice: an automatic update failed (#24921)
+	cardAgentDone          = "agent_done"                 // fleet_push.go: a turn finished (the devices' "done" pushes setting)
+	cardAskEscalated       = "ask_escalated"              // ask_route.go: legacy/fallback ask_escalate source kept for historical rows and untagged escalations
+	cardPlanWaiting        = "plan_waiting"               // tasks_plan.go: a plan waits for Start
+	cardPlanMoney          = "plan_money"                 // tasks_plan.go: a plan waits for Start: a task spends money
+	cardPlanOutward        = "plan_outward"               // tasks_plan.go: a plan waits for Start: a task speaks outward as the owner
+	cardPlanIrreversible   = "plan_irreversible"          // tasks_plan.go: a plan waits for Start: an irreversible step not agreed
+	cardAgentPlan          = "agent_plan"                 // an Agent's plan approval card
+	cardTaskFailed         = "task_failed"                // supervise_events.go notifyTaskFailed
+	cardAgentPermission    = "agent_permission"           // an Agent's tool approval
+	cardAgentQuestion      = "agent_question"             // an Agent's question or screen dialog
+	cardAgentReply         = "agent_reply"                // agents_reply.go: an Agent still waits for an answer
+	cardRelayRefusal       = "relay_refusal"              // relay_refusal.go
+	cardAskHeld            = "ask_held"                   // ask_route.go quietRemind
+	cardAskUser            = "ask_user"                   // a conversation's ask_user question
+	cardManagerQuestion    = "manager_question"           // another question card of the manager's own tools
+	cardToolPermission     = "tool_permission"            // an approval card of the manager's own tools (ask)
 	cardTier1Fallback      = "tier1_fallback_tainted"
 	cardSettingsChange     = "settings_change"                   // persona_settings (settings_tool.go, extmgr self_settings.go)
 	cardRepositoryAdd      = "repository_add"                    // repository_add_tool.go
@@ -100,20 +102,19 @@ const (
 	cardAskEscalatedOutward      = "ask_escalated_outward"      // ask_route.go: ask_escalate with why_owner visible_to_others
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
 	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
-	cardHealthTellFailed     = platform.CardSourceHealthTellFailed // health.go: isolated Health track unconfirmed failure; owner must inspect in person
-	cardSettingsDirection    = "settings_direction"                // persona_settings: goals, direction, delivery bar or autonomy rules
-	cardSettingsOwnerKnows   = "settings_owner_knows"              // persona_settings: personal facts, triage rules, notification or privacy preferences
-	cardSettingsOutward      = "settings_outward"                  // persona_settings: outward identity or reply-relay settings
-	cardSettingsMoney        = "settings_money"                    // persona_settings: launcher, model or subscription tier selection
-	cardSettingsIrreversible = "settings_irreversible"             // persona_settings: data retention, module disable or mail account removal
-	cardSettingsInPerson     = "settings_in_person"                // persona_settings: password or secret form typed by the owner on the phone
-	cardOwnerDirection       = "owner_direction"                   // trusted server-produced owner decision card: goals and direction
-	cardOwnerKnows           = "owner_knows"                       // trusted server-produced owner decision card: only the owner knows
-	cardOwnerMoney           = "owner_money"                       // trusted server-produced owner decision card: money
-	cardOwnerIrreversible    = "owner_irreversible"                // trusted server-produced owner decision card: irreversible, never said
-	cardOwnerInPerson        = "owner_in_person"                   // trusted server-produced owner decision card: only the owner in person
-	cardOwnerTurnQuestion    = "owner_turn_question"               // an Agent's question in a turn the owner started, with no task supervising the session
-	cardAgentCardsToOwner    = "agent_cards_to_owner"              // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
+	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
+	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
+	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings
+	cardSettingsMoney        = "settings_money"        // persona_settings: launcher, model or subscription tier selection
+	cardSettingsIrreversible = "settings_irreversible" // persona_settings: data retention, module disable or mail account removal
+	cardSettingsInPerson     = "settings_in_person"    // persona_settings: password or secret form typed by the owner on the phone
+	cardOwnerDirection       = "owner_direction"       // trusted server-produced owner decision card: goals and direction
+	cardOwnerKnows           = "owner_knows"           // trusted server-produced owner decision card: only the owner knows
+	cardOwnerMoney           = "owner_money"           // trusted server-produced owner decision card: money
+	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
+	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
+	cardOwnerTurnQuestion    = "owner_turn_question"   // an Agent's question in a turn the owner started, with no task supervising the session
+	cardAgentCardsToOwner    = "agent_cards_to_owner"  // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
 )
 
 // Every push source is a constant above. cardCategories is its pure source-to-bucket table (kinds 1-6 decisions, 7 alerts/reminders, 0 none);
@@ -299,7 +300,7 @@ func cardLedgerReport(day string, rows []cardCount) string {
 	return cardpolicy.FormatLedgerReport(day, rows, cardCategoryOf)
 }
 
-// cardLedgerFrom is where the report comes from (relayMsg.From and Tool), cardLedgerTitle its label above the main
+// cardLedgerFrom is where the report comes from (relay.Message.From and Tool), cardLedgerTitle its label above the main
 const (
 	cardLedgerFrom  = "card_ledger"
 	cardLedgerTitle = "Card ledger"
@@ -323,14 +324,14 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
-	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+	if sc := s.selfCheck().ReportText(ctx, now); sc != "" {
 		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
 		}
-		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
+		if _, ok := s.keepRelayLater(main, relay.Message{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
 			return // the relay state could not be saved: tried again on the next tick
 		}
 		s.publish(ctx) // shown waiting above the main conversation's composer

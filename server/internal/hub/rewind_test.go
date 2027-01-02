@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,11 +20,11 @@ const rewindBody = `{"prompt":"fix the flaky test","occurrence":2,"prompts_after
 // full-device check and refusal before the node are covered in internal/hub/rewind's external tests.
 func TestRewindNeedsAFullDevice(t *testing.T) {
 	for _, role := range []string{roleAnswer, roleExtension} {
-		if allowed(principal{ID: "dev", Role: role}, http.MethodPost, "/api/v1/sessions/m1/s1/rewind") && role == roleAnswer {
+		if httpauth.Allowed(principal{ID: "dev", Role: role}.Role, http.MethodPost, "/api/v1/sessions/m1/s1/rewind") && role == roleAnswer {
 			t.Errorf("an answer-only device may POST the route")
 		}
 	}
-	if allowed(principal{ID: "dev_link", Role: roleLink}, http.MethodPost, "/api/v1/sessions/m1/s1/rewind") {
+	if httpauth.Allowed(principal{ID: "dev_link", Role: roleLink}.Role, http.MethodPost, "/api/v1/sessions/m1/s1/rewind") {
 		t.Error("a link may POST the route")
 	}
 	data, err := os.ReadFile("testdata/route_scopes.txt")
@@ -63,7 +64,7 @@ func TestSessionItemsPreservesTailBranches(t *testing.T) {
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	rn.hub.byID["m1"].peer = hubSide
+	rn.hub.reg().MachineByID("m1").peer = hubSide
 
 	r := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items", nil)
 	r.SetPathValue("mid", "m1")

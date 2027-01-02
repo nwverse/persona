@@ -12,22 +12,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // stalledTaskFixture is a supervised task whose Persona-started terminal Agent s1 begins a no-progress stretch at
 // base. The explicit supervision timestamp keeps supervisor action and session activity on the same fake clock.
-func stalledTaskFixture(t *testing.T, expect int) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func stalledTaskFixture(t *testing.T, expect int) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	return stalledTaskFixtureOn(t, nil, expect)
 }
 
-func stalledTaskFixtureOn(t *testing.T, st Store, expect int) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func stalledTaskFixtureOn(t *testing.T, st Store, expect int) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	var (
 		s    *Service
 		f    *fakeHub
-		todo Todo
+		todo todobook.Todo
 	)
 	ctx := context.Background()
 	if st == nil {
@@ -46,16 +49,14 @@ func stalledTaskFixtureOn(t *testing.T, st Store, expect int) (*Service, *fakeHu
 		}
 		todo = todoNow(s, created.ID)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.ExpectMinutes = expect
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	base := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.UpdatedAt = base
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.UpdatedAt = base })
 	todo = todoNow(s, todo.ID)
 	agent := proto.Session{
 		SessionID: todo.Agents[0].SessionID, MachineID: "box", Host: proto.EngineHerdr, PaneID: "w1:p1",
@@ -123,8 +124,8 @@ func TestTaskStalledClosesTerminalAtThreshold(t *testing.T) {
 				t.Fatalf("stopped Agents = %v, want only %s", stopped, agent.SessionID)
 			}
 			got := todoNow(s, todo.ID)
-			if got.DoneAt != nil || got.Supervision == nil || got.Supervision.state(got) != "timed_out" || taskState(got, nil) != "timed_out" {
-				t.Fatalf("the open task is not marked timed_out: %+v; supervision: %+v; public state: %q", got, got.Supervision, taskState(got, nil))
+			if got.DoneAt != nil || got.Supervision == nil || got.Supervision.StateOf(got) != "timed_out" || got.TaskState(nil) != "timed_out" {
+				t.Fatalf("the open task is not marked timed_out: %+v; supervision: %+v; public state: %q", got, got.Supervision, got.TaskState(nil))
 			}
 
 			s.superviseWatch(ctx, base.Add(tc.after+time.Hour))
@@ -181,12 +182,9 @@ func TestTaskStalledProgressAndSupervisorActionResetClock(t *testing.T) {
 func TestTaskStalledContinuationResumesOriginalSession(t *testing.T) {
 	s, f, todo, agent, base := stalledTaskFixture(t, 0)
 	// The production transcript reader requires a full session ID, unlike the short IDs sufficient for node-call fakes.
-	s.todos.mu.Lock()
-	delete(s.todos.activeBySession, [2]string{"box", agent.SessionID})
 	agent.SessionID = "agent-0001"
-	s.todos.todos[todo.ID].Agents[0].SessionID = agent.SessionID
-	s.todos.activeBySession[[2]string{"box", agent.SessionID}] = todo.ID
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].SessionID = agent.SessionID })
+	bookSetActiveSession(s, "box", agent.SessionID, todo.ID)
 	todo = todoNow(s, todo.ID)
 	f.setSessions("box", agent)
 	ctx := context.Background()
@@ -232,7 +230,7 @@ func TestTaskStalledContinuationResumesOriginalSession(t *testing.T) {
 	f.mu.Unlock()
 	for _, call := range calls {
 		switch call.Method {
-		case deviceSessionRetire, "session.close", deviceSessionArchive, deviceWorkspaceClose, "worktree.remove":
+		case deviceSessionRetire, "session.close", nativearchive.SessionArchive, deviceWorkspaceClose, "worktree.remove":
 			t.Fatalf("timeout or continuation discarded retained state with %s", call.Method)
 		}
 	}
@@ -256,7 +254,7 @@ func TestTaskStalledInvalidConversationRejectsManualContinue(t *testing.T) {
 			ctx := context.Background()
 			s.superviseWatch(ctx, base)
 			s.superviseWatch(ctx, base.Add(time.Hour))
-			if got := todoNow(s, todo.ID); got.Supervision == nil || got.Supervision.state(got) != reviewTimedOut {
+			if got := todoNow(s, todo.ID); got.Supervision == nil || got.Supervision.StateOf(got) != reviewTimedOut {
 				t.Fatalf("setup did not produce a timed-out task: %+v", got.Supervision)
 			}
 
@@ -312,11 +310,11 @@ func TestForegroundStallAlertsOnceWithoutAgentControl(t *testing.T) {
 	s.superviseWatch(ctx, now)
 	waitFor(t, "the foreground stall alert", func() bool { return alerts() == 1 })
 	s.superviseWatch(ctx, now.Add(time.Minute))
-	if seen := supervisionOf(s, f, todo.ID); slices.Contains(seen.pending, sigForegroundStalled) || alerts() != 1 {
+	if seen := supervisionOf(s, f, todo.ID); slices.Contains(seen.pending, supervisequeue.SigForegroundStalled) || alerts() != 1 {
 		t.Fatalf("the same quiet stretch alerted again: %+v", seen)
 	}
 	signals := watchSignals(todo, []proto.Session{agent}, now)
-	if len(signals) != 1 || signals[0].Kind != sigForegroundStalled {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigForegroundStalled {
 		t.Fatalf("unexpected foreground stall signals: %+v", signals)
 	}
 	agent.ForegroundStalledSince = 0
@@ -348,7 +346,7 @@ func TestTaskStalledStopFailureDoesNotMarkTimedOut(t *testing.T) {
 		t.Fatalf("the threshold did not attempt one stop: %v", calls)
 	}
 	got := todoNow(s, todo.ID)
-	if got.DoneAt != nil || got.Supervision == nil || got.Supervision.state(got) == "timed_out" || taskState(got, nil) == "timed_out" {
+	if got.DoneAt != nil || got.Supervision == nil || got.Supervision.StateOf(got) == "timed_out" || got.TaskState(nil) == "timed_out" {
 		t.Fatalf("failed stop marked the task timed out: %+v", got)
 	}
 	seen := supervisionOf(s, f, todo.ID)
@@ -375,14 +373,14 @@ func TestTaskStalledPollingStopFailureRetriesWithoutReset(t *testing.T) {
 			if len(calls) != 1 {
 				t.Fatalf("minute %d: first stop calls = %v, want one", i, calls)
 			}
-			if got := todoNow(s, todo.ID); got.Supervision.state(got) != "timeout_closing" {
+			if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) != "timeout_closing" {
 				t.Fatalf("failed stop did not retain its close intent: %+v", got.Supervision)
 			}
 		case 61:
 			if len(calls) != 2 {
 				t.Fatalf("minute %d: stop calls = %v, polling restarted the full timeout", i, calls)
 			}
-			if got := todoNow(s, todo.ID); got.Supervision.state(got) != "timed_out" {
+			if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) != "timed_out" {
 				t.Fatalf("successful retry did not mark the task timed out: %+v", got.Supervision)
 			}
 		}
@@ -402,7 +400,7 @@ func TestTaskStalledRuntimeOnlyReminds(t *testing.T) {
 		t.Fatalf("runtime-owned session was stopped: %v", calls)
 	}
 	got := todoNow(s, todo.ID)
-	if got.Supervision == nil || got.Supervision.state(got) == "timed_out" || taskState(got, nil) == "timed_out" {
+	if got.Supervision == nil || got.Supervision.StateOf(got) == "timed_out" || got.TaskState(nil) == "timed_out" {
 		t.Fatalf("runtime-owned session's task was marked timed out: %+v", got)
 	}
 	waitFor(t, "the runtime session's existing stalled reminder", func() bool {
@@ -423,10 +421,10 @@ func TestTaskStalledRegressionExclusions(t *testing.T) {
 		state string
 		edit  func(*proto.Session)
 	}{
-		{"waiting for review", reviewPending, nil},
-		{"waiting for owner input", reviewNeedsUser, nil},
-		{"waiting for personal verification", reviewUserCheck, nil},
-		{"intentionally parked", reviewParked, nil},
+		{"waiting for review", todobook.ReviewPending, nil},
+		{"waiting for owner input", todobook.ReviewNeedsUser, nil},
+		{"waiting for personal verification", todobook.ReviewUserCheck, nil},
+		{"intentionally parked", todobook.ReviewParked, nil},
 		{"assistant conversation", "", func(agent *proto.Session) { agent.Assistant = true }},
 		{"not started by Persona", "", func(agent *proto.Session) { agent.StartedByPersona = false }},
 		{"outside a terminal", "", func(agent *proto.Session) { agent.PaneID = "" }},
@@ -436,12 +434,12 @@ func TestTaskStalledRegressionExclusions(t *testing.T) {
 			s, f, todo, agent, base := stalledTaskFixture(t, 0)
 			ctx := context.Background()
 			switch tc.state {
-			case reviewPending, reviewNeedsUser, reviewUserCheck:
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = tc.state; return true }); err != nil {
+			case todobook.ReviewPending, todobook.ReviewNeedsUser, todobook.ReviewUserCheck:
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = tc.state; return true }); err != nil {
 					t.Fatal(err)
 				}
-			case reviewParked:
-				seedLegacyPark(t, s, todo.ID, "wait for the vendor's scheduled answer", parkSomeoneElse, "3d")
+			case todobook.ReviewParked:
+				seedLegacyPark(t, s, todo.ID, "wait for the vendor's scheduled answer", todobook.ParkSomeoneElse, "3d")
 			}
 			if tc.edit != nil {
 				tc.edit(&agent)
@@ -453,7 +451,7 @@ func TestTaskStalledRegressionExclusions(t *testing.T) {
 				t.Fatalf("excluded session was stopped: %v", calls)
 			}
 			got := todoNow(s, todo.ID)
-			if got.Supervision == nil || got.Supervision.state(got) == "timed_out" || taskState(got, nil) == "timed_out" {
+			if got.Supervision == nil || got.Supervision.StateOf(got) == "timed_out" || got.TaskState(nil) == "timed_out" {
 				t.Fatalf("excluded task was marked timed out: %+v", got)
 			}
 		})
@@ -506,13 +504,13 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 				t.Fatalf("minute %d: live workflows were stopped: %v", i, calls)
 			}
 			seen := supervisionOf(s, f, todo.ID)
-			if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" ||
-				slices.Contains(seen.pending, sigNoProgress) || seen.told[todo.ID+"|"+sigNoProgress] != "" ||
-				slices.Contains(seen.pending, sigAllStopped) || seen.told[todo.ID+"|"+sigAllStopped] != "" {
+			if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" ||
+				slices.Contains(seen.pending, supervisequeue.SigNoProgress) || seen.told[todo.ID+"|"+supervisequeue.SigNoProgress] != "" ||
+				slices.Contains(seen.pending, supervisequeue.SigAllStopped) || seen.told[todo.ID+"|"+supervisequeue.SigAllStopped] != "" {
 				t.Fatalf("minute %d: live workflows raised stall signal: pending=%v told=%v", i, seen.pending, seen.told)
 			}
 		}
-		if got := todoNow(s, todo.ID); got.Supervision.state(got) == reviewTimedOut || got.Supervision.state(got) == reviewClosing {
+		if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) == reviewTimedOut || got.Supervision.StateOf(got) == reviewClosing {
 			t.Fatalf("task with live workflows entered timeout state: %+v", got.Supervision)
 		}
 
@@ -556,7 +554,7 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 				t.Fatalf("minute %d: running workflow was stopped: %v", i, calls)
 			}
 			seen := supervisionOf(s, f, todo.ID)
-			if slices.Contains(seen.pending, sigStalled) || slices.Contains(seen.pending, sigAllStopped) {
+			if slices.Contains(seen.pending, supervisequeue.SigStalled) || slices.Contains(seen.pending, supervisequeue.SigAllStopped) {
 				t.Fatalf("minute %d: advancing workflow raised unexpected signal: pending=%v", i, seen.pending)
 			}
 		}
@@ -586,7 +584,7 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 					t.Fatalf("%s was stopped: %v", tc.name, calls)
 				}
 				seen := supervisionOf(s, f, todo.ID)
-				if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" {
+				if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" {
 					t.Fatalf("%s raised stalled: pending=%v told=%v", tc.name, seen.pending, seen.told)
 				}
 			})
@@ -656,13 +654,13 @@ func TestTaskStalledHandledBySupervisorDoesNotTimeOut(t *testing.T) {
 					s.superviseWatch(ctx, now)
 				}
 				waitFor(t, "no_progress supervision digest", func() bool {
-					return len(stalledSignalsFor(f, todo.ID, sigNoProgress)) == 1
+					return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigNoProgress)) == 1
 				})
 			} else {
 				s.superviseWatch(ctx, base)
 				s.superviseWatch(ctx, base.Add(21*time.Minute))
 				waitFor(t, "stalled supervision digest", func() bool {
-					return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 1
+					return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 1
 				})
 			}
 			if tc.handle != nil {
@@ -683,12 +681,12 @@ func TestTaskStalledHandledBySupervisorDoesNotTimeOut(t *testing.T) {
 			calls := retireCalls(f)
 			got := todoNow(s, todo.ID)
 			if tc.wantStop {
-				if len(calls) != 1 || calls[0] != deviceSessionStop+" stop_cause=timeout" || got.Supervision.state(got) != reviewTimedOut {
+				if len(calls) != 1 || calls[0] != deviceSessionStop+" stop_cause=timeout" || got.Supervision.StateOf(got) != reviewTimedOut {
 					t.Fatalf("unhandled stall did not time out: calls=%v supervision=%+v", calls, got.Supervision)
 				}
 				return
 			}
-			if len(calls) != 0 || got.Supervision.state(got) == reviewTimedOut || got.Supervision.state(got) == reviewClosing {
+			if len(calls) != 0 || got.Supervision.StateOf(got) == reviewTimedOut || got.Supervision.StateOf(got) == reviewClosing {
 				t.Fatalf("handled stall was timed out: calls=%v supervision=%+v", calls, got.Supervision)
 			}
 
@@ -704,7 +702,7 @@ func TestTaskStalledHandledBySupervisorDoesNotTimeOut(t *testing.T) {
 			f.setSessions("box", later)
 			s.superviseWatch(ctx, movedAt.Add(21*time.Minute))
 			waitFor(t, "second stalled signal for new stretch", func() bool {
-				return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 2
+				return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 2
 			})
 			s.superviseWatch(ctx, movedAt.Add(60*time.Minute))
 			if calls := retireCalls(f); len(calls) != 1 || calls[0] != deviceSessionStop+" stop_cause=timeout" {
@@ -723,7 +721,7 @@ func TestTaskStalledHandledSurvivesManagerRestart(t *testing.T) {
 	s.superviseWatch(ctx, base)
 	s.superviseWatch(ctx, base.Add(21*time.Minute))
 	waitFor(t, "stalled digest delivered", func() bool {
-		return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 1
+		return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 1
 	})
 
 	// Restart 1: before supervision_finish. The persisted hold keeps the stalled reference across restart.
@@ -734,13 +732,10 @@ func TestTaskStalledHandledSurvivesManagerRestart(t *testing.T) {
 
 	// Restart 2: after supervision_finish. The persisted handled-stall record prevents timed_out and duplicate stalled.
 	restarted2, f2 := newQuietServiceOn(t, store)
-	restarted2.todos.mu.Lock()
 	cp := todo
-	cp.Supervision = todo.Supervision.clone()
-	restarted2.todos.todos[cp.ID] = &cp
-	restarted2.todos.activeBySession[[2]string{agent.MachineID, agent.SessionID}] = cp.ID
-	restarted2.todos.loaded = true
-	restarted2.todos.mu.Unlock()
+	cp.Supervision = todo.Supervision.Clone()
+	seedTodoMap(restarted2, map[string]*todobook.Todo{cp.ID: &cp})
+	bookSetActiveSession(restarted2, agent.MachineID, agent.SessionID, cp.ID)
 	f2.setSessions("box", agent)
 
 	restarted2.superviseWatch(ctx, base.Add(60*time.Minute))
@@ -748,11 +743,11 @@ func TestTaskStalledHandledSurvivesManagerRestart(t *testing.T) {
 	if calls := retireCalls(f2); len(calls) != 0 {
 		t.Fatalf("handled stall was stopped after restart: %v", calls)
 	}
-	if got := todoNow(restarted2, todo.ID); got.Supervision.state(got) == reviewTimedOut || got.Supervision.state(got) == reviewClosing {
+	if got := todoNow(restarted2, todo.ID); got.Supervision.StateOf(got) == reviewTimedOut || got.Supervision.StateOf(got) == reviewClosing {
 		t.Fatalf("handled stall marked timed_out after restart: %+v", got.Supervision)
 	}
 	seen := supervisionOf(restarted2, f2, todo.ID)
-	if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" {
+	if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" {
 		t.Fatalf("handled stall re-emitted after restart: pending=%v told=%v", seen.pending, seen.told)
 	}
 }
@@ -767,7 +762,7 @@ func TestTaskStalledHandledStoreReadFailureFailsSafe(t *testing.T) {
 	if calls := retireCalls(f); len(calls) != 0 {
 		t.Fatalf("stopped Agent when handled-stall store could not be read: %v", calls)
 	}
-	if got := todoNow(s, todo.ID); got.Supervision.state(got) == reviewTimedOut || got.Supervision.state(got) == reviewClosing {
+	if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) == reviewTimedOut || got.Supervision.StateOf(got) == reviewClosing {
 		t.Fatalf("marked timed_out on unreadable handled-stall store: %+v", got.Supervision)
 	}
 }
@@ -777,12 +772,9 @@ func TestTaskStalledHandledStoreReadFailureFailsSafe(t *testing.T) {
 // clearing timed_out and retaining the original task and Agent link.
 func TestTaskStalledTimeoutStopAllowsAssistantResume(t *testing.T) {
 	s, f, todo, agent, base := stalledTaskFixture(t, 0)
-	s.todos.mu.Lock()
-	delete(s.todos.activeBySession, [2]string{"box", agent.SessionID})
 	agent.SessionID = "agent-0001"
-	s.todos.todos[todo.ID].Agents[0].SessionID = agent.SessionID
-	s.todos.activeBySession[[2]string{"box", agent.SessionID}] = todo.ID
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].SessionID = agent.SessionID })
+	bookSetActiveSession(s, "box", agent.SessionID, todo.ID)
 	todo = todoNow(s, todo.ID)
 	f.setSessions("box", agent)
 	ctx := context.Background()
@@ -792,7 +784,7 @@ func TestTaskStalledTimeoutStopAllowsAssistantResume(t *testing.T) {
 	if len(calls) != 1 || calls[0] != deviceSessionStop+" stop_cause=timeout" {
 		t.Fatalf("timeout stop calls = %v, want stop_cause=timeout", calls)
 	}
-	if got := todoNow(s, todo.ID); got.Supervision.state(got) != reviewTimedOut {
+	if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) != reviewTimedOut {
 		t.Fatalf("task not timed_out: %+v", got.Supervision)
 	}
 
@@ -825,7 +817,7 @@ func TestTaskStalledTimeoutStopAllowsAssistantResume(t *testing.T) {
 		t.Fatalf("session.start = %v, want %v", gotStarts, wantStart)
 	}
 	got := todoNow(s, todo.ID)
-	if got.Supervision == nil || got.Supervision.state(got) == reviewTimedOut || got.Supervision.state(got) == reviewClosing {
+	if got.Supervision == nil || got.Supervision.StateOf(got) == reviewTimedOut || got.Supervision.StateOf(got) == reviewClosing {
 		t.Fatalf("assistant resume did not clear timed_out: %+v", got.Supervision)
 	}
 	if len(got.Agents) != 1 || got.Agents[0].SessionID != agent.SessionID {

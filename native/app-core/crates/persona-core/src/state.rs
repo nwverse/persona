@@ -69,7 +69,7 @@ pub fn project_fixture(input: &FixtureInput) -> Result<Value, String> {
 }
 
 /// A state known to every client. A future wire value decodes as `Unknown`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
     #[serde(rename = "needs_you")]
@@ -79,6 +79,7 @@ pub enum AgentState {
     Idle,
     Offline,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -298,23 +299,29 @@ pub struct HubSession<'a> {
     pub seen_at: Option<i128>,
 }
 
-/// Parse the UTC RFC 3339 shape the hub emits. This is a calendar calculation, not a clock: no current time is read.
-/// The fractional part is truncated to nanoseconds. Offsets and impossible calendar fields are rejected.
+/// Parse a wire RFC 3339 instant as UTC nanoseconds since the Unix epoch. The hub can
+/// emit `Z` or a numeric offset. Validate the entire fraction but truncate it to nanoseconds.
 pub fn utc_timestamp(value: &str) -> Option<i128> {
     let b = value.as_bytes();
-    if b.len() < 20 || b.last() != Some(&b'Z') {
+    if b.len() < 20 {
         return None;
     }
-    let number = |start: usize, len: usize| -> Option<i128> {
-        let bytes = b.get(start..start + len)?;
-        if !bytes.iter().all(u8::is_ascii_digit) {
-            return None;
+    // Four-digit years bound the day count and UTC seconds (including the
+    // offset) to well within i64. Only the final nanosecond result needs i128.
+    let number = |start: usize, len: usize| -> Option<i64> {
+        let mut n = 0;
+        for &byte in b.get(start..start + len)? {
+            let digit = byte.wrapping_sub(b'0');
+            if digit >= 10 {
+                return None;
+            }
+            n = n * 10 + i64::from(digit);
         }
-        Some(bytes.iter().fold(0_i128, |n, digit| n * 10 + i128::from(digit - b'0')))
+        Some(n)
     };
     if b.get(4) != Some(&b'-')
         || b.get(7) != Some(&b'-')
-        || b.get(10) != Some(&b'T')
+        || !matches!(b.get(10), Some(b'T' | b't'))
         || b.get(13) != Some(&b':')
         || b.get(16) != Some(&b':')
     {
@@ -328,35 +335,41 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
     let second = number(17, 2)?;
     if !(1..=12).contains(&month)
         || day < 1
-        || day > i128::from(days_in_month(year, month))
+        || day > i64::from(days_in_month(year, month))
         || hour >= 24
         || minute >= 60
         || second >= 60
     {
         return None;
     }
-    let fraction = if b.get(19) == Some(&b'.') {
-        let digits = &b[20..b.len() - 1];
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    let (zone_start, fraction) = if b[19] == b'.' {
+        let digits = b[20..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 {
             return None;
         }
-        digits
-            .iter()
-            .take(9)
-            .fold(0_i128, |n, digit| n * 10 + i128::from(digit - b'0'))
-            * 10_i128.pow(9_u32.saturating_sub(u32::try_from(digits.len().min(9)).ok()?))
+        let precision = digits.min(9);
+        (20 + digits, number(20, precision)? * 10_i64.pow(9 - precision as u32))
     } else {
-        if b.len() != 20 {
-            return None;
-        }
-        0
+        (19, 0)
     };
-    Some(
-        ((days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000_000_000) + fraction,
-    )
+    let offset = match &b[zone_start..] {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = number(zone_start + 1, 2)?;
+            let minutes = number(zone_start + 4, 2)?;
+            if hours >= 24 || minutes >= 60 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(i128::from(local - offset) * 1_000_000_000 + i128::from(fraction))
 }
 
-fn days_in_month(year: i128, month: i128) -> u8 {
+pub(crate) fn days_in_month(year: i64, month: i64) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -367,8 +380,8 @@ fn days_in_month(year: i128, month: i128) -> u8 {
 }
 
 // Howard Hinnant's proleptic-Gregorian days_from_civil, with 1970-01-01 as day zero.
-fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
-    let year = year - i128::from(month <= 2);
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
     let shifted_month = month + if month > 2 { -3 } else { 9 };
@@ -480,6 +493,28 @@ pub struct LegacyCard {
     /// The card's task's supervisor answers it first.
     #[serde(default)]
     pub delegating: bool,
+}
+
+/// D11 ownership, shared by the old-hub five-phase view and the complete Agents row projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CardOwner {
+    User,
+    Assistant,
+    Supervisor,
+}
+
+impl CardOwner {
+    pub(crate) fn of(kind: &str, delegating: bool) -> Self {
+        Self::from_delegation(kind == "question", delegating)
+    }
+
+    pub(crate) fn from_delegation(question: bool, delegating: bool) -> Self {
+        match (delegating, question) {
+            (false, _) => Self::User,
+            (true, true) => Self::Assistant,
+            (true, false) => Self::Supervisor,
+        }
+    }
 }
 
 /// The owner's mute switches, keyed `machine/session` and `machine/space`.
@@ -773,10 +808,10 @@ pub fn legacy_views_with(
         }
         let own = own_cards.entry(asker.as_str()).or_default();
         own.total += 1;
-        if !card.delegating {
-            own.has_owner_card = true;
-        } else if card.kind != "question" {
-            own.supervised += 1;
+        match CardOwner::of(&card.kind, card.delegating) {
+            CardOwner::User => own.has_owner_card = true,
+            CardOwner::Supervisor => own.supervised += 1,
+            CardOwner::Assistant => {}
         }
     }
 
@@ -848,4 +883,96 @@ pub fn legacy_views_with(
             KeyedView { id: key.clone(), view }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{FixtureInput, project_fixture, utc_timestamp};
+
+    #[test]
+    fn equivalent_instants_keep_subsecond_precision() {
+        for (wire, utc) in [
+            ("2026-11-10T16:00:00+08:00", "2026-11-10T08:00:00Z"),
+            ("2026-11-10T03:00:00-05:00", "2026-11-10T08:00:00Z"),
+            ("2024-03-01T07:59:59.123+08:00", "2024-02-29T23:59:59.123Z"),
+            ("2023-12-31T18:30:00.123456-05:30", "2024-01-01T00:00:00.123456Z"),
+            ("2000-02-29t00:00:00.1234567899z", "2000-02-29T00:00:00.123456789Z"),
+        ] {
+            assert_eq!(utc_timestamp(wire), Some(utc_timestamp(utc).unwrap()), "{wire}");
+        }
+        assert_eq!(utc_timestamp("1970-01-01T07:59:59.999999999+08:00"), Some(-1));
+    }
+
+    #[test]
+    fn every_numeric_zone_shifts_local_epoch_by_its_signed_offset() {
+        for minutes in 0..24 * 60 {
+            for (sign, direction) in [('+', 1), ('-', -1)] {
+                let wire = format!(
+                    "1970-01-01T00:00:00.123456789{sign}{:02}:{:02}",
+                    minutes / 60,
+                    minutes % 60
+                );
+                let expected = 123_456_789 - direction * minutes * 60_000_000_000_i128;
+                assert_eq!(utc_timestamp(&wire), Some(expected), "{wire}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_dates_fractions_and_zones() {
+        for invalid in [
+            "not a date",
+            "2026-00-01T00:00:00Z",
+            "2026-13-01T00:00:00+08:00",
+            "2026-04-31T00:00:00Z",
+            "1900-02-29T00:00:00-05:30",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60+00:00",
+        ] {
+            assert_eq!(utc_timestamp(invalid), None, "{invalid}");
+        }
+        for suffix in [
+            "",
+            ".",
+            ".Z",
+            ".+08:00",
+            ".1",
+            ".123456789xZ",
+            "Z+08:00",
+            "+08:00Z",
+            "+24:00",
+            "-24:00",
+            "+00:60",
+            "-05:60",
+            "+0800",
+            "+08-00",
+            "+8:00",
+            "++1:00",
+            "+08:-1",
+            "-05:0x",
+            "-05:30 ",
+            "±08:00",
+        ] {
+            let wire = format!("2026-01-01T00:00:00{suffix}");
+            assert_eq!(utc_timestamp(&wire), None, "{wire}");
+        }
+    }
+
+    #[test]
+    fn hub_state_compares_seen_tolerance_in_utc_and_rejects_invalid_times() {
+        let state = |seen| {
+            project_fixture(&FixtureInput {
+                kind: "hub_state".into(),
+                input: serde_json::json!({
+                    "session": {"status":"done", "pending_interactions":0, "updated_at":"2024-03-01T08:00:02+08:00"},
+                    "seen_at": seen
+                }),
+            })
+        };
+        assert_eq!(state("2024-02-29T18:30:00-05:30").unwrap()["state"], "idle");
+        assert_eq!(state("2024-02-29T23:59:59.999999999Z").unwrap()["state"], "unread");
+        assert!(state("2024-03-01T08:00:02+24:00").is_err());
+    }
 }

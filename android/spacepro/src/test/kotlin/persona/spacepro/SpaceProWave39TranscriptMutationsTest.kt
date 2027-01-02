@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -357,6 +358,54 @@ class SpaceProWave39TranscriptMutationsTest {
         controller.deleteUndeliveredMessage(session.key, "u-fail", expectedHubGen = hubGen)
         scope.advanceUntilIdle()
         assertEquals(listOf("u-fail"), deletedIds)
+    }
+
+    /**
+     * Send now on a queue the hub no longer holds (#33727): the refusal still shows as nothing queued, and the session
+     * and its items are read again so the phantom queued rows clear. Other refusals leave the session alone.
+     */
+    @Test
+    fun sendNowRefusedAsStaleReadsTheSessionAgain() = runTest {
+        val scope = TestScope(StandardTestDispatcher(testScheduler))
+        val session = testAgentSession(queued = listOf("already taken"))
+        val flow = MutableStateFlow(SpatialUiState(sessions = listOf(session)))
+        val refreshed = mutableListOf<Pair<SessionKey, Long>>()
+        var refusal: Throwable = HubFailure(HubError.Server, status = 409, code = "nothing_queued", message = "Nothing is queued")
+        val coord = SpatialTranscriptMutationsCoordinator(
+            hubStorageLock = Any(),
+            state = flow,
+            defaultScope = scope,
+            currentGenLocked = { 7L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            onRefreshSessionsAndItems = { key, gen -> refreshed += key to gen },
+            onOpenForkedSession = { _, _ -> },
+        )
+        coord.chatActionsOverride = object : ChatActions {
+            override suspend fun isMuted(session: Session) = false
+            override suspend fun execute(session: Session, action: ChatAction) = ChatActionResult.Done
+            override suspend fun verify(session: Session, action: ChatAction) = ChatActionResult.Done
+            override suspend fun sendQueuedNow(session: Session) { throw refusal }
+        }
+        val errorKind = { flow.value.transcriptMutationsBySession[session.key]?.feedbackErrorKind }
+
+        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        scope.advanceUntilIdle()
+        assertEquals(SpatialTranscriptMutationErrorKind.NothingQueued, errorKind())
+        assertEquals(listOf(session.key to 7L), refreshed)
+
+        refusal = HubFailure(HubError.Server, status = 409, code = "send_now_unrecognized", message = "Not recognized")
+        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        scope.advanceUntilIdle()
+        assertEquals(SpatialTranscriptMutationErrorKind.Refused, errorKind())
+        assertEquals(2, refreshed.size)
+
+        refusal = HubFailure(HubError.Server, status = 409, code = "node_outdated", message = "Update the node")
+        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        scope.advanceUntilIdle()
+        assertEquals(SpatialTranscriptMutationErrorKind.NodeOutdated, errorKind())
+        assertEquals(2, refreshed.size)
     }
 
     @Test
@@ -721,14 +770,10 @@ class SpaceProWave39TranscriptMutationsTest {
             exported = metaObj["exported"]!!.jsonPrimitive.content,
         )
 
-        val cases = root["cases"]!!.jsonArray
-        assertEquals("Expected 5 canonical chat-export cases", 5, cases.size)
-        for (caseEl in cases) {
-            val c = caseEl.jsonObject
-            val caseName = c["name"]!!.jsonPrimitive.content
+        fun checkExport(c: JsonObject, header: SpatialTranscriptExportMeta, labels: SpatialTranscriptExportWords,
+                        expectedMarkdown: String, caseName: String) {
             val work = c["work"]!!.jsonPrimitive.booleanOrNull == true
             val partial = c["partial"]!!.jsonPrimitive.booleanOrNull == true
-            val expectedMarkdown = c["markdown"]!!.jsonPrimitive.content
             val rawItemsArray = c["items"]!!.jsonArray
             val items = ArrayList<Item>(rawItemsArray.size)
             val vizMeta = HashMap<String, SpatialExportVisualizationMeta>()
@@ -745,13 +790,41 @@ class SpaceProWave39TranscriptMutationsTest {
             }
             val actual = SpatialTranscriptActionsModel.exportItemsMarkdown(
                 items = items,
-                meta = meta,
-                words = words,
+                meta = header,
+                words = labels,
                 includeWork = work,
                 partial = partial,
                 visualizationMetaByItemId = vizMeta,
             )
             assertEquals("Canonical chat-export mismatch on case '$caseName'", expectedMarkdown, actual)
+        }
+
+        val cases = root["cases"]!!.jsonArray
+        assertEquals("Expected 5 canonical chat-export cases", 5, cases.size)
+        for (caseEl in cases) {
+            val c = caseEl.jsonObject
+            checkExport(c, meta, words, c.getValue("markdown").jsonPrimitive.content, c.getValue("name").jsonPrimitive.content)
+        }
+
+        // Optional live differential. The trace carries the Web reader's Markdown, never Rust answers.
+        System.getProperty("persona.chat.export.trace")?.let { path ->
+            val trace = lenientJson.parseToJsonElement(File(path).readText()).jsonArray
+            assertEquals(5 + (12 + 10 + 10) * 4, trace.size)
+            for ((i, entry) in trace.withIndex()) {
+                val input = entry.jsonObject.getValue("input").jsonObject
+                val header = input.getValue("meta").jsonObject
+                val exportMeta = SpatialTranscriptExportMeta(
+                    title = header.getValue("title").jsonPrimitive.content,
+                    agent = header.getValue("agent").jsonPrimitive.content,
+                    computer = header["computer"]?.jsonPrimitive?.contentOrNull,
+                    folder = header["folder"]?.jsonPrimitive?.contentOrNull,
+                    exported = header["exported"]?.jsonPrimitive?.content.orEmpty(),
+                )
+                val labels = input.getValue("words").jsonObject
+                val exportWords = words.copy(partialUnknown = labels.getValue("partialUnknown").jsonPrimitive.content)
+                checkExport(input, exportMeta, exportWords, entry.jsonObject.getValue("markdown").jsonPrimitive.content, "trace $i")
+            }
+            println("Space Pro: ${trace.size} complete exports matched Web")
         }
 
         // Verify UTC conversion on non-UTC offsets + pairing-link & Bearer redaction inside exportItemsMarkdown.

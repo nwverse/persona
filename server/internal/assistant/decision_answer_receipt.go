@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,21 +36,22 @@ func errAnswerRecorded(a *acceptance.Ask) error { return errRecordedChoice(a.Ans
 func errRecordedChoice(choice string) error {
 	return answerRecorded{i18n.Err("assistant-reports.answer_recorded", i18n.Args{"answer": clip(oneLine(choice), 80)})}
 }
-func (s *Service) blockedDecisionAnswer(ctx context.Context, id, asked string) (*acceptance.Ask, error) {
-	a, err := s.storedDecisionAnswer(ctx, id, asked)
-	if err != nil || a == nil || !a.Blocked() {
-		return nil, err
+func taskFactsLoader(ctx context.Context, s *Service, id string) func(*acceptance.Ask) (acceptance.Task, bool, error) {
+	return func(a *acceptance.Ask) (acceptance.Task, bool, error) {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return acceptance.Task{}, false, err
+		}
+		t, ok := s.book().Now(id)
+		return askTaskFacts(ctx, s, t, a), ok, nil
 	}
-	return a, nil
+}
+func (s *Service) blockedDecisionAnswer(ctx context.Context, id, asked string) (*acceptance.Ask, error) {
+	return s.accept.BlockedDecisionAnswer(id, asked, timeKeyLayout, errAnswerRecorded, taskFactsLoader(ctx, s, id))
 }
 func (s *Service) handBlockedAnswer(ctx context.Context, id, asked string) (acceptResult, error) {
 	return agentdelivery.HandBlockedStep(ctx, decisionReceiptHost{s}, &s.decisionSends, id, asked, timeKeyLayout, acceptance.ErrRoundOver,
 		func() (*agentdelivery.DecisionAnswerReceipt, error) {
-			a, err := s.blockedDecisionAnswer(ctx, id, asked)
-			if err != nil || a == nil {
-				return nil, err
-			}
-			return a.Answer, nil
+			return s.accept.BlockedDecisionReceipt(id, asked, timeKeyLayout, errAnswerRecorded, taskFactsLoader(ctx, s, id))
 		},
 		func(at time.Time, r agentdelivery.DecisionAnswerReceipt) (acceptResult, error) {
 			return s.recordedDeliveryFailure(ctx, id, at, r, errors.New(r.LastError))
@@ -58,41 +61,19 @@ func decisionReceiptKey(askedAt time.Time) string {
 	return agentdelivery.ReceiptKey(askedAt, timeKeyLayout)
 }
 func decisionAnswerResult(a *acceptance.Ask) acceptResult {
-	if a == nil || a.Answer == nil {
-		return acceptResult{}
-	}
-	delivery, err := a.Answer.Outcome()
-	return acceptResult{taken: true, delivery: delivery, undelivered: err}
+	delivery, err, ok := a.DecisionOutcome()
+	return acceptResult{taken: ok, delivery: delivery, undelivered: err}
 }
-func (s *Service) storedDecisionAnswer(ctx context.Context, id, asked string) (*acceptance.Ask, error) {
-	at, err := time.Parse(timeKeyLayout, asked)
-	if err != nil {
-		return nil, nil
-	}
-	a, readable, ok := s.accept.Read(id)
-	if !readable {
-		return nil, acceptance.ErrStore
-	}
-	if !ok || a.Answer == nil || !a.AskedAt.Equal(at) {
-		return nil, nil
-	}
-	a.Answer, err = agentdelivery.PrepareStoredReceipt(a.Answer, at, a.Chosen, a.Recommend, a.TextDelivery == acceptance.TextAgent, acceptance.ErrRoundOver, errAnswerRecorded(&a))
-	return &a, err
+func (s *Service) storedDecisionAnswer(_ context.Context, id, asked string) (*acceptance.Ask, error) {
+	return s.accept.StoredDecisionAnswer(id, asked, timeKeyLayout, errAnswerRecorded)
 }
 func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice string, rawText ...string) (acceptResult, bool, error) {
-	a, err := s.storedDecisionAnswer(ctx, id, asked)
-	if err != nil || a == nil {
-		return acceptResult{}, a != nil, err
-	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return acceptResult{}, true, err
+	a, found, err := s.accept.ReplayDecisionAsk(id, asked, timeKeyLayout, errAnswerRecorded, taskFactsLoader(ctx, s, id))
+	if err != nil || !found {
+		return acceptResult{}, found, err
 	}
 	_, _, imgDigest := taskapp.DecisionReplyImagesFromContext(ctx)
-	fullText := ""
-	if len(rawText) > 0 {
-		fullText = rawText[0]
-	}
-	res, err := agentdelivery.ReplayDecision(&s.decisionSends, id, a.AskedAt, a.Answer, a.Recommend, choice, fullText, imgDigest, a.Blocked(), errAnswerRecorded(a), errDecisionOption,
+	res, err := agentdelivery.ReplayDecision(&s.decisionSends, id, a.AskedAt, a.Answer, a.Recommend, choice, agentdelivery.FirstText(rawText...), imgDigest, a.Blocked(), errAnswerRecorded(a), errDecisionOption,
 		func(mode string) error { return permconfirm.CheckReplayExecutionMode(ctx, mode) },
 		func() error {
 			if err := s.userDecided(ctx, id, a.AskedAt); err != nil && !errors.Is(err, db.ErrTodoStateConflict) {
@@ -112,18 +93,18 @@ func (s *Service) requireUnrecordedDecision(ctx context.Context, id string, at t
 
 type supervisorDecisionSettlementKey struct{}
 
-func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t Todo, a *acceptance.Ask, row db.TodoDecisionRow, relayText, answer string) (acceptResult, string, error) {
+func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t todobook.Todo, a *acceptance.Ask, row db.TodoDecisionRow, relayText, answer string) (acceptResult, string, error) {
 	// Perform the potentially slow Agent lookup before committing, then re-read the round: the owner may have closed
 	// or reopened the to-do while the lookup was in flight, so a stale answer is not inserted and only then refused.
 	s.taskAgents(ctx, t)
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	if !ok {
 		return acceptResult{}, "", db.ErrTodoNotFound
 	}
 	if a.Stale(taskFacts(cur)) || cur.DoneAt != nil && cur.DoneBy != db.DoneByAuto && cur.DoneBy != db.DoneByReview {
 		return acceptResult{}, "", db.ErrTodoCompleted
 	}
-	if index := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return answer == option.Label }); answer != "" && index >= 0 {
+	if index := slices.IndexFunc(a.Options, func(option todobook.DecisionOption) bool { return answer == option.Label }); answer != "" && index >= 0 {
 		if a.Options[index].ExecutionPermission != nil && ctx.Value(ownerDecisionCardKey{}) == true {
 			var err error
 			ctx, err = s.checkExecutionMode(ctx, cur, a, index)
@@ -136,7 +117,11 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if err := permconfirm.CheckReplayExecutionMode(ctx, row.ExecutionMode); err != nil {
 		return acceptResult{}, "", err
 	}
-	at := decisionNow()
+	cur, ok = s.book().ResidentForAnswer(id)
+	priorAgents, at := acceptance.PriorAgentsOf(taskFacts(cur)), decisionNow()
+	if !ok {
+		return acceptResult{}, "", db.ErrTodoNotFound
+	}
 	successor, _ := ctx.Value(successorRuntimeKey{}).(string)
 	storedImgs, _, imgDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	imagesKey := taskapp.DecisionReplyAskKey(a.AskedAt)
@@ -147,16 +132,14 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 			return s.attestationForAnswer(ctx, cur, a, answer, rowID)
 		},
 		acceptance.ErrRoundOver, acceptance.ErrStore, errRecordedChoice, s.logf,
-		func(r db.TodoDecisionRow, rec *agentdelivery.DecisionAnswerReceipt) (db.TodoDecisionRow, bool, error) {
+		func(r db.TodoDecisionRow, rec *agentdelivery.DecisionAnswerReceipt) (_ db.TodoDecisionRow, first bool, err error) {
 			commitCtx, images, apart := s.tasks.replyImages.BindDecisionCommit(ctx, s.todoDB(), imagesKey)
-			var first bool
-			var err error
 			recorded, r, first, err = s.accept.RecordAnswer(commitCtx, s.todoDB(), a.AskedAt, r, rec, func() error {
 				if !apart {
 					return nil
 				}
 				return s.tasks.replyImages.Save(ctx, s.store(), id, imagesKey, images)
-			})
+			}, priorAgents...)
 			return r, first, err
 		},
 		func(r db.TodoDecisionRow, first bool) error {
@@ -192,7 +175,7 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	if a.Answer.Delivery != decisionAnswerPending && !a.Blocked() {
 		return decisionAnswerResult(a), nil // another attempt finished before we acquired the send lock
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return acceptResult{}, db.ErrTodoNotFound
 	}
@@ -203,7 +186,7 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	readonlyHandoff := false
 	if receipt.ExecutionMode != "" {
 		pred, found := s.todoPredecessor(ctx, t)
-		readonlyHandoff = found && pred.agent.active() && pred.executionNeedsApproval() &&
+		readonlyHandoff = found && pred.agent.Active() && pred.executionNeedsApproval() &&
 			pred.agent.SessionID == receipt.SourceSession && pred.agent.MachineID == receipt.SourceMachine
 	}
 	grantsExecute := receipt.GrantsExecute || agentdelivery.OptionGrantsExecute(a.Options, cmp.Or(receipt.Answer, receipt.Choice))
@@ -212,8 +195,8 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	}
 	return s.submitDecision(ctx, t, a, receipt)
 }
-func deliverExecuteGatedDecision(ctx context.Context, s *Service, t Todo, a *acceptance.Ask, receipt agentdelivery.DecisionAnswerReceipt, askedAt time.Time, readonlyHandoff bool) (acceptResult, error) {
-	id, supervisor := t.ID, cmp.Or(supervisorOf(t), t.Origin)
+func deliverExecuteGatedDecision(ctx context.Context, s *Service, t todobook.Todo, a *acceptance.Ask, receipt agentdelivery.DecisionAnswerReceipt, askedAt time.Time, readonlyHandoff bool) (acceptResult, error) {
+	id, supervisor := t.ID, cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	targets, siblingOverlap := executeWakeTargetsAndOverlap(ctx, s, t, a, supervisor)
 	ops := decisionAskOps{decisionReceiptHost: decisionReceiptHost{s}, id: id, t: t, a: a}
 	return agentdelivery.DeliverExecuteGated(ctx, ops, s.decisionSends.ExecuteGate(), time.Now(), id, askedAt, decisionReceiptKey(askedAt), supervisor, targets, siblingOverlap, readonlyHandoff, receipt, s.scheduleDecisionAnswer,
@@ -221,7 +204,7 @@ func deliverExecuteGatedDecision(ctx context.Context, s *Service, t Todo, a *acc
 			return permconfirm.ExecutionHandoff(ctx, s.todoDB(), id, decisionReceiptKey(askedAt), receipt.ExecutionMode, receipt.SourceMachine, receipt.SourceSession)
 		},
 		func(sigKey, detail string) {
-			g := superviseSignal{Todo: id, Kind: sigIdle, Key: sigKey, Handoff: true, Detail: detail}
+			g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: sigKey, Handoff: true, Detail: detail}
 			if !readonlyHandoff && supervisor != "" && supervisor != s.settings(ctx).Main {
 				g.To = supervisor
 			}
@@ -235,11 +218,11 @@ func deliverExecuteGatedDecision(ctx context.Context, s *Service, t Todo, a *acc
 func releaseExecuteWakeTodo(s *Service, id string) {
 	s.decisionSends.ExecuteGate().ReleaseTodo(time.Now(), id, s.scheduleDecisionAnswer)
 }
-func executeWakeTargetsAndOverlap(ctx context.Context, s *Service, t Todo, a *acceptance.Ask, supervisor string) ([]string, bool) {
-	todos, asks := []Todo{t}, []*acceptance.Ask{a}
+func executeWakeTargetsAndOverlap(ctx context.Context, s *Service, t todobook.Todo, a *acceptance.Ask, supervisor string) ([]string, bool) {
+	todos, asks := []todobook.Todo{t}, []*acceptance.Ask{a}
 	if supervisor != "" {
-		open, _ := s.todos.read(ctx, nil, func(other *Todo) bool {
-			return other.ID != t.ID && other.DoneAt == nil && !other.Cancelled() && cmp.Or(supervisorOf(*other), other.Origin) == supervisor
+		open, _ := s.book().ReadSelected(ctx, nil, func(other todobook.Todo) bool {
+			return other.ID != t.ID && other.DoneAt == nil && !other.Cancelled() && cmp.Or(todobook.SupervisorOf(other), other.Origin) == supervisor
 		})
 		for _, other := range open {
 			if oa, ok := s.accept.Ask(other.ID); ok && oa.Check == "" && oa.OutsideID == "" &&
@@ -253,7 +236,7 @@ func executeWakeTargetsAndOverlap(ctx context.Context, s *Service, t Todo, a *ac
 	all := targetsForTodos(ctx, s, todos, asks)
 	return all[0], slices.ContainsFunc(all[1:], func(peer []string) bool { return agentdelivery.TargetsOverlap(all[0], peer) })
 }
-func targetsForTodos(ctx context.Context, s *Service, todos []Todo, asks []*acceptance.Ask) [][]string {
+func targetsForTodos(ctx context.Context, s *Service, todos []todobook.Todo, asks []*acceptance.Ask) [][]string {
 	ids := make([]string, len(todos))
 	for i, t := range todos {
 		ids[i] = t.ID
@@ -288,11 +271,11 @@ func targetsForTodos(ctx context.Context, s *Service, todos []Todo, asks []*acce
 	}
 	return out
 }
-func acquireSupervisorExecuteScope(ctx context.Context, s *Service, supervisor string, matched []Todo) {
+func acquireSupervisorExecuteScope(ctx context.Context, s *Service, supervisor string, matched []todobook.Todo) {
 	if supervisor == "" {
 		return
 	}
-	var todos []Todo
+	var todos []todobook.Todo
 	var asks []*acceptance.Ask
 	for _, t := range matched {
 		if a, ok := s.accept.Ask(t.ID); ok && a.Check == "" && a.OutsideID == "" && agentdelivery.AskHasGrantOption(a.Options) {
@@ -341,7 +324,7 @@ func (h decisionReceiptHost) Sessions(ctx context.Context, m string) []proto.Ses
 }
 func (h decisionReceiptHost) Lang(ctx context.Context) i18n.Lang { return h.s.botLang(ctx) }
 func (h decisionReceiptHost) OpenTodo(id string) bool {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	return ok && t.DoneAt == nil
 }
 func (h decisionReceiptHost) ReleaseTempLink(ctx context.Context, id string, r *agentdelivery.DecisionAnswerReceipt, p func(*agentdelivery.DecisionAnswerReceipt, *agentdelivery.DecisionAnswerReceipt) error) {
@@ -407,7 +390,7 @@ func (s *Service) releaseTemporaryLink(ctx context.Context, id string, r *agentd
 type decisionAskOps struct {
 	decisionReceiptHost
 	id string
-	t  Todo
+	t  todobook.Todo
 	a  *acceptance.Ask
 }
 
@@ -436,13 +419,16 @@ func (o decisionAskOps) Reason(ctx context.Context, err error) string {
 
 // Restarts and explicit retries use the same receipt and echo policy.
 func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acceptance.Ask) (acceptResult, error) {
+	t, ok := s.book().Now(id)
+	if err := a.BlockedReplayErr(askTaskFacts(ctx, s, t, a), ok, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); err != nil {
+		return acceptResult{}, err
+	}
 	r := *a.Answer
-	t, ok := s.todoNow(id)
 	ops := decisionAskOps{decisionReceiptHost: decisionReceiptHost{s}, id: id, t: t, a: a}
 	return agentdelivery.ReconcileReceipt(ctx, ops, id, a.AskedAt, decisionReceiptKey(a.AskedAt), &r, ok, acceptance.ErrRoundOver,
 		func(rec *agentdelivery.DecisionAnswerReceipt) error {
 			return agentdelivery.ConfirmLegacyAgents(ctx, rec, t.Agents, a.AcceptedAt,
-				func(ag TodoAgent) (string, string, time.Time, *time.Time) {
+				func(ag todobook.TodoAgent) (string, string, time.Time, *time.Time) {
 					return ag.MachineID, ag.SessionID, ag.LinkedAt, ag.ReleasedAt
 				},
 				func(sid string) string {
@@ -495,7 +481,7 @@ func (s *Service) bindDecision(ctx context.Context, id string, a *acceptance.Ask
 	return r.MatchesAsk(a.AskedAt) && r.Bind(cmp.Or(r.DecisionBlock, "none"), s.decisionWriter(ctx, id, a.AskedAt))
 }
 
-func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptance.Ask, row db.TodoDecisionRow, option, text string, relay bool) (acceptResult, error) {
+func (s *Service) observeDecision(ctx context.Context, t todobook.Todo, a *acceptance.Ask, row db.TodoDecisionRow, option, text string, relay bool) (acceptResult, error) {
 	settlement, _ := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 	ops := decisionAskOps{decisionReceiptHost: decisionReceiptHost{s}, id: t.ID, t: t, a: a}
 	return agentdelivery.ObserveDecision(ctx, ops, &s.decisionSends, t.ID, a.AskedAt, a.Answer, row, decisionReceiptKey(a.AskedAt), option, text, cmp.Or(settlement.block, "none"), relay,
@@ -507,18 +493,22 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptance.Ask
 		func() (acceptResult, error) { return s.reconcileDecisionAnswer(ctx, t.ID, a) })
 }
 func (s *Service) decisionRecipient(ctx context.Context, id string, a *acceptance.Ask, r *agentdelivery.DecisionAnswerReceipt) (proto.Session, bool, error) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	owned := !r.NeedsLinkCheck() || s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt)
 	return agentdelivery.ResolveDecisionRecipient(r, s.decisionRecipientSessions(ctx, r.ProbeMachine), ok && t.DoneAt == nil, owned, s.decisionWriter(ctx, id, a.AskedAt))
 }
-func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
+func completeDecisionSessions(ctx context.Context, s *Service, machine string) ([]proto.Session, bool) {
 	agents, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
 	if err != nil || !complete || s.devs != nil && !s.machineFresh(machine) {
-		return nil
+		return nil, false
 	}
-	return s.deletionRows(ctx, machine, agents, false)
+	return s.deletionRows(ctx, machine, agents, false), true
 }
-func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask, r agentdelivery.DecisionAnswerReceipt) (acceptResult, error) {
+func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
+	list, _ := completeDecisionSessions(ctx, s, machine)
+	return list
+}
+func (s *Service) submitDecision(ctx context.Context, t todobook.Todo, a *acceptance.Ask, r agentdelivery.DecisionAnswerReceipt) (acceptResult, error) {
 	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)
 	writer := s.decisionWriter(ctx, t.ID, a.AskedAt)
 	handback := r.HandbackReasonFor(decisionWaitsForSupervisor, func(e error) string { return decisionNotDeliveredReason(e, s.botLang(ctx)) })
@@ -529,7 +519,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask,
 			return acceptResult{}, acceptance.ErrStore
 		}
 	}
-	guard := func(cur Todo) bool { return cur.DoneAt == nil && !a.Stale(taskFacts(cur)) }
+	guard := func(cur todobook.Todo) bool { return a.BlockedGuard(askTaskFacts(ctx, s, cur, a)) }
 	relay := ""
 	if r.Answer != "" {
 		relay = routedRelay
@@ -575,6 +565,11 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask,
 				func() (bool, error) { return s.preflightUnlistedRefusal(send, t, a, &r) })
 		},
 		func() acceptResult { return decisionAnswerResult(a) })
+	if tNow, ok := s.book().Now(t.ID); a.Blocked() {
+		if berr := a.BlockedSubmitErr(askTaskFacts(ctx, s, tNow, a), ok, err, hasEarly, db.ErrTodoCompleted, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); berr != nil {
+			return acceptResult{}, berr
+		}
+	}
 	if hasEarly {
 		return early, err
 	}
@@ -585,7 +580,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask,
 		errors.Is(err, acceptance.ErrStore) || errors.Is(err, acceptance.ErrRoundOver), writeDelivered(err) == "yes", handback)
 }
 func (s *Service) finishObservedDecision(ctx context.Context, id string, a *acceptance.Ask, r agentdelivery.DecisionAnswerReceipt, sendErr error) (acceptResult, error) {
-	if t, ok := s.todoNow(id); !ok || t.DoneAt != nil || a.Stale(taskFacts(t)) || !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
+	if t, ok := s.book().Now(id); !ok || t.DoneAt != nil || a.Stale(taskFacts(t)) || !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
 		return acceptResult{}, acceptance.ErrRoundOver
 	}
 	return agentdelivery.FinishObserved(ctx, s.todoDB(), r, a.Recommend, acceptance.TextAgent, acceptance.TextRecorded, sendErr,

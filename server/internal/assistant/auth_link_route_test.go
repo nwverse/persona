@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/dialogwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Supervised workers' auth-link questions/dialogs bypass supervisor routing straight to the owner (not Delegating) and stay unrouted; IxPermission carrying an auth URL is still routed.

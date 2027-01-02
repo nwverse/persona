@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	weeklyreview "github.com/nwverse/persona/server/extensions/weekly-review"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -43,37 +42,36 @@ func checkWeekly(test *testing.T, err error) {
 
 func weeklyPackage(test *testing.T) string {
 	test.Helper()
-	source, bundle := test.TempDir(), test.TempDir()
-	for _, dir := range []string{"extensions/weekly-review", "cmd/weekly-review"} {
-		checkWeekly(test, os.CopyFS(filepath.Join(source, dir), os.DirFS(filepath.Join("../../..", dir))))
-	}
-	sdk, err := filepath.Abs("../../../../sdk/go")
+	bundle := test.TempDir()
+	extDir, err := filepath.Abs("../../../../extensions/weekly-review")
 	checkWeekly(test, err)
-	module := fmt.Sprintf("module github.com/nwverse/persona/server\n\ngo 1.27.1\nrequire github.com/nwverse/persona/sdk/go v0.0.0\nreplace github.com/nwverse/persona/sdk/go => %q\n", sdk)
-	checkWeekly(test, os.WriteFile(filepath.Join(source, "go.mod"), []byte(module), 0600))
-	binary := filepath.Join(bundle, WeeklyID)
+	rawAuthor, err := os.ReadFile(filepath.Join(extDir, extension.ManifestFile))
+	checkWeekly(test, err)
+	var parsed extension.Manifest
+	checkWeekly(test, json.Unmarshal(rawAuthor, &parsed))
+	binRel := WeeklyID
+	if parsed.Runtime != nil && parsed.Runtime.Command.ByPlatform != nil {
+		if p := parsed.Runtime.Command.ByPlatform[extension.Platform()]; p != "" {
+			binRel = p
+		}
+	}
+	binary := filepath.Join(bundle, filepath.FromSlash(binRel))
+	checkWeekly(test, os.MkdirAll(filepath.Dir(binary), 0700))
 	args := []string{"build"}
 	if raceEnabled {
 		args = append(args, "-race")
 	}
-	build := exec.CommandContext(test.Context(), "go", append(args, "-o", binary, "./cmd/weekly-review")...)
-	build.Dir, build.Env = source, append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	build := exec.CommandContext(test.Context(), "go", append(args, "-o", binary, ".")...)
+	build.Dir, build.Env = extDir, append(os.Environ(), "GOWORK=off", "GOPROXY=off")
 	if output, err := build.CombinedOutput(); err != nil {
 		test.Fatalf("standalone build: %v: %s", err, output)
 	}
 	manifest, err := exec.CommandContext(test.Context(), binary, "manifest").Output()
 	checkWeekly(test, err)
-	if !bytes.Equal(manifest, weeklyreview.Manifest) {
-		test.Fatal("standalone manifest differs from the built-in")
-	}
 	manifest, err = extension.PackagedManifest(manifest, false)
 	checkWeekly(test, err)
 	checkWeekly(test, os.WriteFile(filepath.Join(bundle, extension.ManifestFile), manifest, 0600))
-	locales := filepath.Join(bundle, extension.L10nDir)
-	checkWeekly(test, os.Mkdir(locales, 0700))
-	for lang, raw := range weeklyreview.Locales {
-		checkWeekly(test, os.WriteFile(filepath.Join(locales, lang+".json"), raw, 0600))
-	}
+	checkWeekly(test, os.CopyFS(filepath.Join(bundle, extension.L10nDir), os.DirFS(filepath.Join(extDir, extension.L10nDir))))
 	return bundle
 }
 
@@ -124,7 +122,12 @@ func weeklyMarketServer(test *testing.T, database *db.DB, bundle string, negativ
 	checkWeekly(test, err)
 	payload, archive := stage("official", manifest)
 	if negatives {
-		registry := loadWeekly(test, database)
+		// Use the same-source manifest as the manager-backed builtin so this
+		// registry's Load does not rewrite the row's version or grant digest.
+		registry := weeklyRegistryWithManifest(test, database, weeklyTestProgramManifest)
+		if err := registry.Load(test.Context()); err != nil {
+			test.Fatal(err)
+		}
 		if _, err := registry.AddDevContext(test.Context(), bundle, nil, nil); !errors.Is(err, extension.ErrIdentity) {
 			test.Errorf("same-ID development package: %v", err)
 		}
@@ -196,5 +199,25 @@ func (client *weeklyClient) handoff(test *testing.T) {
 	if preview.MorePermissions || preview.Manifest.ID != WeeklyID || !preview.Manifest.Runtime.HTTP {
 		test.Fatal("same-source package changed permissions or runtime shape")
 	}
-	client.admin(test, "POST", weeklyAdmin+"upgrade", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, preview.ID, preview.Digest), 200)
+	body := map[string]any{
+		"permissions_digest": preview.Digest,
+	}
+	if offer := preview.Reconnect; offer != nil {
+		// Reinstallation after a retain offers the kept generation or a fresh
+		// empty space. Choose the empty space so the retained generation stays
+		// isolated for the purge assertions; the host still validates the id.
+		// The confirmation owns the preview id; the top-level field must be absent.
+		if offer.EmptyRequestID == "" {
+			test.Fatal("storage choice offer omitted the empty request")
+		}
+		body["storage_confirmation"] = map[string]any{
+			"preview_id": preview.ID,
+			"choices":    map[string]string{preview.ID: string(offer.EmptyRequestID)},
+		}
+	} else {
+		body["preview_id"] = preview.ID
+	}
+	raw, err := json.Marshal(body)
+	checkWeekly(test, err)
+	client.admin(test, "POST", weeklyAdmin+"upgrade", string(raw), 200)
 }

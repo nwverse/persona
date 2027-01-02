@@ -149,7 +149,8 @@ extension ChatView {
     var headerRoom: CGFloat {
         #if os(iOS)
         if compactFloatingActive {
-            return CompactFloatingChromeMetrics.topScrollRoom + (style == .assistant ? topExtra : 0)
+            return CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: usesFoldedCompactRail)
+                + (style == .assistant ? topExtra : 0)
         }
         #endif
         // Asked of the whole header, then less what of it stands beside the status bar (`ChatChrome.lift`).
@@ -158,7 +159,9 @@ extension ChatView {
             style: style,
             backgroundActivity: backgroundActivity,
             sideBars: sideBars,
-            composerTyping: composerTyping,
+            // Read only where it counts (side bars): the header's room is read across the page, and reading the field's
+            // focus there made focusing it redraw the whole page.
+            composerTyping: sideBars && composerTyping,
             sideHeaderHeight: sideHeaderHeight,
             sideTopInset: sideHeaderTopInset,
             chromeHeight: chrome.height + lift,
@@ -219,8 +222,11 @@ extension ChatView {
     func sideHeaderCapsule() -> some View {
         let isCompact = horizontalSizeClass == .compact || pane != .chat
         let inlineActions = usesExpandedSideHeaderCapsuleOnly
+        let standaloneSidebar = showsStandaloneSidebarButton
         return ConversationCapsuleTopBar(compact: isCompact) {
-            agentCapsuleLeading(includeBack: inlineActions, compact: isCompact)
+            agentCapsuleSidebarButton()
+        } leading: {
+            agentCapsuleLeading(includeBack: inlineActions && !standaloneSidebar, compact: isCompact)
         } center: {
             agentCapsuleCenter()
         } trailing: {
@@ -322,12 +328,15 @@ extension ChatView {
 
     /// The slim bar's words: what the session is, as the open header, the web and Android name it (#3631). Where it runs
     /// is a tap away, on the open header's second line and in Session Info; the pane's name only off the chat.
+    /// A bot's chat goes by the bot's name, and says in its line which of the bot's chats it is (`Session.botChatName`).
     var shownTitle: String {
-        style == .dev ? model.pendingAgentTitle(key) ?? title : title
+        if style == .dev, host == nil, let bot = session?.botName { return bot }
+        return style == .dev ? model.pendingAgentTitle(key) ?? title : title
     }
 
     var compactTitle: String {
-        pane == .chat ? shownTitle : shownTitle + " · " + pane.title
+        if pane == .chat, host == nil, style == .dev, let chat = session?.botChatName { return shownTitle + " · " + chat }
+        return pane == .chat ? shownTitle : shownTitle + " · " + pane.title
     }
 
     /// Back: out of files / Git to the chat first, then off the page.

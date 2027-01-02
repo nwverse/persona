@@ -131,7 +131,7 @@ func TestLarkAgentExistingConversationSwitchesExecutionBeforeSending(t *testing.
 	// original request with the saved context to the new execution segment.
 	waitFor(t, "Lark model switch to deliver its original input", func() bool {
 		r.s.convswitch().Wake()
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		return len(sends.to("prepared-chat-1")) == 1
 	})
 	first := sends.to("prepared-chat-1")
@@ -147,7 +147,7 @@ func TestLarkAgentExistingConversationSwitchesExecutionBeforeSending(t *testing.
 	}
 	waitFor(t, "Lark model switch to accept its delivered input", func() bool {
 		r.s.convswitch().Wake()
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		active, err := r.d.LogicalConversation(ctx, "server", sid)
 		return err == nil && active != nil && active.Switch == nil && active.Epoch == 2
 	})

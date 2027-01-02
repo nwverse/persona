@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -134,13 +136,13 @@ func testPureCoreBackgroundReads(t *testing.T) {
 	} {
 		mustDo(t, st.CreateTodo(ctx, row))
 	}
-	reviews, err := json.Marshal([]TaskReview{{
-		At: before, Verdict: reviewParked, Until: now.Add(time.Hour), WaitingOn: "vendor", Reason: "Waiting for review", Parks: 1,
+	reviews, err := json.Marshal([]todobook.TaskReview{{
+		At: before, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: "vendor", Reason: "Waiting for review", Parks: 1,
 	}})
 	mustDo(t, err)
 	for _, id := range []string{parked, deferred} {
 		mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-			TodoID: id, Supervisor: lead, State: reviewParked, Reviews: reviews, UpdatedAt: before,
+			TodoID: id, Supervisor: lead, State: todobook.ReviewParked, Reviews: reviews, UpdatedAt: before,
 		}))
 	}
 	_, err = st.SetTodoSomeday(ctx, deferred, ptr(db.SomedayNoDate))
@@ -221,7 +223,7 @@ func testPureCoreWorkspace(t *testing.T) {
 
 	e.must(http.MethodPost, planPath+"/start", `{}`)
 	waitFor(t, "the saved workspace plan to start", func() bool {
-		todo, ok := e.s.todoNow(task.ReservedTodoID)
+		todo, ok := e.s.book().Now(task.ReservedTodoID)
 		return ok && len(todo.Agents) == 1 && e.s.taskStarting.Load() == 0
 	})
 	head, err := st.TaskWorkspace(ctx, task.ReservedTodoID, "")
@@ -338,7 +340,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	e.s.setTaskStage(ctx, task.ID, "review", fupPR)
 	_, err = runJSON(t, e.s, "conv1", "task_review", map[string]any{
 		"todo_id": task.ID, "verdict": "accepted", "link": fupPR, "note": "Checks passed",
-		"checks": []ReviewCheck{{Criterion: "Release checks pass", Met: true, Evidence: "Release smoke test passed"}},
+		"checks": []todobook.ReviewCheck{{Criterion: "Release checks pass", Met: true, Evidence: "Release smoke test passed"}},
 	})
 	mustDo(t, err)
 	if rows := followupRows(t, e.s); len(rows) != 1 || rows[0].TodoID != task.ID || rows[0].PRURL != fupPR {
@@ -358,8 +360,8 @@ func testPureCorePRFollowup(t *testing.T) {
 	if closed.DoneAt == nil {
 		t.Fatal("post-close PR follow-up reopened the task")
 	}
-	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relayMsg) bool {
-		return msg.Tool == prFollowupTool && strings.Contains(msg.Text, fupPR)
+	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relay.Message) bool {
+		return msg.Tool == relay.PrFollowupTool && strings.Contains(msg.Text, fupPR)
 	}) {
 		t.Fatalf("post-close follow-up did not report the merged PR: %+v", notices)
 	}
@@ -374,13 +376,13 @@ func testPureCoreParentAsk(t *testing.T) {
 	mustDo(t, st.CreateTodo(ctx, db.TodoRow{ID: child, Title: "Choose the rollout", Origin: "conv1", PartOf: parent, CreatedAt: now, UpdatedAt: now}))
 	_, err := st.LinkTodoAgent(ctx, child, "box", "rollout_agent", "Release Agent", "/code/app", "claude", "", now)
 	mustDo(t, err)
-	options := []DecisionOption{{Label: "Staged"}, {Label: "All at once"}}
-	reviews, err := json.Marshal([]TaskReview{{
-		At: now, Verdict: reviewNeedsUser, Reason: "Which rollout?", Recommend: "Staged",
+	options := []todobook.DecisionOption{{Label: "Staged"}, {Label: "All at once"}}
+	reviews, err := json.Marshal([]todobook.TaskReview{{
+		At: now, Verdict: todobook.ReviewNeedsUser, Reason: "Which rollout?", Recommend: "Staged",
 		Options: options,
 	}})
 	mustDo(t, err)
-	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: child, Supervisor: "conv1", State: reviewNeedsUser, Reviews: reviews, UpdatedAt: now}))
+	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: child, Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: now}))
 	mustDo(t, st.PutSetting(ctx, acceptancetest.Key, map[string]*acceptance.Ask{
 		child: {AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, NoCard: true, Reason: "Which rollout?",
 			Recommend: "Staged", Options: options, MachineID: "box", SessionID: "rollout_agent"},

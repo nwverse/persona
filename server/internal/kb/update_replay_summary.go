@@ -28,6 +28,11 @@ func replaySummaryBody(kind, summary string) []byte {
 }
 
 func (s *Store) saveInitialReplay(path, kind, id, summary string, receipt *opReplayEntry) error {
+	if summary != "" && (kind == KindProject || kind == KindChat) {
+		if body := replaySummaryBody(kind, summary); len(body) > SummaryMaxBytes {
+			return summaryTooLargeError(len(body))
+		}
+	}
 	if summary == "" || (kind != KindProject && kind != KindChat) {
 		return saveOpReplay(path, *receipt)
 	}
@@ -36,7 +41,7 @@ func (s *Store) saveInitialReplay(path, kind, id, summary string, receipt *opRep
 	}
 	s.lockArchive()
 	defer s.unlockArchive()
-	old, exists, err := readRegularFileStrict(s.path(kind, id, "summary.md"))
+	old, exists, err := s.readSummaryBytesStrict(kind, id)
 	if err != nil {
 		return err
 	}

@@ -33,13 +33,3 @@ func deliverCompactHandoff(ctx context.Context, prompt, id string, inject func(c
 	}
 	return prompt, nil
 }
-
-func (thread *codexPreparedThread) injectHandoff(ctx context.Context, text string) error {
-	return thread.server.wire.Call(ctx, "thread/inject_items", map[string]any{
-		"threadId": thread.raw,
-		"items": []map[string]any{{
-			"type": "message", "role": "user",
-			"content": []map[string]string{{"type": "input_text", "text": text}},
-		}},
-	}, nil)
-}

@@ -5,17 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/herdrcore"
-	"github.com/nwverse/persona/server/internal/host"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/orcart"
-	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
-	"github.com/nwverse/persona/server/internal/osproc/osproctest"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"maps"
 	"net"
 	"os"
@@ -26,6 +15,20 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/herdrcore"
+	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
+	"github.com/nwverse/persona/server/internal/osproc/osproctest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Universal herdr helpers for every node compile shard. Mechanically split from the former
@@ -330,7 +333,7 @@ func orcaNode(t *testing.T) (*Node, *fakeHerdr, *orcarttest.Fake, *fakeProcs, st
 	h.scan = procs.scan
 	n.hosts = host.NewRegistry(h)
 	n.eng.name = proto.EngineOrca
-	t.Cleanup(n.starts.close) // before the fake Orca runtime closes
+	t.Cleanup(n.sessionLaunch.Close) // before the fake Orca runtime closes
 	return n, f, o, procs, home
 }
 
@@ -449,7 +452,6 @@ func hostProcListerFrom(p map[int]proc) hostproc.Lister {
 }
 
 // bindPane is what a hook event (or a start) tells the node: this pane runs this session.
-func bindPane(n *Node, pane, id string) { n.bindPane(pane, id) }
 
 // seedAgents makes herdr report agents (and nothing else) and lets the node see them, then forgets those calls.
 func seedAgents(t *testing.T, n *Node, f *fakeHerdr, agents ...any) {
@@ -478,8 +480,10 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	for _, d := range []string{n.dir, filepath.Join(home, ".claude", "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -487,9 +491,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	}
 	writeNodeClaudeSettings(t, n.dir, n.bin) // its hooks name this node's personad
 	resetGlobalCaches := func() {
-		offlineCache.Lock()
-		offlineCache.at, offlineCache.list = time.Time{}, nil
-		offlineCache.Unlock()
+		sessionlist.ClearOfflineRows()
 		traexCache.Lock()
 		traexCache.panes, traexCache.status = map[int]string{}, map[string]traexState{}
 		traexCache.Unlock()
@@ -505,7 +507,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 		cancel()           // assertions are finished; do not wait out recovery on a fake that never writes a transcript
 		n.firstWait.Wait() // before restoring waits or closing the socket used by an in-flight check
 	})
-	t.Cleanup(n.starts.close) // before firstWait, caches and the fake socket: starts can still use all of them
+	t.Cleanup(n.sessionLaunch.Close) // before firstWait, caches and the fake socket: starts can still use all of them
 	return n, f, home
 }
 
@@ -772,21 +774,36 @@ const powerShellLiteralPattern = `'(?:[^'‘’‚‛]|''|‘‘|’’|‚‚|�
 // startFileCommand reads the command behind a POSIX source line or a PowerShell start line.
 // The fake reads the file before the node can remove it, so hooks see the command the pane would run.
 func startFileCommand(text string) (string, bool) {
-	if match := powerShellStartLineRE.FindStringSubmatch(text); match != nil {
-		return powerShellStartFileCommand(unquotePowerShellLiteral(match[1]))
+	match := powerShellStartLineRE.FindStringSubmatch(text)
+	var file string
+	if match != nil {
+		file = unquotePowerShellLiteral(match[1])
+		if filepath.Ext(file) != ".ps1" {
+			return "", false
+		}
+	} else {
+		if !strings.HasPrefix(text, ". ") && !strings.HasPrefix(text, "source ") {
+			return "", false
+		}
+		_, file, _ = strings.Cut(text, " ")
+		file, _, _ = strings.Cut(file, " && true ")
+		file = strings.TrimSuffix(strings.TrimPrefix(file, "'"), "'")
 	}
-	_, file, ok := strings.Cut(text, " ")
-	if !ok || !strings.HasPrefix(text, ". ") && !strings.HasPrefix(text, "source ") {
-		return "", false
-	}
-	file, _, _ = strings.Cut(file, " && true ")
-	file = strings.TrimSuffix(strings.TrimPrefix(file, "'"), "'")
-	if !strings.HasPrefix(filepath.Base(file), startScriptPrefix) {
+	if !strings.HasPrefix(filepath.Base(file), startfile.StartScriptPrefix) {
 		return "", false
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return "", false
+	}
+	if match != nil {
+		// powerShellStartScript wraps the prelude and command in a try block to restore the pane's environment.
+		_, body, ok := strings.Cut(string(b), "\ntry {\n")
+		end := strings.LastIndex(body, "\n} catch {")
+		if !ok || end < 0 {
+			return "", false
+		}
+		return body[:end], true
 	}
 	_, cmd, _ := strings.Cut(strings.TrimSuffix(string(b), "\n"), "\n") // after its rm of itself
 	return cmd, true
@@ -828,42 +845,36 @@ func zshWithShellPID(f *fakeHerdr, pid int) {
 		map[string]any{"pid": pid, "name": "zsh", "argv0": "-zsh"}}}})
 }
 
-func hcHost(hc *fakeHC) *herdrCoreHost {
+func hcHost(hc *fakeHC) *termherdr.CoreHost {
 	return newHerdrCoreHost(&herdrcore.Client{Socket: hc.sock})
 }
 
 // withPaneShell makes the shell herdr opens panes with shell for the test (TestMain: zsh).
 func withPaneShell(t *testing.T, shell string) {
 	t.Helper()
-	old := herdrPaneShell
-	herdrPaneShell = func() string { return shell }
-	t.Cleanup(func() { herdrPaneShell = old })
+	old := termherdr.PaneShell
+	termherdr.PaneShell = func() string { return shell }
+	t.Cleanup(func() { termherdr.PaneShell = old })
 }
 
 func waitAsyncStart(t *testing.T, n *Node) error {
 	t.Helper()
-	rec := n.starts.get(startID)
+	rec := n.sessionLaunch.Attempt(startID)
 	if rec == nil {
 		t.Fatal("no async start")
 	}
 	select {
-	case <-rec.done:
+	case <-rec.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the async start did not end")
 	}
-	n.starts.mu.Lock()
-	defer n.starts.mu.Unlock()
-	return rec.err
+	return rec.Result()
 }
 
 // downHerdrNode is a node on herdr whose socket nothing serves (herdr not running), under /tmp (socket path limit).
 func downHerdrNode(t *testing.T) (*Node, string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "hs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "herdr", "herdr.sock")
 	n, _ := testNode(t)
 	// Its own state directory: a start writes its task instructions there, not into the package's source (#13393).
@@ -873,39 +884,29 @@ func downHerdrNode(t *testing.T) (*Node, string) {
 
 func (fl *fakeLaunch) launch(_ context.Context, bin, sock string) (<-chan error, error) {
 	fl.starts.Add(1)
-	fl.mu.Lock()
-	fl.bins = append(fl.bins, bin)
-	fl.mu.Unlock()
+
 	exited := make(chan error, 1)
 	if fl.fail != nil {
 		exited <- fl.fail
 		return exited, nil
 	}
-	go func() {
-		if fl.gate != nil {
-			<-fl.gate // a server takes a moment to listen: concurrent callers find it down meanwhile
-		}
-		serveSocket(fl.t, sock)
-	}()
+	go serveSocket(fl.t, sock)
 	return exited, nil
 }
 
 func withLaunchHerdr(t *testing.T, fl *fakeLaunch) {
 	t.Helper()
 	fl.t = t
-	prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, termherdr.ReadyWait
-	launchHerdr, findHerdr, termherdr.ReadyWait = fl.launch, func(context.Context, string) string { return "/opt/test/bin/herdr" }, 3*time.Second
-	t.Cleanup(func() { launchHerdr, findHerdr, termherdr.ReadyWait = prevLaunch, prevFind, prevWait })
+	prevLaunch, prevFind, prevWait := termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait
+	termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait = fl.launch, func(context.Context, string) string { return "/opt/test/bin/herdr" }, 3*time.Second
+	t.Cleanup(func() { termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait = prevLaunch, prevFind, prevWait })
 }
 
 // fakeLaunch counts starts of herdr's server and, unless fail says why not, serves its socket like a started one.
 type fakeLaunch struct {
 	t      *testing.T
 	starts atomic.Int32
-	gate   chan struct{} // a slow server opens only once the test lets it
-	fail   error         // the server exits with it
-	bins   []string
-	mu     sync.Mutex
+	fail   error // the server exits with it
 }
 
 // isEnter: c is a send_keys whose keys include enter.
@@ -964,3 +965,5 @@ func typedStarts(f *fakeHerdr, pane string) []string {
 	}
 	return out
 }
+
+func newHerdrEvents() *termherdr.Events { return termherdr.NewEvents() }

@@ -58,7 +58,15 @@ const { resetMessageFeedback } = await import("../../lib/message-send");
 const { loadPages } = await import("../../lib/lazy-page");
 const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
-await Promise.all([initI18n("en"), loadPages(), preloadQueuePanel(), import("../../lib/outbox-receipts")]);
+await Promise.all([
+  initI18n("en"),
+  loadPages(),
+  preloadQueuePanel(),
+  import("../../lib/outbox-receipts"),
+  import("../../lib/feed-cache-idb"),
+  import("../../lib/transcript-reconcile"),
+  import("./carry-over"),
+]);
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const MID = "m1";
@@ -251,7 +259,9 @@ describe("ChatView Web queue recovery across reload and reconnect (#44284)", () 
       await act(async () => { await vi.advanceTimersByTimeAsync(i === 0 ? ms : 20); });
     }
     await act(async () => { await vi.dynamicImportSettled(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    for (let i = 0; i < 3; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    }
   }
 
   async function mountChat(sid = SID, assistant = true) {
@@ -341,7 +351,8 @@ describe("ChatView Web queue recovery across reload and reconnect (#44284)", () 
       } else {
         store.applyCompleteSessions([row]);
       }
-      (store.getState() as { features: string[] }).features = [SESSIONS_LOOKUP_FEATURE];
+      const cur = store.getState().features;
+      (store.getState() as { features: string[] }).features = cur.includes(SESSIONS_LOOKUP_FEATURE) ? cur : [...cur, SESSIONS_LOOKUP_FEATURE];
     });
     await mountChat(sid, isAssistant);
   }
@@ -464,6 +475,104 @@ describe("ChatView Web queue recovery across reload and reconnect (#44284)", () 
     expect(host.querySelectorAll("[data-queue-edit]")).toHaveLength(2);
     expect(host.querySelectorAll("[data-queue-delete]")).toHaveLength(2);
     expect(host.querySelector("[data-send-now]")).not.toBeNull();
+  });
+
+  it("keeps a claimed Codex row through an unverified full snapshot past 60s and hands off only on a verified drain", async () => {
+    const text = "Follow up after the long turn";
+    const row = (unverified = false) => completeRow({
+      agent: "codex",
+      queued: unverified || !currentQueued.length ? undefined : [...currentQueued],
+      capabilities: { ...completeRow().capabilities, queue_unverified: unverified, queue_revision: unverified ? undefined : "r1" },
+    });
+    await setupChat({ rowOverride: row() });
+    await sendFromComposer(text);
+    const id = messagePosts[0].id;
+    currentQueued = [text];
+    await act(async () => store.applyCompleteSessions([row()]));
+    await settle(50);
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+
+    await act(async () => store.applyCompleteSessions([row(true)]));
+    await settle(50);
+    expect(queueRows()).toHaveLength(1);
+    detailResponse = async () => json({ sessions: [row(true)], remove: [], has_more: false, revision: "unknown", total: 1 });
+    await reloadChat({ rowOverride: row(true) });
+    await settle(65_000);
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0]).toContain(text);
+    expect(outboxIds()).toEqual([]);
+    expect(host.textContent).not.toContain(t("lib-outbox.delivered_waiting_echo"));
+    expect(host.querySelector("[data-send-now], [data-queue-edit], [data-queue-delete]")).toBeNull();
+
+    await act(async () => store.applyCompleteSessions([row()]));
+    await settle(50);
+    expect(queueRows()).toHaveLength(1);
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+    currentQueued = [];
+    await act(async () => store.applyCompleteSessions([row()]));
+    await settle(50);
+    expect(queueRows()).toHaveLength(0);
+    expect(outboxIds()).toEqual([id]);
+    expect(messagePosts).toHaveLength(1);
+  });
+
+  it.each([
+    { phase: "append", reload: false, partial: ["B"] },
+    { phase: "append", reload: true, partial: ["B"] },
+    { phase: "handoff", reload: false, partial: [] },
+    { phase: "handoff", reload: true, partial: [] },
+  ])("keeps A claimed through Codex $phase until a verified drain (reload=$reload)", async ({ phase, reload, partial }) => {
+    const row = (queued: string[], unknown = false) => completeRow({
+      agent: "codex",
+      queued: queued.length ? queued : undefined,
+      capabilities: {
+        ...completeRow().capabilities,
+        queue_unverified: unknown,
+        queue_revision: unknown ? undefined : queued.join("-"),
+      },
+    });
+    await setupChat({ rowOverride: row([]) });
+    await sendFromComposer("A");
+    const id = messagePosts[0].id;
+    await act(async () => store.applyCompleteSessions([row(["A"])]));
+    await settle(50);
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+    if (phase === "append") {
+      await act(async () => store.applyCompleteSessions([row([], true)]));
+      await settle(50);
+    }
+    const pending = row(partial, true);
+    detailResponse = async () => json({ sessions: [pending], remove: [], has_more: false, revision: "pending", total: 1 });
+    if (reload) await reloadChat({ rowOverride: pending });
+    else await act(async () => store.applyCompleteSessions([pending]));
+    await settle(65_000);
+    expect(outboxIds()).toEqual([]);
+    expect(queueRows()).toHaveLength(1 + partial.length);
+    expect(queueRows().some((text) => text.includes("A"))).toBe(true);
+    expect(host.querySelector("[data-send-now], [data-queue-edit], [data-queue-delete]")).toBeNull();
+    expect(host.textContent).not.toContain(t("lib-outbox.delivered_waiting_echo"));
+
+    await act(async () => store.applyCompleteSessions([row(["A", ...partial])]));
+    await settle(50);
+    expect(queueRows()).toHaveLength(1 + partial.length);
+    expect(queueRows()[0]).toContain("A");
+    if (partial.length) expect(queueRows()[1]).toContain("B");
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+    expect(outboxIds()).toEqual([]);
+
+    await act(async () => store.applyCompleteSessions([row(partial)]));
+    await settle(50);
+    expect(queueRows()).toHaveLength(partial.length);
+    if (reload) expect(outboxIds()).toEqual([id]);
+    else expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+
+    const echo: Item = { id: `u-${seq}#0`, seq: seq++, role: "user", kind: "text", text: "A", client_msg_id: id, ts: new Date(Date.now()).toISOString() };
+    hub.apply({ append: [echo] });
+    await act(async () => hub.push({ type: "items", machine_id: MID, session_id: SID, items: [echo], history: hub.truth.history, from_seq: echo.seq - 1, to_seq: hub.truth.toSeq }));
+    await settle(50);
+    expect(outboxIds()).toEqual([]);
+    expect(host.querySelectorAll(`[data-user-bubble][data-items="${echo.id}"]`)).toHaveLength(1);
+    expect(messagePosts).toHaveLength(1);
   });
 
   it("handles identical captions, rapid add during delayed restore, and FIFO dequeue-to-echo without duplication", async () => {
@@ -782,6 +891,40 @@ describe("ChatView Web queue recovery across reload and reconnect (#44284)", () 
     expect(queueRows()[1]).toContain(second);
     expect(outboxIds()).toEqual([]);
     expect(host.querySelectorAll("[data-queue-edit]")).toHaveLength(2);
+  });
+
+  it("keeps the socket alive via app_ping across >70s waits without spurious reconnect stripping queued evidence", async () => {
+    const first = "Queued past 70s heartbeat";
+    await setupChat();
+    const initialSocket = hub.socket;
+    await sendFromComposer(first);
+    const [firstId] = messagePosts.map((p) => p.id);
+    currentQueued = [first];
+    await act(async () => store.applyCompleteSessions([completeRow()]));
+    await settle(50);
+
+    // Advance well past the 70s quiet-socket threshold: app_ping + pong keeps the same socket open
+    // so no spurious reconnect pushes an empty session row that would strip queued evidence before reload.
+    await settle(85_000);
+    expect(hub.socket).toBe(initialSocket);
+    const keptRaw = localStorage.getItem(`outbox-msg:${MID}/${SID}/${firstId}`);
+    expect(keptRaw).not.toBeNull();
+    expect(JSON.parse(keptRaw!).queued).toBe(true);
+
+    let resolveDetail!: (res: Response) => void;
+    detailResponse = () => new Promise<Response>((resolve) => { resolveDetail = resolve; });
+    await reloadChat({ initialMissingRow: true });
+    await settle(300);
+
+    expect(queueRows()).toHaveLength(0);
+    expect(outboxIds()).toEqual([firstId]);
+    expect(host.querySelector('[data-outbox] [role="status"], [data-outbox] [role="alert"]')).toBeNull();
+    await act(async () => {
+      resolveDetail(json({ sessions: [completeRow()], remove: [], has_more: false, revision: "rev-alive", total: 1 }));
+    });
+    await settle(100);
+    expect(queueRows()).toEqual([expect.stringContaining(first)]);
+    expect(outboxIds()).toEqual([]);
   });
 
   it("does not exhaust bounded recovery wait while offline and grants a full bounded reconciliation window on reconnect (#44398)", async () => {

@@ -1,6 +1,10 @@
 package settings
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+)
 
 func TestGuidedTier1SettingRisk(t *testing.T) {
 	for _, key := range []string{"assistant.main_background_folded", "assistant.machine_fallbacks", "model_profiles.tiers"} {
@@ -8,18 +12,22 @@ func TestGuidedTier1SettingRisk(t *testing.T) {
 			t.Fatal(key)
 		}
 	}
-	for _, key := range []string{DeliveryGateKey, DoneNeedsDeliveryKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey, "mail.accounts", "assistant.password", "assistant.recording_days",
+	for _, key := range []string{DeliveryGateKey, DoneNeedsDeliveryKey, ParkWatchAutoApproveKey, permissions.OrchestrationPolicyKey, "mail.accounts", "assistant.password", "assistant.recording_days",
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, RelayMaxHopsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey,
 		"assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.standing_authorizations", "assistant.modules", "modules", "assistant.recording_audio_days",
-		"assistant.recording_text_days", "assistant.minutes_days",
+		"assistant.recording_text_days", "assistant.minutes_days", MachineIDKey,
 		"extension.example.skip_write_approval", "EXTENSION.EXAMPLE.SKIP_WRITE_APPROVAL",
 	} {
 		if SettingRiskTier(key, "set", false, true) != Tier3HardRedLine {
 			t.Fatal(key)
 		}
+	}
+	if !AlwaysOwners(MachineIDKey, false) || !AlwaysOwners(MachineIDKey, true) || !IsTemplateExcluded(MachineIDKey) ||
+		InternalFleetAutoApproved(MachineIDKey) || ReversibleSettingAutoApproved(MachineIDKey) {
+		t.Fatalf("%s must always require owner confirmation and stay excluded from templates and auto-approval", MachineIDKey)
 	}
 	if !IsTemplateExcluded("extension.example.skip_write_approval") {
 		t.Fatal("extension.example.skip_write_approval must be excluded from templates")

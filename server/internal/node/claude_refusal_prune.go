@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
 // The pure transcript-pruning core lives in node/agentexec/claude; this file keeps
@@ -12,7 +13,7 @@ func (n *Node) transcriptHasTrailingClaudeRefusal(id string) bool {
 	if id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}
@@ -27,7 +28,7 @@ func (n *Node) healClaudeRefusalTranscript(id string) (pruned bool, hasCleanTurn
 	if id == "" {
 		return false, true
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false, true
 	}
@@ -43,14 +44,14 @@ func (n *Node) healClaudeRefusalTranscript(id string) (pruned bool, hasCleanTurn
 		return false, hasCleanTurns
 	}
 	n.mu.Lock()
-	delete(n.metas, path)
-	delete(n.files, id) // read again from the start, with the rewinds the file no longer shows
-	if !hasCleanTurns { // the file is gone: no path to resume or list
-		delete(n.paths, id)
-		delete(n.pathsAt, id)
+	n.transcriptMetaCache.Metas().Delete(path)
+	n.localTranscripts.Files().Delete(id) // read again from the start, with the rewinds the file no longer shows
+	if !hasCleanTurns {                   // the file is gone: no path to resume or list
+		n.localTranscripts.Paths().Delete(id)
+		n.localTranscripts.Paths().ForgetFresh(id)
 	}
 	n.mu.Unlock()
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	n.logf("claude %s: pruned trailing synthetic refusal turn from transcript before resume", short(id))
 	return true, hasCleanTurns
 }

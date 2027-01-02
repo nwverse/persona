@@ -1,14 +1,9 @@
 package nodekit
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"os/exec"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,26 +38,6 @@ func ClaudeProbeResult(out []byte, err error, timedOut bool, missingFn func(line
 	return "", missingFn(lines, ee.ExitCode() == 127) == proto.CodeClaudeMissing
 }
 
-// IsAmbiguousJSONPayload reports whether raw (which already failed decodeGateJSON) is an ambiguous or non-canonical
-// JSON payload rather than ordinary plain text.
-func IsAmbiguousJSONPayload(raw []byte) bool {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false
-	}
-	if !utf8.Valid(raw) {
-		return true
-	}
-	trimmed := bytes.TrimLeftFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
-	if len(trimmed) == 0 {
-		return false
-	}
-	if json.Valid(trimmed) {
-		return true
-	}
-	var first any
-	return json.NewDecoder(bytes.NewReader(trimmed)).Decode(&first) == nil
-}
-
 // IsCleanOwnerText reports whether owner-authored text carries no untrusted external content envelopes.
 func IsCleanOwnerText(text string) bool {
 	if strings.Contains(text, "<persona-untrusted-inbox-event>") ||
@@ -71,38 +46,6 @@ func IsCleanOwnerText(text string) bool {
 		return false
 	}
 	return !strings.Contains(strings.ToLower(text), "<untrusted_external_content")
-}
-
-// ClearContentTaintExact reports whether params carries an exact top-level "clear_content_taint": true
-// entry with no case-variant or duplicate keys that Go's case-insensitive JSON decoder would also match.
-func ClearContentTaintExact(params json.RawMessage) bool {
-	if len(params) == 0 {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(params))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return false
-	}
-	seen := false
-	for dec.More() {
-		tok, err := dec.Token()
-		key, ok := tok.(string)
-		var val json.RawMessage
-		if err != nil || !ok || dec.Decode(&val) != nil {
-			return false
-		}
-		if strings.EqualFold(key, proto.ParamClearContentTaint) {
-			if seen || key != proto.ParamClearContentTaint || strings.TrimSpace(string(val)) != "true" {
-				return false
-			}
-			seen = true
-		}
-	}
-	if _, err := dec.Token(); err != nil {
-		return false
-	}
-	_, err := dec.Token()
-	return seen && err == io.EOF
 }
 
 // AssistantResultSessionID extracts the session_id returned by an assistant.send RPC response map.

@@ -55,7 +55,7 @@ func TestMigrationTaskSelectionAndRebindPath(t *testing.T) {
 		{name: "module owned", task: func() Task {
 			task := migrationTestTask("owned")
 			task.ExecutionMachineID = source
-			task.Owner = &taskOwner{Module: "health", Key: "sleep"}
+			task.Owner = ownerMarker(map[string]any{"module": "health", "key": "sleep"})
 			return task
 		}(), want: migrationTaskNotSelected},
 	}
@@ -169,7 +169,7 @@ func TestMigrationInspectOwnChatAndSelection(t *testing.T) {
 	unselected.SessionID = "conversation-3"
 	owned := migrationTestTask("owned")
 	owned.ExecutionMachineID = "source-machine"
-	owned.Owner = &taskOwner{Module: "health", Key: "sleep"}
+	owned.Owner = ownerMarker(map[string]any{"module": "health", "key": "sleep"})
 
 	c, _ := newMigrationTestComponent(t, []Task{
 		explicit, conversation, ownChat, disabled, other, unselected, owned,
@@ -249,7 +249,7 @@ func TestMigrationRebindRestoreRoundTripAndIdempotency(t *testing.T) {
 	if !ok || restoredTask.MachineID != task.MachineID || restoredTask.SessionID != task.SessionID {
 		t.Fatalf("task was not restored: %+v, found=%v", restoredTask, ok)
 	}
-	restoredRecord, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+	restoredRecord, err := c.modelsComp().ModelRecord(ctx, "task."+task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

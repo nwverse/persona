@@ -11,14 +11,17 @@ interface ScreenStatus {
 }
 
 /**
- * Whether the machine page offers the live screen (screenPath; docs/extensions/computer-use.md "Live view"). The screen is
- * macOS's Screen Sharing on port 5900 through the hub's relay, which the hub opens while cua or ego is on for the Mac
- * (extmgr portAllowed); Cua Driver plays no part, so its install, permissions and daemon do not matter. The same checks,
- * in the same order, as the screen page makes before it connects (ScreenView), plus online.
+ * Whether the machine page offers the live screen (screenPath; docs/extensions/computer-use.md "Live view"). On macOS the
+ * screen is Screen Sharing on port 5900 through the hub's relay, which the hub opens while cua or ego is on for the Mac
+ * (extmgr portAllowed); on Linux and Windows it is only the computer's own desktop over VNC (showsDesktop), never Screen
+ * Sharing. An unreported OS keeps the macOS check for older hubs. The same checks, in the same order, as the screen page
+ * makes before it connects (ScreenView), plus online.
  */
-export function showsScreen(m: { online: boolean; computer?: ScreenStatus; browser?: ScreenStatus; desktop?: MachineDesktop }): boolean {
+export function showsScreen(m: { online: boolean; os?: string; computer?: ScreenStatus; browser?: ScreenStatus; desktop?: MachineDesktop }): boolean {
   if (!m.online) return false;
-  if (showsDesktop(m)) return true; // a Linux computer's own VNC (#18142)
+  if (showsDesktop(m)) return true; // a Linux or Windows computer's own VNC (#18142)
+  const os = (m.os ?? "").trim().toLowerCase();
+  if (os && os !== "darwin" && os !== "macos") return false; // Screen Sharing is macOS only
   const on = m.computer?.enabled ? m.computer : m.browser?.enabled ? m.browser : undefined;
   return !!on?.screen_sharing;
 }

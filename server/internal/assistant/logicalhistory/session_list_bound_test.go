@@ -37,7 +37,7 @@ func heldFleet(t *testing.T, rows int) (*Component, *turnWatch, []proto.Session)
 	t.Helper()
 	w := &turnWatch{sessionsProjectionPort: newSessionsProjectionPort(), status: map[string]string{}, ended: map[string]int{}}
 	c := sessionsProjectionComponent(t, w.sessionsProjectionPort)
-	c.w = w
+	c.devices, c.historyFeed = w, w
 	t.Cleanup(func() { w.releaseProjection(); c.WaitSessionLists() })
 	list := make([]proto.Session, rows)
 	for i := range list {

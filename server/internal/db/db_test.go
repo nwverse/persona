@@ -1195,21 +1195,6 @@ func TestNodeSessionsSettingsLookup(t *testing.T) {
 	}
 }
 
-func TestMailAccountsReplace(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	rows := []MailAccountRow{{ID: "1", Email: "a@x", Data: json.RawMessage(`{"name":"A"}`), PasswordEnc: "enc"}, {ID: "2", Email: "b@x", Data: json.RawMessage(`{}`)}}
-	if err := d.ReplaceMailAccounts(ctx, rows); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.ReplaceMailAccounts(ctx, rows[1:]); err != nil {
-		t.Fatal(err)
-	}
-	got, err := d.MailAccounts(ctx)
-	if err != nil || len(got) != 1 || got[0].ID != "2" {
-		t.Fatalf("accounts = %+v, %v", got, err)
-	}
-}
-
 // An ask_user that let go of its turn (assistant/ask_release.go, #7392) is marked resumable while it is pending: a
 // restart then keeps it, as it keeps one asked with wait false. One that ended or never was is not marked.
 func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
@@ -2671,5 +2656,29 @@ func TestNodeSessionsDesktopPendingSettingsRoundTrip(t *testing.T) {
 	}
 	if cleared := load(); cleared.DesktopPendingModel != "" || cleared.DesktopPendingEffort != "" || cleared.Model != want.Model {
 		t.Fatalf("confirmed setup did not clear pending settings: %+v", cleared)
+	}
+}
+
+// NodeSession persists start_op_id through state.put/state.load and preserves it when later updates carry an empty one.
+func TestNodeSessionStartOpIDRoundTrip(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	opID := "33333333-3333-4333-8333-333333333333"
+	if err := d.PutNodeSession(ctx, "server", "sess-op-1", NodeSession{
+		Launcher: "claude", Cwd: "/work/repo", StartedAt: time.Now().UTC(), StartOpID: opID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A subsequent update without StartOpID (e.g. async/running update) must preserve the recorded StartOpID.
+	if err := d.PutNodeSession(ctx, "server", "sess-op-1", NodeSession{
+		Launcher: "claude", Cwd: "/work/repo", Pane: "w1:p2", StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.NodeSessions(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["sess-op-1"].StartOpID != opID || got["sess-op-1"].Pane != "w1:p2" {
+		t.Fatalf("NodeSession start_op_id round trip: %+v", got["sess-op-1"])
 	}
 }

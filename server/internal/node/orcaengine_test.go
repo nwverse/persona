@@ -98,16 +98,16 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	events := hubEvents(t, n, proto.EventEnginesChanged)
 	ctx := context.Background()
 
-	n.checkOrcaEngine(ctx) // before node.info: the hub has no engines to update
+	n.engRep.Check(ctx, n.peer, currentOrca) // before node.info: the hub has no engines to update
 	herdrRow := proto.Engine{ID: proto.EngineHerdr, Name: "herdr", Available: true, Version: "0.9.5"}
-	n.engRep.said([]proto.Engine{herdrRow, orcaEngine(ctx, orcaClient())})
-	n.checkOrcaEngine(ctx) // Orca as node.info said it
+	n.engRep.Said([]proto.Engine{herdrRow, orcaEngine(ctx, orcaClient())})
+	n.engRep.Check(ctx, n.peer, currentOrca) // Orca as node.info said it
 	if got := events(); len(got) != 0 {
 		t.Fatalf("told with nothing changed: %s", got)
 	}
 
 	o.Stop() // Orca quit
-	n.checkOrcaEngine(ctx)
+	n.engRep.Check(ctx, n.peer, currentOrca)
 	got := events()
 	if len(got) != 1 {
 		t.Fatalf("Orca quit: told %d times", len(got))
@@ -120,7 +120,7 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	if len(p.Engines) != 2 || p.Engines[0] != herdrRow {
 		t.Errorf("the other rows are not node.info's: %+v", p.Engines)
 	}
-	n.checkOrcaEngine(ctx)
+	n.engRep.Check(ctx, n.peer, currentOrca)
 	if got := events(); len(got) != 1 {
 		t.Errorf("told again with nothing changed: %d", len(got))
 	}
@@ -131,7 +131,7 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		n.watchEngineReports(wctx)
+		n.engRep.Watch(wctx, n.peer, currentOrca, extraProbes)
 	}()
 	t.Cleanup(func() {
 		stop()
@@ -203,34 +203,6 @@ func TestOrcaStartRefusalNamesOrca(t *testing.T) {
 				t.Errorf("into a named workspace: %v", err)
 			}
 		})
-	}
-}
-
-// node doctor's orca line: running (ok, with its version), installed and stopped or incompatible (warnings that say
-// what to do), and no line at all on a machine without Orca.
-func TestDoctorOrcaLine(t *testing.T) {
-	for _, tc := range []struct {
-		e      proto.Engine
-		status string
-		key    string
-	}{
-		{proto.Engine{ID: "orca", Available: true, Version: "1.4.277", State: proto.EngineRunning}, DoctorOK, "node-doctor.orca_ok"},
-		{proto.Engine{ID: "orca", State: proto.EngineStopped}, DoctorWarn, "node-doctor.orca_stopped"},
-		{proto.Engine{ID: "orca", Version: "1.4.100", State: proto.EngineIncompatible}, DoctorWarn, "node-doctor.orca_incompatible"},
-		{proto.Engine{ID: "orca", State: proto.EngineMissing}, "", ""},
-		{proto.Engine{ID: "orca"}, "", ""}, // a state this build does not know
-	} {
-		c, ok := checkOrcaIn(context.Background(), func(context.Context) proto.Engine { return tc.e }, i18n.En)
-		if tc.key == "" {
-			if ok {
-				t.Errorf("%+v: a line %+v for a machine without Orca", tc.e, c)
-			}
-			continue
-		}
-		want := i18n.T(i18n.En, tc.key, i18n.Args{"version": tc.e.Version})
-		if !ok || c.Name != "orca" || c.Status != tc.status || c.Detail != want || tc.status == DoctorWarn && c.Hint == "" {
-			t.Errorf("%+v: %+v, want %s %q", tc.e, c, tc.status, want)
-		}
 	}
 }
 

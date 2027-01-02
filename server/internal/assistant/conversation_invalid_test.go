@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,10 +18,10 @@ func TestSealedCompactionCannotContinue(t *testing.T) {
 	for _, text := range []string{sealedCompaction, "API Error: 503 upstream: " + sealedCompaction, strings.ToUpper(sealedCompaction)} {
 		c := apiErrorTurn("sealed", text)
 		c.TurnErrorKind = proto.TurnErrorTransient // A runtime's generic kind must not override a permanent cause.
-		if code := sessionTurnErrorCode(c); code != "compaction_sealed" {
+		if code := models.SessionTurnErrorCode(c); code != "compaction_sealed" {
 			t.Errorf("code = %q, want compaction_sealed", code)
 		}
-		if turnErrorTransient(c) {
+		if models.TurnErrorTransient(c) {
 			t.Errorf("unrecoverable error was retryable: %q", text)
 		}
 		w, by, skip := triageRules(c, time.UTC, "en")
@@ -29,7 +31,7 @@ func TestSealedCompactionCannotContinue(t *testing.T) {
 		}
 	}
 	for _, text := range []string{"API Error: 503 Service Unavailable", "API Error: 503 encrypted connection failed"} {
-		if !turnErrorTransient(apiErrorTurn("temporary", text)) {
+		if !models.TurnErrorTransient(apiErrorTurn("temporary", text)) {
 			t.Errorf("ordinary transient failure no longer retryable: %q", text)
 		}
 	}
@@ -56,7 +58,7 @@ func TestSealedCompactionOverridesSilentTurn(t *testing.T) {
 				len(w.Questions) != 0 || !strings.Contains(w.Line, "new conversation") {
 				t.Fatalf("sealed error lost to silent-turn handling: %+v, %q, %v", w, by, skip)
 			}
-			if turnErrorTransient(c) {
+			if models.TurnErrorTransient(c) {
 				t.Fatal("sealed error with a silent-turn kind can retry")
 			}
 		})
@@ -96,7 +98,7 @@ func TestSealedCompactionRejectsManualTaskContinue(t *testing.T) {
 			f.sessions["box"] = []proto.Session{c}
 			resumingNode(f)
 			startsBefore, sendsBefore := len(startCalls(f)), sessionSends(f)
-			task := Todo{ID: "task", Agents: []TodoAgent{{MachineID: "box", SessionID: "sealed"}}}
+			task := todobook.Todo{ID: "task", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "sealed"}}}
 			_, err := s.continueTask(context.Background(), task)
 			if starts := startCalls(f)[startsBefore:]; len(starts) != 0 {
 				t.Errorf("manual Continue resumed the invalid conversation with %s: %v", DeviceSessionStart, starts)
@@ -112,7 +114,7 @@ func TestSealedCompactionRejectsManualTaskContinue(t *testing.T) {
 }
 
 func TestReplacementAgentOutranksOldInterruption(t *testing.T) {
-	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "old"}, {MachineID: "box", SessionID: "new"}}}
+	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "old"}, {MachineID: "box", SessionID: "new"}}}
 	for _, state := range []string{proto.StateWorking, proto.StateNeedsYou} {
 		look := func(_, sid string) (proto.Session, bool) {
 			if sid == "old" {

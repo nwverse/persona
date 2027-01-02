@@ -9,7 +9,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"time"
 )
 
 func findSessionRow(t *testing.T, n *Node, sid string) map[string]any {
@@ -71,7 +74,7 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 	sid := startRes.Session.SessionID
 	waitCursorACPTrace(t, traceFile, "session/prompt", 1)
 
-	if st, ok := n.state.get(sid); !ok || st.Model != "gemini-4-neon-high" || st.ModelEffort != "high" {
+	if st, ok := recordtest.Get(n.state, sid); !ok || st.Model != "gemini-4-neon-high" || st.ModelEffort != "high" {
 		t.Fatalf("node state after start = (%+v, ok=%v), want Model=gemini-4-neon-high Effort=high", st, ok)
 	}
 	if _, err := nodeCall(t, n, "session.modes", map[string]any{
@@ -80,7 +83,7 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("session.modes effort=low: %v", err)
 	}
-	if st, ok := n.state.get(sid); !ok || st.Model != "gemini-4-neon-low" || st.ModelEffort != "low" {
+	if st, ok := recordtest.Get(n.state, sid); !ok || st.Model != "gemini-4-neon-low" || st.ModelEffort != "low" {
 		t.Fatalf("node state after effort=low = (%+v, ok=%v), want Model=gemini-4-neon-low Effort=low", st, ok)
 	}
 
@@ -90,9 +93,9 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 	}
 	waitCursorACPSessionClosed(t, n, sid)
 
-	cacheKey := n.home + "\x00" + cursorAgent + "\x00" + cursorAgent + "\x00" + n.catalogFingerprint(cursorAgent)
-	launcherModelsCache.Lock()
-	launcherModelsCache.got[cacheKey] = proto.LauncherModels{
+	cacheKey := n.home + "\x00" + cursorAgent + "\x00" + cursorAgent + "\x00" + n.launcherConfig().CatalogFingerprint(cursorAgent)
+	observedAt := time.Now()
+	launchers.StoreModels(cacheKey, observedAt, proto.LauncherModels{
 		Agent:      cursorAgent,
 		EffortRule: proto.EffortRuleListed,
 		Models: []proto.AgentModel{
@@ -107,13 +110,8 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 				DefaultEffort: "high",
 			},
 		},
-	}
-	launcherModelsCache.Unlock()
-	t.Cleanup(func() {
-		launcherModelsCache.Lock()
-		delete(launcherModelsCache.got, cacheKey)
-		launcherModelsCache.Unlock()
 	})
+	t.Cleanup(func() { launchers.DiscardModels(cacheKey, observedAt) })
 	if _, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd":      workDir,
 		"launcher": "cursor",
@@ -152,7 +150,7 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacyDir, "store.db"), storeRaw, 0o600); err != nil {
 		t.Fatalf("write legacy store.db: %v", err)
 	}
-	n.state.put(legacySID, sessionState{
+	recordtest.Put(n.state, legacySID, recordtest.Row{
 		Launcher:    "cursor",
 		Cwd:         workDir,
 		Model:       "gemini-4-neon-high",

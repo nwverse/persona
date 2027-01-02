@@ -15,12 +15,20 @@ import (
 // whether every quota it has is used up and until when, so the sidebar's list tells the accounts apart without the
 // clients working it out themselves.
 
-// usageAnswer is usageWindowsAnswer with Use set on its Antigravity accounts. It runs on the answer, after same-account
-// rows are folded and each row's launchers are known, so a folded row keeps where it is used.
+// usageAnswer is usageWindowsAnswer with Use and each window's ModelScope set on its Antigravity accounts, and the pool
+// seats that have no account. It runs on the answer, after same-account rows are folded and each row's launchers are
+// known, so a folded row keeps where it is used.
 func (d *Devices) usageAnswer(accounts []proto.UsageAccount, hidden []string, now time.Time) map[string]any {
 	out := usageWindowsAnswer(accounts, hidden, now)
 	if shown, ok := out["accounts"].([]proto.UsageAccount); ok {
-		out["accounts"] = d.withAgyAccountUse(shown, now)
+		answered := d.withAgyAccountUse(shown, now)
+		for i := range answered {
+			answered[i].Windows = scopedUsageWindows(answered[i])
+		}
+		out["accounts"] = answered
+		if unread := unreadUsageSeats(d.usageGW.poolSeats(now), shown, hidden); len(unread) > 0 {
+			out["unread_seats"] = unread
+		}
 	}
 	return out
 }
@@ -72,7 +80,7 @@ func agyAccountsInUse(accounts []proto.UsageAccount, active func(machineID strin
 		switch {
 		case len(use.ActiveOn) > 0:
 			use.State = proto.UsageAccountActive
-		case use.CoolingUntil != nil:
+		case !use.CoolingUntil.IsZero():
 			use.State = proto.UsageAccountCooling
 		}
 		a.Use = use
@@ -81,9 +89,9 @@ func agyAccountsInUse(accounts []proto.UsageAccount, active func(machineID strin
 }
 
 // agyCoolingUntil is the earliest time one of a's used-up quotas comes back, when every quota a has (the plan's own,
-// Gemini's, Claude and GPT's) has a window used up that says when it resets; nil while any of them has room or says
+// Gemini's, Claude and GPT's) has a window used up that says when it resets; zero while any of them has room or says
 // nothing of its reset.
-func agyCoolingUntil(a proto.UsageAccount, now time.Time) *time.Time {
+func agyCoolingUntil(a proto.UsageAccount, now time.Time) time.Time {
 	type quota struct {
 		seen   bool
 		resets time.Time // the latest reset of its used-up windows; zero while none is used up
@@ -104,15 +112,14 @@ func agyCoolingUntil(a proto.UsageAccount, now time.Time) *time.Time {
 	var until time.Time
 	for _, q := range quotas {
 		if !q.seen || q.resets.IsZero() {
-			return nil
+			return time.Time{}
 		}
 		if until.IsZero() || q.resets.Before(until) {
 			until = q.resets
 		}
 	}
 	if until.IsZero() {
-		return nil
+		return time.Time{}
 	}
-	until = until.UTC()
-	return &until
+	return until.UTC()
 }

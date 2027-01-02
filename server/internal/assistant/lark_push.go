@@ -6,9 +6,13 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
+
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/feishutier"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -22,15 +26,16 @@ import (
 func (s *Service) feishuPush(machine, session, title, body string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_ = s.feishuPushKeyed(ctx, machine, session, title, body, "")
-}
-func (s *Service) feishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error {
-	return s.feishuPushTold(ctx, machine, session, title, body, key, nil)
-}
-func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, body, key string, r *pushgrade.CopyReport) error {
-	return s.feishuPushToldFor(ctx, "", machine, session, title, body, key, r)
+	_ = s.feishuPushToldFor(ctx, "", machine, session, title, body, "", nil)
 }
 func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, session, title, body, key string, r *pushgrade.CopyReport) error {
+	if _, plugin := s.pluginChannel(ctx, channel.Feishu); plugin {
+		if r == nil {
+			return meetingbook.ErrFeishuPluginOwned
+		}
+		r.Going()
+		return nil
+	}
 	if s.larkAbsent() {
 		r.Skipped(channel.Feishu)
 		return nil
@@ -55,7 +60,7 @@ func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, sessi
 }
 
 // larkReminder binds one claimed occurrence to Core's privacy policy and validity check; a generic notice stays for retries.
-func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef, todo Todo, title, body string, private, known bool, space string) assistantwire.LarkReminder {
+func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef, todo todobook.Todo, title, body string, private, known bool, space string) assistantwire.LarkReminder {
 	var noticeTitle, noticeBody string
 	if !private && !known {
 		noticeTitle, noticeBody = spaceNotice(s.botLang(ctx))
@@ -82,7 +87,7 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 		at := *todo.RemindAt
 		reminder.Schedule = assistantwire.LarkReminderAt(at)
 		reminder.Current = func() bool {
-			cur, ok := s.todoNow(todo.ID)
+			cur, ok := s.book().Now(todo.ID)
 			return ok && cur.DoneAt == nil && cur.RemindAt != nil && cur.RemindAt.Equal(at)
 		}
 	}
@@ -94,23 +99,21 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 	s.feishuMirrorChecked(ctx, machine, session, false)
 }
 func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
-	if s.meetingHooks().JustMeNow(machine, session) {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	layer := s.larkModule()
-	f, ready := layer.Features(ctx)
-	if !ready {
-		return
-	}
 	main := s.isMainOn(ctx, machine, session)
 	task, delivery := s.schedule().TaskDeliveryForConversation(ctx, machine, session)
 	if task == "" {
 		task = s.taskOfConversation(ctx, machine, session)
 	}
-	group := schedule.IsFeishuDelivery(delivery)
-	if !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
+	group := !main && schedule.IsFeishuDelivery(delivery)
+	_, plugin := s.pluginChannel(ctx, channel.Feishu)
+	if s.meetingHooks().JustMeNow(machine, session) || plugin && !group {
+		return
+	}
+	layer := s.larkModule()
+	f, ready := layer.Features(ctx)
+	if !ready || !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
 		return
 	}
 	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
@@ -153,7 +156,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	layer.Mirror(ctx, to, lang, mt)
 }
 func (s *Service) taskDigestTier(ctx context.Context, sess proto.Session, answer string) feishutier.Decision {
-	failed, blocked := doneAlertState(sess)
+	failed, blocked := donealert.State(sess, replyAsk(sess), turnrecovery.CleanWorkerProcessExit(sess))
 	return feishutier.Classify(feishutier.WithEnabled(feishutier.Enabled(ctx, s.store())), feishutier.WithFailed(failed || schedule.CutOff(answer)), feishutier.WithBlocked(blocked), feishutier.WithAwaitingReply(sess.AwaitsReply), feishutier.WithAsk(sess.AwaitsReply))
 }
 
@@ -195,7 +198,7 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 		if tab := sess.DisplayTabName(preferTab); tab != "" {
 			head = strings.Replace(head, donealert.Title(sess), clip(oneLine(tab), 70), 1)
 		}
-		failed, blocked := doneAlertState(sess)
+		failed, blocked := donealert.State(sess, replyAsk(sess), turnrecovery.CleanWorkerProcessExit(sess))
 		var storyText, taskLink string
 		if task, found := s.taskOf(ctx, s.canonical(machine), session); found {
 			story := taskWorkspaceOf(s).TaskStoryNotice(ctx, journeyTodo{t: s.withBrief(task)})

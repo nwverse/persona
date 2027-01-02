@@ -10,6 +10,7 @@ const (
 	UnknownLabel = "unknown"
 
 	MaxIntervalMs = 600_000
+	MaxThinkMs    = 3_600_000
 	MaxCounterVal = 1_000_000_000_000
 	MaxLineBytes  = 16 << 20
 	MaxReplyBytes = 440 * 1024
@@ -37,6 +38,10 @@ type Counters struct {
 	Long8          int64 `json:"long8"`
 	VisibleN       int64 `json:"visible_n"`
 	Visible        int64 `json:"visible"`
+	ReasonEstN     int64 `json:"reason_est_n,omitempty"`
+	ReasonEst      int64 `json:"reason_est,omitempty"`
+	ThinkMsN       int64 `json:"think_ms_n,omitempty"`
+	ThinkMs        int64 `json:"think_ms,omitempty"`
 	ToolN          int64 `json:"tool_n"`
 	ToolSteps      int64 `json:"tool_steps"`
 	Tools          int64 `json:"tools"`
@@ -53,9 +58,10 @@ type Counters struct {
 
 // Valid reports whether all counters are within [0, MaxCounterVal].
 func (c Counters) Valid() bool {
-	vals := [22]int64{
+	vals := [26]int64{
 		c.Steps, c.OutN, c.Out, c.ReasonN, c.Active, c.Reason, c.Long4, c.Long8,
-		c.VisibleN, c.Visible, c.ToolN, c.ToolSteps, c.Tools, c.Multi, c.TimedMulti,
+		c.VisibleN, c.Visible, c.ReasonEstN, c.ReasonEst, c.ThinkMsN, c.ThinkMs,
+		c.ToolN, c.ToolSteps, c.Tools, c.Multi, c.TimedMulti,
 		c.Overlap, c.Peak, c.EstimateN, c.EstimateTokens, c.EstimateMs, c.TTFTN, c.TTFTMs,
 	}
 	for _, v := range vals {
@@ -95,6 +101,10 @@ func (c *Counters) Add(other Counters) {
 	c.Long8 = satAddCounter(c.Long8, other.Long8)
 	c.VisibleN = satAddCounter(c.VisibleN, other.VisibleN)
 	c.Visible = satAddCounter(c.Visible, other.Visible)
+	c.ReasonEstN = satAddCounter(c.ReasonEstN, other.ReasonEstN)
+	c.ReasonEst = satAddCounter(c.ReasonEst, other.ReasonEst)
+	c.ThinkMsN = satAddCounter(c.ThinkMsN, other.ThinkMsN)
+	c.ThinkMs = satAddCounter(c.ThinkMs, other.ThinkMs)
 	c.ToolN = satAddCounter(c.ToolN, other.ToolN)
 	c.ToolSteps = satAddCounter(c.ToolSteps, other.ToolSteps)
 	c.Tools = satAddCounter(c.Tools, other.Tools)

@@ -16,6 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,7 +30,7 @@ func externalAdapterError(ctx context.Context, err error) error {
 	}
 	var wire *rpc.Error
 	if errors.As(err, &wire) && strings.HasPrefix(wire.Code, "adapter_") {
-		if code := externalStderrCode(wire.Code); code == wire.Code {
+		if code := localext.AdapterStderrCode(wire.Code); code == wire.Code {
 			return nodeassistant.ExternalRefusal(ctx, code)
 		}
 	}
@@ -36,8 +39,8 @@ func externalAdapterError(ctx context.Context, err error) error {
 
 func (n *Node) externalRuntime(id, launcher, requested string) string {
 	if launcher == "" && n.state != nil {
-		if st, ok := n.state.get(id); ok {
-			launcher = st.Launcher
+		if st, ok := n.state.Get(id); ok {
+			launcher = st.Launcher()
 		}
 	}
 	if proto.IsExternalLauncher(launcher) {
@@ -60,9 +63,9 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 		return nil
 	}
 	binding := execution.External
-	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, "")
 	if spare || !execution.IsMain || binding == nil || binding.Scope != proto.ExternalMainChatScope ||
-		id == "" || binding.SessionID != id || isGuest || guestFrom(ctx) != nil {
+		id == "" || binding.SessionID != id || isGuest || nodekit.GuestToolsFrom(ctx) != nil {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_scope_required")
 	}
 	if execution.Runtime != "" && execution.Runtime != "cli" {
@@ -74,16 +77,13 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 	if n.external == nil {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_disabled")
 	}
-	target, ok := n.external.lookup(launcher)
-	if !ok {
-		// An execution can arrive before any directory read on a new resident
-		// connection. Join one bounded inventory load, then validate the result.
-		if err := n.external.refresh(ctx, true); err != nil {
-			return externalAdapterError(ctx, err)
-		}
-		target, ok = n.external.lookup(launcher)
+	// An execution can arrive before any directory read on a new resident
+	// connection: a cold lookup joins one bounded inventory load.
+	target, err := n.external.Target(ctx, launcher, false)
+	if err != nil {
+		return externalAdapterError(ctx, err)
 	}
-	if !ok || binding.AdapterID != target.AdapterID || binding.TargetID != target.ID ||
+	if binding.AdapterID != target.AdapterID || binding.TargetID != target.ID ||
 		proto.ExternalLauncherName(binding.AdapterID, binding.TargetID) != launcher {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_target_not_found")
 	}
@@ -92,8 +92,8 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 		return nodeassistant.ExternalRefusal(ctx, "adapter_runtime_unsupported")
 	}
 	// Reuse the existing sandbox switch, but fail closed when its value or file
-	// cannot be read. An adapter must not inherit wrapAgent's best-effort fallback.
-	if value, set := identity.LookupEnv(agentSandboxEnv); set {
+	// cannot be read. An adapter must not inherit secgate.WrapAgent's best-effort fallback.
+	if value, set := identity.LookupEnv(doctor.SandboxEnv); set {
 		switch strings.ToLower(strings.TrimSpace(value)) {
 		case "0", "off", "false", "no", "1", "on", "true", "yes":
 		default:
@@ -102,7 +102,7 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 	} else if _, err := os.Stat(filepath.Join(n.dir, sandbox.AgentOnFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_sandbox_unsupported")
 	}
-	if on, _ := agentSandboxOn(n.dir); on {
+	if on, _ := doctor.SandboxOn(n.dir); on {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_sandbox_unsupported")
 	}
 	return nil
@@ -118,13 +118,13 @@ func (n *Node) externalCLICommand(ctx context.Context, id, launcher, cwd string,
 	if err := n.externalSettingsModeCheck(cwd, args, env); err != nil {
 		return nil, nil, err
 	}
-	if _, err := n.external.models(ctx, launcher, true); err != nil {
+	if _, err := n.external.Models(ctx, launcher, true); err != nil {
 		return nil, nil, externalAdapterError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, externalAdapterError(ctx, err)
 	}
-	cmd, err := n.external.command(launcher, execution.External, execution.Model, cwd, args, env)
+	cmd, err := n.external.Command(launcher, execution.External, execution.Model, cwd, args, env)
 	if err != nil {
 		return nil, nil, externalAdapterError(context.Background(), err)
 	}
@@ -183,7 +183,7 @@ func (n *Node) externalSettingsModeCheck(cwd string, args, env []string) error {
 			}
 		}
 	}
-	files = append(files, settingsArgs(args)...)
+	files = append(files, secgate.SettingsArgs(args)...)
 	for _, path := range files {
 		path = proto.ExpandHome(path, n.home)
 		if !filepath.IsAbs(path) {
@@ -194,7 +194,7 @@ func (n *Node) externalSettingsModeCheck(cwd string, args, env []string) error {
 		} else if err != nil {
 			return conflict()
 		}
-		file, _, err := externalAdapterOpenConfig(path)
+		file, _, err := localext.OpenTrustedConfig(path)
 		if err != nil {
 			return conflict()
 		}
@@ -221,10 +221,4 @@ func (n *Node) externalSettingsModeCheck(cwd string, args, env []string) error {
 		}
 	}
 	return nil
-}
-
-// externalStderrCode accepts only protocol diagnostics. Native or adapter stderr
-// may contain credentials, so unrecognized lines are never retained or logged.
-func externalStderrCode(line string) string {
-	return localext.AdapterStderrCode(line)
 }

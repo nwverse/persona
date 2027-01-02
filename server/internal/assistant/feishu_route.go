@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -43,7 +44,7 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 		}
 		sess, err := s.Start(ctx, p)
 		if t.Task && sess.SessionID != "" {
-			if task, exists := s.todoNow(taskapp.ConversationID(sess)); exists {
+			if task, exists := s.book().Now(taskapp.ConversationID(sess)); exists {
 				s.larkModule().SetTarget(botTarget{Kind: targetMain})
 				s.larkModule().RememberThread(messageID, botTarget{Kind: targetPersona, MachineID: sess.MachineID, SessionID: sess.SessionID}, task.Title)
 				if err != nil {
@@ -57,7 +58,8 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 		if owner {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", text)
 		}
-		run.MachineID, run.SessionID, run.TargetKind, run.Probe = s.turnResumeComponent().AdoptFeishuStart(sess.MachineID, sess.SessionID, messageID, text, targetPersona, owner)
+		run.MachineID, run.SessionID, run.Probe, _ = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, messageID, text, owner)
+		run.TargetKind = targetPersona
 		if t.Task {
 			run.MsgIDs, run.Probe = []string{taskapp.ConversationMessageID(sess)}, ""
 		}
@@ -124,24 +126,12 @@ func (s *Service) decidingTopicRun(ctx context.Context, machine, session, messag
 	return s.channels().DecidingTopic(ctx, machine, session, message)
 }
 
-// todoOfThread is the todo th is bound to (open or done), from memory (the todos are loaded).
-func (s *Service) todoOfThread(th TodoThread) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.Thread != nil && sameThread(*t.Thread, th) {
-			return copyTodoLocked(t), true
-		}
-	}
-	return Todo{}, false
-}
-
 // ThreadRouteCandidates reads the best available agent and opening conversation of an open to-do.
 func (h larkHost) ThreadRouteCandidates(ctx context.Context, todoID string) []botTarget {
 	s := h.s
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
-		t = Todo{ID: todoID}
+		t = todobook.Todo{ID: todoID}
 	}
 	if binding, isolated := taskConversationBinding(t); isolated {
 		if binding.SessionID == "" {

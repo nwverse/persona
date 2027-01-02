@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -22,7 +23,7 @@ func (s *Service) sessionUnresolvedApproval(c proto.Session) bool {
 }
 
 type todoPredecessorInfo struct {
-	agent         TodoAgent
+	agent         todobook.TodoAgent
 	session       proto.Session
 	hasSess       bool
 	planLauncher  string
@@ -36,18 +37,8 @@ type todoPredecessorInfo struct {
 // todoPredecessor returns the active (or most recently linked) Agent for todo, with its live/decorated
 // session snapshot when available, falling back to the to-do's current plan assignment for persisted
 // permission/readonly metadata when the live session's permission mode is empty or unavailable (#12980).
-func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecessorInfo, bool) {
-	var picked TodoAgent
-	found := false
-	for _, a := range todo.Agents {
-		if a.active() {
-			if !found || !picked.active() || a.LinkedAt.After(picked.LinkedAt) {
-				picked, found = a, true
-			}
-		} else if !found || (!picked.active() && a.LinkedAt.After(picked.LinkedAt)) {
-			picked, found = a, true
-		}
-	}
+func (s *Service) todoPredecessor(ctx context.Context, todo todobook.Todo) (todoPredecessorInfo, bool) {
+	picked, found := todobook.Predecessor(todo.Agents)
 	if !found {
 		return todoPredecessorInfo{}, false
 	}
@@ -120,7 +111,7 @@ func (c continuationSwitch) any() bool {
 }
 
 // continuationSwitchKind classifies machine, launcher, model and role changes for the handoff and permission checks.
-func (s *Service) continuationSwitchKind(ctx context.Context, todo Todo, targetMachine, targetLauncher, targetAgent, model, tier string) continuationSwitch {
+func (s *Service) continuationSwitchKind(ctx context.Context, todo todobook.Todo, targetMachine, targetLauncher, targetAgent, model, tier string) continuationSwitch {
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok {
 		return continuationSwitch{}
@@ -141,12 +132,6 @@ func (p todoPredecessorInfo) switchTo(machine, launcher, agent, model, tier stri
 		launcherChanged: launcher != p.launcher() || agent != "" && agent != p.agentKind(),
 		modelChanged:    model != "" && p.model() != "" && model != p.model() || tier != "" && tier != p.tier,
 	}
-}
-
-// isProviderSwitchContinuation reports whether continuing todo on (targetMachine, targetLauncher)
-// moves work to another launcher, provider, or machine relative to its predecessor.
-func (s *Service) isProviderSwitchContinuation(ctx context.Context, todo Todo, targetMachine, targetLauncher string) bool {
-	return s.continuationSwitchKind(ctx, todo, targetMachine, targetLauncher, "", "", "").any()
 }
 
 // continuationNeedsOwner keeps implicit health detours and non-supervisory continuations behind
@@ -175,14 +160,12 @@ func (e handoffBlockerError) Text(l i18n.Lang) string {
 
 // checkContinuationBlockers enforces the unresolved-approval, unknown-agent-state,
 // and non-escalation invariants before a continuation or provider switch may proceed.
-func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetMachine, targetPermission string, targetReadonly, isProviderSwitch, ownerWritableApproval bool) error {
+func (s *Service) checkContinuationBlockers(ctx context.Context, todo todobook.Todo, targetMachine, targetPermission string, targetReadonly, isProviderSwitch, ownerWritableApproval bool) error {
 	for _, a := range todo.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
-		s.todos.mu.RLock()
-		other := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]
-		s.todos.mu.RUnlock()
+		other, _, _ := s.book().SessionWork(a.MachineID, a.SessionID)
 		if other != "" && other != todo.ID {
 			continue
 		}
@@ -196,7 +179,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		} else if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
 			sess, has = c, true
 		}
-		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a, false)
 		if listErr != nil {
 			return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, listErr)
 		}
@@ -230,7 +213,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 	return nil
 }
 
-func (s *Service) continuationDecision(ctx context.Context, todo Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) (db.TodoDecisionRow, bool) {
+func (s *Service) continuationDecision(ctx context.Context, todo todobook.Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) (db.TodoDecisionRow, bool) {
 	store := s.todoDB()
 	if store == nil || decisionID == "" || pred.agent.LinkedAt.IsZero() {
 		return db.TodoDecisionRow{}, false
@@ -242,7 +225,7 @@ func (s *Service) continuationDecision(ctx context.Context, todo Todo, pred todo
 	return permconfirm.FindContinuationDecision(decisions, todo.ID, decisionID, pred.agent.MachineID, pred.agent.SessionID, askDecisionPrefix, pred.agent.LinkedAt, scopeAt)
 }
 
-func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred todoPredecessorInfo) (db.TodoDecisionRow, bool) {
+func (s *Service) continuationExecution(ctx context.Context, todo todobook.Todo, pred todoPredecessorInfo) (db.TodoDecisionRow, bool) {
 	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
 		return db.TodoDecisionRow{}, false
 	}
@@ -264,15 +247,38 @@ func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred tod
 	return db.TodoDecisionRow{}, false
 }
 
-func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pred todoPredecessorInfo, machine, permission string, readonly, ownerWritableApproval bool) error {
+func (s *Service) checkContinuationPermission(ctx context.Context, todo todobook.Todo, pred todoPredecessorInfo, machine, permission string, readonly, ownerWritableApproval bool) error {
 	grant, grantOK := s.continuationExecution(ctx, todo, pred)
 	if permconfirm.ContinuationPermissionAllowed(pred.permission(), permission, pred.planReadonly, readonly, ownerWritableApproval, pred.agent.MachineID, machine, grantOK, grant) {
 		return nil
 	}
-	s.autopull.ObserveGuard(todo.ID, supervisorOf(todo), true)
+	s.autopull.ObserveGuard(todo.ID, todobook.SupervisorOf(todo), true)
 	return handoffBlockerError{
 		code: "permission_escalation",
 		msg: fmt.Sprintf("permission_escalation: provider switch cannot raise permissions on to-do %s from %q to %q",
 			todo.ID, cmp.Or(pred.permission(), "default"), cmp.Or(strings.TrimSpace(permission), "default")),
 	}
+}
+
+// capPlacedContinuation judges a task that takes over from another Agent again, by the computer it landed on, when its
+// handoff was judged for another one or for none: that took a task without a computer for one that stays where it was. If
+// it does stay there, a same-profile refresh is no switch and follows the setting like any start.
+func (s *Service) capPlacedContinuation(ctx context.Context, t *PlanTask, machine string) error {
+	if t.HandoffID == "" {
+		return nil
+	}
+	judged, err := s.getTodoContextHandoff(ctx, t.HandoffID)
+	if err != nil || judged == nil || judged.TargetMachine.String() == machine {
+		return err
+	}
+	todo, _ := s.book().Now(t.TodoID)
+	pred, ok := s.todoPredecessor(ctx, todo)
+	moved := pred.switchTo(machine, "", "", "", "").machineChanged
+	if !ok || pred.agent.SessionID != judged.SourceSession.String() || !moved && (judged.Strategy == handoffStrategySameProfileRefresh || !t.Readonly) {
+		return nil // an Agent of t's own took over by now, or t stays where its handoff took it to be
+	}
+	launched, _ := s.resolvedLaunchFor(ctx, pred.agent.MachineID, pred.agent.SessionID)
+	pred.planPerm = launched.EffectiveLegacyMode() // by now the to-do's current plan is t's own
+	t.Permission = permconfirm.PlacedContinuationMode(pred.permission(), t.Permission, t.CallerPermission, t.Readonly)
+	return s.checkContinuationPermission(ctx, todo, pred, machine, t.Permission, t.Readonly, false)
 }

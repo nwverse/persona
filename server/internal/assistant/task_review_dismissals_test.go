@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -68,7 +69,12 @@ func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 				t.Fatal("stale undo removed newer dismissal")
 			}
 			newAt := at.Add(time.Minute)
-			e.s.todos.todos["task"].Supervision.Reviews = append(e.s.todos.todos["task"].Supervision.Reviews, TaskReview{At: newAt, Verdict: reviewNeedsUser})
+			ledger72 := seedSupervisionCopy(t, e.s, "task")
+
+			ledger72.Reviews = append(ledger72.Reviews, todobook.TaskReview{At: newAt, Verdict: todobook.ReviewNeedsUser})
+			if _, _, seedErr := seedSupervisionValue(context.Background(), e.s, "task", ledger72); seedErr != nil {
+				t.Fatal(seedErr)
+			}
 			if w = e.do("POST", "/api/v1/todos/task/decision-dismiss", dismissalBody(at, "")); w.Code != 409 {
 				t.Fatal("old round dismissed new review")
 			}
@@ -118,7 +124,7 @@ func TestTaskReviewDismissalAnswerUndoesIt(t *testing.T) {
 	if err != nil || !taken {
 		t.Fatalf("answer after dismissal: %v %v", taken, err)
 	}
-	if v := todoNow(e.s, "task").Supervision; v.State == reviewNeedsUser {
+	if v := todoNow(e.s, "task").Supervision; v.State == todobook.ReviewNeedsUser {
 		t.Fatalf("still waiting on the owner: %+v", v)
 	}
 	if d := acceptancetest.StoredDismissal(t, e.s.store(), "task"); !d.Undone {
@@ -151,11 +157,13 @@ func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
 			at := time.Now().UTC().Add(-time.Hour)
 			e := dismissalEnv(t, &memStore{}, at, true)
 			dismissReview(t, e, at)
-			e.s.todos.todos["task"].Origin = "conversation"
-			e.s.todos.todos["task"].Agents = []TodoAgent{{MachineID: "server", SessionID: "worker"}}
-			e.s.todos.todos["independent"] = &Todo{ID: "independent", Title: "Independent task", Supervision: &Supervision{
-				State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
-			}}
+			bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conversation" })
+			if err := e.s.linkTodoAgentWithSource(context.Background(), "task", "server", "worker", "", "", "", "", "manual", ""); err != nil {
+				t.Fatal(err)
+			}
+			putTodo(e.s, todobook.Todo{ID: "independent", Title: "Independent task", Supervision: &todobook.Supervision{
+				State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
+			}})
 			e.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "worker", Status: proto.StatusIdle}}
 			h := &dismissalSlowSendHub{Hub: e.f, entered: make(chan struct{}), release: make(chan struct{})}
 			e.s.hub = &hubOver{Hub: e.f, deviceCall: h.deviceCall}
@@ -302,8 +310,18 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 		t.Fatal("failed undo not rolled back")
 	}
 	st.FailPuts(nil)
-	for _, mutate := range []func(*Todo){func(t *Todo) { t.Supervision.State = reviewPending }, func(t *Todo) { t.DoneAt = &at }} {
-		mutate(e.s.todos.todos["task"])
+	for _, mutate := range []func(){
+		func() {
+			ledger315 := seedSupervisionCopy(t, e.s, "task")
+
+			ledger315.State = todobook.ReviewPending
+			if _, _, seedErr := seedSupervisionValue(context.Background(), e.s, "task", ledger315); seedErr != nil {
+				t.Fatal(seedErr)
+			}
+		},
+		func() { bookEditRow(e.s, "task", func(t *todobook.Todo) { t.DoneAt = &at }) },
+	} {
+		mutate()
 		if w := e.do("POST", "/api/v1/todos/task/decision-dismiss", body); w.Code != 409 {
 			t.Fatalf("not an open decision: %d", w.Code)
 		}
@@ -311,7 +329,12 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 		if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview != nil {
 			t.Fatal("ended decision exposed")
 		}
-		e.s.todos.todos["task"].Supervision.State = reviewNeedsUser
+		ledger332 := seedSupervisionCopy(t, e.s, "task")
+
+		ledger332.State = todobook.ReviewNeedsUser
+		if _, _, seedErr := seedSupervisionValue(context.Background(), e.s, "task", ledger332); seedErr != nil {
+			t.Fatal(seedErr)
+		}
 	}
 }
 
@@ -320,8 +343,7 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 func TestTaskReviewDismissalSameEverywhere(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	e := dismissalEnv(t, &memStore{}, at, true)
-	e.s.todos.todos["task"].Origin = "conv"
-	e.s.todos.todos["task"].UpdatedAt = time.Now()
+	bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv"; t.UpdatedAt = time.Now() })
 	read := func() (todoTriage, string) {
 		t.Helper()
 		list := []listedTodo{{Todo: todoNow(e.s, "task")}}

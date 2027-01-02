@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -189,6 +190,8 @@ type LauncherHealth struct {
 	TerminalReviewNotifiedAt   time.Time `json:"terminal_review_notified_at,omitzero"`
 	TerminalReviewNoticeActive bool      `json:"terminal_review_notice_active,omitempty"`
 	terminalReviewNotify       bool
+	terminalReviewReplies      map[string]terminalReviewReply
+	endpointSources            map[proto.WireProtocol]string
 }
 
 // SignedOut reports whether an explicit sign-in check found this native channel signed out within
@@ -230,6 +233,10 @@ type HealthStore struct {
 	// Counted are the app's failed starts already counted (launcher_health_starts.go), kept across a restart while the
 	// node may still list them.
 	Counted []countedStart `json:"counted_starts,omitempty"`
+	// TerminalReviewReplies is keyed by health record key, then session ID. It keeps digests only.
+	TerminalReviewReplies map[string]map[string]terminalReviewReply `json:"terminal_review_replies,omitempty"`
+	// Older hosts drop these on save. A channel's latest source cannot identify which endpoint it came from.
+	EndpointSources map[string]map[proto.WireProtocol]string `json:"endpoint_sources,omitempty"`
 }
 
 type healthBook struct {
@@ -453,6 +460,7 @@ func projectEndpointHealth(r LauncherHealth, target healthTarget) (LauncherHealt
 
 func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLauncher string) LauncherHealth {
 	r.Launcher = cmp.Or(ep.Launcher, fallbackLauncher, r.Launcher)
+	r.Source = r.endpointSources[ep.Protocol]
 	if ep.Runtime != "" {
 		r.Agent = ep.Runtime
 	}
@@ -580,7 +588,16 @@ func sanitizeLauncherHealth(r LauncherHealth) (LauncherHealth, bool) {
 			epClean.Kind = assistantwire.LauncherErrorKind(stripNUL(string(ep.Kind)))
 			epClean.Error = assistantwire.LauncherErrorText(stripNUL(string(ep.Error)))
 			epClean.Model = stripNUL(ep.Model)
-			if epClean != ep {
+			if len(epClean.LimitModels) > 0 {
+				cleanedModels := make([]string, len(epClean.LimitModels))
+				for j, model := range epClean.LimitModels {
+					cleanedModels[j] = stripNUL(model)
+				}
+				epClean.LimitModels = cleanedModels
+			}
+			if !slices.Equal(epClean.LimitModels, ep.LimitModels) ||
+				epClean.Protocol != ep.Protocol || epClean.Runtime != ep.Runtime || epClean.Launcher != ep.Launcher ||
+				epClean.State != ep.State || epClean.Kind != ep.Kind || epClean.Error != ep.Error || epClean.Model != ep.Model {
 				if eps == nil {
 					eps = slices.Clone(r.Endpoints)
 				}
@@ -725,7 +742,7 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	var stored HealthStore
 	if st := s.host.Store(); st != nil {
 		// Bounded: b.mu is held, and every start waits for it (#5467).
-		rctx, cancel := context.WithTimeout(ctx, s.host.HistoryTimeout())
+		rctx, cancel := context.WithTimeout(ctx, s.historyTimeout())
 		_, err := st.Setting(rctx, LaunchersHealthKey, &stored)
 		cancel()
 		if err != nil {
@@ -753,6 +770,12 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 		}
 		channel := cmp.Or(r.Channel, r.Launcher)
 		key := ChannelHealthKey(r.Machine, channel)
+		r.endpointSources = stored.EndpointSources[key]
+		if replies, ok := stored.TerminalReviewReplies[key]; ok {
+			cleaned, changed := sanitizeTerminalReviewReplies(replies)
+			r.terminalReviewReplies = cleaned
+			migrated = migrated || changed
+		}
 		legacyKey := legacyChannelHealthKey(rawMachine, rawChannel)
 		if misses, ok := stored.TransientMisses[key]; ok {
 			if cleaned, changed := sanitizeTransientMisses(misses); changed {
@@ -870,6 +893,19 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 		rec, _ := sanitizeLauncherHealth(*r)
 		out.Records = append(out.Records, rec)
 		key := ChannelHealthKey(rec.Machine, cmp.Or(rec.Channel, rec.Launcher))
+		if len(r.endpointSources) > 0 {
+			if out.EndpointSources == nil {
+				out.EndpointSources = make(map[string]map[proto.WireProtocol]string)
+			}
+			out.EndpointSources[key] = r.endpointSources
+		}
+		if len(r.terminalReviewReplies) > 0 {
+			replies, _ := sanitizeTerminalReviewReplies(r.terminalReviewReplies)
+			if out.TerminalReviewReplies == nil {
+				out.TerminalReviewReplies = make(map[string]map[string]terminalReviewReply)
+			}
+			out.TerminalReviewReplies[key] = replies
+		}
 		if len(r.TransientMisses) > 0 {
 			if out.TransientMisses == nil {
 				out.TransientMisses = make(map[string]map[string]transientHealthMiss)
@@ -909,7 +945,7 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 		return out.Counted[i].Machine+"/"+out.Counted[i].Session < out.Counted[j].Machine+"/"+out.Counted[j].Session
 	})
 	// Bounded: b.mu is held, and every start waits for it; the records stay in memory either way (#5467).
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	if err := st.PutSetting(wctx, LaunchersHealthKey, out); err != nil {
 		c.host.Logf("launcher health: save: %v", err)
@@ -924,7 +960,7 @@ type healthDeviceInventory struct {
 }
 
 func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceInventory {
-	if c.host.Standalone() || c.host.InRequestDeviceMemo(ctx) {
+	if c.standalone() || devicelist.HasInventoryMemo(ctx) {
 		return healthDeviceInventory{}
 	}
 	var res struct {
@@ -945,7 +981,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if d.ID != "" {
 			inv.paired[d.ID] = d
 		}
-		if canon := c.host.Canonical(d.ID); canon != "" {
+		if canon := c.canonicalMachine(d.ID); canon != "" {
 			inv.paired[canon] = d
 		}
 	}
@@ -953,7 +989,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if id != "" {
 			inv.others[id] = true
 		}
-		if canon := c.host.Canonical(id); canon != "" {
+		if canon := c.canonicalMachine(id); canon != "" {
 			inv.others[canon] = true
 		}
 	}
@@ -964,13 +1000,13 @@ func (inv healthDeviceInventory) deviceOf(c *Component, machine string) (assista
 	if d, ok := inv.paired[machine]; ok {
 		return d, true
 	}
-	if canon := c.host.Canonical(machine); canon != "" {
+	if canon := c.canonicalMachine(machine); canon != "" {
 		if d, ok := inv.paired[canon]; ok {
 			return d, true
 		}
 	}
 	for _, d := range inv.devices {
-		if c.host.SameMachine(machine, d.ID) {
+		if c.samePhysicalMachine(machine, d.ID) {
 			return d, true
 		}
 	}
@@ -981,7 +1017,7 @@ func (inv healthDeviceInventory) isOther(c *Component, machine string) bool {
 	if inv.others[machine] {
 		return true
 	}
-	if canon := c.host.Canonical(machine); canon != "" && inv.others[canon] {
+	if canon := c.canonicalMachine(machine); canon != "" && inv.others[canon] {
 		return true
 	}
 	return false
@@ -1312,6 +1348,19 @@ func (r LauncherHealth) Unusable() bool {
 	return r.UnusableForDispatch()
 }
 
+// BlocksExplicitStart reports whether a failing record is a current account, quota or setup problem that an
+// explicitly named launcher must not be retried past. Start-specific records (an old start failure, timeout or
+// terminal-shell state) are stale evidence for an explicit attempt: the real start is tried once and its result
+// updates the record.
+func (r LauncherHealth) BlocksExplicitStart() bool {
+	switch r.Kind {
+	case ErrKindAuth, ErrKindNotLoggedIn, ErrKindUsageLimit, ErrKindUpstream, ErrKindOnboarding, ErrKindCLIOutdated, ErrKindModelRoute:
+		return true
+	default:
+		return false
+	}
+}
+
 // familyResetAhead: r's usage limit has a family whose own reset is known and still ahead (and not past
 // healthLimitMax from the record's evidence). Another family whose reset is unknown makes the limit's reset unknown
 // (familiesReset), and that family's evidence goes stale, but it takes nothing from this one: nothing a failure adds
@@ -1399,7 +1448,7 @@ func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
 	// A limit may predate this hub connection, so no turn-ended event will record it. Read only the cached
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
-	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	limited := c.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
 		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
 			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&

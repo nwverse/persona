@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
 import { legacyContextTag } from './WireCompatibility.ts';
+import { projectedLegacyInput } from './InjectedProjection.ts';
 
 export type EventWords = (key: string) => string;
 export type EventTone = 'normal' | 'attention' | 'danger';
@@ -48,7 +49,7 @@ function inputSource(item: TranscriptItem): JsonObject | undefined {
   return str(injected?.kind) ? injected : undefined;
 }
 export function isAgentInput(item: TranscriptItem): boolean {
-  return item.kind === 'text' && item.role === 'user' && inputSource(item) !== undefined;
+  return item.kind === 'text' && item.role === 'user' && projectedLegacyInput(item, () => inputSource(item) !== undefined);
 }
 
 export function taskStateKey(status: string): string {

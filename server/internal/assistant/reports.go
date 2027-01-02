@@ -11,7 +11,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
+	"github.com/nwverse/persona/server/internal/assistant/reportline"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -146,17 +148,17 @@ func (s *Service) replyRepositoryBindings(ctx context.Context, id string) ([]rep
 
 // advanceTaskReply handles progress and final answers identically, including the running-hub deploy check.
 // Without a recorded turn, ownership must come from the independent checkout read.
-func (s *Service) advanceTaskReply(ctx context.Context, t Todo, machine, session, text string) bool {
+func (s *Service) advanceTaskReply(ctx context.Context, t todobook.Todo, machine, session, text string) bool {
 	return s.advanceTaskReplyAt(ctx, t, machine, session, text, time.Time{})
 }
 
-func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, session, text string, at time.Time) bool {
-	if cur, ok := s.todoNow(t.ID); ok {
+func (s *Service) advanceTaskReplyAt(ctx context.Context, t todobook.Todo, machine, session, text string, at time.Time) bool {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t.PRURL, t.PRs = cur.PRURL, cur.PRs
 		t.Phase, t.WaitState = cur.Phase, cur.WaitState
 	}
 	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
-	structured := t.hasStructuredDelivery(brief)
+	structured := t.HasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := linkroles.ReferenceReportLinks(text, urls)
 	block := closeout.DeliveryBlock(text)
@@ -228,14 +230,14 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 				if link.canonical == "" || len(s.taskRepositoryReportTurn(ctx, t, machine, session, text, at)) == 0 {
 					return
 				}
-				current, active := s.openTodoOfAgent(machine, session)
+				current, active := s.book().ActiveTodo([2]string{machine, session})
 				if !active || current.ID != t.ID ||
-					!taskRepositoryAgentLinkedAt(current, machine, session).Equal(taskRepositoryAgentLinkedAt(t, machine, session)) ||
+					!todobook.TaskRepositoryAgentLinkedAt(current, machine, session).Equal(todobook.TaskRepositoryAgentLinkedAt(t, machine, session)) ||
 					current.PRURL != t.PRURL && !sameReplyPR(current.PRURL, link.canonical) {
 					return
 				}
 				if s.applyTaskReplyStage(ctx, current, machine, session, text, stage, link, len(accepted) > 0, legacy) {
-					s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
+					s.tasks.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
 				}
 			})
 		if err != nil {
@@ -259,10 +261,10 @@ func taskReplyAcceptedPR(pr string, accepted []acceptedReportLink) acceptedRepor
 	return acceptedReportLink{}
 }
 
-func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, session, text, stage string, link acceptedReportLink,
+func (s *Service) applyTaskReplyStage(ctx context.Context, t todobook.Todo, machine, session, text, stage string, link acceptedReportLink,
 	hasOwnedPR, legacy bool) bool {
 	pr := link.canonical
-	if stage == "" || t.hasTaskRuntime() {
+	if stage == "" || t.HasTaskRuntime() {
 		if pr != "" && stage == "" {
 			s.writeTaskStage(ctx, t.ID, "", pr, "", false, "", false, false)
 		}
@@ -299,7 +301,7 @@ func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, sess
 	}
 	stage, deployed := s.gateDeployStage(ctx, t, stage, pr, machine, session, text)
 	if !deployed {
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			t = cur
 		}
 		if t.Delivery != nil {
@@ -348,9 +350,9 @@ func (h taskHost) StageStore() stages.Store {
 }
 func (h taskHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 func (h taskHost) Write(ctx context.Context, write func(context.Context) error) error {
-	return h.s.tasks.turns.judging.Write(ctx, write)
+	return h.s.tasks.judging.Write(ctx, write)
 }
-func (h taskHost) ReportsStopped() bool { return h.s.tasks.turns.judging.Stopped() }
+func (h taskHost) ReportsStopped() bool { return h.s.tasks.judging.Stopped() }
 
 // stageMirrorsLink matches an unbound link to the current or an earlier stage PR. Rows saved before provenance was
 // recorded use the same stage comparison (#17796).
@@ -358,8 +360,8 @@ func stageMirrorsLink(pr string, earlier []string, link repository.TaskLink) boo
 	if link.Provenance == repository.LinkProvenanceExplicit {
 		return false
 	}
-	key := normalizePRKey(link.CanonicalURL)
-	same := func(p string) bool { return normalizePRKey(p) == key }
+	key := taskapp.NormalizePRURL(link.CanonicalURL)
+	same := func(p string) bool { return taskapp.NormalizePRURL(p) == key }
 	return key != "" && (same(pr) || slices.ContainsFunc(earlier, same))
 }
 
@@ -426,7 +428,7 @@ func (s *Service) forgetReportedPRLinks(ctx context.Context, id string, stage st
 }
 
 // taskReport notes a change of task t for the next card. ix: what it asks (needs).
-func (s *Service) taskReport(t Todo, state, machine string, session [2]string, text string, ix *proto.Interaction) {
+func (s *Service) taskReport(t todobook.Todo, state, machine string, session [2]string, text string, ix *proto.Interaction) {
 	if t.Origin == "" || s.isLeaderRef(t.Origin) { // a task leader's worker is no task of the owner's chat (task_leader.go)
 		return
 	}
@@ -452,9 +454,9 @@ func (s *Service) setTaskStageOn(ctx context.Context, id, stage, pr, kind string
 // empty PR slot only while there is no target or candidate binding, including when another reply overtook it.
 func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string, verified bool, onPR string, legacy, prose bool) bool {
 	if !verified && stage == "verify" {
-		if t, ok := s.todoNow(id); ok && t.Supervision != nil {
+		if t, ok := s.book().Now(id); ok && t.Supervision != nil {
 			v := t.Supervision
-			if v.state(t) == reviewRework || v.state(t) == reviewNeedsUser || userCheckAsked(t) {
+			if v.StateOf(t) == todobook.ReviewRework || v.StateOf(t) == todobook.ReviewNeedsUser || todobook.UserCheckAsked(t) {
 				stage = "deploy" // a keyword cannot pass a check the review left outstanding
 			}
 		}
@@ -471,7 +473,7 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 	return s.stages().Advance(ctx, id, step, func() bool {
 		if onPR != "" || legacy {
 			// The to-do's PR changes only with its stage, which waits for this.
-			if t, ok := s.todoNow(id); !ok || t.DoneAt != nil || t.PRURL != onPR {
+			if t, ok := s.book().Now(id); !ok || t.DoneAt != nil || t.PRURL != onPR {
 				return false
 			}
 		}
@@ -481,14 +483,7 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		}
 		return true
 	}, func(st stages.TodoStage) {
-		s.todos.mu.Lock()
-		if t := s.todos.todos[id]; t != nil {
-			t.Stage, t.PRURL, t.PRs, t.StageKind, t.stageVerified = st.Stage, st.PR, st.PRs, st.Kind, st.Verified
-			t.PRStatus, t.OtherPRs = st.PRStatus, st.OtherPRFacts()
-			t.Delivery = st.Delivery
-			applyRuntime(st, t)
-		}
-		s.todos.unlockMutated(id)
+		s.book().SetStage(id, st)
 		s.syncTaskRuntimeWork(ctx, id, st)
 		s.todosChanged(ctx)
 	})
@@ -519,31 +514,31 @@ func (s *Service) readonlyReportStage(ctx context.Context, id string) (stages.To
 
 // SendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
 // bot is off, unpaired or its reports switch is off (the changes are dropped: a later card says how things are then).
-// A transport failure is not a drop: what it returns goes back to the queue and is retried.
+// A status that cannot be read or a transport failure is no drop: what it returns goes back to the queue and is retried.
 func (h taskHost) SendReports(items []reports.Report) (left []reports.Report, tried bool) {
 	s := h.s
-	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
+	ctx, cancel := s.tasks.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
 	defer cancel()
 	if ctx.Err() != nil {
 		s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		return nil, false
 	}
-	if s.writerLease.Held().Err() != nil {
-		return items, false // transient lease lapse: defer without burning retry budget
-	}
-	f, ready := s.chat().Features(ctx)
-	if !ready || !f.Reports {
-		if !ready && s.writerLease.Held().Err() != nil {
-			return items, false
-		} else if !ready && s.tasks.turns.judging.Stopped() {
+	st, err := s.chat().Status(ctx)
+	f := st.Features
+	s.larkModule().WorkbenchOn(f, err == nil && st.Ready)
+	if err != nil || s.writerLease.Held().Err() != nil { // an unread bot is not one that is off: defer without burning retry budget
+		if s.tasks.judging.Stopped() {
 			s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		}
+		return items, false
+	}
+	if !st.Ready || !f.Reports {
 		return nil, false
 	}
 	var keep, asks []reports.Report // asks: decisions whose own card goes out without a line in the report (only_conclusions)
 	quiet := s.quietModeOn(ctx)
 	for _, it := range items {
-		t, ok := s.todoNow(it.Todo())
+		t, ok := s.book().Now(it.Todo())
 		if !ok {
 			continue // deleted meanwhile
 		}
@@ -595,7 +590,7 @@ func (h taskHost) SendReports(items []reports.Report) (left []reports.Report, tr
 	// Every card must land: a failure after some went out requeues the whole batch (reposts early ones, retry-capped).
 	for i, c := range cards {
 		if _, err := s.chat().Post(ctx, larkhost.Target{}, "", c, fallbacks[i], ""); err != nil {
-			if !s.tasks.turns.judging.StoppedErr(err) {
+			if !s.tasks.judging.StoppedErr(err) {
 				if !errors.Is(err, db.ErrWriterLeaseLost) {
 					s.logf("bots: report: %v", err)
 				}
@@ -616,12 +611,12 @@ func (s *Service) postReportAsks(items []reports.Report) (left []reports.Report)
 		if !it.Is(reports.Needs) || it.Ask() == nil || s.botCardOut(it.Ask().ID) {
 			continue
 		}
-		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
+		actx, cancel := s.tasks.judging.Detach(context.Background(), 30*time.Second)
 		stopped, deferNow := actx.Err() != nil, s.writerLease.Held().Err() != nil
 		if !stopped && !deferNow {
 			err := s.larkModule().AskPost(actx, *it.Ask())
 			deferNow = errors.Is(err, roundbind.ErrSendNotStarted)
-			stopped = deferNow && s.tasks.turns.judging.StoppedErr(err)
+			stopped = deferNow && s.tasks.judging.StoppedErr(err)
 		}
 		cancel()
 		if stopped || deferNow {
@@ -647,7 +642,7 @@ func (s *Service) goalCard(ctx context.Context, items []reports.Report) (*botcar
 	names := s.feishuDirections(ctx)
 	var titles, lines []string
 	for _, it := range items[:min(len(items), goalCardMaxItems)] {
-		t, _ := s.todoNow(it.Todo())
+		t, _ := s.book().Now(it.Todo())
 		direction := s.feishuDirection(ctx, t, names)
 		titles = append(titles, direction+clip(oneLine(t.Title), 40))
 		if len(items) == 1 {
@@ -674,7 +669,7 @@ func (s *Service) goalCard(ctx context.Context, items []reports.Report) (*botcar
 
 // goalLines are a stuck task's three lines: its goal, where it is now, and the evidence — the error in a line and a link
 // (the agent's conversation, else the task's page).
-func goalLines(l i18n.Lang, web string, t Todo, it reports.Report, direction string) string {
+func goalLines(l i18n.Lang, web string, t todobook.Todo, it reports.Report, direction string) string {
 	now := i18n.T(l, "assistant-reports.goal_now_failed")
 	if it.Is(reports.Interrupted) {
 		now = i18n.T(l, "assistant-reports.goal_now_cut", i18n.Args{"n": it.Cuts()})
@@ -717,7 +712,7 @@ func (s *Service) reportCards(ctx context.Context, items []reports.Report) ([]*b
 		if it.Is(reports.Needs) {
 			needs++
 		}
-		t, _ := s.todoNow(it.Todo())
+		t, _ := s.book().Now(it.Todo())
 		direction := s.feishuDirection(ctx, t, names)
 		title := direction + clip(oneLine(t.Title), 40)
 		if len(items) == 1 {
@@ -832,7 +827,7 @@ var reportStateColors = map[string]string{reports.Needs: botcard.Orange, reports
 	reports.Interrupted: botcard.Red, reports.Done: botcard.Blue, reports.Closed: botcard.Green}
 
 // reportItemView renders one item's Markdown body and its link buttons (task page, PR, agent chat).
-func (s *Service) reportItemView(l i18n.Lang, web string, kept stages.TodoStage, t Todo, it reports.Report, direction string) (string, []botcard.Button) {
+func (s *Service) reportItemView(l i18n.Lang, web string, kept stages.TodoStage, t todobook.Todo, it reports.Report, direction string) (string, []botcard.Button) {
 	var md strings.Builder
 	color := reportStateColors[it.State()]
 	if color == "" {
@@ -844,8 +839,8 @@ func (s *Service) reportItemView(l i18n.Lang, web string, kept stages.TodoStage,
 	}
 	if t.StageKind != "general" {
 		t.Stage, t.Delivery = cmp.Or(t.Stage, kept.Stage), currentDelivery(t)
-		t.Stage = t.displayStage(t.Delivery)
-		md.WriteString("\n" + taskview.StageBar(l, t.Stage, stageDone(t)))
+		t.Stage = t.DisplayStage(t.Delivery)
+		md.WriteString("\n" + taskview.StageBar(l, t.Stage, todobook.StageDone(t)))
 	}
 	if text := strings.TrimSpace(it.Text()); text != "" {
 		// Charts become numbers first, as the bot's answers and the briefing card do: clipMarkdown drops a persona-card
@@ -885,9 +880,49 @@ func (s *Service) taskAsks(ix proto.Interaction) {
 
 // taskClosedReport: the judge closed task t (reason: why). Its done report still waiting becomes this one, keeping
 // what the agent said; else the reason is the line.
-func (s *Service) taskClosedReport(t Todo, reason string) {
+func (s *Service) taskClosedReport(t todobook.Todo, reason string) {
 	if s.reports().Close(t.ID) {
 		return
 	}
 	s.taskReport(t, reports.Closed, "", [2]string{}, reason, nil)
+}
+
+// A supervised task's report gets a one-sentence line in the user's language for the Progress row (#3181,
+// internal/assistant/reportline): written after the report is kept, off the agent's tool call, at most one per task
+// per window and none when the owner turned report lines off. A newer report wins: a line is written only while the
+// progress is still the report it paraphrases. With no model, an error or an empty answer there is no line and the
+// apps show the report's text.
+
+// goReportLine asks for the line of task t's report of kind, said at at (paced by reportline.Lines, each paraphrase in
+// the background, counted in supervise.lines). The tool call waits for the setting's read alone, given up after
+// reportline.SettingTimeout. text is the report as kept for the supervisor (at most 2000 characters), not the
+// progress's one clipped line.
+func (s *Service) goReportLine(t todobook.Todo, at time.Time, kind, text string) {
+	rctx, cancel := s.tasks.judging.Ctx(context.Background())
+	defer cancel()
+	if rctx.Err() != nil {
+		return
+	}
+	s.supervise.reportLines.Report(rctx, s.store(), t.ID, func() {
+		ctx, leave, ok := s.tasks.judging.TrackTimeout(context.Background(), "", reportline.Timeout)
+		if !ok {
+			return
+		}
+		s.supervise.lines.Go(func() {
+			defer leave()
+			if line := roundbind.WithSend(ctx, func(mctx context.Context) string {
+				return reportline.Paraphrase(mctx, s.models().PurposeModel(reportline.Purpose), s.hello(ctx).Locale, t.Title, kind, text, s.logf)
+			}); line != "" {
+				s.setProgressLine(ctx, t.ID, at, line)
+			}
+		})
+	})
+}
+
+// setProgressLine writes line as task id's progress line while the progress is still the report said at at; a newer
+// report (or none) drops it.
+func (s *Service) setProgressLine(ctx context.Context, id string, at time.Time, line string) {
+	if s.book().SetProgressLine(id, at, line) {
+		s.todosChanged(ctx)
+	}
 }

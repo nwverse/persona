@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +36,7 @@ type watchFakeStore struct {
 	claim    bool
 	claimErr error
 	claims   []string
-	audits   []db.SentAsUser
+	audits   []connectorwire.SentAsUser
 	auditErr error
 	results  []string
 	saveErr  error
@@ -79,8 +79,17 @@ func (s *watchFakeStore) ListExternalWatches(context.Context, string, w.External
 	return nil, nil
 }
 
-func (s *watchFakeStore) ListAllExternalWatches(context.Context, w.ExternalWatchStatus) ([]w.ExternalWatch, error) {
-	return nil, nil
+func (s *watchFakeStore) ListAllExternalWatches(_ context.Context, status w.ExternalWatchStatus) ([]w.ExternalWatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]w.ExternalWatch, 0, len(s.watches))
+	for _, watch := range s.watches {
+		if status != "" && watch.Status != status {
+			continue
+		}
+		out = append(out, watch)
+	}
+	return out, nil
 }
 
 func (s *watchFakeStore) SetExternalWatchStatus(_ context.Context, id w.ExternalWatchID, status w.ExternalWatchStatus, _ time.Time) (w.ExternalWatch, error) {
@@ -121,7 +130,7 @@ func (s *watchFakeStore) ClaimExternalWatchAck(_ context.Context, id w.ExternalW
 	return s.claim, s.claimErr
 }
 
-func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.note("record")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -152,6 +161,7 @@ func (s *watchFakeStore) SetSentAsUserResult(ctx context.Context, id int64, outc
 
 type watchHost struct {
 	*fakeHost
+	t           *testing.T
 	runCtx      context.Context
 	ownerTexts  []string
 	fleetOK     bool
@@ -167,11 +177,6 @@ func (h *watchHost) RunCtx() context.Context {
 	return h.fakeHost.RunCtx()
 }
 
-func (h *watchHost) OwnerTurnTexts(context.Context, string, string) ([]string, bool) {
-	h.ownerAsked++
-	return h.ownerTexts, len(h.ownerTexts) > 0
-}
-
 func (h *watchHost) InternalFleetAutonomyCallerOK(context.Context, string, string) bool {
 	return h.fleetOK
 }
@@ -181,21 +186,40 @@ func (h *watchHost) AuditFleetAutonomy(ctx context.Context, _, _, _, op, _, _ st
 	return save(ctx)
 }
 
-func (h *watchHost) WaitPreparedCard(_ context.Context, ix proto.Interaction, _ approval.Operation) (approval.Outcome, error) {
-	h.cards = append(h.cards, ix)
-	return approval.Outcome{Text: "waiting for the owner"}, nil
+func (h *watchHost) options() []Option {
+	guests := emptyGuestPort(h.t)
+	return []Option{
+		WithCardWait(func() time.Duration { return time.Minute }),
+		WithDirections(func() DirectionSnapshotter {
+			return &fakeDirections{directions: h.directions, unloaded: h.unloaded}
+		}),
+		WithOwnerTurns(func() OwnerTurnVerifier {
+			return fakeOwnerTurns{fn: func(context.Context, string, string) ([]string, bool) {
+				h.ownerAsked++
+				return h.ownerTexts, len(h.ownerTexts) > 0
+			}}
+		}),
+		WithGuests(func() *meetingbook.Port { return guests }),
+		WithPageRoutine(func() PageRoutineChecker { return fakePageRoutine{} }),
+		WithPreparedCard(func() PreparedCardWaiter {
+			return fakePreparedWaiter{wait: func(_ context.Context, ix proto.Interaction, _ approval.Operation) (approval.Outcome, error) {
+				h.cards = append(h.cards, ix)
+				return approval.Outcome{Text: "waiting for the owner"}, nil
+			}}
+		}),
+	}
 }
 
 func newWatchHost(t *testing.T, store *watchFakeStore) *watchHost {
 	base := platformtest.NewBase(t)
 	base.SetStore(store)
 	base.SetHello(w.Hello{Locale: "en"})
-	return &watchHost{fakeHost: &fakeHost{FakeBase: base}}
+	return &watchHost{fakeHost: &fakeHost{FakeBase: base}, t: t}
 }
 
 func runWatchTool(t *testing.T, h *watchHost, args string) proto.ToolResult {
 	t.Helper()
-	return New(h).RunWatchTool(t.Context(), w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "main"}, json.RawMessage(args))
+	return newWatchAck(h).RunWatchTool(t.Context(), w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "main"}, json.RawMessage(args))
 }
 
 func cardAckText(t *testing.T, ix proto.Interaction) string {
@@ -395,7 +419,7 @@ func TestAcknowledgeWatchMatchRepliesWithTheFixedText(t *testing.T) {
 		calls := &appCallLog{answer: w.InboxSent{MessageRef: "om_sent"}}
 		store, h := ackHost(t, ackItem, calls)
 
-		New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		synctest.Wait()
 
 		if got := store.seen(); !slices.Equal(got, []string{"load", "claim", "record", "app_call", "result"}) {
@@ -476,9 +500,9 @@ func TestAcknowledgeWatchMatchRepliesWithTheFixedText(t *testing.T) {
 
 		calls2 := &appCallLog{}
 		_, h2 := ackHost(t, ackItem, calls2)
-		New(h2).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h2).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		synctest.Wait()
-		New(h2).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-2"), time.Now())
+		newWatchAck(h2).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-2"), time.Now())
 		synctest.Wait()
 		first, _ := calls2.params[0].(map[string]any)
 		second, _ := calls2.params[1].(map[string]any)
@@ -499,7 +523,7 @@ func TestAcknowledgeWatchMatchSendsInTheBackground(t *testing.T) {
 		store, h := ackHost(t, ackItem, calls)
 		ctx, cancel := context.WithCancel(t.Context())
 
-		New(h).AcknowledgeWatchMatch(ctx, ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(ctx, ackWatch(), ackWork("ev-1"), time.Now())
 		synctest.Wait()
 
 		if got := store.seen(); !slices.Equal(got, []string{"load", "claim", "record", "app_call"}) || len(h.Logs()) != 0 {
@@ -579,7 +603,7 @@ func TestAcknowledgeWatchMatchSkips(t *testing.T) {
 			if tc.work != nil {
 				tc.work(&work)
 			}
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), work, time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), work, time.Now())
 			if got := store.seen(); slices.Contains(got, "app_call") || slices.Contains(got, "record") {
 				t.Fatalf("sent anyway: store calls %v", got)
 			}
@@ -608,7 +632,7 @@ func TestAcknowledgeWatchMatchRepliesToBuiltInLarkItems(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := &appCallLog{}
 				store, h := ackHost(t, `{"id":"item_1","source":"lark","kind":"chat","last":"msg_9","lark":`+tc.lark+`}`, calls)
-				New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+				newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 				synctest.Wait()
 				if len(calls.params) != 1 {
 					t.Fatalf("app calls %v, logs %q", calls.calls, h.Logs())
@@ -646,7 +670,7 @@ func TestAcknowledgeWatchMatchStillRepliesAfterOlderOrPartialResponses(t *testin
 				if work.Cursor == "msg_8" {
 					t.Fatal("the trigger is the older message")
 				}
-				New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), work, time.Now())
+				newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), work, time.Now())
 				synctest.Wait()
 				if len(calls.calls) != 1 || !slices.Equal(store.results, []string{"1 sent "}) {
 					t.Fatalf("app calls %v, results %v, logs %q", calls.calls, store.results, h.Logs())
@@ -660,7 +684,7 @@ func TestAcknowledgeWatchMatchFillsGapsFromTheEvent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := &appCallLog{}
 		store, h := ackHost(t, `{"source":"lark","last":"msg_9","connector":{"thread":"chat:acct_1:oc_feed","can_reply":true}}`, calls)
-		New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		synctest.Wait()
 		if len(calls.params) != 1 {
 			t.Fatalf("app calls %v, logs %q", calls.calls, h.Logs())
@@ -682,7 +706,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		store, h := ackHost(t, ackItem, calls)
 		watch := ackWatch()
 		watch.AckText = ""
-		New(h).AcknowledgeWatchMatch(t.Context(), watch, ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), watch, ackWork("ev-1"), time.Now())
 		if got := store.seen(); len(got) != 0 || len(h.Logs()) != 0 || len(calls.calls) != 0 {
 			t.Fatalf("a rule without ack_text did something: calls %v, logs %q", got, h.Logs())
 		}
@@ -691,7 +715,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		calls := &appCallLog{}
 		store, h := ackHost(t, ackItem, calls)
 		store.claimErr = errors.New("db down")
-		New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		if got := store.seen(); slices.Contains(got, "app_call") || slices.Contains(got, "record") {
 			t.Fatalf("sent without a reservation: %v", got)
 		}
@@ -703,7 +727,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		calls := &appCallLog{}
 		store, h := ackHost(t, ackItem, calls)
 		store.auditErr = errors.New("ledger down")
-		New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		if got := store.seen(); slices.Contains(got, "app_call") || slices.Contains(got, "result") {
 			t.Fatalf("sent without an audit row: %v", got)
 		}
@@ -715,7 +739,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			calls := &appCallLog{err: errors.New("inbox_cannot_reply")}
 			store, h := ackHost(t, ackItem, calls)
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 			synctest.Wait()
 			if len(calls.calls) != 1 || !slices.Equal(store.results, []string{"1 outcome_unknown "}) {
 				t.Fatalf("app calls %v, results %v", calls.calls, store.results)
@@ -729,7 +753,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			calls := &appCallLog{waitDone: true}
 			store, h := ackHost(t, ackItem, calls)
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 			<-time.After(watchAckSendTimeout + time.Second)
 			synctest.Wait()
 			if len(calls.ctxErr) != 1 || !errors.Is(calls.ctxErr[0], context.DeadlineExceeded) || !slices.Equal(store.results, []string{"1 outcome_unknown "}) {
@@ -745,7 +769,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 			calls := &appCallLog{answer: w.InboxSent{MessageRef: "om_sent"}}
 			store, h := ackHost(t, ackItem, calls)
 			store.saveErr = errors.New("ledger down")
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 			synctest.Wait()
 			logs := h.Logs()
 			if len(logs) != 1 || logs[0] != "watch auto-reply watch_ack: replied to inbox item item_1, but saving outcome sent of audit 1 failed: ledger down" {
@@ -758,7 +782,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 			calls := &appCallLog{err: errors.New("inbox_cannot_reply")}
 			store, h := ackHost(t, ackItem, calls)
 			store.saveErr = errors.New("ledger down")
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 			synctest.Wait()
 			logs := h.Logs()
 			if len(logs) != 1 || logs[0] != "watch auto-reply watch_ack: sending to inbox item item_1 failed: inbox_cannot_reply; saving outcome outcome_unknown of audit 1 also failed: ledger down" {
@@ -770,7 +794,7 @@ func TestAcknowledgeWatchMatchFailsClosed(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			calls := &appCallLog{answer: w.InboxSent{Already: true, MessageRef: "om_earlier"}}
 			store, h := ackHost(t, ackItem, calls)
-			New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+			newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 			synctest.Wait()
 			if !slices.Equal(store.results, []string{"1 already_delivered om_earlier"}) {
 				t.Fatalf("results %v, logs %q", store.results, h.Logs())
@@ -791,7 +815,7 @@ func TestAcknowledgeWatchMatchStopsWithTheService(t *testing.T) {
 					stop()
 				}
 				started := time.Now()
-				New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+				newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 				synctest.Wait()
 				stop()
 				synctest.Wait()
@@ -824,7 +848,7 @@ func (s *outcomeOnlyStore) ClaimExternalWatchAck(ctx context.Context, id w.Exter
 	return s.inner.ClaimExternalWatchAck(ctx, id, threadKey, now)
 }
 
-func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row db.SentAsUser) (int64, error) {
+func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row connectorwire.SentAsUser) (int64, error) {
 	return s.inner.RecordSentAsUser(ctx, row)
 }
 
@@ -841,7 +865,7 @@ func TestAcknowledgeWatchMatchSavesTheOutcomeOnAnOlderStore(t *testing.T) {
 		inner, h := ackHost(t, ackItem, calls)
 		store := &outcomeOnlyStore{MemStore: &platformtest.MemStore{}, inner: inner}
 		h.SetStore(store)
-		New(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
+		newWatchAck(h).AcknowledgeWatchMatch(t.Context(), ackWatch(), ackWork("ev-1"), time.Now())
 		synctest.Wait()
 		if len(calls.calls) != 1 || !slices.Equal(store.outcomes, []string{"1 sent"}) || len(inner.results) != 0 {
 			t.Fatalf("app calls %v, outcomes %v, results %v", calls.calls, store.outcomes, inner.results)
@@ -855,11 +879,19 @@ func TestAcknowledgeWatchMatchSavesTheOutcomeOnAnOlderStore(t *testing.T) {
 func TestWatchViewShowsTheAckText(t *testing.T) {
 	h := newWatchHost(t, newWatchFakeStore())
 	watch := ackWatch()
-	if got := New(h).externalWatchView(t.Context(), i18n.Lang("en"), watch).AckText; got != testAckText {
+	if got := newWatchAck(h).externalWatchView(t.Context(), i18n.Lang("en"), watch).AckText; got != testAckText {
 		t.Fatalf("view ack_text %q, want %q", got, testAckText)
 	}
 	watch.AckText = ""
-	if got := New(h).externalWatchView(t.Context(), i18n.Lang("en"), watch).AckText; got != "" {
+	if got := newWatchAck(h).externalWatchView(t.Context(), i18n.Lang("en"), watch).AckText; got != "" {
 		t.Fatalf("view ack_text %q for a rule without one", got)
 	}
+}
+
+func newWatchAck(h Host) *Component {
+	var opts []Option
+	if wh, ok := h.(*watchHost); ok {
+		opts = wh.options()
+	}
+	return New(h, opts...).WithSourceSenderIdentity(func(source string) bool { return source == "larkcli" })
 }

@@ -19,7 +19,7 @@ jobs:
       pull-requests: read
     outputs:
       release_pr_number: ${{ steps.owner.outputs.number }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     steps:
       - name: Authorize release publisher
@@ -50,6 +50,8 @@ jobs:
           printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
   smoke:
     needs: authorize
+    # Keep container smoke and multi-arch QEMU publish on ubuntu-latest (#50646):
+    # ARC DinD sidecars isolate /tmp from the runner and diverge on binfmt/QEMU.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -84,6 +86,17 @@ jobs:
             NODE_OPTIONS=--max-old-space-size=8192
           cache-from: type=gha,scope=hub
           cache-to: type=gha,scope=hub,mode=max,timeout=2m,ignore-error=true
+      # The smoke builds the extension sandbox's test program (scripts/ci/extension-container.py release).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: false
+      - name: Load the hub AppArmor profiles on the hosted VM
+        shell: bash
+        run: |
+          if [[ "$(docker info --format '{{json .SecurityOptions}}')" == *apparmor* ]]; then
+            python3 scripts/ci/extension-container.py apparmor-load --protected-proc
+          fi
       - name: Isolated Compose smoke
         env:
           CI_IMAGE_VERSION: ${{ steps.version.outputs.version }}
@@ -194,6 +207,8 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.owner.outputs.release_pr == 'false'
         with:
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Select reusable Release build
         if: steps.owner.outputs.release_pr == 'false'
@@ -203,7 +218,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
-        run: python3 scripts/release/resume_github_release.py prepare --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json" --output "$GITHUB_OUTPUT"
+          RELEASE_CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'release' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/resume_github_release.py prepare --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json" --output "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_CHANNEL" = release ]] && [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["coordinated"])' "$RUNNER_TEMP/release-resume.json")" != True ]]; then
+            python3 scripts/operations/release_pr.py --repository "$GH_REPO" --channel release check-supersedes --plan "$RUNNER_TEMP/plan.json"
+          fi
       - name: Build release command-line programs
         if: steps.owner.outputs.release_pr == 'false' && steps.resume.outputs.coordinated == 'false'
         env:
@@ -311,7 +332,7 @@ jobs:
     name: Desktop packages gate
     needs: authorize
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     # Environment secrets are visible only in this protected context. Keep the existence check here, not in an
     # unbound job: the documented environment-only configuration would otherwise report every credential missing.
@@ -514,7 +535,7 @@ jobs:
     needs: [publish, desktop-gate, desktop-mac, desktop-win, persona-link-mac]
     # One platform's packages are attached even when the other was skipped or failed.
     if: ${{ !cancelled() && needs.publish.result == 'success' && (needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.persona-link-mac.result == 'success') }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 30
     permissions:
       contents: write

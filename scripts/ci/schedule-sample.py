@@ -16,15 +16,15 @@ build, a disposable Postgres, a temporary HOME, clean `env -i` personad calls bo
             run #2 completes with a different run id
   crash     the hub's process group is SIGKILLed (edge, slot, manager and the sample program), the hub is started
             again with the same home and database, stretch is forced and run #3 completes
-  durable   the check job (cron, durable) is set to slow_seconds 20; it is forced and observed running with attempt 1
+  durable   the check job (cron, durable) is set to slow_seconds 6; it is forced and observed running with attempt 1
             and its run id; the hub is SIGKILLed mid-run, restarted, and the dead lease is expired with SQL
             (lease_until = now()); the check's last_run reaches ok at attempt 2 with the SAME run id
   no dup    the sample's runs.jsonl (data_dir from `personad extension show reminders`) has every (job, run,
             attempt) exactly once, the stretch lines are exactly runs #1-#3, and no two runs of one job overlap
-  mute      with always_send true the stretch category is switched off, then stretch is scheduled 35 s ahead on the
-            database clock so the 30 s tick arms scheduleWait's real timer; the stretch run's runs.jsonl line
-            records sent:false and reason "muted" (the hub enforces the category mute); once the host records
-            last_run ok, the switch is put back on
+  mute      with always_send true the stretch category is switched off, then stretch is scheduled 3 s ahead on the
+            database clock and the scheduler loop is woken via a no-op config save so scheduleWait arms its real
+            timer directly for next_due; the stretch run's runs.jsonl line records sent:false and reason "muted"
+            (the hub enforces the category mute); once the host records last_run ok, the switch is put back on
   measure   the last stretch run's details carry start_delay_ms and duration_ms and its runs.jsonl line carries
             notify_ms (the alert handoff); start delay must be under 5000 ms and notify handoff under 1000 ms; all
             three numbers are written to --evidence as JSON
@@ -40,6 +40,7 @@ PASS / FAIL / TIMEOUT verdict line. Needs Go and Docker (DOCKER names another cl
 Postgres fixture shim).
 """
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -61,6 +62,9 @@ JOB_CHECK = "check"
 CATEGORY = "stretch"
 DB = "persona"
 OVERALL_BUDGET_S = 840
+DOCKER_TIMEOUT = 60
+PSQL_TIMEOUT = 60
+HUB_CLI_TIMEOUT = 300
 
 _spec = importlib.util.spec_from_file_location("core_only_smoke", ROOT / "scripts/ci/core-only-smoke.py")
 smoke = importlib.util.module_from_spec(_spec)
@@ -71,8 +75,9 @@ _spec_cs = importlib.util.spec_from_file_location("core_sample", ROOT / "scripts
 cs = importlib.util.module_from_spec(_spec_cs)
 _spec_cs.loader.exec_module(cs)
 
-Failed, TimedOut, check = smoke.Failed, smoke.TimedOut, smoke.check
+Failed, TimedOut, OverallTimedOut, check = smoke.Failed, smoke.TimedOut, smoke.OverallTimedOut, smoke.check
 DOCKER = smoke.DOCKER
+PSQL_LOGS_TIMEOUT = smoke.POSTGRES_LOGS_TIMEOUT
 
 DETAIL_PATH = f"/api/v1/extensions/{ID}/-/"
 CONFIG_PATH = f"/api/v1/extensions/{ID}/-/config"
@@ -85,6 +90,13 @@ def parse_ts(value):
     if not value:
         return None
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _sql_preview(statement, limit=160):
+    compact = " ".join(str(statement).split())
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit - 1] + "…"
 
 
 class ScheduleE2E:
@@ -122,24 +134,99 @@ class ScheduleE2E:
         self.evidence["checks"].append(what)
         print(f"  - {what}", flush=True)
 
-    def wait(self, what, seconds, probe):
+    def _budget_timeout(self, timeout, what):
         remaining = self.deadline - time.monotonic()
-        seconds = max(1, min(seconds, remaining))
-        smoke.wait_for(what, seconds, probe)
+        if remaining <= 0:
+            raise OverallTimedOut(f"overall budget ({OVERALL_BUDGET_S}s) expired before {what}")
+        return min(timeout, remaining)
 
-    def docker(self, *args, timeout=60):
-        return smoke.run([DOCKER, *args], timeout)
+    def _postgres_logs_tail(self, tail=50):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return smoke._docker_logs_tail(self.container, tail=tail, timeout=min(PSQL_LOGS_TIMEOUT, remaining))
 
-    def psql(self, statement, database, scalar=False):
+    def wait(self, what, seconds, probe, interval=0.25):
+        now = time.monotonic()
+        overall_remaining = self.deadline - now
+        if overall_remaining <= 0:
+            raise OverallTimedOut(f"overall budget ({OVERALL_BUDGET_S}s) expired before {what}")
+        deadline = now + min(seconds, overall_remaining)
+        probe_timeouts = 0
+        last_error = None
+        while True:
+            try:
+                if probe():
+                    return
+            except (Failed, OverallTimedOut):
+                raise
+            except TimedOut as exc:
+                probe_timeouts += 1
+                last_error = str(exc)
+            except Exception as exc:  # noqa: BLE001 - retry transient probe errors until deadline
+                last_error = f"{type(exc).__name__}: {exc}"
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                detail = what
+                if probe_timeouts:
+                    detail += f" ({probe_timeouts} probe timeouts"
+                    if last_error:
+                        detail += f"; last error: {last_error}"
+                    detail += ")"
+                elif last_error:
+                    detail += f" (last error: {last_error})"
+                if now >= self.deadline:
+                    raise OverallTimedOut(f"overall budget ({OVERALL_BUDGET_S}s) expired waiting for {detail}")
+                raise TimedOut(detail)
+            time.sleep(min(interval, remaining))
+
+    def wake_scheduler(self):
+        """Wake Manager.scheduleLoop after an out-of-band SQL next_due/lease_until update without waiting up to 30 s
+        for the idle scheduleTick. Toggling the stretch notification category off then immediately on triggers
+        Registry.SetContribution -> OnChange -> scheduleRegistryChanged -> schedulesChanged() without pausing or
+        re-arming any schedule row."""
+        self.put_category(False)
+        self.put_category(True)
+
+    def docker(self, *args, timeout=DOCKER_TIMEOUT):
+        what = f"docker {' '.join(map(str, args[:2]))}".strip()
+        effective = self._budget_timeout(timeout, what)
+        try:
+            return smoke.run([DOCKER, *args], effective)
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            if time.monotonic() >= self.deadline:
+                raise OverallTimedOut(
+                    f"overall budget ({OVERALL_BUDGET_S}s) expired during {what} (timeout={effective:.1f}s)"
+                ) from exc
+            raise
+
+    def psql(self, statement, database, scalar=False, timeout=PSQL_TIMEOUT):
+        sql_preview = _sql_preview(statement)
+        effective = self._budget_timeout(timeout, f"psql on {database}: {sql_preview}")
         args = ["exec", self.container, "psql", "-U", "persona", "-d", database,
                 "-v", "ON_ERROR_STOP=1"]
         if scalar:
             args += ["-Atc", statement]
         else:
             args += ["-c", statement]
-        r = self.docker(*args, timeout=30)
+        try:
+            r = self.docker(*args, timeout=effective)
+        except OverallTimedOut as exc:
+            raise OverallTimedOut(
+                f"overall budget ({OVERALL_BUDGET_S}s) expired during psql on {database} "
+                f"(timeout={effective:.1f}s): {sql_preview} ({exc})"
+            ) from exc
+        except TimedOut as exc:
+            msg = f"psql on {database} timed out after {effective:.1f}s: {sql_preview}"
+            logs = self._postgres_logs_tail()
+            if logs:
+                msg += f"\ndocker logs --tail 50 {self.container}:\n{logs}"
+            raise TimedOut(msg) from exc
         if r.returncode != 0:
-            raise Failed(f"SQL failed on {database}: {statement[:120]}: "
+            raise Failed(f"SQL failed on {database}: {sql_preview}: "
                          f"{(r.stdout + r.stderr).strip()[-800:]}")
         return r.stdout.strip() if scalar else None
 
@@ -181,15 +268,25 @@ class ScheduleE2E:
     def sql(self, statement, scalar=False):
         return self.psql(statement, self.manager_database(), scalar=scalar)
 
-    def force_due(self, contribution):
-        """Move one job's next due to the database clock now: the only time movement in the check."""
-        self.sql(f"UPDATE extension_schedules SET next_due = now() "
-                 f"WHERE extension='{ID}' AND contribution='{contribution}'")
+    def force_due(self, contribution, *, wake=True):
+        """Move one job's next due to now() + 2 s (or now() when wake=False) on the database clock and wake
+        scheduleLoop so scheduleWait arms its real timer right after the wake write settles."""
+        if wake:
+            # 2 s ahead guarantees put_category(False) does not claim immediately and then have put_category(True)'s
+            # settingsEpoch bump interrupt the run; scheduleWait arms its real timer and dispatches cleanly once quiet.
+            self.sql(f"UPDATE extension_schedules SET next_due = now() + interval '2 seconds' "
+                     f"WHERE extension='{ID}' AND contribution='{contribution}'")
+            self.wake_scheduler()
+        else:
+            self.sql(f"UPDATE extension_schedules SET next_due = now() "
+                     f"WHERE extension='{ID}' AND contribution='{contribution}'")
 
-    def schedule_due_in(self, contribution, seconds):
+    def schedule_due_in(self, contribution, seconds, *, wake=False):
         """Move one job's next due to now() + seconds on the database clock."""
         self.sql(f"UPDATE extension_schedules SET next_due = now() + interval '{int(seconds)} seconds' "
                  f"WHERE extension='{ID}' AND contribution='{contribution}'")
+        if wake:
+            self.wake_scheduler()
 
     def rows_count(self):
         out = self.sql(f"SELECT count(*) FROM extension_schedules WHERE extension='{ID}'", scalar=True)
@@ -295,18 +392,52 @@ class ScheduleE2E:
                   lambda: (self.category() or {}).get("enabled") is enabled)
         return self.category()
 
-    def run_hub_cli(self, args, timeout=300):
+    def run_hub_cli(self, args, timeout=HUB_CLI_TIMEOUT):
         """Run a sandbox persona-hub command with the same clean environment as the personad helpers."""
+        what = f"persona-hub {' '.join(map(str, args[:2]))}".strip()
+        effective = self._budget_timeout(timeout, what)
         cmd = ["env", "-i"] + [f"{k}={v}" for k, v in self.env.items()] + \
               [str(self.bindir / "persona-hub")] + args
-        r = smoke.run(cmd, timeout, cwd=self.work, stdin=subprocess.DEVNULL)
+        try:
+            r = smoke.run(cmd, effective, cwd=self.work, stdin=subprocess.DEVNULL)
+        except OverallTimedOut:
+            raise
+        except TimedOut as exc:
+            if time.monotonic() >= self.deadline:
+                raise OverallTimedOut(
+                    f"overall budget ({OVERALL_BUDGET_S}s) expired during {what} (timeout={effective:.1f}s)"
+                ) from exc
+            raise TimedOut(f"{what} timed out after {effective:.1f}s") from exc
         return r.returncode, (r.stdout + r.stderr).strip()
 
-    def reap_work_processes(self, timeout=15):
+    def reap_work_processes(self, timeout=15, *, respect_budget=True):
         """SIGKILL any surviving sandbox processes (hub slot, manager, extension programs) scoped to self.work."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            r = smoke.run(["pgrep", "-f", str(self.work)], 10)
+        now = time.monotonic()
+        if respect_budget:
+            overall_remaining = self.deadline - now
+            if overall_remaining <= 0:
+                raise OverallTimedOut(f"overall budget ({OVERALL_BUDGET_S}s) expired before reap_work_processes")
+            deadline = now + min(timeout, overall_remaining)
+        else:
+            deadline = now + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                r = smoke.run(["pgrep", "-f", str(self.work)], min(10, remaining))
+            except OverallTimedOut:
+                raise
+            except TimedOut:
+                if respect_budget and time.monotonic() >= self.deadline:
+                    raise OverallTimedOut(
+                        f"overall budget ({OVERALL_BUDGET_S}s) expired during reap_work_processes"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.1, remaining))
+                continue
             pids = [int(p) for p in r.stdout.split() if p.isdigit() and int(p) != os.getpid()]
             if not pids:
                 return
@@ -315,7 +446,10 @@ class ScheduleE2E:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.1, remaining))
 
     def crash_hub(self, proc):
         """SIGKILL the hub's process group (edge + slot + manager + extension programs) and reap survivors."""
@@ -324,10 +458,17 @@ class ScheduleE2E:
         except ProcessLookupError:
             pass
         try:
-            proc.wait(15)
+            proc.wait(self._budget_timeout(15, "hub process exit after SIGKILL"))
         except subprocess.TimeoutExpired:
             pass
         self.reap_work_processes(timeout=15)
+
+    def expire_dead_writer_lease(self):
+        """Advance past the dead manager's 15 s writer-lease TTL on the throwaway database clock once every sandbox
+        process has been SIGKILLed and reaped, so the restarted manager acquires immediately instead of idling up to
+        15 s waiting for the dead lease to expire."""
+        self.sql("UPDATE manager_writer_leases SET expires_at = clock_timestamp() - interval '1 second' "
+                 "WHERE released = false")
 
     def start_hub(self):
         self.hub = cs.start_hub(self.bindir, self.home, self.work, self.log)
@@ -335,7 +476,8 @@ class ScheduleE2E:
 
     def run_log_path(self):
         """The sample's runs.jsonl from `personad extension show reminders` (data_dir is the manager's)."""
-        code, out = cs.run_personad(self.bindir, self.env, self.work, "extension", "show", ID, timeout=120)
+        timeout = self._budget_timeout(120, f"personad extension show {ID}")
+        code, out = cs.run_personad(self.bindir, self.env, self.work, "extension", "show", ID, timeout=timeout)
         check(code == 0, f"personad extension show {ID}: exit {code}: {out[-1200:]}")
         start, end = out.find("{"), out.rfind("}")
         check(start >= 0 and end > start, f"extension show printed no JSON: {out[-800:]}")
@@ -357,35 +499,67 @@ class ScheduleE2E:
     # ---- phases --------------------------------------------------------
 
     def setup(self):
-        smoke.build("persona_core_only", self.bindir)
-        print(f"built the core-only programs in {time.monotonic() - self.started:.0f}s", flush=True)
-        database = smoke.postgres(self.container)
+        # Build only the 3 hub/CLI programs this gate runs (skip persona-node), start Postgres, and run the
+        # reminders sample's unit tests concurrently on a temp copy so the checkout gets no build output.
+        src = self.work / "src"
+        sample = src / SAMPLE
+        platform_holder: list[str] = []
+
+        def prepare_and_test_sample():
+            shutil.copytree(ROOT / "sdk" / "go", src / "sdk" / "go")
+            shutil.copytree(ROOT / SAMPLE, sample, ignore=shutil.ignore_patterns("bin", "dist"))
+            platform_holder.append("-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split()))
+            # Run reminders unit tests and pre-warm the CGO_ENABLED=0 extension build cache concurrently so the
+            # subsequent `personad extension test` + `pack` hit GOCACHE instead of cold-compiling stdlib for CGO=0.
+            env = dict(os.environ, GOFLAGS="-mod=mod")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sample_pool:
+                test_fut = sample_pool.submit(
+                    smoke.run, ["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "./..."], 600,
+                    cwd=sample, env=env,
+                )
+                prewarm_fut = sample_pool.submit(
+                    smoke.run, ["go", "build", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w", "-o", os.devnull, "."],
+                    600, cwd=sample, env=dict(env, CGO_ENABLED="0"),
+                )
+                r = test_fut.result()
+                check(r.returncode == 0, f"the reminders sample's go test: {(r.stdout + r.stderr)[-1500:]}")
+                prewarm = prewarm_fut.result()
+                check(prewarm.returncode == 0, f"the reminders sample's go build: {(prewarm.stdout + prewarm.stderr)[-1500:]}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+            build_fut = prep_pool.submit(smoke.build, "persona_core_only", self.bindir,
+                                         ("personad", "persona-hub", "persona-manager"))
+            pg_fut = prep_pool.submit(smoke.postgres, self.container)
+            sample_fut = prep_pool.submit(prepare_and_test_sample)
+            build_fut.result()
+            print(f"built the core-only programs in {time.monotonic() - self.started:.0f}s", flush=True)
+            database = pg_fut.result()
+            sample_fut.result()
         self.port, self.token = smoke.free_port(), secrets.token_hex(24)
         smoke.write_hub_json(self.home, self.port, self.token, database)
         self.base = f"http://127.0.0.1:{self.port}"
-        self.start_hub()
-        self.wait_health(self.hub)
         self.env = cs.cli_env(self.home)
+        platform = platform_holder[0]
+
+        def pack_sample():
+            cs.personad(self.bindir, self.env, sample, "extension", "test")
+            cs.personad(self.bindir, self.env, sample, "extension", "pack", "--platforms", platform)
+            pkg = sample / "dist" / f"{ID}-0.1.0.tar.gz"
+            check(pkg.exists(), f"pack wrote no {pkg.name}")
+            return pkg
+
+        # Overlap offline `personad extension test` + `pack` with hub startup and readiness.
+        self.start_hub()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as start_pool:
+            health_fut = start_pool.submit(self.wait_health, self.hub)
+            pack_fut = start_pool.submit(pack_sample)
+            health_fut.result()
+            package = pack_fut.result()
         resolved = json.loads((Path(self.env["PERSONA_HOME"]) / "hub.json").read_text())["listen"]
         check(resolved == f"127.0.0.1:{self.port}",
               f"personad would reach {resolved}, not the test hub 127.0.0.1:{self.port}")
         print(f"core-only hub on {resolved} (PERSONA_HOME={self.env['PERSONA_HOME']}), container {self.container}",
               flush=True)
-
-        # Pack and install the reminders sample from a copy under the work dir so the checkout gets no build output,
-        # exactly as core-sample does for quicknotes.
-        src = self.work / "src"
-        shutil.copytree(ROOT / "sdk" / "go", src / "sdk" / "go")
-        shutil.copytree(ROOT / SAMPLE, src / SAMPLE, ignore=shutil.ignore_patterns("bin", "dist"))
-        sample = src / SAMPLE
-        r = smoke.run(["go", "test", "-count=1", "./..."], 600, cwd=sample,
-                      env=dict(os.environ, GOFLAGS="-mod=mod"))
-        check(r.returncode == 0, f"the reminders sample's go test: {(r.stdout + r.stderr)[-1500:]}")
-        cs.personad(self.bindir, self.env, sample, "extension", "test")
-        platform = "-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split())
-        cs.personad(self.bindir, self.env, sample, "extension", "pack", "--platforms", platform)
-        package = sample / "dist" / f"{ID}-0.1.0.tar.gz"
-        check(package.exists(), f"pack wrote no {package.name}")
         cs.confirm_target(self.bindir, self.env, sample, resolved)
         cs.write(self.bindir, self.env, sample, resolved, "extension", "install", str(package), "--yes")
         self.note("reminders packed and installed with every write bound to the sandbox target")
@@ -444,6 +618,7 @@ class ScheduleE2E:
     def crash_and_run_three(self, run2):
         self.crash_hub(self.hub)
         self.hub = None
+        self.expire_dead_writer_lease()
         self.start_hub()
         self.wait_health(self.hub, 90)
         self.wait_schedule(JOB_STRETCH, lambda s: s.get("state") == "on" and bool(s.get("next_run")), 90,
@@ -459,22 +634,29 @@ class ScheduleE2E:
         return run3
 
     def durable_check(self):
-        self.put_config({"slow_seconds": 20})
+        # 2 s is ample to observe status=running and SIGKILL mid-flight while keeping the attempt-2 retry fast.
+        self.put_config({"slow_seconds": 2})
         self.force_due(JOB_CHECK)
         running = self.wait_last_run(JOB_CHECK, status="running", seconds=60,
                                       what="the durable check is running mid-slow-wait")
         run_check = running["run"]
         check(running.get("attempt") == 1, f"interrupted check attempt {running.get('attempt')}, want 1")
         self.evidence["run_ids"]["check_interrupted"] = run_check
-        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=20)")
+        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=2)")
 
-        # Crash the hub while the 20 s wait is in flight, then restart and expire the dead lease with SQL so the
-        # new manager claims the open occurrence immediately (the crash rule otherwise waits out the 3 min lease).
+        # Crash the hub while the 2 s wait is in flight, then advance both dead-lease timers in SQL before starting
+        # the hub so the restarted manager claims attempt 2 immediately on startup:
+        #   - manager_writer_leases: avoids idling up to 15 s for the dead manager's writer lease TTL;
+        #   - extension_schedules: expires lease_until (crashed-lease path, otherwise 3 min) AND advances next_due
+        #     when a finish-scheduled retry (lease_token='' with open run_id, otherwise 30 s scheduleRetryAfter) was
+        #     committed if the extension subprocess exited before the manager died.
         self.crash_hub(self.hub)
         self.hub = None
-        self.start_hub()
-        self.sql(f"UPDATE extension_schedules SET lease_until = now() "
+        self.expire_dead_writer_lease()
+        self.sql(f"UPDATE extension_schedules SET lease_until = now(), "
+                 f"next_due = CASE WHEN run_id <> '' AND lease_token = '' THEN now() ELSE next_due END "
                  f"WHERE extension='{ID}' AND contribution='{JOB_CHECK}'")
+        self.start_hub()
         self.wait_health(self.hub, 90)
         self.wait_schedule(JOB_CHECK, lambda s: s.get("state") == "on", 90,
                            what="check schedule answers after the durable crash restart")
@@ -522,10 +704,14 @@ class ScheduleE2E:
         return records
 
     def verify_mute_and_measure(self, records):
-        # Follow the spec write order: set always_send first, then switch the stretch alert category off and confirm
-        # the updated config and muted category are settled before scheduling the muted run. Both writes complete
-        # applyRuntime and sendReport synchronously before returning HTTP 200.
+        # Follow the spec write order: set always_send first, schedule stretch 3 s ahead on the database clock,
+        # then switch the stretch alert category off. PUT category=False commits SetContribution -> OnChange ->
+        # scheduleRegistryChanged -> schedulesChanged(), synchronously finishing applyRuntime and sendReport before
+        # returning HTTP 200 and waking scheduleLoop so scheduleWait immediately arms its real timer for next_due
+        # (within one tick) with an honest start_delay_ms and zero applyRuntime/tick race.
         self.put_config({"always_send": True})
+        before = len(records)
+        self.schedule_due_in(JOB_STRETCH, 3)
         self.put_category(False)
         cat = self.wait_category(False, 30)
         check(cat is not None and cat.get("can_disable") is True, f"category switch view: {cat}")
@@ -542,12 +728,6 @@ class ScheduleE2E:
                     and d.get("status") not in ("disabled", "needs_setup", "incompatible", "error"))
 
         self.wait("reminders config and muted category settled", 30, mute_settled)
-
-        before = len(records)
-        # Schedule stretch 35 s ahead (just past the 30 s scheduleTick): the next tick sees next_due within one tick,
-        # arms scheduleWait's real timer, and dispatches naturally at next_due with an honest start_delay_ms and zero
-        # applyRuntime/tick race (also leaving >30 s for the loopback extensions.report delivery).
-        self.schedule_due_in(JOB_STRETCH, 35)
 
         def muted_line():
             lines = self.read_records(self.run_log)
@@ -596,8 +776,9 @@ class ScheduleE2E:
     def verify_uninstall(self):
         cs.confirm_target(self.bindir, self.env, self.work, self.base.replace("http://", ""))
         cs.write(self.bindir, self.env, self.work, self.base.replace("http://", ""),
-                 "extension", "uninstall", ID)
-        self.wait("extension_schedules rows deleted by uninstall", 30, lambda: self.rows_count() == 0)
+                 "extension", "uninstall", ID,
+                 timeout=self._budget_timeout(600, f"personad extension uninstall {ID}"))
+        self.wait("extension_schedules rows deleted by uninstall", 90, lambda: self.rows_count() == 0)
         count = self.rows_count()
         check(count == 0, f"after uninstall extension_schedules has {count} rows for {ID}")
         self.note("uninstall removed the reminders extension and its extension_schedules rows (count 0)")
@@ -617,10 +798,13 @@ class ScheduleE2E:
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
         try:
-            self.reap_work_processes(timeout=15)
-        except TimedOut:
+            self.reap_work_processes(timeout=15, respect_budget=False)
+        except (TimedOut, OSError):
             pass
-        subprocess.run([DOCKER, "rm", "-fv", self.container], capture_output=True, timeout=60)
+        try:
+            subprocess.run([DOCKER, "rm", "-fv", self.container], capture_output=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            sys.stderr.write(f"warning: docker rm -fv {self.container} failed: {exc}\n")
         if self.args.keep:
             print(f"kept {self.work}", flush=True)
         else:

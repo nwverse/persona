@@ -138,6 +138,29 @@ test('historyPage windows and orders by active_at before updated_at, and leaves 
   assert.deepEqual([page.rows[1].origin, page.rows[1].user_messages, page.rows[0].active_at], ['automation', 0, undefined], 'rows go out as given')
 })
 
+test('historyPage falls back past Go zero times without losing sessions across pages', () => {
+  const zero = '0001-01-01T00:00:00Z'
+  const list = [
+    { session_id: 'started', updated_at: zero, started_at: iso(base - 2) },
+    { session_id: 'updated', active_at: zero, updated_at: iso(base - 1), started_at: iso(base - 5) },
+    { session_id: 'both', active_at: '0001-01-01T01:00:00.000+01:00', updated_at: zero, started_at: iso(base - 3) },
+    { session_id: 'active', active_at: iso(base - 4), updated_at: iso(base) },
+  ]
+  const page = all(list, { since: iso(base - 4), until: iso(base), limit: 1 })
+  assert.deepEqual(page.rows.map(row => row.session_id), ['updated', 'started', 'both', 'active'])
+  assert.equal(page.pages, 4)
+})
+
+test('historyPage distinguishes Go zero time from a nonzero fraction in the same millisecond', () => {
+  const since = '0001-01-01T00:00:00Z'
+  const list = [
+    { session_id: 'missing', started_at: since },
+    { session_id: 'present', active_at: '0001-01-01T00:00:00.000000001Z', updated_at: iso(base) },
+  ]
+  const page = historyPage(list, { since, until: '0001-01-01T00:00:00.001Z' })
+  assert.deepEqual(page.rows.map(row => row.session_id), ['present'])
+})
+
 test('historyPage preserves epoch timestamps across pages and applies timestamp precedence', () => {
   const list = [
     { session_id: 'old', started_at: iso(-1) },

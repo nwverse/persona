@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
@@ -34,7 +36,7 @@ func TestUsageZstPlaintextEquivalence(t *testing.T) {
 	run := func(compressed bool) snapshot {
 		n, home := testNode(t)
 		zsttest.WriteEquivalenceSet(t, home, day1, day2, recent, now, compressed)
-		n.usageDirs.p.Store(usageledger.NewDirBook(home))
+		n.usageDirs.Store(usageledger.NewDirBook(home))
 		lim := &usageledger.Limiter{Rate: 1 << 40, Start: time.Now()}
 		since, before := now.Add(-20*24*time.Hour), now.Add(-26*time.Hour)
 		files := n.backfillFiles(context.Background(), since, lim)
@@ -138,7 +140,7 @@ func TestUsageBackfillZstSinglePassNoCrossWeekRedecoding(t *testing.T) {
 	claudePath := filepath.Join(home, ".claude", "projects", "-work-app", "ignored.jsonl")
 	zsttest.WriteRollout(t, claudePath, claudeReply(w1.Add(time.Hour), "c1", "claude-opus-5-5", 1, 0, 0, 1), false, time.Time{})
 	singlePath, multiPath, forkPath := zsttest.WriteSinglePassSet(t, home, w1, w2, w3, now, usageledger.BackfillHead+4096)
-	n.usageDirs.p.Store(usageledger.NewDirBook(home))
+	n.usageDirs.Store(usageledger.NewDirBook(home))
 
 	var opens zsttest.OpenCounter
 	orig := usageledger.Host.Open
@@ -215,7 +217,7 @@ func TestUsageZstWireBackfill(t *testing.T) {
 	t.Cleanup(usagezst.SetLimitsForTest(32<<10, 2, 0))
 	bombPath := filepath.Join(archived, "rollout-2026-01-01T00-00-00-019b5000-0000-7000-8000-000000000003.jsonl.zst")
 	zsttest.WriteRollout(t, bombPath, zsttest.BombRollout("019b5000-0000-7000-8000-000000000003", repoDir, day.Add(5*time.Minute), 256<<10), true, time.Time{})
-	expireRollouts(filepath.Join(home, ".codex"), true)
+	codexhistory.Expire(filepath.Join(home, ".codex"), true)
 	if _, bombPuts := runWire(); len(bombPuts) != 0 {
 		t.Fatalf("capped bomb sent %d backfill puts (must abort without marking done): %s", len(bombPuts), bombPuts[0])
 	}

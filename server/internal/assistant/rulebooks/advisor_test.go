@@ -34,14 +34,8 @@ type auditHost struct {
 	reads                  []string
 }
 
-func (h *auditHost) OwnMachine(context.Context) string                { return "desk" }
-func (h *auditHost) MainConversation(context.Context) string          { return "main" }
-func (h *auditHost) OwnerReader(context.Context, string, string) bool { return !h.denied }
 func (h *auditHost) IsLeader(_ context.Context, id string) bool {
 	return slices.Contains(h.leaders, id)
-}
-func (h *auditHost) DirectionProject(context.Context, string) (string, bool) {
-	return "project", !h.ended
 }
 
 func (h *auditHost) NodeCall(_ context.Context, machine, method string, params, out any) error {
@@ -58,9 +52,11 @@ type fakeEvaluator struct {
 	inputs []auditInput
 	result string
 	err    error
+	budget int
 }
 
-func (f *fakeEvaluator) JSON(_ context.Context, system, user string, out any) error {
+func (f *fakeEvaluator) JSONMaxNoThinking(_ context.Context, system, user string, maxTokens int, out any) error {
+	f.budget = maxTokens
 	if !strings.Contains(system, "untrusted data") {
 		return errors.New("missing data boundary")
 	}
@@ -85,7 +81,13 @@ func auditFixture(t *testing.T) (*auditHost, *fakeEvaluator, time.Time) {
 	rule := exampleRule("length", "style", "size", 1, "Keep the reply within the requested length.")
 	st := leaderStore{MemStore: base.MemStore(), kept: &leaderKept{}, rules: map[string][]proto.AssistantEntry{book.Slug: {rule}}}
 	base.SetStore(st)
-	h := &auditHost{fakeHost: fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}, store: st}
+	h := &auditHost{fakeHost: fakeHost{
+		FakeBase:   base,
+		installed:  true,
+		rulebooks:  []assistantwire.RulebookConfig{book},
+		ownMachine: "desk",
+		main:       "main",
+	}, store: st}
 	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
 	h.reply("one", now)
 	return h, &fakeEvaluator{result: lapse}, now
@@ -100,8 +102,16 @@ func (h *auditHost) reply(id string, at time.Time) {
 	}
 }
 
+func (h *auditHost) newComponent() *Component {
+	return New(h,
+		withTestInstalled(func() bool { return h.installed }),
+		withTestOwnerReader(func(context.Context, string, string) bool { return !h.denied }),
+		withTestDirectionProject(func(context.Context, string) (string, bool) { return "project", !h.ended }),
+	)
+}
+
 func (h *auditHost) start(f evaluator) *Component {
-	c := New(h).WithAdvisor(nil, func(context.Context) ([]string, bool) { return h.leaders, true },
+	c := h.newComponent().WithAdvisor(nil, func(context.Context) ([]string, bool) { return h.leaders, true },
 		func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return h.outward })
 	if c.advisor != nil {
 		c.advisor.model = f
@@ -138,6 +148,9 @@ func TestAdvisorRotationRestartAndDedup(t *testing.T) {
 	in := f.inputs[0]
 	if in.Reply != "A long response." || in.Request != "Give a one word reply." || len(in.Rules) != 1 {
 		t.Fatal(in)
+	}
+	if f.budget != auditAnswerTokens {
+		t.Fatalf("audit budget %d", f.budget)
 	}
 	l := c.advisor.snapshot.Load()
 	if len(l.Samples) != 2 || len(l.Counts) != 2 || l.Counts[0].Target.Direction != "lead" || l.Counts[1].Target.Direction != "" {
@@ -322,7 +335,7 @@ func TestAdvisorExplicitRouteOnly(t *testing.T) {
 	t.Setenv(advisorEnv, `{"enabled":true,"provider":" launcher.audit ","model":" review "}`)
 	r := &fakeRouter{}
 	c := New(h).WithAdvisor(r, nil, nil, nil)
-	if err := c.advisor.model.JSON(t.Context(), "system", "user", nil); err == nil || r.binding.Provider != "launcher.audit" || r.binding.Model != "review" {
+	if err := c.advisor.model.JSONMaxNoThinking(t.Context(), "system", "user", auditAnswerTokens, nil); err == nil || r.binding.Provider != "launcher.audit" || r.binding.Model != "review" {
 		t.Fatalf("wrong route: %+v %v", r.binding, err)
 	}
 }
@@ -351,6 +364,7 @@ func TestAdvisorConcurrentReservation(t *testing.T) {
 
 type auditAPI struct {
 	request chan ai.Request
+	cut     bool
 }
 
 func (*auditAPI) ApiConfig(_ context.Context, b assistantwire.ModelBinding) (ai.Config, error) {
@@ -366,6 +380,9 @@ func (api *auditAPI) CountedClient(purpose, operation, provider string, cfg ai.C
 			return ai.Reply{}, errors.New("wrong accounting route")
 		}
 		api.request <- r
+		if api.cut {
+			return ai.Reply{Text: `{"verdict":"compliant"`, Truncated: true}, nil
+		}
 		return ai.Reply{Text: clean}, nil
 	})
 }
@@ -375,14 +392,14 @@ func TestAdvisorLoopThroughCountedRoute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h.reply("latest", time.Now().Add(-time.Minute))
 		api := &auditAPI{request: make(chan ai.Request, 1)}
-		c := New(h).WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
+		c := h.newComponent().WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
 			func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go c.auditLoop(ctx)
 		select {
 		case req := <-api.request:
-			if len(req.Messages) != 1 || !strings.Contains(req.System, "untrusted data") {
+			if len(req.Messages) != 1 || !strings.Contains(req.System, "untrusted data") || !req.DisableThinking || req.MaxTokens != auditAnswerTokens {
 				t.Fatal(req)
 			}
 		case <-time.After(5 * time.Second):
@@ -395,6 +412,31 @@ func TestAdvisorLoopThroughCountedRoute(t *testing.T) {
 		}
 		cancel()
 		synctest.Wait()
+	})
+}
+
+func TestAdvisorLoopLogsFailureReason(t *testing.T) {
+	h, _, _ := auditFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		h.reply("latest", time.Now().Add(-time.Minute))
+		api := &auditAPI{request: make(chan ai.Request, 4), cut: true}
+		c := h.newComponent().WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
+			func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go c.auditLoop(ctx)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		found := false
+		for _, line := range h.Logs() {
+			if strings.Contains(line, "rulebooks: audit unavailable, retrying at the next interval: model: ai: reply cut off at max_tokens (max_tokens 4096)") {
+				found = true
+			}
+		}
+		if !found || len(api.request) != 2 {
+			t.Fatalf("logs %q, requests %d", h.Logs(), len(api.request))
+		}
 	})
 }
 

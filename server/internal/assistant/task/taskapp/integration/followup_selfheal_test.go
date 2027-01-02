@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -457,7 +459,7 @@ func createTestTask(t *testing.T, svc *assistant.Service, title string) string {
 		t.Fatalf("todo_create(%q) failed: %+v", title, res.Content)
 	}
 	list := httpJSON[struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}](t, svc, http.MethodGet, "/api/v1/todos", nil, http.StatusOK)
 	for _, td := range list.Todos {
 		if td.Title == title {
@@ -529,10 +531,10 @@ func newFollowUpAskItem(id, taskID, sessionID string, updatedAt, handlingSince t
 		Agent: &record.InboxAgent{
 			State: record.AgentSkipped, MachineID: testFollowMachine, SessionID: sessionID, Of: "1", TodoID: taskID,
 		},
-		Handling: &assistant.InboxHandling{
+		Handling: &assistantwire.InboxHandling{
 			Owner: record.HandlingOwner, State: record.HandlingDone, Since: &handlingSince,
 		},
-		Follow: &assistant.InboxFollow{
+		Follow: &assistantwire.InboxFollow{
 			TargetKind: w.FollowTargetTask, TaskID: w.TaskID(taskID), Who: "Linked task", Next: "Reply to reporter", Checks: 3, CheckAt: nil,
 		},
 	}
@@ -557,8 +559,8 @@ func assertSelfHealed(t *testing.T, svc *assistant.Service, st *memFollowUpStore
 	}
 	foundResumed := false
 	for _, e := range snap.Chain {
-		if e.Kind == assistant.ChainWaiting && e.Via == record.ViaAssistant &&
-			e.Link != nil && e.Link.Type == assistant.LinkTodo && e.Link.ID == taskID &&
+		if e.Kind == record.ChainWaiting && e.Via == record.ViaAssistant &&
+			e.Link != nil && e.Link.Type == record.LinkTodo && e.Link.ID == taskID &&
 			strings.Contains(e.Text, "resumed") {
 			foundResumed = true
 		}
@@ -567,8 +569,8 @@ func assertSelfHealed(t *testing.T, svc *assistant.Service, st *memFollowUpStore
 		t.Fatalf("%s: missing ChainWaiting task_event_resumed entry for %s: %+v", itemID, taskID, snap.Chain)
 	}
 	got := httpJSON[record.InboxItem](t, svc, http.MethodGet, "/api/v1/inbox/"+itemID, nil, http.StatusOK)
-	if got.Now != assistant.NowWaiting {
-		t.Fatalf("%s: projected Now = %q, want %q", itemID, got.Now, assistant.NowWaiting)
+	if got.Now != record.NowWaiting {
+		t.Fatalf("%s: projected Now = %q, want %q", itemID, got.Now, record.NowWaiting)
 	}
 }
 
@@ -591,8 +593,8 @@ func TestFixD1BurstyProgressEventsAndScheduledChecks(t *testing.T) {
 		Tier: record.TierAction, TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 		Connector: &assistant.InboxConnector{Thread: "org/repo#101", CanReply: true},
 		Agent:     &record.InboxAgent{State: record.AgentSkipped, MachineID: testFollowMachine, SessionID: "sess_burst", Of: "1", TodoID: burstTask},
-		Handling:  &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
-		Follow:    &assistant.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(burstTask), Who: "Investigate checkout latency", Next: "Update reporter", CheckAt: &checkAt},
+		Handling:  &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
+		Follow:    &assistantwire.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(burstTask), Who: "Investigate checkout latency", Next: "Update reporter", CheckAt: &checkAt},
 	})
 	st.unlockInbox()
 	_ = httpJSON[map[string]any](t, svc, http.MethodGet, "/api/v1/inbox", nil, http.StatusOK)
@@ -666,8 +668,8 @@ func TestFixD1BurstyProgressEventsAndScheduledChecks(t *testing.T) {
 	if afterBurst.TaskEventMarks[0].WakeAt == nil || !afterBurst.TaskEventMarks[0].WakeAt.Equal(firstWakeAt) {
 		t.Fatalf("chainOnly did not preserve WakeAt: got %v want %v", afterBurst.TaskEventMarks[0].WakeAt, firstWakeAt)
 	}
-	if got := httpJSON[record.InboxItem](t, svc, http.MethodGet, "/api/v1/inbox/item:burst", nil, http.StatusOK); got.Now != assistant.NowWaiting {
-		t.Fatalf("burst item projected Now = %q, want %q", got.Now, assistant.NowWaiting)
+	if got := httpJSON[record.InboxItem](t, svc, http.MethodGet, "/api/v1/inbox/item:burst", nil, http.StatusOK); got.Now != record.NowWaiting {
+		t.Fatalf("burst item projected Now = %q, want %q", got.Now, record.NowWaiting)
 	}
 
 	// Verify 3 real scheduled NoteCheck expirations STILL reach follow_up_ask cleanly.
@@ -677,8 +679,8 @@ func TestFixD1BurstyProgressEventsAndScheduledChecks(t *testing.T) {
 		Tier: record.TierAction, TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 		Connector: &assistant.InboxConnector{Thread: "org/repo#102", CanReply: true},
 		Agent:     &record.InboxAgent{State: record.AgentSkipped, MachineID: testFollowMachine, SessionID: "sess_sched", Of: "1", TodoID: schedTask},
-		Handling:  &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
-		Follow:    &assistant.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(schedTask), Who: "Vendor wait", Next: "Reply", CheckAt: &past, Checks: 0},
+		Handling:  &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
+		Follow:    &assistantwire.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(schedTask), Who: "Vendor wait", Next: "Reply", CheckAt: &past, Checks: 0},
 	})
 	hubSched := newFollowUpTestHub()
 	for round := 1; round <= 3; round++ {
@@ -717,7 +719,7 @@ func TestFixD1BurstyProgressEventsAndScheduledChecks(t *testing.T) {
 		return r.Handling != nil && r.Handling.State == record.HandlingDone && r.Follow != nil && r.Follow.CheckAt == nil
 	})
 	finalGot := httpJSON[record.InboxItem](t, finalSvc, http.MethodGet, "/api/v1/inbox/item:sched", nil, http.StatusOK)
-	if finalGot.Now != assistant.NowFollowUpAsk || finalGot.Handling == nil || finalGot.Handling.State != record.HandlingDone ||
+	if finalGot.Now != record.NowFollowUpAsk || finalGot.Handling == nil || finalGot.Handling.State != record.HandlingDone ||
 		finalGot.Follow == nil || finalGot.Follow.Checks != 3 || finalGot.Follow.CheckAt != nil {
 		t.Fatalf("after 3 real NoteCheck passes: got Now=%q handling=%+v follow=%+v", finalGot.Now, finalGot.Handling, finalGot.Follow)
 	}
@@ -742,15 +744,15 @@ func TestFixD1DeferredCoalescingWithCooldown(t *testing.T) {
 		ID: "item:busy", Source: "github", Kind: assistant.KindDM, Title: "Busy item",
 		Tier: record.TierAction, TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 		Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: testFollowMachine, SessionID: "sess_busy", Of: "1"},
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking},
 	})
 	st.seedItem(t, record.InboxItem{
 		ID: "item:defer", Source: "github", Kind: assistant.KindDM, Title: "Deferred thread",
 		Tier: record.TierAction, TriagedAt: "1", Last: "1", StartedAt: now, UpdatedAt: now,
 		Connector: &assistant.InboxConnector{Thread: "org/repo#201", CanReply: true},
 		Agent:     &record.InboxAgent{State: record.AgentSkipped, MachineID: testFollowMachine, SessionID: "sess_defer", Of: "1", TodoID: taskID},
-		Handling:  &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
-		Follow:    &assistant.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(taskID), Who: "Coalesced blocker task", Next: "Reply", CheckAt: &checkAt},
+		Handling:  &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting},
+		Follow:    &assistantwire.InboxFollow{TargetKind: w.FollowTargetTask, TaskID: w.TaskID(taskID), Who: "Coalesced blocker task", Next: "Reply", CheckAt: &checkAt},
 	})
 	st.unlockInbox()
 	_ = httpJSON[map[string]any](t, svc, http.MethodGet, "/api/v1/inbox", nil, http.StatusOK)
@@ -1360,7 +1362,7 @@ func TestFixD2NegativeSafetyMatrixNeverSelfHeals(t *testing.T) {
 			t.Fatalf("%s unexpectedly mutated Follow: %+v", id, snap.Follow)
 		}
 		for _, e := range snap.Chain {
-			if e.Kind == assistant.ChainWaiting && strings.Contains(e.Text, "resumed") {
+			if e.Kind == record.ChainWaiting && strings.Contains(e.Text, "resumed") {
 				t.Fatalf("%s unexpectedly appended resumed chain entry: %+v", id, snap.Chain)
 			}
 		}

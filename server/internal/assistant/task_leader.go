@@ -10,14 +10,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
@@ -40,7 +42,7 @@ import (
 // message into the leader agent's session instead (deliverToLeaderAgent, called from sendDigest), and the leader closes
 // its workers with a task_review of its own that reaches its direct workers only (leaderTaskReview). None of it goes
 // through digestTo, which would send a session that is no conversation to the main chat. What a leader needs the user
-// for goes up to the conversation that handed it its task (sigDecide).
+// for goes up to the conversation that handed it its task (supervisequeue.SigDecide).
 
 const (
 	roleLeader = "leader"
@@ -55,8 +57,6 @@ const (
 // leaderListWait bounds only legacy one-shot/direct discovery while a leader start reaches its link. Revision-aware
 // watches use their cursor and heartbeat instead.
 var leaderListWait = 8 * time.Second
-
-func (a TodoAgent) active() bool { return a.ReleasedAt == nil && a.DismissedAt == nil }
 
 // linkSource is the todo_agents source and via the agent of plan task t is linked with.
 func (t PlanTask) linkSource() (source, via string) {
@@ -80,14 +80,12 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 	}
 	if ls, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
-			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, !allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, true, allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
 		}
 	} else if t.planID != "" {
 		mode.beforeWrite = func() error {
-			if s.startAttemptSuperseded(ctx, t.planID, t.planIndex, t) {
-				return db.ErrStartAttemptSuperseded
-			}
-			return nil
+			todo, _ := s.book().Now(t.TodoID)
+			return s.checkStartSettlement(ctx, t.planID, t.planIndex, t, todo.DoneAt != nil)
 		}
 	}
 	err := s.linkTodoAgentMembership(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, mode, t.run)
@@ -98,45 +96,33 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 }
 
 // leaderTask is the open task agent machine/session leads, with the agent's own row; false for any other agent.
-func (s *Service) leaderTask(ctx context.Context, machine, session string) (Todo, TodoAgent, bool) {
+func (s *Service) leaderTask(ctx context.Context, machine, session string) (todobook.Todo, todobook.TodoAgent, bool) {
 	if session == "" {
-		return Todo{}, TodoAgent{}, false
+		return todobook.Todo{}, todobook.TodoAgent{}, false
 	}
 	machine = s.canonical(machine)
 	t, ok := s.taskOf(ctx, machine, session)
 	if !ok || t.Cancelled() {
-		return Todo{}, TodoAgent{}, false
+		return todobook.Todo{}, todobook.TodoAgent{}, false
 	}
 	for _, a := range t.Agents {
-		if a.MachineID == machine && a.SessionID == session && a.active() && a.Source == sourceLeader {
+		if a.MachineID == machine && a.SessionID == session && a.Active() && a.Source == sourceLeader {
 			return t, a, true
 		}
 	}
-	return Todo{}, TodoAgent{}, false
+	return todobook.Todo{}, todobook.TodoAgent{}, false
 }
 
 // taskOfAny is taskOf plus the tasks whose agent is released or dismissed: a leader whose agent was replaced still has
 // its own task and its supervisor above it, so what could not be delivered can be escalated there.
-func (s *Service) taskOfAny(ctx context.Context, mid, sid string) (Todo, bool) {
+func (s *Service) taskOfAny(ctx context.Context, mid, sid string) (todobook.Todo, bool) {
 	if t, ok := s.taskOf(ctx, mid, sid); ok {
 		return t, true
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.Origin == "" || t.DoneAt != nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID == mid && a.SessionID == sid {
-				return copyTodoLocked(t), true
-			}
-		}
-	}
-	return Todo{}, false
+	return s.book().TaskOfAny(mid, sid)
 }
 
 // isLeaderSession: machine/session is a task leader's agent, whatever the state of its row. Both are needed: a session id
@@ -146,20 +132,11 @@ func (s *Service) isLeaderSession(machine, sid string) bool {
 		return false
 	}
 	machine = s.canonical(machine)
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			if a.MachineID == machine && a.SessionID == sid && a.Source == sourceLeader {
-				return true
-			}
-		}
-	}
-	return false
+	return s.book().IsLeaderSession(machine, sid)
 }
 
 // agentSupervised: task t's supervisor is a task leader's agent, not a conversation.
-func (s *Service) agentSupervised(t Todo) bool {
+func (s *Service) agentSupervised(t todobook.Todo) bool {
 	if t.Supervision == nil || t.Supervision.Supervisor == "" {
 		return false
 	}
@@ -185,38 +162,13 @@ func (s *Service) isLeaderRef(ref string) bool {
 // leaderSupervisor is the leader agent that supervises task t now: the session its ledger names while that is the
 // agent of an open leader task, else the current agent of the leader task its worker's row says it belongs to (a leader
 // started again has a new session). supervised says t's supervisor is a leader agent at all; ok that it can be reached.
-func (s *Service) leaderSupervisor(t Todo) (lead TodoAgent, supervised, ok bool) {
+func (s *Service) leaderSupervisor(t todobook.Todo) (lead todobook.TodoAgent, supervised, ok bool) {
 	if !s.agentSupervised(t) {
-		return TodoAgent{}, false, false
+		return todobook.TodoAgent{}, false, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	open := func(l *Todo) bool { return l != nil && l.DoneAt == nil && !l.Cancelled() }
-	machine, supSession, _ := parseLeaderRef(t.Supervision.Supervisor)
+	machine, _, _ := parseLeaderRef(t.Supervision.Supervisor)
 	machine = s.canonical(machine)
-	// anyMachine: the fallback by the leader task's link takes its current agent wherever it runs now (a flexible leader
-	// started again on another computer); the ledger's own session is matched on its computer.
-	pick := func(l *Todo, sid string, anyMachine bool) {
-		for _, a := range l.Agents {
-			if (anyMachine || a.MachineID == machine) && a.active() && a.Source == sourceLeader && (sid == "" || a.SessionID == sid) && (!ok || a.LinkedAt.After(lead.LinkedAt)) {
-				lead, ok = a, true
-			}
-		}
-	}
-	for _, l := range s.todos.todos {
-		if open(l) {
-			pick(l, supSession, false)
-		}
-	}
-	if ok {
-		return lead, true, true
-	}
-	for _, a := range t.Agents {
-		if a.Source == sourceWorker && a.Via != "" && open(s.todos.todos[a.Via]) {
-			pick(s.todos.todos[a.Via], "", true)
-		}
-	}
-	return lead, true, ok
+	return s.book().LeaderSupervisor(t, machine, t.Supervision.Supervisor)
 }
 
 func leaderPlanTool() proto.Tool { return prompts.LeaderWireTools(false, "")[0] }
@@ -290,32 +242,33 @@ func (s *Service) leaderTaskPlan(ctx context.Context, machine, session string, a
 
 // leaderScope is what a task leader's task_plan is bound to: its open task and its own agent (the default place).
 type leaderScope struct {
-	task  Todo
-	agent TodoAgent
+	task  todobook.Todo
+	agent todobook.TodoAgent
 }
 
 // leaderTaskIn is a worker task as a task leader may plan it: nothing else (no todo_id, attachments, project,
 // user_requested…) is read, an unknown field is refused. Every new worker declares role "worker".
 type leaderTaskIn struct {
-	Runtime             string                     `json:"runtime"`
-	Channel             string                     `json:"channel"`
-	Capability          string                     `json:"capability"`
-	ReadScopes          json.RawMessage            `json:"read_scopes"`
-	Title               string                     `json:"title"`
-	Prompt              string                     `json:"prompt"`
-	AgentNotes          []string                   `json:"agent_notes,omitempty"`
-	Role                string                     `json:"role"`
-	Machine             string                     `json:"machine"`
-	MachinePolicy       string                     `json:"machine_policy"`
-	Cwd                 string                     `json:"cwd"`
-	Launcher            string                     `json:"launcher"`
-	Host                string                     `json:"host"`
-	Model               string                     `json:"model"`
-	Tier                string                     `json:"tier"`
-	Effort              string                     `json:"effort"`
-	Speed               string                     `json:"speed"`
-	Permission          string                     `json:"permission"`
-	Readonly            bool                       `json:"readonly"`
+	Runtime       string          `json:"runtime"`
+	Channel       string          `json:"channel"`
+	Capability    string          `json:"capability"`
+	ReadScopes    json.RawMessage `json:"read_scopes"`
+	Title         string          `json:"title"`
+	Prompt        string          `json:"prompt"`
+	AgentNotes    []string        `json:"agent_notes,omitempty"`
+	Role          string          `json:"role"`
+	Machine       string          `json:"machine"`
+	MachinePolicy string          `json:"machine_policy"`
+	Cwd           string          `json:"cwd"`
+	Launcher      string          `json:"launcher"`
+	Host          string          `json:"host"`
+	Model         string          `json:"model"`
+	Tier          string          `json:"tier"`
+	Effort        string          `json:"effort"`
+	Speed         string          `json:"speed"`
+	Permission    string          `json:"permission"`
+	Readonly      bool            `json:"readonly"`
+	// MultiIssueReport is a retired investigation gate parameter accepted and ignored by strict decoding.
 	MultiIssueReport    bool                       `json:"multi_issue_report"`
 	DoneWhen            []string                   `json:"done_when"`
 	Goal                string                     `json:"goal"`
@@ -338,7 +291,7 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	out := make([]PlanTask, 0, len(in.Tasks))
 	for _, t := range in.Tasks {
 		pt := PlanTask{Runtime: t.Runtime, Channel: t.Channel, Capability: t.Capability, Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
-			Launcher: t.Launcher, Host: strings.TrimSpace(t.Host), Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly, MultiIssueReport: t.MultiIssueReport,
+			Launcher: t.Launcher, Host: strings.TrimSpace(t.Host), Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly,
 			DoneWhen: t.DoneWhen, Goal: t.Goal, OutOfBounds: t.OutOfBounds, BoundaryConstraints: t.BoundaryConstraints, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
 			DistinctFrom: t.DistinctFrom, AgentNotes: t.AgentNotes, readSelector: toolscope.Select(in.ReadScopes, t.ReadScopes)}
 		if strings.TrimSpace(pt.Machine) == "" {
@@ -358,21 +311,7 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 func (s *Service) checkLeaderRoom(ctx context.Context, scope *leaderScope, adding int) error {
 	ref := leaderRef(scope.agent.MachineID, scope.agent.SessionID)
 	_ = s.ensureTodosLoaded(ctx)
-	open := 0
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt != nil || t.Supervision == nil && !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Source == sourceWorker }) {
-			continue
-		}
-		belongs := t.Supervision != nil && t.Supervision.Supervisor == ref
-		for _, a := range t.Agents {
-			belongs = belongs || a.Source == sourceWorker && a.Via == scope.task.ID && a.active()
-		}
-		if belongs {
-			open++
-		}
-	}
-	s.todos.mu.RUnlock()
+	open := s.book().CheckLeaderRoom(ref, scope.task.ID)
 	if open+adding > leaderWorkersMost {
 		return fmt.Errorf("at most %d workers of your task are open at a time (%d now): wait for some to finish; nothing was planned",
 			leaderWorkersMost, open)
@@ -385,7 +324,7 @@ func (s *Service) checkLeaderRoom(ctx context.Context, scope *leaderScope, addin
 // leaderConversation is the conversation above task leader agent lead: the one that handed it its task (its ledger's
 // supervisor), and the main conversation if that is gone. A leader whose own task is closed has nobody above it (""):
 // its workers were closed with it.
-func (s *Service) leaderConversation(ctx context.Context, lead TodoAgent) string {
+func (s *Service) leaderConversation(ctx context.Context, lead todobook.TodoAgent) string {
 	if t, ok := s.taskOfAny(ctx, lead.MachineID, lead.SessionID); ok && t.Supervision != nil && t.Supervision.Supervisor != "" && !s.isLeaderRef(t.Supervision.Supervisor) {
 		return t.Supervision.Supervisor
 	}
@@ -395,27 +334,18 @@ func (s *Service) leaderConversation(ctx context.Context, lead TodoAgent) string
 // leaderAbove is the task whose agent supervises worker task t, with that agent's session (the ledger's), ok when t is
 // leader-supervised at all. It works for a released or dismissed leader too: what could not be delivered still has a
 // conversation above it to go to.
-func (s *Service) leaderAbove(t Todo) (lead Todo, session string, ok bool) {
+func (s *Service) leaderAbove(t todobook.Todo) (lead todobook.Todo, session string, ok bool) {
 	if !s.agentSupervised(t) {
-		return Todo{}, "", false
+		return todobook.Todo{}, "", false
 	}
 	machine, sid, _ := parseLeaderRef(t.Supervision.Supervisor)
 	machine = s.canonical(machine)
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, l := range s.todos.todos {
-		for _, a := range l.Agents {
-			if a.MachineID == machine && a.SessionID == sid && a.Source == sourceLeader {
-				return copyTodoLocked(l), sid, true
-			}
-		}
-	}
-	return Todo{}, sid, true
+	return s.book().LeaderAbove(machine, sid)
 }
 
 // supervisorAbove is the conversation above worker task t's leader agent, "" when there is none. Used to escalate what
 // can no longer be delivered to the leader.
-func (s *Service) supervisorAbove(ctx context.Context, lead TodoAgent) string {
+func (s *Service) supervisorAbove(ctx context.Context, lead todobook.TodoAgent) string {
 	if _, ok := s.taskOfAny(ctx, lead.MachineID, lead.SessionID); !ok {
 		return "" // the leader's own task is closed
 	}
@@ -425,7 +355,7 @@ func (s *Service) supervisorAbove(ctx context.Context, lead TodoAgent) string {
 // supervisorAboveTask is the conversation above worker task t's leader: the conversation that supervises the leader's own
 // task, else the main conversation; "" with neither. It does not need the leader's task to be open: a closed leader's
 // workers go to this conversation (rehomeLeaderlessWorkers).
-func (s *Service) supervisorAboveTask(ctx context.Context, t Todo) (up, leaderSession string) {
+func (s *Service) supervisorAboveTask(ctx context.Context, t todobook.Todo) (up, leaderSession string) {
 	lead, sid, ok := s.leaderAbove(t)
 	if !ok {
 		return "", ""
@@ -437,21 +367,21 @@ func (s *Service) supervisorAboveTask(ctx context.Context, t Todo) (up, leaderSe
 }
 
 // Escalate to the conversation above the leader. An empty Todo means retry.
-func (s *Service) escalateLeaderSignal(ctx context.Context, g superviseSignal) superviseSignal {
+func (s *Service) escalateLeaderSignal(ctx context.Context, g supervisequeue.Signal) supervisequeue.Signal {
 	return s.escalateLeaderSignalAs(ctx, g, false)
 }
 
 // escalateLeaderSignalAs is escalateLeaderSignal; uncertain says the leader's computer took the message but its session
 // was not seen taking it (held for approval there, dropped, typed part way), rather than that the leader was not reached.
-func (s *Service) escalateLeaderSignalAs(ctx context.Context, g superviseSignal, uncertain bool) superviseSignal {
-	t, ok := s.todoNow(g.Todo)
+func (s *Service) escalateLeaderSignalAs(ctx context.Context, g supervisequeue.Signal, uncertain bool) supervisequeue.Signal {
+	t, ok := s.book().Now(g.Todo)
 	if !ok {
-		return superviseSignal{}
+		return supervisequeue.Signal{}
 	}
 	up, sid := s.supervisorAboveTask(ctx, t)
 	if up == "" {
 		s.logf("supervise: %s of task %s: its task leader %s is unreachable and nothing is above it; trying again later", g.Kind, g.Todo, short(sid))
-		return superviseSignal{}
+		return supervisequeue.Signal{}
 	}
 	why, key := fmt.Sprintf("Its task leader %s cannot be reached, so what its worker reported could not be delivered (%s: %s).",
 		short(sid), g.Kind, clip(oneLine(g.Detail), 300)), "leader-unreachable@"
@@ -460,25 +390,25 @@ func (s *Service) escalateLeaderSignalAs(ctx context.Context, g superviseSignal,
 			"the session was not seen taking it (it may wait for approval there, or have been dropped) (%s: %s).",
 			short(sid), g.Kind, clip(oneLine(g.Detail), 300)), "leader-unconfirmed@"
 	}
-	return superviseSignal{Todo: g.Todo, Kind: sigDecide, To: up, Key: key + g.Todo + "@" + g.Kind + "@" + g.Key,
+	return supervisequeue.Signal{Todo: g.Todo, Kind: supervisequeue.SigDecide, To: up, Key: key + g.Todo + "@" + g.Kind + "@" + g.Key,
 		Detail: why, At: g.At, Unreachable: true, Rewound: g.Rewound, Untold: g.Untold, DecisionImageAskKey: g.DecisionImageAskKey}
 }
 
 // Route restored stops through the current leader. Explicit conversation
 // destinations stay with digestTo. An offline leader remains responsible.
-func (s *Service) leaderRoute(g superviseSignal) (lead TodoAgent, handled, reachable bool) {
-	if g.To != "" && !(isStop(g) && s.isLeaderRef(g.To)) {
-		return TodoAgent{}, false, false
+func (s *Service) leaderRoute(g supervisequeue.Signal) (lead todobook.TodoAgent, handled, reachable bool) {
+	if g.To != "" && !(g.IsStop() && s.isLeaderRef(g.To)) {
+		return todobook.TodoAgent{}, false, false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok {
-		return TodoAgent{}, false, false
+		return todobook.TodoAgent{}, false, false
 	}
 	return s.leaderSupervisor(t)
 }
 
 // Deliver one worker digest to the leader. An offline resume completes asynchronously.
-func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list []superviseSignal, web string, now, prev time.Time) bool {
+func (s *Service) deliverToLeaderAgent(ctx context.Context, lead todobook.TodoAgent, list []supervisequeue.Signal, web string, now, prev time.Time) bool {
 	entries, kept, moot := s.selectDigestEntries(ctx, list, web, now, prev, true)
 	if len(entries) > 0 {
 		entries, kept = s.screenModelSupervision(ctx, leaderRef(lead.MachineID, lead.SessionID), entries, kept, now, prev)
@@ -498,24 +428,24 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 	if session.Status == proto.StatusOffline {
 		delivery = leaderResumeDelivery
 	}
-	if !s.tasks.turns.judging.Enter("") {
+	if !s.tasks.judging.Enter("") {
 		s.restoreDigest(kept, now, prev)
 		return false
 	}
-	defer s.tasks.turns.judging.Add("", -1)
+	defer s.tasks.judging.Add("", -1)
 	entries, kept, rollback, err := s.reserveBatch(ctx, entries, kept, now, delivery, &holds)
 	batch := append(moot, holds...)
 	for i, g := range kept {
-		task, ok := s.todoNow(g.Todo)
-		kept[i].retryBound = ok && s.agentSupervised(task)
+		task, ok := s.book().Now(g.Todo)
+		kept[i].RetryBound = ok && s.agentSupervised(task)
 	}
-	for _, group := range [][]superviseSignal{batch, kept, holds} {
+	for _, group := range [][]supervisequeue.Signal{batch, kept, holds} {
 		for i, g := range group {
-			group[i].retryEpoch = s.supervise.dedup[supervisequeue.AssignmentSlot(g.Todo)].At
+			group[i].RetryEpoch = s.supervise.dedup[supervisequeue.AssignmentSlot(g.Todo)].At
 		}
 	}
 	if err != nil {
-		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: deduplication unavailable; retrying: %v")
+		s.tasks.judging.LogErr(err, s.logf, "supervise: deduplication unavailable; retrying: %v")
 		s.restoreDigest(kept, now, prev)
 		return false
 	}
@@ -524,7 +454,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		s.topicFollowupsTold(ctx, holds)
 		s.todoReadyTold(ctx, holds)
 		s.parentCloseoutTold(ctx, holds)
-		s.turnsTold(ctx, holds) // already covered by the deduplication history
+		s.tasks.turns.RememberTold(ctx, turnReceipts(holds)) // already covered by the deduplication history
 		return false
 	}
 	delivered := func(ctx context.Context) {
@@ -533,7 +463,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		s.leaderDelivered(ctx, lead, entries, batch, kept, holds)
 	}
 	// Sort a copy for rendering so the retry still pairs each fingerprint with its original signal.
-	text := prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+	text := supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 	if delivery == leaderResumeDelivery {
 		s.resumeLeaderForSupervision(lead, text, batch, kept, holds, func(ctx context.Context, err error) {
 			s.supervise.dedupMu.Lock()
@@ -575,7 +505,7 @@ func (e leaderEscalated) Error() string { return e.err.Error() }
 func (e leaderEscalated) Unwrap() error { return e.err }
 
 // Only sent contributes text and permission evidence. On success the entire eligible batch settles (#5732).
-func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string, all, sent, receipts []superviseSignal, delivered func(context.Context)) error {
+func (s *Service) sendToLeader(ctx context.Context, lead todobook.TodoAgent, text string, all, sent, receipts []supervisequeue.Signal, delivered func(context.Context)) error {
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return errSupervisionSuppressed // the last look before the send (supervise_switch.go)
 	}
@@ -596,7 +526,7 @@ func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string,
 }
 
 // Finish the offline attempt before handing a failure to the retry loop.
-func (s *Service) resumeLeaderForSupervision(lead TodoAgent, text string, all, sent, receipts []superviseSignal, completed func(context.Context, error), delivered func(context.Context)) {
+func (s *Service) resumeLeaderForSupervision(lead todobook.TodoAgent, text string, all, sent, receipts []supervisequeue.Signal, completed func(context.Context, error), delivered func(context.Context)) {
 	go func() {
 		ctx := context.Background()
 		attempted := time.Now()
@@ -613,14 +543,14 @@ func (s *Service) resumeLeaderForSupervision(lead TodoAgent, text string, all, s
 }
 
 // Under dedupMu, a late callback can confirm only the generation it originally sent.
-func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries []prompts.SuperviseEntry, all, sent, receipts []superviseSignal) {
+func (s *Service) leaderDelivered(ctx context.Context, lead todobook.TodoAgent, entries []prompts.SuperviseEntry, all, sent, receipts []supervisequeue.Signal) {
 	entries, sent, all, receipts = supervisequeue.CurrentBatch(entries, sent, all, receipts, s.supervise.currentAssignment)
 	if len(sent) == 0 {
 		return
 	}
 	// Only non-stop signals need a replacement reservation. A stop
 	// receipt is permanently bound to the original generation.
-	ordinary, others, _, _ := supervisequeue.CurrentBatch(entries, sent, nil, nil, func(g superviseSignal) bool { return !isStop(g) })
+	ordinary, others, _, _ := supervisequeue.CurrentBatch(entries, sent, nil, nil, func(g supervisequeue.Signal) bool { return !g.IsStop() })
 	if len(others) > 0 {
 		if _, _, _, err := s.reserveSupervision(ctx, ordinary, others, time.Now()); err != nil {
 			s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
@@ -630,27 +560,27 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	s.logf("supervise: %d signal(s) to task leader %s after confirmation", len(sent), short(lead.SessionID))
 }
 
-func (b *superviseBook) currentAssignment(g superviseSignal) bool {
-	if !b.dedup[supervisequeue.AssignmentSlot(g.Todo)].At.Equal(g.retryEpoch) {
+func (b *superviseBook) currentAssignment(g supervisequeue.Signal) bool {
+	if !b.dedup[supervisequeue.AssignmentSlot(g.Todo)].At.Equal(g.RetryEpoch) {
 		return false
 	}
-	if !isStop(g) {
+	if !g.IsStop() {
 		return true
 	}
 	slot, _ := supervisequeue.StopFingerprint(g.Todo, g.To, g.Key)
 	return !g.Generation.IsZero() && !b.dedup[slot].At.After(g.Generation) && !b.dedup[supervisequeue.ReceiptSlot(g.Todo, g.Recipient)].At.After(g.Generation)
 }
 
-func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts []superviseSignal) {
+func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts []supervisequeue.Signal) {
 	for _, g := range sent {
-		if isStop(g) {
-			g.leaderReceipt = true
+		if g.IsStop() {
+			g.LeaderReceipt = true
 			all = append(all, g)
 		}
 	}
 	s.ackSupervisePending(all)
 	s.ackLeaderSourceDedup(ctx, sent)
-	if slices.ContainsFunc(sent, isStop) {
+	if slices.ContainsFunc(sent, supervisequeue.Signal.IsStop) {
 		s.retrySupervisionSoon()
 	}
 	s.topicFollowupsTold(ctx, receipts)
@@ -660,10 +590,10 @@ func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts 
 	s.todoReadyTold(ctx, receipts)
 	s.prMergeWakeTold(ctx, sent)
 	s.parentCloseoutTold(ctx, receipts)
-	s.turnsTold(ctx, receipts)
+	s.tasks.turns.RememberTold(ctx, turnReceipts(receipts))
 }
 
-func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text string, kept []superviseSignal) error {
+func (s *Service) sendToLeaderNow(ctx context.Context, lead todobook.TodoAgent, text string, kept []supervisequeue.Signal) error {
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), kept) {
 		return errSupervisionSuppressed // also a retry or resume that was already running
 	}
@@ -673,10 +603,10 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 	return s.sendLeaderSupervision(sctx, lead, text, kept)
 }
 
-func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []superviseSignal) error {
+func (s *Service) sendLeaderSupervision(ctx context.Context, lead todobook.TodoAgent, text string, list []supervisequeue.Signal) error {
 	if len(text) > eventSupervisionBytes {
 		header, _, _ := strings.Cut(text, "\n")
-		msg := relayMsg{Tool: superviseTool, Text: text, Signals: encodeDigestSignals(list)}
+		msg := relay.Message{Tool: relay.SuperviseTool, Text: text, Signals: supervisequeue.EncodeSignals(list)}
 		inline, _, err := s.budgetSupervisionEvent(ctx, lead.MachineID, lead.SessionID, "task leader supervision", msg, text, header)
 		if err != nil {
 			return beforeNodeWrite(DeviceSessionSend, err)
@@ -688,25 +618,25 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 		return beforeNodeWrite(DeviceSessionSend, err)
 	}
 	params := sendParams(lead.SessionID, text, false)
-	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
+	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g supervisequeue.Signal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
 		return beforeNodeWrite(DeviceSessionSend, err)
 	}
 	var reply todoNodeReceipt
 	address := leaderRef(lead.MachineID, lead.SessionID)
 	method := DeviceSessionSend
-	if slices.ContainsFunc(list, isStop) {
+	if slices.ContainsFunc(list, supervisequeue.Signal.IsStop) {
 		method = DeviceSessionSendOnce
 	}
 	if id == "" && method == DeviceSessionSendOnce {
-		id = proto.SegmentOnceIDPrefix + namedClientID(address+"\x00"+encodeDigestSignals(list))
+		id = proto.SegmentOnceIDPrefix + namedClientID(address+"\x00"+supervisequeue.EncodeSignals(list))
 	}
 	if id != "" {
 		params["client_msg_id"] = id
 		for i := range list {
-			list[i].leaderAttempt = id
+			list[i].LeaderAttempt = id
 		}
 	}
-	err = supervisequeue.JournalLeader(ctx, s.legacyBackgroundTold(), list, leaderEvent, address, id, time.Now(),
+	err = supervisequeue.JournalLeader(ctx, s.relays.Receipts(), list, supervisequeue.LeaderEvent, address, id, time.Now(),
 		func() error { return s.call(ctx, lead.MachineID, method, params, &reply) },
 		func(err error) error { return beforeNodeWrite(method, err) }, s.logf, params)
 	if err != nil {
@@ -719,15 +649,15 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 }
 
 // Escalate only rendered entries. Probe uncertain stops at their original address and revalidate retries (#9607).
-func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []superviseSignal, text string, uncertain bool, delivered func(context.Context), started ...time.Time) {
+func (s *Service) escalateLeaderMessage(lead todobook.TodoAgent, all, sent, receipts []supervisequeue.Signal, text string, uncertain bool, delivered func(context.Context), started ...time.Time) {
 	ctx := context.Background()
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return // the mode drops it (off, or only routine checks under outcomes): no escalation and no retry loop
 	}
 	for _, g := range sent {
-		if w, ok := s.todoNow(g.Todo); ok {
+		if w, ok := s.book().Now(g.Todo); ok {
 			if esc := s.escalateLeaderSignalAs(ctx, g, uncertain); esc.Todo != "" {
-				if isStop(g) {
+				if g.IsStop() {
 					s.signal(esc) // retain the source until the leader actually accepts it
 				} else {
 					s.signalReplacing(&g, esc)
@@ -737,14 +667,14 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 			}
 		}
 	}
-	checkHistory := slices.ContainsFunc(sent, isStop)
-	recheck := checkHistory || slices.ContainsFunc(sent, func(g superviseSignal) bool { return g.retryBound })
+	checkHistory := slices.ContainsFunc(sent, supervisequeue.Signal.IsStop)
+	recheck := checkHistory || slices.ContainsFunc(sent, func(g supervisequeue.Signal) bool { return g.RetryBound })
 	var entries []prompts.SuperviseEntry
 	go supervisequeue.RetryLeader(s.runCtx(), s.leaderResumeTime(), started, checkHistory, uncertain,
 		func() bool { _, ok := s.taskOfAny(ctx, lead.MachineID, lead.SessionID); return ok },
 		func(at time.Time, cursor *[2]int) bool {
-			probe := relayMsg{From: superviseTool, Tool: superviseTool, Text: text, OnceID: strings.TrimPrefix(sent[0].leaderAttempt, proto.SegmentOnceIDPrefix), TriedAt: at, ScanFrom: cursor[0], ScanThrough: cursor[1]}
-			found, err := s.scanRelayWithin(s.runCtx(), lead.MachineID, lead.SessionID, &probe, sent[0].leaderAttempt)
+			probe := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: text, OnceID: strings.TrimPrefix(sent[0].LeaderAttempt, proto.SegmentOnceIDPrefix), TriedAt: at, ScanFrom: cursor[0], ScanThrough: cursor[1]}
+			found, err := s.scanRelayWithin(s.runCtx(), lead.MachineID, lead.SessionID, &probe, sent[0].LeaderAttempt)
 			cursor[0], cursor[1] = probe.ScanFrom, probe.ScanThrough
 			return err == nil && found
 		},
@@ -756,7 +686,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				if len(sent) == 0 {
 					return false, false, nil
 				}
-				text = prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+				text = supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 			}
 			err := s.sendToLeaderNow(ctx, lead, text, sent)
 			return !relaySuppressed(err), err != nil && supervisequeue.LeaderMayHaveTaken(err), err
@@ -772,20 +702,20 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				s.ackSupervisePending(all)
 				s.parkedDueTold(ctx, sent)
 				s.parkedDueDelivered(ctx, sent)
-				s.turnsTold(ctx, receipts)
+				s.tasks.turns.RememberTold(ctx, turnReceipts(receipts))
 			}
 		})
 }
 
 // An open leader can lose just one worker. Return that worker to normal
 // routing and keep only the original assignment in the retry message.
-func (s *Service) refreshLeaderRetry(ctx context.Context, lead TodoAgent, sent []superviseSignal) ([]prompts.SuperviseEntry, []superviseSignal) {
-	var owned, moved []superviseSignal
+func (s *Service) refreshLeaderRetry(ctx context.Context, lead todobook.TodoAgent, sent []supervisequeue.Signal) ([]prompts.SuperviseEntry, []supervisequeue.Signal) {
+	var owned, moved []supervisequeue.Signal
 	b := &s.supervise
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
 	for _, g := range sent {
-		task, ok := s.todoNow(g.Todo)
+		task, ok := s.book().Now(g.Todo)
 		current, _, reachable := s.leaderSupervisor(task)
 		if ok && reachable && current.MachineID == lead.MachineID && current.SessionID == lead.SessionID && b.currentAssignment(g) {
 			owned = append(owned, g)
@@ -823,56 +753,65 @@ func (s *Service) leaderTaskReview(ctx context.Context, machine, session string,
 // rounds, then it goes up); needs_user sends the question to whoever handed the leader its task.
 // No conclusion card, "Please verify" or other card goes to the user,
 // and no other task is reachable: it is the leader's direct worker (its ledger names this leader) or nothing.
-func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.RawMessage) (string, error) {
+func (s *Service) leaderReview(ctx context.Context, lead todobook.TodoAgent, args json.RawMessage) (string, error) {
 	var a struct {
-		TodoID           string                                 `json:"todo_id"`
-		Verdict          string                                 `json:"verdict"`
-		ReworkKind       string                                 `json:"rework_kind"`
-		QualityDefect    bool                                   `json:"quality_defect"`
-		Checks           []ReviewCheck                          `json:"checks"`
-		Note             string                                 `json:"note"`
-		Reason           string                                 `json:"reason"`
-		Headline         string                                 `json:"headline"`
-		Options          []DecisionOption                       `json:"options"`
-		Recommend        string                                 `json:"recommend"`
-		Findings         *findingReview                         `json:"findings_review"`
+		TodoID            string                    `json:"todo_id"`
+		Verdict           string                    `json:"verdict"`
+		DeliveryReviewKey string                    `json:"delivery_review_key"`
+		ReworkKind        string                    `json:"rework_kind"`
+		QualityDefect     bool                      `json:"quality_defect"`
+		Checks            []todobook.ReviewCheck    `json:"checks"`
+		Note              string                    `json:"note"`
+		Reason            string                    `json:"reason"`
+		Headline          string                    `json:"headline"`
+		Options           []todobook.DecisionOption `json:"options"`
+		Recommend         string                    `json:"recommend"`
+		// FindingsReview is the retired investigation-findings parameter. Strict decoding accepts the old key and ignores it.
+		FindingsReview   json.RawMessage                        `json:"findings_review,omitempty"`
 		AutoReviewWaiver *assistantwire.AutoReviewWaiver        `json:"auto_review_waiver"`
 		StageResult      *assistantwire.RolePipelineStageResult `json:"stage"`
 	}
 	if err := reqbody.DecodeTaskArgsWithAlias(args, &a, "todo_id", "id", ""); err != nil {
-		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, findings_review, stage")
+		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, delivery_review_key, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, stage")
 	}
 	a.Note = strings.TrimSpace(a.Note)
 	a.ReworkKind = strings.TrimSpace(a.ReworkKind)
-	unmet := slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met })
-	if err := taskapp.ValidateLeaderVerdict(a.Verdict, a.ReworkKind, a.Note, a.QualityDefect, unmet); err != nil {
+	unmet := slices.ContainsFunc(a.Checks, func(c todobook.ReviewCheck) bool { return !c.Met })
+	if err := taskapp.ValidateLeaderVerdict(a.Verdict, a.ReworkKind, cmp.Or(a.Note, reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey)), a.QualityDefect, unmet); err != nil {
 		return "", err
 	}
 	if err := codereview.NormalizeAutoReviewWaiver(a.Verdict, a.AutoReviewWaiver); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.TodoID))
+	var turn *acceptance.Turn
+	// Serialize the review and delivery claim, then release the turn before contacting the worker.
+	if a.Verdict == todobook.ReviewRework || a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewCancelled {
+		turn = s.accept.BeginTurn(strings.TrimSpace(a.TodoID))
+		defer turn.End()
+	}
+	t, ok := s.book().Now(strings.TrimSpace(a.TodoID))
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	leads := func(cur Todo) bool {
+	leads := func(cur todobook.Todo) bool {
 		supervisor, supervised, reachable := s.leaderSupervisor(cur)
 		return supervised && reachable && supervisor.MachineID == lead.MachineID && supervisor.SessionID == lead.SessionID
 	}
 	if !leads(t) {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
 	}
+	if retry := reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey); retry != "" {
+		if t.Supervision == nil {
+			return "", reworkescalation.StaleRetry(s.lang(ctx), retry, db.ErrTodoSupervisionChanged)
+		}
+		return s.sendReviewRework(ctx, turn, t, *t.Supervision, retry, true, "", nil)
+	}
 	if a.Verdict == taskapp.ReviewStageResult {
-		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, func() bool { cur, ok := s.todoNow(t.ID); return ok && leads(cur) }, time.Now())
+		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, func() bool { cur, ok := s.book().Now(t.ID); return ok && leads(cur) }, time.Now())
 	}
 	if len(a.Options) > 0 {
-		if a.Verdict != reviewNeedsUser {
+		if a.Verdict != todobook.ReviewNeedsUser {
 			return "", errors.New("options require needs_user")
-		}
-		if hasFindingDropOption(a.Options) {
-			if err := validateFindingDropOptions(t, a.Options, time.Time{}); err != nil {
-				return "", err
-			}
 		}
 	}
 	if err := taskapp.CleanCheckArtifacts(a.Checks, func(in []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
@@ -880,13 +819,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}); err != nil {
 		return "", err
 	}
-	if a.Verdict == reviewFindings {
-		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, leads)
-	}
-	if a.Findings != nil {
-		return "", errors.New("record findings_review with verdict findings before changing task state")
-	}
-	if a.Verdict == reviewRework && t.DoneAt != nil && !t.followUpStartFailed() || a.Verdict == reviewNeedsUser && t.closedForGood() {
+	if a.Verdict == todobook.ReviewRework && t.DoneAt != nil && !t.FollowUpStartFailed() || a.Verdict == todobook.ReviewNeedsUser && t.ClosedForGood() {
 		return "", fmt.Errorf("task %s is done already (%s): hand out a new worker for what is left", t.ID, cmp.Or(t.DoneReason, "closed"))
 	}
 	var stillStopped func() bool
@@ -902,13 +835,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	leaderDisposition := codereview.NewAcceptDisposition("", "", "", "", "", codereview.WaiverReason(a.AutoReviewWaiver), false).
 		WithReviewTarget(leaderReviewID, leaderReviewRound, leaderTaskRound)
 	var acceptedGaps acceptedGapCheck
-	if a.Verdict == reviewAccepted {
+	if a.Verdict == todobook.ReviewAccepted {
 		if t.Supervision != nil && t.Supervision.AutoReview != nil {
-			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, leaderDisposition, reviewFallback); err != nil {
+			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.ViewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, leaderDisposition, reviewFallback); err != nil {
 				return "", err
 			}
 		}
-		if t.DoneAt == nil || t.followUpStartFailed() {
+		if t.DoneAt == nil || t.FollowUpStartFailed() {
 			var gapErr error
 			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhenOf(t), "", "")); gapErr != nil {
 				return "", gapErr
@@ -923,11 +856,11 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if err := deliveryHoldAcceptError(t, "", false, false, true, a.Note, a.Reason); err != nil {
 			return "", err
 		}
-		if err := s.todoCloseDeclineError(ctx, t); err != nil {
+		if err := s.tasks.turns.CloseDeclineError(ctx, t.ID, t.DoneAt != nil); err != nil {
 			return "", err
 		}
 	}
-	if a.Verdict == reviewAccepted || a.Verdict == reviewCancelled {
+	if a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewCancelled {
 		if err := s.taskCloseActivityError(ctx, t, time.Now()); err != nil {
 			return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 		}
@@ -936,16 +869,15 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if lt, ok := s.leaderTaskOf(ctx, lead); ok && lt.Supervision != nil {
 		up = lt.Supervision.Supervisor
 	}
-	if a.Verdict == reviewNeedsUser && up == "" {
+	if a.Verdict == todobook.ReviewNeedsUser && up == "" {
 		return "", errors.New("your own task has nobody to hand a decision to: decide it yourself, or review the worker with the other verdicts")
 	}
 	checks := taskapp.ClipReviewChecks(a.Checks)
 	verdict, note := a.Verdict, clip(a.Note, 2000)
 	over, overSafetyCap, overCount := false, false, 0
-	var criteriaErr, findingErr, autoReviewErr, resumedErr error
-	var autoDisposition *assistantwire.AutoReviewDisposition
-	var delivery *reviewDelivery
-	if verdict == reviewAccepted {
+	var criteriaErr, refusedErr, autoReviewErr, resumedErr error
+	var delivery *todobook.ReviewDelivery
+	if verdict == todobook.ReviewAccepted {
 		var err error
 		if _, err = s.readonlyReportStage(ctx, t.ID); err != nil {
 			return "", err
@@ -954,118 +886,49 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			return "", err
 		}
 	}
-	reviewEvidence := delivery.withUncheckedPRs(nil, time.Now().UTC())
+	reviewEvidence := delivery.WithUncheckedPRs(nil, time.Now().UTC())
 	var closing *taskReviewClose
-	if verdict == reviewAccepted || verdict == reviewCancelled {
-		closing = &taskReviewClose{reason: taskapp.ReviewCloseReason(verdict, note), accepted: verdict == reviewAccepted, expected: delivery.guard(db.TodoReviewGuard{})}
+	if verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled {
+		closing = &taskReviewClose{reason: taskapp.ReviewCloseReason(verdict, note), accepted: verdict == todobook.ReviewAccepted, expected: reviewDeliveryGuard(delivery, db.TodoReviewGuard{})}
 	}
-	var cancelCheckedAgents []TodoAgent
-	cancelWorkersGone := false
-	var staleCheckedAgents []TodoAgent
-	staleWorkersGone := false
-	if verdict == reviewCancelled {
-		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
-	} else if verdict == reviewAccepted && (t.DoneAt == nil || t.followUpStartFailed()) {
-		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
-	}
-	var curOpen bool
-	var guard func(Todo) bool
-	if verdict == reviewAccepted || verdict == reviewCancelled {
-		guard = func(cur Todo) bool {
-			if curOpen = cur.DoneAt == nil || cur.followUpStartFailed(); curOpen && verdict == reviewAccepted {
-				if findingErr = s.requireMatterReport(ctx, cur); findingErr == nil {
-					findingErr = deliveryHoldAcceptError(cur, "", false, false, true, note, a.Reason)
-				}
-				if findingErr == nil {
-					findingErr = s.acceptMatterStep(ctx, cur, acceptanceGapDisposition{}, false, true)
-				}
-				if findingErr != nil {
-					return false
-				}
-			}
-			if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
-				findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, nil, staleCheckedAgents, staleWorkersGone)
-			}
-			if findingErr == nil {
-				var acceptedChecks []ReviewCheck
-				if verdict == reviewAccepted {
-					acceptedChecks = checks
-				}
-				findingErr = s.receivedFindingsCloseError(cur, acceptedChecks)
-			}
-			return findingErr == nil
-		}
-	}
+	modelLed := s.autonomousOrchestration(ctx)
+	reworkCap := s.maxReworkRounds(ctx)
 	var leaderGuard db.TodoSupervisionGuard
-	if closing == nil && t.failedStart() {
-		run, err := s.readTodoRun(ctx, t.ID)
-		if err != nil {
-			return "", err
+	if closing == nil && t.FailedStart() {
+		run, runErr := s.readTodoRun(ctx, t.ID)
+		if runErr != nil {
+			return "", runErr
 		}
 		leaderGuard = db.TodoSupervisionGuard{Run: run, ClearStartFailureAt: t.DoneAt}
 	}
-	modelLed := s.modelLedOrchestration(ctx)
-	reworkCap := s.maxReworkRounds(ctx)
-	// The round view is re-read inside the write closure under completionMu:
-	// a turn start after the pre-check must invalidate the accept (#33827 P1).
-	v, changed, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
-		if verdict == reviewAccepted && v.AutoReview != nil {
-			in := v.AutoReview.viewInput(t.ID, time.Now().UTC())
-			if autoReviewErr = codereview.AcceptQualityRefusal(in, v.AutoReview.Round, v.Round, leaderDisposition, reviewFallback); autoReviewErr != nil {
-				return false
-			}
-			autoDisposition = codereview.AcceptDispositionRecord(in, v.AutoReview.Round, v.Round, leaderDisposition)
-			if closing != nil {
-				closing.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck("", t.ID, t.CreatedAt, t.ReopenedAt, time.Time{}, string(leaderReviewID), leaderReviewRound, leaderTaskRound)
-			}
-		}
-		if verdict == reviewAccepted {
-			if resumedErr = s.acceptWriteRefusal(t, curOpen, v.ResumedAt, stillStopped); resumedErr != nil {
-				return false
-			}
-			if modelLed {
-				criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
-			} else {
-				criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
-			}
-			if criteriaErr == nil {
-				criteriaErr = acceptedGaps.Recheck(a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(v.DoneWhen, "", ""), acceptlanding.DeclinesGap)
-			}
-			if criteriaErr != nil {
-				return false
-			}
-		}
-		if verdict == reviewRework {
-			if blocked, safetyCap, count := v.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap); blocked {
-				verdict, over, overSafetyCap, overCount = reviewNeedsUser, true, safetyCap, count
-			}
-		}
-		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition, EvidenceDetail: strings.TrimSpace(acceptedGaps.SkippedNote())}
-		if verdict == reviewAccepted && t.DoneAt == nil {
-			r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
-		}
-		if verdict == reviewRework {
-			round, stalled := v.applyReworkAccounting(a.ReworkKind)
-			r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, a.ReworkKind, stalled, a.QualityDefect
-		}
-		if verdict == reviewAccepted && len(s.investigationReceivedFindings(t.ID)) > 0 {
-			v.applyChecks(checks, r.At, "supervisor:"+lead.SessionID)
-		}
-		v.State = verdict
-		if verdict == reviewAccepted || verdict == reviewCancelled {
-			v.ResumedAt = nil
-		}
-		v.Reviews = append(v.Reviews, r)
-		return true
-	}, closing, leaderGuard)
+	var v todobook.Supervision
+	var changed bool
+	hasGuard := verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
+	leaderReviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(leaderGuard), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || leaderGuard.DirectionID != nil || leaderGuard.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(false), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsGiven(a.Checks, a.Note), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(leaderReviewID), todobook.WithReviewFactsAutoReviewRound(leaderReviewRound), todobook.WithReviewFactsAutoTaskRound(leaderTaskRound), todobook.WithReviewFactsAcceptDisposition(leaderDisposition), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsReviewer(lead.SessionID), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
+
+	leaderOutcome, err := s.commitTaskReview(ctx, leaderReviewInput)
+	v = leaderOutcome.Ledger()
+	changed = leaderOutcome.Changed()
+	if closing != nil {
+		closing.expected = leaderOutcome.Expected()
+		closing.closed = leaderOutcome.Closed()
+		closing.row = leaderOutcome.Row()
+	}
+	refusedErr = leaderOutcome.RefusedErr()
+	criteriaErr = leaderOutcome.CriteriaErr()
+	autoReviewErr = leaderOutcome.AutoReviewErr()
+	resumedErr = leaderOutcome.ResumedErr()
+	verdict = leaderOutcome.Verdict()
+	over, overSafetyCap, overCount = leaderOutcome.Over(), leaderOutcome.OverSafetyCap(), leaderOutcome.OverCount()
+
 	if err != nil {
 		return "", s.taskCloseToolError(ctx, err, taskCloseGuideLeader)
 	}
 	if changed {
 		s.markRound(ctx, t.ID, time.Time{}) // reviewed: a new round starts where its links are now
 	}
-	if findingErr != nil {
-		return "", findingErr
+	if refusedErr != nil {
+		return "", refusedErr
 	}
 	if autoReviewErr != nil {
 		return "", autoReviewErr
@@ -1076,50 +939,50 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if criteriaErr != nil {
 		return "", criteriaErr
 	}
-	if v.AutoReview != nil && v.AutoReview.State == autoRunning && (verdict != reviewAccepted || !v.AutoReview.StartedAt.IsZero()) {
+	if v.AutoReview != nil && v.AutoReview.State == todobook.AutoRunning && (verdict != todobook.ReviewAccepted || !v.AutoReview.StartedAt.IsZero()) {
 		s.endAutoReview(ctx, t.ID, v.AutoReview.ID, reviewEnd{cancelled: codereview.WhyDecided})
 	}
-	if verdict == reviewNeedsUser && up == "" {
+	if verdict == todobook.ReviewNeedsUser && up == "" {
 		up = s.settings(ctx).Main // reworked too often with nobody above the leader: the main conversation
 	}
-	if verdict != reviewAccepted { // by the leader's model and effort; an acceptance once it closed the worker (below)
+	if verdict != todobook.ReviewAccepted { // by the leader's model and effort; an acceptance once it closed the worker (below)
 		s.leaderTaskReviewed(ctx, lead, t.ID, verdict, a.ReworkKind, v)
 	}
-	if verdict == reviewRework || verdict == reviewNeedsUser {
+	if verdict == todobook.ReviewRework || verdict == todobook.ReviewNeedsUser {
 		s.setTaskStageKind(ctx, t.ID, "unverified", "", "", false)
 	}
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
 	var keys []string
-	for _, k := range []string{sigReview, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigOrphaned, sigRecovered, sigEstimateDue, sigFailed, sigStuck, sigStuckEscalated} {
+	for _, k := range []string{supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigOutageRecovery, supervisequeue.SigNeedsYou, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigTimedOut, supervisequeue.SigOrphaned, supervisequeue.SigRecovered, supervisequeue.SigEstimateDue, supervisequeue.SigFailed, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated} {
 		keys = append(keys, t.ID+"|"+k)
 	}
 	forgetPendingLocked(s, keys...)
 	b.mu.Unlock()
-	if verdict == reviewAccepted || verdict == reviewCancelled {
+	if verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled {
 		s.dismissAgentSendReplyWaitsForTodo("", t.ID, time.Now(), t.Agents...)
 	}
 	switch verdict {
-	case reviewAccepted, reviewCancelled:
+	case todobook.ReviewAccepted, todobook.ReviewCancelled:
 		if t.DoneAt == nil || t.StartError != "" {
 			wasOpen := t.DoneAt == nil
-			if wasOpen && closing.closed && verdict == reviewAccepted { // a failed start was closed already: no acceptance to count
+			if wasOpen && closing.closed && verdict == todobook.ReviewAccepted { // a failed start was closed already: no acceptance to count
 				s.leaderTaskReviewed(ctx, lead, t.ID, verdict, a.ReworkKind, v)
 			}
 		}
-		if verdict == reviewAccepted {
+		if verdict == todobook.ReviewAccepted {
 			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
-		if verdict == reviewCancelled {
+		if verdict == todobook.ReviewCancelled {
 			s.oneShot.RevokeTodo(t.ID)
 			settleCancelledTask(ctx, s, t, lead.SessionID, note)
 			return fmt.Sprintf("Worker task %s is cancelled and closed; its conversation stays usable until its Agent is idle "+
 				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID), nil
 		}
 		return fmt.Sprintf("Worker task %s is accepted and closed; its agent is stopped once it stays still (its terminal stays).", t.ID) +
-			deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + acceptedGaps.SkippedNote(), nil
-	case reviewNeedsUser:
+			deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + acceptedGaps.SkippedNote() + s.reworkReceipts(ctx, t, true), nil
+	case todobook.ReviewNeedsUser:
 		why := cmp.Or(clip(oneLine(a.Headline), 200), clip(oneLine(a.Reason), 200), clip(oneLine(note), 200))
 		if len(a.Options) > 0 {
 			// Leaders propose options to their supervisor. Only an owner card can authorize them.
@@ -1133,12 +996,12 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if over && a.Reason == "" {
 			why = fmt.Sprintf("sent back %d times already, still short: %s", n, clip(oneLine(note), 160))
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigDecide, To: up, Key: fmt.Sprintf("decide@%d@%s", v.Round, time.Now().UTC().Format(time.RFC3339Nano)),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigDecide, To: up, Key: fmt.Sprintf("decide@%d@%s", v.Round, time.Now().UTC().Format(time.RFC3339Nano)),
 			Detail: why, Ask: clip(oneLine(a.Recommend), 200)})
 		if over {
 			if overSafetyCap {
 				return fmt.Sprintf("Worker task %s was sent back %d times already (overall rework safety cap %d): it now waits for a decision, which went up to whoever handed "+
-					"you your task. Review it again once the answer reaches you.", t.ID, n, maxTotalReworkRounds), nil
+					"you your task. Review it again once the answer reaches you.", t.ID, n, todobook.MaxTotalReworkRounds), nil
 			}
 			return fmt.Sprintf("Worker task %s was sent back %d times already: it now waits for a decision, which went up to whoever handed "+
 				"you your task. Review it again once the answer reaches you.", t.ID, n), nil
@@ -1146,22 +1009,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return fmt.Sprintf("Worker task %s waits for a decision, which went up to whoever handed you your task. You are told what "+
 			"they decide; no card went to the user.", t.ID), nil
 	}
-	displayMax := maxTotalReworkRounds
-	if reworkescalation.IsStalledKind(a.ReworkKind) && v.Round <= reworkCap {
-		displayMax = reworkCap
-	}
-	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
-	action, handled, retryCtx := s.reworkEscalate(ctx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text)
-	if handled {
-		stalled := v.stalledReworkRounds()
-		return reworkescalation.LeaderReply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
-	}
-	sent, err := s.sendReviewRework(retryCtx, t, text)
-	if err != nil {
-		return "", fmt.Errorf("recorded rework round %d, but sending it to the worker failed: %v", v.Round, err)
-	}
-	stalled := v.stalledReworkRounds()
-	return reworkescalation.LeaderReply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
+	return s.sendReviewRework(ctx, turn, t, v, "", true, note, checks)
 }
 
 // agentSupervisedSession: the open task agent machine/session works for is supervised by a task leader's agent.
@@ -1178,14 +1026,7 @@ func (s *Service) rehomeLeaderlessWorkers(ctx context.Context) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
-	s.todos.mu.RLock()
-	var workers []Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && t.Supervision != nil {
-			workers = append(workers, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	workers := s.book().OpenSupervisedTodos()
 	for _, t := range workers {
 		s.rehomeWorker(ctx, t)
 	}
@@ -1194,7 +1035,7 @@ func (s *Service) rehomeLeaderlessWorkers(ctx context.Context) {
 // rehomeWorker rehomes worker task t if its leader's task is closed (see rehomeLeaderlessWorkers); it gives the task as
 // it is after, and cancelled true when there was nobody to hand it to. The supervisor and the origin move together:
 // the origin is where the task's notices and receipts go.
-func (s *Service) rehomeWorker(ctx context.Context, t Todo) (cur Todo, cancelled bool) {
+func (s *Service) rehomeWorker(ctx context.Context, t todobook.Todo) (cur todobook.Todo, cancelled bool) {
 	lead, _, ok := s.leaderAbove(t)
 	if !ok || lead.ID != "" && s.leaderOpen(lead) { // not leader-supervised, or its leader's task is open
 		return t, false
@@ -1207,13 +1048,14 @@ func (s *Service) rehomeWorker(ctx context.Context, t Todo) (cur Todo, cancelled
 		}
 		reason := "its task leader is gone, and there is no conversation above it to take it over" // i18n-ignore: done_reason
 		closing := &taskReviewClose{reason: reason}
-		if _, _, err := s.updateSupervisionWithClose(ctx, t.ID,
-			func(v *Supervision) bool { v.State = reviewCancelled; return true }, closing); err != nil {
+		out, err := s.commitTaskReview(ctx, todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputRehomeCancel(true), todobook.WithReviewInputHost(s)))
+		if err != nil {
 			s.logf("task %s: rehome: %v", t.ID, err)
-			cur, _ = s.todoNow(t.ID)
+			cur, _ = s.book().Now(t.ID)
 			return cur, false
 		}
-		cur, _ = s.todoNow(t.ID)
+		closing.closed, closing.row = out.Closed(), out.Row()
+		cur, _ = s.book().Now(t.ID)
 		if closing.closed {
 			s.logf("task %s: %s; cancelled", t.ID, reason)
 		}
@@ -1224,32 +1066,29 @@ func (s *Service) rehomeWorker(ctx context.Context, t Todo) (cur Todo, cancelled
 		s.logf("task %s: rehome: origin: %v", t.ID, err)
 		return t, false // nothing changed yet: tried again at the next pass
 	}
-	var pending bool
-	v, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		v.Supervisor = up
-		if v.State == reviewRework {
-			v.State = reviewPending // what the leader asked for is with the worker: the new supervisor reviews what comes back
-		}
-		pending = v.state(t) == reviewPending
-		return true
-	})
+	result, changed, pending, err := s.book().ReassignWorker(ctx, t.ID, up, s.supervisionDB(), s.todoDB() != nil)
 	if err != nil {
 		s.logf("task %s: rehome: %v", t.ID, err)
 		return t, false
 	}
-	if pending {
+	s.ledgerCommitEffects(ctx, t.ID, result)
+	s.notifyLedgerProgress(result.Progress())
+	if changed && pending {
+		v := result.Ledger()
 		s.signalHandedOverReview(t.ID, up, reviewKey(&v), "它的 task leader 已经不在，这个任务交给你验收") // i18n-ignore: the supervision message is the assistant's prompt
 	}
-	cur, _ = s.todoNow(t.ID)
+	cur, _ = s.book().Now(t.ID)
 	return cur, false
 }
 
 // leaderOpen: the leader's own task is open.
-func (s *Service) leaderOpen(t Todo) bool { return t.ID != "" && t.DoneAt == nil && !t.Cancelled() }
+func (s *Service) leaderOpen(t todobook.Todo) bool {
+	return t.ID != "" && t.DoneAt == nil && !t.Cancelled()
+}
 
 // mayReviewForLeader: conversation self supervises the task leader that supervises worker task t, so it can review the
 // worker (a decision the leader sent up). The worker's supervisor stays the leader's agent: this never takes it over.
-func (s *Service) mayReviewForLeader(ctx context.Context, self string, t Todo) bool {
+func (s *Service) mayReviewForLeader(ctx context.Context, self string, t todobook.Todo) bool {
 	up, _ := s.supervisorAboveTask(ctx, t)
 	if up == "" {
 		return false
@@ -1262,7 +1101,7 @@ func (s *Service) mayReviewForLeader(ctx context.Context, self string, t Todo) b
 }
 
 // leaderTaskOf is the open task leader agent lead leads.
-func (s *Service) leaderTaskOf(ctx context.Context, lead TodoAgent) (Todo, bool) {
+func (s *Service) leaderTaskOf(ctx context.Context, lead todobook.TodoAgent) (todobook.Todo, bool) {
 	t, ok := s.taskOfAny(ctx, lead.MachineID, lead.SessionID)
 	return t, ok
 }

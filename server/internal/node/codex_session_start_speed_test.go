@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -126,7 +127,7 @@ func TestCodexSessionStartSpeedRequiresSelectedModelTier(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, f, _, err := codexSpeedStart(t, tc.tiers, "speed", tc.speed)
-			if code := rpcCode(err); code != "agent_speed_model" {
+			if code := runtimeextras.RPCCode(err); code != "agent_speed_model" {
 				t.Errorf("refusal = %q (%v), want agent_speed_model", code, err)
 			}
 			if calls := f.trace("tab.create", "pane.send_input"); len(calls) != 0 {
@@ -150,12 +151,12 @@ func TestCodexSessionStartServiceTier(t *testing.T) {
 			}
 			recordCodexStartTurnContext(t, n, argv)
 			row := proto.Session{SessionID: startThread, Agent: "codex", Capabilities: &proto.SessionCapabilities{}}
-			path := n.transcriptPath(startThread)
+			path := n.TranscriptPath(startThread)
 			info, err := os.Stat(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			n.codexPaneControls(&row, n.metaNow(path, info))
+			n.codexPaneControls(&row, n.metadata().Fresh(path, info))
 			if row.ServiceTier != tier {
 				t.Fatalf("first turn reported %q, want %q", row.ServiceTier, tier)
 			}
@@ -163,7 +164,7 @@ func TestCodexSessionStartServiceTier(t *testing.T) {
 	}
 	t.Run("unadvertised", func(t *testing.T) {
 		_, f, _, err := codexSpeedStart(t, `[{"id":"priority","name":"Fast"}]`, "service_tier", "ultrafast")
-		if rpcCode(err) != "agent_speed_model" || len(f.trace("tab.create", "pane.send_input")) != 0 {
+		if runtimeextras.RPCCode(err) != "agent_speed_model" || len(f.trace("tab.create", "pane.send_input")) != 0 {
 			t.Fatalf("unadvertised tier reached startup or returned the wrong error: %v", err)
 		}
 	})

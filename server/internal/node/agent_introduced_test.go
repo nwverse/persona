@@ -7,7 +7,12 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
@@ -35,12 +40,12 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 	rollout := filepath.Join(dir, "rollout-agent.jsonl")
 	_ = os.WriteFile(rollout, []byte(`{"timestamp":"2026-11-28T00:00:00Z","type":"session_meta","payload":{"id":"t1","originator":"Codex Desktop","source":"vscode","thread_source":"agent_created_thread"}}`+"\n"), 0o600)
 	s := proto.Session{SessionID: "t1", Agent: "codex"}
-	(&Node{}).decorateCodexSessionIn(&s, codexSource{thread: "t1", path: rollout}, "", nil, nil)
+	(&Node{}).decorateCodexSessionIn(&s, codexdaemon.NewSource("", "t1", rollout), "", nil, nil)
 	if !s.AgentIntroduced() || s.IsSubagent || s.StartedAt().IsZero() {
 		t.Fatalf("codex: intro=%v sub=%v started=%v", s.AgentIntroduced(), s.IsSubagent, s.StartedAt())
 	}
-	if !(codexAppThread{Source: "vscode", ThreadSource: "agent_created_thread"}).origin().agentCreated || !(codexAppThread{Source: "cli", Originator: "codex_exec"}).origin().exec || (codexAppThread{Source: "vscode", ThreadSource: "user"}).origin().agentCreated {
-		t.Fatal("codexAppThread.origin mismatch")
+	if !codexdesktop.AppRowOrigin(appdb.Thread{Source: "vscode", ThreadSource: "agent_created_thread"}).AgentCreated() || !codexdesktop.AppRowOrigin(appdb.Thread{Source: "cli", Originator: "codex_exec"}).Exec() || codexdesktop.AppRowOrigin(appdb.Thread{Source: "vscode", ThreadSource: "user"}).AgentCreated() {
+		t.Fatal("appdb.Thread.origin mismatch")
 	}
 	for _, tc := range []struct {
 		line string
@@ -52,7 +57,7 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 		{`{"type":"user","cwd":"/repo","teamName":"alpha","message":{"role":"user","content":"hi"}}`, true},
 		{`{"type":"user","cwd":"/repo","agentName":"rev","message":{"role":"user","content":"hi"}}`, true},
 	} {
-		if _, _, got := parseTranscriptHeadBytes([]byte(tc.line + "\n")); got != tc.want {
+		if _, _, got := metadata.ParseTranscriptHeadBytes([]byte(tc.line + "\n")); got != tc.want {
 			t.Errorf("want %v for %s", tc.want, tc.line)
 		}
 	}
@@ -60,7 +65,7 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 	_ = os.WriteFile(big, []byte(`{"type":"user","cwd":"/repo","message":{"role":"user","content":"`+strings.Repeat("a", 300*1024)+`"},"isSidechain":true}`+"\n"), 0o600)
 	f, _ := os.Open(big)
 	defer f.Close()
-	if _, _, got := transcriptHead(f); !got {
+	if _, _, got := transcript.ReadHead(f); !got {
 		t.Fatal(">256KB line-1 sidechain must be detected")
 	}
 	list := []proto.Session{{SessionID: "p", PaneID: "w:1"}, {SessionID: "c", PaneID: "w:2"}}

@@ -85,7 +85,7 @@ class SessionItemsCache(
 
     override suspend fun clear(session: SessionKey) {
         try {
-            ledgerTransaction {
+            ledgerTransaction(committed = { StorageAdapters.cleared(this, session) }) {
                 val dao = database.items()
                 dao.clear(scope.path, session.machineId, session.sessionId)
                 database.reactions().clear(scope.path, session.machineId, session.sessionId, null)
@@ -133,10 +133,15 @@ class SessionItemsCache(
         if (ledger.total.let { it == null || it > budget }) trim()
     }
 
-    /** A transaction that uses [ledger]; when it fails, nothing it recorded is trusted and the next save scans again. */
-    private suspend fun <T> ledgerTransaction(block: suspend () -> T): T = ledgerLock.withLock {
-        try { database.withTransaction { block() } }
+    /** Publish successful commits before unlocking: a concurrent clear must not overtake an older save in the FIFO. */
+    private suspend inline fun <T> ledgerTransaction(
+        committed: (T) -> Unit = {},
+        crossinline block: suspend () -> T,
+    ): T = ledgerLock.withLock {
+        val result = try { database.withTransaction { block() } }
         catch (failure: Throwable) { ledger.clear(); throw failure }
+        if (StorageAdapters.enabled) committed(result)
+        result
     }
 
     private data class DecodedRows(val items: List<Item>, val corruptIds: List<String>)
@@ -190,7 +195,7 @@ class SessionItemsCache(
         }
 
     override suspend fun load(session: SessionKey): CachedChat = try {
-        ledgerTransaction {
+        ledgerTransaction(committed = { StorageAdapters.loaded(this, session, it) }) {
             val dao = database.items()
             dao.touch(scope.path, session.machineId, session.sessionId, System.currentTimeMillis())
             trimIfNeeded()
@@ -258,10 +263,10 @@ class SessionItemsCache(
         }
         val rows = ordered.drop(start).map { item ->
             // Inline originals belong to the display-sized image cache, not the items database.
-            val cached = publicRefusalItem(item.image?.let { item.copy(image = it.copy(data = "", lazy = true)) } ?: item)
+            val cached = item.forItemsCache()
             ItemRow(scope.path, session.machineId, session.sessionId, item.seq, part(item), item.id, JsonCodec.encodeToString(cached))
         }
-        ledgerTransaction {
+        ledgerTransaction(committed = { StorageAdapters.saved(this, session, snapshot, ordered, rows) }) {
             val dao = database.items()
             // The same rows as deleting the session and inserting the window, written as a difference: a streaming
             // update changes an item or two of a window of hundreds, and rewriting every row went to the WAL each time.
@@ -331,6 +336,9 @@ internal class ItemsLedger {
 
     fun clear() { sessions = null; total = null }
 }
+
+internal fun Item.forItemsCache(): Item =
+    publicRefusalItem(image?.let { copy(image = it.copy(data = "", lazy = true)) } ?: this)
 
 /**
  * A refusal notice as it may be kept (#2528, web `publicRefusalItem`): its text is the refusal's words (else its

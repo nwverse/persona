@@ -52,16 +52,9 @@ func (h managedWorkspaceHost) OwnedWorktreeBlocked(ctx context.Context, machine,
 	if !h.s.todosLoaded() {
 		return "occupancy_unverified"
 	}
-	h.s.todos.mu.RLock()
-	for _, td := range h.s.todos.todos {
-		for _, a := range td.Agents {
-			if td.DoneAt == nil && a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == machine && managedworkspace.PathInsideOrEqual(a.Cwd, path) {
-				h.s.todos.mu.RUnlock()
-				return "task_open"
-			}
-		}
+	if h.s.book().WorktreeOccupied(machine, path) {
+		return "task_open"
 	}
-	h.s.todos.mu.RUnlock()
 	sessions, complete, err := h.CompleteSessions(ctx, machine)
 	return managedworkspace.CheckSessionOccupancy(sessions, complete, err, path, ignoreSession)
 }
@@ -92,7 +85,7 @@ func (h managedWorkspaceHost) TaskTitle(ctx context.Context, id string) (string,
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	if todo, ok := h.s.todoNow(id); ok {
+	if todo, ok := h.s.book().Now(id); ok {
 		return todo.Title, nil
 	}
 	return "", db.ErrTodoNotFound
@@ -171,7 +164,7 @@ func (s *Service) toolTodoWorkspace(ctx context.Context, machine, self string, a
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	todo, ok := s.todoNow(in.ID)
+	todo, ok := s.book().Now(in.ID)
 	if !ok {
 		return "", db.ErrTodoNotFound
 	}

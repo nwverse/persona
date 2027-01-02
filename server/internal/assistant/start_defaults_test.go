@@ -20,6 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -33,7 +35,9 @@ import (
 // effort max and a goal from done_when; the card's task records what ran and why.
 func TestStartDefaultsFillWhatTheTaskLeavesOpen(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep", "quick"), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return fullDefaults("deep", "quick"), true
+	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
@@ -78,7 +82,7 @@ func TestStartDefaultsYieldToTheCaller(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
 			task := defaultsTask()
 			c.edit(&task)
 			if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -99,7 +103,9 @@ func TestStartDefaultsNoneLeaveTheStartAsItWas(t *testing.T) {
 	run := func(stub bool) map[string]any {
 		s, f := defaultsHub(t)
 		if stub {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{}, false
+			})
 		}
 		task := defaultsTask()
 		if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -134,7 +140,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 	resets := time.Now().Add(2 * time.Hour)
 	s.models().RecordHealth(ctx, "box", "gateway", models.HealthResult{Err: "You've hit your usage limit", Source: models.HealthSourceSession,
 		Kind: models.ErrKindUsageLimit, ResetsAt: &resets})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		return fullDefaults("gone", "elsewhere", "limited", "plain"), true
 	})
 	task := defaultsTask()
@@ -152,7 +158,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 	}
 	// None usable: the task starts as it would have with no preset, and says why.
 	s, f = defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("gone"), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("gone"), true })
 	task = defaultsTask()
 	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 		t.Fatal(err)
@@ -169,7 +175,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 // Weights share starts among the usable presets in proportion; without weights the first usable one always wins.
 func TestStartDefaultsWeights(t *testing.T) {
 	ctx := context.Background()
-	pick := func(roll int, choices ...PresetChoice) any {
+	pick := func(roll int, choices ...models.PresetChoice) any {
 		s, f := defaultsHub(t)
 		old := presetIntN
 		presetIntN = func(n int) int {
@@ -181,14 +187,14 @@ func TestStartDefaultsWeights(t *testing.T) {
 		t.Cleanup(func() { presetIntN = old })
 		d := fullDefaults()
 		d.Presets = choices
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return d, true })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return d, true })
 		task := defaultsTask()
 		if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 			t.Fatal(err)
 		}
 		return startsOf(f)[0]["model"]
 	}
-	weighted := []PresetChoice{{Name: "deep", Weight: 1}, {Name: "gone", Weight: 5}, {Name: "quick", Weight: 3}}
+	weighted := []models.PresetChoice{{Name: "deep", Weight: 1}, {Name: "gone", Weight: 5}, {Name: "quick", Weight: 3}}
 	if got := pick(0, weighted...); got != "gw-deep" {
 		t.Fatalf("roll 0: %v", got)
 	}
@@ -203,7 +209,7 @@ func TestStartDefaultsWeights(t *testing.T) {
 // A goal goes only with criteria, to Claude Code and Codex alike; ultracode and effort max only to Claude Code.
 func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task := defaultsTask()
 	task.DoneWhen = nil
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -215,7 +221,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 
 	s, f = defaultsHub(t)
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task = defaultsTask()
 	task.Launcher = "cx"
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -231,7 +237,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 	// Codex without criteria: no goal either.
 	s, f = defaultsHub(t)
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task = defaultsTask()
 	task.Launcher, task.DoneWhen = "cx", nil
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -245,7 +251,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 // A source can ask for the self-planning constraint in the prompt: for launches whose model does not act on effort.
 func TestStartDefaultsPlanFirstGoesInThePrompt(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		d := fullDefaults()
 		d.PlanFirst = true
 		return d, true
@@ -265,7 +271,7 @@ func TestStartDefaultsGoalRefusedStartsWithoutIt(t *testing.T) {
 	s, f := defaultsHub(t)
 	f.refuseGoal = &rpc.Error{Code: proto.CodeStartGoalUnsupported, Message: "the node is too old"}
 	f.refuseUltra = &rpc.Error{Code: "ultracode_unsupported", Message: "no ultracode here"}
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
@@ -292,7 +298,9 @@ func TestStartDefaultsFactsSayWhoSupervises(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	seen := stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+	seen := stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{}, false
+	})
 	ctx := context.Background()
 	plan := func(conversation, supervisor string, task map[string]any) {
 		t.Helper()
@@ -391,8 +399,8 @@ func TestStartDefaultsPolicyOnlyWhereItsRuleMatches(t *testing.T) {
 	}
 	// The specialized manual-leader topology still matches. Its worker takes the leader conversation's class from the
 	// parent task's ledger, rather than from the new-plan default (#5732).
-	putTodo(s, Todo{ID: "todo_leader_defaults", Title: "L", Supervision: &Supervision{Supervisor: "lead1"},
-		Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader_defaults", Title: "L", Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 	worker := PlanTask{Title: "W", Prompt: "fix it", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions",
 		DoneWhen: []string{"CI is green"}, ExpectMinutes: 30, Parent: "todo_leader_defaults"}
 	if _, _, err := s.startTaskAgent(ctx, &worker, false); err != nil {
@@ -453,7 +461,7 @@ func TestStartDefaultsRoute(t *testing.T) {
 			t.Errorf("%s: %d %s", c.name, code, body)
 		}
 	}
-	if d, ok, _ := s.startDefaults(context.Background(), StartFacts{Role: "worker"}); !ok || d.By != "kit" {
+	if d, ok, _ := s.startDefaults(context.Background(), models.StartFacts{Role: "worker"}); !ok || d.By != "kit" {
 		t.Fatalf("the extension's policy is not the one in force: %+v", d)
 	}
 	// The policy in force reaches a task start.
@@ -492,8 +500,8 @@ func TestStartDefaultsRoute(t *testing.T) {
 func TestStartDefaultsDroppedKeepsTheCallersModelAndUltracode(t *testing.T) {
 	s, f := defaultsHub(t)
 	off := false
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Effort: "max", Presets: []PresetChoice{{Name: "plain"}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max", Presets: []models.PresetChoice{{Name: "plain"}}}, true
 	})
 	task := defaultsTask()
 	task.Model = "gw-own"
@@ -528,7 +536,9 @@ func TestStartDefaultsDroppedKeepsTheCallersModelAndUltracode(t *testing.T) {
 		t.Fatalf("the caller's explicit ultracode off was lost: %v", task.Ultracode)
 	}
 	on := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Ultracode: &on}, true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Ultracode: &on}, true
+	})
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
 	}
@@ -545,8 +555,8 @@ func TestStartDefaultsPresetStartsAsIfTheTaskNamedIt(t *testing.T) {
 		s, f := defaultsHub(t)
 		task := defaultsTask()
 		if policy {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Presets: []PresetChoice{{Name: "plain"}}}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Presets: []models.PresetChoice{{Name: "plain"}}}, true
 			})
 		} else {
 			task.Tier = "plain"
@@ -603,8 +613,8 @@ func TestStartDefaultsRouteRejectsEmptyThenAndAnUnknownExtension(t *testing.T) {
 // The policy is visible only with its own scope: an assistant.ask extension reads GET /api/v1/assistant without it.
 func TestStartDefaultsHiddenFromTheGeneralSettingsRoute(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Effort: "max"}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max"}, true
 	})
 	storeStartDefaults(t, s, `{"rules":[{"then":{"effort":"max"}}]}`)
 	rec := httptest.NewRecorder()
@@ -624,11 +634,11 @@ func TestStartDefaultsDroppedWhenThePolicyNoLongerApplies(t *testing.T) {
 	s, f := defaultsHub(t)
 	on := func() bool { return true }
 	off := func() bool { return false }
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		if on() {
-			return StartDefaults{Effort: "max", Presets: []PresetChoice{{Name: "deep"}}, PlanFirst: true}, true
+			return models.StartDefaults{Effort: "max", Presets: []models.PresetChoice{{Name: "deep"}}, PlanFirst: true}, true
 		}
-		return StartDefaults{}, false
+		return models.StartDefaults{}, false
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -664,8 +674,8 @@ func TestStartDefaultsPresetOnAHiddenLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	saveTiers(t, s, map[string]models.ModelTier{"h": {Launcher: "secret", Model: "m-1"}})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "h"}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "h"}}}, true
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -685,22 +695,25 @@ func TestStartDefaultsRoleAndLeaderWorkerFacts(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	var got StartFacts
-	stubStartDefaults(s, func(facts StartFacts) (StartDefaults, bool) { got = facts; return StartDefaults{}, false })
+	var got models.StartFacts
+	stubStartDefaults(s, func(facts models.StartFacts) (models.StartDefaults, bool) {
+		got = facts
+		return models.StartDefaults{}, false
+	})
 	ctx := context.Background()
 
 	// The leader's own task, supervised by the leader conversation, with its coding agent (the session a worker's
 	// parent lookup resolves) already running.
-	putTodo(s, Todo{ID: "todo_leader", Title: "L",
-		Supervision: &Supervision{Supervisor: "lead1"},
-		Agents:      []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader", Title: "L",
+		Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents:      []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 
 	// A task leader the main conversation hands out: role leader, followed up by the leader conversation.
 	leader := PlanTask{Title: "L", Prompt: "lead the work", Machine: "box", Cwd: "/code/app", Role: roleLeader,
 		Permission: "bypassPermissions", DoneWhen: []string{"the worker finishes"}, ExpectMinutes: 30,
 		Supervisor: "lead1", TodoID: "todo_leader2"}
-	putTodo(s, Todo{ID: "todo_leader2", Title: "L", Supervision: &Supervision{Supervisor: "lead1"},
-		Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader2", Title: "L", Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 	if _, _, err := s.startTaskAgent(ctx, &leader, false); err != nil {
 		t.Fatal(err)
 	}
@@ -737,11 +750,11 @@ func TestStartDefaultsRetryUnderAChangedRuleKeepsNothingOfTheOldRule(t *testing.
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
 			first := true
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 				if first {
 					return fullDefaults("deep"), true // ultracode on, effort max, a goal, preset deep
 				}
-				return StartDefaults{PlanFirst: true}, true // a different rule: only the self-planning prompt
+				return models.StartDefaults{PlanFirst: true}, true // a different rule: only the self-planning prompt
 			})
 			task := defaultsTask()
 			c.edit(&task)
@@ -776,7 +789,9 @@ func TestStartDefaultsNotStoredWithTheTask(t *testing.T) {
 	s, f := defaultsHub(t)
 	ctx := context.Background()
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), policy })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return fullDefaults("deep"), policy
+	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Fix the build","prompt":"fix the build",
 		"machine":"box","cwd":"/Users/me/code/app","why":"the repo is on box","permission":"bypassPermissions",
 		"done_when":["CI is green","the fix is merged"],"expect_minutes":30}]}`))
@@ -833,7 +848,7 @@ func TestStartDefaultsStoredTaskKeepsItsOwnValues(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
 			task := defaultsTask()
 			task.Ultracode, task.Effort = c.ultracode, c.effort
 			if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -860,8 +875,8 @@ func TestStartDefaultsPermissionOfThePolicysAgentNotStored(t *testing.T) {
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.cx"}) // the task's own default runs Codex
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "plain"}}, By: "Example"}, policy // a Claude Code preset
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "plain"}}, By: "Example"}, policy // a Claude Code preset
 	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Fix the build","prompt":"fix the build",
 		"machine":"box","cwd":"/Users/me/code/app","why":"the repo is on box","permission":"acceptEdits",
@@ -912,8 +927,8 @@ func TestStartDefaultsARuleThatFillsNothingStoresAsWithout(t *testing.T) {
 		t.Helper()
 		s, _ := defaultsHub(t)
 		if rule {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
 			})
 		}
 		task := defaultsTask()
@@ -973,13 +988,17 @@ func TestStartDefaultsCodexGoalByDefault(t *testing.T) {
 	}
 	// A stub that finds no rule, and a rule that fits but says nothing about the goal: the default still applies.
 	none := func(s *Service) {
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{}, false
+		})
 	}
 	if st := codexStart(t, "cx", criteria, none); st["goal"] != want {
 		t.Fatalf("codex, no rule fits: %v", st)
 	}
 	silent := func(s *Service) {
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Effort: "max", By: "Example"}, true })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{Effort: "max", By: "Example"}, true
+		})
 	}
 	if st := codexStart(t, "cx", criteria, silent); st["goal"] != want {
 		t.Fatalf("codex, a rule silent on the goal: %v", st)
@@ -1083,8 +1102,8 @@ func TestStartDefaultsRefusedDefaultGoalLeavesNoNote(t *testing.T) {
 	}
 	asked := func(s *Service, f *fakeHub) {
 		refuse(s, f)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
 		})
 	}
 	starts, task = codexStarts(t, "codex-app", criteria, asked)
@@ -1122,27 +1141,25 @@ func codexFallsBack(f *fakeHub, failure error) {
 // The terminal fallback is said once on the task that can ask for approval, never in a conversation.
 func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name, permission, readonlyMode string
-		readonly                       bool
-		starts, notes                  int
-		fallback                       any // what the start that ran said of the fallback
+		name, permission string
+		readonly         bool
+		starts, notes    int
+		fallback         any // what the start that ran said of the fallback
 	}{
 		{name: "default", permission: "default", starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "plan", permission: "plan", starts: 1},
 		{name: "bypassPermissions", permission: "bypassPermissions", starts: 1, fallback: proto.CodexFallbackAnnounced},
-		{name: "read-only sandbox", readonly: true, readonlyMode: readonlySandbox, starts: 1},
-		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
-		{name: "read-only prompt", readonly: true, readonlyMode: readonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
+		// Prompt-constrained read-only keeps normal launcher permissions, so Codex can still ask.
+		{name: "read-only", readonly: true, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
 			note := i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)
 			codexFallsBack(f, nil)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
-			task.normalizeReadonlyPermission(tc.readonlyMode)
-			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
+			task.normalizeReadonlyPermission()
+			putTodo(s, todobook.Todo{ID: task.TodoID, Origin: "owner", Supervision: &todobook.Supervision{Supervisor: "supervisor"}})
 			// The second start is a retry of the same task: it adds no second note.
 			for range 2 {
 				if _, _, err := s.startTaskAgent(t.Context(), &task, false); err != nil {
@@ -1184,7 +1201,7 @@ func TestCodexTerminalFallbackNoteFollowsStoredCard(t *testing.T) {
 			codexFallsBack(f, failure)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.TodoID, task.Why = "cx", "high", "default", "todo_card", "Least busy"
-			putTodo(s, Todo{ID: task.TodoID, Origin: "owner"})
+			putTodo(s, todobook.Todo{ID: task.TodoID, Origin: "owner"})
 			if err := s.savePlan(ctx, &TaskPlan{ID: "plan_card", Conversation: "owner", State: planStarted, Tasks: []PlanTask{task}}); err != nil {
 				t.Fatal(err)
 			}
@@ -1260,9 +1277,9 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	ctx := t.Context()
 	s, f := newTaskService(t)
 	at := time.Now().UTC().Add(-time.Minute)
-	todo := Todo{ID: "todo_effort", Origin: "task_owner", CreatedAt: at, UpdatedAt: at,
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "worker"}},
-		Supervision: &Supervision{Supervisor: "task_supervisor"}}
+	todo := todobook.Todo{ID: "todo_effort", Origin: "task_owner", CreatedAt: at, UpdatedAt: at,
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}},
+		Supervision: &todobook.Supervision{Supervisor: "task_supervisor"}}
 	putTodo(s, todo)
 	params := map[string]any{"effort": "high"}
 	calls := 0
@@ -1278,7 +1295,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 		t.Fatalf("starts=%d, asks=%d, err=%v", calls, asks, err)
 	}
 	assertNoFeedNotice(t, s, todo.Origin, todo.Supervision.Supervisor)
-	if got, _ := s.todoNow(todo.ID); got.Supervision.Progress != nil {
+	if got, _ := s.book().Now(todo.ID); got.Supervision.Progress != nil {
 		t.Errorf("startup notice became Agent progress: %+v", got.Supervision.Progress)
 	}
 
@@ -1302,18 +1319,18 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	// reaches the owner's verification, an older progress report yields to the final reply.
 	const progress = "Checking the export."
 	f.sessions["box"][0].State = proto.StateWorking
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportProgress, Text: progress, At: at.Add(10 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: progress, At: at.Add(10 * time.Second)})
 	assertSnapshot(progress)
 	f.sessions["box"][0].State = proto.StateUnread
-	todo, _ = s.todoNow(todo.ID)
-	todo.Supervision.State = reviewUserCheck
-	todo.Supervision.Reviews = []TaskReview{{At: replyAt, Verdict: reviewAccepted, UserCheck: true}}
+	todo, _ = s.book().Now(todo.ID)
+	todo.Supervision.State = todobook.ReviewUserCheck
+	todo.Supervision.Reviews = []todobook.TaskReview{{At: replyAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 	putTodo(s, todo)
 	assertSnapshot("")
 
 	// A real progress report that arrives after the session's last reply is not hidden by the stale text.
 	const laterProgress = "Rechecking the export checksums."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
 	assertSnapshot(laterProgress)
 
 	// Once a newer session reply lands after that progress report, the reply wins again.
@@ -1321,7 +1338,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	assertSnapshot("")
 
 	const conclusion = "Verified the export against the source."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
 	assertSnapshot(conclusion)
 }
 
@@ -1332,12 +1349,12 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 			s, f := newTaskService(t)
 			at := time.Now().UTC().Add(-time.Minute)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			legacy := Todo{
+			legacy := todobook.Todo{
 				ID: "todo_legacy_progress", Origin: "owner", CreatedAt: at, UpdatedAt: at,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}},
-				Supervision: &Supervision{
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}},
+				Supervision: &todobook.Supervision{
 					Supervisor: "owner",
-					Progress:   &TaskProgress{Kind: upReportProgress, Text: text, At: at.Add(30 * time.Second)},
+					Progress:   &todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(30 * time.Second)},
 				},
 			}
 			// Even while working with empty LastText and a newer progress timestamp, the legacy startup notice
@@ -1347,17 +1364,17 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 			}
 			putTodo(s, legacy)
 			f.sessions["box"] = []proto.Session{{MachineID: "box", SessionID: "worker", State: proto.StateWorking, UpdatedAt: at}}
-			if got, ok := s.todoNow(legacy.ID); !ok || got.Supervision == nil || got.Supervision.Progress != nil {
+			if got, ok := s.book().Now(legacy.ID); !ok || got.Supervision == nil || got.Supervision.Progress != nil {
 				t.Fatalf("todoNow kept legacy startup progress: ok=%v sup=%+v", ok, got.Supervision)
 			}
 			rows := s.snapshotTasks(ctx, "")
 			if len(rows) != 1 || rows[0].Reported != nil {
 				t.Fatalf("snapshotTasks surfaced legacy startup progress: %+v", rows)
 			}
-			if s.noteProgress(ctx, legacy.ID, TaskProgress{Kind: upReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
+			if s.noteProgress(ctx, legacy.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
 				t.Fatal("noteProgress accepted legacy startup notice")
 			}
-			if got, _ := s.todoNow(legacy.ID); got.Supervision.Progress != nil {
+			if got, _ := s.book().Now(legacy.ID); got.Supervision.Progress != nil {
 				t.Fatalf("noteProgress stored legacy startup notice: %+v", got.Supervision.Progress)
 			}
 		})
@@ -1369,16 +1386,16 @@ func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 		t.Run(string(lang), func(t *testing.T) {
 			ctx := t.Context()
 			s, _ := newTaskService(t)
-			todo := Todo{ID: "todo_effort", Origin: "owner"}
+			todo := todobook.Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}, time.Now())
+			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportProgress, Text: text}, time.Now())
 			keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}, time.Now())
 			if _, err := s.appendFeedOnce(ctx, "feed_codex_effort_0011", todo.Origin, feedNotice, todo.ID, noticeBody{Text: "An earlier wording"}); err != nil {
 				t.Fatal(err)
 			}
 			other := keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."}, time.Now())
-			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."}, time.Now())
+			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "Export verified."}, time.Now())
 			check := func(items []assistantwire.FeedItem, err error) {
 				t.Helper()
 				if err != nil {
@@ -1408,8 +1425,8 @@ func TestLegacyCodexFallbackTimelineStoreFiltersNotice(t *testing.T) {
 		t.Run(string(lang), func(t *testing.T) {
 			ctx := t.Context()
 			at := time.Now().UTC().Add(-time.Minute)
-			legacyBody, _ := json.Marshal(reportBody{Kind: upReportProgress, Text: i18n.T(lang, "assistant-tasks.codex_effort_terminal")})
-			doneBody, _ := json.Marshal(reportBody{Kind: upReportDone, Text: "Export verified."})
+			legacyBody, _ := json.Marshal(reportBody{Kind: supervisequeue.UpReportProgress, Text: i18n.T(lang, "assistant-tasks.codex_effort_terminal")})
+			doneBody, _ := json.Marshal(reportBody{Kind: supervisequeue.UpReportDone, Text: "Export verified."})
 			rows := []db.FeedRow{
 				{ID: "done", Conversation: "owner", At: at.Add(time.Second), Kind: feedReport, Ref: "todo_effort", Body: doneBody},
 				{ID: "legacy", Conversation: "owner", At: at, Kind: feedReport, Body: legacyBody},
@@ -1464,16 +1481,16 @@ func TestStartDefaultsDirectionAndProjectMatching(t *testing.T) {
 		t.Fatalf("PUT directions/projects: %d %s", code, got)
 	}
 
-	todos := []Todo{
-		{ID: "t_arch", Title: "Core", Supervision: &Supervision{Supervisor: "lead-arch"}},
-		{ID: "t_docs", Title: "Docs", Supervision: &Supervision{Supervisor: "lead-docs"}},
-		{ID: "t_cjk", Title: "Post", Project: "社群运营", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_plain", Title: "lead-arch docs-site", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_xfer", Title: "Moved", DirectionID: "lead-arch", Origin: "lead-arch", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_ended", Title: "Ended", Supervision: &Supervision{Supervisor: "lead-ended"}},
-		{ID: "t_over", Title: "Override", Project: "docs-site", Supervision: &Supervision{Supervisor: "lead-arch"}},
-		{ID: "t_tl", Title: "TL", Supervision: &Supervision{Supervisor: "lead-docs"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "tl-1", Source: sourceLeader}}},
-		{ID: "t_tlw", Title: "W", Supervision: &Supervision{Supervisor: leaderRef("box", "tl-1")}},
+	todos := []todobook.Todo{
+		{ID: "t_arch", Title: "Core", Supervision: &todobook.Supervision{Supervisor: "lead-arch"}},
+		{ID: "t_docs", Title: "Docs", Supervision: &todobook.Supervision{Supervisor: "lead-docs"}},
+		{ID: "t_cjk", Title: "Post", Project: "社群运营", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_plain", Title: "lead-arch docs-site", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_xfer", Title: "Moved", DirectionID: "lead-arch", Origin: "lead-arch", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_ended", Title: "Ended", Supervision: &todobook.Supervision{Supervisor: "lead-ended"}},
+		{ID: "t_over", Title: "Override", Project: "docs-site", Supervision: &todobook.Supervision{Supervisor: "lead-arch"}},
+		{ID: "t_tl", Title: "TL", Supervision: &todobook.Supervision{Supervisor: "lead-docs"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "tl-1", Source: sourceLeader}}},
+		{ID: "t_tlw", Title: "W", Supervision: &todobook.Supervision{Supervisor: leaderRef("box", "tl-1")}},
 	}
 	for _, td := range todos {
 		putTodo(s, td)

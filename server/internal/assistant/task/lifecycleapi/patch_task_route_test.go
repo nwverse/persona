@@ -19,7 +19,7 @@ func TestTaskEditAcceptsPersonalClassificationAndVersion(t *testing.T) {
 			strings.NewReader(`{"expected_version":3,"direction_id":"dir-p","item_type":"personal"}`))
 		req.Pattern = pattern
 		rec := httptest.NewRecorder()
-		edit, _, _, _, _, _, _, _, ok := lifecycleapi.ParsePatchRequest(rec, req, true, false, "", "")
+		edit, _, _, _, _, _, _, ok := lifecycleapi.ParsePatchRequest(rec, req, true, false, "", "")
 		if !ok || rec.Code != http.StatusOK {
 			t.Fatalf("%s: parse ok=%v code=%d body=%s", pattern, ok, rec.Code, rec.Body.String())
 		}
@@ -39,7 +39,7 @@ func TestTaskEditAcceptsPersonalClassificationAndVersion(t *testing.T) {
 		strings.NewReader(`{"due_date":"2026-12-28"}`))
 	req.Pattern = assistantwire.RouteTaskEdit
 	rec := httptest.NewRecorder()
-	if _, _, _, _, _, _, _, _, ok := lifecycleapi.ParsePatchRequest(rec, req, true, false, "", ""); ok {
+	if _, _, _, _, _, _, _, ok := lifecycleapi.ParsePatchRequest(rec, req, true, false, "", ""); ok {
 		t.Fatalf("personal calendar field accepted on the task route: %d", rec.Code)
 	}
 }

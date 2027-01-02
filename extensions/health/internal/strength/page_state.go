@@ -11,12 +11,17 @@ import (
 // routing and sees the leading "page" field; unknown fields written by newer
 // clients are ignored here but are not preserved when this page re-encodes.
 type pageState struct {
-	Page     string `json:"page,omitempty"`
-	Exercise string `json:"exercise,omitempty"`
-	Workout  string `json:"workout,omitempty"`
-	Draft    string `json:"draft,omitempty"`
-	Days     int    `json:"days,omitempty"`
-	Revision int64  `json:"revision,omitempty"`
+	Page            string `json:"page,omitempty"`
+	ExercisesOffset int    `json:"exercises_offset,omitempty"`
+	HistoryOffset   int    `json:"history_offset,omitempty"`
+	WorkoutsOffset  int    `json:"workouts_offset,omitempty"`
+	Compare         string `json:"compare,omitempty"`
+	Archived        bool   `json:"archived,omitempty"`
+	Exercise        string `json:"exercise,omitempty"`
+	Workout         string `json:"workout,omitempty"`
+	Draft           string `json:"draft,omitempty"`
+	Days            int    `json:"days,omitempty"`
+	Revision        int64  `json:"revision,omitempty"`
 	// Rev accepts the legacy strength.edit spelling.
 	Rev    int64  `json:"rev,omitempty"`
 	Op     string `json:"op,omitempty"`
@@ -68,7 +73,7 @@ func parsePageState(raw string) (pageState, error) {
 	if state.Revision == 0 && state.Rev != 0 {
 		state.Revision = state.Rev
 	}
-	if state.Revision < 0 {
+	if state.Revision < 0 || state.HistoryOffset < 0 || state.WorkoutsOffset < 0 || state.Compare != "" && !validRecordID(state.Compare, 128) {
 		return state, healthapi.ErrInvalidState
 	}
 	if state.Op != "" && !validCommandID(CommandID(state.Op)) {

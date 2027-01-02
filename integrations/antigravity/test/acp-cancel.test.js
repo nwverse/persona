@@ -711,6 +711,33 @@ test('interrupt cancels every queued follow-up without applying its options', as
   assert.equal(received(record).some((m) => m.params?.modelId === 'queued-model'), false)
 })
 
+// Send now or a queue edit that finds nothing queued means the caller holds a stale list: the runtime publishes its
+// list again at once instead of leaving phantom queued rows until some later change (#33727). That list is the one it
+// sent last, which it does not send twice unless asked to (#51589), so the line itself shows the push.
+test('send-now on an empty queue publishes the session list again', async (t) => {
+  const { n, start, replied } = await agyRuntime(t)
+  const pid = await start('reply')
+  await until('turn settled', () => replied(pid, 'Finished.'), SLOW)
+  const lines = () => n.all('runtime.sessions')
+  const row = (list) => list.sessions.find((s) => s.session_id === pid)
+  // Let the pushes the turn scheduled land: the list sent last is the empty-queue one.
+  const settle = async () => {
+    let count = lines().length
+    for (;;) {
+      await delay(500)
+      if (lines().length === count) return count
+      count = lines().length
+    }
+  }
+  for (const [method, params] of [['session.queue.send_now', {}], ['session.queue.edit', { keep: [] }]]) {
+    const settled = await settle()
+    assert.equal(row(lines().at(-1)).queued, undefined, 'the list sent last already shows no queue')
+    await assert.rejects(n.peer.call(method, { session_id: pid, ...params }), { code: 'nothing_queued' })
+    await until(`${method} published the list again`, () => lines().length > settled, 2_000)
+    assert.equal(row(lines().at(-1)).queued, undefined)
+  }
+})
+
 test('permission cards use the runtime, session, kind and tool call key', async (t) => {
   const { n, start } = await agyRuntime(t)
   const pid = await start('ask')

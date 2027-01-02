@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The order belongs to one published transcript. Scrolling consults only the visible IDs.
 struct ChatReadingCheckpoint {

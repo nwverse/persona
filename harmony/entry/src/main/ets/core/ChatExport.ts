@@ -3,6 +3,9 @@
  * Zero ArkUI dependencies so host Node test suites can test formatting and truncation directly.
  */
 
+import { projectedChatExport } from './ChatExportProjection.ts';
+import { stripHubUrlCredentialsInText } from './HubUrlScrub.ts';
+
 export const CHAT_EXPORT_DEFAULT_LIMIT = 20000;
 
 export interface ChatExportMessageInput {
@@ -105,7 +108,7 @@ function closeUnclosedFence(text: string): string {
 }
 
 function singleLineLabel(raw: string | undefined, fallback: string = ''): string {
-  return (raw || '').replace(/\s*[\r\n]+\s*/g, ' ').trim() || fallback;
+  return stripHubUrlCredentialsInText(raw || '').replace(/\s*[\r\n]+\s*/g, ' ').trim() || fallback;
 }
 
 export function truncateExportText(
@@ -113,7 +116,7 @@ export function truncateExportText(
   limit: number = CHAT_EXPORT_DEFAULT_LIMIT,
   noticeTemplate?: string
 ): { text: string; truncated: boolean } {
-  const normalized = (rawText || '').replace(/\r\n?/g, '\n').trim();
+  const normalized = stripHubUrlCredentialsInText(rawText || '').replace(/\r\n?/g, '\n').trim();
   if (!normalized) return { text: '', truncated: false };
   const effectiveLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
     ? Math.floor(limit)
@@ -150,7 +153,6 @@ export function exportChatToMarkdown(
   const includeWorkSteps = options.includeWorkSteps === true;
   const limit = options.limit ?? CHAT_EXPORT_DEFAULT_LIMIT;
 
-  const sections: string[] = [];
   const headerLines: string[] = [`# ${title}`];
   const metaParts: string[] = [];
   if (machine) metaParts.push(machine);
@@ -158,8 +160,17 @@ export function exportChatToMarkdown(
   if (metaParts.length > 0) {
     headerLines.push(`> ${metaParts.join(' · ')}`);
   }
-  sections.push(headerLines.join('\n\n'));
+  const header = headerLines.join('\n\n');
+  return projectedChatExport(messages, {
+    header, title, userSpeaker, assistantSpeaker, includeTimestamps, includeWorkSteps, limit
+  }, formatExportTimestamp, (): ChatExportResult => localExport(messages, options, header, userSpeaker,
+    assistantSpeaker, workLabel, includeTimestamps, includeWorkSteps, limit));
+}
 
+function localExport(messages: readonly ChatExportMessageInput[], options: ChatExportOptions, header: string,
+  userSpeaker: string, assistantSpeaker: string, workLabel: string, includeTimestamps: boolean,
+  includeWorkSteps: boolean, limit: number): ChatExportResult {
+  const sections: string[] = [header];
   let messageCount = 0;
   let workStepCount = 0;
   let truncatedCount = 0;

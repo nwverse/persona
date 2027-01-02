@@ -53,11 +53,12 @@ import persona.core.contracts.generated.VoiceLintReport
 import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
+import persona.core.domain.answer.OutboundBodySource
 import persona.core.domain.answer.OutboundDraftHash
 import persona.core.domain.answer.OutboundPreviewFoldLines
 import persona.core.domain.answer.OutboundPreviewSummary
 import persona.core.domain.answer.OutboundSenderState
-import persona.core.domain.answer.hasCanonicalOutboundBody
+import persona.core.domain.answer.blocksFullCardOutboundApproval
 import persona.core.domain.answer.hasEditableText
 import persona.core.domain.answer.hasSenderOptions
 import persona.core.domain.answer.hasVoiceGateMetadata
@@ -300,16 +301,23 @@ internal fun SpatialPermissionControls(
     }
 }
 
-/** Outward full-preview gate for SpacePro: canonical body required; folded or visually overflowing previews need explicit expand. */
+/**
+ * Outward full-preview gate for SpacePro (U1-V2/V5): follows the shared full-card approval floor
+ * ([blocksFullCardOutboundApproval]), so a complete non-message external operation with a non-blank summary can
+ * approve while message indicators still need a canonical body; a server-truncated preview never approves by
+ * expanding unless a non-blank editable draft replaces the body; folded or visually overflowing previews need
+ * explicit expand. Mirrors phone [outboundPreviewApprovalGateOpen].
+ */
 internal fun spatialOutboundAllowGate(
     interaction: Interaction,
     previewExpanded: Boolean,
     previewOverflows: Boolean = false,
 ): Boolean {
     if (!interaction.requiresFullPreviewReview) return true
-    if (!interaction.hasCanonicalOutboundBody) return false
+    if (interaction.blocksFullCardOutboundApproval) return false
     if (interaction.messagePreview == null) return true
     val summary = interaction.outboundPreviewSummary()
+    if (summary.truncated && summary.bodySource != OutboundBodySource.EditableText) return false
     val bodyFolded = summary.bodyLines > OutboundPreviewFoldLines || previewOverflows
     return !bodyFolded || previewExpanded
 }

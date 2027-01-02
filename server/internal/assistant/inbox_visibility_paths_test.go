@@ -11,7 +11,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/organize"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -191,7 +195,7 @@ func TestInboxVisibilityFolderToolFiltersPrivateMetadata(t *testing.T) {
 	newRow("lark:synthetic-other:folder-tool-persistent", "synthetic-other", "SECRET-PERSISTENT-FOLDER-TITLE", "SECRET-PERSISTENT-FOLDER-SENDER", true)
 	newRow("lark:synthetic-allowed:folder-tool", "synthetic-allowed", "ORDINARY-FOLDER-ITEM", "Ordinary Sender", false)
 
-	out, err := h.Service.toolInboxFolders(t.Context(), json.RawMessage(`{"unfiled":true}`))
+	out, err := h.Service.inboxOrganizer().ToolFolders(t.Context(), json.RawMessage(`{"unfiled":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,8 +254,8 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		private.Context = "SECRET-MERGE-PRIVATE-CONTEXT"
 		h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID] = allowed, private
 
-		out, err := h.Service.mergeInbox(t.Context(), []inboxBulkTarget{{ID: allowed.ID}, {ID: private.ID}}, now)
-		if !errors.Is(err, errMergeNone) {
+		out, err := h.Service.inboxOrganizer().Merge(t.Context(), []ledger.MergeTarget{ledger.NewMergeTarget(allowed.ID, ""), ledger.NewMergeTarget(private.ID, "")}, now)
+		if !errors.Is(err, organize.ErrMergeNone) {
 			t.Fatalf("private merge was not refused: out=%+v err=%v", out, err)
 		}
 		if len(allowed.MergedFrom) != 0 || private.MergedInto != "" || strings.Contains(allowed.Context, "SECRET-MERGE") {
@@ -281,7 +285,7 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		survivor.MergedFrom = []InboxMergeRef{{ID: member.ID, Source: member.Source, Title: member.Title}}
 		h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 
-		h.Service.rewriteMergedTitle(t.Context(), survivor.ID)
+		assist.RewriteMergedTitle(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, survivor.ID)
 		if got := len(calls()); got != 0 {
 			t.Fatalf("historical private member reached the title model %d times", got)
 		}
@@ -295,7 +299,7 @@ func TestInboxVisibilityGroupToolRechecksFreshBoundary(t *testing.T) {
 	g := &groupLark{placed: map[string]bool{}}
 	h, _ := groupHub(t, g, nil)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
-	result := h.Service.groupTool(t.Context(), "lark", "chat:synthetic-private", connector.GroupMessagesAround, json.RawMessage(`{"message":"m1"}`), map[string]groupEvent{})
+	result := h.Service.groupTool(t.Context(), "lark", "chat:synthetic-private", connector.GroupMessagesAround, json.RawMessage(`{"message":"m1"}`), map[string]source.GroupEvent{})
 	if !strings.Contains(result, "excluded") {
 		t.Fatalf("excluded group tool result = %s", result)
 	}
@@ -313,7 +317,7 @@ func TestInboxVisibilityConfigFailureSkipsMerge(t *testing.T) {
 	now := time.Now()
 	a, b := actionItem("a", now), actionItem("b", now.Add(-time.Minute))
 	h.Service.inbox.look().Items()[a.ID], h.Service.inbox.look().Items()[b.ID] = a, b
-	if _, err := h.Service.mergeInbox(context.Background(), []inboxBulkTarget{{ID: a.ID}, {ID: b.ID}}, now); err == nil {
+	if _, err := h.Service.inboxOrganizer().Merge(context.Background(), []ledger.MergeTarget{ledger.NewMergeTarget(a.ID, ""), ledger.NewMergeTarget(b.ID, "")}, now); err == nil {
 		t.Fatal("merge proceeded while its visibility configuration was unreadable")
 	}
 	if len(a.MergedFrom) != 0 || len(b.MergedFrom) != 0 {

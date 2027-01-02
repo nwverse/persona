@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
@@ -848,7 +849,7 @@ func (m *memLogicalStore) LogicalConversations(_ context.Context) ([]db.LogicalC
 	}
 	return out, nil
 }
-func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (m *memLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 func (m *memLogicalStore) CheckConversationEpoch(ctx context.Context, machine, session string, _ int64) (*db.LogicalConversation, error) {
@@ -905,9 +906,9 @@ func (m *memLogicalStore) ClaimConversationInput(context.Context, string, string
 }
 
 var (
-	_ logicalConversationStore = (*memLogicalStore)(nil)
-	_ logicalPickStore         = (*memLogicalStore)(nil)
-	_ logicalSegmentInputStore = (*memLogicalStore)(nil)
+	_ logicalConversationStore        = (*memLogicalStore)(nil)
+	_ logicalhistory.LogicalPickStore = (*memLogicalStore)(nil)
+	_ logicalSegmentInputStore        = (*memLogicalStore)(nil)
 )
 
 func (m *memLogicalStore) ResolveConversationInput(context.Context, string, string, string, string) error {

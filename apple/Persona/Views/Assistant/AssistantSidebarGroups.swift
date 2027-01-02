@@ -1,4 +1,5 @@
 import Foundation
+import PersonaAssistant
 import PersonaWire
 
 /// The sidebar's conversations by day, newest first: Today, Yesterday, Previous 7 Days, Earlier (and those without a time).
@@ -175,10 +176,12 @@ nonisolated enum AssistantSidebarGroups {
                  order: order, recentLimit: recentLimit).recent
     }
 
-    /// No direction or task hierarchy in Chats. Keep the user's order and the existing scheduled-chat policy;
-    /// an unanswered request always stays reachable, whatever opened its conversation.
+    /// No direction or task hierarchy in Chats. Keep the user's order, custom conversation groups
+    /// (preserving order and colors), and the existing scheduled-chat policy; an unanswered request
+    /// always stays reachable, whatever opened its conversation.
     static func history(_ all: [Session], main: SessionKey?, pins: [String], background: String?, order: [String],
-                        tasks: AssistantTaskChats, includeTasks: Bool) -> (pinned: [Session], recent: [Session]) {
+                        tasks: AssistantTaskChats, includeTasks: Bool,
+                        groups: [ConversationGroup] = []) -> (pinned: [Session], groups: [ConversationGroups.Section], recent: [Session]) {
         let eligible = all.filter {
             $0.key != main && $0.sessionID != background && $0.archived != true && $0.deleted != true && !$0.unlisted
                 && ($0.listedInAgents != true || $0.state == .needsYou)
@@ -188,7 +191,19 @@ nonisolated enum AssistantSidebarGroups {
         let rest = eligible.filter {
             !used.contains($0.key) && (includeTasks || $0.state == .needsYou || AutoConversations.source(of: $0, tasks: tasks) != .task)
         }
-        return (fixed, ConversationOrder.sorted(rest, by: order))
+        let sorted = ConversationOrder.sorted(rest, by: order)
+        let groupSections = ConversationGroups.split(sorted.filter { $0.listedInAgents != true }, into: groups).sections.map { section in
+            var s = section
+            var waiting = 0
+            for chat in s.sessions where attention(of: chat) == .waiting {
+                waiting += 1
+            }
+            s.waitingCount = waiting
+            return s
+        }
+        let groupedKeys = Set(groupSections.flatMap { $0.sessions.map(\.key) })
+        let recent = groupedKeys.isEmpty ? sorted : sorted.filter { !groupedKeys.contains($0.key) }
+        return (fixed, groupSections, recent)
     }
 
     /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
@@ -267,7 +282,6 @@ nonisolated enum AssistantSidebarGroups {
     @MainActor static func makeFacts(model: AppModel, tasks: AssistantTaskChats, open: Bool,
                                      filedChats: [String: Set<FiledChat>] = [:], keeps: Set<SessionKey> = [],
                                      includeGroups: Bool = false) -> Facts {
-        let homes = model.sidebarConversationTree?.conversations ?? []
         var f = Facts(main: model.assistantMain, background: model.assistantConfig?.backgroundSupervisor,
                       leaders: model.assistantLeaders, outside: model.outsideDirections,
                       pinnedIDs: model.conversationPinsSupported ? model.pinnedConversationIDs : [],
@@ -278,15 +292,11 @@ nonisolated enum AssistantSidebarGroups {
         if includeGroups {
             f.groups = model.sidebarConversationGroups
         }
-        f.running = Set(homes.lazy.filter(\.running).map(\.id))
         if f.orthogonal, let treeLeaders = model.directionTree?.leaders {
             for node in treeLeaders {
                 if node.running { f.running.insert(node.id) }
                 if node.counts.needsYou > 0 { f.needsYou.insert(node.id) }
             }
-        }
-        if !filedChats.isEmpty {
-            f.asking = Set(homes.lazy.filter { SidebarConversationTaskPresentation.countsWithLooseRequests($0).needsYou > 0 }.map(\.id))
         }
         return f
     }

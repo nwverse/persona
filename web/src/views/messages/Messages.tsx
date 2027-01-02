@@ -7,6 +7,7 @@ import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import { providerLabel, refreshAgentSessions, togglePin, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../lib/agents";
 import { flipPin } from "../../lib/agent-actions";
 import { awaitsReply, justFinished, type AgentMutes } from "../../lib/agent-groups";
+import { useBotKept } from "../../lib/bot-rows";
 import { resolveHostingEngine } from "../../lib/coding-agent-avatar";
 import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf } from "../../lib/format";
 import { shortTime } from "../../lib/inbox";
@@ -43,6 +44,7 @@ import { t } from "../../i18n";
 import { Button, cx, IconButton, Loading, Menu, Spinner, useMenu, type MenuItem } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon } from "../../ui/icons";
+import { Empty } from "../../ui/Empty";
 import { NARROW, useMedia } from "../../ui/media-query";
 import { ShellSwitch } from "../ShellSwitch";
 import { Chip, Count, LarkAvatar } from "../inbox/InboxParts";
@@ -366,13 +368,14 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           <IconButton icon="sidebar" label={t("messages.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
           <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("messages.title")}</h1>
         </header>
-        <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-          <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name="chat" size={18} /></span>
-          <p className="text-meta font-medium text-ink">{t("messages.off_title")}</p>
-          <p className="max-w-[340px] text-tree-row text-ink-3">{t("messages.off_hint")}</p>
-          {/* opens Messages settings when Messages home is switched off */}
-          <Button tone="secondary" icon="gear" className="mt-2" onClick={() => navigate(SETTINGS)}>{t("messages.goto_messages_settings")}</Button>
-        </div>
+        <Empty
+          icon="chat"
+          title={t("messages.off_title")}
+          detail={t("messages.off_hint")}
+          className="flex-1 p-6"
+          // opens Messages settings when Messages home is switched off
+          action={<Button tone="secondary" icon="gear" onClick={() => navigate(SETTINGS)}>{t("messages.goto_messages_settings")}</Button>}
+        />
       </div>
     );
   }
@@ -644,11 +647,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
               </div>
             </div>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-              <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name="chat" size={18} /></span>
-              <p className="text-meta font-medium text-ink">{t("messages.pick_title")}</p>
-              <p className="text-tree-row text-ink-3">{t("messages.pick_hint")}</p>
-            </div>
+            <Empty icon="chat" title={t("messages.pick_title")} detail={t("messages.pick_hint")} className="h-full p-6" />
           )}
         </section>
       </div>
@@ -897,7 +896,7 @@ function ChatList({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-[760px] px-3 pt-3 pb-16 sm:px-4">
-        <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-field px-2.5 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
+        <label className="flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-field px-2.5 py-1 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
           {query && (
@@ -918,7 +917,7 @@ function ChatList({
               <Chip key={a.id} on={a.id === accounts.selected} onClick={() => larkAccounts.select(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
                   {accountTitle(a)}
-                  {a.unread > 0 && <span className="text-submeta tabular-nums opacity-70">{a.unread > 99 ? "99+" : a.unread}</span>}
+                  {a.unread > 0 && <span className="text-label tabular-nums opacity-70">{a.unread > 99 ? "99+" : a.unread}</span>}
                 </span>
               </Chip>
             ))}
@@ -931,7 +930,7 @@ function ChatList({
               <Chip key={a.id} on={a.id === activeSourceStore.state.account} onClick={() => activeSourceStore.selectAccount(a.id)} title={a.tenant}>
                 <span className="inline-flex items-center gap-1.5">
                   {a.name || a.id}
-                  {(a.unread ?? 0) > 0 && <span className="text-submeta tabular-nums opacity-70">{(a.unread ?? 0) > 99 ? "99+" : a.unread}</span>}
+                  {(a.unread ?? 0) > 0 && <span className="text-label tabular-nums opacity-70">{(a.unread ?? 0) > 99 ? "99+" : a.unread}</span>}
                 </span>
               </Chip>
             ))}
@@ -980,21 +979,18 @@ function ChatList({
         )}
 
         {allLoaded && !shown.length && !(showLark && s.problem) && anySourceProblem.length === 0 && (
-          <div className="mt-10 flex flex-col items-center gap-2 text-center">
-            <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3"><Icon name={query ? "search" : "chat"} size={17} /></span>
-            <p className="text-meta font-medium text-ink">
-              {query ? t("messages.empty_no_match") : hasAnyStream ? t("messages.empty_none") : t("messages.empty_no_sources_title")}
-            </p>
-            <p className="max-w-[320px] text-tree-row text-ink-3">
-              {query ? t("messages.empty_no_match_hint") : hasAnyStream ? t("messages.empty_none_hint") : t("messages.empty_no_sources_hint")}
-            </p>
-            {!query && !hasAnyStream && (
+          <Empty
+            icon={query ? "search" : "chat"}
+            title={query ? t("messages.empty_no_match") : hasAnyStream ? t("messages.empty_none") : t("messages.empty_no_sources_title")}
+            detail={query ? t("messages.empty_no_match_hint") : hasAnyStream ? t("messages.empty_none_hint") : t("messages.empty_no_sources_hint")}
+            className="mt-10"
+            action={!query && !hasAnyStream && (
               /* opens Messages settings from the empty no-sources state */
-              <Button tone="secondary" icon="gear" className="mt-2" onClick={() => navigate(SETTINGS)}>
+              <Button tone="secondary" icon="gear" onClick={() => navigate(SETTINGS)}>
                 {t("messages.goto_messages_settings")}
               </Button>
             )}
-          </div>
+          />
         )}
 
         {shown.length > 0 && (
@@ -1272,7 +1268,7 @@ const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, 
 
 const AgentRow = memo(function AgentRow({ s, selected, time }: { s: AgentSession; selected: boolean; time: string }) {
   const to = agentMessagesRoute(s.id);
-  const preview = agentPreview(s, (text) => t("messages-chats.preview_mine", { text }));
+  const preview = useBotKept(s.bot) ? "" : agentPreview(s, (text) => t("messages-chats.preview_mine", { text }));
   const unread = s.unreadCount > 0;
   return (
     <a

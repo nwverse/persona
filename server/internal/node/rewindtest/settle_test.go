@@ -26,14 +26,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type rewindHost interface {
+	logicalhistory.Host
+	logicalhistory.DeviceServices
+}
+
 // settling is the managers of one conversation, on the real store and node: what they raise and tell of rewound messages. A message
 // "sup" and one after it are task supervision's, "rel" is another conversation's.
 type settling struct {
 	c     *computer
 	host  *branchesHost
 	did   []string
-	looks logicalhistory.Host // what SettleRewinds runs on
-	keep  bool                // what becomes of a signal or a notice can be kept
+	looks rewindHost // what SettleRewinds runs on
+	keep  bool       // what becomes of a signal or a notice can be kept
 }
 
 func newSettling(t *testing.T) *settling {
@@ -70,14 +75,16 @@ func newSettling(t *testing.T) *settling {
 }
 
 // manager is one that starts now: it knows the store alone.
-func (s *settling) manager(host logicalhistory.Host) *logicalhistory.Component {
-	return logicalhistory.New(host, nil, logicalhistory.WithRewound(&sync.Mutex{}, func(_ context.Context, to string, signal json.RawMessage, told time.Time) bool {
+func (s *settling) manager(host rewindHost) *logicalhistory.Component {
+	opts := append([]logicalhistory.Option{logicalhistory.WithDeviceServices(host)}, s.host.branchOptions()...)
+	opts = append(opts, logicalhistory.WithRewound(&sync.Mutex{}, func(_ context.Context, to string, signal json.RawMessage, told time.Time) bool {
 		s.did = append(s.did, fmt.Sprintf("raise %s of %s", signal, to))
 		return s.keep && !told.IsZero()
 	}, func(_ context.Context, sender, to, id string, sent time.Time) bool {
 		s.did = append(s.did, fmt.Sprintf("tell %s of %s in %s", sender, id, to))
 		return s.keep && !sent.IsZero()
 	}))
+	return logicalhistory.New(host, opts...)
 }
 
 func (s *settling) rewind(devices ports.Devices, target string) error {

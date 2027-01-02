@@ -41,8 +41,17 @@ nonisolated struct InboxHistoryAnswer: Identifiable, Equatable, Sendable {
     var destination: AssistantNotificationDestination?
     /// Its session's title as the hub recorded it, for the details' From when the app has no better name.
     var sessionTitle: String?
+    /// The bot whose chat asked; nil on every other card.
+    var bot: SessionBot?
 
     var id: String { "ix:\(interactionID)" }
+
+    /// The details' From of a card from a bot's chat: the bot, and which chat by the card's own title and never by that of
+    /// `row`, its session's (`BotChatName.asking`). Nil for every other card.
+    func botPlace(_ row: Session?) -> String? {
+        guard let bot = bot ?? row?.bot else { return nil }
+        return [bot.name, BotChatName.asking(title: sessionTitle, bot: bot, row: row)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 }
 
 /// A to-do decision already made (#23025): a to-do whose supervisor asked the owner (`needs_user`) and that has moved
@@ -83,7 +92,8 @@ nonisolated enum InboxHistoryAnswered {
                 raw: raw(ix),
                 via: via(record.answeredVia),
                 destination: destination(ix),
-                sessionTitle: ix.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                sessionTitle: ix.bot?.untitled == true ? nil : ix.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                bot: ix.bot
             ))
         }
         return out

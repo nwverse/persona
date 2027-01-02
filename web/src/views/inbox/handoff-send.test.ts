@@ -228,6 +228,57 @@ describe("Hand off to an existing Persona conversation", () => {
   });
 });
 
+describe("Main chat hand-off fallback", () => {
+  const queue = "/api/v1/inbox/github:shared/handoff/queue";
+  const handoff = "/api/v1/inbox/github:shared/handoff";
+  const missing = { code: "not_found", retryable: false, error: "The requested resource was not found." };
+  const unsupported = { code: "method_not_allowed", retryable: false, error: "This operation is not supported." };
+  const interrupted = new Response(null, { status: 404 });
+  vi.spyOn(interrupted, "text").mockRejectedValue(new TypeError("Connection lost"));
+
+  beforeEach(() => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(item));
+    hoisted.askPersonaOf.mockResolvedValue({ sent: Promise.resolve(true) });
+  });
+  afterEach(() => { hoisted.askPersonaOf.mockReset(); });
+
+  it.each([
+    ["missing manager", [Response.json({ code: "no_manager", error: "unknown manager" }, { status: 404 })]],
+    ["missing item", [new Response(null, { status: 404 }), Response.json({ code: "not_found", retryable: false, error: "no such inbox item" }, { status: 404 })]],
+    ["interrupted body", [interrupted]],
+    ["explicit stop", [Response.json({ ...unsupported, stop_reason: "refusal" }, { status: 405 })]],
+    ["unknown delivery", [new Response(null, { status: 404 }), Response.json({ ...missing, delivered: "unknown" }, { status: 404 })]],
+    ["unsupported server operation", [new Response(null, { status: 501 })]],
+  ] as const)("keeps the ask without another send: %s", async (_, replies) => {
+    for (const reply of replies) vi.mocked(fetch).mockResolvedValueOnce(reply);
+    queueHandOff(item, { kind: "main" }, { text: "Check dates" }, { sendNow: true, page: item, markDone: false });
+    await vi.waitFor(() => expect(handOffs.snapshot()[0].phase).not.toBe("sending"));
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url))
+      .toEqual([queue, handoff].slice(0, replies.length));
+    expect(hoisted.askPersonaOf).not.toHaveBeenCalled();
+    expect(handOffs.snapshot()[0]).toMatchObject({ phase: "failed", ask: "Check dates" });
+  });
+
+  it("sends once through main chat when both routes return localized mux errors", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(missing, { status: 404 }))
+      .mockResolvedValueOnce(Response.json(unsupported, { status: 405 }));
+    queueHandOff(item, { kind: "main" }, { text: "Check dates" }, { sendNow: true, page: item, markDone: false });
+    await vi.waitFor(() => expect(handOffs.snapshot()[0].phase).toBe("sent"));
+    expect(hoisted.askPersonaOf).toHaveBeenCalledExactlyOnceWith(item.manager, expect.stringContaining("Check dates"));
+  });
+
+  it("checks the original receipt instead of falling back on retry after unknown delivery", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ...missing, delivered: "unknown" }, { status: 404 }));
+    const id = queueHandOff(item, { kind: "main" }, { text: "Check dates" }, { sendNow: true, page: item, markDone: false });
+    await vi.waitFor(() => expect(handOffs.snapshot()[0].phase).toBe("failed"));
+    const operation = JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body)).client_id;
+    handOffs.retry(id);
+    await vi.waitFor(() => expect(handOffs.snapshot()[0].phase).toBe("failed"));
+    expect(vi.mocked(fetch).mock.calls.slice(1).map(([url]) => url)).toEqual([queue, queue, `/api/v1/assistant/turns/${operation}`]);
+    expect(hoisted.askPersonaOf).not.toHaveBeenCalled();
+  });
+});
+
 describe("Hand off with images", () => {
   const imgA: OutboxImage = { mime: "image/png", data: "QUFB" };
   const imgB: OutboxImage = { mime: "image/jpeg", data: "QkJC" };

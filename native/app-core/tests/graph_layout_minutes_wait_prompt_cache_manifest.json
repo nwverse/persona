@@ -1,0 +1,50 @@
+{
+  "graph_layout": [
+    "one node",
+    "a root and three children, the middle one with two",
+    "the same, downwards",
+    "children follow the edges' order, not the nodes'",
+    "three roots, half a slot apart",
+    "a folded node hides everything under it and counts it",
+    "a folded leaf has nothing to hide",
+    "a group's members are pulled together, framed, and set apart from their neighbours",
+    "the same group under two parents is two frames",
+    "grouped roots",
+    "layered: a diamond",
+    "layered: a node sits one past its furthest parent",
+    "layered: the sweeps uncross edges",
+    "layered: a node with a folded parent stays while another parent shows it",
+    "layered downwards with a group and an unequal layer",
+    "the view's example: a release checklist",
+    "the view's example: a layered plan",
+    "200 nodes",
+    "200 nodes with two parts folded"
+  ],
+  "minutes_wait": [
+    "pass_midway",
+    "pass_just_started",
+    "pass_not_started_yet",
+    "last_window_past_the_end",
+    "end_unknown",
+    "done_rounds_down_total_rounds",
+    "short_meeting_counts_one_minute",
+    "final_writes_the_minutes",
+    "failed_writes_the_minutes",
+    "live_before_the_complete_upload",
+    "device_mode",
+    "no_transcription",
+    "unknown_state",
+    "numbers_that_are_not_numbers",
+    "minutes_shown_while_newer_ones_wait",
+    "minutes_ready",
+    "minutes_failed"
+  ],
+  "prompt_cache": [
+    "an_hour_cache_with_a_price",
+    "a_five_minute_cache_writes_at_the_five_minute_price",
+    "an_unreported_lifetime_is_priced_as_the_cheaper_five_minute_write",
+    "a_model_the_catalog_has_no_price_for_says_only_tokens",
+    "a_price_without_cache_prices_says_only_tokens",
+    "a_cache_that_has_not_expired_yet_shows_nothing"
+  ]
+}

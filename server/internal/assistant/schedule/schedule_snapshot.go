@@ -46,13 +46,20 @@ func (c *Component) fillSnapshot(ctx context.Context, space, viewer string, filt
 		return
 	}
 	visible := make(map[string]string, len(sc.Tasks))
+	ownerIDs := moduleOwnerTaskIDs(sc.Tasks)
 	for _, t := range sc.Tasks {
+		if t.hasModuleOwner() {
+			continue
+		}
 		if c.scheduleSpaceVisible(ctx, space, scope, t.Space) {
 			visible[t.ID] = t.Space
 		}
 	}
 	var runs []ScheduleRun
 	for _, r := range sc.Runs {
+		if _, hidden := ownerIDs[r.RefID]; hidden {
+			continue
+		}
 		if taskSpace, ok := visible[r.RefID]; ok && r.SpaceAtRun != nil && *r.SpaceAtRun == taskSpace {
 			runs = append(runs, r)
 		}
@@ -70,6 +77,9 @@ func (c *Component) fillSnapshot(ctx context.Context, space, viewer string, filt
 			}
 			continue
 		}
+		if filterMisses && !taskVisibleToViewer(t, viewer, owner) {
+			continue
+		}
 		f := prompts.SnapshotFollowup{At: t.At.In(loc), Label: textfmt.Clip(textfmt.OneLine(t.Label()), 30)}
 		if t.Repeat == RepeatInterval {
 			f.Every = EveryText(t.EveryMinutes)
@@ -82,7 +92,7 @@ func (c *Component) fillSnapshot(ctx context.Context, space, viewer string, filt
 
 	// Match the Today card's overnight window. Only a success visible in this scope can clear a missed run.
 	since := time.Date(now.Year(), now.Month(), now.Day()-1, 18, 0, 0, 0, loc)
-	misses := missedRuns(runs, since)
+	misses := missedRuns(runs, since, ownerIDs)
 	slices.SortStableFunc(misses, func(a, b ScheduleRun) int { return b.At.Compare(a.At) })
 	for _, r := range misses {
 		task := sc.Tasks[sc.IndexLocked(r.RefID)]
@@ -96,6 +106,16 @@ func (c *Component) fillSnapshot(ctx context.Context, space, viewer string, filt
 		out.Missed = append(out.Missed, prompts.SnapshotMiss{At: r.At.In(loc), Label: textfmt.Clip(r.Title, 30),
 			Why: textfmt.Clip(textfmt.OneLine(r.Error), 60), Skipped: r.Status == RunSkipped})
 	}
+}
+
+func taskVisibleToViewer(task Task, viewer string, owner TodoOwner) bool {
+	if viewer == "" {
+		return false
+	}
+	if task.SessionID == viewer {
+		return true
+	}
+	return todoOwnedByViewer(task.TodoID, viewer, owner)
 }
 
 func missVisibleToViewer(task Task, run ScheduleRun, viewer string, owner TodoOwner) bool {
@@ -112,6 +132,11 @@ func missVisibleToViewer(task Task, run ScheduleRun, viewer string, owner TodoOw
 	if todoID == "" {
 		todoID = strings.TrimSpace(task.TodoID)
 	}
+	return todoOwnedByViewer(todoID, viewer, owner)
+}
+
+func todoOwnedByViewer(todoID, viewer string, owner TodoOwner) bool {
+	todoID = strings.TrimSpace(todoID)
 	if todoID == "" || owner == nil {
 		return false
 	}

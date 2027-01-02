@@ -39,21 +39,6 @@ func TestWorkAgentPaneRefusesModes(t *testing.T) {
 	}
 }
 
-// An Esc the terminal refused is an error for the caller, not a stop that worked.
-func TestPaneInterruptReportsRefusedKey(t *testing.T) {
-	for kind, row := range map[string]string{agyAgent: agyTestRow, cursorAgent: "cursor-w1-p1", opencodeAgent: "opencode-w1-p1", "gemini": "gemini-w1-p1"} {
-		t.Run(kind, func(t *testing.T) {
-			n, f, home, _ := piHerdrNode(t)
-			seedAgents(t, n, f, agentOf(kind, "", proto.StatusWorking, agyTestPane, "w1:t1", "w1", home, kind))
-			f.reply("pane.send_keys", herdrFail{Code: "internal", Message: "key refused"})
-			res, err := request(t, n, "session.interrupt", map[string]any{"session_id": row})
-			if err == nil || !strings.Contains(err.Error(), "key refused") || len(f.trace("pane.send_keys")) == 0 {
-				t.Fatalf("answer %v, err %v, keys %v", res, err, f.trace("pane.send_keys"))
-			}
-		})
-	}
-}
-
 // An agy started in Allow all says so on its row, which offers no chips, and herdr resumes it with the same flag.
 func TestAgyPaneRowAndResumeKeepStartMode(t *testing.T) {
 	n, f, home := herdrNode(t)
@@ -103,7 +88,7 @@ func TestStoppedAgyPaneRowSaysNoCapabilities(t *testing.T) {
 // is marked with the typed agentexec miss so callers reject it strongly. A known
 // family without a work-agent path keeps the exact plain error.
 func TestUnsupportedAgentTypeTyped(t *testing.T) {
-	err := unsupportedAgentTypeError("grok")
+	err := agentexec.UnsupportedAgentTypeError("grok")
 	if !errors.Is(err, agentexec.ErrUnknownLauncher) {
 		t.Fatalf("error %v does not wrap ErrUnknownLauncher", err)
 	}
@@ -111,7 +96,7 @@ func TestUnsupportedAgentTypeTyped(t *testing.T) {
 	if !errors.As(err, &unknown) || unknown.Agent != "grok" {
 		t.Fatalf("error %v is not the typed UnknownFamilyError", err)
 	}
-	if plain := unsupportedAgentTypeError("claude"); plain.Error() != `unsupported agent type "claude"` ||
+	if plain := agentexec.UnsupportedAgentTypeError("claude"); plain.Error() != `unsupported agent type "claude"` ||
 		errors.Is(plain, agentexec.ErrUnknownLauncher) {
 		t.Fatalf("known family must keep the exact plain error: %v", plain)
 	}

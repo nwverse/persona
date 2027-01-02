@@ -3639,6 +3639,70 @@ type DirtyRecordingsSnapshot struct {
 	markSeq map[string]uint64
 }
 
+// DirtyRecordingsBaseline is the serializable form of DirtyRecordingsSnapshot kept across
+// Stage-1 refusal retries so a retry pass can tell whether a recording received a newer
+// dirty mark during backoff (or across a process restart where in-memory markSeq reset).
+type DirtyRecordingsBaseline struct {
+	StoreInstance string            `json:"store_instance,omitempty"`
+	Reasons       map[string]string `json:"reasons,omitempty"`
+	MarkSeq       map[string]uint64 `json:"mark_seq,omitempty"`
+}
+
+// ExportDirtyBaselineLocked converts snap into a serializable baseline tagged with this
+// Store instance's identity. Call with Store.mu held.
+func (s *Store) ExportDirtyBaselineLocked(snap DirtyRecordingsSnapshot) DirtyRecordingsBaseline {
+	b := DirtyRecordingsBaseline{
+		Reasons: maps.Clone(snap.reasons),
+		MarkSeq: maps.Clone(snap.markSeq),
+	}
+	if s != nil {
+		b.StoreInstance = s.instanceID
+	}
+	return b
+}
+
+// RecordingDirtyChangedSinceBaselineLocked reports whether id received a newer dirty mark
+// after base, or cannot be proven unchanged (for example, id is currently dirty after a
+// process restart where in-memory recMarkSeq was reset). Call with Store.mu held.
+func (s *Store) RecordingDirtyChangedSinceBaselineLocked(id string, base DirtyRecordingsBaseline) bool {
+	if s == nil || s.S == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	extraReason, hasExtra := s.recExtra[id]
+	curStateReason, inState := "", false
+	if s.S.DirtyRecordings != nil {
+		curStateReason, inState = s.S.DirtyRecordings[id]
+	}
+	currentlyDirty := (inState && strings.TrimSpace(curStateReason) != "") ||
+		(hasExtra && strings.TrimSpace(extraReason) != "")
+	sameInstance := base.StoreInstance != "" && base.StoreInstance == s.instanceID
+	if !sameInstance {
+		// Across a restart, recMarkSeq restarted from 0: if the recording is currently
+		// dirty we cannot prove it was not re-dirtied during backoff.
+		return currentlyDirty
+	}
+	baseReason, wasInBase := base.Reasons[id]
+	if s.recMarkSeq[id] > base.MarkSeq[id] {
+		return true
+	}
+	if !wasInBase && currentlyDirty {
+		return true
+	}
+	if inState && strings.TrimSpace(curStateReason) != "" && curStateReason != baseReason {
+		return true
+	}
+	if hasExtra && strings.TrimSpace(extraReason) != "" && extraReason != baseReason {
+		return true
+	}
+	return false
+}
+
 // SnapshotDirtyRecordingsLocked takes a point-in-time snapshot of dirty recordings
 // and their out-of-band mark sequences. Call with Store.mu held.
 func (s *Store) SnapshotDirtyRecordingsLocked() DirtyRecordingsSnapshot {
@@ -4030,6 +4094,16 @@ func (s *Store) truncateHistoryStageIfCovered(off int64) {
 // replayHistoryStageLocked adds back staged history entries that the state has neither hot nor cold (a crash after
 // a unit was staged and before a save covered it). A torn last line is cut off. Call it from Open.
 func (s *Store) replayHistoryStageLocked() int {
+	return s.replayHistoryStageInternalLocked(false)
+}
+
+// replayHistoryStageReadOnlyLocked mirrors replayHistoryStageLocked in memory
+// without truncating or modifying history/staged-entries.jsonl on disk.
+func (s *Store) replayHistoryStageReadOnlyLocked() int {
+	return s.replayHistoryStageInternalLocked(true)
+}
+
+func (s *Store) replayHistoryStageInternalLocked(readOnly bool) int {
 	if s == nil || s.Dir == "" || s.S == nil {
 		return 0
 	}
@@ -4071,7 +4145,7 @@ func (s *Store) replayHistoryStageLocked() int {
 		s.PutNewEntry(ep)
 		added++
 	}
-	if valid < int64(len(b)) {
+	if !readOnly && valid < int64(len(b)) {
 		_ = os.Truncate(path, valid)
 	}
 	s.histStageMu.Lock()
@@ -4093,6 +4167,12 @@ func dropForgottenEvidence(ev []entry.Evidence, forgotten map[string]uint64) []e
 		}
 	}
 	return out
+}
+
+// RefFromForgottenSource reports whether ref ("<kind>/<id>", or a claims unit of that form) is from a forgotten
+// source.
+func RefFromForgottenSource(ref string, forgotten map[string]uint64) bool {
+	return refFromForgottenSource(ref, forgotten)
 }
 
 // refFromForgottenSource reports whether ref ("<kind>/<id>", or a claims unit of that form) is from a forgotten

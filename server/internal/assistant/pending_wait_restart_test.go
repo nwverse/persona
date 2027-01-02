@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,7 +34,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	t.Helper()
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	first.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 0 } // already overdue
 
 	// Hold the old watcher after its original wait but before it can claim or send the retry. This models losing the
@@ -100,7 +103,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	second := newServiceOn(t, n, st)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	go second.Run(runCtx)
 
 	select {
@@ -118,7 +121,7 @@ func testScheduledUsageLimitRetryRestoredAfterRestart(t *testing.T, st Store) {
 
 	// Constructing another manager from the same database must not restore an already claimed retry a second time.
 	third := newServiceOn(t, n, st)
-	third.runRetry = time.Hour
+	third.schedule().SchedState().RunRetry = time.Hour
 	go third.Run(runCtx)
 	select {
 	case got := <-sent:
@@ -166,7 +169,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	first := newServiceOn(t, f, st)
 	startedTask(t, first, f)
 	ctx := context.Background()
-	first.taskWorking(ctx, "box", "s1", startRow{})
+	first.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.setItems(turnPage("turn-1", "Delivery verified", true)...)
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
 		State: proto.StateIdle, LastText: "Delivery verified", UpdatedAt: time.Now(), Rev: 1})
@@ -210,7 +213,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	second.superviseWatch(ctx, time.Now())
 	waitFor(t, "the restored completion review", func() bool {
 		current := onlyTodo(second)
-		return current.Supervision != nil && current.Supervision.Supervisor == "conv1" && current.Supervision.State == reviewPending && current.DoneAt == nil
+		return current.Supervision != nil && current.Supervision.Supervisor == "conv1" && current.Supervision.State == todobook.ReviewPending && current.DoneAt == nil
 	})
 	// Replaying the same closed turn after restoration is synchronous and must not add a second receipt or close the task.
 	second.taskTurnEnded(ctx, "box", "s1")
@@ -218,7 +221,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 		t.Fatalf("same-turn replay produced %d receipts, want 1", got)
 	}
 	if current := onlyTodo(second); current.DoneAt != nil || current.Check == nil || current.Check.Verdict != verdictDone ||
-		current.Supervision == nil || current.Supervision.State != reviewPending {
+		current.Supervision == nil || current.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("same-turn replay changed completion or review: %+v", current)
 	}
 }

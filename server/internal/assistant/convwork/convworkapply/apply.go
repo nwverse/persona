@@ -14,10 +14,10 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
-// TodoYield is one todo fact: current supervisor, origin, completion/start evidence, phase and wait, cancellation, supervision,
-// whether its owner decision is held for the next briefing and the finite SLA deadline that ends the hold.
+// TodoYield is one todo fact: current supervisor, origin, completion/start evidence, phase and wait, cancellation,
+// supervision and evidence of execution without a recorded phase. A held owner decision also carries its SLA deadline.
 type TodoYield func(supervisor, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, heldUntil time.Time)
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, hasWork, held bool, heldUntil time.Time)
 
 // TodoSource calls yield once for each todo while the caller holds its lock.
 type TodoSource func(TodoYield)
@@ -39,9 +39,8 @@ type Cache struct {
 	validUntil time.Time // earliest doneAt+recentWindow among counted done todos; zero when none
 	byOrigin   originWork
 	stored     uint64 // the epoch byOrigin was computed at: the totals stand while it is still the current epoch
-	// epoch counts Invalidate calls. It is atomic because Invalidate takes no lock: the manager calls it while holding
-	// its acceptance book's lock (every write of the book invalidates), and a compute holds mu, so a lock here would
-	// order the two locks against each other. Nothing holds mu while it takes the book's lock: a source's snapshot of
+	// epoch counts Invalidate calls. Invalidation takes no lock because the manager calls it from the acceptance
+	// and start-claim books. Nothing holds mu while it takes the acceptance book's lock: a source's snapshot of
 	// held decisions is taken before mu (withSource runs outside it), and a source read before the latest Invalidate
 	// is not kept; a cached read takes a fresh source instead (#39237).
 	epoch atomic.Uint64
@@ -263,23 +262,20 @@ func streamOriginTotals(now time.Time, todos TodoSource) (originWork, time.Time)
 	var byOrigin originWork
 	var validUntil time.Time
 	todos(func(supervisor, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, heldUntil time.Time) {
+		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, hasWork, held bool, heldUntil time.Time) {
 		// A worker report still needs review. A failed launch stores done_at but
 		// stays with the supervisor for remedy or cancellation (Todo.closedForGood).
-		if supervisor != "" && (doneAt == nil || startError != "") && cancelledAt == nil && doneBy != "cancelled" &&
-			supervision != "cancelled" && supervision != "accepted" {
-			if byOrigin == nil {
-				byOrigin = originWork{}
-			}
-			w := byOrigin[supervisor]
-			if startError != "" || phase == assistantwire.TaskPhaseWaiting || supervision == "parked" || supervision == "needs_user" || supervision == "user_check" {
-				if w.supervised == "" {
-					w.supervised = proto.WorkBlocked
+		if supervisor != "" {
+			if next := supervisedPhase(doneAt, startError, waitState, doneBy, cancelledAt, phase, supervision, hasWork); next != "" {
+				if byOrigin == nil {
+					byOrigin = originWork{}
 				}
-			} else {
-				w.supervised = proto.WorkWorking
+				w := byOrigin[supervisor]
+				if next == proto.WorkWorking || w.supervised == "" {
+					w.supervised = next
+				}
+				byOrigin[supervisor] = w
 			}
-			byOrigin[supervisor] = w
 		}
 		if origin == "" {
 			return
@@ -311,6 +307,39 @@ func streamOriginTotals(now time.Time, todos TodoSource) (originWork, time.Time)
 	return byOrigin, validUntil
 }
 
+// supervisedPhase classifies one supervised todo's contribution to its supervisor's background projection and
+// channel work_pending state. Unstarted to-dos with no runtime phase, supervision state, launch failure or other
+// work evidence, owner-held states (needs_user, user_check, and waiting on the user), and confirmed timed-out stops
+// do not keep the supervisor looking busy or waiting in the background.
+func supervisedPhase(doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, hasWork bool) proto.WorkPhase {
+	if (doneAt != nil && startError == "") || cancelledAt != nil || doneBy == "cancelled" ||
+		supervision == "cancelled" || supervision == "accepted" {
+		return ""
+	}
+	if startError != "" {
+		return proto.WorkBlocked
+	}
+	switch supervision {
+	case "pending_review":
+		return proto.WorkWorking
+	case "needs_user", "user_check", "timed_out":
+		return ""
+	case "parked":
+		return proto.WorkBlocked
+	}
+	if phase == assistantwire.TaskPhaseWaiting {
+		if waitState != nil && waitState.WaitingOn == assistantwire.WaitUser {
+			return ""
+		}
+		return proto.WorkBlocked
+	}
+	if phase == "" && supervision == "" && !hasWork {
+		return ""
+	}
+	return proto.WorkWorking
+}
+
 // noBucket reports a unit the summary leaves out.
 func noBucket() (convwork.Bucket, bool) {
 	var b convwork.Bucket
@@ -319,6 +348,7 @@ func noBucket() (convwork.Bucket, bool) {
 
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
+// Open to-dos remain in their origin's work tally even before dispatch. Supervision liveness is decided separately.
 func todoBucket(doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
 	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, now time.Time) (convwork.Bucket, bool) {
 	if cancelledAt != nil || doneBy == "cancelled" || supervision == "cancelled" {
@@ -336,7 +366,7 @@ func todoBucket(doneAt *time.Time, startError string, waitState *assistantwire.T
 	if startError != "" {
 		return convwork.BucketFailed(), true
 	}
-	if held {
+	if held && supervision != "pending_review" {
 		// A briefing-held decision is not an owner wait in conversation work; live work keeps running.
 		if phase == assistantwire.TaskPhaseWorking {
 			return convwork.BucketRunning(), true
@@ -344,6 +374,8 @@ func todoBucket(doneAt *time.Time, startError string, waitState *assistantwire.T
 		return noBucket()
 	}
 	switch supervision {
+	case "pending_review":
+		return convwork.BucketRunning(), true
 	case "needs_user", "user_check":
 		return convwork.BucketNeedsYou(), true
 	case "parked":

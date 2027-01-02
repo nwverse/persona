@@ -7,19 +7,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func concernTodo(t *testing.T, s *Service, title, origin string) Todo {
+func concernTodo(t *testing.T, s *Service, title, origin string) todobook.Todo {
 	t.Helper()
 	td := createRequestAndPiece(t, s, origin, title, "", "", nil)
-	s.todos.mu.Lock()
-	cur := s.todos.todos[td.ID]
+	cur, _ := s.book().Resident(td.ID)
 	cur.Kind = db.KindConcern
-	out := copyTodoLocked(cur)
-	s.todos.mu.Unlock()
+	out := copyTodoLocked(&cur)
+	seedTodoMap(s, map[string]*todobook.Todo{td.ID: &cur})
 	return out
 }
 
@@ -49,7 +50,7 @@ func TestConcernParentCloseoutWakesMainAndNeedsConcernReport(t *testing.T) {
 	if got := sendsToConversation(f, "lead1"); len(got) != 0 {
 		t.Fatalf("concern closeout routed to a leader: %q", got)
 	}
-	for _, want := range []string{"signal=" + sigParentCloseout, "concern_report"} {
+	for _, want := range []string{"signal=" + supervisequeue.SigParentCloseout, "concern_report"} {
 		if !strings.Contains(toMain[0], want) {
 			t.Errorf("concern closeout missing %q:\n%s", want, toMain[0])
 		}
@@ -61,9 +62,7 @@ func TestConcernParentCloseoutWakesMainAndNeedsConcernReport(t *testing.T) {
 
 	// The reopen generation is a new idempotence key; the same completed child set can wake again.
 	reopened := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[parent.ID].ReopenedAt = &reopened
-	s.todos.mu.Unlock()
+	bookEditFull(s, parent.ID, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 	s.resetParentCloseoutWake(ctx, parent.ID)
 	s.maybeEmitParentCloseout(ctx, todoNow(s, parent.ID))
 	if _, ok := pendingParentCloseout(s, parent.ID); !ok {
@@ -93,7 +92,7 @@ func TestConcernDirectDeliveryPRMergeWakesMain(t *testing.T) {
 			forge.byNumber[77] = stages.TodoPRStatus{State: "merged", HeadOID: "h"}
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 			if _, ok := pendingPRMerged(s, concern.ID, pr); !ok {
-				t.Fatalf("merged concern PR did not queue sigPRMerged: %v", pendingKinds(s, concern.ID))
+				t.Fatalf("merged concern PR did not queue supervisequeue.SigPRMerged: %v", pendingKinds(s, concern.ID))
 			}
 			if got := todoNow(s, concern.ID); got.DoneAt != nil {
 				t.Fatal("concern was auto-closed by its merged PR")
@@ -109,9 +108,7 @@ func TestConcernDirectDeliveryPRMergeWakesMain(t *testing.T) {
 				t.Fatal("the same concern PR merge was queued twice")
 			}
 			reopened := now.Add(2 * deployRecheck).UTC()
-			s.todos.mu.Lock()
-			s.todos.todos[concern.ID].ReopenedAt = &reopened
-			s.todos.mu.Unlock()
+			bookEditFull(s, concern.ID, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 			s.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
 			if _, ok := pendingPRMerged(s, concern.ID, pr); !ok {
 				b := &s.supervise
@@ -163,14 +160,14 @@ func TestConcernPRMergedDigestPreservesConcernCopyWithSupervision(t *testing.T) 
 		Links: []repository.TaskLink{{Kind: "pull_request", CanonicalURL: pr, Role: repository.LinkRoleDelivery}},
 	}}})
 	// Attach Supervision (including a park reason and DoneWhen) to ensure prMergedDigestEntry never overwrites concern copy.
-	s.todos.mu.Lock()
-	s.todos.todos[concern.ID].Supervision = &Supervision{
-		Supervisor: "conv1",
-		DoneWhen:   []string{"Verify live"},
-		State:      reviewParked,
-		Reviews:    []TaskReview{{Verdict: "park", Reason: "waiting for release window", At: now}},
-	}
-	s.todos.mu.Unlock()
+	bookEditFull(s, concern.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{
+			Supervisor: "conv1",
+			DoneWhen:   []string{"Verify live"},
+			State:      todobook.ReviewParked,
+			Reviews:    []todobook.TaskReview{{Verdict: "park", Reason: "waiting for release window", At: now}},
+		}
+	})
 
 	s.followLinkedDeliveryPRs(ctx, now)
 	if err := s.applyPRStatus(ctx, todoNow(s, concern.ID), stages.TodoPRStatus{URL: pr, State: "merged", HeadOID: "h81", CheckedAt: now}); err != nil {
@@ -178,7 +175,7 @@ func TestConcernPRMergedDigestPreservesConcernCopyWithSupervision(t *testing.T) 
 	}
 	g, ok := pendingPRMerged(s, concern.ID, pr)
 	if !ok {
-		t.Fatal("merged PR on supervised concern did not queue sigPRMerged")
+		t.Fatal("merged PR on supervised concern did not queue supervisequeue.SigPRMerged")
 	}
 	entry, ok, retry := s.prMergedDigestEntry(ctx, g, "https://hub.example")
 	if !ok || retry {
@@ -217,7 +214,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		sendPendingPRConflicts(t, s)
-		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigParentCloseout) {
+		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigParentCloseout) {
 			t.Fatalf("expected 1 parent_closeout wake, got %q", got)
 		}
 
@@ -226,7 +223,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		sendPendingPRConflicts(t, s)
 		got := sendsToConversation(f, "conv1")
-		if len(got) != 2 || !strings.Contains(got[1], "signal="+sigPRMerged) || !strings.Contains(got[1], "concern_report") {
+		if len(got) != 2 || !strings.Contains(got[1], "signal="+supervisequeue.SigPRMerged) || !strings.Contains(got[1], "concern_report") {
 			t.Fatalf("expected second pr_merged wake after later PR merge, got %q", got)
 		}
 		if cur := todoNow(s, concern.ID); cur.DoneAt != nil {
@@ -254,7 +251,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 		forge.byNumber[83] = stages.TodoPRStatus{State: "merged", HeadOID: "h83"}
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		sendPendingPRConflicts(t, s)
-		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigPRMerged) {
+		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigPRMerged) {
 			t.Fatalf("expected 1 pr_merged wake, got %q", got)
 		}
 
@@ -265,7 +262,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 		}
 		sendPendingPRConflicts(t, s)
 		got := sendsToConversation(f, "conv1")
-		if len(got) != 2 || !strings.Contains(got[1], "signal="+sigParentCloseout) || !strings.Contains(got[1], "concern_report") {
+		if len(got) != 2 || !strings.Contains(got[1], "signal="+supervisequeue.SigParentCloseout) || !strings.Contains(got[1], "concern_report") {
 			t.Fatalf("expected second parent_closeout wake after follow-up child completed, got %q", got)
 		}
 		if cur := todoNow(s, concern.ID); cur.DoneAt != nil {
@@ -304,7 +301,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		sendPendingPRConflicts(t, s)
-		if got := sendsToConversation(f, "conv1"); len(got) != 0 || s.queuedFor("conv1") != 1 {
+		if got := sendsToConversation(f, "conv1"); len(got) != 0 || s.relays.QueueCount("conv1") != 1 {
 			t.Fatalf("busy conversation should have one queued wake and no sends, got %q", got)
 		}
 		if recorded, err := s.prMergeWakeRecorded(ctx, concern.ID, pr); err != nil || recorded {
@@ -317,7 +314,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 			recorded, _ := s.prMergeWakeRecorded(ctx, concern.ID, pr)
 			return recorded
 		})
-		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigParentCloseout) ||
+		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigParentCloseout) ||
 			!strings.Contains(got[0], child.ID) || !strings.Contains(got[0], childPR) || !strings.Contains(got[0], pr) {
 			t.Fatalf("expected one parent_closeout wake with child evidence %s and direct PR %s, got %q", childPR, pr, got)
 		}
@@ -380,9 +377,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 		concern := concernTodo(t, s, "Already-done child covered by PR wake", "conv1")
 		child := createRequestAndPiece(t, s, "conv1", "Completed prep", "", concern.ID, nil)
 		doneAt := now.UTC()
-		s.todos.mu.Lock()
-		s.todos.todos[child.ID].DoneAt = &doneAt
-		s.todos.mu.Unlock()
+		bookEditFull(s, child.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 		const pr = "https://github.com/example/app/pull/85"
 		st.setRepo(concern.ID, repository.TaskSet{TodoID: concern.ID, Repositories: []repository.TaskRepository{{
 			Links: []repository.TaskLink{{Kind: "pull_request", CanonicalURL: pr, Role: repository.LinkRoleDelivery}},
@@ -390,7 +385,7 @@ func TestConcernSequentialWakesAndSameStateDedup(t *testing.T) {
 		s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{85: {State: "merged", HeadOID: "h85"}}}
 		s.sweepPRStatuses(ctx, now)
 		sendPendingPRConflicts(t, s)
-		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigPRMerged) ||
+		if got := sendsToConversation(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigPRMerged) ||
 			!strings.Contains(got[0], pr) || !strings.Contains(got[0], child.ID) {
 			t.Fatalf("expected one pr_merged wake with child %s and direct PR %s, got %q", child.ID, pr, got)
 		}

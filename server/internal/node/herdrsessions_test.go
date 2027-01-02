@@ -7,10 +7,16 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -21,9 +27,8 @@ func testHerdrNode(dir string) *Node {
 		home:   dir,
 		logger: log.New(io.Discard, "", 0),
 		panes:  panes.SeededForTest(nil, map[string]host.Agent{}, nil),
-		hooks:  newHookTurns(),
-		cdirs:  newClaudeDirs(),
-		state:  newState(),
+		flow:   hooks.NewState(hooks.NewTurns(canBypassHook)),
+		state:  newRecords(),
 	}
 }
 
@@ -47,8 +52,28 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 	if !n.herdrSessionIDBlocked(sid) {
 		t.Fatal("live session in @agent pane should be remembered as blocked")
 	}
-	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.sessionBlocked(sid, "/work/repo") {
-		t.Fatal("listBlocked/restBlocked/sessionBlocked should block remembered session ID")
+	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.Blocked(sid, "/work/repo") {
+		t.Fatal("listBlocked/restBlocked/Blocked should block remembered session ID")
+	}
+
+	// Every list names the session again: that writes nothing and keeps the offline list. A new one does both.
+	path := filepath.Join(dir, termherdr.BlockedSessionsFile)
+	noted := func(id string) (saved, forgot bool) {
+		_ = os.Remove(path)
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Now())
+		sessionlist.CachedScan().Unlock()
+		n.noteHerdrSessionID(id, "agent")
+		_, err := os.Stat(path)
+		sessionlist.CachedScan().Lock()
+		defer sessionlist.CachedScan().Unlock()
+		return err == nil, sessionlist.CachedScan().Stamp().IsZero()
+	}
+	if saved, forgot := noted(sid); saved || forgot {
+		t.Fatalf("a session noted again: saved %v, dropped the offline list %v", saved, forgot)
+	}
+	if saved, forgot := noted("0e000000-0000-4000-8000-0000000000dd"); !saved || !forgot {
+		t.Fatalf("a new session: saved %v, dropped the offline list %v", saved, forgot)
 	}
 
 	// Null or omitted herdr_sessions_blocked leaves the persisted list alone.
@@ -63,7 +88,7 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 
 	// Reload on a fresh node preserves both blocked session names and remembered session IDs.
 	again := testHerdrNode(dir)
-	again.loadBlockedHerdrSessions()
+	again.namedSessions.At(again.dir, again.logger).Load()
 	if !again.herdrSessionBlocked("agent") || !again.herdrSessionIDBlocked(sid) {
 		t.Fatal("reloaded node lost blocked herdr sessions or session IDs")
 	}
@@ -84,13 +109,13 @@ func TestBlockedHerdrSessionSkipsHooksAndOutsideClaudes(t *testing.T) {
 
 	// Hook from @agent:w1:p1 returns nil (passthrough) and remembers the session ID.
 	sid := "0e000000-0000-4000-8000-0000000000dd"
-	in, _ := json.Marshal(hookInput{
+	in, _ := json.Marshal(hookwire.Input{
 		HookEventName: "PermissionRequest",
 		SessionID:     wireids.SessionID(sid),
 		Cwd:           "/work/repo",
 		ToolName:      "Bash",
 	})
-	out, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "@agent:w1:p1", Input: in})
+	out, err := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "@agent:w1:p1", Input: in}, nil, nil)
 	if err != nil || out != nil {
 		t.Fatalf("blocked hook = %v, %v, want nil, nil", out, err)
 	}

@@ -90,6 +90,7 @@ import * as store from "../lib/store";
 import { AllChatsPopover } from "./shell/navigation/AllChatsPopover";
 import { AssistantSwitcherMenu } from "./AssistantSwitcherMenu";
 import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
+import { SidebarDerived } from "./shell/navigation/SidebarDerived";
 import { SidebarRowDisplayMenu } from "./SidebarDisplayMenus";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
@@ -371,6 +372,7 @@ describe("sidebar placement pure projections", () => {
       showArchives: true,
       showMarkAllSeen: true,
       showSnoozed: false,
+      showHiddenSessions: false,
       showHistory: false,
       showTerminal: true,
     });
@@ -431,6 +433,7 @@ describe("sidebar placement pure projections", () => {
       showArchives: true,
       showMarkAllSeen: true,
       showSnoozed: false,
+      showHiddenSessions: false,
       showHistory: false,
       showTerminal: false,
     });
@@ -994,7 +997,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     // With a subtask badge the inline marks still precede it in the right trailing column.
     const withSubtask = drawRow({ ...chats[2]!, session_id: "dir-subtask", title: "Direction Subtask Chat" }, {
-      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, activeCount: 2, userCheck: 0, items: [] },
+      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, queued: 0, activeCount: 2, userCheck: 0, deferred: 0, deferredItems: [], items: [] },
     });
     const subtaskBadge = withSubtask.querySelector("[data-subtask-badge]");
     const subtaskDirBadge = withSubtask.querySelector("[data-direction-indicator]");
@@ -1127,6 +1130,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.conversation-topics-bar")).toBe("true");
     expect(localStorage.getItem("persona.sidebar-usage")).toBe("0");
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
   });
 
   it("reorders, hides, and pins header controls while keeping AssistantSwitcher host-protected", () => {
@@ -1163,6 +1167,47 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     const fsBtn = host.querySelector<HTMLButtonElement>("[data-sidebar-fullscreen-btn]")!;
     act(() => fsBtn.click());
     expect(enterFullscreen).toHaveBeenCalledOnce();
+  });
+
+  it("wraps the header tool group for icon-label variants while leaving the icon-only default unwrapped", () => {
+    const labeledSnapshot = () =>
+      makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          order: [
+            uIPlacementID(NAV_SEARCH_CHATS),
+            uIPlacementID(NAV_OPEN_SPLIT),
+            uIPlacementID(NAV_THEME),
+            uIPlacementID(NAV_FULLSCREEN),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_THEME), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+          ],
+        },
+      ]);
+    const toolGroup = () =>
+      host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_SEARCH_CHATS}"]`)?.parentElement ?? null;
+
+    for (const Header of [Sidebar, SidebarDerived]) {
+      placementsState.value = makeSnapshot();
+      act(() => {
+        root.render(<Header route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      expect(toolGroup(), "icon-only tool group").not.toBeNull();
+      expect(toolGroup()!.className).not.toContain("flex-wrap");
+
+      placementsState.value = labeledSnapshot();
+      act(() => {
+        root.render(<Header route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      const group = toolGroup();
+      expect(group, "icon-label tool group").not.toBeNull();
+      expect(group!.className).toContain("flex-wrap");
+    }
   });
 
   it("honors sidebar-conversations action visibility, order, and Recent list Limit (5 default -> 3 -> 0 unlimited)", () => {
@@ -1527,6 +1572,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
   it("wires Phase 8-1 conversation sections, direction to-dos/details, row todo tag, and synced row metadata with SidebarRowDisplayMenu compatibility", async () => {
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     resetSidebarRowDisplay();
     placementsState.assistant = {
       machine_id: "m1",

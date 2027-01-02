@@ -66,9 +66,8 @@ func MergeBusyItems(base, extra []BusyItem) []BusyItem {
 
 // ProjectIdleRefusal projects the exact verifyIdleRoster refusal into gate-only
 // busy rows. shown is the ordinary restart projection and sessionRows are the
-// switch-blocking conversations found on the refusing device. The ordinary
-// updateBusy list deliberately omits session-hosted work that a restart would
-// not interrupt; the planned switch's native idle check still waits for it.
+// conversations found on the refusing device. A migration can require
+// additional proof for work that an ordinary Hub restart would leave running.
 func ProjectIdleRefusal(err error, shown, sessionRows []BusyItem, deviceName string, lang i18n.Lang) []BusyItem {
 	device, reason, ok := IdleRefusalParts(err)
 	if !ok {

@@ -50,6 +50,21 @@ type Translation struct {
 	NotificationCategories map[string]string `json:"notification_categories,omitempty"`
 	// Shortcuts: the titles and descriptions of its shortcuts contributions, by shortcut id.
 	Shortcuts map[string]*shortcutText `json:"shortcuts,omitempty"`
+	// CloudHosts: the names of its cloud_hosts providers and their custom actions' words, by contribution id.
+	CloudHosts map[string]*cloudHostText `json:"cloud_hosts,omitempty"`
+}
+
+// cloudHostText is a cloud_hosts contribution's text in one language (Translation.CloudHosts).
+type cloudHostText struct {
+	Name          string                      `json:"name,omitempty"`
+	CustomActions map[string]*cloudActionText `json:"custom_actions,omitempty"`
+}
+
+// cloudActionText is a custom action's title and the sentence its confirmation asks. It translates the sentence, never
+// adds one.
+type cloudActionText struct {
+	Title   string `json:"title,omitempty"`
+	Confirm string `json:"confirm,omitempty"`
 }
 
 // shortcutText is a shortcut contribution's title and description in one language (Translation.Shortcuts).
@@ -139,6 +154,11 @@ func ParseTranslation(raw []byte) (*Translation, error) {
 			}
 		}
 	}
+	for _, id := range sortedKeys(t.CloudHosts) {
+		if err := t.CloudHosts[id].check("cloud_hosts." + id); err != nil {
+			return nil, err
+		}
+	}
 	for _, name := range sortedKeys(t.MCPTools) {
 		if tt := t.MCPTools[name]; tt != nil {
 			if err := checkText("mcp_tools."+name+".description", tt.Description); err != nil {
@@ -154,6 +174,29 @@ func ParseTranslation(raw []byte) (*Translation, error) {
 		}
 	}
 	return &t, nil
+}
+
+// check holds the texts to the lengths the manifest's own have.
+func (c *cloudHostText) check(path string) error {
+	if c == nil {
+		return nil
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(c.Name)) > 40 {
+		return fmt.Errorf("%s.name: at most 40 characters", path)
+	}
+	for _, id := range sortedKeys(c.CustomActions) {
+		a := c.CustomActions[id]
+		if a == nil {
+			continue
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(a.Title)) > 40 {
+			return fmt.Errorf("%s.custom_actions.%s.title: at most 40 characters", path, id)
+		}
+		if err := checkText(path+".custom_actions."+id+".confirm", a.Confirm); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *FieldText) check(path string) error {
@@ -343,6 +386,35 @@ func (ts Translations) Shortcut(l i18n.Lang, s ShortcutItem) ShortcutItem {
 	}
 	s.Title, s.Description = firstText(s.Title, titles...), firstText(s.Description, descriptions...)
 	return s
+}
+
+// CloudHost is a cloud_hosts contribution with its name and its custom actions' words in l, from l10n/<lang>.json
+// cloud_hosts.<id>. An action without a confirmation sentence does not get one.
+func (ts Translations) CloudHost(l i18n.Lang, it CloudHostItem) CloudHostItem {
+	var names []string
+	actions := slices.Clone(it.CustomActions)
+	titles, confirms := make([][]string, len(actions)), make([][]string, len(actions))
+	for _, t := range ts.chain(l) {
+		c := t.CloudHosts[string(it.ID)]
+		if c == nil {
+			continue
+		}
+		names = append(names, c.Name)
+		for i, a := range actions {
+			if at := c.CustomActions[string(a.ID)]; at != nil {
+				titles[i], confirms[i] = append(titles[i], at.Title), append(confirms[i], at.Confirm)
+			}
+		}
+	}
+	it.Name = firstText(it.Name, names...)
+	for i := range actions {
+		actions[i].Title = firstText(actions[i].Title, titles[i]...)
+		if actions[i].Confirm != "" {
+			actions[i].Confirm = firstText(actions[i].Confirm, confirms[i]...)
+		}
+	}
+	it.CustomActions = actions
+	return it
 }
 
 // GroupTitle is the title of sidebar group id (own) in l.
