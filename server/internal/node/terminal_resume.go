@@ -331,7 +331,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	defer typed.Done()
 	n.BindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.panes.BindGrant(readonlyreport.NewPaneGrants(&n.reportGrants), reportToken, pane, id, 0)
+	reportsBound := n.panes.BindGrant(readonlyreport.NewPaneGrants(&n.reportGrants), reportToken, pane, id, 0)
 	if src, ok := n.codexPool.Source(id); ok && src.Home() != "" && n.codexPool != nil {
 		n.codexPool.BindPane(pane, src.Home())
 	}
@@ -355,7 +355,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 					}
 				}
 				n.state.ConfirmPaneRun(id, pane, n.boot.node)
-				keepReports = true
+				keepReports = reportsBound
 				return nil
 			}
 		}

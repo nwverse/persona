@@ -104,11 +104,12 @@ func (l ChannelCatalogList) Accept(v ChannelCatalogListVisitor) {
 type RuntimeCatalog struct {
 	runtime  RuntimeName
 	channels ChannelCatalogList
+	readonly Readonly
 }
 
 // RuntimeCatalogVisitor is told one runtime and its runnable channels.
 type RuntimeCatalogVisitor interface {
-	VisitRuntimeCatalog(runtime RuntimeName, channels ChannelCatalogList)
+	VisitRuntimeCatalog(runtime RuntimeName, channels ChannelCatalogList, readonly Readonly)
 }
 
 // Accept tells v the runtime and channels; the zero RuntimeCatalog is a defect.
@@ -116,7 +117,7 @@ func (r RuntimeCatalog) Accept(v RuntimeCatalogVisitor) {
 	if r.runtime == (RuntimeName{}) {
 		defect.Raise("launch.RuntimeCatalog.Accept", "the zero RuntimeCatalog")
 	}
-	v.VisitRuntimeCatalog(r.runtime, r.channels)
+	v.VisitRuntimeCatalog(r.runtime, r.channels, r.readonly)
 }
 
 // RuntimeCatalogList is an ordered collection of RuntimeCatalog entries. The zero RuntimeCatalogList is empty.
@@ -140,14 +141,20 @@ func (l RuntimeCatalogList) Accept(v RuntimeCatalogListVisitor) {
 // MachineCatalog is one online computer's runnable runtime x channel x model view.
 // The zero MachineCatalog is unset; only ProjectCatalog makes one.
 type MachineCatalog struct {
-	machine     agentref.MachineID
-	displayName opt.Option[LabelText]
-	runtimes    RuntimeCatalogList
+	machine             agentref.MachineID
+	displayName         opt.Option[LabelText]
+	runtimes            RuntimeCatalogList
+	readonlyUnsupported LauncherAliasList
+	notLoggedIn         ChannelNameList
+	unhealthy           UnhealthyPairList
 }
 
 // MachineCatalogVisitor is told one computer's identity and runnable runtimes.
 type MachineCatalogVisitor interface {
 	VisitMachineCatalog(machine agentref.MachineID, displayName opt.Option[LabelText], runtimes RuntimeCatalogList)
+	VisitCatalogReadonlyUnsupported(launcher LauncherAlias)
+	VisitCatalogNotLoggedIn(channel ChannelName)
+	VisitCatalogUnhealthy(runtime opt.Option[RuntimeName], channel ChannelName)
 }
 
 // Accept tells v the computer and its runtimes; the zero MachineCatalog is a defect.
@@ -157,6 +164,15 @@ func (m MachineCatalog) Accept(v MachineCatalogVisitor) {
 		defect.Raise("launch.MachineCatalog.Accept", "the zero MachineCatalog")
 	}
 	v.VisitMachineCatalog(m.machine, m.displayName, m.runtimes)
+	for _, alias := range m.readonlyUnsupported.launcherAliasList {
+		v.VisitCatalogReadonlyUnsupported(alias)
+	}
+	for _, ch := range m.notLoggedIn.channelNameList {
+		v.VisitCatalogNotLoggedIn(ch)
+	}
+	for _, pair := range m.unhealthy.unhealthyPairList {
+		v.VisitCatalogUnhealthy(pair.runtime, pair.channel)
+	}
 }
 
 // MachineCatalogList is an ordered collection of MachineCatalog entries. The zero MachineCatalogList is empty.
@@ -242,16 +258,24 @@ func ProjectCatalog(facts LaunchFacts, machineFilter opt.Option[agentref.Machine
 				})
 			}
 			if len(channels) > 0 {
+				readonly := rt.enforcesReadonly
+				if readonly == ReadonlyPromptOnly() && m.hasReadonlyEnforced(rt.name) {
+					readonly = ReadonlyEnforced()
+				}
 				runtimes = append(runtimes, RuntimeCatalog{
 					runtime:  rt.name,
 					channels: ChannelCatalogList{channelCatalogList: channels},
+					readonly: readonly,
 				})
 			}
 		}
 		projected = append(projected, MachineCatalog{
-			machine:     m.id,
-			displayName: m.displayName,
-			runtimes:    RuntimeCatalogList{runtimeCatalogList: runtimes},
+			machine:             m.id,
+			displayName:         m.displayName,
+			runtimes:            RuntimeCatalogList{runtimeCatalogList: runtimes},
+			readonlyUnsupported: m.readonlyUnsupported,
+			notLoggedIn:         m.notLoggedInChannels,
+			unhealthy:           m.unhealthyPairs,
 		})
 	}
 	return CatalogView{catalogView: MachineCatalogList{machineCatalogList: projected}}

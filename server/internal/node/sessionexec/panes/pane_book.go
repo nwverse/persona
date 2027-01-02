@@ -137,13 +137,14 @@ func (b *PaneBook) Bind(grants GrantStore, pane, session string) (previous strin
 
 // BindGrant gives token to session if pane is still bound to it. A start without a token has no grant to give.
 // grace is the startup liveness window a Herdr restore may grant (zero otherwise).
-func (b *PaneBook) BindGrant(grants GrantStore, token, pane, session string, grace time.Duration) {
+func (b *PaneBook) BindGrant(grants GrantStore, token, pane, session string, grace time.Duration) bool {
 	defer grants.Save()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r := b.view().rows[pane]; token != "" && session != "" && r.session == session {
-		grants.Bind(token, pane, session, r.wait != nil, grace)
+		return grants.Bind(token, pane, session, r.wait != nil, grace)
 	}
+	return false
 }
 
 // BindGrantOnReissue atomically serves a Herdr restore reissue: it binds the

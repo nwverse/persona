@@ -11,9 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -237,36 +235,7 @@ func TestDirUploadProtectsManagerState(t *testing.T) {
 	}
 }
 
-func TestReadonlyReportsToolSetAndScratchWritable(t *testing.T) {
-	// 1. Unified read-only reporting and task-context tools.
-	for _, tool := range []string{
-		"report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions",
-		"expand_event", "todo_decisions", "todo_repositories_get",
-	} {
-		if !assistantwire.IsReadonlyReportTool(tool) {
-			t.Errorf("IsReadonlyReportTool(%q) = false, want true", tool)
-		}
-	}
-	// Redline: mutating/secret tools must never be in the read-only report tool set.
-	for _, forbidden := range []string{
-		"persona_settings", "task_plan", "todo_delete", "todo_decision_add",
-		"secret_run", "message_send", "a2a_send", "a2a_cancel", "kb_update",
-	} {
-		if assistantwire.IsReadonlyReportTool(forbidden) {
-			t.Errorf("redline: IsReadonlyReportTool(%q) = true, want false", forbidden)
-		}
-	}
-
-	args := strings.Join(readonlyreport.Args("/example/personad"), " ")
-	for _, tool := range []string{
-		"report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions",
-		"expand_event", "todo_decisions", "todo_repositories_get",
-	} {
-		if !strings.Contains(args, `"`+tool+`"`) {
-			t.Errorf("readonlyReportArgs missing %q: %s", tool, args)
-		}
-	}
-
+func TestReadonlyReportsScratchWritable(t *testing.T) {
 	// The same node must accept the report helper in scratch over the upload RPC.
 	n, home := writeNode(t)
 	if err := os.MkdirAll(filepath.Join(home, ".persona", "scratch"), 0o700); err != nil {

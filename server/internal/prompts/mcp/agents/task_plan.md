@@ -1,4 +1,4 @@
-Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Explicit repo URL/path wins. Optional lookup only for repo work. review+todo_id:new read-only session{{if .CollaborationRoles}} Omit tier for default or choose a worker role; ordered fallbacks run on the chosen computer. model/effort/speed only by explicit request. Independent review/verify: stages[].parallel_roles=2-4 unique @roles; each checks the same commit read-only; merged rework returns to the writer.{{end}}
 
 wait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;
 No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{template "shared/mcp_language" .}}
@@ -81,7 +81,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           "tool_env": {"type": "object", "additionalProperties": {"type": "string"}},
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "ja"}}絶対パスか ~/ が必須（scratch/backend/container/Space を除く）{{else}}abs/~/ req unless scratch/backend/container/Space{{end}}"
+            "description": "Required abs/~/ (+workspace=none),excl scratch/backend/container/Space"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -151,7 +151,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "items": {
               "type": "string"
             },
-            "description": "string[] {{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}en{{else}}zh{{end}}{{end}}"
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}en{{else}}zh{{end}}{{end}}"
           },
           "goal": {"type": "string"},
           "out_of_bounds": {
@@ -184,6 +184,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           },
           "distinct_from": {
             "type": "array",
+            "description": "mutually exclusive:continues/todo_id",
             "items": {
               "type": "object",
               "required": ["todo_id", "reason"],

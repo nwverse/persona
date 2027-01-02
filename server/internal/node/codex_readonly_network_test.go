@@ -354,85 +354,106 @@ func TestNodeAnnouncesCodexReadOnlyNetworkCapability(t *testing.T) {
 }
 
 func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
-	t.Run("prepared shared-daemon start merges effort with readonly network profile and enables network on turn 1", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows read-only tools require a standalone Codex process")
+	for _, revoke := range []bool{false, true} {
+		name := "prepared readonly network profile and first turn"
+		if revoke {
+			name = "prepared revoked reporting grant"
 		}
-		n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
-		rf.Mu.Lock()
-		rf.Response = func(method string, p map[string]any) (any, bool) {
-			if method == "mcpServerStatus/list" {
-				return map[string]any{"data": []any{map[string]any{"name": "persona_reports", "runtimeStatus": "connected", "tools": map[string]any{"report_to_supervisor": map[string]any{}, "todo_decisions": map[string]any{}, "todo_repositories_get": map[string]any{}}}}}, true
+		t.Run(name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows read-only tools require a standalone Codex process")
 			}
-			if method != "thread/start" {
-				return nil, false
+			n, f, cwd, rf, endpoint := codexStartSettingsFixture(t)
+			rf.Mu.Lock()
+			rf.Response = func(method string, p map[string]any) (any, bool) {
+				if method == "mcpServerStatus/list" {
+					return map[string]any{"data": []any{map[string]any{"name": "persona_reports", "runtimeStatus": "connected", "tools": map[string]any{"report_to_supervisor": map[string]any{}, "todo_decisions": map[string]any{}, "todo_repositories_get": map[string]any{}}}}}, true
+				}
+				if method != "thread/start" {
+					return nil, false
+				}
+				cfg, _ := p["config"].(map[string]any)
+				if revoke {
+					env, _ := cfg["mcp_servers.persona_reports.env"].(map[string]any)
+					token, _ := env[nodeclient.ReadonlyReportTokenEnv].(string)
+					n.reportGrants.Make().Revoke(token)
+				}
+				mode, _ := cfg["sandbox_mode"].(string)
+				profile, _ := cfg["default_permissions"].(string)
+				if !codex.StartHasReadOnlyNetworkConfig(mode, profile) {
+					return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never"}, true
+				}
+				return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "readOnly", "networkAccess": true}, "approvalPolicy": "never"}, true
 			}
-			cfg, _ := p["config"].(map[string]any)
-			mode, _ := cfg["sandbox_mode"].(string)
-			profile, _ := cfg["default_permissions"].(string)
-			if !codex.StartHasReadOnlyNetworkConfig(mode, profile) {
-				return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never"}, true
+			rf.Mu.Unlock()
+			if revoke {
+				refuseFirstMessages(t, n, rf, cwd, remoteRaw)
 			}
-			return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "readOnly", "networkAccess": true}, "approvalPolicy": "never"}, true
-		}
-		rf.Mu.Unlock()
 
-		argv, err := n.reportLaunch().CodexArgs("codex", []string{"codex"}, proto.ModePlan)
-		if err != nil {
-			t.Fatal(err)
-		}
-		e := modelExecution{Model: "example", Effort: "low", CodexEffortFallback: proto.CodexFallbackNotify}
-		s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "Research three sources.", "w1", "", proto.ModePlan)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
-			t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
-		}
-		starts := rf.Sent("thread/start")
-		if len(starts) != 1 {
-			t.Fatalf("thread/start count = %d, want 1", len(starts))
-		}
-		if starts[0]["sandbox"] != nil || starts[0]["approvalPolicy"] != "never" {
-			t.Fatalf("thread/start sandbox/approval = (%v, %v), want (nil, never)", starts[0]["sandbox"], starts[0]["approvalPolicy"])
-		}
-		cfg, _ := starts[0]["config"].(map[string]any)
-		perms, _ := cfg["permissions"].(map[string]any)
-		prof, _ := perms[codex.ReadOnlyNetworkProfile].(map[string]any)
-		netCfg, _ := prof["network"].(map[string]any)
-		if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
-			cfg["default_permissions"] != codex.ReadOnlyNetworkProfile ||
-			prof["extends"] != ":read-only" || netCfg["enabled"] != true {
-			t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
-		}
-		turns := rf.Sent("turn/start")
-		if len(turns) != 1 {
-			t.Fatalf("turn 1 turn/start count = %d, want 1", len(turns))
-		}
-		sb, ok := turns[0]["sandboxPolicy"].(map[string]any)
-		if turns[0]["approvalPolicy"] != "never" || !ok || sb["type"] != "readOnly" || sb["networkAccess"] != true {
-			t.Fatalf("turn 1 sandboxPolicy = %v", turns[0])
-		}
-		if _, hasRoots := sb["writableRoots"]; hasRoots {
-			t.Fatalf("turn 1 leaked writableRoots: %v", sb)
-		}
-		if st, _ := recordtest.Get(n.state, s.SessionID); st.AppMode != proto.ModePlan {
-			t.Fatalf("persisted AppMode = %q, want %q", st.AppMode, proto.ModePlan)
-		}
-		env, _ := cfg["mcp_servers.persona_reports.env"].(map[string]any)
-		tok, _ := env[nodeclient.ReadonlyReportTokenEnv].(string)
-		if len(tok) != 64 || cfg["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] != "" || slices.Contains(ran, tok) {
-			t.Fatalf("prepared reporting isolation: cfg=%v token=%d ran=%q", cfg, len(tok), ran)
-		}
-		for _, name := range assistantwire.ReadonlyReportToolNames {
-			if cfg["mcp_servers.persona_reports.tools."+name+".approval_mode"] != "approve" || cfg["mcp_servers.persona_reports.default_tools_approval_mode"] != nil {
-				t.Fatalf("prepared reporting approval_mode for %s: %v", name, cfg)
+			argv, err := n.reportLaunch().CodexArgs("codex", []string{"codex"}, proto.ModePlan)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if g, ok := n.reportGrants.Make().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
-			t.Fatalf("prepared thread grant = %+v ok=%v", g, ok)
-		}
-	})
+			e := modelExecution{Model: "example", Effort: "low", CodexEffortFallback: proto.CodexFallbackNotify}
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "Research three sources.", "w1", "", proto.ModePlan)
+			if revoke {
+				var coded *rpc.Error
+				if !errors.As(err, &coded) || coded.Code != readonlyreport.ChannelCode || len(rf.Sent("turn/start")) != 0 || n.reportGrants.Make().Len() != 0 || len(f.trace("tab.close")) != 1 {
+					t.Fatalf("revoked grant delivered a turn or leaked its grant/tab: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+				t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
+			}
+			starts := rf.Sent("thread/start")
+			if len(starts) != 1 {
+				t.Fatalf("thread/start count = %d, want 1", len(starts))
+			}
+			if starts[0]["sandbox"] != nil || starts[0]["approvalPolicy"] != "never" {
+				t.Fatalf("thread/start sandbox/approval = (%v, %v), want (nil, never)", starts[0]["sandbox"], starts[0]["approvalPolicy"])
+			}
+			cfg, _ := starts[0]["config"].(map[string]any)
+			perms, _ := cfg["permissions"].(map[string]any)
+			prof, _ := perms[codex.ReadOnlyNetworkProfile].(map[string]any)
+			netCfg, _ := prof["network"].(map[string]any)
+			if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
+				cfg["default_permissions"] != codex.ReadOnlyNetworkProfile ||
+				prof["extends"] != ":read-only" || netCfg["enabled"] != true {
+				t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
+			}
+			turns := rf.Sent("turn/start")
+			if len(turns) != 1 {
+				t.Fatalf("turn 1 turn/start count = %d, want 1", len(turns))
+			}
+			sb, ok := turns[0]["sandboxPolicy"].(map[string]any)
+			if turns[0]["approvalPolicy"] != "never" || !ok || sb["type"] != "readOnly" || sb["networkAccess"] != true {
+				t.Fatalf("turn 1 sandboxPolicy = %v", turns[0])
+			}
+			if _, hasRoots := sb["writableRoots"]; hasRoots {
+				t.Fatalf("turn 1 leaked writableRoots: %v", sb)
+			}
+			if st, _ := recordtest.Get(n.state, s.SessionID); st.AppMode != proto.ModePlan {
+				t.Fatalf("persisted AppMode = %q, want %q", st.AppMode, proto.ModePlan)
+			}
+			env, _ := cfg["mcp_servers.persona_reports.env"].(map[string]any)
+			tok, _ := env[nodeclient.ReadonlyReportTokenEnv].(string)
+			if len(tok) != 64 || cfg["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] != "" || slices.Contains(ran, tok) {
+				t.Fatalf("prepared reporting isolation: cfg=%v token=%d ran=%q", cfg, len(tok), ran)
+			}
+			for _, name := range assistantwire.ReadonlyReportToolNames {
+				if cfg["mcp_servers.persona_reports.tools."+name+".approval_mode"] != "approve" || cfg["mcp_servers.persona_reports.default_tools_approval_mode"] != nil {
+					t.Fatalf("prepared reporting approval_mode for %s: %v", name, cfg)
+				}
+			}
+			if g, ok := n.reportGrants.Make().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
+				t.Fatalf("prepared thread grant = %+v ok=%v", g, ok)
+			}
+		})
+	}
 	t.Run("prepared reporting rejection revokes", func(t *testing.T) {
 		n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
 		if _, err := n.codexPool.PrepareEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex", "--remote", endpoint}, cwd, modelswitch.Execution{Model: "example"}, readonlyreport.NewChannel("synthetic-token"), n, codexPaneEnv(n.defaultHost().(host.Launcher))); err == nil || err.Error() != "Codex read-only reporting channel cannot be attached to an explicit --remote app-server" {

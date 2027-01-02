@@ -656,6 +656,20 @@ type runtimeListVisitor struct {
 	items []assistantwire.LaunchCatalogRuntime
 }
 
+func (v *machineCatalogVisitor) VisitCatalogReadonlyUnsupported(launcher launch.LauncherAlias) {
+	v.out.ReadonlyUnsupported = append(v.out.ReadonlyUnsupported, launcher.Wire())
+}
+
+func (v *machineCatalogVisitor) VisitCatalogNotLoggedIn(channel launch.ChannelName) {
+	v.out.NotLoggedIn = append(v.out.NotLoggedIn, channel.Wire())
+}
+
+func (v *machineCatalogVisitor) VisitCatalogUnhealthy(runtime opt.Option[launch.RuntimeName], channel launch.ChannelName) {
+	flag := assistantwire.LaunchMachineFlagInput{Machine: string(v.out.Machine), Channel: channel.Wire()}
+	runtime.Match(func(r launch.RuntimeName) { flag.Runtime = r.Wire() }, func() {})
+	v.out.Unhealthy = append(v.out.Unhealthy, flag)
+}
+
 func (v *runtimeListVisitor) VisitRuntimeCatalogItem(rt launch.RuntimeCatalog) {
 	var one runtimeCatalogVisitor
 	rt.Accept(&one)
@@ -666,12 +680,20 @@ type runtimeCatalogVisitor struct {
 	out assistantwire.LaunchCatalogRuntime
 }
 
-func (v *runtimeCatalogVisitor) VisitRuntimeCatalog(runtime launch.RuntimeName, channels launch.ChannelCatalogList) {
+func (v *runtimeCatalogVisitor) VisitRuntimeCatalog(runtime launch.RuntimeName, channels launch.ChannelCatalogList, readonly launch.Readonly) {
 	var cv channelListVisitor
 	channels.Accept(&cv)
 	v.out = assistantwire.LaunchCatalogRuntime{
 		Runtime:  runtime.Wire(),
 		Channels: cv.items,
+	}
+	switch readonly {
+	case launch.ReadonlyEnforced():
+		v.out.Readonly = "enforced"
+	case launch.ReadonlyPromptOnly():
+		v.out.Readonly = "prompt_only"
+	case launch.ReadonlyUnsupported():
+		v.out.Readonly = "unsupported"
 	}
 }
 

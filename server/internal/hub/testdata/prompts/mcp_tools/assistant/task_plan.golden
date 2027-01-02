@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
+  "description": "Explicit repo URL/path wins. Optional lookup only for repo work. review+todo_id:new read-only session\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -186,7 +186,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs/~/ req unless scratch/backend/container/Space"
+              "description": "Required abs/~/ (+workspace=none),excl scratch/backend/container/Space"
             },
             "workspace": {
               "type": [
@@ -419,7 +419,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "string[] Checkable zh"
+              "description": "Checkable zh"
             },
             "goal": {
               "type": "string"
@@ -476,6 +476,7 @@
             },
             "distinct_from": {
               "type": "array",
+              "description": "mutually exclusive:continues/todo_id",
               "items": {
                 "type": "object",
                 "required": [

@@ -303,15 +303,19 @@ type ChannelCatalogSnapshot struct {
 
 // RuntimeCatalogSnapshot captures one projected runtime on a computer.
 type RuntimeCatalogSnapshot struct {
+	Readonly launch.Readonly
 	Runtime  string
 	Channels []ChannelCatalogSnapshot
 }
 
 // MachineCatalogSnapshot captures one projected online computer.
 type MachineCatalogSnapshot struct {
-	Machine     string
-	DisplayName string
-	Runtimes    []RuntimeCatalogSnapshot
+	ReadonlyUnsupported []string
+	NotLoggedIn         []string
+	Unhealthy           [][2]string
+	Machine             string
+	DisplayName         string
+	Runtimes            []RuntimeCatalogSnapshot
 }
 
 // ReadCatalog extracts a full slice of MachineCatalogSnapshot from view.
@@ -351,6 +355,18 @@ func (v *machineCatalogVisitor) VisitMachineCatalog(
 	v.out.Runtimes = rv.items
 }
 
+func (v *machineCatalogVisitor) VisitCatalogReadonlyUnsupported(launcher launch.LauncherAlias) {
+	v.out.ReadonlyUnsupported = append(v.out.ReadonlyUnsupported, launcher.Wire())
+}
+func (v *machineCatalogVisitor) VisitCatalogNotLoggedIn(channel launch.ChannelName) {
+	v.out.NotLoggedIn = append(v.out.NotLoggedIn, channel.Wire())
+}
+func (v *machineCatalogVisitor) VisitCatalogUnhealthy(runtime opt.Option[launch.RuntimeName], channel launch.ChannelName) {
+	var name string
+	runtime.Match(func(r launch.RuntimeName) { name = r.Wire() }, func() {})
+	v.out.Unhealthy = append(v.out.Unhealthy, [2]string{name, channel.Wire()})
+}
+
 type runtimeCatalogListVisitor struct{ items []RuntimeCatalogSnapshot }
 
 func (v *runtimeCatalogListVisitor) VisitRuntimeCatalogItem(rt launch.RuntimeCatalog) {
@@ -361,7 +377,8 @@ func (v *runtimeCatalogListVisitor) VisitRuntimeCatalogItem(rt launch.RuntimeCat
 
 type runtimeCatalogVisitor struct{ out RuntimeCatalogSnapshot }
 
-func (v *runtimeCatalogVisitor) VisitRuntimeCatalog(runtime launch.RuntimeName, channels launch.ChannelCatalogList) {
+func (v *runtimeCatalogVisitor) VisitRuntimeCatalog(runtime launch.RuntimeName, channels launch.ChannelCatalogList, readonly launch.Readonly) {
+	v.out.Readonly = readonly
 	v.out.Runtime = runtime.Wire()
 	cv := &channelCatalogListVisitor{}
 	channels.Accept(cv)

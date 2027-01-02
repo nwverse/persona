@@ -1,8 +1,9 @@
-Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope. user_check Pass. evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
+  "description": "checks:index or nonempty criterion;follow_up_todo_id/mode:accepted+nonempty deferred_scope",
   "required": ["todo_id", "verdict"],
   "properties": {
     "depth": {"type": "string", "enum": ["quick", "deep"]},
@@ -39,8 +40,7 @@ Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
     },
     "quality_defect": {
-      "type": "boolean",
-      "description": "goal/worker fault"
+      "type": "boolean"
     },
     "checks": {
       "type": "array",
@@ -184,7 +184,7 @@ Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope
     },
     {{if .CoveredByTask}}"covered_by_todo_id": {
       "type": "string",
-      "description": "Optional: the id of another open task that is already actively carrying the remaining work. Use with accepted (name the target in note) or parked. The source is recorded as covered by that task, no postponement card is sent, and you are woken for a look-back when the covering task closes or is cancelled. The target must exist, be open and differ from this task."
+      "description": "Open, active task carrying the remaining work; cannot be this task. accepted (name it in note) or parked; no postponement card. Wakes you when it closes or is cancelled."
     },{{end}}
     "reversible": {
       "type": "boolean"
@@ -270,7 +270,7 @@ Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope
           }
         }
       },
-      "description": "owner=card. wake_on=lark reply IDs. watch: read-only check alone (no url/pr_event), match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s>0<until,0=4h;stall_after_s 0=90m,-1=off"
+      "description": "owner=card;wake_on=lark reply IDs;watch: read-only check; no url/pr_event,match_regex=Go RE2,match={{template "shared/watch_match" .}}. max_wait_s>0<until,0=4h;stall_after_s 0=90m,-1=off"
     }
   }
 }

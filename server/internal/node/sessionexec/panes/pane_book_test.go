@@ -379,3 +379,19 @@ func TestPaneBookCommitScanRapidInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestBindGrantReturnsTheRegistryResult(t *testing.T) {
+	var b PaneBook
+	b.RestoreMissing(map[string]string{"p1": "worker"})
+	g := &paneGrantLog{book: &b, held: map[string]string{}}
+	for _, tc := range []struct {
+		token, session string
+		want           bool
+	}{
+		{"tok", "worker", true}, {"rejected", "worker", false}, {"tok", "old-worker", false}, {"", "worker", false},
+	} {
+		if got := b.BindGrant(g, tc.token, "p1", tc.session, 0); got != tc.want {
+			t.Errorf("binding %q for %q = %t, want %t", tc.token, tc.session, got, tc.want)
+		}
+	}
+}

@@ -238,10 +238,14 @@ func TestLateReissueDoesNotRevokeNewSessionGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	book.BindGrant(grants, newToken, testPane, testSess2, 0)
+	if !book.BindGrant(grants, newToken, testPane, testSess2, 0) {
+		t.Fatal("current worker grant did not bind")
+	}
 
 	// The old session's late restore arrives with the startup grace.
-	book.BindGrant(grants, lateToken, testPane, testSess1, ReissueGrace)
+	if book.BindGrant(grants, lateToken, testPane, testSess1, ReissueGrace) {
+		t.Fatal("late ticket claimed a successful binding")
+	}
 
 	newGrant, ok := reg.Grant(newToken)
 	if !ok || newGrant.Session() != testSess2 || newGrant.Pane() != testPane {

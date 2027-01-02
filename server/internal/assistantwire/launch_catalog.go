@@ -33,14 +33,18 @@ type LaunchCatalogChannel struct {
 type LaunchCatalogRuntime struct {
 	Runtime  string                 `json:"runtime"`
 	Channels []LaunchCatalogChannel `json:"channels,omitempty"`
+	Readonly string                 `json:"readonly,omitempty"` // enforced, prompt_only or unsupported
 }
 
 // LaunchCatalogMachine is one online computer's runnable runtime x channel x model view,
 // produced from the single launch.ProjectCatalog projection.
 type LaunchCatalogMachine struct {
-	Machine  wireids.MachineID      `json:"machine_id"`
-	Name     string                 `json:"name,omitempty"`
-	Runtimes []LaunchCatalogRuntime `json:"runtimes,omitempty"`
+	Machine             wireids.MachineID        `json:"machine_id"`
+	Name                string                   `json:"name,omitempty"`
+	Runtimes            []LaunchCatalogRuntime   `json:"runtimes,omitempty"`
+	ReadonlyUnsupported []string                 `json:"readonly_unsupported,omitempty"`
+	NotLoggedIn         []string                 `json:"not_logged_in,omitempty"`
+	Unhealthy           []LaunchMachineFlagInput `json:"unhealthy,omitempty"`
 }
 
 // LaunchFailureCode categorizes a structured launch resolution or model matching failure.

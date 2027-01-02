@@ -1,6 +1,7 @@
 package launchadapt_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -405,4 +406,49 @@ func TestNoModeAndWorkRuntimeEffortPoliciesInBuildLaunchFacts(t *testing.T) {
 			t.Fatalf("pi explicit effort = %+v, want dropped", got)
 		}
 	})
+}
+
+func TestCatalogPreservesExistingReadonlyAndHealthFacts(t *testing.T) {
+	for _, enforced := range []bool{false, true} {
+		var f launchadapt.Facts
+		names := []string{"claude", "codex", "agy", "pi"}
+		var channels []string
+		for _, name := range names {
+			channel := "native:" + name
+			channels = append(channels, channel)
+			f.AddRuntime(proto.RuntimeCapability{Runtime: name, Protocols: []proto.WireProtocol{proto.ProtocolAnthropicMessages}})
+			f.AddChannel(proto.ChannelSupply{Name: channel, Kind: proto.ChannelNative, Runtime: name, ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyFixed}})
+		}
+		f.AddMachine(proto.MachineReadiness{Machine: "alpha", Online: true, Known: true, Runtimes: names, Channels: channels})
+		f.AddMachine(proto.MachineReadiness{Machine: "offline", Online: false})
+		f.MarkNotLoggedIn("alpha", "native:codex")
+		f.MarkUnhealthyPair("alpha", "agy", "native:agy")
+		f.MarkReadonlyUnsupported("alpha", "legacy")
+		if enforced {
+			f.MarkReadonlyEnforced("alpha", "pi")
+		}
+		f.SetCaller(assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"})
+		facts := domaintest.Ok(t, f.Build())
+		got := launchadapt.WireCatalog(launchadapt.ProjectCatalog(facts, "alpha"))
+		if len(got) != 1 {
+			t.Fatalf("catalog = %+v", got)
+		}
+		m := got[0]
+		if !slices.Equal(m.NotLoggedIn, []string{"native:codex"}) || !slices.Equal(m.ReadonlyUnsupported, []string{"legacy"}) || len(m.Unhealthy) != 1 || m.Unhealthy[0].Machine != "alpha" || m.Unhealthy[0].Runtime != "agy" || m.Unhealthy[0].Channel != "native:agy" {
+			t.Fatalf("catalog lost existing facts: %+v", m)
+		}
+		if len(m.Runtimes) != 2 || m.Runtimes[0].Runtime != "claude" || m.Runtimes[0].Readonly != "enforced" || m.Runtimes[1].Runtime != "pi" {
+			t.Fatalf("unrunnable pair leaked into runnable catalog: %+v", m.Runtimes)
+		}
+		want := "prompt_only"
+		if enforced {
+			want = "enforced"
+		}
+		if m.Runtimes[1].Readonly != want {
+			t.Fatalf("pi readonly = %q, want %q", m.Runtimes[1].Readonly, want)
+		}
+		if got := launchadapt.WireCatalog(launchadapt.ProjectCatalog(facts, "offline")); len(got) != 0 {
+			t.Fatalf("offline facts leaked: %+v", got)
+		}
+	}
 }

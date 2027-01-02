@@ -334,12 +334,15 @@ func (n Starter) Launch(ctx context.Context, launch host.Launcher, cwd, launcher
 	n.Records.Bind(pane, id)
 	n.Binding.NameTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.State.StartCodex(id, n.Records.Alias, n.Records.Place(ctx, launch, pane, id), launcher, cwd, terminal, execution.Source, StartFacts(mode, execution, began, dedicatedInstructions))
-	n.Panes.BindGrant(n.PaneGrants, reportToken, pane, id, 0)
-	reportKeep = reportToken != "" && prepared == nil
+	reportBound := n.Panes.BindGrant(n.PaneGrants, reportToken, pane, id, 0)
+	reportKeep = reportBound && prepared == nil
 	_ = n.Rows.Refresh(ctx)
 	n.Pool.JoinPanes(ctx, n.Pool.ObserveExits(n.Identity.Tracker))
 	if prepared != nil {
 		keep = true
+		if reportToken != "" && !reportBound {
+			return nil, n.FirstFailed(ctx, key, FailedStart{Launch: launch, Created: created, Workspace: ws, Session: prepared.Public(), Thread: prepared}, prepared, n.Grants.ReportChannel(reportToken).Refuse("reporting grant could not bind to the worker session"))
+		}
 		// This route can still withhold the first message if the terminal is in
 		// the wrong directory. Creation itself already produced a native thread.
 		if b := localws.LaunchFrom(ctx); b != nil && host.ParsePane(pane).Kind == host.Orca {
@@ -362,13 +365,13 @@ func (n Starter) Launch(ctx context.Context, launch host.Launcher, cwd, launcher
 			}
 		}
 		// Commit the grant only after every prepared-start check and first send succeeds; failures revoke.
-		reportKeep = reportToken != ""
+		reportKeep = reportBound
 		if reportKeep {
 			n.Reports.MarkVerified(reportToken)
 		}
 	}
 	if readOnly && !execution.Visitor && n.ReportsSupported {
-		n.Grants.RecordChannel(ctx, reportKeep && (prepared != nil || n.Reports.Verified(reportToken)))
+		n.Grants.RecordChannel(ctx, reportKeep && n.Reports.Verified(reportToken))
 	}
 	a := n.StartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.Rows.SessionRow(id, a)

@@ -1549,7 +1549,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. review+todo_id:new read-only session\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1735,7 +1735,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/ req unless scratch/backend/container/Space"
+                "description": "Required abs/~/ (+workspace=none),excl scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -1968,7 +1968,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "string[] Checkable en"
+                "description": "Checkable en"
               },
               "goal": {
                 "type": "string"
@@ -2025,6 +2025,7 @@
               },
               "distinct_from": {
                 "type": "array",
+                "description": "mutually exclusive:continues/todo_id",
                 "items": {
                   "type": "object",
                   "required": [
@@ -2107,7 +2108,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. review+todo_id:new read-only session\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2293,7 +2294,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "絶対パスか ~/ が必須（scratch/backend/container/Space を除く）"
+                "description": "Required abs/~/ (+workspace=none),excl scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -2526,7 +2527,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "string[] 検証可能な完了条件（日本語）。"
+                "description": "検証可能な完了条件（日本語）。"
               },
               "goal": {
                 "type": "string"
@@ -2583,6 +2584,7 @@
               },
               "distinct_from": {
                 "type": "array",
+                "description": "mutually exclusive:continues/todo_id",
                 "items": {
                   "type": "object",
                   "required": [
@@ -2665,7 +2667,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. review+todo_id:new read-only session\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2851,7 +2853,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/ req unless scratch/backend/container/Space"
+                "description": "Required abs/~/ (+workspace=none),excl scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -3084,7 +3086,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "string[] Checkable zh"
+                "description": "Checkable zh"
               },
               "goal": {
                 "type": "string"
@@ -3141,6 +3143,7 @@
               },
               "distinct_from": {
                 "type": "array",
+                "description": "mutually exclusive:continues/todo_id",
                 "items": {
                   "type": "object",
                   "required": [
