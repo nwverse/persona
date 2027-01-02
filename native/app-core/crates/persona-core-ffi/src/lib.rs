@@ -834,7 +834,7 @@ pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, lengt
 
 // Share the rewind replay's pointer and panic boundary; keep every export host/debug only.
 macro_rules! export_replay {
-    ($entry:ident, $domain:ident, $limit:expr) => {
+    ($entry:ident, $($domain:ident)::+, $limit:expr) => {
         /// # Safety
         /// Non-null `input` must be readable and immutable for `length` bytes during the call.
         #[cfg(not(feature = "release-android"))]
@@ -843,7 +843,7 @@ macro_rules! export_replay {
             if input.is_null() || length > $limit {
                 return PersonaCoreBytes::empty();
             }
-            unsafe { replay_json(input, length, persona_core_domain::$domain::project_json) }
+            unsafe { replay_json(input, length, persona_core_domain::$($domain)::+::project_json) }
         }
     };
 }
@@ -869,6 +869,40 @@ export_replay!(
     chat_export,
     persona_core_domain::chat_export::MAX_BYTES
 );
+export_replay!(persona_core_project_approval_policy, approval_policy, REPLAY_LIMIT);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_link,
+    screen_link,
+    persona_core_domain::screen_link::MAX_BYTES
+);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_video,
+    screen_video,
+    persona_core_domain::screen_video::MAX_BYTES
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_ladder,
+    screen_tiers::ladder,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_signals,
+    screen_tiers::signals,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_policy,
+    screen_tiers::policy,
+    REPLAY_LIMIT
+);
+export_replay!(persona_core_project_todo_writes, todo_writes, REPLAY_LIMIT);
+export_replay!(persona_core_project_comments, comments, REPLAY_LIMIT);
+export_replay!(persona_core_project_map_tiles, map_tiles, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

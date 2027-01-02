@@ -87,6 +87,9 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t todobook.Todo, last 
 		delete(params, "permission_mode")
 		dispatchAllowAll(sctx, s, m, cmp.Or(resolved.LegacyLauncher, last.Launcher), params)
 	})
+	if err := s.holdToPlan(sctx, t, nil, resolved, fit, params); err != nil {
+		return proto.Session{}, err
+	}
 	c, err := s.startResolved(agentdelivery.ForSuccessor(sctx), resolved, params, launchCustodyMeta{
 		ParentKind: db.CustodyParentConversation, ParentSession: todobook.SupervisorOf(t), Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
 	})

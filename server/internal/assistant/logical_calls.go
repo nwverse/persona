@@ -42,7 +42,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -893,20 +892,18 @@ func (s *Service) segmentsEnabled(ctx context.Context) bool {
 // also for a Service a test builds as a literal.
 func (s *Service) larkAgentModel() *larkagentmodel.Component {
 	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
-		ConversationSwitchResolver: s.conversationSwitchResolver,
-		Convswitch:                 s.convswitch,
-		HistoryWake:                s.historyWake,
-		LarkAgentConversation:      s.larkAgentConversation,
-		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
-		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
-		LogicalEngine:              s.logicalEngine,
+		LarkAgentConversation: s.larkAgentConversation,
+		LarkxChannelOrigin:    s.larkAgentChannelOrigin,
+		LogicalEngine:         s.logicalEngine,
 		LogicalSendModel: func(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
 			return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
 		},
-		Models:             s.models,
-		SegmentsEnabled:    s.segmentsEnabled,
-		SessionEngineAgent: proto.SessionEngineAgent,
-	})
+	}, larkagentmodel.WithCollaborators(
+		s.convswitch,
+		s.models,
+		func() larkagentmodel.HistoryWaker { return s.durableHistory() },
+		func() larkagentmodel.LogicalObserver { return s.logicalHistory() },
+	))
 }
 
 // convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.
@@ -1086,14 +1083,8 @@ func (w historyWire) CachedFeed(conversation string, ids []proto.FeedID) []assis
 
 }
 
-func (w historyWire) Canonical(machine string) string { return w.canonical(machine) }
-
 func (w historyWire) ConversationAvailable(ctx context.Context, machine string, id string) error {
 	return w.conversationAvailable(ctx, machine, id)
-}
-
-func (w historyWire) Handoff(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
-	return logicalhistory.MarshalBoundedHandoff(summary, recent, partial)
 }
 
 func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
@@ -1102,17 +1093,6 @@ func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
 
 func (w historyWire) HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return w.historyCall(ctx, machine, method, raw)
-}
-
-func (w historyWire) HistoryRewound(machine, sid string) {
-
-	w.historyChanged(machine, sid)
-	w.historyWake()
-
-}
-
-func (w historyWire) Hub() ports.Hub {
-	return w.hub
 }
 
 func (w historyWire) IsMain(ctx context.Context, machine string, sid string) bool {
@@ -1126,23 +1106,9 @@ func (w historyWire) ListedSession(ctx context.Context, machine string, sid stri
 	return w.historySession(ctx, machine, sid)
 }
 
-func (w historyWire) LogicalChanged() {
-	w.logicalHistory().LogicalChanged()
-}
-
-func (w historyWire) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine string, session string) (*db.LogicalConversation, error) {
-	return w.physicalLogicalConversation(ctx, st, machine, session)
-}
-
 func (w historyWire) LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
 
 	return w.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
-
-}
-
-func (w historyWire) PhysicalDevices() ports.Devices {
-
-	return w.logicalHistory().PhysicalDevices()
 
 }
 
@@ -1171,12 +1137,6 @@ func (w historyWire) SupersedeQuotes(ctx context.Context, conversation string, t
 }
 
 func (w historyWire) Supervises(ctx context.Context, id string) bool { return w.supervises(ctx, id) }
-
-func (w historyWire) UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-
-	return w.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
-
-}
 
 func (w historyWire) DeviceLayer() ports.Devices {
 	return w.devs
@@ -1376,10 +1336,6 @@ var (
 	_ logicalhistory.ScheduleServices       = historyWire{}
 	_ logicalhistory.SwitchPlatformServices = historyWire{}
 )
-
-func (w historyWire) MissingTranscript(err error) bool {
-	return logicalhistory.IsMissingTranscriptErr(err)
-}
 
 func (w historyWire) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
 	return w.appendFeedOnce(ctx, id, conversation, kind, ref, body)

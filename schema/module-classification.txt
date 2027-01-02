@@ -137,6 +137,7 @@ go server/internal/assistant/answerlang core
 go server/internal/assistant/appointments core
 go server/internal/assistant/appointments/appointmenttest core
 go server/internal/assistant/approvaldurable core
+go server/internal/assistant/approvaldurable/approvalstore core
 go server/internal/assistant/agentview core
 go server/internal/assistant/agentwait core
 go server/internal/assistant/agentcomm core
@@ -420,12 +421,14 @@ go server/internal/assistant/memorylab core
 go server/internal/assistant/memorymerge core
 go server/internal/assistant/memoryquality core
 go server/internal/assistant/memoryread core
+go server/internal/assistant/memoryread/integration core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/memrecall/integration core
 go server/internal/assistant/missingreply core
 go server/internal/assistant/models core
 go server/internal/assistant/models/fallback core
 go server/internal/assistant/models/headroom core
+go server/internal/assistant/models/integration core
 go server/internal/assistant/models/modeleval core
 go server/internal/assistant/models/pace core
 go server/internal/assistant/models/probeutil core
@@ -499,6 +502,7 @@ go server/internal/assistant/pushgrade core
 go server/internal/assistant/questionreads core
 go server/internal/assistant/quotaroute core
 go server/internal/assistant/readiness core
+go server/internal/assistant/readiness/integration core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/reconcile/integration core
 go server/internal/assistant/reconcile/relayrows core
@@ -752,6 +756,7 @@ go server/internal/botport core
 go server/internal/breakerreg core
 go server/internal/browsercookies core
 go server/internal/browsercookieswire core
+go server/internal/browserhost core
 go server/internal/browsersite core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core
@@ -851,8 +856,10 @@ go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
+go server/internal/extmgr/botmention core
 go server/internal/extmgr/browserprofiles core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/cloudanswer core
 go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/contribevents core
 go server/internal/extmgr/contribsync core
@@ -913,6 +920,7 @@ go server/internal/hub core
 go server/internal/hub/artifacts core
 go server/internal/hub/artifacts/app core
 go server/internal/hub/artifacts/rules core
+go server/internal/hub/artifacts/statestore core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/clientop/integration core
@@ -957,6 +965,7 @@ go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewsections core
+go server/internal/hub/reviewshares/reviewstore core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
 go server/internal/hub/routeowner core

@@ -45,10 +45,14 @@ func (c *Component) TabName(ctx context.Context, prompt string, timeout time.Dur
 	if r := []rune(prompt); len(r) > 1500 {
 		prompt = string(r[:1500])
 	}
+	m := c.models()
+	if m == nil {
+		return ""
+	}
 	lang := titlelang.Hint(prompt)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	r, err := c.host.Models().PurposeModel("agent.title").Chat(cctx, ai.Request{
+	r, err := m.PurposeModel("agent.title").Chat(cctx, ai.Request{
 		System:          prompts.RenderTabName(),
 		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderTabNameInput(prompts.TabNameInput{Prompt: prompt, Language: lang})}},
 		MaxTokens:       200,

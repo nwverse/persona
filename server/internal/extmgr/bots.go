@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
+	"github.com/nwverse/persona/server/internal/extmgr/botmention"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -41,8 +42,8 @@ type BotsConfig struct {
 	// Endpoints are the explicit Agents → Bots registrations; no structured session is inferred to be a bot. An entry
 	// binds an exact Orca session (session_id) or an Orca bot (bot_id, followed to each new Home Chat).
 	Endpoints []agents.BotRegistration `json:"endpoints,omitempty"`
-	// Discovery is "off" to find no Orca bots on the computers (orcabots.go); anything else, or nothing, finds them
-	// through each computer's local Orca (bots.roster). Endpoints registered by hand are kept either way.
+	// Discovery is "on" (case-insensitive, trimmed) to auto-discover Orca bots on connected computers (orcabots.go, bots.roster);
+	// omitted, "off", or any other value disables discovery. Hand-registered Endpoints are kept either way.
 	Discovery string `json:"discovery,omitempty"`
 }
 
@@ -136,15 +137,15 @@ const (
 )
 
 type botHub struct {
-	wakes     botguard.WakeState
-	wakeWait  func(context.Context, time.Duration) bool
-	admission sync.RWMutex
-	mu        sync.Mutex
-	loaded    bool
-	loading   bool
-	reads     uint64 // a read begun before followRole moved it is void
-	loadErr   error
-	loadAfter time.Time
+	mentionsMu  sync.Mutex
+	botMentions *botmention.Service
+	admission   sync.RWMutex
+	mu          sync.Mutex
+	loaded      bool
+	loading     bool
+	reads       uint64 // a read begun before followRole moved it is void
+	loadErr     error
+	loadAfter   time.Time
 	// pairLifecycle advances after a committed unpair, including an already-unpaired cancellation.
 	pairLifecycle uint64
 	set           FeishuBotSettings

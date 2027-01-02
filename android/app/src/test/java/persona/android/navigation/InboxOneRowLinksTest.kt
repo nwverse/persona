@@ -1,5 +1,6 @@
 package persona.android.navigation
 
+import android.app.Application
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -20,7 +21,7 @@ import persona.feature.inbox.LarkRoute
  * other items. A direct chat link still opens the chat.
  */
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class InboxOneRowLinksTest {
     private fun item(id: String, event: InboxEventFields = InboxEventFields.None) = InboxRecord(
         InboxItem(id, kind = "dm", title = id, tier = "action", updatedAt = "2026-11-12T10:00:00Z"),

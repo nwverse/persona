@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -255,11 +256,20 @@ func iphoneSaveImage(dir string, data []byte) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	return iphoneWriteAndClose(f, f.Name(), data)
+}
+
+func iphoneWriteAndClose(f io.WriteCloser, name string, data []byte) string {
 	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
 		return ""
 	}
-	return f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return ""
+	}
+	return name
 }
 
 // iphoneWireCall is the session's call as the core's wire: an error with a code becomes the core's *Error with the

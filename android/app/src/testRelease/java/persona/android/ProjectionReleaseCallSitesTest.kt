@@ -9,6 +9,7 @@ class ProjectionReleaseCallSitesTest {
     @Test fun compileTimeStubsContainNoSyntheticCallbacks() {
         for (name in listOf("persona.core.data.ProjectionAdapters", "persona.android.ui.ShellLinkProjectionKt",
             "persona.android.DesignProjectionBindingKt", "persona.core.designsystem.DesignProjectionsKt",
+            "persona.feature.agents.taskskernel.DueProjectionsKt",
             "persona.feature.chat.ChatProjectionsKt", "persona.feature.settings.SettingsProjectionsKt")) {
             val stub = Class.forName(name, false, javaClass.classLoader)
             assertFalse(name, stub.declaredMethods.any { it.isSynthetic || it.name.contains("\$lambda") })
@@ -34,6 +35,11 @@ class ProjectionReleaseCallSitesTest {
             "persona/feature/chat/PermissionApprovalPresentationKt",
             "persona/feature/settings/ExtensionGraphLayout", "persona/feature/settings/ExtensionGraphKt",
             "persona/feature/inbox/InboxSourceAvailabilityKt", "persona/android/di/ChatWiringModuleKt", "persona/android/di/GroupStack",
+            "persona/feature/agents/AgentsBotsKt", "persona/feature/agents/AgentsViewModel",
+            "persona/feature/agents/taskskernel/PersonalTodosController", "persona/feature/agents/taskskernel/TasksKernelFormat",
+            "persona/core/domain/sort/AgentBotsKt",
+            "persona/core/domain/tasks/TrayNeedsYouKt", "persona/core/domain/tasks/TodoDueGroupsKt",
+            "persona/core/hub/HttpTasksApi", "persona/android/di/GroupAgentBotsKt",
             "persona/core/hub/HttpChatActions", "persona/core/hub/SessionInfoFallbackKt", "persona/core/data/HubChatRepository",
             "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
@@ -61,6 +67,9 @@ class ProjectionReleaseCallSitesTest {
                     "persona/feature/settings/SettingsProjectionsKt", "observeSidebarVisibility", "observeReplyLanguage",
                     "persona/core/data/ShadowGraphLayoutAdapter", "persona/core/data/ObservedGraphLayout", "observeGraphLayout",
                     "persona/core/data/ShadowSessionActions", "persona/core/data/ShadowSessionInfoAdapter",
+                    "persona/core/data/ShadowAgentBotsAdapter", "persona/core/data/ShadowPassedUpCardsAdapter",
+                    "persona/core/data/ShadowDueGroupsAdapter", "persona/core/data/ShadowDueTasks", "observePersonalDue",
+                    "projectAgentBots", "projectPassedUpCards", "projectDueGroups", "taskskernel/DueProjectionsKt",
                     "persona/core/data/ShadowInboxSourcesAdapter", "projectGraphLayout", "projectSessionInfo", "projectInboxSources",
                     "persona/core/data/ShadowRewindAdapter", "persona/core/data/ShadowForwardAdapter", "persona/core/data/ShadowTimeRuleAdapter",
                     "persona/core/data/ObservedForward", "projectRewindEdit", "projectForward", "projectTimeRule",

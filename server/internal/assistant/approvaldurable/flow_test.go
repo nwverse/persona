@@ -11,12 +11,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -325,14 +325,14 @@ func TestDRQuarantineRefusesBeforeAnythingIsClaimed(t *testing.T) {
 	c := p.register(ix, a)
 	err := ResolveFlow{}.AnswerPrepared(p, t.Context(), c, allow(), false, false, cardbook.NewAnswerer("", anyCard))
 	v, _ := p.cards.View(ix.ID)
-	if !errors.Is(err, ErrDRQuarantined) || v.Claimed() || v.PreparedTerminal() || applied.Load() != 0 || st.rows[ix.ID].state != db.PreparedApprovalPending {
+	if !errors.Is(err, ErrDRQuarantined) || v.Claimed() || v.PreparedTerminal() || applied.Load() != 0 || st.rows[ix.ID].state != approvalstore.PreparedApprovalPending {
 		t.Fatalf("answer under quarantine: %v; claimed %v, ended %v, applied %d, row %q", err, v.Claimed(), v.PreparedTerminal(), applied.Load(), st.rows[ix.ID].state)
 	}
 	quarantine(false)
 	if err := (ResolveFlow{}).AnswerPrepared(p, t.Context(), c, allow(), false, false, cardbook.NewAnswerer("", anyCard)); err != nil {
 		t.Fatal(err)
 	}
-	if applied.Load() != 1 || st.rows[ix.ID].state != db.PreparedApprovalCompleted {
+	if applied.Load() != 1 || st.rows[ix.ID].state != approvalstore.PreparedApprovalCompleted {
 		t.Fatalf("after quarantine: applied %d, row %q", applied.Load(), st.rows[ix.ID].state)
 	}
 }
@@ -387,7 +387,7 @@ func TestEndApprovalLeavesTheEndToWhoeverWonIt(t *testing.T) {
 
 func TestAWithdrawnRowIsNotOverwritten(t *testing.T) {
 	h := newFakeHost(t)
-	st := &nonGuardedFinishStore{MemStore: &platformtest.MemStore{}, state: db.PreparedApprovalWithdrawn}
+	st := &nonGuardedFinishStore{MemStore: &platformtest.MemStore{}, state: approvalstore.PreparedApprovalWithdrawn}
 	h.SetStore(st)
 	p := &flowPort{Base: h, durable: newTestComponent(h)}
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -396,7 +396,7 @@ func TestAWithdrawnRowIsNotOverwritten(t *testing.T) {
 	a := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
 	a.Persisted(d)
 	_ = ResolveFlow{}.AnswerPrepared(p, t.Context(), p.register(ix, a), allow(), false, false, cardbook.NewAnswerer("", anyCard))
-	if st.state != db.PreparedApprovalWithdrawn || applied.Load() != 0 {
+	if st.state != approvalstore.PreparedApprovalWithdrawn || applied.Load() != 0 {
 		t.Fatalf("row %q, applied %d", st.state, applied.Load())
 	}
 }
@@ -455,7 +455,7 @@ func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
 		h, st := storedHost(t)
 		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix, d := sendCard(t, "ix_claim_cancelled", now, now.Add(time.Hour))
-		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalCancelled, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
+		st.rows[ix.ID] = preparedRow{state: approvalstore.PreparedApprovalCancelled, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
 		var applied atomic.Int32
 		state := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
 		state.Persisted(d)
@@ -474,7 +474,7 @@ func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
 		h, st := storedHost(t)
 		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix, d := sendCard(t, "ix_claim_executing", now, now.Add(time.Hour))
-		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalExecuting, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
+		st.rows[ix.ID] = preparedRow{state: approvalstore.PreparedApprovalExecuting, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
 		var applied atomic.Int32
 		state := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
 		state.Persisted(d)

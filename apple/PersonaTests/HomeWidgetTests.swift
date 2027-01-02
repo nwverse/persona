@@ -15,12 +15,6 @@ struct HomeWidgetTests {
             var name: String
             var input: Input
             var expected: Expected
-            var knownDifferences: [String: Difference]?
-
-            enum CodingKeys: String, CodingKey {
-                case name, input, expected
-                case knownDifferences = "known_differences"
-            }
         }
         struct Input: Decodable {
             var sessions: [Session]
@@ -31,18 +25,11 @@ struct HomeWidgetTests {
         struct Expected: Decodable {
             var badge: Int
         }
-        /// A client's known difference (the fixture's README): today's badge, when it replaces the case's.
-        struct Difference: Decodable {
-            var replace: Replace
-        }
-        struct Replace: Decodable {
-            var badge: Int?
-        }
     }
 
     /// Replays spec/fixtures/needs-you/cases.json: the Agents widget's Needs You rows are the Agents tab's badge, case by
     /// case (one per session, never the muted agents, a quiet task's, a directory-hidden session's or one whose only
-    /// cards are held), iOS's known differences (`known_differences.ios`) at today's value.
+    /// cards are held).
     @Test func needsYouIsTheAgentsBadge() throws {
         let data = try Data(contentsOf: Self.repo.appending(path: "spec/fixtures/needs-you/cases.json"))
         let fixture = try JSON.decoder.decode(Fixture.self, from: data)
@@ -61,8 +48,7 @@ struct HomeWidgetTests {
                 needsYou: rows, sessions: sessions,
                 place: { TabBadges.place($0, session: byKey[$0], quiet: i.quiet.contains(AppModel.pinKey(session: $0)), mutes: i.mutes) },
                 session: { byKey[$0] }, machineName: { _ in nil }, isTask: { _ in false })
-            let badge = c.knownDifferences?["ios"]?.replace.badge ?? c.expected.badge
-            #expect(agents.rows.count { $0.state == .needsYou } == badge, "\(c.name)")
+            #expect(agents.rows.count { $0.state == .needsYou } == c.expected.badge, "\(c.name)")
         }
     }
 

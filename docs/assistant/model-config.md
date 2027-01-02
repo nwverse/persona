@@ -372,7 +372,14 @@ only the prompt and the answer travel.
     `stopReason` such as `cancelled` or unknown also destroys the worker, while normal terminal stops—omitted/empty,
     `end_turn`, `max_tokens`, `max_turn_requests`, or `refusal`—preserve the answer and warm worker, except that an answer which
     is only agy's quota or sign-in error line drops the worker).
-- **Concurrency and time**: at most two runs at a time on one computer; others wait for a slot within their own time.
+- **Concurrency and time**: at most two runs at a time on one computer unless its owner changed that; others wait for
+  a slot within their own time, first come, first served. Where background calls time out while the computer has CPU
+  and memory to spare, raise the number (1 to 16, each run is a CLI process on that account's quota): ask the
+  assistant (`persona_settings` key `agents.model_run_slots`, value `{"machine": "<machine id>", "slots": 8}`, after
+  a phone card) or `PUT /api/v1/machines/{mid}/model-run-slots`. It is kept per computer in the hub's settings table
+  (`model_run_slots/<machine id>`), sent in `node.configure` when the node connects and at once when it changes, and
+  needs no restart: waiting runs start as soon as a higher number allows, and a lower one lets the running ones
+  finish. A node older than the setting keeps to two.
   The call's deadline goes along as `timeout_ms` (2 minutes without one, at most 10); when the manager stops waiting it
   sends `rpc.cancel` and the node kills the run. Each run pays a CLI start (seconds) on top of the answer, so this suits
   background work.

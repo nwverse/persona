@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 var now = time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
@@ -447,7 +449,15 @@ func TestParse(t *testing.T) {
 	if flat.healthy || flat.routePolicy != PolicyUnknown || !main.healthy || main.routePolicy != PolicyBestBucket {
 		t.Errorf("defaults: main %+v flat %+v", main, flat)
 	}
-	if !slices.Equal(main.launchers, []string{"one", "three"}) || *main.maxConcurrency != 4 || *main.routingScore != 80 {
+	if n, ok := main.MaxConcurrency(); !ok || n != 4 {
+		t.Fatalf("main concurrency = %d, %v", n, ok)
+	}
+	for _, p := range []Pool{flat, Derive("alpha", nil)} {
+		if n, ok := p.MaxConcurrency(); ok || n != 0 {
+			t.Errorf("unexpected concurrency for %s: %d, %v", p.ID(), n, ok)
+		}
+	}
+	if !slices.Equal(main.launchers, []string{"one", "three"}) || *main.routingScore != 80 {
 		t.Errorf("main: %+v", main)
 	}
 	var buckets []string
@@ -933,4 +943,45 @@ func TestUnschedulableBucketOmitsRecoversAt(t *testing.T) {
 	if ps.State() != StateBlocked || ps.RecoversAt() == nil || !ps.RecoversAt().Equal(later) {
 		t.Fatalf("pool with unschedulable + schedulable blocked buckets: state=%q recoversAt=%v, want %v", ps.State(), ps.RecoversAt(), later)
 	}
+}
+
+func TestPoolMaxConcurrencyProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		kind := rapid.IntRange(0, 3).Draw(rt, "kind") // 0=omitted, 1=valid, 2=non-positive, 3=above-cap
+		var rawField string
+		wantVal := 0
+		wantOK := false
+		switch kind {
+		case 1:
+			v := rapid.IntRange(1, 1<<20).Draw(rt, "valid_max_concurrency")
+			rawField = fmt.Sprintf(`, "max_concurrency": %d`, v)
+			wantVal, wantOK = v, true
+		case 2:
+			v := rapid.IntRange(-100, 0).Draw(rt, "non_positive")
+			rawField = fmt.Sprintf(`, "max_concurrency": %d`, v)
+		case 3:
+			v := rapid.IntRange((1<<20)+1, (1<<20)+1000).Draw(rt, "above_cap")
+			rawField = fmt.Sprintf(`, "max_concurrency": %d`, v)
+		}
+		doc := fmt.Sprintf(`{"schema":"quota/1","generated_at":"2026-03-02T12:00:00Z","pools":[{"id":"p1","provider":"codex","pool_kind":"metered","launchers":["codex"]%s}]}`, rawField)
+		snap, ok := Parse([]byte(doc), now)
+		if kind == 2 || kind == 3 {
+			if ok && len(snap.pools) > 0 {
+				if got, gotOK := snap.pools[0].MaxConcurrency(); gotOK || got != 0 {
+					rt.Fatalf("out-of-range max_concurrency leaked (%d, %v) for %s", got, gotOK, doc)
+				}
+			}
+		} else {
+			if !ok || len(snap.pools) != 1 {
+				rt.Fatalf("Parse failed for %s", doc)
+			}
+			got, gotOK := snap.pools[0].MaxConcurrency()
+			if got != wantVal || gotOK != wantOK {
+				rt.Fatalf("MaxConcurrency() = (%d, %v), want (%d, %v) for %s", got, gotOK, wantVal, wantOK, doc)
+			}
+		}
+		if dn, dok := Derive("derived", nil).MaxConcurrency(); dok || dn != 0 {
+			rt.Fatalf("derived MaxConcurrency() = (%d, %v), want (0, false)", dn, dok)
+		}
+	})
 }

@@ -27,6 +27,7 @@ import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.AgentBots
 import persona.core.contracts.api.BotQuestion
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.AgentBotQuestionRow
 import persona.core.designsystem.AgentBotRow
 import persona.core.designsystem.AgentTreeHeader
@@ -209,6 +210,7 @@ private val AgentBot.itemKey: String get() = "bot:$machineId/$id"
 @Composable
 private fun BotRow(bot: AgentBot, now: Instant, position: GroupPosition, selected: Boolean, computer: String?, onOpen: () -> Unit, modifier: Modifier) {
     val line = bot.line
+    if (ProjectionAdapters.enabled) ProjectionAdapters.botLine(bot, line)
     // Only while it waits, so the number, the filter and the heading's count say the same.
     val waiting = if (bot.waitsForYou) bot.needsYou else 0
     val preview = (line as? AgentBotLine.Words)?.text

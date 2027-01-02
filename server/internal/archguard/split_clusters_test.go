@@ -468,6 +468,62 @@ var movedClusters = []struct {
 		"A2ACreate", "A2ARequest", "A2AGet", "A2AList", "A2AUpdate", "A2ACount",
 		"A2AReady", "A2AClaim", "A2ALaunchesForTargets", "A2ADispatches", "A2AWaitingParticipants",
 	}},
+	// Review snapshot persistence (#34788, #53040): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "hub/reviewshares/reviewstore", []string{"review_snapshots.go"}, []string{
+		"ErrReviewNotFound", "ErrReviewCommentNotFound", "ErrReviewCommentParent", "ErrReviewCommentExists",
+		"ReviewSnapshot", "ReviewSnapshotAsset", "ReviewReviewerIdentity", "ReviewComment",
+		"ReviewCommentEvent", "ReviewCommentResolutionUpdate", "ReviewSnapshotInvite",
+		"ReviewCommentDigestBatch", "ReviewSnapshotUpdate", "ReviewSnapshotListScope",
+		"CreateReviewSnapshot", "ListReviewSnapshots", "ListReviewSnapshotsScoped",
+		"ReviewSnapshotByID", "ReviewSnapshotByTokenHash", "UpdateReviewSnapshot", "RevokeReviewSnapshot",
+		"ReviewSnapshotAssetsMeta", "ReviewSnapshotAsset",
+		"ReviewReviewerByCookieHash", "CreateReviewReviewer", "UpdateReviewReviewerName",
+		"IsReviewUnlocked", "RecordReviewUnlock",
+		"ReviewComments", "CreateReviewComment", "UpdateReviewCommentResolution", "ReviewCommentEvents",
+		"CreateReviewInvite", "ListReviewInvites", "ReviewInviteByID", "RevokeReviewInvite", "MarkReviewInviteUsed",
+		"PendingReviewCommentDigests", "MarkReviewSnapshotSeen", "MarkReviewCommentsDigested",
+	}},
+	// Published page state, preview state, guest-append switch, and owner browser session persistence
+	// (#34788, #53072): extracted out of internal/db onto db.Executor / db.NewExecutor(d).
+	{"db", "hub/artifacts/statestore", []string{"artifacts_state.go"}, []string{
+		"ArtifactStateMine", "ArtifactStatePublicRead", "ArtifactStateGuestAppend",
+		"ArtifactStateByOwnerPage", "ArtifactStateByOwnerApp", "ArtifactStateByAssistant", "ArtifactStateByGuest",
+		"ArtifactStateMaxKeyBytes", "ArtifactGuestAppendMaxPrefixBytes",
+		"ErrArtifactStateConflict", "ErrArtifactStateLocked", "ErrArtifactStateQuotaExceeded",
+		"ErrArtifactStateValueTooLarge", "ErrArtifactStateInvalidKey", "ErrArtifactStateInvalidValue",
+		"ErrArtifactStateInvalidScope", "ErrArtifactStateAppendOnly", "ErrArtifactGuestAppendDisabled",
+		"ErrArtifactOwnerSessionInvalid",
+		"ArtifactStateConflictError", "ArtifactStateItem", "ArtifactStateLimits", "ArtifactStateUsage",
+		"ArtifactStateListOptions", "ArtifactStateListPage", "ArtifactStateWrite", "ArtifactStateDelete",
+		"ArtifactStateAppend", "ArtifactOwnerClaim", "ArtifactOwnerSession",
+		"ValidArtifactStateScope", "NewArtifactGuestAppendKey", "ValidArtifactStateKey",
+		"ValidArtifactStatePrefix", "NormalizeArtifactStateValue",
+		"GetArtifactState", "GetArtifactStateMany", "ListArtifactState", "ExportArtifactState",
+		"SetArtifactState", "AppendArtifactState", "DeleteArtifactState", "ClearArtifactState",
+		"SetArtifactGuestAppend", "ArtifactStateUsageFor", "ArtifactStateUsagesForOwner",
+		"ArtifactStateTotals", "ArtifactStateHubTotals",
+		"GetArtifactPreviewState", "GetArtifactPreviewStateMany", "ListArtifactPreviewState",
+		"ArtifactPreviewStateUsage", "SetArtifactPreviewState", "AppendArtifactPreviewState",
+		"DeleteArtifactPreviewState",
+		"CreateArtifactOwnerClaim", "ClaimArtifactOwnerSession", "LookupArtifactOwnerSession",
+		"RevokeArtifactOwnerSession", "RevokeAllArtifactOwnerSessions",
+	}},
+	// Prepared approval lifecycle persistence (#34788, #53109): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "assistant/approvaldurable/approvalstore", []string{"prepared_approvals.go"}, []string{
+		"PreparedApprovalComposing", "PreparedApprovalPending", "PreparedApprovalExecuting",
+		"PreparedApprovalCompleted", "PreparedApprovalDenied", "PreparedApprovalCancelled",
+		"PreparedApprovalWithdrawn", "PreparedApprovalExpired", "PreparedApprovalFailed",
+		"PreparedApprovalUncertain", "PreparedApprovalLifecycle",
+		"SavePreparedApproval", "SavePreparedApprovalTracked",
+		"ReservePreparedApprovalComposing", "CancelComposingPreparedApproval",
+		"ReservePreparedApprovalComposingChecked", "PromotePreparedApprovalFromComposing",
+		"WithdrawPreparedApproval", "GetPreparedApprovalLifecycle",
+		"FindActiveMessageSendByOrigin", "ListActiveMessageSendApprovalsForOrigin",
+		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
+		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

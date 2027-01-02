@@ -8,12 +8,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -262,7 +262,7 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 		c.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: created})
 
 		// ReadForRestore fails closed with journalUnavailable when journal collaborator is unwired.
-		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalPending, createdAt: created, expiresAt: expires, envelope: env}
+		st.rows[ix.ID] = preparedRow{state: approvalstore.PreparedApprovalPending, createdAt: created, expiresAt: expires, envelope: env}
 		if _, err := c.ReadForRestore(ctx, st, ix); !errors.Is(err, journalUnavailable) {
 			t.Fatalf("ReadForRestore(nil journal) err = %v, want journalUnavailable", err)
 		}
@@ -272,9 +272,9 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 		c.abortJournal(ctx, ix)
 
 		// ReconcileInterrupted fails closed on executing rows even with nil cards/journal/tellResolved.
-		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalExecuting, createdAt: created, envelope: env}
+		st.rows[ix.ID] = preparedRow{state: approvalstore.PreparedApprovalExecuting, createdAt: created, envelope: env}
 		c.ReconcileInterrupted(ctx)
-		if got := st.rows[ix.ID].state; got != db.PreparedApprovalFailed {
+		if got := st.rows[ix.ID].state; got != approvalstore.PreparedApprovalFailed {
 			t.Fatalf("ReconcileInterrupted state = %q, want failed", got)
 		}
 	})
@@ -316,7 +316,7 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 		if got := c.approvalWaitingWindow(); got != 0 {
 			t.Fatalf("approvalWaitingWindow(-1s) = %v, want 0", got)
 		}
-		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalPending, createdAt: created, expiresAt: expires, envelope: env}
+		st.rows[ix.ID] = preparedRow{state: approvalstore.PreparedApprovalPending, createdAt: created, expiresAt: expires, envelope: env}
 		if _, err := c.ReadForRestore(ctx, st, ix); !errors.Is(err, journalUnavailable) {
 			t.Fatalf("ReadForRestore(nil journal return) err = %v, want journalUnavailable", err)
 		}

@@ -748,20 +748,50 @@ final class LiveConnection {
     @ObservationIgnored private var tries = 0
     /// The heartbeat gave up on a quiet socket: our own close, not the hub's 1001.
     @ObservationIgnored private var closedQuiet = false
-    @ObservationIgnored private let session = URLSession(configuration: .default)
+    /// Each WebSocket attempt owns a dedicated ephemeral `URLSession` so Wi-Fi↔cellular transitions never inherit
+    /// stale connection-pool state from a shared session; invalidated as soon as the socket closes or is replaced.
+    @ObservationIgnored private nonisolated let activeSession = OSAllocatedUnfairLock<URLSession?>(initialState: nil)
     /// When the hub last answered (any message or a pong): a socket that went quiet on a network change can sit
     /// "connected" forever, and the chat would silently stop updating.
     @ObservationIgnored private var lastHeard = Date.distantPast
-    static let pingEvery: Duration = .seconds(20)
-    static let deadAfter: TimeInterval = 45
+    static let pingEvery: Duration = .seconds(15)
+    static let deadAfter: TimeInterval = 25
     static let slowAfter: TimeInterval = 5
     static let slowPingEvery: Duration = .seconds(5)
+    /// Fast silent-socket timeout used after a network path change or brief background return.
+    static let probeReplaceAfter: Duration = .milliseconds(2500)
     @ObservationIgnored private var lastPong = Date.distantPast
     /// The app is in the background: nothing opens the socket (a reconnect after a failure, the network coming back, a
     /// refresh finishing) but `wake()`, for a silent push. iOS suspends an app with its socket open, and the hub takes
     /// a connected phone for an open app: no wake push for its phone_* calls, no Live Activity pushes (it draws its
     /// own), until the pings time out.
     @ObservationIgnored var suspended = false
+
+    deinit {
+        activeSession.withLock { session in
+            let current = session
+            session = nil
+            return current
+        }?.invalidateAndCancel()
+    }
+
+    private func replaceSession(with next: URLSession? = nil, cancelExisting: Bool) {
+        let previous = activeSession.withLock { session -> URLSession? in
+            let old = session
+            session = next
+            return old
+        }
+        if cancelExisting {
+            previous?.invalidateAndCancel()
+        } else {
+            previous?.finishTasksAndInvalidate()
+        }
+    }
+
+    #if DEBUG
+    /// Observes each ephemeral `URLSession` created by `openSocket` in unit tests.
+    @ObservationIgnored var onSocketSessionCreatedForTests: ((URLSession) -> Void)?
+    #endif
 
     func connect(_ config: ServerConfig) {
         if config != self.config {
@@ -796,6 +826,7 @@ final class LiveConnection {
         cancelRoute()
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        replaceSession(cancelExisting: true)
         local?.close()
         local = nil
         endDrop()
@@ -848,6 +879,7 @@ final class LiveConnection {
         cancelRoute()
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        replaceSession(cancelExisting: true)
         local?.close()
         local = nil
         trust(.untrusted)
@@ -876,11 +908,12 @@ final class LiveConnection {
         HubCompat.diagnosticRejection(for: hello, appBuild: appBuild, clientProtocol: clientProtocol, minHubProtocol: minHubProtocol)
     }
 
-    /// The network path changed (Wi-Fi to cellular): a socket on the old interface goes quiet without failing. Ping
-    /// now, so a dead one shows as stalled in seconds instead of at the next heartbeat.
-    func probe() {
+    /// The network path changed (Wi-Fi to cellular) or the app returned from a brief background pause: a socket on an
+    /// old interface can go quiet without failing. Ping now; when `replaceAfter` is set, replace the socket promptly if
+    /// neither a pong nor any server frame arrives in time.
+    func probe(replaceAfter: Duration? = nil) {
         guard let task, state == .connected else { return }
-        ping(task, generation)
+        ping(task, generation, replaceAfter: replaceAfter)
     }
 
     /// The config selected by an attempt already in progress, or the current config when routing has finished.
@@ -940,6 +973,8 @@ final class LiveConnection {
         attemptBegan = Date()
         let gen = generation
         task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        replaceSession(cancelExisting: true)
         local?.close()
         local = nil
         if config.isDemo {
@@ -998,6 +1033,14 @@ final class LiveConnection {
         config = current
     }
 
+    private nonisolated static func ephemeralSocketConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.waitsForConnectivity = false
+        return configuration
+    }
+
     private func openSocket(_ given: ServerConfig, _ gen: Int) {
         let config = credential?(given) ?? given
         if config != given { self.config = config }
@@ -1011,16 +1054,40 @@ final class LiveConnection {
         RequestClientMetadata.current.apply(to: &req)
         req.timeoutInterval = 15
         resumed = false // until this socket's hello says so
-        let t = config.session(for: req, otherwise: session).webSocketTask(with: req)
-        t.delegate = config.spkiPin == nil ? HubRedirects.shared : HubOriginRedirects.strict
+        let callbacks = LiveSocketCallbacks()
+        let delegate: URLSessionDelegate
+        if let pinSet = config.spkiPinSet, CloudflareAccess.sameOrigin(req.url, config.url) {
+            delegate = LivePinnedSocketDelegate(policy: .sameOrigin, origin: config.url, pinSet: pinSet, callbacks: callbacks)
+        } else {
+            delegate = LiveSocketDelegate(policy: config.spkiPin == nil ? .cloudflareAccess : .sameOrigin, callbacks: callbacks)
+        }
+        let socketSession = URLSession(configuration: Self.ephemeralSocketConfiguration(), delegate: delegate, delegateQueue: nil)
+        replaceSession(with: socketSession, cancelExisting: true)
+        #if DEBUG
+        onSocketSessionCreatedForTests?(socketSession)
+        #endif
+        let t = socketSession.webSocketTask(with: req)
         t.maximumMessageSize = 64 << 20
+        callbacks.bind(
+            onOpen: { [weak self, weak t] in
+                Task { @MainActor in
+                    guard let self, let t, gen == self.generation, self.task === t else { return }
+                    self.receive(t, gen, callbacks: callbacks)
+                    self.heartbeat(t, gen)
+                }
+            },
+            onFailure: { [weak self] error, response, closeCode, closeReason in
+                Task { @MainActor in
+                    guard let self, gen == self.generation else { return }
+                    self.handleSocketFailure(error, gen: gen, response: response, closeCode: closeCode, closeReason: closeReason)
+                }
+            }
+        )
         task = t
         state = .connecting
         stalled = false
         nextTry = nil
         t.resume()
-        receive(t, gen)
-        heartbeat(t, gen)
     }
 
     /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
@@ -1033,8 +1100,14 @@ final class LiveConnection {
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
         req.timeoutInterval = 15
-        let task = config.session(for: req, otherwise: .shared).webSocketTask(with: req)
-        task.delegate = HubOriginRedirects.strict
+        let delegate: URLSessionDelegate
+        if let pinSet = config.spkiPinSet, CloudflareAccess.sameOrigin(req.url, config.url) {
+            delegate = HubPinnedRedirectDelegate(policy: .sameOrigin, origin: config.url, pinSet: pinSet)
+        } else {
+            delegate = HubOriginRedirects.strict
+        }
+        let socketSession = URLSession(configuration: Self.ephemeralSocketConfiguration(), delegate: delegate, delegateQueue: nil)
+        let task = socketSession.webSocketTask(with: req)
         task.maximumMessageSize = 64 << 20
         let timedOut = OSAllocatedUnfairLock(initialState: false)
         let timer = Task {
@@ -1046,6 +1119,7 @@ final class LiveConnection {
         defer {
             timer.cancel()
             task.cancel(with: .goingAway, reason: nil)
+            socketSession.finishTasksAndInvalidate()
         }
         return try await withTaskCancellationHandler {
             task.resume()
@@ -1114,14 +1188,20 @@ final class LiveConnection {
         }
     }
 
-    /// One ping: its pong refreshes `lastHeard` and the round trip, and decides `stalled`; no answer within
-    /// `slowAfter` marks the link stalled.
-    private func ping(_ t: URLSessionWebSocketTask, _ gen: Int) {
+    /// One ping: its pong refreshes `lastHeard` and the round trip, and decides `stalled`. A transport error on
+    /// `sendPing` closes the dead socket immediately instead of waiting out `deadAfter`. When `replaceAfter` is set,
+    /// silence past that bound replaces the socket right away.
+    private func ping(_ t: URLSessionWebSocketTask, _ gen: Int, replaceAfter: Duration? = nil) {
         let sent = Date.now
-        t.sendPing { [weak self] error in
-            guard error == nil else { return }
+        t.sendPing { [weak self, weak t] error in
             Task { @MainActor in
-                guard let self, gen == self.generation else { return }
+                guard let self, let t, gen == self.generation else { return }
+                if error != nil {
+                    guard self.state == .connected, self.task === t else { return }
+                    self.closedQuiet = true
+                    t.cancel(with: .goingAway, reason: nil)
+                    return
+                }
                 let rtt = Date.now.timeIntervalSince(sent)
                 self.lastHeard = .now
                 self.lastPong = .now
@@ -1129,10 +1209,20 @@ final class LiveConnection {
                 self.stalled = rtt > Self.slowAfter
             }
         }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(Self.slowAfter))
-            guard let self, gen == self.generation, self.state == .connected, self.lastPong < sent else { return }
-            self.stalled = true
+        if let replaceAfter {
+            Task { @MainActor [weak self, weak t] in
+                try? await Task.sleep(for: replaceAfter)
+                guard let self, let t, gen == self.generation, self.state == .connected,
+                      self.task === t, self.lastHeard < sent else { return }
+                self.open(replacing: .stalled)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.slowAfter))
+                guard let self, gen == self.generation, self.state == .connected,
+                      self.lastPong < sent, self.lastHeard < sent else { return }
+                self.stalled = true
+            }
         }
     }
 
@@ -1155,7 +1245,7 @@ final class LiveConnection {
         }
     }
 
-    private func receive(_ t: URLSessionWebSocketTask, _ gen: Int) {
+    private func receive(_ t: URLSessionWebSocketTask, _ gen: Int, callbacks: LiveSocketCallbacks) {
         let prepare = prepareEvent
         let readsUnhandledTopics = onUnhandledTopic != nil
         t.receive { [weak self, prepare] result in
@@ -1178,10 +1268,9 @@ final class LiveConnection {
                 switch result {
                 case .success:
                     self.handleFrame(data: data, event: event, admissionError: admissionError, meta: meta, topic: topic)
-                    self.receive(t, gen)
+                    self.receive(t, gen, callbacks: callbacks)
                 case .failure(let err):
-                    let closeReason = t.closeReason.flatMap { String(data: $0, encoding: .utf8) }
-                    self.handleSocketFailure(err, gen: gen, response: t.response, closeCode: t.closeCode, closeReason: closeReason)
+                    callbacks.reportFailure(err, task: t)
                 }
             }
         }
@@ -1240,6 +1329,8 @@ final class LiveConnection {
                              closeCode: URLSessionWebSocketTask.CloseCode, closeReason: String?,
                              fallbackMessage: String? = nil) {
         guard gen == generation else { return }
+        task = nil
+        replaceSession(cancelExisting: false)
         if config?.isDemo != true { DevProbe.socket(.dropped) }
         let attempt = state != .connected // not a drop: this attempt never connected
         trust(.untrusted)
@@ -1483,6 +1574,25 @@ final class LiveConnection {
         task.send(.string(s)) { _ in }
     }
 
+    /// Sends a JSON message and awaits `URLSessionWebSocketTask.send` completion so callers that may tear down the
+    /// socket right afterwards (such as a phone tool completing after background grace expiry) do not cancel the frame
+    /// before it leaves the process.
+    @discardableResult
+    func sendAndFlush(_ object: [String: Any]) async -> Bool {
+        if let local {
+            local.receive(object)
+            return true
+        }
+        guard let task, state == .connected,
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let s = String(data: data, encoding: .utf8) else { return false }
+        return await withCheckedContinuation { continuation in
+            task.send(.string(s)) { error in
+                continuation.resume(returning: error == nil)
+            }
+        }
+    }
+
     func sendDeviceRelayData(_ data: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         send(object)
@@ -1498,5 +1608,121 @@ final class LiveConnection {
         guard let task, state == .connected, let data = try? JSON.encoder.encode(encodable),
               let s = String(data: data, encoding: .utf8) else { return }
         task.send(.string(s)) { _ in }
+    }
+}
+
+/// Coordinates one-shot open and failure callbacks across `URLSessionWebSocketDelegate` and `receive` completions so
+/// handshake failures (which never fire `didOpenWithProtocol`) and post-open closes each deliver exactly one failure
+/// with the best available WebSocket close code and reason.
+nonisolated final class LiveSocketCallbacks: Sendable {
+    private struct State: Sendable {
+        var opened = false
+        var failed = false
+        var closeCode: URLSessionWebSocketTask.CloseCode = .invalid
+        var closeReason: String?
+        var onOpen: (@Sendable () -> Void)?
+        var onFailure: (@Sendable (Error, URLResponse?, URLSessionWebSocketTask.CloseCode, String?) -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func bind(
+        onOpen: @escaping @Sendable () -> Void,
+        onFailure: @escaping @Sendable (Error, URLResponse?, URLSessionWebSocketTask.CloseCode, String?) -> Void
+    ) {
+        let shouldOpen = state.withLock { s -> Bool in
+            s.onOpen = onOpen
+            s.onFailure = onFailure
+            return s.opened && !s.failed
+        }
+        if shouldOpen { onOpen() }
+    }
+
+    func didOpen() {
+        let callback = state.withLock { s -> (@Sendable () -> Void)? in
+            guard !s.opened, !s.failed else { return nil }
+            s.opened = true
+            return s.onOpen
+        }
+        callback?()
+    }
+
+    func didClose(code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let decoded = reason.flatMap { String(data: $0, encoding: .utf8) }
+        state.withLock { s in
+            if code != .invalid { s.closeCode = code }
+            if let decoded, !decoded.isEmpty { s.closeReason = decoded }
+        }
+    }
+
+    func reportFailure(_ error: Error, task: URLSessionTask) {
+        let wsTask = task as? URLSessionWebSocketTask
+        let taskCode = wsTask?.closeCode ?? .invalid
+        let taskReason = wsTask?.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+        reportFailure(error, response: task.response, closeCode: taskCode, closeReason: taskReason)
+    }
+
+    func reportFailure(
+        _ error: Error,
+        response: URLResponse?,
+        closeCode taskCode: URLSessionWebSocketTask.CloseCode,
+        closeReason taskReason: String?
+    ) {
+        let payload = state.withLock { s -> ((@Sendable (Error, URLResponse?, URLSessionWebSocketTask.CloseCode, String?) -> Void), URLSessionWebSocketTask.CloseCode, String?)? in
+            guard !s.failed, let onFailure = s.onFailure else { return nil }
+            s.failed = true
+            s.onOpen = nil
+            s.onFailure = nil
+            let code = taskCode != .invalid ? taskCode : s.closeCode
+            let reason = (taskReason?.isEmpty == false ? taskReason : nil) ?? s.closeReason
+            return (onFailure, code, reason)
+        }
+        if let (onFailure, code, reason) = payload {
+            onFailure(error, response, code, reason)
+        }
+    }
+}
+
+private nonisolated final class LiveSocketDelegate: HubRedirectPolicyDelegate, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let callbacks: LiveSocketCallbacks
+
+    init(policy: HubRedirectPolicy, callbacks: LiveSocketCallbacks) {
+        self.callbacks = callbacks
+        super.init(policy: policy, reportMetrics: true)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        callbacks.didOpen()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        callbacks.didClose(code: closeCode, reason: reason)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        callbacks.reportFailure(error ?? URLError(.networkConnectionLost), task: task)
+    }
+}
+
+private nonisolated final class LivePinnedSocketDelegate: HubPinnedRedirectDelegate, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let callbacks: LiveSocketCallbacks
+
+    init(policy: HubRedirectPolicy, origin: URL, pinSet: SPKIPinSet, callbacks: LiveSocketCallbacks) {
+        self.callbacks = callbacks
+        super.init(policy: policy, origin: origin, pinSet: pinSet, reportMetrics: true)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        callbacks.didOpen()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        callbacks.didClose(code: closeCode, reason: reason)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        callbacks.reportFailure(error ?? URLError(.networkConnectionLost), task: task)
     }
 }

@@ -324,8 +324,6 @@ struct Composer: View, Equatable {
             slash: slashList,
             promptEpoch: savedPrompts.epoch,
             mentionShown: mentionShown,
-            textBinding: textBinding,
-            selectionBinding: selectionBinding,
             mentionSource: mentionSource,
             mentionKeys: mentionKeys,
             gate: gate,
@@ -476,8 +474,9 @@ struct Composer: View, Equatable {
                 slash: slashList,
                 promptEpoch: savedPrompts.epoch,
                 mentionShown: mentionShown,
-                textBinding: textBinding,
-                selectionBinding: selectionBinding,
+                draftState: draftState,
+                selectionBox: selectionBox,
+                applyTypedDraft: { applyTypedDraft($0) },
                 mentionSource: mentionSource,
                 mentionKeys: mentionKeys,
                 dismissSlash: { withAnimation(Theme.Motion.standard) { slashDismissed = true } },
@@ -1009,27 +1008,31 @@ private struct ComposerAttachmentsAndMenusView: View {
     let slash: SlashList
     let promptEpoch: Int
     let mentionShown: MentionToken?
-    let textBinding: Binding<String>
-    let selectionBinding: Binding<TextSelection?>
+    let draftState: ComposerDraftState
+    let selectionBox: ComposerSelectionBox
+    let applyTypedDraft: (String) -> Void
     let mentionSource: MentionSource
     let mentionKeys: MentionMenuKeys
+    var embedsStagedContent = false
     let dismissSlash: () -> Void
     let pickSlash: (SlashMenuRow, Int) -> Void
     let quoteMention: (ContextRef) -> Void
 
     var body: some View {
         if !inCall {
-            if !files.items.isEmpty { FileAttachmentsBar(files: files) }
-            if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
-            if hasImages {
-                ComposerImages.editable(held) // a tap marks it up before sending
+            if !embedsStagedContent {
+                if !files.items.isEmpty { FileAttachmentsBar(files: files) }
+                if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
+                if hasImages {
+                    ComposerImages.editable(held) // a tap marks it up before sending
+                }
+                #if os(iOS)
+                if !(model.composerComments[key] ?? []).isEmpty {
+                    CommentCardsRow(comments: comments)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                #endif
             }
-            #if os(iOS)
-            if !(model.composerComments[key] ?? []).isEmpty {
-                CommentCardsRow(comments: comments)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            #endif
             // In the stack, not over it: the composer sits in its own hosting controller, which takes no touches
             // outside its bounds (#518).
             if !slash.isEmpty {
@@ -1039,6 +1042,8 @@ private struct ComposerAttachmentsAndMenusView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if let token = mentionShown {
+                let textBinding = Binding(get: { draftState.text }, set: applyTypedDraft)
+                let selectionBinding = Binding(get: { selectionBox.selection }, set: { selectionBox.selection = $0 })
                 ComposerMentionMenu(token: token, text: textBinding, selection: selectionBinding, source: mentionSource, keys: mentionKeys,
                                     quote: quoteMention)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1081,8 +1086,6 @@ private struct ComposerStackLifecycleView: View {
     let slash: SlashList
     let promptEpoch: Int
     let mentionShown: MentionToken?
-    let textBinding: Binding<String>
-    let selectionBinding: Binding<TextSelection?>
     let mentionSource: MentionSource
     let mentionKeys: MentionMenuKeys
     let gate: SendGate?
@@ -1160,8 +1163,6 @@ private struct ComposerStackLifecycleView: View {
             slash: slash,
             promptEpoch: promptEpoch,
             mentionShown: mentionShown,
-            textBinding: textBinding,
-            selectionBinding: selectionBinding,
             mentionSource: mentionSource,
             mentionKeys: mentionKeys,
             gate: gate,
@@ -1233,8 +1234,6 @@ private struct ComposerNotesStackView: View {
     let slash: SlashList
     let promptEpoch: Int
     let mentionShown: MentionToken?
-    let textBinding: Binding<String>
-    let selectionBinding: Binding<TextSelection?>
     let mentionSource: MentionSource
     let mentionKeys: MentionMenuKeys
     let gate: SendGate?
@@ -1354,10 +1353,12 @@ private struct ComposerNotesStackView: View {
                 slash: slash,
                 promptEpoch: promptEpoch,
                 mentionShown: mentionShown,
-                textBinding: textBinding,
-                selectionBinding: selectionBinding,
+                draftState: draftState,
+                selectionBox: selectionBox,
+                applyTypedDraft: applyTypedDraft,
                 mentionSource: mentionSource,
                 mentionKeys: mentionKeys,
+                embedsStagedContent: true,
                 dismissSlash: dismissSlash,
                 pickSlash: pickSlash,
                 quoteMention: quoteMention
@@ -1376,6 +1377,11 @@ private struct ComposerNotesStackView: View {
                 selectionBox: selectionBox,
                 canSend: canSend,
                 hasAttachments: hasAttachments,
+                files: files,
+                videos: videos,
+                hasImages: hasImages,
+                held: held,
+                comments: comments,
                 voiceEntry: voiceEntry,
                 modesTitle: modesTitle,
                 assistantModelPickAvailable: assistantModelPickAvailable,
@@ -1430,6 +1436,11 @@ private struct ComposerIOSInputBarView: View {
     let selectionBox: ComposerSelectionBox
     let canSend: Bool
     let hasAttachments: Bool
+    let files: FileAttachments
+    let videos: VideoAttachments
+    let hasImages: Bool
+    let held: ComposerAttachments
+    let comments: Binding<[MessageComment]>
     let voiceEntry: (() -> Void)?
     let modesTitle: SessionModes.ComposerTitle?
     let assistantModelPickAvailable: Bool
@@ -1537,6 +1548,15 @@ private struct ComposerIOSInputBarView: View {
                     PinnedSavedPromptRow(key: key) { id, epoch in fillSavedPrompt(id, epoch) }
                 }
                 ComposerAttachmentShortcuts(placement: composerPlacement, files: { showFiles = true }, mention: reference)
+                if !files.items.isEmpty { FileAttachmentsBar(files: files, embedded: true) }
+                if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos, embedded: true) }
+                if hasImages {
+                    ComposerImages.editable(held, embedded: true) // a tap marks it up before sending
+                }
+                if !(model.composerComments[key] ?? []).isEmpty {
+                    CommentCardsRow(comments: comments, embedded: true)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .modifier(PhoneEffortMenu(source: phoneEffortSource, apply: applyPhoneEffort))
             .environment(\.composerPlacement, composerPlacement)

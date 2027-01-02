@@ -45,7 +45,7 @@ func (s *Component) ReadConversation(ctx context.Context, c proto.Session, turns
 	var logical *db.LogicalConversation
 	st, ok := s.host.Store().(ports.LogicalConversationStore)
 	if ok {
-		logical, err = s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID)
+		logical, err = s.physicalLogicalConversation(ctx, st, c.MachineID, c.SessionID)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -270,7 +270,7 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 			}
 			recent = append(recent, prompts.HandoffTurn{Role: it.Role, Text: textfmt.Clip(text, 800)})
 		}
-		return s.host.Handoff(summary, recent, partial)
+		return MarshalBoundedHandoff(summary, recent, partial)
 	}
 	if p.UserInputs {
 		return s.logicalUserInputs(ctx, st, c, p)
@@ -500,7 +500,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 			innerCtx := withHistoryPageMeta(segCtx, segMeta)
 			var source durablehistory.Page
 			if err := s.PhysicalCall(innerCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source); err != nil {
-				if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
+				if IsMissingTranscriptErr(err) && s.IsUnwrittenSegmentReadable(ctx, c, seg) {
 					var spanErr error
 					coverage, end, spanErr = mergeLogicalSpan(coverage, end, seg, 0, 0)
 					if spanErr != nil {
@@ -522,7 +522,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 				}
 			}
 			if source.History == "" {
-				if len(source.Items) == 0 && intValue(source.ToSeq) == 0 && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
+				if len(source.Items) == 0 && intValue(source.ToSeq) == 0 && s.IsUnwrittenSegmentReadable(ctx, c, seg) {
 					var spanErr error
 					coverage, end, spanErr = mergeLogicalSpan(coverage, end, seg, 0, 0)
 					if spanErr != nil {
@@ -738,7 +738,7 @@ func (s *Component) CheckRead(ctx context.Context, st ports.LogicalConversationS
 			return a.ID == b.ID && a.Offset == b.Offset && (a.FrozenEnd == nil) == (b.FrozenEnd == nil) &&
 				intValue(a.FrozenEnd) == intValue(b.FrozenEnd)
 		}) {
-		s.host.LogicalChanged()
+		s.LogicalChanged()
 		return db.ErrConversationHistoryChanged
 	}
 	return nil
@@ -794,12 +794,12 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 		}
 		var source proto.UserInputIndex
 		err := s.PhysicalCall(segCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
-		if err != nil && seg.FrozenEnd != nil && s.host.MissingTranscript(err) {
+		if err != nil && seg.FrozenEnd != nil && IsMissingTranscriptErr(err) {
 			// The retired segment's transcript is gone: its stored rows are the only copy, cut bodies included.
 			err = s.PhysicalCall(db.WithTruncatedNavigation(segCtx), seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
 		}
 		if err != nil {
-			if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
+			if IsMissingTranscriptErr(err) && s.IsUnwrittenSegmentReadable(ctx, c, seg) {
 				continue
 			}
 			return nil, err

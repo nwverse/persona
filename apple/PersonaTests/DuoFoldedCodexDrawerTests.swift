@@ -1,8 +1,9 @@
 import SwiftUI
 import Testing
+import UIKit
 @testable import Persona
 
-@Suite("Duo Folded Codex Overlay Drawer")
+@Suite("Duo Folded Codex Overlay Drawer", .serialized)
 struct DuoFoldedCodexDrawerTests {
     @Test("Activation gate activates strictly on iPhone Duo folded cover screen")
     func activationGateStrictPostureScoping() {
@@ -213,5 +214,222 @@ struct DuoFoldedCodexDrawerTests {
         #expect(source.contains(".surface(interactive: true, in: .circle)"))
         #expect(source.contains(".overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))"))
         #expect(!source.contains("StyleSpec.current.softShadow"))
+    }
+
+    @Test("Blank rail dismiss geometry and activation gate follow open state and side-bar inset")
+    func railBlankDismissGeometryAndActivation() {
+        // Folded Duo side-bar insets: dismiss strip matches the exact rail inset and never intrudes into the list.
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: 84) == 84)
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: 92) == 92)
+
+        // Zero, negative, or non-finite insets never activate a dismiss target.
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: 0) == 0)
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: -12) == 0)
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: .nan) == 0)
+        #expect(DuoFoldedCodexDrawerLayout.railBlankDismissWidth(inset: .infinity) == 0)
+
+        // Closed and mid-drag states stay non-interactive; open states enable blank-area dismissal.
+        #expect(!DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 0, inset: 84))
+        #expect(!DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 0.25, inset: 84))
+        #expect(!DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 0.5, inset: 84))
+        #expect(DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 0.51, inset: 84))
+        #expect(DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 1, inset: 84))
+        #expect(DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 1.4, inset: 84))
+        #expect(!DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: -0.2, inset: 84))
+        #expect(!DuoFoldedCodexDrawerLayout.allowsBlankAreaDismiss(progress: 1, inset: 0))
+    }
+
+    @MainActor @Test("Rail overlay blank-area backdrop covers rail strip without blocking buttons or list in both edges")
+    func railOverlayBlankDismissCoversRailStripAndPreservesButtons() async throws {
+        try Self.setAutomation(true)
+        defer { try? Self.setAutomation(false) }
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+        for edge in [HorizontalEdge.trailing, HorizontalEdge.leading] {
+            let drawer = AssistantDrawer()
+            drawer.codexOverlay = true
+            drawer.codexOverlayOnLeading = edge == .leading
+            drawer.reduceMotion = true
+
+            var newChatTaps = 0
+            var settingsTaps = 0
+            var searchTaps = 0
+
+            let overlay = DuoFoldedCodexRailOverlay(drawer: drawer, edge: edge) {
+                VStack(spacing: Theme.Shell.sideRailSpacing) {
+                    Button {
+                        drawer.close()
+                    } label: {
+                        Color.clear.frame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Sidebar")
+                    .accessibilityIdentifier("duo-folded-drawer-close")
+
+                    Button {
+                        newChatTaps += 1
+                    } label: {
+                        Color.clear.frame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New Chat")
+                    .accessibilityIdentifier("sidebar-new")
+
+                    Spacer(minLength: Theme.Space.s)
+
+                    VStack(spacing: Theme.Space.xxs) {
+                        Button {
+                            settingsTaps += 1
+                        } label: {
+                            Color.clear.frame(width: Theme.Shell.systemBarItem, height: Theme.Size.tapTarget)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Settings")
+                        .accessibilityIdentifier("sidebar-settings")
+
+                        Button {
+                            searchTaps += 1
+                        } label: {
+                            Color.clear.frame(width: Theme.Shell.systemBarItem, height: Theme.Size.tapTarget)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Search")
+                        .accessibilityIdentifier("sidebar-search")
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 466, height: 800)
+            let root = UIViewController()
+            window.rootViewController = root
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            let host = UIHostingController(rootView: overlay)
+            root.addChild(host)
+            root.view.addSubview(host.view)
+            host.view.frame = window.bounds
+            host.didMove(toParent: root)
+            window.layoutIfNeeded()
+            let own = host.view.safeAreaInsets
+            host.additionalSafeAreaInsets = UIEdgeInsets(
+                top: 0,
+                left: edge == .leading ? max(0, 84 - own.left) : 0,
+                bottom: max(0, 21 - own.bottom),
+                right: edge == .trailing ? max(0, 84 - own.right) : 0
+            )
+            await Self.settleLayout(in: window)
+
+            // Closed drawer: blank-area dismiss element must not exist.
+            let closedElements = Self.windowElements(in: window)
+            #expect(!closedElements.contains { $0.id == "assistant-drawer-close" })
+
+            // Open drawer: blank-area dismiss backdrop mounts cleanly over the exact 84 pt rail strip.
+            drawer.open()
+            await Self.settleLayout(in: window)
+
+            let openElements = Self.windowElements(in: window)
+            let byID = Dictionary(openElements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let dismissElement = try #require(byID["assistant-drawer-close"], "missing blank-area dismiss backdrop for \(edge)")
+
+            let frame = dismissElement.frame
+            #expect(abs(frame.width - 84) <= 2, "expected 84 pt rail dismiss width, got \(frame)")
+            if edge == .trailing {
+                #expect(frame.minX >= 380, "trailing dismiss backdrop intrudes into sidebar: \(frame)")
+                #expect(frame.maxX <= 468, "trailing dismiss backdrop overflows window: \(frame)")
+            } else {
+                #expect(frame.minX <= 2, "leading dismiss backdrop misses screen edge: \(frame)")
+                #expect(frame.maxX <= 86, "leading dismiss backdrop intrudes into sidebar: \(frame)")
+            }
+            // Covers above top controls, middle blank area, and bottom margin through the bottom safe area.
+            #expect(frame.minY <= 2, "dismiss backdrop does not reach top edge: \(frame)")
+            #expect(frame.maxY >= 798, "dismiss backdrop does not reach bottom safe area: \(frame)")
+            #expect(frame.height >= 796, "dismiss backdrop height too small: \(frame)")
+            #expect(dismissElement.object.accessibilityTraits.contains(.button))
+
+            // Rail action buttons stay accessible and trigger only their own action without closing.
+            let closeButton = try #require(byID["duo-folded-drawer-close"])
+            let newChatButton = try #require(byID["sidebar-new"])
+            let settingsButton = try #require(byID["sidebar-settings"])
+            let searchButton = try #require(byID["sidebar-search"])
+            #expect(closeButton.frame.width > 0 && closeButton.frame.height > 0)
+            #expect(newChatButton.frame.maxY < settingsButton.frame.minY)
+
+            try #require(newChatButton.object.accessibilityActivate())
+            try #require(settingsButton.object.accessibilityActivate())
+            try #require(searchButton.object.accessibilityActivate())
+            #expect(newChatTaps == 1)
+            #expect(settingsTaps == 1)
+            #expect(searchTaps == 1)
+            #expect(drawer.isOut)
+            #expect(drawer.progress == 1)
+
+            // Activating the blank-area dismiss backdrop closes the drawer via AssistantDrawer.close().
+            let activated = dismissElement.object.accessibilityActivate()
+            #expect(activated)
+            #expect(!drawer.isOut)
+            #expect(drawer.progress == 0)
+            #expect(DuoFoldedCodexDrawerLayout.railMode(progress: drawer.progress) == .closed)
+
+            await Self.settleLayout(in: window)
+            let dismissedElements = Self.windowElements(in: window)
+            #expect(!dismissedElements.contains { $0.id == "assistant-drawer-close" })
+        }
+    }
+
+    @Test("Both ShellView and SidebarRoot share AssistantDrawerLayout Codex overlay rail wiring")
+    func codexOverlaySharedAcrossShellAndSidebarRoot() throws {
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let drawerLayout = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantDrawerLayout.swift"),
+            encoding: .utf8
+        )
+        let shellView = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Shell/ShellView.swift"),
+            encoding: .utf8
+        )
+        let splitNavigation = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/SplitNavigation.swift"),
+            encoding: .utf8
+        )
+
+        #expect(drawerLayout.contains("DuoFoldedCodexRailOverlay(drawer: drawer, edge: edge)"))
+        #expect(shellView.contains("codexRailEdge: railEdge"))
+        #expect(shellView.contains("DuoFoldedCodexRail("))
+        #expect(splitNavigation.contains("codexRailEdge: sideBarEdge"))
+        #expect(splitNavigation.contains("DuoFoldedUnifiedCodexRail(state: unified, drawer: drawer)"))
+    }
+
+    @MainActor
+    private static func windowElements(in window: UIWindow) -> [RuntimeCLI.Element] {
+        RuntimeCLI.elements(matching: [:])
+            .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+    }
+
+    @MainActor
+    private static func settleLayout(in window: UIWindow) async {
+        for _ in 0..<4 {
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        window.layoutIfNeeded()
+    }
+
+    @MainActor
+    private static func setAutomation(_ on: Bool) throws {
+        let handle = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        defer { dlclose(handle) }
+        let set = try #require(dlsym(handle, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: Enable.self)(on ? 1 : 0)
     }
 }

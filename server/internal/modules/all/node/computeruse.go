@@ -19,6 +19,7 @@ import (
 // node lists no ego program in node.info.
 func init() {
 	computerport.ProvideBrowser("computer-use", computerUseBrowserBridge{})
+	computerport.ProvideBrowserShutdown(nodebrowser.CloseManagedCDPBrowsers)
 }
 
 // fillTakerOnce installs the core secret-stage ticket taker into the module before its first fill call. It is static

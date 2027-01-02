@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 type digestDelivery struct {
@@ -26,7 +26,7 @@ func (delivery *digestDelivery) BeginDigest(context.Context) (func(), bool) {
 	return func() { delivery.steps = append(delivery.steps, "release") }, true
 }
 
-func (*digestDelivery) EnrichComments(comments []db.ReviewComment, _ string) []db.ReviewComment {
+func (*digestDelivery) EnrichComments(comments []reviewstore.ReviewComment, _ string) []reviewstore.ReviewComment {
 	return comments
 }
 
@@ -53,11 +53,11 @@ func (*digestDelivery) Logf(string, ...any) {}
 
 type digestQueue struct {
 	Store
-	read func(time.Time, int) ([]db.ReviewCommentDigestBatch, error)
+	read func(time.Time, int) ([]reviewstore.ReviewCommentDigestBatch, error)
 	mark func([]string) error
 }
 
-func (queue digestQueue) PendingReviewCommentDigests(_ context.Context, before time.Time, limit int) ([]db.ReviewCommentDigestBatch, error) {
+func (queue digestQueue) PendingReviewCommentDigests(_ context.Context, before time.Time, limit int) ([]reviewstore.ReviewCommentDigestBatch, error) {
 	return queue.read(before, limit)
 }
 
@@ -75,7 +75,7 @@ func TestDigestQuietWindowAndSafetyTick(t *testing.T) {
 			t.Fatal("expected one coalesced wakeup")
 		}
 		cutoffs := make(chan time.Time, 2)
-		queue := digestQueue{read: func(before time.Time, limit int) ([]db.ReviewCommentDigestBatch, error) {
+		queue := digestQueue{read: func(before time.Time, limit int) ([]reviewstore.ReviewCommentDigestBatch, error) {
 			if limit != 32 {
 				t.Errorf("batch limit = %d", limit)
 			}
@@ -105,12 +105,12 @@ func TestDigestQuietWindowAndSafetyTick(t *testing.T) {
 func TestDigestPartialFailureKeepsDeliveryOrderAndFirstError(t *testing.T) {
 	delivery := &digestDelivery{failNotify: errors.New("push unavailable")}
 	queue := digestQueue{
-		read: func(time.Time, int) ([]db.ReviewCommentDigestBatch, error) {
-			batches := []db.ReviewCommentDigestBatch{{}}
+		read: func(time.Time, int) ([]reviewstore.ReviewCommentDigestBatch, error) {
+			batches := []reviewstore.ReviewCommentDigestBatch{{}}
 			for _, id := range []string{"first", "second", "third"} {
-				batches = append(batches, db.ReviewCommentDigestBatch{
-					Snapshot: db.ReviewSnapshot{ID: id, SourceSession: "session"},
-					Comments: []db.ReviewComment{{ID: id + "-a"}, {ID: id + "-b"}},
+				batches = append(batches, reviewstore.ReviewCommentDigestBatch{
+					Snapshot: reviewstore.ReviewSnapshot{ID: id, SourceSession: "session"},
+					Comments: []reviewstore.ReviewComment{{ID: id + "-a"}, {ID: id + "-b"}},
 				})
 			}
 			return batches, nil
@@ -136,20 +136,20 @@ func TestDigestPartialFailureKeepsDeliveryOrderAndFirstError(t *testing.T) {
 
 type snapshotFailure struct {
 	Store
-	snapshot db.ReviewSnapshot
+	snapshot reviewstore.ReviewSnapshot
 }
 
-func (store snapshotFailure) ReviewSnapshotByID(context.Context, string) (*db.ReviewSnapshot, []db.ReviewSnapshotAsset, []db.ReviewComment, error) {
-	return &store.snapshot, nil, []db.ReviewComment{{Body: "private content"}}, nil
+func (store snapshotFailure) ReviewSnapshotByID(context.Context, string) (*reviewstore.ReviewSnapshot, []reviewstore.ReviewSnapshotAsset, []reviewstore.ReviewComment, error) {
+	return &store.snapshot, nil, []reviewstore.ReviewComment{{Body: "private content"}}, nil
 }
 
-func (snapshotFailure) ListReviewInvites(context.Context, string) ([]db.ReviewSnapshotInvite, error) {
+func (snapshotFailure) ListReviewInvites(context.Context, string) ([]reviewstore.ReviewSnapshotInvite, error) {
 	return nil, context.DeadlineExceeded
 }
 
 func TestOwnerDetailNeverReturnsPartialDataAndInactiveDigestsStayClosed(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
-	for _, snapshot := range []db.ReviewSnapshot{{RevokedAt: &past}, {ExpiresAt: &past}} {
+	for _, snapshot := range []reviewstore.ReviewSnapshot{{RevokedAt: &past}, {ExpiresAt: &past}} {
 		owner := NewOwner(snapshotFailure{snapshot: snapshot}, nil, new(Digests), "owner")
 		request := httptest.NewRequest(http.MethodGet, "/api/v1/review-shares/snapshot", nil)
 		request.SetPathValue("id", "snapshot")

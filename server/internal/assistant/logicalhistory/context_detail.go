@@ -22,12 +22,12 @@ func (c *Component) contextDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	machine, id := c.host.Canonical(r.PathValue("mid")), r.PathValue("sid")
+	machine, id := c.canonical(r.PathValue("mid")), r.PathValue("sid")
 	if err := c.host.ConversationAvailable(ctx, machine, id); err != nil {
 		apierr.Call(w, err)
 		return
 	}
-	devices := c.host.PhysicalDevices()
+	devices := c.PhysicalDevices()
 	if devices == nil {
 		apierr.Call(w, c.host.Refusal(ctx, "unavailable"))
 		return
@@ -35,7 +35,7 @@ func (c *Component) contextDetail(w http.ResponseWriter, r *http.Request) {
 	var activeSegmentID string
 	var activeSegmentOrdinal int
 	if st, ok := c.host.Store().(LogicalConversationStore); ok {
-		conv, err := c.host.LogicalConversation(ctx, st, machine, id)
+		conv, err := c.physicalLogicalConversation(ctx, st, machine, id)
 		if err != nil {
 			apierr.Call(w, err)
 			return

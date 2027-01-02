@@ -119,8 +119,7 @@ func (f *fakeHubAN1) helloNow() assistantwire.Hello {
 // NewPrefs(true, 1, 0).
 type hostAN1 struct {
 	fakeHost
-	hub    *fakeHubAN1
-	models *models.Component
+	hub *fakeHubAN1
 }
 
 func (h hostAN1) Hello(context.Context) assistantwire.Hello { return h.hub.helloNow() }
@@ -129,8 +128,6 @@ func (h hostAN1) Hello(context.Context) assistantwire.Hello { return h.hub.hello
 func (h hostAN1) Lang(ctx context.Context) i18n.Lang {
 	return i18n.Lang(h.Hello(ctx).Locale).Or(i18n.Default)
 }
-
-func (h hostAN1) Models() *models.Component { return h.models }
 
 // Call is the root Service's call as it reaches the hub here: the params as JSON, the hub's answer read into out. On
 // namingFixture's Service nothing on the way changes these calls: its memStore keeps no logical conversations, no
@@ -178,8 +175,8 @@ func newComponentOnAN1(t testing.TB, f *fakeHubAN1, st platform.Store) *Componen
 	b := platformtest.NewBase(t)
 	b.SetStore(st)
 	h := hostAN1{fakeHost: fakeHost{b}, hub: f}
-	h.models = models.New(&modelsHostAN1{service: h})
-	return New(h)
+	m := models.New(&modelsHostAN1{service: h})
+	return New(h, WithCollaborators(nil, func() *models.Component { return m }, nil, nil, nil))
 }
 
 // namingFixtureAN1 is the root's namingFixture (testkit_fleet_test.go), on hostAN1.

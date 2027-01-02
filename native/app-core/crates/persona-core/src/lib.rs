@@ -6,6 +6,9 @@
 mod apple_text;
 mod compat;
 mod fold_input;
+#[cfg(feature = "frame-replay")]
+mod frame_replay;
+mod hub_url;
 mod markdown_syntax;
 #[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
 mod projection_input;
@@ -23,6 +26,7 @@ pub mod agent_names;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod approval_policy;
 pub mod attention;
 pub mod attention_decay;
 pub mod background_fold;
@@ -37,6 +41,7 @@ pub mod card_actions_wire;
 pub mod chat_export;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
+pub mod comments;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
@@ -58,6 +63,7 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod minutes_wait;
@@ -74,6 +80,12 @@ pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
 pub mod screen_input;
+#[cfg(feature = "frame-replay")]
+pub mod screen_link;
+#[cfg(feature = "screen-tiers")]
+pub mod screen_tiers;
+#[cfg(feature = "frame-replay")]
+pub mod screen_video;
 pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;
@@ -88,6 +100,7 @@ pub mod sync;
 pub mod task_index;
 pub mod time_rule;
 pub mod todo_counts;
+pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;
