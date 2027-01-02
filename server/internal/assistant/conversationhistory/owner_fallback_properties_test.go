@@ -208,14 +208,15 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 		}
 
 		// Persist claims and reload: a later batch must not reuse a now-numbered row.
+		store := &propClaimStore{rows: storeRows}
+		batch.Claim(context.Background(), store)
+		// Only claims that survived the durable write (Claim clears lost/ambiguous ones) are considered persisted.
 		claimedCIDs := map[string]bool{}
 		for i := range batch.obs {
 			if batch.obs[i].claim != "" {
 				claimedCIDs[receipts.rows[batch.obs[i].claimRow].clientMsgID] = true
 			}
 		}
-		store := &propClaimStore{rows: storeRows}
-		batch.Claim(context.Background(), store)
 		reloaded := newOwnerReceipts(flattenStoreRows(storeRows), pairSeg, true)
 		reloaded.segmentPairs = map[string][2]string{"seg2": {"m", "s2"}}
 		batch2 := reloaded.NewReceiptBatch(false)
