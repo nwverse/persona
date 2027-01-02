@@ -147,7 +147,7 @@ func TestMarketAutoUpgradeUsesCompatibleReleaseAndReopensSignedCatalog(t *testin
 		t.Fatalf("active release or upgrade hint missing: %+v", item)
 	}
 	choice, err := h.findBundleChoice("example-ui", nil, view.ID)
-	if err != nil || choice.manifest.Version != "1.5.0" {
+	if err != nil || choice.Manifest().Version != "1.5.0" {
 		t.Fatalf("bundle resolved a different release: %+v, %v", choice, err)
 	}
 	if up := upgradeOf(t, mux, token); up["to"] != "1.5.0" || up["state"] != upgradeAvailable {

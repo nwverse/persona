@@ -65,7 +65,7 @@ func (h *Manager) handoffReview(ctx context.Context, l i18n.Lang, p *extension.E
 		line.Detail = i18n.T(l, "extension-status.pending_permissions")
 	case !item.Upgradable:
 		line.Detail = i18n.T(l, "hub-extension_autoupgrade.review_cannot_replace")
-	case !h.planBundle(ctx, e.Parsed, s.rec.ID).alone(): // the confirmation installs one package at a time
+	case !h.installsAlone(ctx, e.Parsed, s.rec.ID): // the confirmation installs one package at a time
 		line.Detail = i18n.T(l, "hub-extension_autoupgrade.review_brings_others")
 	default:
 		line.Ready, line.Version, line.Digest, line.Permissions = true, item.Version, extension.Digest(e.Parsed), item.Permissions

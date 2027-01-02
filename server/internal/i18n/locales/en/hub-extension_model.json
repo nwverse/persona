@@ -8,6 +8,8 @@
   "market_not_registered": "Marketplace {spec} isn’t added",
   "not_in_markets": "None of the added marketplaces has it",
   "unresolved": "{id} ({why})",
+  "skipped_member": "“{id}” will be left out. {why}",
+  "empty_pack": "None of its members can be installed on this Persona server",
   "too_deep": "dependencies too deep",
   "list_separator": ", ",
   "has_dependents": "These extensions use it: {names}. Turn them off too?",

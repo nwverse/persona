@@ -8,6 +8,8 @@
   "market_not_registered": "マーケット {spec} は登録されていません",
   "not_in_markets": "登録済みのどのマーケットにもありません",
   "unresolved": "{id}（{why}）",
+  "skipped_member": "「{id}」はインストールされません。{why}",
+  "empty_pack": "この Persona サーバーにインストールできるメンバーがありません",
   "too_deep": "依存関係が深すぎます",
   "list_separator": "、",
   "has_dependents": "次の拡張機能がこれを使っています：{names}。まとめてオフにしますか？",
