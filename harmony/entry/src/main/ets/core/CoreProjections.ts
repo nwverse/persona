@@ -104,6 +104,10 @@ export interface CoreProjectionHooks {
   coreProjectPeopleLookupBounds?: (input: string) => string;
   coreProjectMainChatBackground?: (input: string) => string;
   coreProjectOnboardPresets?: (input: string) => string;
+  /** Optional off-thread checks only. Never open a link or replace a live count from a replay. */
+  coreProjectPreviewHandoff?: ReplayHook;
+  coreProjectPlanContinuation?: ReplayHook;
+  coreProjectPersonaCards?: ReplayHook;
   /** Retained document and roster previews only. Call off the UI thread. */
   coreProjectSpeakersNames?: (input: string) => string;
   coreProjectMinutesOverview?: (input: string) => string;
@@ -203,6 +207,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPeopleLookupBounds) next.coreProjectPeopleLookupBounds = source.coreProjectPeopleLookupBounds;
   if (source.coreProjectMainChatBackground) next.coreProjectMainChatBackground = source.coreProjectMainChatBackground;
   if (source.coreProjectOnboardPresets) next.coreProjectOnboardPresets = source.coreProjectOnboardPresets;
+  if (source.coreProjectPreviewHandoff) next.coreProjectPreviewHandoff = source.coreProjectPreviewHandoff;
+  if (source.coreProjectPlanContinuation) next.coreProjectPlanContinuation = source.coreProjectPlanContinuation;
+  if (source.coreProjectPersonaCards) next.coreProjectPersonaCards = source.coreProjectPersonaCards;
   if (source.coreProjectSpeakersNames) next.coreProjectSpeakersNames = source.coreProjectSpeakersNames;
   if (source.coreProjectMinutesOverview) next.coreProjectMinutesOverview = source.coreProjectMinutesOverview;
   if (source.coreProjectMinutesDebates) next.coreProjectMinutesDebates = source.coreProjectMinutesDebates;
@@ -328,6 +335,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (people) merged.coreProjectPeopleLookupBounds = people;
   if (background) merged.coreProjectMainChatBackground = background;
   if (presets) merged.coreProjectOnboardPresets = presets;
+  const handoff = optionalReplay(() => hooks.coreProjectPreviewHandoff);
+  const continuation = optionalReplay(() => hooks.coreProjectPlanContinuation);
+  const cards = optionalReplay(() => hooks.coreProjectPersonaCards);
+  if (handoff) merged.coreProjectPreviewHandoff = handoff;
+  if (continuation) merged.coreProjectPlanContinuation = continuation;
+  if (cards) merged.coreProjectPersonaCards = cards;
   if (hooks.coreProjectSpeakersNames) merged.coreProjectSpeakersNames = hooks.coreProjectSpeakersNames;
   if (hooks.coreProjectMinutesOverview) merged.coreProjectMinutesOverview = hooks.coreProjectMinutesOverview;
   if (hooks.coreProjectMinutesDebates) merged.coreProjectMinutesDebates = hooks.coreProjectMinutesDebates;
@@ -568,6 +581,18 @@ export function projectMainChatBackgroundOrFallback<T>(input: string, decode: (j
 export function projectOnboardPresetsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectOnboardPresets, input, decode, pureTS);
+}
+
+export function projectPreviewHandoffOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPreviewHandoff, input, decode, pureTS);
+}
+
+export function projectPlanContinuationOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPlanContinuation, input, decode, pureTS);
+}
+
+export function projectPersonaCardsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPersonaCards, input, decode, pureTS);
 }
 
 export function projectSpeakersNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

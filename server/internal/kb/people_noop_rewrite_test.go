@@ -565,7 +565,7 @@ func TestPersonNoopAndRealWritesConcurrentRace(t *testing.T) {
 						errs <- err
 					}
 				case 1:
-					e.syncDerivedPersonScore(pid, ts)
+					e.syncDerivedPersonScore(t.Context(), pid, ts)
 					e.WritePersonSummary(pid)
 				case 2:
 					if _, err := st.putProfile(pid, "ext:race", sampleProfile("Stable fact"), ts); err != nil {
@@ -892,17 +892,17 @@ func TestDerivedPersonScoreDeadbandAndTierBoundaries(t *testing.T) {
 	// Same-tier +9 (45 -> 54) and -9 (45 -> 36) must be skipped.
 	setPerson("P2", 45)
 	setChatRel("P2", 83) // round(83 * 0.65) = 54 (+9)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(time.Minute)); written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(time.Minute)); written {
 		t.Fatal("same-tier +9 delta should be skipped")
 	}
 	setChatRel("P2", 55) // round(55 * 0.65) = 36 (-9)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(2*time.Minute)); written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(2*time.Minute)); written {
 		t.Fatal("same-tier -9 delta should be skipped")
 	}
 
 	// Same-tier +10 (45 -> 55) must persist.
 	setChatRel("P2", 85) // round(85 * 0.65) = 55 (+10)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(3*time.Minute)); !written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(3*time.Minute)); !written {
 		t.Fatal("same-tier +10 delta should persist")
 	}
 	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 55 {
@@ -912,7 +912,7 @@ func TestDerivedPersonScoreDeadbandAndTierBoundaries(t *testing.T) {
 	// Same-tier -10 (45 -> 35) must persist.
 	setPerson("P2", 45)
 	setChatRel("P2", 54) // round(54 * 0.65) = 35 (-10)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(4*time.Minute)); !written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(4*time.Minute)); !written {
 		t.Fatal("same-tier -10 delta should persist")
 	}
 	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 35 {
@@ -922,7 +922,7 @@ func TestDerivedPersonScoreDeadbandAndTierBoundaries(t *testing.T) {
 	// Cross-tier P3/29 -> P2/30 (delta 1) must persist.
 	setPerson("P3", 29)
 	setChatRel("P2", 46) // round(46 * 0.65) = 30 (P2)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(5*time.Minute)); !written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(5*time.Minute)); !written {
 		t.Fatal("cross-tier 29->30 (P3->P2) should persist")
 	}
 	if p, _ := st.Person(pid); p.Importance != "P2" || p.Relevance != 30 {
@@ -932,7 +932,7 @@ func TestDerivedPersonScoreDeadbandAndTierBoundaries(t *testing.T) {
 	// Cross-tier P2/59 -> P1/60 (delta 1) must persist.
 	setPerson("P2", 59)
 	setChatRel("P1", 92) // round(92 * 0.65) = 60 (P1)
-	if written := e.syncDerivedPersonScore(pid, baseAt.Add(6*time.Minute)); !written {
+	if written := e.syncDerivedPersonScore(t.Context(), pid, baseAt.Add(6*time.Minute)); !written {
 		t.Fatal("cross-tier 59->60 (P2->P1) should persist")
 	}
 	if p, _ := st.Person(pid); p.Importance != "P1" || p.Relevance != 60 {
