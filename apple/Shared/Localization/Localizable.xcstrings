@@ -356515,6 +356515,52 @@
         "ja": { "stringUnit": { "state": "translated", "value": "確認が必要" } }
       }
     },
+    "The current main chat runs on %@. %@ applies to a new main chat, not this one.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current main chat runs on %1$@. %2$@ applies to a new main chat, not this one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前主对话正在使用 %1$@。%2$@ 仅适用于新建的主对话，不会影响当前对话。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のメインチャットは %1$@ を使っています。%2$@ はこのチャットではなく、新しいメインチャットに適用されます。"
+          }
+        }
+      }
+    },
+    "This main chat runs on %@. New main chats are set to use %@; start one to switch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This main chat runs on %1$@. New main chats are set to use %2$@; start one to switch."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前主对话使用 %1$@。新建主对话已设为使用 %2$@，新建即可切换。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメインチャットは %1$@ を使っています。新しいメインチャットの既定は %2$@ です。新規作成して切り替えられます。"
+          }
+        }
+      }
+    },
     "Read the group with /read": {
       "extractionState": "manual",
       "localizations": {

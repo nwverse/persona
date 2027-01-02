@@ -88,6 +88,120 @@ nonisolated enum AssistantModelChoice {
         return nil
     }
 
+    /// A confirmed Main-chat-setting mismatch: both launchers are known and their agent kinds differ (#4662; aligns
+    /// with Web's `mainChatAgentMismatch` in `web/src/lib/assistant-models.ts`).
+    struct MainChatAgentMismatch: Equatable, Sendable {
+        var configuredLauncher: String
+        var configuredAgent: String
+        var actualLauncher: String
+        var actualAgent: String
+
+        /// Stable dismissal signature: dismissing hides the notice until either the running or configured launcher changes.
+        var signature: String { "\(actualLauncher)->\(configuredLauncher)" }
+    }
+
+    /// Strips Model Configuration's `launcher.` prefix when comparing against a session's bare launcher name.
+    static func canonicalLauncher(_ name: String) -> String {
+        name.hasPrefix("launcher.") ? String(name.dropFirst("launcher.".count)) : name
+    }
+
+    /// Conservative mismatch check for a running Main chat against a loaded launcher catalog (`response`).
+    /// Returns `nil` for non-main chats, an unloaded catalog, a conversation with its own saved pick (`modelPick`),
+    /// an unknown default launcher, or a same-kind default that needs no switch.
+    static func mainChatAgentMismatch(
+        session: Session?,
+        isMain: Bool,
+        response: APIClient.LaunchersResponse?,
+        configLauncher: String? = nil
+    ) -> MainChatAgentMismatch? {
+        guard isMain, let session, !(session.modelPick?.hasSelection ?? false),
+              let actualLauncher = sessionActualLauncher(session),
+              let response else { return nil }
+        guard let configuredRaw = response.default?.launcher?.emptyAsNil ?? configLauncher?.emptyAsNil else {
+            return nil
+        }
+        let configuredCanonical = canonicalLauncher(configuredRaw)
+        guard configuredCanonical != canonicalLauncher(actualLauncher) else { return nil }
+        guard let configured = response.launchers.first(where: { $0.name == configuredRaw })
+            ?? response.launchers.first(where: { canonicalLauncher($0.name) == configuredCanonical }) else {
+            return nil
+        }
+        let configuredEngine = launcherEngine(configured)
+        let actualEngine = sessionEngine(session)
+        guard isOtherEngine(sessionAgent: actualEngine, launcherAgent: configuredEngine)
+            || switchNeeded(session: session, target: configured) else {
+            return nil
+        }
+        return MainChatAgentMismatch(
+            configuredLauncher: configuredRaw,
+            configuredAgent: agentID(configuredEngine),
+            actualLauncher: actualLauncher,
+            actualAgent: agentID(actualEngine)
+        )
+    }
+
+    /// Overload for Model Configuration (`ModelPurposeView`), which has `[ModelProvider]` instead of
+    /// `APIClient.LaunchersResponse`. Maps providers to `Launcher` (preserving `provider.agent`, with canonical built-in
+    /// ID fallback when `agent` metadata is absent) and delegates to the single shared predicate above.
+    static func mainChatAgentMismatch(
+        session: Session?,
+        configuredProviderID: String?,
+        providers: [ModelProvider]
+    ) -> MainChatAgentMismatch? {
+        guard let configuredProviderID = configuredProviderID?.emptyAsNil, !providers.isEmpty else { return nil }
+        let launchers = providers.map { provider -> Launcher in
+            let fallbackAgent: String? = switch canonicalLauncher(provider.id) {
+            case "codex": "codex"
+            case "agy": "agy"
+            case "cursor": "cursor"
+            case "omp": "omp"
+            case "traex": "traex"
+            case "pi": "pi"
+            case "opencode": "opencode"
+            case "dsh": "dsh"
+            case "grok": "grok"
+            case "gemini": "gemini"
+            case "qwen": "qwen"
+            case "kimi": "kimi"
+            case "droid": "droid"
+            default: nil
+            }
+            return Launcher(
+                name: provider.id,
+                displayName: provider.name,
+                agent: provider.agent?.emptyAsNil ?? fallbackAgent,
+                source: provider.source
+            )
+        }
+        let synthetic = APIClient.LaunchersResponse(
+            launchers: launchers,
+            default: LauncherDefault(provider: configuredProviderID, model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+        return mainChatAgentMismatch(session: session, isMain: true, response: synthetic)
+    }
+
+    /// Human-readable title for a launcher referenced by a Main-chat mismatch notice.
+    static func launcherTitle(_ launcher: String, in response: APIClient.LaunchersResponse?) -> String {
+        let canonical = canonicalLauncher(launcher)
+        if let matched = response?.launchers.first(where: { $0.name == launcher })
+            ?? response?.launchers.first(where: { canonicalLauncher($0.name) == canonical }) {
+            return matched.title
+        }
+        return Launcher.builtinTitle(name: canonical)
+    }
+
+    /// Human-readable title for a launcher referenced by a Model Configuration mismatch notice.
+    static func providerTitle(_ launcher: String, in providers: [ModelProvider]) -> String {
+        let canonical = canonicalLauncher(launcher)
+        if let matched = providers.first(where: { $0.id == launcher })
+            ?? providers.first(where: { $0.id == "launcher.\(canonical)" })
+            ?? providers.first(where: { canonicalLauncher($0.id) == canonical }) {
+            return matched.name
+        }
+        return Launcher.builtinTitle(name: canonical)
+    }
+
     private static func defaultConflictsWithRunningSession(
         session: Session,
         defaultLauncher: String,

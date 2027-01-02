@@ -1074,10 +1074,16 @@ struct AssistantTopBar: View {
         model.toast = Toast(String(localized: "Using \(what) from the next message"), style: .success)
     }
 
-    /// What the conversation runs with no pick of its own: Main Chat the launcher in Settings › Assistant, another its own.
+    /// What the conversation runs with no pick of its own: Main Chat follows Settings › Models unless the configured
+    /// default uses another agent kind than the running main session; side chats keep their own.
     private var defaultLauncher: String {
         if let key, key != model.assistantMain, let l = session?.launcher, !l.isEmpty { return l }
-        return model.assistantConfig?.launcher ?? "claude"
+        return AssistantCopyText.mainLauncher(
+            session: session,
+            pickedLauncher: nil,
+            configuredLauncher: model.assistantConfig?.launcher,
+            response: key.flatMap { AssistantCopyText.mainCatalog($0, in: model) }
+        )
     }
 
     private func pickDefault() {
@@ -1564,11 +1570,62 @@ private struct AssistantTopBarMenuView: View {
 /// What Copy Info puts on the clipboard: enough for another agent (or the user at a terminal) to find this conversation.
 /// The face's menu copies it, and on iPhone Duo open the main conversation's row (#2623).
 nonisolated enum AssistantCopyText {
+    /// Pure resolution for the main conversation's displayed launcher (#4662): an explicit pick wins; otherwise a
+    /// configured default of another agent kind never replaces what the running main session actually runs.
+    static func mainLauncher(
+        session: Session?,
+        pickedLauncher: String?,
+        configuredLauncher: String?,
+        response: APIClient.LaunchersResponse?
+    ) -> String {
+        if let picked = pickedLauncher, !picked.isEmpty { return picked }
+        if let session {
+            // A picked execution route has no launcher name, so show its `providerID`, as the model sheet and the web do.
+            if session.modelPick?.hasSelection == true {
+                return AssistantModelChoice.effective(session: session, response: response, rule: .main).providerID
+            }
+            if let response {
+                return AssistantModelChoice.effective(session: session, response: response, rule: .main).launcher
+            }
+            if let configured = configuredLauncher, !configured.isEmpty {
+                let actual = AssistantModelChoice.sessionActualLauncher(session)
+                let canonicalConfigured = AssistantModelChoice.canonicalLauncher(configured)
+                if let actual, AssistantModelChoice.isOtherEngine(
+                    sessionAgent: AssistantModelChoice.sessionEngine(session) ?? actual,
+                    launcherAgent: canonicalConfigured
+                ) {
+                    return actual
+                }
+                return canonicalConfigured
+            }
+            return AssistantModelChoice.sessionActualLauncher(session) ?? "claude"
+        }
+        return configuredLauncher.flatMap { $0.isEmpty ? nil : AssistantModelChoice.canonicalLauncher($0) } ?? "claude"
+    }
+
+    /// The main chat's launcher catalog, cached under the computer that runs the chat, which may not be the one in its key.
+    @MainActor static func mainCatalog(_ key: SessionKey, in model: AppModel) -> APIClient.LaunchersResponse? {
+        model.cachedAssistantLaunchers(model.session(key)?.executionMachineRef ?? key.machineRef, main: true)
+    }
+
     /// The conversation's launcher (the next message uses it) or, with none (the new-conversation page), the default one.
     @MainActor static func launcher(_ key: SessionKey?, in model: AppModel) -> String {
-        // The main conversation follows Settings › Assistant (the hub sends it there), side ones keep their own.
-        if let key, key == model.assistantMain, let l = model.assistantLaunchers[key] ?? model.assistantConfig?.launcher { return l }
-        if let key { return model.assistantLaunchers[key] ?? model.session(key)?.launcher ?? model.assistantConfig?.launcher ?? "claude" }
+        if let key, key == model.assistantMain {
+            return mainLauncher(
+                session: model.session(key),
+                pickedLauncher: model.assistantLaunchers[key],
+                configuredLauncher: model.assistantConfig?.launcher,
+                response: mainCatalog(key, in: model)
+            )
+        }
+        if let key {
+            if let picked = model.assistantLaunchers[key], !picked.isEmpty { return picked }
+            if let session = model.session(key) {
+                if let pick = session.modelPick, pick.hasSelection, !pick.launcher.isEmpty { return pick.launcher }
+                if let actual = AssistantModelChoice.sessionActualLauncher(session) { return actual }
+            }
+            return model.assistantConfig?.launcher ?? "claude"
+        }
         return model.assistantConfig?.launcher ?? "claude"
     }
 

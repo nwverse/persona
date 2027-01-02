@@ -1113,4 +1113,158 @@ struct AssistantModelChoiceTests {
         #expect(hub.sent("GET", "/api/v1/machines/box/launchers").first?.query == ["purpose": "assistant.main"])
     }
 
+    // MARK: Main-chat other-agent default mismatch (#4662)
+
+    @Test func mainChatAgentMismatchDetectsConfirmedCrossKindDefaultAndStaysConservative() throws {
+        let claudeSession = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","model":"opus","assistant":true}"#.utf8))
+        let codexSession = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"codex","agent":"codex","model":"gpt-5.5","assistant":true}"#.utf8))
+        let pickedSession = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","model":"opus","assistant":true,"model_pick":{"launcher":"claude","model":"sonnet"}}"#.utf8))
+        let catalog = response(
+            launchers: [
+                Launcher(name: "claude", displayName: "Claude Code", agent: "claude", source: "builtin"),
+                Launcher(name: "claude-alt", displayName: "Team Claude", agent: "claude", source: "persona"),
+                Launcher(name: "codex-gw", displayName: "Codex Gateway", agent: "codex", source: "persona"),
+                Launcher(name: "agy", displayName: "Antigravity CLI", agent: "antigravity", assistant: true, source: "agy"),
+            ],
+            default: def(launcher: "codex-gw", model: "gpt-5.5")
+        )
+
+        // Confirmed Claude -> Codex mismatch.
+        let claudeToCodex = try #require(AssistantModelChoice.mainChatAgentMismatch(
+            session: claudeSession, isMain: true, response: catalog
+        ))
+        #expect(claudeToCodex == AssistantModelChoice.MainChatAgentMismatch(
+            configuredLauncher: "codex-gw", configuredAgent: "codex",
+            actualLauncher: "claude", actualAgent: "claude"
+        ))
+        #expect(claudeToCodex.signature == "claude->codex-gw")
+        #expect(AssistantModelChoice.launcherTitle(claudeToCodex.actualLauncher, in: catalog) == "Claude Code")
+        #expect(AssistantModelChoice.launcherTitle(claudeToCodex.configuredLauncher, in: catalog) == "Codex Gateway")
+
+        // Confirmed Codex -> Claude mismatch via configLauncher fallback with `launcher.` prefix.
+        let codexCatalog = response(launchers: catalog.launchers, default: nil)
+        let codexToClaude = try #require(AssistantModelChoice.mainChatAgentMismatch(
+            session: codexSession, isMain: true, response: codexCatalog, configLauncher: "launcher.claude-alt"
+        ))
+        #expect(codexToClaude.configuredAgent == "claude" && codexToClaude.actualAgent == "codex")
+
+        // Confirmed Claude -> Antigravity mismatch.
+        let agyCatalog = response(launchers: catalog.launchers, default: def(launcher: "agy", model: nil))
+        let claudeToAgy = try #require(AssistantModelChoice.mainChatAgentMismatch(
+            session: claudeSession, isMain: true, response: agyCatalog
+        ))
+        #expect(claudeToAgy.configuredAgent == "agy" && claudeToAgy.actualAgent == "claude")
+
+        // Negative controls: same-kind default, unloaded list, unknown default, saved pick, and non-main chat stay silent.
+        let sameKind = response(launchers: catalog.launchers, default: def(launcher: "claude-alt", model: "sonnet"))
+        #expect(AssistantModelChoice.mainChatAgentMismatch(session: claudeSession, isMain: true, response: sameKind) == nil)
+        #expect(AssistantModelChoice.mainChatAgentMismatch(session: claudeSession, isMain: true, response: nil, configLauncher: "codex-gw") == nil)
+        let unknownDefault = response(launchers: catalog.launchers, default: def(launcher: "removed-codex", model: nil))
+        #expect(AssistantModelChoice.mainChatAgentMismatch(session: claudeSession, isMain: true, response: unknownDefault) == nil)
+        #expect(AssistantModelChoice.mainChatAgentMismatch(session: pickedSession, isMain: true, response: catalog) == nil)
+        #expect(AssistantModelChoice.mainChatAgentMismatch(session: claudeSession, isMain: false, response: catalog) == nil)
+    }
+
+    @Test func mainChatAgentNoticeArbitrationAndDismissalsFollowSignature() {
+        #expect(MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: false, hasModelFallback: false,
+            hasUltracodeLost: false, hasCompaction: false, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: false, hasCritical: false, hasModelFallback: false,
+            hasUltracodeLost: false, hasCompaction: false, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: true, hasModelFallback: false,
+            hasUltracodeLost: false, hasCompaction: false, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: false, hasModelFallback: true,
+            hasUltracodeLost: false, hasCompaction: false, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: false, hasModelFallback: false,
+            hasUltracodeLost: true, hasCompaction: false, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: false, hasModelFallback: false,
+            hasUltracodeLost: false, hasCompaction: true, hasPushHealth: false
+        ))
+        #expect(!MainChatAgentNotice.shouldShow(
+            hasMismatch: true, hasCritical: false, hasModelFallback: false,
+            hasUltracodeLost: false, hasCompaction: false, hasPushHealth: true
+        ))
+
+        let suite = "MainAgentNoticeDismissalsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MainAgentNoticeDismissals(defaults: defaults)
+        let key = SessionKey(group: "g1", machineID: "box", sessionID: "main")
+        #expect(!store.isDismissed(key, signature: "claude->codex"))
+        store.dismiss(key, signature: "claude->codex")
+        #expect(store.isDismissed(key, signature: "claude->codex"))
+        #expect(!store.isDismissed(key, signature: "claude->agy"))
+
+        // Persists across store reloads until the mismatch signature changes.
+        let reloaded = MainAgentNoticeDismissals(defaults: defaults)
+        #expect(reloaded.isDismissed(key, signature: "claude->codex"))
+        #expect(!reloaded.isDismissed(key, signature: "codex->claude"))
+    }
+
+    @Test func modelPurposeEditorMainChatAgentNoticeFollowsDraftAndScope() throws {
+        let claudeMain = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","assistant":true}"#.utf8))
+        let providers = [
+            ModelProvider(id: "launcher.claude", name: "Claude Code", kind: "launcher", agent: "claude"),
+            ModelProvider(id: "launcher.claude-alt", name: "Team Claude", kind: "launcher", agent: "claude"),
+            ModelProvider(id: "launcher.codex", name: "Codex", kind: "launcher", agent: nil),
+        ]
+        func purpose(id: String, effectiveProvider: String?) throws -> ModelPurpose {
+            let eff = effectiveProvider.map { #"{"provider":"\#($0)"}"# } ?? "{}"
+            return try JSON.decoder.decode(ModelPurpose.self, from: Data(
+                #"{"id":"\#(id)","name":"Main Chat","group":"Assistant","kind":"launcher","override":{},"effective":\#(eff),"revision":1}"#.utf8))
+        }
+
+        let mainPurpose = try purpose(id: "assistant.main", effectiveProvider: "launcher.claude")
+        let assistantPurpose = try purpose(id: "assistant", effectiveProvider: "launcher.codex")
+        let agentPurpose = try purpose(id: "agent.new", effectiveProvider: "launcher.codex")
+
+        // Same-kind effective default stays silent; changing draft to Codex explains the mismatch live.
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: mainPurpose, draftProvider: nil, providers: providers, mainSession: claudeMain
+        ) == nil)
+        let draftNotice = try #require(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: mainPurpose, draftProvider: "launcher.codex", providers: providers, mainSession: claudeMain
+        ))
+        #expect(draftNotice.contains("Claude Code") && draftNotice.contains("Codex"))
+
+        // Switching draft back to a same-kind provider suppresses the notice.
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: mainPurpose, draftProvider: "launcher.claude-alt", providers: providers, mainSession: claudeMain
+        ) == nil)
+
+        // Legacy `assistant` purpose shows the saved cross-kind mismatch too.
+        let savedNotice = try #require(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: assistantPurpose, draftProvider: nil, providers: providers, mainSession: claudeMain
+        ))
+        #expect(savedNotice.contains("Claude Code") && savedNotice.contains("Codex"))
+
+        // Non-main purposes, non-current owners, unknown providers, and missing main sessions stay silent.
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: agentPurpose, draftProvider: "launcher.codex", providers: providers, mainSession: claudeMain
+        ) == nil)
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .defaultAssistant, purpose: mainPurpose, draftProvider: "launcher.codex", providers: providers, mainSession: claudeMain
+        ) == nil)
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: mainPurpose, draftProvider: "launcher.missing", providers: providers, mainSession: claudeMain
+        ) == nil)
+        #expect(ModelPurposeEditorView.mainChatAgentNotice(
+            owner: .current, purpose: mainPurpose, draftProvider: "launcher.codex", providers: providers, mainSession: nil
+        ) == nil)
+    }
+
 }

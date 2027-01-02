@@ -1144,4 +1144,102 @@ struct AssistantTopBarTests {
             usesCompactFloatingTopBar: false
         ) == .hidden)
     }
+
+    @Test func mainLauncherKeepsRunningSessionOnCrossEngineDefault() throws {
+        let claudeMain = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","assistant":true}"#.utf8))
+        let codexMain = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"main","launcher":"codex","agent":"codex","assistant":true}"#.utf8))
+        let catalog = APIClient.LaunchersResponse(
+            launchers: [
+                Launcher(name: "claude", agent: "claude", source: "builtin"),
+                Launcher(name: "claude-alt", agent: "claude", source: "persona"),
+                Launcher(name: "codex-gw", agent: "codex", source: "persona"),
+            ],
+            default: LauncherDefault(provider: "launcher.codex-gw", model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+
+        // With loaded catalog: cross-engine Main chat default does not replace the running Claude session.
+        #expect(AssistantCopyText.mainLauncher(
+            session: claudeMain, pickedLauncher: nil, configuredLauncher: "codex-gw", response: catalog
+        ) == "claude")
+        // Without loaded catalog: direct cross-engine config launcher still keeps the running session.
+        #expect(AssistantCopyText.mainLauncher(
+            session: claudeMain, pickedLauncher: nil, configuredLauncher: "codex", response: nil
+        ) == "claude")
+        #expect(AssistantCopyText.mainLauncher(
+            session: codexMain, pickedLauncher: nil, configuredLauncher: "claude", response: nil
+        ) == "codex")
+        // Same-kind default applies as expected, and an explicit pick still wins.
+        let sameKind = APIClient.LaunchersResponse(
+            launchers: catalog.launchers,
+            default: LauncherDefault(provider: "launcher.claude-alt", model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+        #expect(AssistantCopyText.mainLauncher(
+            session: claudeMain, pickedLauncher: nil, configuredLauncher: "claude-alt", response: sameKind
+        ) == "claude-alt")
+        #expect(AssistantCopyText.mainLauncher(
+            session: claudeMain, pickedLauncher: "claude-alt", configuredLauncher: "codex-gw", response: catalog
+        ) == "claude-alt")
+        // Before a main session exists (welcome page), the configured default is shown.
+        #expect(AssistantCopyText.mainLauncher(
+            session: nil, pickedLauncher: nil, configuredLauncher: "launcher.codex-gw", response: nil
+        ) == "codex-gw")
+    }
+
+    /// A route picked in the model sheet (`AssistantModelSheet.chooseRoute`) is stored with an empty launcher.
+    @Test func mainLauncherNamesAPickedExecutionRoute() throws {
+        func main(pick: String) throws -> Session {
+            try JSON.decoder.decode(Session.self, from: Data(
+                #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","assistant":true,"model_pick":\#(pick)}"#.utf8))
+        }
+        let catalog = APIClient.LaunchersResponse(
+            launchers: [
+                Launcher(name: "claude", agent: "claude", source: "builtin"),
+                Launcher(name: "claude-alt", agent: "claude", source: "persona"),
+            ],
+            default: LauncherDefault(provider: "launcher.claude-alt", model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+        let route = try main(pick: #"{"launcher":"","model":"opus","runtime":"claude","channel":"gw"}"#)
+        #expect(route.modelPick?.hasSelection == true)
+
+        // The route is named both before and after the catalog loads; the configured default never stands in for it.
+        for response in [catalog, nil] {
+            let launcher = AssistantCopyText.mainLauncher(
+                session: route, pickedLauncher: nil, configuredLauncher: "claude-alt", response: response
+            )
+            #expect(launcher == AssistantModelChoice.executionProviderID(channel: "gw", runtime: "claude"))
+            let info = AssistantCopyText.info(title: nil, isMain: true, sessionID: "main", machine: nil, machineID: "box",
+                                              cwd: "~/x", launcher: launcher, model: nil)
+            #expect(info.contains("execution:gw:claude"))
+        }
+
+        // A pick with one route dimension still names something, and a launcher pick keeps its own name.
+        let channelOnly = try main(pick: #"{"launcher":"","channel":"gw"}"#)
+        let runtimeOnly = try main(pick: #"{"launcher":"","runtime":"codex"}"#)
+        let named = try main(pick: #"{"launcher":"claude-alt","runtime":"claude","channel":"gw"}"#)
+        for (session, expected) in [(channelOnly, "gw"), (runtimeOnly, "codex"), (named, "claude-alt")] {
+            #expect(AssistantCopyText.mainLauncher(
+                session: session, pickedLauncher: nil, configuredLauncher: "claude", response: catalog
+            ) == expected)
+        }
+    }
+
+    /// A main chat switched to another computer keeps its key, while its catalog is cached under the computer running it.
+    @MainActor @Test func mainCatalogComesFromTheComputerRunningTheChat() throws {
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "main-catalog-" + UUID().uuidString))
+        let main = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"origin","execution_machine_id":"target","session_id":"main","launcher":"claude","agent":"claude","assistant":true}"#.utf8))
+        model.applySessions([main.machineRef: [main]])
+        #expect(AssistantCopyText.mainCatalog(main.key, in: model) == nil)
+
+        let catalog = APIClient.LaunchersResponse(
+            launchers: [Launcher(name: "claude-alt", agent: "claude", source: "persona")], default: nil, unavailable: nil
+        )
+        model.assistantLauncherCache[.init(machine: main.executionMachineRef, manager: nil, main: true)] = catalog
+        #expect(AssistantCopyText.mainCatalog(main.key, in: model)?.launchers.map(\.name) == ["claude-alt"])
+    }
 }
