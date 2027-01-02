@@ -16,11 +16,17 @@ extension EnvironmentValues {
 }
 #endif
 
+/// Device-local Labs opt-in for collapsing unfocused drafts and attachments into a single-line capsule (#53076).
+nonisolated enum ComposerCapsulePrefs {
+    static let enabledKey = "ui.composerCompactCapsule"
+    static let enabledByDefault = false
+}
+
 enum ComposerPresentation: Equatable {
     case line, capsule, card
 
-    init(onPhone: Bool, dictating: Bool, focused: Bool, hasDraft: Bool, hasAttachments: Bool) {
-        if !dictating && (focused || hasDraft || hasAttachments) {
+    init(onPhone: Bool, dictating: Bool, focused: Bool, hasDraft: Bool, hasAttachments: Bool, compactCapsule: Bool = false) {
+        if !dictating && (focused || (!compactCapsule && (hasDraft || hasAttachments))) {
             self = .card
         } else {
             self = onPhone ? .capsule : .line
@@ -96,6 +102,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @ViewBuilder var top: () -> Top
     @State private var dictation = Dictation()
     @Environment(\.buiTheme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.phoneChatComposer) private var trial
     @Environment(\.shell) private var shell
@@ -135,6 +142,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @State private var enlarged = false
     /// Opt-in gesture setting (#32910): touch and hold anywhere on the unfocused input field to dictate.
     @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
+    /// Opt-in Labs toggle (#53076): collapse unfocused drafts and attachments into a single-line capsule.
+    @StoredValue(ComposerCapsulePrefs.enabledKey) private var compactCapsuleEnabled = ComposerCapsulePrefs.enabledByDefault
     /// It went down because its Send sent: the keyboard does not come back to the emptied field.
     @State private var sentFromPage = false
     /// What the box's field is bound to while the page is up, so it cannot move the caller's `selection` under the
@@ -147,6 +156,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     private var offersEnlarge: Bool { visibility(.expand) == .pinned && canEnlarge }
 
     private var canEnlarge: Bool {
+        if compactCapsule && !expanded && !page { return false }
         if phone { return !page && !text.isEmpty && visualLines >= Theme.PhoneChats.editorExpandAt }
         return ComposerGrowth.showsExpandButton(text: text, focused: focused.wrappedValue, textHeight: textHeight, lineHeight: lineHeight, maximumLines: maximumLines)
     }
@@ -233,9 +243,18 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
     }
 
+    private var compactCapsule: Bool {
+        #if os(iOS)
+        compactCapsuleEnabled
+        #else
+        false
+        #endif
+    }
+
     private var presentation: ComposerPresentation {
         ComposerPresentation(onPhone: onPhone, dictating: barOn, focused: focused.wrappedValue,
-                             hasDraft: !text.isEmpty, hasAttachments: hasAttachments)
+                             hasDraft: !text.isEmpty, hasAttachments: hasAttachments,
+                             compactCapsule: compactCapsule)
     }
 
     private var expanded: Bool { page || presentation == .card }
@@ -251,6 +270,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     private var pageControls: CGFloat { max(Theme.PhoneChats.pageControls, enlargeWidth + Theme.Space.xs) }
     #endif
     private var phoneCorner: CGFloat { expanded ? Theme.PhoneChats.editorCorner : Theme.PhoneChats.restingHeight / 2 }
+    private var surfaceCornerRadius: CGFloat { phone ? phoneCorner : Theme.Shell.composerRadius }
     private var toolEdge: CGFloat { phone ? Theme.PhoneChats.editorFoot : sendInset }
 
     private var showsMic: Bool {
@@ -259,6 +279,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
         if page { return false }
         if expanded || voice == nil { return true }
+        if compactCapsule && (stop != nil || canSend) { return true }
         if stop != nil { return false }
         #if os(iOS)
         if presentation == .capsule {
@@ -266,6 +287,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         }
         #endif
         return true
+    }
+
+    private var showsVoiceControl: Bool {
+        guard voice != nil, !page else { return false }
+        if compactCapsule && stop != nil && !expanded && showsMic { return false }
+        return !phone || !expanded || !showsMic || stop != nil
     }
 
     /// The composer is a flat card rather than glass (`ComposerSurface`'s `flat`): it has the keyboard and that keyboard is
@@ -334,15 +361,29 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
 
     private var composerCard: some View {
         let input = composerInput
+        let showsQuotes = quotes?.wrappedValue.isEmpty == false
         return VStack(alignment: .leading, spacing: 0) {
-            top()
-                .clipShape(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: Theme.Shell.composerRadius,
-                        topTrailingRadius: Theme.Shell.composerRadius,
-                        style: .continuous
-                    )
+            VStack(alignment: .leading, spacing: 0) {
+                top()
+                if showsQuotes, let quotes {
+                    QuoteBar(refs: quotes, compactReplies: onPhone || !expanded)
+                        .padding(.leading, (onPhone || !expanded) ? Theme.Space.s : Theme.Space.l)
+                        .padding(.trailing, Theme.Space.s)
+                        .padding(.top, (onPhone || !expanded) ? Theme.Space.s : Theme.Space.m)
+                        .padding(.bottom, expanded ? Theme.Space.flush : Theme.Space.xxs)
+                        .transition(quoteTransition)
+                }
+            }
+            .clipShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: surfaceCornerRadius,
+                    topTrailingRadius: surfaceCornerRadius,
+                    style: .continuous
                 )
+            )
+            #if os(iOS)
+            .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: showsQuotes)
+            #endif
             input
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -364,7 +405,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .overlay { ComposerHoldOverlay(hold: hold, meter: dictation.meter) }
         .coordinateSpace(.named(ComposerHold.space))
         #endif
-        .composerGlow(glows)
+        .composerGlow(glows, cornerRadius: surfaceCornerRadius)
         .shellScaled()
     }
 
@@ -487,27 +528,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                                          rowLeading: phone ? Theme.Space.flush : Theme.Space.s,
                                          rowTrailing: toolEdge, rowBottom: cardBottomInset,
                                          centerLine: phone && !expanded && !barOn) {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(spacing: 0) {
-                    if expanded, let quotes, !quotes.wrappedValue.isEmpty {
-                        QuoteBar(refs: quotes, compactReplies: onPhone)
-                            .padding(.leading, onPhone ? Theme.Space.s : Theme.Space.l)
-                            .padding(.trailing, Theme.Space.s)
-                            .padding(.top, onPhone ? Theme.Space.s : Theme.Space.m)
-                            .transition(quoteTransition)
-                    }
-                }
+            field
                 #if os(iOS)
-                .clipped() // the quotes slide in from under the box's top edge (Telegram's reply bar)
-                .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: quotes?.wrappedValue.isEmpty == false)
+                // Prefer the native, line-limited text region over surrounding content without forcing UIKit's size.
+                .layoutPriority(1)
+                .animation(phone || reduceMotion ? nil : Theme.Motion.state, value: offersEnlarge)
                 #endif
-                field
-                    #if os(iOS)
-                    // Prefer the native, line-limited text region over surrounding content without forcing UIKit's size.
-                    .layoutPriority(1)
-                    .animation(phone || reduceMotion ? nil : Theme.Motion.state, value: offersEnlarge)
-                    #endif
-            }
             HStack(spacing: Theme.Space.xs) {
                 plus
                     .fixedSize(horizontal: true, vertical: false)
@@ -516,30 +542,32 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .allowsHitTesting(!page)
                     .disabled(page)
                     .accessibilityHidden(page)
-                if expanded, !page, showsModel, let modesTitle {
+                if (expanded || (compactCapsule && !isEnabled)), !page, showsModel, let modesTitle {
                     ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, expanded: expanded, modes: modes)
                         .layoutPriority(0)
                 }
             }
             HStack(spacing: Theme.Space.xs) {
-                // While the agent works, voice and stop share the line and dictation waits in the card's row.
                 // The one voice entry (#26755, #27743): a tap opens the dictation bar, a hold dictates while held.
                 if showsMic { mic }
-                // One place for send and what it replaces, so they swap over each other rather than side by side. The line
-                // has it only for voice and stop: empty, it would still take the row's spacing.
-                if expanded || voice != nil || stop != nil {
+                // One place for send and what it replaces, so they swap over each other rather than side by side.
+                // Under the compact capsule Labs trial, the collapsed line also exposes send/gate when content is staged.
+                let allowsCollapsedSend = compactCapsule && canSend
+                let hasSendAction = (expanded && (canSend || (page && stop == nil))) || allowsCollapsedSend
+                let hasGateAction = gate != nil && (expanded || allowsCollapsedSend)
+                if expanded || hasSendAction || hasGateAction || showsVoiceControl || stop != nil {
                     ZStack(alignment: .trailing) {
-                        if expanded, let gate {
+                        if hasGateAction, let gate {
                             SendGateButton(gate: gate)
-                        } else if expanded, canSend || (page && stop == nil) {
+                        } else if hasSendAction {
                             HStack(spacing: Theme.Space.flush) {
                                 sendSlot.control
                                     .keyboardShortcut(sendShortcut)
                             }
                             .transition(reduceMotion ? .opacity : telegramMotion ? .composerSend : .scale.combined(with: .opacity))
-                        } else if voice != nil || stop != nil {
+                        } else if showsVoiceControl || stop != nil {
                             HStack(spacing: Theme.Space.xs) {
-                                if let voice, !page && (!phone || !expanded || !showsMic || stop != nil) { voiceButton(voice) }
+                                if let voice, showsVoiceControl { voiceButton(voice) }
                                 if let stop { stopButton(stop) }
                             }
                             .transition(reduceMotion ? .opacity : telegramMotion ? .composerSwapped : .scale.combined(with: .opacity))
@@ -921,10 +949,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     }
 
     #if os(iOS)
-    /// Nothing follows the mic in its row: no voice or stop on the line, no send or send gate in the card.
+    /// Nothing follows the mic in its row: no send, gate, voice, or stop trailing the mic.
     private var micEndsRow: Bool {
-        let besideVoice = voice != nil && (!phone || !expanded || !showsMic)
-        return !besideVoice && stop == nil && !(expanded && (gate != nil || canSend))
+        let allowsCollapsedSend = compactCapsule && canSend
+        let hasSend = (expanded && (canSend || (page && stop == nil))) || allowsCollapsedSend
+        let hasGate = gate != nil && (expanded || allowsCollapsedSend)
+        return !hasSend && !hasGate && !showsVoiceControl && stop == nil
     }
 
     /// The mic tapped: the bar puts ■ where the finger is, so a second tap there stops and sends nothing (#9619). The

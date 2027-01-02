@@ -21,11 +21,15 @@ import (
 	mentionssvc "github.com/nwverse/persona/server/internal/modules/lark/mentions"
 )
 
+// wakeRequestFixture models the connector-to-hub wire payload, which keeps its legacy field
+// names (larkx_chat_id, larkx_message_id). It is intentionally independent of the assistant-facing
+// assistantwire.FeishuMentionWake shape.
 type wakeRequestFixture struct {
-	assistantwire.FeishuMentionWake
-	// The connector wire keeps its legacy request field name; only the assistant-facing
-	// FeishuMentionWake was neutralized.
+	Question         string `json:"question"`
 	SourceChatID     string `json:"larkx_chat_id"`
+	SourceName       string `json:"source_name,omitempty"`
+	Quote            string `json:"quote,omitempty"`
+	Context          string `json:"context,omitempty"`
 	AppID            string `json:"app_id"`
 	ChatID           string `json:"open_chat_id"`
 	ChatName         string `json:"chat_name"`
@@ -42,9 +46,7 @@ func (w *wakeWorld) mentionWakeRequest(t *testing.T, chat, question, invitation 
 		AppID: "cli_test", ChatID: chat, LocalID: "7400000000000000001",
 		AtMS: at.UnixMilli(), Invitation: invitation, Invited: invitation == "joined",
 		SourceChatID: "7200000000000000001",
-		FeishuMentionWake: assistantwire.FeishuMentionWake{
-			Question: question, Quote: "A quoted detail", Context: "Earlier history",
-		},
+		Question:     question, Quote: "A quoted detail", Context: "Earlier history",
 	}
 	for _, option := range options {
 		option(&wake)

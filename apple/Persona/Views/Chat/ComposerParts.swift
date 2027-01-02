@@ -254,14 +254,17 @@ struct ComposerCaptureSheets: ViewModifier {
     }
 }
 
-/// Photos picked for the next message, above the composer: × takes one out; with `edit`, a tap marks it up first.
+/// Photos picked for the next message, above or embedded inside the composer: × takes one out; with `edit`, a tap marks it up first.
 struct ComposerImages: View {
     @Binding var images: [(UIImage, ImagePayload)]
+    var embedded = false
     var edit: ((Int) -> Void)?
 
     /// A conversation's photos (`held`): a tap opens one in the image editor, which picks up where an earlier edit (here
     /// or in the + panel) left off; Done puts the result in its place.
-    static func editable(_ held: ComposerAttachments) -> some View { ComposerEditableImages(held: held) }
+    static func editable(_ held: ComposerAttachments, embedded: Bool = false) -> some View {
+        ComposerEditableImages(held: held, embedded: embedded)
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -288,6 +291,8 @@ struct ComposerImages: View {
                 }
             }
             .padding(.top, Theme.Space.sm)
+            .padding(.horizontal, embedded ? Theme.Space.m : Theme.Space.flush)
+            .padding(.bottom, embedded ? Theme.Space.xxs : Theme.Space.flush)
         }
     }
 }
@@ -296,6 +301,7 @@ struct ComposerImages: View {
 /// `ComposerAttachments` (a conversation's, a new conversation's).
 private struct ComposerEditableImages: View {
     let held: ComposerAttachments
+    var embedded = false
     @State private var editing: EditingPhoto?
 
     private struct EditingPhoto: Identifiable {
@@ -304,7 +310,7 @@ private struct ComposerEditableImages: View {
     }
 
     var body: some View {
-        ComposerImages(images: Binding(get: { held.images }, set: { held.images = $0 })) { i in
+        ComposerImages(images: Binding(get: { held.images }, set: { held.images = $0 }), embedded: embedded) { i in
             if held.images.indices.contains(i) { editing = EditingPhoto(image: held.images[i].0) }
         }
         .fullScreenCover(item: $editing) { e in

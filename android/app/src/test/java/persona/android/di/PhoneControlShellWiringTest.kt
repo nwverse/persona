@@ -23,7 +23,7 @@ import java.io.File
  * and the bound production instance starts completely dormant by default.
  */
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class PhoneControlShellWiringTest {
     private val repoRoot: File = generateSequence(File(".").canonicalFile) { it.parentFile }
         .first { File(it, "android/app/src/main/java/persona/android/di/PhoneControlShellModule.kt").isFile }

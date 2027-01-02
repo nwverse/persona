@@ -369,25 +369,31 @@ type FeishuMentionWake struct {
 	Images       []proto.Image  `json:"images,omitempty"`
 }
 
-func (w *FeishuMentionWake) MarshalJSON() ([]byte, error) {
-	type wire FeishuMentionWake
+// MarshalJSON dual-emits the chat id under source_chat_id and the legacy larkx_chat_id so hubs
+// and assistants from before the rename keep reading the wake during rolling upgrades.
+func (w FeishuMentionWake) MarshalJSON() ([]byte, error) {
+	type wake FeishuMentionWake
 	return json.Marshal(struct {
-		wire
-		LarkxChatID FeishuChatID `json:"larkx_chat_id"`
-	}{wire: wire(*w), LarkxChatID: w.SourceChatID})
+		wake
+		LegacyChatID FeishuChatID `json:"larkx_chat_id"`
+	}{wake(w), w.SourceChatID})
 }
 
+// UnmarshalJSON reads source_chat_id and falls back to the legacy larkx_chat_id when the new key
+// is empty. The value is reset first so decoding into a reused pointer cannot retain stale fields.
 func (w *FeishuMentionWake) UnmarshalJSON(data []byte) error {
-	type wire FeishuMentionWake
-	raw := struct {
-		*wire
-		LarkxChatID FeishuChatID `json:"larkx_chat_id"`
-	}{wire: (*wire)(w)}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	type wake FeishuMentionWake
+	*w = FeishuMentionWake{}
+	var decoded struct {
+		wake
+		LegacyChatID FeishuChatID `json:"larkx_chat_id"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
+	*w = FeishuMentionWake(decoded.wake)
 	if w.SourceChatID == "" {
-		w.SourceChatID = raw.LarkxChatID
+		w.SourceChatID = decoded.LegacyChatID
 	}
 	return nil
 }
