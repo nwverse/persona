@@ -102,10 +102,11 @@ internal data class AgentPermissionsUiState(
     /**
      * Authoritative unified permission tier reported by this manager, preserving [PermissionTier.Unknown]
      * from newer managers without silently coercing it to [PermissionTier.Default]. Null on legacy managers.
+     * [config] comes first: a save goes to the assistant it names. The catalog names none, so its tier only fills in.
      */
     val unifiedTier: PermissionTier?
-        get() = catalogPermissionTier?.takeUnless { it.wire.isBlank() }
-            ?: config?.effectivePermissionTier
+        get() = config?.effectivePermissionTier
+            ?: catalogPermissionTier?.takeUnless { it.wire.isBlank() }
 
     /** True when the answering manager supports Persona's unified global permission tier (`permission_tier`). */
     val unifiedTierSupported: Boolean
@@ -113,7 +114,7 @@ internal data class AgentPermissionsUiState(
 
     /** True once the global permission tier has been explicitly saved on the server. */
     val unifiedTierExplicit: Boolean
-        get() = modelConfigHasTier || config?.permissionTierExplicit == true
+        get() = config?.permissionTierExplicit ?: modelConfigHasTier
 
     /** Canonical selectable tiers supported by this manager (4 tiers on current/intermediate managers; 3 on older 3-tier managers). */
     val unifiedTiers: List<PermissionTier>
@@ -168,11 +169,13 @@ internal class AgentPermissionsModel(
 ) {
     private val mutable = MutableStateFlow(AgentPermissionsUiState())
     val state: StateFlow<AgentPermissionsUiState> = mutable.asStateFlow()
+    private var loadCounter = 0L
 
     val available: Boolean get() = models != null || assistant != null
 
     suspend fun load() {
         if (!available) return
+        val request = ++loadCounter
         mutable.update { it.copy(loading = true, loadError = null) }
         val cached = mutable.value
         var purpose: ModelPurpose? = cached.agentDefaultPurpose
@@ -195,10 +198,20 @@ internal class AgentPermissionsModel(
             if (assistant != null) {
                 try {
                     config = assistant.config()
+                    // The catalog could not be read again, and the last one was the previous assistant's.
+                    if (failed && config.manager != cached.config?.manager) {
+                        purpose = null
+                        catalogTier = null
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
                     failed = true
+                    // The catalog may already be the next assistant's. The settings still shown keep theirs.
+                    if (config != null) {
+                        purpose = cached.agentDefaultPurpose
+                        catalogTier = cached.catalogPermissionTier
+                    }
                 }
                 if (config?.supportsPermissionTier != true && config?.supportsPermissionPolicy != true && catalogTier == null) {
                     try {
@@ -212,33 +225,65 @@ internal class AgentPermissionsModel(
                     roles = null
                 }
             }
+            // Only the newest refresh counts: an older one may hold the previous assistant, or a tier from before a save.
+            if (request != loadCounter) return
             mutable.update {
+                // What the last save said was about the assistant shown then.
+                val sameOwner = it.config?.manager == config?.manager
                 it.copy(
                     agentDefaultPurpose = purpose,
                     catalogPermissionTier = catalogTier,
                     config = config,
                     rolesView = roles,
+                    notice = it.notice.takeIf { sameOwner },
+                    noticeError = it.noticeError && sameOwner,
                     loadError = if (failed) ResText.of(persona.core.designsystem.R.string.designsystem_perm_refresh_failed) else null,
                 )
             }
         } finally {
-            mutable.update { it.copy(loading = false) }
+            if (request == loadCounter) mutable.update { it.copy(loading = false) }
         }
     }
 
-    suspend fun saveUnifiedTier(tier: PermissionTier, confirmFullAccess: Boolean) {
+    /** Saves [tier], chosen on a page that showed [shown], for the assistant those settings belong to. */
+    suspend fun saveUnifiedTier(
+        tier: PermissionTier,
+        confirmFullAccess: Boolean,
+        shown: AgentPermissionsUiState = mutable.value,
+    ) {
         val api = assistant ?: return
         val currentState = mutable.value
+        // A switch or a refresh can replace the settings before the page is redrawn. A choice made for another
+        // assistant is not saved here.
+        if (shown.config?.manager != currentState.config?.manager) return
         if (currentState.saving || tier !in currentState.unifiedTiers) return
+        if (currentState.config == null) {
+            // Only the catalog has loaded, and it does not say whose it is.
+            mutable.update { it.copy(notice = ResText.of(R.string.settings_agent_perm_save_failed), noticeError = true) }
+            return
+        }
         // A manager that projects the canonical 3+1 policy only accepts writes through the policy flow.
-        if (currentState.config?.supportsPermissionPolicy == true) return
+        if (currentState.config.supportsPermissionPolicy) return
         if (currentState.unifiedTierExplicit && tier == currentState.unifiedTier) return
         if (tier == PermissionTier.FullAccess && !confirmFullAccess) return
-        val expectedManager = currentState.config?.manager?.takeIf(String::isNotBlank)
+        val expectedManager = currentState.config.manager?.takeIf(String::isNotBlank)
+        // The server refuses a tier write that names no assistant, and the default one's client names none.
+        val target = expectedManager?.let(api::forManager) ?: api
         mutable.update { it.copy(saving = true, notice = null, noticeError = false) }
         try {
-            val update = PermissionTier.updateFor(tier, confirmFullAccess)
-            val updated = api.updateConfig(update)
+            val updated = try {
+                target.updateConfig(PermissionTier.updateFor(tier, confirmFullAccess))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            }
+            // A refresh may have brought in another assistant meanwhile. This answer belongs to the previous one.
+            if (mutable.value.config?.manager != currentState.config.manager) return
+            if (updated == null) {
+                mutable.update { it.copy(notice = ResText.of(R.string.settings_agent_perm_save_failed), noticeError = true) }
+                return
+            }
             val ownerMatches = expectedManager == null || updated.manager == expectedManager
             if (!ownerMatches || updated.permissionTier != tier) {
                 mutable.update {
@@ -258,10 +303,6 @@ internal class AgentPermissionsModel(
                 )
             }
             load()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Throwable) {
-            mutable.update { it.copy(notice = ResText.of(R.string.settings_agent_perm_save_failed), noticeError = true) }
         } finally {
             mutable.update { it.copy(saving = false) }
         }
@@ -292,10 +333,16 @@ internal class AgentPermissionsModel(
         }
     }
 
-    suspend fun saveSupervisionScope(scope: String) {
+    /**
+     * Saves [scope], chosen on a page that showed [shown], for the assistant those settings belong to. The answer holds all
+     * of its settings, the permission included, so it is dropped once a refresh has brought in another assistant.
+     */
+    suspend fun saveSupervisionScope(scope: String, shown: AgentPermissionsUiState = mutable.value) {
         val api = assistant ?: return
         val config = mutable.value.config ?: return
+        if (shown.config?.manager != config.manager) return
         if (mutable.value.saving || scope !in SUPERVISION_SCOPES) return
+        val target = config.manager?.takeIf(String::isNotBlank)?.let(api::forManager) ?: api
         mutable.update { it.copy(saving = true, notice = null, noticeError = false) }
         try {
             val update = if (config.agentCardSupervision != null) {
@@ -303,11 +350,13 @@ internal class AgentPermissionsModel(
             } else {
                 AssistantConfigUpdate(agentCardsToOwner = scope == "off")
             }
-            val updated = api.updateConfig(update)
+            val updated = target.updateConfig(update)
+            if (mutable.value.config?.manager != config.manager) return
             mutable.update { it.copy(config = updated) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
+            if (mutable.value.config?.manager != config.manager) return
             mutable.update { it.copy(notice = ResText.of(R.string.settings_agent_perm_save_failed), noticeError = true) }
         } finally {
             mutable.update { it.copy(saving = false) }
@@ -826,7 +875,8 @@ internal data class PermissionPolicyUiState(
  * echoed assistant view, then refresh the rest of the store so derived views stay consistent.
  *
  * Refresh preserves unsaved work: after the network read returns, dirtiness is rechecked against
- * the live state, so edits made while Reload is in flight are never overwritten. Discard resets the
+ * the live state, so edits made while Reload is in flight are kept, unless it answers for another
+ * assistant. Discard resets the
  * draft to the saved policy, so a refresh that returns a newer hub policy adopts it for both saved
  * and draft. A failed refresh keeps the cached server projection and draft, and exposes
  * [PermissionPolicyUiState.loadError] with a working Reload action.
@@ -838,6 +888,9 @@ internal class PermissionPolicyModel(
     private val mutable = MutableStateFlow(PermissionPolicyUiState())
     val state: StateFlow<PermissionPolicyUiState> = mutable.asStateFlow()
     private var loadCounter = 0L
+
+    /** The assistant an answer names, else the one this model is bound to. An earlier answer's owner is not a guide. */
+    private fun ownerOf(config: AssistantConfig): String? = config.manager?.takeIf(String::isNotBlank) ?: expectedManager
 
     suspend fun load() {
         val request = ++loadCounter
@@ -857,7 +910,7 @@ internal class PermissionPolicyModel(
         mutable.update { current ->
             val projection = config.permissionPolicy
             val migration = config.permissionMigration
-            val manager = config.manager?.takeIf(String::isNotBlank) ?: current.manager
+            val manager = ownerOf(config)
             if (projection == null) {
                 // N-1 hub without the 3+1 projection: the legacy sections take over again.
                 return@update current.copy(
@@ -876,7 +929,10 @@ internal class PermissionPolicyModel(
             // the await: a draft that still holds unsaved changes wins. Discard resets the draft to
             // the saved policy, so a discarded draft is not preserved and adopts the newer hub
             // projection; edits made after a discard differ from the saved policy again and win.
-            val keepDraft = current.draft != null && current.draft != current.savedPolicy
+            // A draft, an open confirmation and the last save's notice are for the owner they were made under. An
+            // answer from another one, or one that starts or stops naming its owner, drops them.
+            val sameOwner = current.manager == manager
+            val keepDraft = sameOwner && current.draft != null && current.draft != current.savedPolicy
             current.copy(
                 loading = false,
                 loaded = true,
@@ -884,6 +940,9 @@ internal class PermissionPolicyModel(
                 migration = migration,
                 draft = if (keepDraft) current.draft else projection.policy,
                 draftPreset = if (keepDraft) current.draftPreset else projection.preset,
+                pendingConfirmation = current.pendingConfirmation.takeIf { sameOwner },
+                notice = current.notice.takeIf { sameOwner },
+                noticeError = current.noticeError && sameOwner,
                 loadError = null,
                 manager = manager,
             )
@@ -967,13 +1026,19 @@ internal class PermissionPolicyModel(
     }
 
     /**
+     * What a button pressed on a page that showed [shown] acts on; null when nothing can be saved now, or when a refresh
+     * has brought in another assistant that the page does not show yet.
+     */
+    private fun savable(shown: PermissionPolicyUiState): PermissionPolicyUiState? =
+        mutable.value.takeIf { it.supported && !it.saving && it.manager == shown.manager }
+
+    /**
      * Saves the draft (or, for an untouched legacy projection that needs reconciliation, the
      * unchanged complete document). An escalation opens [PermissionPolicyUiState.pendingConfirmation]
      * instead of writing; the hub's own confirmation-required refusal is handled the same way.
      */
-    suspend fun save() {
-        val current = mutable.value
-        if (!current.supported || current.saving) return
+    suspend fun save(shown: PermissionPolicyUiState = mutable.value) {
+        val current = savable(shown) ?: return
         val draft = current.draft ?: return
         val saved = current.saved ?: return
         val write: PermissionPolicyWrite
@@ -1002,17 +1067,16 @@ internal class PermissionPolicyModel(
     }
 
     /** One-tap reconciliation of an untouched legacy/unmigrated projection; never escalates. */
-    suspend fun reconfirmMigration() {
-        val current = mutable.value
-        if (!current.supported || current.saving || current.dirty || !current.reconciliationPending) return
+    suspend fun reconfirmMigration(shown: PermissionPolicyUiState = mutable.value) {
+        val current = savable(shown) ?: return
+        if (current.dirty || !current.reconciliationPending) return
         val saved = current.saved ?: return
         send(PermissionPolicyWrite.Document(saved.policy), confirmed = false)
     }
 
     /** One-tap downgrade to the safest preset (Strict control). */
-    suspend fun downgradeToStrictControl() {
-        val current = mutable.value
-        if (!current.supported || current.saving) return
+    suspend fun downgradeToStrictControl(shown: PermissionPolicyUiState = mutable.value) {
+        savable(shown) ?: return
         send(PermissionPolicyWrite.Preset(PermissionPreset.StrictControl), confirmed = false)
     }
 
@@ -1032,7 +1096,11 @@ internal class PermissionPolicyModel(
         mutable.update { it.copy(saving = true, notice = null, noticeError = false) }
         try {
             val writes = PermissionPolicyWrites(assistant, expectedManager = current.manager ?: expectedManager)
-            when (val result = writes.save(write, confirmed)) {
+            val result = writes.save(write, confirmed)
+            // A refresh may have brought in another assistant meanwhile. This answer, and any confirmation it asks
+            // for, belongs to the previous one.
+            if (mutable.value.manager != current.manager) return
+            when (result) {
                 is PermissionPolicyWriteResult.Saved -> {
                     adopt(result.config)
                     // Refresh the rest of the settings store so derived badges and views stay consistent.
@@ -1081,7 +1149,7 @@ internal class PermissionPolicyModel(
                 draftPreset = projection.preset,
                 loadError = null,
                 pendingConfirmation = null,
-                manager = config.manager?.takeIf(String::isNotBlank) ?: current.manager,
+                manager = ownerOf(config),
                 notice = ResText.of(DsR.string.designsystem_perm_saved_toast),
                 noticeError = false,
             )

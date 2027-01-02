@@ -1,9 +1,13 @@
 package persona.core.hub
 
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -87,11 +91,11 @@ class PermissionPolicyWritesTest {
     """.trimIndent()
 
     /** Builds an assistant view answering a write, with [projection]'s blocks beside the echoed preset. */
-    private fun savedBody(projection: String, source: String = "explicit_policy"): String {
+    private fun savedBody(projection: String, source: String = "explicit_policy", manager: String = "assistant"): String {
         val inner = projection.trim().removePrefix("{").trim().removeSuffix("}").trim()
         val preset = Regex("\"preset\"\\s*:\\s*\"([^\"]*)\"").find(projection)!!.groupValues[1]
         val blocks = inner.replaceFirst(Regex("^\"preset\"\\s*:\\s*\"[^\"]*\"\\s*,\\s*"), "")
-        return """{"manager":"assistant","permission_tier":"bypassPermissions","permission_tier_explicit":true,
+        return """{"manager":"$manager","permission_tier":"bypassPermissions","permission_tier_explicit":true,
             "orchestration_policy":"autonomous","legacy_mixed":false,"reconciliation_required":false,
             "permission_policy":{"preset":"$preset",$blocks},
             "permission_migration":{"source":"$source","legacy_mixed":false,"reconciliation_required":false}}"""
@@ -105,7 +109,8 @@ class PermissionPolicyWritesTest {
             val result = writes.savePreset(PermissionPreset.DeveloperVelocity)
             val request = server.takeRequest()
             assertEquals("PUT", request.method)
-            assertEquals("/api/v1/assistant", request.path)
+            assertEquals("/api/v1/assistant?manager=assistant", request.path)
+            assertEquals("assistant", request.getHeader(ManagerHeader))
             assertEquals("""{"permission_policy":{"preset":"developer_velocity"}}""", request.body.readUtf8())
             assertTrue(result is PermissionPolicyWriteResult.Saved)
             val config = (result as PermissionPolicyWriteResult.Saved).config
@@ -114,6 +119,59 @@ class PermissionPolicyWritesTest {
             assertEquals(PermissionMigrationSource.ExplicitPolicy, config.permissionMigration?.source)
             assertEquals("bypassPermissions", config.permissionTier?.wire)
             assertEquals("assistant", config.manager)
+        }
+    }
+
+    /** The server refuses a permission write that names no assistant, so that a late save cannot follow a changed default. */
+    @Test fun writeNamesTheAssistantWhoseSettingsWereReadTheDefaultOneIncluded() = runBlocking {
+        // The default assistant's client names no manager; another assistant's is pinned to it.
+        for ((selected, owner) in listOf(null to "assistant", "work" to "work")) {
+            okhttp3.mockwebserver.MockWebServer().use { server ->
+                val saved = mapOf("assistant" to AtomicReference(strictProjection), "work" to AtomicReference(strictProjection))
+                val default = AtomicReference("assistant")
+                val writes = CopyOnWriteArrayList<RecordedRequest>()
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.requestUrl?.encodedPath != "/api/v1/assistant") return MockResponse().setResponseCode(404)
+                        val named = request.getHeader(ManagerHeader)
+                        if (request.method == "PUT") {
+                            writes += request
+                            if (named == null) return MockResponse().setResponseCode(400).setBody("""{"error":"name the assistant"}""")
+                            saved.getValue(named).set(developerVelocityProjection)
+                        }
+                        val manager = named ?: default.get()
+                        return MockResponse().setBody(savedBody(saved.getValue(manager).get(), manager = manager))
+                    }
+                }
+                val base = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
+                val page = if (selected == null) base else base.forManager(selected)
+                val loaded = page.config()
+                default.set("work")
+                val result = PermissionPolicyWrites(page, expectedManager = loaded.manager)
+                    .savePreset(PermissionPreset.DeveloperVelocity)
+                assertTrue("$owner: $result", result is PermissionPolicyWriteResult.Saved)
+                assertEquals(listOf("/api/v1/assistant?manager=$owner"), writes.map { it.path })
+                val readBack = saved.keys.associateWith { base.forManager(it).config().permissionPolicy?.preset }
+                assertEquals(
+                    saved.keys.associateWith { if (it == owner) PermissionPreset.DeveloperVelocity else PermissionPreset.StrictControl },
+                    readBack,
+                )
+            }
+        }
+    }
+
+    @Test fun writeWithoutAKnownOwnerNamesNoneAndReportsTheRefusal() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
+            for (unknown in listOf(null, "")) {
+                server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"name the assistant"}"""))
+                val refused = PermissionPolicyWrites(api, expectedManager = unknown).savePreset(PermissionPreset.StrictControl)
+                assertEquals(PermissionPolicyWriteResult.Failed(null), refused)
+                val request = server.takeRequest()
+                assertEquals("/api/v1/assistant", request.path)
+                assertNull(request.getHeader(ManagerHeader))
+            }
+            assertEquals(2, server.requestCount)
         }
     }
 

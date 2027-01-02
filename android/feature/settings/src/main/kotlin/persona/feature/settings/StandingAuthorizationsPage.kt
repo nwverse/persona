@@ -96,10 +96,13 @@ internal fun StandingAuthorizationsPage(
         assistantManagement?.let { PermissionPolicyModel(it) }
     }
     val policyState = policyModel?.state?.collectAsState()?.value
+    /** What an edit on this page changes: nothing once a refresh has brought in an assistant that is not drawn yet. */
+    fun edited(): PermissionPolicyModel? = policyModel?.takeIf { it.state.value.manager == policyState?.manager }
     var personaExpanded by remember(hubId) { mutableStateOf(false) }
-    var permSheet by remember(hubId) { mutableStateOf<AgentPermissionSheet?>(null) }
-    var policySheet by remember(hubId) { mutableStateOf<PermissionPolicySheet?>(null) }
-    var confirmingFullAccess by remember(hubId) { mutableStateOf(false) }
+    // These are for the assistant whose settings are shown: another one's close them.
+    var permSheet by remember(agentPermsModel, agentPermsState?.config?.manager) { mutableStateOf<AgentPermissionSheet?>(null) }
+    var policySheet by remember(policyModel, policyState?.manager) { mutableStateOf<PermissionPolicySheet?>(null) }
+    var confirmingFullAccess by remember(agentPermsModel, agentPermsState?.config?.manager) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var selectedId by remember(pinned) { mutableStateOf<String?>(null) }
     var confirming by remember(pinned) { mutableStateOf<StandingAuthorization?>(null) }
@@ -151,17 +154,17 @@ internal fun StandingAuthorizationsPage(
         }
         val policyActions = PermissionPolicyActions(
             onReload = ::reloadPermissions,
-            onSelectPreset = { policyModel?.selectPreset(it) },
-            onSetWorkspaceTier = { policyModel?.setWorkspaceTier(it) },
-            onSetConfirmHighRisk = { policyModel?.setConfirmHighRisk(it) },
-            onSetPersonalTier = { domain, tier -> policyModel?.setPersonalTier(domain, tier) },
-            onSetCredentialTier = { domain, tier -> policyModel?.setCredentialTier(domain, tier) },
-            onSetAutomationTier = { policyModel?.setAutomationTier(it) },
-            onSetExternalTier = { policyModel?.setExternalTier(it) },
-            onSave = { scope.launch { policyModel?.save() } },
+            onSelectPreset = { edited()?.selectPreset(it) },
+            onSetWorkspaceTier = { edited()?.setWorkspaceTier(it) },
+            onSetConfirmHighRisk = { edited()?.setConfirmHighRisk(it) },
+            onSetPersonalTier = { domain, tier -> edited()?.setPersonalTier(domain, tier) },
+            onSetCredentialTier = { domain, tier -> edited()?.setCredentialTier(domain, tier) },
+            onSetAutomationTier = { edited()?.setAutomationTier(it) },
+            onSetExternalTier = { edited()?.setExternalTier(it) },
+            onSave = { scope.launch { policyState?.let { policyModel.save(shown = it) } } },
             onDiscard = { policyModel?.discard() },
-            onReconfirm = { scope.launch { policyModel?.reconfirmMigration() } },
-            onDowngrade = { scope.launch { policyModel?.downgradeToStrictControl() } },
+            onReconfirm = { scope.launch { policyState?.let { policyModel.reconfirmMigration(shown = it) } } },
+            onDowngrade = { scope.launch { policyState?.let { policyModel.downgradeToStrictControl(shown = it) } } },
             onOpenSheet = { policySheet = it },
         )
         fun hold(grant: StandingAuthorization) {
@@ -174,6 +177,8 @@ internal fun StandingAuthorizationsPage(
         fun checkApproval() {
             scope.launch { model.pollAgentCommunicationApproval() }
         }
+        // Passed as a lambda, not `::selectUnifiedTier`: references to a local function compare equal whatever they
+        // capture, so a row kept saving to the assistant that was shown before.
         fun selectUnifiedTier(tier: PermissionTier) {
             val current = agentPermsState ?: return
             if (current.saving || tier !in current.unifiedTiers) return
@@ -182,7 +187,7 @@ internal fun StandingAuthorizationsPage(
                 confirmingFullAccess = true
                 return
             }
-            scope.launch { agentPermsModel?.saveUnifiedTier(tier, confirmFullAccess = false) }
+            scope.launch { agentPermsModel?.saveUnifiedTier(tier, confirmFullAccess = false, shown = current) }
         }
         if (wide && selected != null) {
             Row(Modifier.fillMaxSize()) {
@@ -201,7 +206,7 @@ internal fun StandingAuthorizationsPage(
                         onResetRolePermission = { roleId ->
                             scope.launch { agentPermsModel?.saveRolePermission(roleId, null) }
                         },
-                        onSelectUnifiedTier = ::selectUnifiedTier,
+                        onSelectUnifiedTier = { selectUnifiedTier(it) },
                         policyState = policyState,
                         policyActions = policyActions,
                         onReloadAgentPermissions = ::reloadPermissions,
@@ -228,7 +233,7 @@ internal fun StandingAuthorizationsPage(
                 onResetRolePermission = { roleId ->
                     scope.launch { agentPermsModel?.saveRolePermission(roleId, null) }
                 },
-                onSelectUnifiedTier = ::selectUnifiedTier,
+                onSelectUnifiedTier = { selectUnifiedTier(it) },
                 policyState = policyState,
                 policyActions = policyActions,
                 onReloadAgentPermissions = ::reloadPermissions,
@@ -268,7 +273,9 @@ internal fun StandingAuthorizationsPage(
             state = agentPermsState,
             onDismiss = { permSheet = null },
             onSelectAgentDefault = { mode -> scope.launch { agentPermsModel.saveAgentDefaultMode(mode) } },
-            onSelectSupervision = { scopeValue -> scope.launch { agentPermsModel.saveSupervisionScope(scopeValue) } },
+            onSelectSupervision = { scopeValue ->
+                scope.launch { agentPermsModel.saveSupervisionScope(scopeValue, shown = agentPermsState) }
+            },
             onSelectRole = { roleId, mode -> scope.launch { agentPermsModel.saveRolePermission(roleId, mode) } },
             onSelectPersonaDefault = { mode -> scope.launch { agentPermsModel.savePersonaDefaultMode(mode) } },
         )
@@ -279,7 +286,9 @@ internal fun StandingAuthorizationsPage(
                 onConfirm = {
                     confirmingFullAccess = false
                     scope.launch {
-                        agentPermsModel.saveUnifiedTier(PermissionTier.FullAccess, confirmFullAccess = true)
+                        agentPermsModel.saveUnifiedTier(
+                            PermissionTier.FullAccess, confirmFullAccess = true, shown = agentPermsState,
+                        )
                     }
                 },
             )
@@ -291,19 +300,19 @@ internal fun StandingAuthorizationsPage(
             state = policyState,
             onDismiss = { policySheet = null },
             onSelectPersonalTier = { domain, tier ->
-                policyModel.setPersonalTier(domain, tier)
+                edited()?.setPersonalTier(domain, tier)
                 policySheet = null
             },
             onSelectCredentialTier = { domain, tier ->
-                policyModel.setCredentialTier(domain, tier)
+                edited()?.setCredentialTier(domain, tier)
                 policySheet = null
             },
             onSelectAutomationTier = { tier ->
-                policyModel.setAutomationTier(tier)
+                edited()?.setAutomationTier(tier)
                 policySheet = null
             },
             onSelectExternalTier = { tier ->
-                policyModel.setExternalTier(tier)
+                edited()?.setExternalTier(tier)
                 policySheet = null
             },
         )

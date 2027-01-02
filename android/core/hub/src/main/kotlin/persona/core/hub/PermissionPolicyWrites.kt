@@ -31,6 +31,10 @@ sealed interface PermissionPolicyWriteResult {
  * `PUT /api/v1/assistant` carrying only `permission_policy` (plus `confirm_autonomous` when the owner
  * confirmed an escalation) and returns the hub's complete assistant view so derived state stays in sync.
  *
+ * [expectedManager] is the assistant whose settings were read. The write names it, the default one included: the server
+ * refuses a permission write without an owner, so that a late save cannot follow a changed default or selection. When the
+ * owner is unknown the request stays as [assistant] sends it; none is guessed.
+ *
  * An older hub without the 3+1 projection answers without `permission_policy`; the echo check then fails
  * cleanly instead of pretending the policy was saved.
  */
@@ -38,6 +42,9 @@ class PermissionPolicyWrites(
     private val assistant: AssistantManagement,
     private val expectedManager: String? = null,
 ) {
+    private val target: AssistantManagement =
+        expectedManager?.takeIf(String::isNotBlank)?.let(assistant::forManager) ?: assistant
+
     /** Saves one of the three selectable presets as `{"preset": ...}`. */
     suspend fun savePreset(preset: PermissionPreset, confirmed: Boolean = false): PermissionPolicyWriteResult {
         if (!preset.selectable) return PermissionPolicyWriteResult.Failed(null)
@@ -76,7 +83,7 @@ class PermissionPolicyWrites(
             confirmAutonomous = if (confirmed) true else null,
         )
         val answer = try {
-            assistant.updateConfig(update)
+            target.updateConfig(update)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {

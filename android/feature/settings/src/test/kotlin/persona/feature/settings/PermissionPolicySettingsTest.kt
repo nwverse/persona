@@ -704,8 +704,9 @@ class PermissionPolicyModelTest {
 
     /**
      * Bounded seeded property test over in-flight refresh interleavings: a draft that is still
-     * dirty when the refresh completes is preserved, while a discarded draft adopts the newer hub
-     * policy for both saved and draft and leaves the page clean.
+     * dirty when the refresh completes is preserved, while a discarded draft, or one made for another
+     * assistant than the refresh read, adopts the newer hub policy for both saved and draft and leaves
+     * the page clean.
      */
     @Test fun boundedSeededPropertyTestInFlightRefreshPreservesOnlyLiveEdits() = runBlocking {
         val presets = PermissionPreset.SELECTABLE
@@ -715,7 +716,8 @@ class PermissionPolicyModelTest {
             val model = PermissionPolicyModel(fake)
             model.load()
             val newer = presets.filter { it != PermissionPreset.StrictControl }[random.nextInt(presets.size - 1)]
-            fake.config = policyConfig(newer)
+            val owner = listOf("assistant", "work", null)[random.nextInt(3)]
+            fake.config = policyConfig(newer).copy(manager = owner)
             val gate = CompletableDeferred<Unit>()
             val requested = CompletableDeferred<Unit>()
             fake.gate = gate
@@ -747,9 +749,9 @@ class PermissionPolicyModelTest {
             job.join()
 
             val state = model.state.value
-            val where = "seed=$seed draft=$draft newer=$newer"
+            val where = "seed=$seed draft=$draft newer=$newer owner=$owner"
             assertEquals(where, newer, state.savedPreset)
-            val expectedDraft = if (draft != savedBefore) draft else newer
+            val expectedDraft = if (owner == "assistant" && draft != savedBefore) draft else newer
             assertEquals(where, permissionPresetPolicy(expectedDraft), state.draft)
             assertEquals(where, expectedDraft, state.selectedPreset)
             assertEquals(where, expectedDraft != newer, state.dirty)

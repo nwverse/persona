@@ -116,15 +116,21 @@ import SwiftUI
         return api
     }
 
+    /// Whether the page still shows the assistant a button was drawn for or a write went to. A refresh can bring in
+    /// another one before the tap's job starts or while the write is out: neither is about the one shown then.
+    private func stillShows(_ manager: String?) -> Bool { assistant?.manager == manager }
+
     // MARK: Unified four-tier permission policy (#41305, #41534, #41588)
 
     private var modelConfigHasTier: Bool {
         !(config?.permissionTier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
+    /// The assistant view is authoritative; model-config names no assistant and keeps its last answer when it fails to
+    /// refresh, so it is the fallback.
     private var rawPermissionTier: String? {
-        if modelConfigHasTier, let t = config?.permissionTier { return t }
         if let t = assistant?.permissionTier?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        if modelConfigHasTier, let t = config?.permissionTier { return t }
         return nil
     }
 
@@ -157,8 +163,9 @@ import SwiftUI
     /// Picks a unified permission tier from the settings UI. Non-bypass tiers save immediately;
     /// `bypassPermissions` requires second-step owner confirmation (`confirm_autonomous: true`).
     /// When `unifiedTierExplicit == false`, even choosing the pre-highlighted tier saves it explicitly.
-    func chooseUnifiedTier(_ next: UnifiedPermissionTier) async {
-        guard unifiedTierSupported, !savingTier, !fullAccessConfirmShown else { return }
+    /// `manager` is the assistant the button was drawn for; nothing happens once the page shows another one.
+    func chooseUnifiedTier(_ next: UnifiedPermissionTier, for manager: String?) async {
+        guard stillShows(manager), unifiedTierSupported, !savingTier, !fullAccessConfirmShown else { return }
         guard !unifiedTierExplicit || next != unifiedTier else { return }
         if next.requiresOwnerConfirmation {
             fullAccessConfirmation = FullAccessConfirmation()
@@ -195,6 +202,7 @@ import SwiftUI
             body.permissionTier = nextTier.rawValue
             if confirmFullAccess { body.confirmAutonomous = true }
             let answer = try await api.setAssistant(body)
+            guard stillShows(expectedManager) else { return false }
             let ownerMatches = (expectedManager ?? "").isEmpty || answer.manager == expectedManager
             guard ownerMatches, answer.permissionTier == nextTier.rawValue else {
                 throw APIError(status: 0, message: String(localized: "The assistant did not confirm the permission level. Reload and try again. [Agent Permissions]"))
@@ -213,6 +221,7 @@ import SwiftUI
             await load(fresh: true)
             return true
         } catch {
+            guard stillShows(expectedManager) else { return false }
             self.error = error.shown ?? error.localizedDescription
             deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
             return false
@@ -232,6 +241,7 @@ import SwiftUI
             var body = APIClient.AssistantConfigBody()
             body.approvalPlainExplain = on
             let answer = try await api.setAssistant(body)
+            guard stillShows(before.manager) else { return }
             let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
             guard ownerMatches, answer.approvalPlainExplain == on else {
                 throw APIError(status: 0, message: String(localized: "Couldn't confirm the new approval setting. Reload and try again. [Agent Permissions]"))
@@ -239,6 +249,7 @@ import SwiftUI
             assistant = answer
             deps.savedAssistant(answer)
         } catch {
+            guard stillShows(before.manager) else { return }
             assistant = before
             deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
         }
@@ -349,6 +360,15 @@ import SwiftUI
             let loadedAssistant = try await assistantTask
             let loadedConfig = try? await configTask
             guard read == reads else { return }
+            // The default assistant's requests name none, so after the hub's default changed this answer is another
+            // assistant's. The draft, the open confirmations and the catalog were the previous one's (#53007).
+            if assistant?.manager != loadedAssistant.manager {
+                cancelFullAccess()
+                cancelPolicyEscalation()
+                draftPolicy = nil
+                policyError = nil
+                config = nil
+            }
             // Recheck dirtiness after the await so an edit made while the refresh was in flight is kept.
             let draftWasDirty = hasUnsavedPolicyChanges
             assistant = loadedAssistant
@@ -420,6 +440,7 @@ import SwiftUI
                 body.agentCardsToOwner = (scope == "off")
             }
             let answer = try await api.setAssistant(body)
+            guard stillShows(before.manager) else { return }
             let confirmedScope = answer.agentCardSupervision ?? answer.agentCardsToOwner.map { $0 ? "off" : "all" }
             let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
             guard ownerMatches, confirmedScope == scope else {
@@ -428,6 +449,7 @@ import SwiftUI
             assistant = answer
             deps.savedAssistant(answer)
         } catch {
+            guard stillShows(before.manager) else { return }
             assistant = before
             deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
         }
@@ -634,6 +656,10 @@ import SwiftUI
                                     legacyOrchestrationPolicy: assistant?.orchestrationPolicy)
     }
 
+    /// What a control of the 3+1 page edits, when it was drawn for `manager`: nothing once the page shows another
+    /// assistant, whose draft it would change.
+    func editing(for manager: String?) -> AgentPermissionsModel? { stillShows(manager) ? self : nil }
+
     /// Selects one of the three presets in the unsaved draft. Nothing is written until `savePolicyDraft`.
     func selectPreset(_ preset: PermissionPreset) {
         guard policySupported, preset.isSelectable, !savingPolicy, let policy = PermissionPolicy.preset(preset) else { return }
@@ -696,9 +722,10 @@ import SwiftUI
     /// Saves the draft to the server. A preset selection writes the preset; any other draft writes the complete
     /// policy document. The server decides whether the change widens authority: an unconfirmed escalation answers
     /// `permission_policy_confirmation_required` and opens the owner confirmation.
+    /// `manager` is the assistant the button was drawn for; nothing is saved once the page shows another one.
     @discardableResult
-    func savePolicyDraft() async -> Bool {
-        guard let saved = savedPolicy, let draft = draftPolicy, !savingPolicy else { return false }
+    func savePolicyDraft(for manager: String?) async -> Bool {
+        guard stillShows(manager), let saved = savedPolicy, let draft = draftPolicy, !savingPolicy else { return false }
         let changed = draft != saved
         guard changed || policyReconciliationPending else { return false }
         let write: PermissionPolicyWrite
@@ -723,6 +750,7 @@ import SwiftUI
             body.permissionPolicy = write
             if confirmed { body.confirmAutonomous = true }
             let answer = try await api.setAssistant(body)
+            guard stillShows(expectedManager) else { return false }
             let ownerMatches = (expectedManager ?? "").isEmpty || answer.manager == expectedManager
             guard ownerMatches, let echoed = answer.permissionPolicy, echoed.policy == expected else {
                 throw APIError(status: 0, message: String(localized: "The assistant did not confirm the permission policy. Reload and try again. [Agent Permissions]"))
@@ -748,10 +776,12 @@ import SwiftUI
             return true
         } catch let apiError as APIError where apiError.status == 400
                     && apiError.fields["code"] == "permission_policy_confirmation_required" && !confirmed {
+            guard stillShows(expectedManager) else { return false }
             policyConfirmation = PolicyConfirmation(write: write, expected: expected)
             policyConfirmShown = true
             return false
         } catch {
+            guard stillShows(expectedManager) else { return false }
             policyError = error.shown ?? error.localizedDescription
             deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
             return false
@@ -985,6 +1015,8 @@ struct AgentPermissionsSections: View {
         let explicit = model.unifiedTierExplicit
         let tiers = model.unifiedTiers
         let currentTitle = AgentPermissionCopy.modeTitle(current.rawValue)
+        // Read while drawing, not in the buttons' jobs: those can start after a refresh brought in another assistant.
+        let manager = model.assistant?.manager
         return Section {
             if let error = model.error {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1007,7 +1039,7 @@ struct AgentPermissionsSections: View {
                 ) {
                     Button {
                         Haptics.tap()
-                        Task { await model.chooseUnifiedTier(current) }
+                        Task { await model.chooseUnifiedTier(current, for: manager) }
                     } label: {
                         Text("Apply \(currentTitle) [Agent Permissions]").lineLimit(1)
                     }
@@ -1020,7 +1052,7 @@ struct AgentPermissionsSections: View {
                 let chosen = current == option
                 Button {
                     Haptics.tap()
-                    Task { await model.chooseUnifiedTier(option) }
+                    Task { await model.chooseUnifiedTier(option, for: manager) }
                 } label: {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         ThemedIcon(chosen ? Theme.Icon.successFilled : Theme.Icon.unchecked)
@@ -1574,12 +1606,13 @@ struct Permissions3Plus1Section: View {
     // MARK: Presets
 
     private var presetsSection: some View {
-        Section {
+        let manager = model.assistant?.manager
+        return Section {
             ForEach(PermissionPreset.selectable, id: \.rawValue) { preset in
                 let chosen = model.draftPreset == preset
                 Button {
                     Haptics.tap()
-                    model.selectPreset(preset)
+                    model.editing(for: manager)?.selectPreset(preset)
                 } label: {
                     HStack(alignment: .top, spacing: Theme.Space.s) {
                         ThemedIcon(chosen ? Theme.Icon.successFilled : Theme.Icon.unchecked)
@@ -1620,9 +1653,10 @@ struct Permissions3Plus1Section: View {
 
     private func workspaceSection(_ draft: PermissionPolicy) -> some View {
         let tier = draft.workspace.tier
+        let manager = model.assistant?.manager
         return Section {
             Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
-                if let next = PermissionWorkspaceTier.all.first(where: { $0.rawValue == raw }) { model.setWorkspaceTier(next) }
+                if let next = PermissionWorkspaceTier.all.first(where: { $0.rawValue == raw }) { model.editing(for: manager)?.setWorkspaceTier(next) }
             })) {
                 if !PermissionWorkspaceTier.all.contains(tier) {
                     Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(tier.rawValue)
@@ -1645,7 +1679,7 @@ struct Permissions3Plus1Section: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if tier == .fullAccess {
-                Toggle(isOn: Binding(get: { draft.workspace.confirmHighRiskChanges }, set: { model.setConfirmHighRisk($0) })) {
+                Toggle(isOn: Binding(get: { draft.workspace.confirmHighRiskChanges }, set: { model.editing(for: manager)?.setConfirmHighRisk($0) })) {
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         Text(PermissionPolicyCopy.confirmHighRiskTitle)
                             .font(Theme.Font.body)
@@ -1672,14 +1706,15 @@ struct Permissions3Plus1Section: View {
     // MARK: Track 2 — Outward & Personal Domains
 
     private func personalSection(_ draft: PermissionPolicy) -> some View {
-        Section {
+        let manager = model.assistant?.manager
+        return Section {
             ForEach(PermissionPersonalDomain.allCases) { domain in
                 let current = domain.policy(draft)
                 let tier = current.tier
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
                         if let next = PermissionPersonalTier.all.first(where: { $0.rawValue == raw }) {
-                            model.setPersonalTier(domain, next)
+                            model.editing(for: manager)?.setPersonalTier(domain, next)
                         }
                     })) {
                         if !PermissionPersonalTier.all.contains(tier) {
@@ -1723,14 +1758,15 @@ struct Permissions3Plus1Section: View {
     // MARK: Track 3 — Credentials & Sovereignty
 
     private func credentialsSection(_ draft: PermissionPolicy) -> some View {
-        Section {
+        let manager = model.assistant?.manager
+        return Section {
             ForEach(PermissionCredentialDomain.allCases) { domain in
                 let current = domain.policy(draft)
                 let tier = current.tier
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
                         if let next = PermissionCredentialTier.all.first(where: { $0.rawValue == raw }) {
-                            model.setCredentialTier(domain, next)
+                            model.editing(for: manager)?.setCredentialTier(domain, next)
                         }
                     })) {
                         if !PermissionCredentialTier.all.contains(tier) {
@@ -1776,10 +1812,11 @@ struct Permissions3Plus1Section: View {
     private func triggerSection(_ draft: PermissionPolicy) -> some View {
         let automation = draft.trigger.automationTier
         let external = draft.trigger.externalTier
+        let manager = model.assistant?.manager
         return Section {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Picker(selection: Binding(get: { automation.rawValue }, set: { raw in
-                    if let next = PermissionAutomationTier.all.first(where: { $0.rawValue == raw }) { model.setAutomationTier(next) }
+                    if let next = PermissionAutomationTier.all.first(where: { $0.rawValue == raw }) { model.editing(for: manager)?.setAutomationTier(next) }
                 })) {
                     if !PermissionAutomationTier.all.contains(automation) {
                         Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(automation.rawValue)
@@ -1813,7 +1850,7 @@ struct Permissions3Plus1Section: View {
             }
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Picker(selection: Binding(get: { external.rawValue }, set: { raw in
-                    if let next = PermissionExternalTier.all.first(where: { $0.rawValue == raw }) { model.setExternalTier(next) }
+                    if let next = PermissionExternalTier.all.first(where: { $0.rawValue == raw }) { model.editing(for: manager)?.setExternalTier(next) }
                 })) {
                     if !PermissionExternalTier.all.contains(external) {
                         Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(external.rawValue)
@@ -1896,14 +1933,16 @@ struct Permissions3Plus1Section: View {
     // MARK: Save and discard
 
     private var saveSection: some View {
-        Section {
+        // Read while drawing, not in the button's job, as for the permission levels.
+        let manager = model.assistant?.manager
+        return Section {
             HStack(spacing: Theme.Space.s) {
                 Spacer(minLength: 0)
-                Button(PermissionPolicyCopy.discardChanges) { model.discardPolicyDraft() }
+                Button(PermissionPolicyCopy.discardChanges) { model.editing(for: manager)?.discardPolicyDraft() }
                     .themedButton()
                     .disabled(!model.hasUnsavedPolicyChanges || model.savingPolicy)
                     .accessibilityIdentifier("permission-policy.discard")
-                Button(PermissionPolicyCopy.saveChanges) { Task { _ = await model.savePolicyDraft() } }
+                Button(PermissionPolicyCopy.saveChanges) { Task { _ = await model.savePolicyDraft(for: manager) } }
                     .themedButton(prominent: true)
                     .disabled(!model.policySaveEnabled)
                     .accessibilityIdentifier("permission-policy.save")
