@@ -92,10 +92,10 @@ func (c *Component) Section(ctx context.Context, machine, session, expectedSpace
 // mid-turn compaction hooks (where no live <persona-context> snapshot accompanies the hook). Normal post-compaction
 // turns receive the live topics section directly via Context and omit this entry to avoid duplication.
 func (c *Component) RecoveryEntry(ctx context.Context, p assistantwire.ContextParams) (prompts.RecoveryEntry, bool) {
-	if !c.host.Settings(ctx).Context() || p.MachineID == "" || !validSessionID(p.SessionID) || c.isGuest(ctx, p.MachineID, p.SessionID) || c.host.IsBackgroundSession(ctx, p.SessionID) {
+	if !c.host.Settings(ctx).Context() || p.MachineID == "" || !validSessionID(p.SessionID) || c.isGuest(ctx, p.MachineID, p.SessionID) || c.isBackgroundSession(ctx, p.SessionID) {
 		return prompts.RecoveryEntry{}, false
 	}
-	expectedSpace, ok := c.host.RecoverySpace(ctx, p)
+	expectedSpace, ok := c.recoverySpace(ctx, p)
 	if !ok {
 		return prompts.RecoveryEntry{}, false
 	}

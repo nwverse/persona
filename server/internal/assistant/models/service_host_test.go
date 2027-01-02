@@ -628,7 +628,7 @@ func (h *serviceHost) Standalone() bool { return false }
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
 
 // LogicalIndex: no conversation of these tests ever switched.
-func (h *serviceHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *serviceHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
 }
 
@@ -797,15 +797,6 @@ func (h *serviceHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 		{ID: "morning", Label: i18n.T(l, "assistant-schedule.morning"), Repeat: "daily", Enabled: true},
 		{ID: "evening", Label: i18n.T(l, "assistant-schedule.evening"), Repeat: "daily"},
 	}
-}
-
-// NodeSessionsWhere is the root's nodeSessionsWhere: the device layer's cached sessions, none without one (Service.devs
-// nil, as the root's tests' Service has). A device layer's sessions are left to the nil Host: no moved test reads them.
-func (h *serviceHost) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
-	if h.DeviceLayer() == nil {
-		return nil, 0
-	}
-	return h.serviceHostStub.NodeSessionsWhere(machine, keep)
 }
 
 // ProfileChanged: of what the root does when the profile changes, the launcher lists are the models'.
@@ -1152,6 +1143,9 @@ func (d *viaDevs) Canonical(id string) string             { return id }
 func (d *viaDevs) List() []devices.Summary                { return nil }
 func (d *viaDevs) Summary(string) (devices.Summary, bool) { return devices.Summary{}, false }
 func (d *viaDevs) ConnectedAt(string) time.Time           { return time.Time{} }
+func (d *viaDevs) SessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, bool) {
+	return nil, false
+}
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {

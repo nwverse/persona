@@ -145,9 +145,9 @@ func (h *entrySourcesHost) RecallExtensionMemory(ctx context.Context, machine, s
 	if len(recalled) > 0 {
 		delivered := make([]proto.AssistantEntry, 0, len(recalled))
 		for _, m := range recalled {
-			delivered = append(delivered, proto.AssistantEntry{ID: m.ID, MemoryExtension: m.MemoryExtension})
+			delivered = append(delivered, proto.AssistantEntry{ID: m.ID, Text: m.Text, MemoryExtension: m.MemoryExtension})
 		}
-		h.s.journalMemory(ctx, session, "", "recall", delivered)
+		h.s.journalMemory(ctx, session, "", "recall", delivered, nil)
 	}
 	return recalled, omitted
 }

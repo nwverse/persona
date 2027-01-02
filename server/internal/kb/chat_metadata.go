@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -63,6 +64,7 @@ func (s *Store) putArchivedChat(c *Chat) error {
 	return s.putEntityOverlay(KindChat, c.ID, c, &c.Tagging, false, archiveChatFields.compose)
 }
 
-func (s *Store) putChatCompression(c *Chat) error {
-	return s.putEntityOverlay(KindChat, c.ID, c, &c.Tagging, false, compressionChatFields.compose)
+func (s *Store) putChatCompression(c *Chat, callCtx ...context.Context) error {
+	_, err := s.putEntityOverlayContext(callbackOrigin(callCtx), KindChat, c.ID, c, &c.Tagging, false, "metadata", compressionChatFields.compose)
+	return err
 }

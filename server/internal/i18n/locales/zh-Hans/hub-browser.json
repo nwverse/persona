@@ -36,5 +36,16 @@
   "rpc_linux_cdp_unconfigured": "Linux Chromium CDP 尚未配置或尚未就绪。请将 PERSONA_BROWSER_CDP_PORT 或 PERSONA_BROWSER_CDP_URL 设为本地回环 Chromium 端点后重试。",
   "rpc_linux_cdp_unreachable": "本地 Chromium CDP（{url}）无法连接（{detail}）。请使用 --remote-debugging-port={port} --remote-debugging-address=127.0.0.1 启动 Chromium 后重试。",
   "rpc_linux_cdp_config": "Linux Chromium CDP 配置无效：{detail}",
-  "rpc_linux_cdp_lifecycle": "Linux 节点通过 PERSONA_BROWSER_CDP_PORT 或 PERSONA_BROWSER_CDP_URL 连接本地回环 Chromium CDP 浏览器，不支持 ego lite 安装流程"
+  "rpc_linux_cdp_lifecycle": "Linux 节点通过 PERSONA_BROWSER_CDP_PORT 或 PERSONA_BROWSER_CDP_URL 连接本地回环 Chromium CDP 浏览器，不支持 ego lite 安装流程",
+  "rpc_windows_missing": "这台 Windows 电脑上没有安装 ego lite",
+  "rpc_windows_already_installed": "ego lite 已经安装好了",
+  "rpc_windows_desktop_locked": "这台 Windows 电脑的桌面已锁定，ego lite 无法运行。请解锁该电脑的桌面后再试",
+  "rpc_windows_desktop_away": "这台 Windows 电脑的桌面无人登录，ego lite 无法运行。请登录该电脑的桌面后再试",
+  "rpc_windows_install_step": "使用 winget 安装 ego lite",
+  "rpc_windows_winget_missing": "这台 Windows 电脑上没有可用的 winget。请从 https://lite.ego.app/ 手动安装 ego lite 并完成首次设置，然后重试",
+  "rpc_windows_install_manual": "无法在 Windows 上安装 ego lite：{detail}。请从 https://lite.ego.app/ 手动安装 ego lite 并完成首次设置，然后重试",
+  "rpc_windows_open_step": "在那台 Windows 电脑上打开 ego lite",
+  "rpc_windows_ego_browser_missing": "这台 Windows 电脑上没有安装 ego-browser：请先安装 ego lite 并完成首次设置",
+  "rpc_windows_cookies_unreadable": "读不到这台 Windows 电脑上 ego 的登录数据。请重试；仍然失败就在那台电脑上重新打开 ego lite",
+  "rpc_windows_secret_fill": "browser.call：Windows 上暂不支持 op:// 密钥填充"
 }

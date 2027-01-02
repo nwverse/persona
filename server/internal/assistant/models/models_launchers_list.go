@@ -538,7 +538,7 @@ func (c *Component) pickerLaunchersFrom(ctx context.Context, machine string, ls 
 	var counts map[string]int
 	if slices.ContainsFunc(ls, func(launcher proto.Launcher) bool { return launcher.ProfileID != "" }) {
 		counts = make(map[string]int)
-		active, _ := c.host.NodeSessionsWhere(machine, proto.ActiveAgySession)
+		active := c.nodeSessionsWhere(machine, proto.ActiveAgySession)
 		for _, session := range active {
 			counts[session.Launcher]++
 		}

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,56 @@ SPEC.loader.exec_module(CUTOVER)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import file_modes  # noqa: E402
 SOURCE = "previous"
+# Self-hosted CI shards contend on CPU and shared disk fsyncs (an --apply run performs
+# dozens of journal and directory fsyncs after a cold Python startup); 60s leaves
+# headroom past runner stalls while still catching genuine hangs well below the suite timeout.
+CLI_TIMEOUT_SECONDS = 60
+PG_INITDB_TIMEOUT_SECONDS = 90
+PG_CTL_WAIT_SECONDS = 60
+PG_CTL_TIMEOUT_SECONDS = 90
+PG_QUERY_TIMEOUT_SECONDS = 60
+
+
+def _decode_output(data):
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+class _SubprocessTimeoutExpired(subprocess.TimeoutExpired):
+    """TimeoutExpired enriched with elapsed wall time and captured stdout/stderr."""
+
+    def __init__(self, exc, elapsed):
+        super().__init__(exc.cmd, exc.timeout, output=exc.output, stderr=exc.stderr)
+        self.elapsed = elapsed
+
+    def __str__(self):
+        stdout = _decode_output(self.stdout).strip() or "<empty>"
+        stderr = _decode_output(self.stderr).strip() or "<empty>"
+        return (
+            f"{super().__str__()} (elapsed={self.elapsed:.2f}s)\n"
+            f"--- captured stdout ---\n{stdout}\n"
+            f"--- captured stderr ---\n{stderr}"
+        )
+
+
+def _run_subprocess(cmd, *, timeout, cwd=None, env=None, input=None):
+    started = time.monotonic()
+    try:
+        return subprocess.run(
+            cmd,
+            input=input,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            cwd=cwd,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - started
+        raise _SubprocessTimeoutExpired(exc, elapsed) from exc
 
 
 class CutoverTests(unittest.TestCase):
@@ -47,10 +98,13 @@ class CutoverTests(unittest.TestCase):
         self.write(".config/" + SOURCE + "/config.json", json.dumps({"app": {"bundle_id": "com.example." + SOURCE}}), 0o640)
         self.old.chmod(0o755)
 
-    def cli(self, *args):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), "--source-name", SOURCE,
-                               "--home", str(self.home), *map(str, args)], text=True,
-                              capture_output=True, timeout=15, cwd=str(SCRIPT.parent))
+    def cli(self, *args, timeout=CLI_TIMEOUT_SECONDS):
+        return _run_subprocess(
+            [sys.executable, "-I", str(SCRIPT), "--source-name", SOURCE,
+             "--home", str(self.home), *map(str, args)],
+            timeout=timeout,
+            cwd=str(SCRIPT.parent),
+        )
 
     def apply_cli(self, *args):
         return self.cli("--apply", "--approve", "--services-stopped", "--backup-verified",
@@ -88,12 +142,17 @@ class CutoverTests(unittest.TestCase):
     def test_source_name_is_required_distinct_and_not_shell_syntax(self):
         for source in ("persona", "PERSONA", "../outside", "x;touch-file", "Upper", "", "a\ncommand"):
             for action in ([], ["--print-database-sql"]):
-                result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--source-name", source,
-                                         "--home", str(self.home), *action], capture_output=True, text=True, timeout=15)
+                result = _run_subprocess(
+                    [sys.executable, "-I", str(SCRIPT), "--source-name", source,
+                     "--home", str(self.home), *action],
+                    timeout=CLI_TIMEOUT_SECONDS,
+                )
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--home", str(self.home)],
-                                capture_output=True, text=True, timeout=15)
+        result = _run_subprocess(
+            [sys.executable, "-I", str(SCRIPT), "--home", str(self.home)],
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
         self.assertEqual(result.returncode, 2)
 
     def test_apply_and_rollback_preserve_bytes_ids_and_permissions(self):
@@ -673,6 +732,75 @@ class CutoverTests(unittest.TestCase):
         self.assertNotIn("UPDATE public.device_tokens", sql)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_cli_uses_hardened_timeout_and_formats_timeout_diagnostics(self):
+        self.assertGreaterEqual(CLI_TIMEOUT_SECONDS, 60)
+        captured = {}
+
+        def fake_ok(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(subprocess, "run", side_effect=fake_ok):
+            result = self.apply_cli()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(captured["kwargs"]["timeout"], CLI_TIMEOUT_SECONDS)
+        self.assertTrue(captured["kwargs"]["text"])
+        self.assertTrue(captured["kwargs"]["capture_output"])
+        self.assertEqual(captured["kwargs"]["cwd"], str(SCRIPT.parent))
+
+        cases = (
+            ("bytes_with_invalid_utf8", b"partial stdout \xff\n", b"partial stderr\n",
+             "partial stdout \ufffd", "partial stderr"),
+            ("text_output", "apply progress\n", "stderr trace\n", "apply progress", "stderr trace"),
+            ("empty_output", None, b"   \n", "<empty>", "<empty>"),
+        )
+        for label, out, err, expected_out, expected_err in cases:
+            with self.subTest(case=label):
+                def raise_timeout(cmd, **kwargs):
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=out, stderr=err)
+
+                with patch.object(subprocess, "run", side_effect=raise_timeout), \
+                     patch.object(time, "monotonic", side_effect=[100.0, 112.5]):
+                    with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                        self.apply_cli()
+                self.assertIsInstance(ctx.exception, _SubprocessTimeoutExpired)
+                self.assertEqual(ctx.exception.timeout, CLI_TIMEOUT_SECONDS)
+                self.assertEqual(ctx.exception.output, out)
+                self.assertEqual(ctx.exception.stderr, err)
+                message = str(ctx.exception)
+                self.assertIn(f"timed out after {CLI_TIMEOUT_SECONDS} seconds", message)
+                self.assertIn("(elapsed=12.50s)", message)
+                self.assertIn("--- captured stdout ---\n" + expected_out, message)
+                self.assertIn("--- captured stderr ---\n" + expected_err, message)
+
+    def test_database_sandbox_run_program_uses_hardened_timeout_and_diagnostics(self):
+        self.assertGreaterEqual(PG_QUERY_TIMEOUT_SECONDS, 60)
+        self.assertGreater(PG_CTL_TIMEOUT_SECONDS, PG_CTL_WAIT_SECONDS)
+        captured = {}
+
+        def fake_ok(cmd, **kwargs):
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        with patch.object(DatabaseSandboxTests, "root", self.home, create=True):
+            with patch.object(subprocess, "run", side_effect=fake_ok):
+                result = DatabaseSandboxTests.run_program(["psql", "-c", "SELECT 1"])
+            self.assertEqual(result.stdout, "ok\n")
+            self.assertEqual(captured["kwargs"]["timeout"], PG_QUERY_TIMEOUT_SECONDS)
+
+            def raise_timeout(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=b"pg out", stderr=b"pg err")
+
+            with patch.object(subprocess, "run", side_effect=raise_timeout), \
+                 patch.object(time, "monotonic", side_effect=[50.0, 55.25]):
+                with self.assertRaises(_SubprocessTimeoutExpired) as ctx:
+                    DatabaseSandboxTests.run_program(["psql", "-c", "SELECT 1"])
+            message = str(ctx.exception)
+            self.assertIn("(elapsed=5.25s)", message)
+            self.assertIn("pg out", message)
+            self.assertIn("pg err", message)
+
 
 @unittest.skipUnless(os.name != "nt" and all(shutil.which(name) for name in ("initdb", "pg_ctl", "psql")),
                      "isolated Postgres tools unavailable; SQL execution not verified")
@@ -684,19 +812,34 @@ class DatabaseSandboxTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name).resolve()
         cls.data = cls.root / "database"
-        cls.run_program(["initdb", "-D", str(cls.data), "--auth=trust", "--username=postgres"], timeout=60)
+        cls.run_program(
+            ["initdb", "-D", str(cls.data), "--auth=trust", "--username=postgres"],
+            timeout=PG_INITDB_TIMEOUT_SECONDS,
+        )
         options = "-c listen_addresses='' -c unix_socket_directories='" + str(cls.root) + "'"
-        cls.run_program(["pg_ctl", "-D", str(cls.data), "-l", str(cls.root / "postgres.log"),
-                         "-o", options, "-w", "-t", "15", "start"], timeout=30)
-        cls.addClassCleanup(cls.run_program, ["pg_ctl", "-D", str(cls.data), "-m", "fast", "-w", "-t", "15", "stop"])
+        cls.run_program(
+            ["pg_ctl", "-D", str(cls.data), "-l", str(cls.root / "postgres.log"),
+             "-o", options, "-w", "-t", str(PG_CTL_WAIT_SECONDS), "start"],
+            timeout=PG_CTL_TIMEOUT_SECONDS,
+        )
+        cls.addClassCleanup(
+            cls.run_program,
+            ["pg_ctl", "-D", str(cls.data), "-m", "fast", "-w", "-t", str(PG_CTL_WAIT_SECONDS), "stop"],
+            timeout=PG_CTL_TIMEOUT_SECONDS,
+        )
 
     @classmethod
-    def run_program(cls, args, input=None, timeout=30, check=True):
+    def run_program(cls, args, input=None, timeout=PG_QUERY_TIMEOUT_SECONDS, check=True):
         environment = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
         environment.update(HOME=str(cls.root), XDG_CONFIG_HOME=str(cls.root / "config"),
                            XDG_DATA_HOME=str(cls.root / "data"), XDG_CACHE_HOME=str(cls.root / "cache"))
-        result = subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout,
-                                cwd=str(SCRIPT.parent), env=environment)
+        result = _run_subprocess(
+            args,
+            input=input,
+            timeout=timeout,
+            cwd=str(SCRIPT.parent),
+            env=environment,
+        )
         if check and result.returncode:
             raise AssertionError("sandbox command failed: " + result.stdout + result.stderr)
         return result

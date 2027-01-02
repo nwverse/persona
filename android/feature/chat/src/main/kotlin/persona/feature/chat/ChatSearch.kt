@@ -174,7 +174,9 @@ internal suspend fun searchChat(res: Resources, items: List<Item>, query: String
     for (item in unique.values.sortedWith(chatItemOrder).asReversed()) {
         if (!seen.add(item.id)) continue
         currentCoroutineContext().ensureActive()
-        for ((group, text) in item.searchFields()) {
+        val fields = item.searchFields()
+        if (persona.core.data.ProjectionAdapters.enabled) observeChatSearch(item, fields)
+        for ((group, text) in fields) {
             val category = res.searchCategory(group)
             val first = text.indexOf(needle, ignoreCase = true)
             if (first < 0) continue

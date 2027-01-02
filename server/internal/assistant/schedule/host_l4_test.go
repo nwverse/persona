@@ -211,7 +211,15 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
 	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
-	c := NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(host, nil, nil, host.PushRoutine,
+		WithTestPorts(),
+		WithModels(func() *models.Component { return host.models }),
+		WithWorkoutCollaborators(host.KeepWorkoutReceipt, nil),
+		WithRuntimeCallbacks(host.Muted, nil, host.SnapshotOld, nil, host.WorkEntry, host.TransientTriageOn, nil),
+		WithInternalScheduleCaller(func(context.Context, string, string) bool { return false }),
+		WithSpacePrivacy(host.CrossSpaceDenied, nil, host.ExitRedact, nil, nil),
+		WithSettingsQueries(nil, nil, nil, nil, host.ScheduleFailureTarget),
+	)
 	c.keepNoticeFn = host.KeepNoticeLater
 	return c
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -19,14 +20,22 @@ const (
 )
 
 type bridgeConfig struct {
-	extensionSource func() any
-	spaceHidden     func(context.Context, string) bool
-	spaceDomain     func(context.Context, string) string
-	outwardReader   func(context.Context, string, string) bool
-	logicalOf       func() *logicalhistory.Component
-	modelsOf        func() *models.Component
-	guestsOf        func() *meetingbook.Port
-	assistantID     func() string
+	extensionSource   func() any
+	spaceHidden       func(context.Context, string) bool
+	spaceDomain       func(context.Context, string) string
+	outwardReader     func(context.Context, string, string) bool
+	logicalOf         func() *logicalhistory.Component
+	modelsOf          func() *models.Component
+	guestsOf          func() *meetingbook.Port
+	assistantID       func() string
+	defaultLauncher   func(context.Context) string
+	todoOpen          func(context.Context, string) bool
+	todoJourney       func(context.Context, string) (topicprogress.JourneyInput, error)
+	todoViews         func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection
+	requestMachine    func(context.Context, string) string
+	persistent        func(context.Context, string, string) bool
+	recoverySpace     func(context.Context, assistantwire.ContextParams) (string, bool)
+	backgroundSession func(context.Context, string) bool
 }
 
 // BridgeOption supplies the lazy extension manager and the authoritative
@@ -73,8 +82,11 @@ func (c *Component) resolvedGuest(ctx context.Context, resolved ConversationTopi
 }
 
 func (c *Component) resolvedBackground(ctx context.Context, resolved ConversationTopicResolved) bool {
-	return c.host.IsBackgroundSession(ctx, resolved.Key.LogicalConversationID) ||
-		(resolved.Logical != nil && c.host.IsBackgroundSession(ctx, resolved.Logical.SessionID))
+	if c.backgroundFn == nil {
+		return true // fail closed for memory-bridge authorization until the root supplies the background check
+	}
+	return c.backgroundFn(ctx, resolved.Key.LogicalConversationID) ||
+		(resolved.Logical != nil && c.backgroundFn(ctx, resolved.Logical.SessionID))
 }
 
 func (c *Component) resolvedDomain(ctx context.Context, space string) string {

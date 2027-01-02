@@ -866,6 +866,14 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Compare the preview offer before browser parsing (#53351)
+
+The node validates the page with a resolver that never looks up names. A private IP literal needs consent;
+a DNS name has no resolved address at this stage. The client link classifier deliberately treats local names
+more strictly. Share the literal and metadata checks, not the final classification. Compare the raw fields to
+the node first, then pass the event to the Web parser. For example, Go 1.27 accepts a stray closing bracket
+in a DNS name, while the Web URL parser rejects it. Assert both outcomes. Neither result authorizes navigation.
+
 ## Exercise the generated Node-API callbacks without changing device registration (#53152)
 
 A host helper checks computation but not the addon's argument conversion. In a Linux link of the OHOS binding,
@@ -891,6 +899,17 @@ still break composition. Include the 30-nonstarter boundary when comparing with 
 Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
 Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
 wrappers, kept the shipped libraries unchanged.
+
+## Separate three different kinds of negative answers (#53266)
+
+A rejected person link returns JSON `null`, a visible round returns a JSON empty string, and an unchanged
+preset returns an empty list of changes. None is a binding failure. Assert the raw result is present before
+decoding and make a fallback fail the test on these inputs. Also compare previews as typed values: Go omits
+the payload of `false` while the fixture spells it out. A missing stored setting has no `before` at all.
+
+Keep receipt tokens raw until the field's required type is known. With the raw-value feature, decoding a
+nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
+object into `true`. An internal-action flag must be a literal boolean, never that object.
 
 ## Stream a large projection batch into Node (#52648)
 

@@ -29,7 +29,7 @@ func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
 	masquerading.ToolUseID = "tool-call"
 	page := proto.TurnOriginPage{Items: []proto.Item{user}}
 	host := &turnOriginTestHost{page: page, sent: map[string]string{user.ClientMsgID: user.Text}}
-	c := New(host)
+	c := New(host, WithUnattendedChecks(host.ActiveExternalWatchWake, host.IsInboxAgent), WithInboxAccess(host.IsInboxModelCall, nil))
 	c.userOpenedFn = host.UserOpened
 	c.humanSentHasFn = host.HumanSentHas
 	c.humanSentFirstFn = host.HumanSentFirst
@@ -53,7 +53,7 @@ func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
 
 func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	host := &anchorReadHost{}
-	c := New(host)
+	c := New(host, WithUnattendedChecks(host.ActiveExternalWatchWake, host.IsInboxAgent), WithInboxAccess(host.IsInboxModelCall, nil))
 	c.userOpenedFn = host.UserOpened
 	c.humanSentHasFn = host.HumanSentHas
 	c.humanSentFirstFn = host.HumanSentFirst

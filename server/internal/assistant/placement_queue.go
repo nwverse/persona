@@ -21,6 +21,7 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -447,7 +448,7 @@ func (s *Service) emitPlacementPending(planID, todoID string, batchSize int) {
 		}
 		return
 	}
-	if pub, ok := s.hub.(todoEventPublisher); ok {
+	if pub, ok := s.hub.(todoevents.Publisher); ok {
 		if err := pub.TodoEvent(assistantwire.EventPlacementPending, ev); err != nil {
 			s.logf("placement: event %s: %v", todoID, err)
 		}

@@ -64,8 +64,7 @@ type rewoundHub struct{ ports.Hub }
 
 func (rewoundHub) Tell(string, any) error { return nil }
 
-func (h *rewoundChat) Store() platform.Store                       { return h.store }
-func (h *rewoundChat) IsMain(context.Context, string, string) bool { return true }
+func (h *rewoundChat) Store() platform.Store { return h.store }
 
 func (rewoundDevices) Request(context.Context, string, json.RawMessage) (any, bool, error) {
 	return nil, false, nil
@@ -134,13 +133,15 @@ func (h *rewoundChat) Lock() {
 func (h *rewoundChat) Unlock() {}
 
 func (h *rewoundChat) manager() *Component {
-	return New(h, withTestDevices(rewoundDevices{h: h}), WithCollaborators(nil, func() ports.Hub { return rewoundHub{} }), WithRewound(h, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
-		h.did = append(h.did, "raise "+strings.Trim(string(signal), `"`))
-		return string(signal) != `"`+h.waits+`"`
-	}, func(_ context.Context, sender, _, id string, _ time.Time) bool {
-		h.did = append(h.did, "tell "+sender+" of "+id)
-		return true
-	}))
+	return New(h, withTestDevices(rewoundDevices{h: h}), WithCollaborators(nil, func() ports.Hub { return rewoundHub{} }),
+		WithConversationRoles(func(context.Context, string, string) bool { return true }, nil),
+		WithRewound(h, func(_ context.Context, _ string, signal json.RawMessage, _ time.Time) bool {
+			h.did = append(h.did, "raise "+strings.Trim(string(signal), `"`))
+			return string(signal) != `"`+h.waits+`"`
+		}, func(_ context.Context, sender, _, id string, _ time.Time) bool {
+			h.did = append(h.did, "tell "+sender+" of "+id)
+			return true
+		}))
 }
 
 // rewind asks for a rewind to before item id, which answers with what cut says.

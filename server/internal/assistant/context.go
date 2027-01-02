@@ -801,9 +801,9 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 		}
 		visible = kbtools.NoteEmpty(ctx, kbtools.InjectAlreadyPresent, memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine))
 	}
-	section, sent, injected := memoryapp.MainFactsWithInjections(visible, f.MemoryLang, dedup, normalizeMemoryLine, func(reason string) { kbtools.NoteAutoInjectReason(ctx, reason) })
+	section, sent, injected, rendered := memoryapp.MainFactsWithInjections(visible, f.MemoryLang, dedup, normalizeMemoryLine, func(reason string) { kbtools.NoteAutoInjectReason(ctx, reason) })
 	contextbudget.TurnOnly(ctx, section)
-	s.journalMemory(ctx, p.SessionID, f.MemoryRole, "entity", sent, project)
+	s.journalMemory(ctx, p.SessionID, f.MemoryRole, "entity", sent, rendered, project)
 	memoryapp.RecordTurnMemoryInjection(ctx, s.store(), s.logicalSessionRoot(ctx, p.SessionID), p.MachineID, p.SessionID, p.ClientMsgID, p.Query, injected, s.logf)
 	return section, injected
 }
