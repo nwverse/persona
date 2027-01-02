@@ -502,14 +502,8 @@ func (s *Component) resolveGatewayPoolForBaseURL(ctx context.Context, view manag
 	if found {
 		return matched, true, false
 	}
-	var srcsReader gatewaySourcesForURLReader
 	if r, ok := s.host.PhysicalDeviceLayer().(gatewaySourcesForURLReader); ok {
-		srcsReader = r
-	} else if r, ok := s.host.DeviceLayer().(gatewaySourcesForURLReader); ok {
-		srcsReader = r
-	}
-	if srcsReader != nil {
-		srcs := srcsReader.UsageGatewaySourcesForURL(baseURL)
+		srcs := r.UsageGatewaySourcesForURL(baseURL)
 		if len(srcs) > 1 {
 			return GatewayQuotaPool{}, false, true
 		}
