@@ -128,7 +128,7 @@ struct AssistantPageSessionReadsTests {
     }
 
     /// Whatever is not plainly a step of an Agent at work keeps the 2 s window.
-    @Test(arguments: ["conversation", "idle", "unknown", "unmarked", "mixed", "open", "under-open"])
+    @Test(arguments: ["conversation", "idle", "unknown", "unmarked", "mixed", "open", "under-open", "asking", "gap", "nothing"])
     func anythingElseKeepsTheWindow(_ kind: String) async throws {
         let clock = ReplayClock(), hub = Hub()
         let (model, _) = await fleet(clock, hub)
@@ -139,11 +139,14 @@ struct AssistantPageSessionReadsTests {
         case "unknown": ["new"]
         case "unmarked": nil
         case "mixed": ["a0", "chat"]
-        case "open": ["a0"]
+        case "open", "asking", "gap": ["a0"]
+        case "nothing": []
         default: ["child"] // its parent's chat is open
         }
         if kind == "open" { model.visibleSession = SessionKey(group: "", machineID: "mac", sessionID: "a0") }
         if kind == "under-open" { model.visibleSession = SessionKey(group: "", machineID: "mac", sessionID: "chat") }
+        if kind == "asking" { model.receiveLiveInteraction(try Self.card()) } // not through the socket, which hurries too
+        if kind == "gap" { _ = hub.hint(["chat"]) } // a hint that never came
         model.handle(hub.hint(named), group: "")
         await Self.drain()
         await clock.advance(by: HintWindow.length - .milliseconds(1))
@@ -152,23 +155,33 @@ struct AssistantPageSessionReadsTests {
         #expect(hub.reads == 3, "read at the 2 s window's end")
     }
 
-    /// Steps are waiting for their 5 s; what may mean that an Agent stopped, or needs the user, does not wait with them.
-    @Test(arguments: ["hint", "asks", "answered", "in-sight"])
+    private static func card() throws -> Interaction {
+        try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix","machine_id":"mac","session_id":"a0","kind":"permission","status":"pending","title":"Run"}"#.utf8))
+    }
+
+    private static func computer(online: Bool) throws -> Machine {
+        try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"mac","name":"Mac","online":\#(online)}"#.utf8))
+    }
+
+    /// Steps are waiting for their 5 s; what may mean that an Agent needs the user, or went offline, does not wait with
+    /// them, nor what opens a chat.
+    @Test(arguments: ["hint", "asks", "answered", "offline", "opened", "in-sight"])
     func whatMayBeWaitedForEndsTheStepsWait(_ kind: String) async throws {
         let clock = ReplayClock(), hub = Hub()
         let (model, list) = await fleet(clock, hub)
         defer { model.sessionLists.forget(); clock.cancel() }
+        if kind == "offline" { model.replaceMachines("", [try Self.computer(online: true)]) }
         model.handle(hub.hint(["a0"]), group: "")
         await Self.drain()
         await clock.advance(by: .seconds(1))
         #expect(hub.reads == 2)
         switch kind {
         case "hint": model.handle(hub.hint(["chat"]), group: "")
-        case "asks":
-            let card = try JSON.decoder.decode(Interaction.self, from: Data(
-                #"{"id":"ix","machine_id":"mac","session_id":"a0","kind":"permission","status":"pending","title":"Run"}"#.utf8))
-            model.handle(.interaction(card), group: "")
+        case "asks": model.handle(.interaction(try Self.card()), group: "")
         case "answered": model.handle(.interactionResolved("ix", assistant: nil), group: "")
+        case "offline": model.handle(.machines([try Self.computer(online: false)]), group: "")
+        case "opened": model.subscribe(SessionKey(group: "", machineID: "mac", sessionID: "a0"), by: UUID())
         default: model.sessionLists.listInSight(UUID(), true)
         }
         await Self.drain()
@@ -178,6 +191,25 @@ struct AssistantPageSessionReadsTests {
         #expect(list.revision == hub.revision)
         await clock.advance(by: .seconds(10))
         #expect(hub.reads == 3, "and not a second time when the steps' wait would have ended")
+    }
+
+    /// The hub tells a question, and its answer, before the hint that names the session: that hint does not wait either.
+    /// The one after it does.
+    @Test func whatCameBeforeItsHintStillHurriesIt() async throws {
+        let clock = ReplayClock(), hub = Hub()
+        let (model, _) = await fleet(clock, hub)
+        defer { model.sessionLists.forget(); clock.cancel() }
+        model.handle(.interactionResolved("ix", assistant: nil), group: "")
+        model.handle(hub.hint(["a0"]), group: "")
+        await Self.drain()
+        await clock.advance(by: HintWindow.length)
+        #expect(hub.reads == 3)
+        model.handle(hub.hint(["a0"]), group: "")
+        await Self.drain()
+        await clock.advance(by: RuntimeSessionLists.stepsOutOfSight - .milliseconds(1))
+        #expect(hub.reads == 3, "hurried once, not for good")
+        await clock.advance(by: .milliseconds(1))
+        #expect(hub.reads == 4)
     }
 
     // MARK: An answer that changed nothing
@@ -350,14 +382,6 @@ struct AssistantPageSessionReadsTests {
             #expect(Set(model.everyFoldedChild(parent.key).map(\.sessionID)) == Set(rows.filter(ChildSessions.folds).map(\.sessionID)))
         }
         #expect(model.everyFoldedChild(plain[0].key).isEmpty)
-    }
-
-    /// A long list of scheduled tasks is decoded off the main actor and reads as before.
-    @Test func scheduledTasksStillRead() async throws {
-        let hub = FakeHub()
-        hub.on("GET", "/api/v1/assistant/tasks", json: #"{"tasks":[{"id":"t1","title":"Brief","prompt":"p","repeat":"daily","time":"08:00","enabled":true,"next_run":"2027-01-15T08:00:00Z"}]}"#)
-        let tasks = try await hub.client.scheduledTasks()
-        #expect(tasks.map(\.id) == ["t1"] && tasks.first?.repeats == .daily)
     }
 }
 

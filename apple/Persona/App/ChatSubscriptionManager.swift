@@ -639,6 +639,7 @@ final class ChatSubscriptionManager {
         let first = subscribers[key, default: []].isEmpty
         subscribers[key, default: []].insert(owner)
         guard first else { return }
+        model.sessionLists.hurry(key.group) // its row may be one that a list read still waits for
         let store = chat(key, in: model)
         #if os(iOS)
         if UIDevice.current.userInterfaceIdiom == .phone { model.pendingSpeechBacklog.insert(key) }

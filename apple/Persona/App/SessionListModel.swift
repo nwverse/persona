@@ -79,6 +79,8 @@ import PersonaWire
         }
     }
     @ObservationIgnored private var hint: PendingHint?
+    /// `hurryHints` was called since the last hint read started.
+    @ObservationIgnored private var hurried = false
     @ObservationIgnored private let waitForHints: @MainActor () async throws -> Void
     /// The list's hint reads, one per window (#9487). Zero-length unless the owner passes one (the hub's live lists do,
     /// while no Agents list is in sight).
@@ -132,8 +134,14 @@ import PersonaWire
         hintWindow.release()
     }
 
-    /// Something the user may be waiting for changed: a hint read that could wait past its window no longer does.
+    /// Something the user may be waiting for changed: a hint read that could wait past its window no longer does, nor does
+    /// the next one. The hub tells a question before the hint that names its session.
     func hurryHints() {
+        hurried = true
+        keepToWindow()
+    }
+
+    private func keepToWindow() {
         guard let hint, hint.within > .zero else { return }
         hint.within = .zero
         hintWindow.hurry()
@@ -145,6 +153,7 @@ import PersonaWire
         refreshes.reset()
         hint?.task?.cancel()
         hint = nil
+        hurried = false
         hintWindow.reset()
         task?.cancel()
         task = nil
@@ -219,9 +228,10 @@ import PersonaWire
     func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false, within: Duration = .zero) {
         if let hinted, loaded, paged || complete, hinted == revision, !reordered { return }
         let candidate = reordered ? nil : hinted
+        let within = hurried ? .zero : within
         if let hint {
             if candidate != hint.revision { hint.revision = nil }
-            if within <= .zero { hurryHints() }
+            if within <= .zero { keepToWindow() }
             return
         }
         let pending = PendingHint(revision: candidate, within: within)
@@ -234,6 +244,7 @@ import PersonaWire
                 try await self.hintWindow.enter(within: pending.within)
             } catch { return }
             guard self.generation == gen, !Task.isCancelled else { return }
+            self.hurried = false
             self.refreshes.invalidate { [weak self] in
                 guard let self, self.hint === pending else { return }
                 self.hint = nil

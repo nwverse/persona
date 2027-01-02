@@ -2694,8 +2694,10 @@ final class AppModel {
         case .machines(let list):
             // A machine that just came back: re-subscribe its open chats (their backlog failed while it was down).
             let wasOffline = Set(machines.filter { !$0.online && $0.group == group }.map(\.id))
+            let wasOnline = Set(machines.lazy.filter { $0.online && $0.group == group }.map(\.id))
             // Every view that names a machine reads the list: the same list again is no change.
             replaceMachines(group, list)
+            if wasOnline != Set(list.lazy.filter(\.online).map(\.id)) { sessionLists.hurry(group) } // its Agents went with it
             if isHub { flushErrorReports(group) } // what a 5xx or no network kept goes again
             for m in list where m.online && wasOffline.contains(m.id) {
                 for key in subscribed where key.machineRef == m.ref {

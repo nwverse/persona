@@ -285,4 +285,90 @@ struct HintWindowTests {
         try await waiting.value
         #expect(entered && window.remaining == HintWindow.length, "past the window's end it goes at once")
     }
+
+    /// Seeded runs of everything a caller does, against the rule in plain arithmetic: a read goes at the end of the longest
+    /// wait it may have, `hurry` brings that to the window's own end, `release` and `reset` to now, a cancelled one never
+    /// goes, and a timer that was replaced ends no later wait.
+    @Test(arguments: 1...60) func everyReadGoesWhenItsWaitSays(seed: Int) async throws {
+        var random = SeededGenerator(state: UInt64(seed))
+        let clock = SteppedClock()
+        let window = HintWindow(now: { clock.now }, sleep: { await clock.sleep($0) })
+        defer { window.reset(); clock.finish() }
+        let length = HintWindow.length, longer = Duration.seconds(5)
+        var entered: [ContinuousClock.Instant] = []
+        var expected: [ContinuousClock.Instant] = []
+        var last: ContinuousClock.Instant?, due: ContinuousClock.Instant?
+        var waiting: Task<Void, Never>?
+        func goes(at instant: ContinuousClock.Instant) {
+            expected.append(instant)
+            last = instant
+            due = nil
+        }
+        for step in 0..<80 {
+            switch Int.random(in: 0..<10, using: &random) {
+            case 0...2 where due == nil:
+                let within = Bool.random(using: &random) ? longer : .zero
+                let end = last.map { $0.advanced(by: max(within, length)) } ?? clock.now
+                if end <= clock.now { goes(at: clock.now) } else { due = end }
+                waiting = Task {
+                    guard (try? await window.enter(within: within)) != nil else { return }
+                    entered.append(clock.now)
+                }
+            case 3, 4:
+                window.hurry()
+                if let end = due, let last {
+                    let hurried = min(end, max(clock.now, last.advanced(by: length)))
+                    if hurried <= clock.now { goes(at: clock.now) } else { due = hurried }
+                }
+            case 5:
+                if Bool.random(using: &random) { window.release() } else { window.reset(); last = nil }
+                if due != nil { goes(at: clock.now) }
+            case 6 where due != nil:
+                waiting?.cancel()
+                due = nil
+            default:
+                let end = clock.now.advanced(by: .milliseconds(Int.random(in: 1...2500, using: &random)))
+                await clock.advance(to: end)
+                if let instant = due, instant <= end { goes(at: instant) }
+            }
+            await SteppedClock.drain()
+            try #require(entered == expected, "seed \(seed), step \(step)")
+        }
+    }
+}
+
+private struct SeededGenerator: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// A clock the test moves. A sleep ends at its own deadline even when its task was cancelled, as a late timer would.
+@MainActor private final class SteppedClock {
+    private(set) var now = ContinuousClock.now
+    private var sleepers: [(deadline: ContinuousClock.Instant, waiter: CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ wait: Duration) async {
+        let deadline = now.advanced(by: wait)
+        await withCheckedContinuation { sleepers.append((deadline, $0)) }
+    }
+
+    func advance(to end: ContinuousClock.Instant) async {
+        await Self.drain()
+        while let next = sleepers.indices.min(by: { sleepers[$0].deadline < sleepers[$1].deadline }), sleepers[next].deadline <= end {
+            let sleeper = sleepers.remove(at: next)
+            now = sleeper.deadline
+            sleeper.waiter.resume()
+            await Self.drain()
+        }
+        now = end
+    }
+
+    func finish() { let all = sleepers; sleepers = []; for s in all { s.waiter.resume() } }
+    static func drain() async { for _ in 0..<40 { await Task.yield() } }
 }
