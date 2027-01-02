@@ -336,6 +336,13 @@ func batchChoiceLabel(t tr, p *store.Proposal) string {
 	return clipRunes(label, 160)
 }
 
+func proposalKindTitle(t tr, kind string) string {
+	if title := curate.ProposalKinds[kind].Title; title != "" {
+		return title
+	}
+	return t.s("记忆建议", "Memory suggestion")
+}
+
 // batchConfirmSub is the full detail line on a confirmation row.
 func batchConfirmSub(t tr, p *store.Proposal) string {
 	parts := []string{curate.ProposalKinds[p.Kind].Title, p.ID}
