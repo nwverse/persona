@@ -2989,7 +2989,7 @@ manager that connects the computer holds it and sends it once the computer is ba
 
 Starting a new Agent (`POST /api/v1/sessions`, without `resume_session_id`) on a paired computer that is offline
 follows the same durable-hold model in `held_operations` (`kind = "start"`, `session_id = ""`,
-`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/start_op.go`):
+`server/internal/devices/held_starts.go`, `server/internal/hub/held_starts.go`, `server/internal/node/sessionexec/startflow/start_op.go`):
 
 - **Held after validation.** When a person's full device declaring `agent_start_hold` (`client_hello` or
   `X-Persona-Features`) sends `POST /api/v1/sessions` with a UUID `X-Persona-Op-Id` targeting a trusted, paired

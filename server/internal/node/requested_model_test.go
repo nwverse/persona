@@ -133,7 +133,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 		t.Fatalf("pre-reply session state lost requested model: ok=%v st=%+v", ok, st)
 	}
 	var listed *proto.Session
-	for _, s := range f.n.assistantSessionsIn(nil) {
+	for _, s := range f.n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			cp := s
 			listed = &cp

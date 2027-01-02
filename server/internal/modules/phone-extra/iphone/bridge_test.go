@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -847,4 +849,48 @@ func TestProcLinkExitDoesNotHangWhenChildHoldsStderr(t *testing.T) {
 		t.Fatal("procLink.read hung in cmd.Wait after bridge exited while descendant held stderr open")
 	}
 	waitForProcessDead(t, childPID, 2*time.Second)
+}
+
+func TestStartBridgeLinkClosesPipesOnFailure(t *testing.T) {
+	t.Run("StdoutPipe failure closes stdin pipe", func(t *testing.T) {
+		cmd := exec.Command(filepath.Join(t.TempDir(), "missing-bridge"))
+		cmd.Stdout = io.Discard // forces StdoutPipe to return an error
+		if _, _, err := startBridgeLink(cmd); err == nil {
+			t.Fatal("expected StdoutPipe error, got nil")
+		}
+		stdinFile, ok := cmd.Stdin.(*os.File)
+		if !ok {
+			t.Fatalf("expected cmd.Stdin to be *os.File, got %T", cmd.Stdin)
+		}
+		// Writing to or closing the child end of the stdin pipe should fail with ErrClosed if cleaned up.
+		if err := stdinFile.Close(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected stdin child fd already closed, got err=%v", err)
+		}
+	})
+
+	t.Run("Start failure closes stdin and stdout pipes", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("checks /dev/fd count on POSIX")
+		}
+		countFDs := func() int {
+			entries, err := os.ReadDir("/dev/fd")
+			if err != nil {
+				t.Fatalf("ReadDir(/dev/fd): %v", err)
+			}
+			return len(entries)
+		}
+		missing := filepath.Join(t.TempDir(), "missing-bridge")
+		// Warm up once before measuring baseline.
+		_, _, _ = (Bridge{Path: missing}).Serve(context.Background(), Record{UDID: testUDID}, filepath.Join(t.TempDir(), "rec"), Endpoint{Host: "127.0.0.1"})
+		before := countFDs()
+		for i := 0; i < 8; i++ {
+			if _, _, err := (Bridge{Path: missing}).Serve(context.Background(), Record{UDID: testUDID}, filepath.Join(t.TempDir(), "rec"), Endpoint{Host: "127.0.0.1"}); err == nil {
+				t.Fatalf("iteration %d: expected Serve error for missing bridge", i)
+			}
+		}
+		after := countFDs()
+		if after != before {
+			t.Fatalf("open fd count changed after failed Serve calls: before=%d after=%d", before, after)
+		}
+	})
 }

@@ -80,6 +80,29 @@ const (
 	CodeModelRunRateLimit = "model_run_rate_limit" // the CLI was throttled (HTTP 429 or rate limit)
 )
 
+// ModelRunSlots is how many model.run calls a computer runs at once. Each one is a CLI process of its own.
+type ModelRunSlots int
+
+// The number until the computer's owner changes it, and the most it takes. The least is 1.
+const (
+	DefaultModelRunSlots ModelRunSlots = 2
+	MaxModelRunSlots     ModelRunSlots = 16
+)
+
+// InRange is the nearest number a computer takes: what becomes of one that another version kept or sent.
+func (s ModelRunSlots) InRange() ModelRunSlots { return min(max(s, 1), MaxModelRunSlots) }
+
+// Valid: a computer takes the number as it is.
+func (s ModelRunSlots) Valid() bool { return s == s.InRange() }
+
+// ModelRunSlotsUpdate is what a node.configure says of the slots; without Slots it leaves them as they are. Calls may
+// reach the node late and out of order, so each one a manager sends has a higher Seq than the last, and the node takes
+// none below the highest it has had on the connection. An older manager sends no Seq: taken as it comes.
+type ModelRunSlotsUpdate struct {
+	Slots *ModelRunSlots `json:"model_run_slots,omitempty"`
+	Seq   int64          `json:"model_run_slots_seq,omitempty"`
+}
+
 // ModelRunParams are model.run's params. System and Prompt are the request's text: the node neither keeps nor logs them.
 type ModelRunParams struct {
 	Launcher       string              `json:"launcher"`

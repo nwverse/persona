@@ -213,10 +213,16 @@ struct PinnedReactionPicker: View {
 
     var body: some View {
         Button(action: expand) {
-            ThemedIcon(Theme.Icon.react).font(Theme.Font.secondary).tapTargetFrame().contentShape(.rect)
+            ThemedIcon(Theme.Icon.react)
+                .font(Theme.MessageActionIcon.font)
+                .imageScale(Theme.MessageActionIcon.scale)
+                .foregroundStyle(.secondary)
+                .tapTargetFrame(drawn: Theme.MessageActionIcon.tapTarget)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("React to Message")
+        .accessibilityShowsLargeContentViewer { ThemedIcon(Theme.Icon.react); Text("React to Message") }
         .accessibilityIdentifier("message-shortcut-" + MessageFooterPlacement.react.rawValue)
         .popover(isPresented: $presented) {
             ReactionPicker(target: target, width: Self.width(compact: sizeClass != .regular), expanded: $expanded) { presented = false }

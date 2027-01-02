@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -35,6 +36,9 @@ func QueryCodexSkills(stdin io.Writer, stdout io.Reader, cwd string, params map[
 				return json.Unmarshal(reply.Result, target)
 			}
 			return nil
+		}
+		if err := reader.Err(); err != nil {
+			return fmt.Errorf("read runtime skill catalog: %w", err)
 		}
 		return errors.New("runtime skill catalog connection ended")
 	}

@@ -12,12 +12,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 // SummaryWire maps a persisted review snapshot row into the assistant wire summary shape.
-func SummaryWire(s db.ReviewSnapshot, now time.Time) assistantwire.ReviewShareSummary {
+func SummaryWire(s reviewstore.ReviewSnapshot, now time.Time) assistantwire.ReviewShareSummary {
 	deref := func(t *time.Time) time.Time {
 		if t == nil {
 			return time.Time{}

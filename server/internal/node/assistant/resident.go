@@ -583,3 +583,16 @@ func (s Seat) TakeForClose(id string) (p *Process, here bool) {
 	p, _, here = s.take(id, retirement{forClose: true})
 	return p, here
 }
+
+// CacheWarmExit rechecks that p still owns id and asks whether its cache proxy is safe to recycle. A false current
+// result means the conversation already names another process; the caller can treat the stale p as gone.
+func (o *Owner) CacheWarmExit(id string, p *Process, subagentRunning bool) (current, recycle bool, failure, kind string) {
+	o.mu.Lock()
+	current = o.bySession[id] == p
+	o.mu.Unlock()
+	if !current {
+		return false, false, "", ""
+	}
+	recycle, failure, kind = p.RecyclesNow(subagentRunning)
+	return true, recycle, failure, kind
+}

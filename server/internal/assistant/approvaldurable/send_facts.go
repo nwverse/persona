@@ -855,7 +855,7 @@ func (c *Component) ReconcileInterruptedSends(ctx context.Context) {
 	afterStore, hasCursor := sentRaw.(pendingSendAfterStore)
 	atomicStore, hasAtomic := sentRaw.(atomicReconcileSendStore)
 	for range 100 {
-		readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+		readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 		var (
 			rows []connectorwire.SentAsUser
 			err  error
@@ -894,7 +894,7 @@ func (c *Component) ReconcileInterruptedSends(ctx context.Context) {
 				}
 			}
 			claimKey := strings.TrimSpace(lt.ClaimKey)
-			writeCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+			writeCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 			var (
 				seq          int64
 				transitioned bool

@@ -401,7 +401,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(cur), 0o700)
 	_ = os.WriteFile(old, []byte(lines("1", "before")), 0o600)
 	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	_ = os.Chtimes(old, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
 	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
 
-	g, err := n.file(id)
+	g, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}

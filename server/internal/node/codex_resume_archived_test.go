@@ -8,15 +8,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
@@ -38,7 +37,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 		t.Fatalf("post-stop provenance: %v %v", info, err)
 	}
 	commands := stubCodexArchiveCommand(t)
-	if res, err := request(t, n, "session.archive", map[string]any{"session_id": startThread}); err != nil || res["native"] != nativeArchiveDone {
+	if res, err := request(t, n, "session.archive", map[string]any{"session_id": startThread}); err != nil || res["native"] != startflow.NativeArchiveDone {
 		t.Fatalf("native archive: %v %v", res, err)
 	}
 	// Its terminal has since gone too: only the archived rollout and saved node state remain.
@@ -174,7 +173,7 @@ func TestArchivedCodexResumeRefusesFailedUnarchive(t *testing.T) {
 			_, err := request(t, n, "session.start", map[string]any{
 				"resume_session_id": startThread, "resume_automatic": true, "prompt": "Continue",
 			})
-			if code, _ := refusalOf(t, err); code != nativeArchiveFailed {
+			if code, _ := refusalOf(t, err); code != startflow.NativeArchiveFailed {
 				t.Fatalf("did not fail closed on native unarchive: %v", err)
 			}
 			if !archiveIn(t, n.codexHome(), startThread) {

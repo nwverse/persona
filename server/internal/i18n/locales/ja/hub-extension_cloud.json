@@ -11,6 +11,8 @@
   "unsupported": "このサーバーでは今その操作はできません",
   "not_found": "{name} はそのサーバーを見つけられません",
   "not_signed_in": "{name} にサインインしていません。拡張機能の設定を確認してください",
+  "not_configured": "{name} はまだ設定されていません。この拡張機能の設定で入力してください",
+  "problem_reason": "{error}（{reason}）",
   "invalid_state": "サーバーの今の状態ではその操作はできません",
   "rate_limited": "{name} へのリクエストが多すぎます。しばらくしてからもう一度お試しください",
   "capacity": "{name} には今その容量がありません。あとでもう一度お試しください",

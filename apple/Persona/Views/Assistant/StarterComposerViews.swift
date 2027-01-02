@@ -580,7 +580,9 @@ struct StarterComposer: View {
 
     private var composerStack: some View {
         VStack(spacing: Theme.Space.s) {
-            StarterAttachmentsStrip(draft: draft)
+            if shell == nil {
+                StarterAttachmentsStrip(draft: draft)
+            }
             if let token = mentionShown {
                 ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys) { ref in
                     if let updated = ContextRef.addingMention(ref, to: quotes) { quotes = updated }
@@ -642,6 +644,7 @@ struct StarterComposer: View {
                     #if os(iOS)
                     ComposerAttachmentShortcuts(placement: composerPlacement, files: { pickers.showFiles = true }, mention: reference)
                     #endif
+                    StarterAttachmentsStrip(draft: draft, embedded: true)
                 }
                 #if os(iOS)
                 .modifier(StarterPhoneEffort(modes: shell, starter: starterModels, disabled: disabled, gated: gate != nil,

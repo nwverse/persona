@@ -13,12 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/larkgate"
-
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,22 +27,11 @@ import (
 // conversation id and makes every stop/reap/retire path wait for the previous runner to retire before a replacement
 // spawns. Reclaim never touches a slot whose runner this process owns.
 
-// runnerPathsFit refuses a launch none of whose directories can hold conv's runner socket names
-// (noderunner.CheckSocketPaths), in words the user can act on: the data folder's path is too long. It runs before
-// anything binds a name, the gate socket included; that bind would only fail with "invalid argument".
-func runnerPathsFit(dataDir, conv string) error {
-	err := noderunner.CheckSocketPaths(dataDir, conv)
-	if errors.Is(err, noderunner.ErrSocketPathTooLong) {
-		return sessionexec.Refusal("data_dir_too_long", i18n.Err("rpc-errors.data_dir_too_long", i18n.Args{"folder": dataDir}).Error(), map[string]any{"folder": dataDir})
-	}
-	return err
-}
-
 // prepareRunnerProcess launches a detached runner process and exchanges its
 // bootstrap resources before the runtime command is started. Both Claude
 // headless sessions and future hosted runtimes share this entry.
 func (n *Node) prepareRunnerProcess(parent context.Context, id, slot string, resources runnerproto.Resources, withGate bool) (*nodeassistant.Runner, error) {
-	if err := runnerPathsFit(n.dir, id); err != nil {
+	if err := hosted.RunnerPathsFit(n.dir, id); err != nil {
 		n.logf("runner conv=%s: %v", short(id), noderunner.CheckSocketPaths(n.dir, id))
 		return nil, err
 	}
@@ -84,7 +71,7 @@ func (n *Node) prepareRunnerProcess(parent context.Context, id, slot string, res
 		return nil, err
 	}
 	r.Prepared(prepared)
-	r.OnRetire(func() { retireRunnerRecord(n.dir, id) })
+	r.OnRetire(func() { hosted.RetireRunnerRecord(n.dir, id) })
 	return r, nil
 }
 
@@ -110,10 +97,6 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 	upper, lower := modelswitch.AddNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return process, cache, upper, lower, nil
 }
-
-// reclaimRunnersWait bounds the resident node's startup sweep of runners (AdoptOrReclaimRunners, runner_handover.go):
-// each one is given noderunner's own stop window, in parallel, and the sweep never holds up serving for longer than this.
-var reclaimRunnersWait = 15 * time.Second
 
 // runnerEncoder resolves the runtime-specific format for a hosted process.
 func runnerEncoder(runtime string) nodeassistant.RunnerEncoder {
@@ -169,7 +152,7 @@ func recordRunners(ctx context.Context) {
 // recordHosted refreshes every hosted session's record and reports whether all of them are on disk.
 func recordHosted() bool {
 	runners := recordRunnersOnce()
-	return recordCompanionsOnce() && runners // sessionhost_external.go
+	return hosted.RecordCompanionsOnce() && runners
 }
 
 func recordRunnersOnce() bool {
@@ -234,7 +217,7 @@ func (residentEnd) HandOff(procs []*nodeassistant.Process) []*nodeassistant.Proc
 		return procs
 	}
 	host := runnerExit(dataDir)
-	exit, outcomes := nodeassistant.TrackRunnerExit(dataDir, host, procs, runnerHandoverWithin, runnerEncoder)
+	exit, outcomes := nodeassistant.TrackRunnerExit(dataDir, host, procs, hosted.RunnerHandoverWithin, runnerEncoder)
 	runRunnerExit(dataDir, updateID, host, handoverWriteHosts(host, exitHerdr(procs)), outcomes)
 	return exit.Remaining()
 }
@@ -246,7 +229,7 @@ type runnerRuntime interface {
 	// handOff is p's adapter state at cursor, for the snapshot of a hot exit writing to dataDir.
 	handOff(dataDir string, p *nodeassistant.Process, cursor uint64) ([]byte, error)
 	// restore rebuilds entry's conversation in n around the stream the handover attached it through.
-	restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*nodeassistant.Process, error)
+	restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *hosted.Stream) (*nodeassistant.Process, error)
 }
 
 // runnerRuntimeClaude names a headless Claude conversation hosted in a runner (Runner.Runtime).
@@ -265,7 +248,7 @@ func (claudeRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uin
 	if err != nil {
 		return nil, err
 	}
-	runnerRecords.Forget(string(rec.Conv)) // the final word, written whatever was written before
+	hosted.RunnerRecords.Forget(string(rec.Conv)) // the final word, written whatever was written before
 	if err := writeRunnerRecord(dataDir, rec, nil); err != nil {
 		log.Printf("node: runner conv=%s: handover record: %v", short(p.ID()), err)
 	}
@@ -274,7 +257,7 @@ func (claudeRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uin
 
 // restore listens on the conversation's gate socket again at the same path, restores its gate addresses, and
 // rebuilds its process around the attached runner from the record.
-func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*nodeassistant.Process, error) {
+func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *hosted.Stream) (*nodeassistant.Process, error) {
 	var rec nodeassistant.RunnerRecord
 	if err := json.Unmarshal(entry.AdapterBlob, &rec); err != nil {
 		return nil, fmt.Errorf("adapter state: %w", err)
@@ -307,10 +290,10 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 			}
 		}
 	}
-	client, meta := s.client, s.meta
+	client, meta := s.Connection()
 	// Inputs go on numbered above what the runner already wrote to the CLI, whichever node wrote them.
 	runner.ContinueInputs(max(entry.InSeq, client.InSeq()))
-	runner.OnRetire(func() { retireRunnerRecord(dataDir, id) })
+	runner.OnRetire(func() { hosted.RetireRunnerRecord(dataDir, id) })
 	runner.Reaches(rec.Endpoints())
 	runner.Attach(client, meta, entry.OutSeq)
 	cmd := &exec.Cmd{Dir: rec.Cwd}
@@ -341,12 +324,12 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 // can rebuild is released: nothing else would ever read it.
 func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessionhost.Hosted, s sessionhost.Stream) bool {
 	if e.Companion {
-		return n.restoreCompanion(ctx, host, e, s) // sessionhost_external.go
+		return hosted.RestoreCompanion(ctx, n.runtimeHost, n.dir, n.logf, host, e, s)
 	}
 	conv := string(e.Conv)
 	var p *nodeassistant.Process
 	err := fmt.Errorf("no runtime %q", e.Runtime)
-	rs, ok := s.(*runnerHostStream)
+	rs, ok := s.(*hosted.Stream)
 	if !ok {
 		err = errors.New("not a runner stream")
 	} else if rt := runnerRuntimeOf(e.Runtime); rt != nil {
@@ -354,7 +337,7 @@ func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessi
 	}
 	if err != nil {
 		n.logf("runner conv=%s: take over failed (%v): released", short(conv), err)
-		if releaseErr := nodeassistant.ReleaseUnrestored(ctx, host, e, s, func() { retireRunnerRecord(n.dir, conv) }); releaseErr != nil {
+		if releaseErr := nodeassistant.ReleaseUnrestored(ctx, host, e, s, func() { hosted.RetireRunnerRecord(n.dir, conv) }); releaseErr != nil {
 			n.logf("runner conv=%s: release after a failed take over: %v", short(conv), releaseErr)
 		}
 		return false

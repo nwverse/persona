@@ -201,7 +201,7 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 	linkDoneA2A := func(t *testing.T, s *Service, st *memA2AStore, taskID, sid string, doneAt time.Time) [2]string {
 		t.Helper()
 		body, _ := json.Marshal(a2ahop.Body{Events: []a2ahop.Event{{Seq: 1, ID: "m1", Kind: "status", State: a2ahop.Complete, At: doneAt}}, Launch: &a2ahop.Launch{CWD: "/tmp/a2a-child", Subagent: true}})
-		if _, err := st.A2ACreate(ctx, db.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2ahop.Complete, Body: body, Created: doneAt}); err != nil {
+		if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2ahop.Complete, Body: body, Created: doneAt}); err != nil {
 			t.Fatal(err)
 		}
 		s.recordSubagentLink("mac", sid, "server", "space-conv", proto.SubagentOriginA2A)

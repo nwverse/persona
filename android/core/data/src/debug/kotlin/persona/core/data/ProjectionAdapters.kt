@@ -18,7 +18,21 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.contracts.api.PersonalTodoItem
+import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.TodoBoardDue
+import persona.core.domain.sort.AgentBotLine
+import persona.core.domain.tasks.PassedUpFrom
+import persona.core.domain.tasks.TodoDueSection
+import persona.core.domain.tasks.TrayNeedsYou
+import persona.core.contracts.api.ChatActions
+import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.ExtensionGraphComponent
+import persona.core.contracts.generated.InboxStoredSources
+import persona.core.hub.OkHttpHubConnection
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.UsageAccount
 import persona.core.domain.StarPromptEvent
@@ -63,6 +77,31 @@ object ProjectionAdapters {
     private val rewind = ShadowRewindAdapter(worker)
     private val forward = ShadowForwardAdapter(worker)
     private val times = ShadowTimeRuleAdapter(worker)
+    private val graphs = ShadowGraphLayoutAdapter(worker)
+    private val sources = ShadowInboxSourcesAdapter(worker)
+    private val details = ShadowSessionInfoAdapter(worker)
+    private val bots = ShadowAgentBotsAdapter(worker)
+    private val passedUp = ShadowPassedUpCardsAdapter(worker)
+    private val due = ShadowDueGroupsAdapter(worker)
+
+    fun botLine(bot: AgentBot, local: AgentBotLine?) = bots.line(bot, local)
+    fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = bots.order(input, rows)
+    fun passedUpCards(main: String?, manager: String?, sessions: List<Session>, pending: List<Interaction>,
+        from: PassedUpFrom, local: TrayNeedsYou) = passedUp.observe(main, local.conversation, manager,
+        AssistantManagerChoice.current.value, sessions, pending, from, local.own, local.asking)
+    fun dueTasks(delegate: TasksApi): TasksApi = ShadowDueTasks(delegate, due)
+    fun dueWait(boundary: String?, now: Instant) = due.waitStep(boundary, now, 0)
+    fun personalDue(board: TodoBoardDue, shown: List<PersonalTodoItem>, narrowed: Boolean,
+        sections: () -> List<TodoDueSection<PersonalTodoItem>>) = due.personal(board, shown, narrowed, sections)
+
+    fun graphLayout(graph: ExtensionGraphComponent, folded: Set<String>?, read: () -> ObservedGraphLayout) =
+        graphs.observe(graph, folded, read)
+    fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) =
+        sources.observe(larkOffered, mailOffered, stored, lark, mail)
+    fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions =
+        if (connection is OkHttpHubConnection)
+            ShadowSessionActions(delegate, details, { connection.serverFeatures.value }, connection::request)
+        else delegate
 
     fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
         assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) =

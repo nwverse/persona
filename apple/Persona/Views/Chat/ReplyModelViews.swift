@@ -36,8 +36,25 @@ nonisolated struct ReplyModel: Equatable, Hashable, Sendable {
     }
 }
 
+/// Device-local preference (Settings › Appearance › Hide Model Mismatch Warnings), off by default:
+/// when enabled, replies whose answering model differs from the picked model render as an ordinary model label
+/// instead of the caution-tinted mismatch banner (matching web PR #50309 / #50295).
+nonisolated enum ReplyModelWarningPrefs {
+    static let hiddenKey = "ui.hideReplyModelMismatch"
+    static let hiddenByDefault = false
+}
+
 /// Pure text and visibility rules for `ReplyModelLabel`, unit-tested independently of views.
 nonisolated enum ReplyModelText {
+    /// Applies the user's "Hide Model Mismatch Warnings" preference without altering underlying projection or
+    /// `pickedDetailID`, so tapping the quiet label still reveals both answered and picked IDs.
+    static func effective(_ model: ReplyModel, hideMismatch: Bool) -> ReplyModel {
+        guard hideMismatch, model.off else { return model }
+        var adjusted = model
+        adjusted.off = false
+        return adjusted
+    }
+
     /// What the label says: the answering model's friendly name, "Switched to …" after a switch,
     /// or "Answered by X (you picked Y)" when the answering model differs from the picked model.
     static func label(_ model: ReplyModel) -> String {
@@ -79,8 +96,17 @@ struct ReplyModelLabel: View, Equatable {
     @Environment(\.replyUsagePending) private var pendingUsage
     #if os(iOS)
     @Environment(\.messagePlacementHub) private var hub
+    @StoredValue(ReplyModelWarningPrefs.hiddenKey) private var hideMismatch = ReplyModelWarningPrefs.hiddenByDefault
     #endif
     @State private var showDetail = false
+
+    private var shownModel: ReplyModel {
+        #if os(iOS)
+        ReplyModelText.effective(model, hideMismatch: hideMismatch)
+        #else
+        model
+        #endif
+    }
 
     private var showsUsage: Bool {
         #if os(iOS)
@@ -91,37 +117,38 @@ struct ReplyModelLabel: View, Equatable {
         #endif
     }
 
-    private var visible: Bool {
+    private func isVisible(for shown: ReplyModel) -> Bool {
         let hasCostCard = itemID.flatMap { showsUsage ? usage[$0]?.detail.model : nil } != nil
         let usagePending = itemID.map { showsUsage && pendingUsage.contains($0) } ?? false
-        return ReplyModelText.shouldShow(model: model, hasCostCard: hasCostCard, usagePending: usagePending)
+        return ReplyModelText.shouldShow(model: shown, hasCostCard: hasCostCard, usagePending: usagePending)
     }
 
     var body: some View {
-        if visible {
-            let text = ReplyModelText.label(model)
-            let aria = ReplyModelText.accessibilityLabel(model)
+        let shown = shownModel
+        if isVisible(for: shown) {
+            let text = ReplyModelText.label(shown)
+            let aria = ReplyModelText.accessibilityLabel(shown)
             Group {
-                if model.off {
+                if shown.off {
                     mismatchButton(text: text, aria: aria)
                 } else {
-                    quietButton(text: text, aria: aria)
+                    quietButton(for: shown, text: text, aria: aria)
                 }
             }
             .padding(.top, Theme.Space.s)
             .sheet(isPresented: $showDetail) {
-                ReplyModelDetailSheet(model: model)
+                ReplyModelDetailSheet(model: shown)
             }
         }
     }
 
-    private func quietButton(text: String, aria: String) -> some View {
+    private func quietButton(for shown: ReplyModel, text: String, aria: String) -> some View {
         Button {
             Haptics.tap()
             showDetail = true
         } label: {
             HStack(spacing: Theme.Space.xs) {
-                ThemedIcon(model.switched != nil ? Theme.Icon.switchAgents : Theme.Icon.persona)
+                ThemedIcon(shown.switched != nil ? Theme.Icon.switchAgents : Theme.Icon.persona)
                     .font(Theme.Font.caption)
                     .accessibilityHidden(true)
                 Text(verbatim: text)
@@ -135,7 +162,7 @@ struct ReplyModelLabel: View, Equatable {
         .buttonStyle(.plain)
         .tapTargetOutset()
         .accessibilityLabel(aria)
-        .accessibilityIdentifier(model.switched != nil ? "chat.replyModel.switched" : "chat.replyModel.quiet")
+        .accessibilityIdentifier(shown.switched != nil ? "chat.replyModel.switched" : "chat.replyModel.quiet")
     }
 
     private func mismatchButton(text: String, aria: String) -> some View {

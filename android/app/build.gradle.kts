@@ -1,4 +1,7 @@
 import com.android.build.api.variant.HasUnitTestBuilder
+import com.android.build.gradle.tasks.factory.AndroidUnitTest
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import persona.buildlogic.registerDebugUnitTestShotsShards
 import persona.buildlogic.registerReleaseUnitTestShotsShards
@@ -224,16 +227,91 @@ tasks.matching { it.name == "compileDebugKotlin" || it.name == "compileDebugUnit
     compile.friendPaths.from(answerFriend)
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#52100):
+// Complementary, build-cacheable debug unit-test shards for CI (#52100, #52980):
 //   - testDebugUnitTestShots: include("**/*Shots*.class") (~14 classes / ~69 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~198 classes / ~1,066 tests)
-// Used by both full-module (`test-app-debug-{shots,core}`) and empty-module-list (`core-alone-test-{shots,core}`) lanes.
+//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~198 classes / ~1,058 tests; kept for ad-hoc local runs)
+//   - testDebugUnitTestCoreA / testDebugUnitTestCoreB: strictly complementary split of Core by simple class-name
+//     prefix set P = [A, C, D, E, F, G, H, I] (chosen from CI JUnit timings so CoreA ~50.6% / CoreB ~49.4% on Debug
+//     and ~50.2% / ~49.8% on Release, separating BotInOrcaHubTest [B] from ConversationPlacementSettingsTest [C]).
+//     Registered here rather than in build-logic so the remote Android Gradle Build Cache stays valid.
+// Used by both full-module (`test-app-debug-{shots,core-1,core-2}`) and empty-module-list
+// (`core-alone-test-{shots,core-1,core-2}`) lanes.
 registerDebugUnitTestShotsShards()
 
-// Complementary, build-cacheable release unit-test shards for CI (#52195), registered only when
+val appCoreShardAPrefixes = listOf('A', 'C', 'D', 'E', 'F', 'G', 'H', 'I')
+
+fun registerAppCoreSubShards(baseTaskName: String, variantLabel: String) {
+    val shotsPattern = "**/*Shots*.class"
+    val shardAPatterns = appCoreShardAPrefixes.map { prefix -> "**/${prefix}*.class" }
+    val prefixLabel = appCoreShardAPrefixes.joinToString("")
+
+    fun registerSubShard(
+        taskName: String,
+        descriptionText: String,
+        includes: List<String> = emptyList(),
+        excludes: List<String> = emptyList(),
+    ) = tasks.register(taskName, Test::class.java) {
+        group = "verification"
+        description = descriptionText
+        maxHeapSize = "1536m"
+        forkEvery = 40L
+        systemProperty("java.awt.headless", "true")
+        jvmArgs(
+            "--add-opens=java.base/java.io=ALL-UNNAMED",
+            "--add-exports=java.base/jdk.internal.access=ALL-UNNAMED",
+            "-XX:+ExitOnOutOfMemoryError",
+        )
+        if (includes.isNotEmpty()) {
+            include(includes)
+        }
+        if (excludes.isNotEmpty()) {
+            exclude(excludes)
+        }
+        reports.junitXml.outputLocation.set(layout.buildDirectory.dir("test-results/$taskName"))
+        reports.html.outputLocation.set(layout.buildDirectory.dir("reports/tests/$taskName"))
+    }
+
+    val coreA = registerSubShard(
+        taskName = "${baseTaskName}CoreA",
+        descriptionText = "Runs $path $variantLabel non-Shots unit tests whose class name starts with [$prefixLabel].",
+        includes = shardAPatterns,
+        excludes = listOf(shotsPattern),
+    )
+    val coreB = registerSubShard(
+        taskName = "${baseTaskName}CoreB",
+        descriptionText = "Runs $path $variantLabel non-Shots unit tests excluding class names starting with [$prefixLabel].",
+        excludes = listOf(shotsPattern) + shardAPatterns,
+    )
+
+    // Wire upstream inputs directly inside afterEvaluate rather than baseProvider.map { ... } so Gradle does not
+    // add an implicit dependsOn(base) that would run the entire unsharded suite before every shard.
+    afterEvaluate {
+        val base = tasks.named(baseTaskName, AndroidUnitTest::class.java).get()
+        for (shardProvider in listOf(coreA, coreB)) {
+            shardProvider.configure {
+                testClassesDirs = base.testClassesDirs
+                classpath = base.classpath
+                inputs.files(base.testConfigInputs.resourceApk)
+                    .withPropertyName("androidResourceApk")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedAssets)
+                    .withPropertyName("androidMergedAssets")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+                inputs.files(base.testConfigInputs.mergedManifest)
+                    .withPropertyName("androidMergedManifest")
+                    .withPathSensitivity(PathSensitivity.RELATIVE)
+            }
+        }
+    }
+}
+
+registerAppCoreSubShards(baseTaskName = "testDebugUnitTest", variantLabel = "debug")
+
+// Complementary, build-cacheable release unit-test shards for CI (#52195, #52980), registered only when
 // `-Ppersona.releaseUnitTests=true` enables `:app:testReleaseUnitTest`:
 //   - testReleaseUnitTestShots: include("**/*Shots*.class")
-//   - testReleaseUnitTestCore:  exclude("**/*Shots*.class")
+//   - testReleaseUnitTestCoreA / testReleaseUnitTestCoreB: strictly complementary split of non-Shots tests
 if (releaseUnitTests) {
     registerReleaseUnitTestShotsShards()
+    registerAppCoreSubShards(baseTaskName = "testReleaseUnitTest", variantLabel = "release")
 }

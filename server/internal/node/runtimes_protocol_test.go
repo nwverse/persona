@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,7 +31,7 @@ func TestRuntimeSessionPublishesCoalesce(t *testing.T) {
 		return !n.listPush.Building()
 	})
 	before := n.listPush.Pushed()
-	offlineCache.Lock()
+	sessionlist.CachedScan().Lock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -45,7 +46,7 @@ func TestRuntimeSessionPublishesCoalesce(t *testing.T) {
 		returned = true
 	case <-time.After(time.Second):
 	}
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Unlock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -134,12 +135,12 @@ func TestRuntimePublishSharesNotifyQueue(t *testing.T) {
 		return n.listPush.Pushed() > 0 && !n.listPush.Building()
 	})
 	before := len(w.changed())
-	offlineCache.Lock()
+	sessionlist.CachedScan().Lock()
 	n.publishSessionsSoon()
 	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"mixed","rev":5}]}`))
 	n.notifySessionsSoon()
 	done := n.publishSessionsSoon()
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Unlock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):

@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/proto"
+
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -149,16 +152,16 @@ func TestResolveRuntimeTaskInstructions(t *testing.T) {
 		}
 	})
 
-	t.Run("receipt carries recorded echo and attaches channel to result map", func(t *testing.T) {
+	t.Run("receipt carries recorded echo and attaches channel to the result", func(t *testing.T) {
 		var r RuntimeTaskInstructionReceipt
 		ctx := WithRuntimeTaskInstructionReceipt(context.Background(), &r)
 		RecordRuntimeTaskInstructionReceipt(ctx, "clean prompt", TaskInstructionChannelRuntime)
 		if got := r.EchoText("fallback"); got != "clean prompt" {
 			t.Fatalf("EchoText = %q, want clean prompt", got)
 		}
-		res := map[string]any{"session": "s1"}
+		res := &inputwire.StartReply{Session: &proto.Session{SessionID: "s1"}}
 		r.AttachResult(res, nil)
-		if res["task_instruction_channel"] != TaskInstructionChannelRuntime {
+		if res.InstructionChannel != TaskInstructionChannelRuntime {
 			t.Fatalf("AttachResult did not set channel: %+v", res)
 		}
 	})

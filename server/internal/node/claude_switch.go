@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -55,7 +56,7 @@ func (n *Node) ownLauncher(id string) (string, bool) {
 // agent's.
 func (n *Node) switchCwd(id string, a host.Agent) string {
 	st, _ := n.state.Get(id)
-	return modelswitch.ProjectCwd(n.TranscriptPath(id), st.Cwd(), a.Cwd, n.metaOf(id).cwd)
+	return modelswitch.ProjectCwd(n.TranscriptPath(id), st.Cwd(), a.Cwd, n.metaOf(id).Tail().Cwd)
 }
 
 // checkSwitchLauncher checks that launcher can resume session id: it is on this computer, runs Claude Code, takes
@@ -69,7 +70,7 @@ func (n *Node) checkSwitchLauncher(ctx context.Context, id, launcher, model stri
 	if rid != "" {
 		return "", false, sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime, not to Claude Code", launcher), nil)
 	}
-	if isDesktopLauncher(launcher) {
+	if desktopLauncher(launcher) {
 		return "", false, sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s starts a new session in Claude's desktop app, not this one in its terminal", launcher), nil)
 	}
 	if agent := n.launcherModelsAgent(ctx, launcher, ""); agent != "claude" {
@@ -175,11 +176,11 @@ func pickModelRefusal(launcher string) error {
 // last switched to from the app (model_switch.go's /model, kept for the node's lifetime), else the record's (prev; ""
 // lets --resume bring back the model the conversation last ran), and the mode a plan goes on in. Not the transcript's
 // model: a gateway may answer under another name than the id it takes.
-func (n *Node) ranExecution(id string, prev *record.LaunchRestore) modelExecution {
-	return modelExecution{Execution: modelswitch.RanExecution(modelswitch.SourceModel{
+func (n *Node) ranExecution(id string, prev *record.LaunchRestore) modelswitch.Execution {
+	return modelswitch.RanExecution(modelswitch.SourceModel{
 		ModelSource: prev.ModelSource(), Model: prev.Model(), ModelFingerprint: prev.ModelFingerprint(),
 		PlanThen: prev.PlanThen(), DispatchReadonly: prev.DispatchReadonly(),
-	}, n.pickedModel(id))}
+	}, n.pickedModel(id))
 }
 
 func (c claudeCLI) Own(id string) (string, bool) { return c.n.ownLauncher(id) }
@@ -202,7 +203,7 @@ func (c claudeCLI) CheckBack(ctx context.Context, id, own string) error {
 
 func (c claudeCLI) RanWith(id string, prev record.View) switchflow.Ran {
 	r := c.n.resumeWith(id, inputwire.SendOptions{})
-	return switchflow.NewRan(r.mode, r.effort, claudeRelaunch{c.n.ranExecution(id, prev.LaunchRestore()).Execution}, r.mode)
+	return switchflow.NewRan(r.mode, r.effort, claudeRelaunch{c.n.ranExecution(id, prev.LaunchRestore())}, r.mode)
 }
 
 // ComeBack brings the agent back as a launcher switch does (#5035): the model it last switched to, its modes, and the
@@ -322,7 +323,7 @@ func (c claudeCLI) AcceptedModel(m *switchflow.Move, newID string) {
 	switchConnection{c.n}.NoteSwitchedModel(newID, m.Pick())
 }
 
-func (c claudeCLI) Off(id string) bool { return c.n.offLauncher(id) }
+func (c claudeCLI) Off(id string) bool { return c.n.OffLauncher(id) }
 
 // PlanLauncher works out the conversation's directory, the launcher's checks, and the model to start with when none was
 // picked.
@@ -340,7 +341,7 @@ func (c claudeCLI) PlanLauncher(ctx context.Context, id string, site switchflow.
 	}
 	st, _ := n.state.Get(id)
 	run := modelswitch.Execution{Source: st.ModelSource(), Model: ps.Model, PlanThen: n.planThen(id)}
-	if run.Model == "" && st.Launcher() == ps.Launcher && n.offLauncher(id) {
+	if run.Model == "" && st.Launcher() == ps.Launcher && n.OffLauncher(id) {
 		run.Model = st.Model()
 	}
 	if run.Model == "" {
@@ -375,7 +376,7 @@ func (c claudeCLI) Relaunch(ctx context.Context, id, launcher, cwd, workspace st
 // Starting again for a mode no key reaches (switchflow.Restarter).
 
 func (c claudeCLI) Turn(ctx context.Context, id string) (func(), error) {
-	return c.n.execution().InputTurn(ctx, id, &c.n.starts, c.n.books().Switches())
+	return c.n.execution().InputTurn(ctx, id, &c.n.sessionLaunch, c.n.books().Switches())
 }
 
 func (c claudeCLI) Process(ctx context.Context, id string) switchflow.Process {
@@ -412,7 +413,7 @@ func (c claudeCLI) Allowed(id string) error {
 
 func (c claudeCLI) SignedIn(ctx context.Context, id, own string) error {
 	prev, _ := c.n.state.Get(id)
-	return c.n.claudeStartSignInRefusal(ctx, own, modelExecution{Execution: c.n.ranExecution(id, prev.LaunchRestore()).Execution})
+	return c.n.claudeStartSignInRefusal(ctx, own, modelExecution{Execution: c.n.ranExecution(id, prev.LaunchRestore())})
 }
 
 func (c claudeCLI) AtRest(ctx context.Context, id, pane string) error {
@@ -541,17 +542,17 @@ func (n *Node) backgroundWork(id string) string {
 	if err != nil {
 		return "" // no transcript
 	}
-	m := n.meta(p, fi)
+	m := n.metadata().Read(p, fi)
 	c := 0
-	if !m.bgWait {
+	if !m.Pending() {
 		c = n.liveBackground(p, n.ultraSwitches().Since(id))
 	}
 	wf, sub := n.backgroundAgents(id, m, false)
-	return modelswitch.BackgroundWorkDecision(m.bgWait, c, wf, sub, m.loop != nil)
+	return modelswitch.BackgroundWorkDecision(m.Pending(), c, wf, sub, m.Loop() != nil)
 }
 
 // backgroundAgents says whether session id has a workflow running, and a subagent (background: one in the background).
-func (n *Node) backgroundAgents(id string, m quickMeta, background bool) (workflow, sub bool) {
+func (n *Node) backgroundAgents(id string, m metadata.Meta, background bool) (workflow, sub bool) {
 	s := proto.Session{SessionID: id}
 	n.setBackground(&s, m)
 	workflow = slices.ContainsFunc(s.Workflows, func(w proto.Workflow) bool { return w.Running })
@@ -574,29 +575,27 @@ func (n *Node) BackgroundRuns(id string) bool {
 	if err != nil {
 		return false
 	}
-	m := n.meta(p, fi)
-	_, _, _, pending := n.backgroundTasks(p)
-	if m.bgWait || pending {
+	m := n.metadata().Read(p, fi)
+	_, _, _, pending := n.metadata().BackgroundTasks(p)
+	if m.Pending() || pending {
 		return false
 	}
 	wf, sub := n.backgroundAgents(id, m, true)
-	return modelswitch.BackgroundRunsDecision(m.bgWait, pending, n.liveBackground(p, n.ultraSwitches().Since(id)), wf, sub)
+	return modelswitch.BackgroundRunsDecision(m.Pending(), pending, n.liveBackground(p, n.ultraSwitches().Since(id)), wf, sub)
 }
 
 // liveBackground counts the background commands and monitors path's transcript has going (its last scan, brought up
 // to date): those started since its process did (since), or within a day when that is not known; a Monitor past its
 // expiry has stopped. Background subagents and workflows are counted elsewhere (backgroundWork).
 func (n *Node) liveBackground(path string, since time.Time) int {
-	_, _, _, pending := n.backgroundTasks(path)
+	_, _, _, pending := n.metadata().BackgroundTasks(path)
 	n.mu.Lock()
 	sc := n.transcriptMetaCache.Scans().Value(path)
 	n.mu.Unlock()
 	if sc == nil {
 		return modelswitch.CountLiveBackground(nil, pending, since, time.Now())
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	return modelswitch.CountLiveBackground(sc.meta.Background, pending || sc.pending, since, time.Now())
+	return sc.CountLive(pending, since)
 }
 
 // Which claude process runs a session.

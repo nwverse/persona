@@ -26,7 +26,7 @@ func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := n.file(threadMain)
+	reader, err := n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,13 +36,13 @@ func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 	}
 	traexHistoryFixture(t, n, []historyTurn{{thread: threadMain, id: "new-turn", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "Inspect the export"), answerItem("a1", "New result.")}}})
-	if err := n.refreshCodexAppHistory(threadMain); err != nil {
+	if err := n.RefreshCodexAppHistory(threadMain); err != nil {
 		t.Fatal(err)
 	}
 	if got := n.TranscriptPath(threadMain); got == legacy || got == "" {
 		t.Fatalf("cached rollout still hides paginated history: %s", got)
 	}
-	again, err := n.file(threadMain)
+	again, err := n.files().Open(threadMain)
 	if err != nil || again != reader {
 		t.Fatalf("open reader was not retained: %p, %v", again, err)
 	}
@@ -55,7 +55,7 @@ func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 		t.Fatal("migration reader removed the CLI's retained rollout")
 	}
 	seedLiveAgent(n, threadMain, host.Agent{Agent: traexAgent, PaneID: "w1:p2", Cwd: "/work/app", AgentStatus: proto.StatusIdle})
-	rows := n.sessionList(context.Background(), false)
+	rows := n.listing().List(context.Background(), false)
 	for _, s := range rows {
 		if s.SessionID == threadMain {
 			if s.LastText != "New result." {

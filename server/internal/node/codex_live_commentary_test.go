@@ -141,7 +141,7 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	}
 
 	// A new subscriber watching the running session must not receive the stale commentary replay.
-	if err := n.watch(publicID, 0); err != nil {
+	if err := n.WatchFor(context.Background(), publicID, 0); err != nil {
 		t.Fatalf("watch: %v", err)
 	}
 	t.Cleanup(func() { n.unwatch(publicID) })

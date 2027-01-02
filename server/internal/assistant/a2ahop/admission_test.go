@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,7 +24,7 @@ import (
 // creation semantics and optimistic revision CAS on updates.
 type admissionMemStore struct {
 	mu          sync.Mutex
-	byID        map[string]db.A2ARow
+	byID        map[string]assistantwire.A2ARow
 	byReq       map[[2]string]string
 	createCalls int
 	inserted    int
@@ -33,12 +32,12 @@ type admissionMemStore struct {
 
 func newAdmissionMemStore() *admissionMemStore {
 	return &admissionMemStore{
-		byID:  map[string]db.A2ARow{},
+		byID:  map[string]assistantwire.A2ARow{},
 		byReq: map[[2]string]string{},
 	}
 }
 
-func (m *admissionMemStore) A2ACreate(_ context.Context, row db.A2ARow) (*db.A2ARow, error) {
+func (m *admissionMemStore) A2ACreate(_ context.Context, row assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.createCalls++
@@ -60,7 +59,7 @@ func (m *admissionMemStore) A2ACreate(_ context.Context, row db.A2ARow) (*db.A2A
 	return &cp, nil
 }
 
-func (m *admissionMemStore) A2ARequest(_ context.Context, owner, request string) (*db.A2ARow, error) {
+func (m *admissionMemStore) A2ARequest(_ context.Context, owner, request string) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id, ok := m.byReq[[2]string{owner, request}]
@@ -71,7 +70,7 @@ func (m *admissionMemStore) A2ARequest(_ context.Context, owner, request string)
 	return &cp, nil
 }
 
-func (m *admissionMemStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
+func (m *admissionMemStore) A2AGet(_ context.Context, id string) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	row, ok := m.byID[id]
@@ -82,7 +81,7 @@ func (m *admissionMemStore) A2AGet(_ context.Context, id string) (*db.A2ARow, er
 	return &cp, nil
 }
 
-func (m *admissionMemStore) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error) {
+func (m *admissionMemStore) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 
@@ -90,7 +89,7 @@ func (m *admissionMemStore) A2ACount(context.Context, string, string, string, st
 	return 0, nil
 }
 
-func (m *admissionMemStore) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (m *admissionMemStore) A2AUpdate(_ context.Context, row *assistantwire.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.byID[row.ID]
@@ -102,12 +101,14 @@ func (m *admissionMemStore) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.
 	return true, nil
 }
 
-func (m *admissionMemStore) A2AClaim(context.Context, int) ([]db.A2ARow, error) { return nil, nil }
-func (m *admissionMemStore) A2AReady(context.Context, string, string) error     { return nil }
-func (m *admissionMemStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error) {
+func (m *admissionMemStore) A2AClaim(context.Context, int) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (m *admissionMemStore) A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error) {
+func (m *admissionMemStore) A2AReady(context.Context, string, string) error { return nil }
+func (m *admissionMemStore) A2ADispatches(context.Context, string, string, string, time.Time) ([]assistantwire.A2ARow, error) {
+	return nil, nil
+}
+func (m *admissionMemStore) A2ALaunchesForTargets(context.Context, string, []string) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 
@@ -464,7 +465,7 @@ func TestAdmissionFinishDispatchNoReplayOnUnknownOrDefiniteFailure(t *testing.T)
 		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
 
 		task := a2aTask{
-			A2ARow: db.A2ARow{
+			A2ARow: assistantwire.A2ARow{
 				ID: "disp-unknown-1", Owner: "session:mac/parent-1", Request: "req-u1", Context: "ctx-u1",
 				TargetMachine: "box", TargetSession: "reserved-sid-1", SourceMachine: "mac", SourceSession: "parent-1",
 			},
@@ -506,7 +507,7 @@ func TestAdmissionFinishDispatchNoReplayOnUnknownOrDefiniteFailure(t *testing.T)
 		eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
 
 		task := a2aTask{
-			A2ARow: db.A2ARow{
+			A2ARow: assistantwire.A2ARow{
 				ID: "disp-fail-1", Owner: "session:mac/parent-1", Request: "req-f1", Context: "ctx-f1",
 				TargetMachine: "box", TargetSession: "reserved-sid-2", SourceMachine: "mac", SourceSession: "parent-1",
 			},

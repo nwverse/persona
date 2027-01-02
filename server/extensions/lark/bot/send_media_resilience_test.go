@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/extensions/lark/larkauth"
 	"pgregory.net/rapid"
 )
@@ -502,4 +504,432 @@ func TestSendTenantTokenRetryAndPermanentFailFast(t *testing.T) {
 			t.Fatalf("receipt state = %q, want %q", doc.State, segFailed)
 		}
 	})
+}
+
+// scriptedRetryService wires a fake whose wait seam records every requested delay without sleeping.
+func scriptedRetryService(t *testing.T, feishu *feishuFake) (*Service, *[]time.Duration) {
+	t.Helper()
+	s := buildService(t, feishu, newFakeRecords(), &fakeHost{})
+	waits := []time.Duration{}
+	s.cfg.wait = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	return s, &waits
+}
+
+func messageCalls(feishu *feishuFake, reply bool) []sendCallRecord {
+	if reply {
+		return feishu.replyCalls
+	}
+	return feishu.sendCalls
+}
+
+// TestSendRetriesTransientErrorsWithSameUUID covers the retryable set for both create and reply.
+// Two transient failures followed by success must land once under the same uuid.
+func TestSendRetriesTransientErrorsWithSameUUID(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		code    int
+		headers http.Header
+	}{
+		{name: "http500", status: http.StatusInternalServerError, code: botcodec.CodeRateLimited},
+		{name: "http429", status: http.StatusTooManyRequests, code: botcodec.CodeRateLimited},
+		{name: "99991500", status: http.StatusOK, code: botcodec.CodePlatformInternalError},
+		{name: "230429", status: http.StatusOK, code: botcodec.CodeOpRateLimited,
+			headers: http.Header{"X-Ogw-Ratelimit-Reset": []string{"1"}}},
+		{name: "230020", status: http.StatusOK, code: botcodec.CodeChatRateLimited},
+		{name: "230049", status: http.StatusOK, code: botcodec.CodeMessageBeingSent},
+	}
+	for _, tc := range cases {
+		for _, reply := range []bool{false, true} {
+			kind := "send"
+			if reply {
+				kind = "reply"
+			}
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				feishu := newFeishuFake(t)
+				feishu.queueScriptedReplies(
+					scriptedSendReply{status: tc.status, code: tc.code, headers: tc.headers},
+					scriptedSendReply{status: tc.status, code: tc.code, headers: tc.headers},
+					scriptedSendReply{status: http.StatusOK, code: 0},
+				)
+				s, waits := scriptedRetryService(t, feishu)
+				p := sendParams("ref-retry-"+tc.name, "hello", "")
+				if reply {
+					p.ReplyTo = "om_anchor_1"
+				}
+
+				res, err := s.send(context.Background(), p)
+				if err != nil {
+					t.Fatalf("transient failures should recover: %v", err)
+				}
+				if res.MessageID != "om_scripted_1" {
+					t.Fatalf("message id = %q", res.MessageID)
+				}
+				if got := feishu.messageRequestCount(); got != 3 {
+					t.Fatalf("requests = %d, want 3 (first plus two retries)", got)
+				}
+				calls := messageCalls(feishu, reply)
+				if len(calls) != 3 {
+					t.Fatalf("%s records = %d, want 3", kind, len(calls))
+				}
+				uuid, _ := calls[0].body["uuid"].(string)
+				if uuid == "" {
+					t.Fatal("uuid must be present and stable")
+				}
+				for i, call := range calls {
+					if got, _ := call.body["uuid"].(string); got != uuid {
+						t.Fatalf("attempt %d uuid = %q, want same %q", i, got, uuid)
+					}
+				}
+				if len(*waits) != 2 {
+					t.Fatalf("waits = %d, want 2 between the three attempts: %v", len(*waits), *waits)
+				}
+				var total time.Duration
+				for _, d := range *waits {
+					total += d
+				}
+				if total > sendRetryBudget {
+					t.Fatalf("total wait %v exceeds budget %v", total, sendRetryBudget)
+				}
+			})
+		}
+	}
+}
+
+// TestSendRetryExhaustionClassifiesByExistingRules ensures the bounded loop does not change
+// the terminal unknown/failed classification.
+func TestSendRetryExhaustionClassifiesByExistingRules(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		code      int
+		wantState string
+	}{
+		{name: "http500_unknown", status: http.StatusInternalServerError, code: botcodec.CodeRateLimited, wantState: segUnknown},
+		{name: "99991500_unknown", status: http.StatusOK, code: botcodec.CodePlatformInternalError, wantState: segUnknown},
+		{name: "230049_unknown", status: http.StatusOK, code: botcodec.CodeMessageBeingSent, wantState: segUnknown},
+		{name: "429_failed", status: http.StatusTooManyRequests, code: botcodec.CodeRateLimited, wantState: segFailed},
+		{name: "230429_failed", status: http.StatusOK, code: botcodec.CodeOpRateLimited, wantState: segFailed},
+		{name: "230020_failed", status: http.StatusOK, code: botcodec.CodeChatRateLimited, wantState: segFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			feishu := newFeishuFake(t)
+			for range sendMaxAttempts {
+				feishu.queueScriptedReplies(scriptedSendReply{status: tc.status, code: tc.code})
+			}
+			s, waits := scriptedRetryService(t, feishu)
+
+			if _, err := s.send(context.Background(), sendParams("ref-exhaust-"+tc.name, "hi", "")); err == nil {
+				t.Fatal("expected the terminal error")
+			}
+			if got := feishu.messageRequestCount(); got != sendMaxAttempts {
+				t.Fatalf("requests = %d, want %d", got, sendMaxAttempts)
+			}
+			if len(*waits) != sendMaxAttempts-1 {
+				t.Fatalf("waits = %d, want %d", len(*waits), sendMaxAttempts-1)
+			}
+			var doc receiptDoc
+			raw := recsGetForTest(t, s, "ref-exhaust-"+tc.name)
+			if err := jsonUnmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if doc.State != tc.wantState {
+				t.Fatalf("state = %q, want %q", doc.State, tc.wantState)
+			}
+		})
+	}
+}
+
+// TestSendQuotaAndClientErrorsFailFast pins immediate failure for monthly quota and other 4xx.
+func TestSendQuotaAndClientErrorsFailFast(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		code   int
+	}{
+		{name: "monthly_quota", status: http.StatusTooManyRequests, code: botcodec.CodeMonthlyQuotaExceeded},
+		{name: "invalid_request", status: http.StatusBadRequest, code: 230001},
+		{name: "ip_whitelist", status: http.StatusUnauthorized, code: 99991401},
+		{name: "card_refused_230099", status: http.StatusOK, code: 230099},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			feishu := newFeishuFake(t)
+			for range sendMaxAttempts {
+				feishu.queueScriptedReplies(scriptedSendReply{status: tc.status, code: tc.code})
+			}
+			s, waits := scriptedRetryService(t, feishu)
+
+			_, err := s.send(context.Background(), sendParams("ref-failfast-"+tc.name, "hi", ""))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := feishu.messageRequestCount(); got != 1 {
+				t.Fatalf("requests = %d, want 1 (no retry)", got)
+			}
+			if len(*waits) != 0 {
+				t.Fatalf("waits = %v, want none", *waits)
+			}
+			var doc receiptDoc
+			if err := jsonUnmarshal(recsGetForTest(t, s, "ref-failfast-"+tc.name), &doc); err != nil {
+				t.Fatal(err)
+			}
+			if doc.State != segFailed {
+				t.Fatalf("state = %q, want failed", doc.State)
+			}
+		})
+	}
+}
+
+// TestSendRetryWaitBudget verifies the cumulative five-second cap against server-named waits.
+func TestSendRetryWaitBudget(t *testing.T) {
+	t.Run("server window honored while budget lasts", func(t *testing.T) {
+		feishu := newFeishuFake(t)
+		for range sendMaxAttempts {
+			feishu.queueScriptedReplies(scriptedSendReply{
+				status: http.StatusTooManyRequests, code: botcodec.CodeRateLimited,
+				headers: http.Header{"Retry-After": []string{"2"}},
+			})
+		}
+		s, waits := scriptedRetryService(t, feishu)
+
+		if _, err := s.send(context.Background(), sendParams("ref-budget-fit", "hi", "")); err == nil {
+			t.Fatal("expected the final 429 error")
+		}
+		if got := feishu.messageRequestCount(); got != sendMaxAttempts {
+			t.Fatalf("requests = %d, want %d", got, sendMaxAttempts)
+		}
+		want := []time.Duration{2 * time.Second, 2 * time.Second}
+		if len(*waits) != len(want) || (*waits)[0] != want[0] || (*waits)[1] != want[1] {
+			t.Fatalf("waits = %v, want %v", *waits, want)
+		}
+		var total time.Duration
+		for _, d := range *waits {
+			total += d
+		}
+		if total > sendRetryBudget {
+			t.Fatalf("total wait %v exceeds budget %v", total, sendRetryBudget)
+		}
+	})
+
+	t.Run("window beyond remaining budget stops without another request", func(t *testing.T) {
+		feishu := newFeishuFake(t)
+		for range sendMaxAttempts {
+			feishu.queueScriptedReplies(scriptedSendReply{
+				status: http.StatusTooManyRequests, code: botcodec.CodeRateLimited,
+				headers: http.Header{"Retry-After": []string{"10"}},
+			})
+		}
+		s, waits := scriptedRetryService(t, feishu)
+
+		if _, err := s.send(context.Background(), sendParams("ref-budget-long", "hi", "")); err == nil {
+			t.Fatal("expected the final 429 error")
+		}
+		if got := feishu.messageRequestCount(); got != 1 {
+			t.Fatalf("requests = %d, want 1 when the named window exceeds the budget", got)
+		}
+		if len(*waits) != 0 {
+			t.Fatalf("waits = %v, want none: the window cannot be honored within the budget", *waits)
+		}
+	})
+}
+
+// TestSendRetryContextCancelAborts ensures cancellation stops the loop without further requests.
+func TestSendRetryContextCancelAborts(t *testing.T) {
+	feishu := newFeishuFake(t)
+	for range sendMaxAttempts {
+		feishu.queueScriptedReplies(scriptedSendReply{
+			status: http.StatusInternalServerError, code: botcodec.CodeRateLimited,
+		})
+	}
+	s := buildService(t, feishu, newFakeRecords(), &fakeHost{})
+	ctx, cancel := context.WithCancel(context.Background())
+	waits := 0
+	s.cfg.wait = func(waitCtx context.Context, _ time.Duration) error {
+		waits++
+		cancel()
+		return waitCtx.Err()
+	}
+
+	_, err := s.send(ctx, sendParams("ref-cancel", "hi", ""))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := feishu.messageRequestCount(); got != 1 {
+		t.Fatalf("requests = %d, want 1 before cancellation", got)
+	}
+	if waits != 1 {
+		t.Fatalf("wait calls = %d, want 1", waits)
+	}
+
+	// A call with an already-canceled context never reaches the platform.
+	before := feishu.messageRequestCount()
+	canceledCtx, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	_, err = s.send(canceledCtx, sendParams("ref-cancel-pre", "hi", ""))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled err = %v, want context.Canceled", err)
+	}
+	if got := feishu.messageRequestCount() - before; got != 0 {
+		t.Fatalf("pre-canceled call made %d requests, want 0", got)
+	}
+}
+
+// TestAskCard230429RetriedWithoutNoButtons covers the button-card downgrade the retry prevents.
+func TestAskCard230429RetriedWithoutNoButtons(t *testing.T) {
+	feishu := newFeishuFake(t)
+	feishu.queueScriptedReplies(
+		scriptedSendReply{status: http.StatusOK, code: botcodec.CodeOpRateLimited},
+		scriptedSendReply{status: http.StatusOK, code: 0},
+	)
+	s, _ := scriptedRetryService(t, feishu)
+
+	p := sendParams("ref-ask-230429", "Approve action?", "")
+	p.Kind = "ask"
+	p.Ask = &wire.ChannelAsk{
+		Token:   "tok-1",
+		Actions: []wire.MessagingAction{{ID: "allow", Title: "Allow"}, {ID: "deny", Title: "Deny"}},
+	}
+	res, err := s.send(context.Background(), p)
+	if err != nil {
+		var ee *ext.Error
+		if errors.As(err, &ee) && ee.Code == wire.ChannelErrorCodeNoButtons {
+			t.Fatalf("transient 230429 must not downgrade the card: %v", err)
+		}
+		t.Fatalf("ask card should recover after retry: %v", err)
+	}
+	if res.MessageID != "om_scripted_1" {
+		t.Fatalf("message id = %q", res.MessageID)
+	}
+	if got := feishu.messageRequestCount(); got != 2 {
+		t.Fatalf("requests = %d, want 2", got)
+	}
+}
+
+// messageUUIDTransport fails every message POST at the transport layer and records the uuids.
+type messageUUIDTransport struct {
+	base     http.RoundTripper
+	attempts int
+	uuids    []string
+}
+
+func (tr *messageUUIDTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Path, "/im/v1/messages") {
+		tr.attempts++
+		var body map[string]any
+		if req.Body != nil {
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			if uuid, _ := body["uuid"].(string); uuid != "" {
+				tr.uuids = append(tr.uuids, uuid)
+			}
+		}
+		return nil, errors.New("network unreachable")
+	}
+	return tr.base.RoundTrip(req)
+}
+
+// TestSendTransportErrorRetriedWithSameUUID covers network errors and the unknown terminal state.
+func TestSendTransportErrorRetriedWithSameUUID(t *testing.T) {
+	feishu := newFeishuFake(t)
+	transport := &messageUUIDTransport{base: http.DefaultTransport}
+	httpClient := &http.Client{Transport: transport}
+	client := larkauth.NewClient(httpClient, time.Now, larkauth.App{
+		AppID: testAppID, AppSecret: "secret", Open: feishu.server.URL,
+	}, nil)
+	id := &fakeIdentity{owner: testOwnerOpenID, ownerChat: "oc_dm", groups: map[string]bool{"oc_group_1": true}}
+	s := newService(config{
+		appID: testAppID, domain: feishu.server.URL, contribution: "feishu",
+		platform: client, host: &fakeHost{}, identity: id.read,
+		httpClient: httpClient, records: newFakeRecords(), now: time.Now,
+		wait: func(context.Context, time.Duration) error { return nil },
+		logf: func(string, ...any) {},
+	})
+
+	if _, err := s.send(context.Background(), sendParams("ref-network", "hi", "")); err == nil {
+		t.Fatal("expected transport error")
+	}
+	if transport.attempts != sendMaxAttempts {
+		t.Fatalf("transport attempts = %d, want %d", transport.attempts, sendMaxAttempts)
+	}
+	if len(transport.uuids) != sendMaxAttempts || transport.uuids[0] == "" {
+		t.Fatalf("uuids = %v, want %d non-empty", transport.uuids, sendMaxAttempts)
+	}
+	for _, uuid := range transport.uuids[1:] {
+		if uuid != transport.uuids[0] {
+			t.Fatalf("uuid changed across attempts: %v", transport.uuids)
+		}
+	}
+	var doc receiptDoc
+	if err := jsonUnmarshal(recsGetForTest(t, s, "ref-network"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.State != segUnknown {
+		t.Fatalf("state = %q, want unknown", doc.State)
+	}
+}
+
+// TestUploadAndEditAreNotRetried pins the out-of-scope paths: upload and edit keep single requests.
+func TestUploadAndEditAreNotRetried(t *testing.T) {
+	var imageHits, putHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_, _ = io.WriteString(w, `{"code":0,"tenant_access_token":"tenant-token","expire":7200}`)
+		case r.URL.Path == "/open-apis/im/v1/images":
+			imageHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"code":99991500,"msg":"internal error"}`)
+		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && r.Method == http.MethodPut:
+			putHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"code":99991500,"msg":"internal error"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := larkauth.NewClient(srv.Client(), time.Now, larkauth.App{
+		AppID: testAppID, AppSecret: "secret", Open: srv.URL,
+	}, nil)
+	api := &feishuAPI{
+		domain: srv.URL, http: srv.Client(), platform: client, now: time.Now,
+		wait: func(context.Context, time.Duration) error {
+			t.Fatal("upload/edit must not use the send retry wait")
+			return nil
+		},
+	}
+
+	if _, err := api.uploadImage(context.Background(), "a.jpg", "image/jpeg", b64([]byte("IMAGE"))); err == nil {
+		t.Fatal("upload failure must surface")
+	}
+	if got := imageHits.Load(); got != 1 {
+		t.Fatalf("image upload requests = %d, want 1", got)
+	}
+	if err := api.updateTextMessage(context.Background(), "om_1", "new text"); err == nil {
+		t.Fatal("edit failure must surface")
+	}
+	if got := putHits.Load(); got != 1 {
+		t.Fatalf("edit requests = %d, want 1", got)
+	}
+}
+
+// recsGetForTest reads a receipt through the service's record backend without extra setup.
+func recsGetForTest(t *testing.T, s *Service, ref string) []byte {
+	t.Helper()
+	raw := s.cfg.records
+	if raw == nil {
+		t.Fatal("records backend missing")
+	}
+	// The in-memory fake is reached via the test helper below; buildService always installs it.
+	if f, ok := raw.(*fakeRecords); ok {
+		return f.get(receiptCollection, receiptKeyOf(ref))
+	}
+	t.Fatalf("unexpected records backend %T", raw)
+	return nil
 }

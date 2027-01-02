@@ -3,6 +3,8 @@ package iphonectl
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,4 +137,62 @@ func TestAControllerOverTheWire(t *testing.T) {
 	if !strings.Contains(do.Text, "not_sent") || !strings.Contains(do.Text, "unsupported: input is not available on this iOS") {
 		t.Fatalf("%s", do.Text)
 	}
+}
+
+func TestWireScreenshotTempFileLifecycle(t *testing.T) {
+	t.Run("error removes temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		f := &wireFake{errs: map[string]error{"screenshot": errors.New("bridge failed")}}
+		w := &Wire{Call: f.call, TempDir: dir}
+		if _, err := w.Screenshot(context.Background(), ""); err == nil {
+			t.Fatal("expected error from bridge")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("leaked temp files on error: %v", entries)
+		}
+	})
+
+	t.Run("inline data removes temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		f := &wireFake{answers: map[string]string{
+			"screenshot": `{"mime": "image/jpeg", "data": "/9g=", "width": 1290, "height": 2796}`,
+		}}
+		w := &Wire{Call: f.call, TempDir: dir}
+		img, err := w.Screenshot(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img.File != "" || len(img.Data) != 2 {
+			t.Fatalf("unexpected image: %+v", img)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("leaked temp files on inline data: %v", entries)
+		}
+	})
+
+	t.Run("file-backed keeps temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		f := &wireFake{answers: map[string]string{
+			"screenshot": `{"mime": "image/jpeg", "width": 1290, "height": 2796}`,
+		}}
+		w := &Wire{Call: f.call, TempDir: dir}
+		img, err := w.Screenshot(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img.File == "" || filepath.Dir(img.File) != dir {
+			t.Fatalf("unexpected image file: %+v", img)
+		}
+		if _, err := os.Stat(img.File); err != nil {
+			t.Fatalf("expected temp file to remain: %v", err)
+		}
+	})
 }

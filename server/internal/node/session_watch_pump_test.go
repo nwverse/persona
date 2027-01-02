@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,7 +41,7 @@ func TestWatchPumpReadsAllWatchesInOneGoroutine(t *testing.T) {
 		id := fmt.Sprintf("11111111-2222-3333-4444-%012d", 900+i)
 		path := filepath.Join(dir, id+".jsonl")
 		writeCodexToolLines(t, path, 0, 1)
-		if err := n.watch(id, 0); err != nil {
+		if err := n.WatchFor(context.Background(), id, 0); err != nil {
 			t.Fatal(err)
 		}
 		ids, paths = append(ids, id), append(paths, path)
@@ -51,7 +52,7 @@ func TestWatchPumpReadsAllWatchesInOneGoroutine(t *testing.T) {
 		t.Fatalf("%d watch pumps for 4 watches, want 1", got)
 	}
 
-	held := n.pushLock(ids[0])
+	held := n.output().Lock(ids[0])
 	held.Lock()
 	for i, path := range paths {
 		writeCodexToolLines(t, path, 1+i, 1) // one line: two items

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -67,14 +67,32 @@ struct Mutes {
 }
 
 impl Mutes {
-    fn muted(&self, session: &Session) -> bool {
-        let key = &session.key;
-        let id = format!("{}/{}", key.machine_id, key.session_id);
-        self.sessions.contains(&id)
-            || (!self.allowed.contains(&id)
-                && session.space_name.as_ref().is_some_and(|space| {
-                    !space.is_empty() && self.spaces.contains(&format!("{}/{space}", key.machine_id))
-                }))
+    fn muted(&self, session: &Session, key: &mut String) -> bool {
+        let machine = session.key.machine_id.as_str();
+        let space = session
+            .space_name
+            .as_deref()
+            .filter(|s| !s.is_empty() && !self.spaces.is_empty());
+        if self.sessions.is_empty() && space.is_none() {
+            return false;
+        }
+        key.clear();
+        key.push_str(machine);
+        key.push('/');
+        let prefix = key.len();
+        key.push_str(session.key.session_id.as_str());
+        // A specific mute takes precedence even over a space exception.
+        if self.sessions.contains(key.as_str()) {
+            return true;
+        }
+        space.is_some_and(|space| {
+            if self.allowed.contains(key.as_str()) {
+                return false;
+            }
+            key.truncate(prefix);
+            key.push_str(space);
+            self.spaces.contains(key.as_str())
+        })
     }
 }
 
@@ -146,7 +164,7 @@ pub struct Projection<'a> {
 struct Item<'a> {
     machine_id: &'a MachineID,
     session_id: &'a SessionID,
-    kind: CardKind,
+    kind: &'a CardKind,
     muted: bool,
     notify: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,11 +188,18 @@ fn instant(time: Option<Time>) -> i64 {
 /// Count against row state, not card presence. Rank at full precision before rendering UTC seconds.
 pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     let snapshot = &input.0;
-    let mut seen = BTreeSet::new();
-    let mut cards = BTreeMap::new();
-    for c in &snapshot.interactions {
+    // Validate every card before considering any session. Small lists need no
+    // indexes. A larger snapshot hashes only references and never iterates keys.
+    let count = snapshot.interactions.len();
+    let mut seen = (count > 16).then(|| HashSet::with_capacity(count));
+    let mut cards = (count > 16).then(|| HashMap::with_capacity(count.min(snapshot.sessions.len())));
+    for (i, c) in snapshot.interactions.iter().enumerate() {
+        let duplicate = match &mut seen {
+            Some(ids) => !ids.insert(&c.id),
+            None => snapshot.interactions[..i].iter().any(|p| p.id == c.id),
+        };
         if c.id.as_str().trim().is_empty()
-            || !seen.insert(&c.id)
+            || duplicate
             || matches!(&c.kind, CardKind::Unknown(raw) if raw.trim().is_empty())
         {
             return Err("attention: invalid interaction");
@@ -185,22 +210,39 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         if c.machine_id.as_str().trim().is_empty() || c.session_id.as_str().trim().is_empty() {
             return Err("attention: invalid asking session");
         }
-        cards
-            .entry((&c.machine_id, &c.session_id))
-            .or_insert_with(Cards::default)
-            .observe(c);
+        if let Some(index) = &mut cards {
+            index
+                .entry((&c.machine_id, &c.session_id))
+                .or_insert_with(Cards::default)
+                .observe(c);
+        }
     }
     let mut rows = Vec::new();
-    let mut sessions = BTreeSet::new();
-    for session in &snapshot.sessions {
+    let count = snapshot.sessions.len();
+    let mut sessions = (count > 16).then(|| HashSet::with_capacity(count));
+    for (i, session) in snapshot.sessions.iter().enumerate() {
         let key = &session.key;
-        if !key.valid() || !sessions.insert(key) {
+        let duplicate = match &mut sessions {
+            Some(ids) => !ids.insert(key),
+            None => snapshot.sessions[..i].iter().any(|s| s.key == *key),
+        };
+        if !key.valid() || duplicate {
             return Err("attention: invalid session identity");
         }
         if !session.counts() {
             continue;
         }
-        let group = cards.remove(&(&key.machine_id, &key.session_id)).unwrap_or_default();
+        let mut local = Cards::default();
+        let group = if let Some(index) = &cards {
+            index.get(&(&key.machine_id, &key.session_id)).unwrap_or(&local)
+        } else {
+            for c in &snapshot.interactions {
+                if c.machine_id == key.machine_id && c.session_id == key.session_id && !c.delivery.display_copy() {
+                    local.observe(c);
+                }
+            }
+            &local
+        };
         if group.supervised && !group.other {
             continue;
         }
@@ -214,18 +256,28 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         };
         rows.push((since, session, card, group.handed));
     }
-    rows.sort_by_key(|&(since, session, _, _)| (Reverse(since), &session.key));
+    // Session keys are unique, so the full key breaks every timestamp tie.
+    // Count everything but only sort and render the prefix that will be returned.
     let needs_you = rows.len();
-    rows.truncate(snapshot.cap.unwrap_or(20)); // linkwire.AttentionMaxItems
+    let cap = snapshot.cap.unwrap_or(20); // linkwire.AttentionMaxItems
+    fn rank<'a>(row: &(i64, &'a Record<Session>, Option<&Card>, bool)) -> (Reverse<i64>, &'a SessionKey) {
+        (Reverse(row.0), &row.1.key)
+    }
+    if cap > 0 && cap < rows.len() {
+        rows.select_nth_unstable_by_key(cap, rank);
+    }
+    rows.truncate(cap);
+    rows.sort_unstable_by_key(rank);
     let mut items = Vec::with_capacity(rows.len());
+    let mut mute_key = String::new();
     for (ns, session, card, handed) in rows {
         let key = &session.key;
-        let muted = snapshot.mutes.muted(session);
+        let muted = snapshot.mutes.muted(session, &mut mute_key);
         let seconds = i128::from(ns.div_euclid(1_000_000_000));
         items.push(Item {
             machine_id: &key.machine_id,
             session_id: &key.session_id,
-            kind: card.map_or(CardKind::Screen, |c| c.kind.clone()),
+            kind: card.map_or(&CardKind::Screen, |c| &c.kind),
             muted,
             notify: !muted && handed,
             interaction_id: card.map(|c| &c.id),

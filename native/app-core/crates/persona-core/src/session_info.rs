@@ -32,10 +32,11 @@ struct Detail<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Failure {
+struct Failure<'a> {
     target: Record<SessionKey>,
     status: u16,
-    body: String,
+    #[serde(borrow)]
+    body: std::borrow::Cow<'a, str>,
 }
 
 #[derive(Serialize)]
@@ -229,7 +230,9 @@ fn detail(request: Detail<'_>) -> DetailResult {
         if row.get("assistant").is_some_and(|v| v != false) {
             return NonDetail;
         }
-        row.insert("machine_id".into(), json!(key.machine_id));
+        if !row.get("machine_id").is_some_and(|id| id == key.machine_id.as_str()) {
+            row.insert("machine_id".into(), json!(key.machine_id));
+        }
         return FoundArchived { row };
     }
     if !request.lookup

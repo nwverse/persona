@@ -8,6 +8,7 @@ struct PersonaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
     @State private var foregroundGate = ForegroundRefreshGate()
+    @State private var backgroundSuspend = BackgroundSuspendController()
     @State private var recordingRecoveryGate = RecordingDayRecoveryGate()
     @State private var tier2Task: Task<Void, Never>?
     @Environment(\.scenePhase) private var phase
@@ -159,8 +160,17 @@ struct PersonaApp: App {
         .onChange(of: phase, initial: true) { old, new in
             if new == .active {
                 // Tier 1 (always immediate): registry, live sockets, Live Activity, clipboard offer, and core refresh.
+                let wasSuspended = backgroundSuspend.becameActive() || model.areLinksSuspended
                 model.retryRegistry() // launched in the background before the first unlock: the pairing reads now
-                model.resumeLinks()
+                let needsRefresh: Bool
+                if old == new || wasSuspended {
+                    model.resumeLinks()
+                    needsRefresh = old != new
+                } else {
+                    // Returned before the background suspend grace expired (or from `.inactive` such as Control Center):
+                    // keep live sockets and tunnels up, fast-probe them, and skip the full REST refresh when healthy.
+                    needsRefresh = !model.resumeLinksQuick()
+                }
                 Task {
                     await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
                 }
@@ -168,8 +178,12 @@ struct PersonaApp: App {
                 LiveActivityController.shared.foreground()
                 ClipboardOfferWatcher.shared.returned(model) // copied something elsewhere: offer to send it to a computer
                 #endif
-                if old != new {
+                if needsRefresh {
                     Task { await model.refresh() }
+                } else if old != new {
+                    // Settings without WebSocket push updates (display settings, pins, translation, notify prefs)
+                    // still reconcile on quick returns even when the full snapshot refresh is skipped.
+                    model.refreshForegroundSettings()
                 }
 
                 // Tier 2 (deferred on cold launch so first frame & WS connect are uncontended; cooled down on brief
@@ -200,10 +214,17 @@ struct PersonaApp: App {
                 // there it would only go stale (#12982).
                 LiveActivityController.shared.left(health: PushHealthStore.shared.health, group: model.links.first?.api.group)
                 #endif
-                // A suspended app's socket looks alive to the hub until it times out, and phone_* calls sent to it hang.
-                // Closed, the hub knows the phone is away and wakes it with a silent push instead; and nothing opens it
-                // again until the app is back (the network returning, a refresh ending: LiveConnection.suspended).
-                model.suspendLinks()
+                // Hold a brief background task grace window before disconnecting sockets and tunnels so quick app
+                // switches (< 10 s) resume instantaneously. Once the grace expires — or immediately if iOS expires the
+                // background task — suspend links unless a background wake lease (`persona_wake` / HealthKit wake) or
+                // an in-flight `phone_*` tool call is actively using them, in which case the final `endBackgroundWake`
+                // or `endPhoneToolWork` performs the disconnect.
+                model.backgroundGraceExpired = false
+                backgroundSuspend.enteredBackground(
+                    shouldSuspend: { [model] in !model.hasActiveBackgroundWork },
+                    onGraceEnded: { [model] in model.backgroundGraceExpired = true },
+                    suspend: { [model] in model.suspendLinksForGraceExpiry() }
+                )
                 // A refresh still running from the last return to the app stops before its next write to the App Group:
                 // iOS ends an app that is suspended holding that store's lock (0xdead10cc, #11360).
                 ExtensionSurfaceForegroundRefresh.shared.cancel()
@@ -338,6 +359,127 @@ nonisolated struct ForegroundRefreshGate: Equatable, Sendable {
             return .skip
         }
         return .runNow
+    }
+}
+
+/// Delays `suspendLinks()` across brief background transitions using an iOS background task so quick app switches
+/// keep live WebSockets and tunnels open, while still guaranteeing disconnection before iOS suspends the process.
+@MainActor
+final class BackgroundSuspendController {
+    static let defaultGrace: Duration = .seconds(10)
+
+    typealias BeginTask = @MainActor (_ onExpire: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier
+    typealias EndTask = @MainActor (UIBackgroundTaskIdentifier) -> Void
+    typealias Sleep = @Sendable (Duration) async throws -> Void
+
+    private let grace: Duration
+    private let beginTask: BeginTask
+    private let endTask: EndTask
+    private let sleep: Sleep
+    private var suspendTask: Task<Void, Never>?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var suspendAttemptedInCurrentGrace = false
+    private(set) var didSuspendLinks = false
+
+    init(
+        grace: Duration = defaultGrace,
+        beginTask: @escaping BeginTask = { onExpire in
+            #if os(iOS)
+            UIApplication.shared.beginBackgroundTask(withName: "persona.suspend-grace") { @Sendable in
+                MainActor.assumeIsolated {
+                    onExpire()
+                }
+            }
+            #else
+            .invalid
+            #endif
+        },
+        endTask: @escaping EndTask = { id in
+            #if os(iOS)
+            if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+            #endif
+        },
+        sleep: @escaping Sleep = { try await Task.sleep(for: $0) }
+    ) {
+        self.grace = grace
+        self.beginTask = beginTask
+        self.endTask = endTask
+        self.sleep = sleep
+    }
+
+    func enteredBackground(
+        shouldSuspend: @escaping @MainActor () -> Bool = { true },
+        onGraceEnded: @escaping @MainActor () -> Void = {},
+        suspend: @escaping @MainActor () -> Void
+    ) {
+        cancelPending()
+        guard !didSuspendLinks else { return }
+        guard grace > .zero else {
+            suspendNow(shouldSuspend: shouldSuspend, onGraceEnded: onGraceEnded, suspend)
+            return
+        }
+        suspendAttemptedInCurrentGrace = false
+        let taskID = beginTask { [weak self] in
+            self?.suspendNow(shouldSuspend: shouldSuspend, onGraceEnded: onGraceEnded, suspend)
+        }
+        guard taskID != .invalid else {
+            suspendNow(shouldSuspend: shouldSuspend, onGraceEnded: onGraceEnded, suspend)
+            return
+        }
+        guard !suspendAttemptedInCurrentGrace, !didSuspendLinks else {
+            endTask(taskID)
+            return
+        }
+        backgroundTaskID = taskID
+        let grace = self.grace
+        let sleep = self.sleep
+        suspendTask = Task { @MainActor [weak self] in
+            do {
+                try await sleep(grace)
+            } catch {
+                return
+            }
+            self?.suspendNow(shouldSuspend: shouldSuspend, onGraceEnded: onGraceEnded, suspend)
+        }
+    }
+
+    /// Cancels any pending background suspend timer and returns whether links were already suspended.
+    @discardableResult
+    func becameActive() -> Bool {
+        cancelPending()
+        let wasSuspended = didSuspendLinks
+        didSuspendLinks = false
+        return wasSuspended
+    }
+
+    private func suspendNow(
+        shouldSuspend: @MainActor () -> Bool,
+        onGraceEnded: @MainActor () -> Void,
+        _ suspend: @MainActor () -> Void
+    ) {
+        suspendAttemptedInCurrentGrace = true
+        suspendTask?.cancel()
+        suspendTask = nil
+        onGraceEnded()
+        if !didSuspendLinks, shouldSuspend() {
+            didSuspendLinks = true
+            suspend()
+        }
+        endBackgroundTaskIfNeeded()
+    }
+
+    private func cancelPending() {
+        suspendTask?.cancel()
+        suspendTask = nil
+        endBackgroundTaskIfNeeded()
+    }
+
+    private func endBackgroundTaskIfNeeded() {
+        if backgroundTaskID != .invalid {
+            let id = backgroundTaskID
+            backgroundTaskID = .invalid
+            endTask(id)
+        }
     }
 }
 

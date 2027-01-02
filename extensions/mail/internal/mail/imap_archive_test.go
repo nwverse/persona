@@ -207,3 +207,21 @@ func TestArchiveExpungedNewestPageKeepsValidHoleCursor(t *testing.T) {
 		t.Fatalf("poll 2 lost gap message: %+v (cursor %s)", res2.Messages, poll2.Cursor(true))
 	}
 }
+
+func TestArchiveNonInboxUsesSmallerPageSize(t *testing.T) {
+	now := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	var limits []int
+	a := NewArchive("", func(_ context.Context, opt ListOptions) (*ListResult, error) {
+		limits = append(limits, opt.Limit)
+		return &ListResult{UIDValidity: 1, UIDNext: 10, Messages: []MailSummary{{UID: 9, Date: now.Format(time.RFC3339)}}}, nil
+	}, now)
+	if _, err := a.ReadFolder(t.Context(), "acc", "INBOX"); err != nil {
+		t.Fatalf("INBOX ReadFolder = %v", err)
+	}
+	if _, err := a.ReadFolder(t.Context(), "acc", "Archive"); err != nil {
+		t.Fatalf("Archive ReadFolder = %v", err)
+	}
+	if len(limits) != 2 || limits[0] != ArchivePageSize || limits[1] != ArchiveNonInboxPageSize {
+		t.Fatalf("limits = %v, want [%d %d]", limits, ArchivePageSize, ArchiveNonInboxPageSize)
+	}
+}

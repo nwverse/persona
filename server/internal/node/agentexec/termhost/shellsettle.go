@@ -16,7 +16,6 @@ const (
 	ShellQuestionWait = 20 * time.Second
 	ShellSettlePoll   = 200 * time.Millisecond
 	KeptQuestionWait  = time.Second
-	KeptStartWait     = 10 * time.Minute
 )
 
 // shellQuestions are the last lines of a screen whose shell waits for an answer before its prompt: a yes/no question

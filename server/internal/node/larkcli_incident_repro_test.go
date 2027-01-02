@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +73,7 @@ func TestLarkCLICodexProgrammingMode(t *testing.T) {
 		{"untrusted", "danger-full-access", proto.ModeBypass},
 		{"untrusted", "workspace-write", proto.ModeDefault},
 	} {
-		got, _ := n.currentModes(testThread, quickMeta{mode: tc.approval, sandbox: tc.sandbox})
+		got, _ := n.currentModes(testThread, metadata.FromTail(transcripttail.QuickMeta{Mode: tc.approval, Sandbox: tc.sandbox}))
 		if got != tc.want {
 			t.Errorf("%s with %s: got %q, want %q", tc.approval, tc.sandbox, got, tc.want)
 		}

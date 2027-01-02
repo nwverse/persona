@@ -10,6 +10,8 @@ import (
 	"time"
 	"weak"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
@@ -48,7 +50,7 @@ type Owner struct {
 	// usageRetries bounds usage-repair resends from this connection.
 	usageRetries UsageRetries
 	// external contains only this connection's pending external-adapter initializations.
-	external ExternalStarts
+	external startflow.ExternalStarts
 
 	resident        atomic.Pointer[Resident]
 	recoveriesOnce  sync.Once

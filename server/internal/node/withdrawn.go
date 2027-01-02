@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -82,12 +83,12 @@ func (s *withdrawState) first(id string, at time.Time) bool {
 }
 
 // An open turn counts as over only after a verdict. Check once per rest period.
-func (n *Node) atRestOpen(id string, a host.Agent, m quickMeta) bool {
-	if n.withdraws.covers(id, m.lastPromptAt) {
+func (n *Node) atRestOpen(id string, a host.Agent, m metadata.Meta) bool {
+	if n.withdraws.covers(id, m.Tail().LastPromptAt) {
 		return true
 	}
 	if a.AgentStatus == proto.StatusUnknown || !restingClaude(a, a.AgentStatus) || claude.SpinnerTitle(a.RawTitle) ||
-		n.plainScreen(a.PaneID) || !n.withdraws.first(id, m.lastPromptAt) {
+		n.plainScreen(a.PaneID) || !n.withdraws.first(id, m.Tail().LastPromptAt) {
 		return false
 	}
 	n.withdraws.looks.Go(func(ctx context.Context) { n.lookForWithdrawn(ctx, id, a.PaneID) })
@@ -124,8 +125,8 @@ func (n *Node) lookForWithdrawalLocked(ctx context.Context, id, pane string, sen
 		n.missedWithdrawal(id, "Claude pane changed")
 		return withdrawnTurn{}, true
 	}
-	f, err := n.file(id)
-	if err != nil || n.refresh(id, f) != nil {
+	f, err := n.files().Open(id)
+	if err != nil || n.output().Refresh(id, f) != nil {
 		n.missedWithdrawal(id, "transcript unavailable")
 		return withdrawnTurn{}, false
 	}
@@ -194,11 +195,11 @@ func (n *Node) withdrawalBox(ctx context.Context, id string, w withdrawnTurn) (s
 // Publish the new history token before the echo. Restored echoes carry no pane.
 func (n *Node) withdrawn(id string, f *transcript.File, w withdrawnTurn) bool {
 	line, seen := w.line, w.pane != ""
-	mu := n.pushLock(id)
+	mu := n.output().Lock(id)
 	mu.Lock()
 	span, ok := f.Withdraw(line)
 	if ok {
-		n.pushItems(id, nil, span) // the token moved: the apps read the chat again, with the mark
+		n.output().Push(id, nil, span) // the token moved: the apps read the chat again, with the mark
 	}
 	mu.Unlock()
 	if !ok {
@@ -206,7 +207,7 @@ func (n *Node) withdrawn(id string, f *transcript.File, w withdrawnTurn) bool {
 	}
 	n.withdraws.set(id, w)
 	if r, ok := n.echoes.MarkWithdrawn(id, line, time.Now()); ok && seen {
-		n.notifyEcho(r)
+		n.messages().Notify(r)
 	}
 	n.forgetMeta(n.TranscriptPath(id)) // the session list's quick read: the turn is over
 	if n.events != nil {
@@ -232,8 +233,8 @@ func (n *Node) clearWithdrawnDraft(ctx context.Context, id, pane, shown string) 
 	if box, ok := screen.WithdrawnDraft(shown, w.raw); !ok || box != w.box {
 		return false
 	}
-	f, err := n.file(id)
-	if err != nil || n.refresh(id, f) != nil {
+	f, err := n.files().Open(id)
+	if err != nil || n.output().Refresh(id, f) != nil {
 		return false
 	}
 	box, in := n.withdrawalBox(ctx, id, w)

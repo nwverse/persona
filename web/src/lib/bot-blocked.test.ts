@@ -305,6 +305,106 @@ describe("a list that starts anew", () => {
     expect(["bot_a:endpoint", "m1/home"].map(shut)).toEqual([true, true]);
   });
 
+  it.each([["another row of its bot", "b1", true], ["a row of another bot", "b2", false]])("goes by the answer to say whose row it is, when %s is blocked meanwhile", async (_, botId, kept) => {
+    const path = `/agents/sessions/${encodeURIComponent("bot_a:endpoint")}/messages`;
+    mod.botNews({ refused: path }); // nobody has said whose row that is
+    let done = (_: Response) => {};
+    const l = await list(() => new Promise<Response>((r) => { done = r; }));
+    await l.load();
+    expect(l.asked).toEqual(["bot_a:endpoint"]);
+    mod.botNews({ rows: [row({ blocked: true, botId }, "bot_twin:endpoint")] });
+    done(json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect([shut("bot_a:endpoint"), mod.bots.has(`m1/${botId}`)]).toEqual([kept, true]);
+  });
+
+  it.each([["after that was sent", false], ["before that was sent", true]])("hears no block from a row's answer when that bot was blocked %s, and opened meanwhile", async (_, before) => {
+    const twin = (blocked: boolean) => mod.botNews({ rows: [row({ blocked }, "bot_twin:endpoint")] });
+    const answers: ((r: Response) => void)[] = [], { checkRow } = await import("./bot-blocked");
+    mod.botNews({ refused: `/agents/sessions/${encodeURIComponent("bot_a:endpoint")}/messages` }); // nobody has said whose row that is
+    if (before) twin(true);
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    await l.load(); // it is read after the list
+    const tries = [checkRow("bot_a:endpoint")];
+    if (!before) twin(true);
+    twin(false);
+    mod.botNews({ chats: [chat("home")] });
+    tries.push(checkRow("bot_a:endpoint"));
+    expect(l.asked).toHaveLength(3); // the later try goes by no read from before the end
+    for (const answer of answers.slice(0, 2)) answer(json({ session: row({ blocked: true }) }));
+    expect(await tries[0]).toBe(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect([mod.bots.has("m1/b1"), shut("m1/home"), shut("bot_a:endpoint")]).toEqual([false, false, true]);
+    answers[2](json({ session: row({ blocked: true }) })); // one from after it does say so
+    expect(await tries[1]).toBe(true);
+    expect([mod.bots.has("m1/b1"), shut("m1/home")]).toEqual([true, true]);
+  });
+
+  it("has a row that was told of alone read anew once its bot is open", async () => {
+    const answers: ((r: Response) => void)[] = [], { checkRow } = await import("./bot-blocked");
+    mod.botNews({ rows: [row({ blocked: true })] });
+    mod.botNews({ refused: `/agents/sessions/${encodeURIComponent("bot_a:endpoint")}/messages` }); // whose row it is, its own row has said
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    const first = checkRow("bot_a:endpoint");
+    mod.botNews({ rows: [row({}, "bot_twin:endpoint")] });
+    expect([mod.bots.has("m1/b1"), shut("bot_a:endpoint")]).toEqual([false, true]);
+    void checkRow("bot_a:endpoint");
+    void checkRow("bot_a:endpoint");
+    expect(l.asked).toHaveLength(2);
+    answers[0](json({ session: row({ blocked: true }) }));
+    expect([await first, mod.bots.has("m1/b1")]).toEqual([false, false]);
+    answers[1](json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shut("bot_a:endpoint")).toBe(false);
+  });
+
+  it("has a page closed by its late row while the bot that it names is still blocked", async () => {
+    let done = (_: Response) => {};
+    const l = await list(() => new Promise<Response>((r) => { done = r; }));
+    await l.load();
+    l.listen("home"); // nobody knows whose chat it is, so any row that is named can matter
+    l.name("bot_a:endpoint");
+    await l.load();
+    expect(l.asked).toEqual(["bot_a:endpoint"]);
+    mod.botNews({ rows: [row({ blocked: true }, "bot_twin:endpoint")] });
+    done(json({ session: row({ blocked: true }) }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shut("bot_a:endpoint")).toBe(true);
+  });
+
+  it("has a row tried again read anew after a block that can be of its bot, and once as long as it cannot", async () => {
+    const answers: ((r: Response) => void)[] = [], { checkRow } = await import("./bot-blocked");
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    const again = (times: number) => { void checkRow("bot_a:endpoint"); void checkRow("bot_a:endpoint"); expect(l.asked).toHaveLength(times); };
+    again(1);
+    mod.botNews({ rows: [row({ blocked: true }, "bot_twin:endpoint")] });
+    again(2); // nobody has said whose row it is
+    answers[0](json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mod.bots.has("m1/b1")).toBe(true);
+    answers[1](json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mod.bots.has("m1/b1")).toBe(false);
+    again(3); // it has named its bot by now
+    mod.botNews({ rows: [row({ blocked: true, botId: "b2" }, "bot_twin:endpoint")] });
+    again(3);
+  });
+
+  it("takes no answer to a try from before the page began anew, though nothing was said since, and has the next try ask anew", async () => {
+    const answers: ((r: Response) => void)[] = [], { checkRow, resetBotBlockedForTests } = await import("./bot-blocked");
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    mod.botNews({ rows: [row({ blocked: true })] });
+    void checkRow("bot_a:endpoint");
+    resetBotBlockedForTests(); // as another sign-in does
+    void checkRow("bot_a:endpoint");
+    expect(l.asked).toHaveLength(2);
+    for (const open of [false, true]) {
+      answers[Number(open)](json({ session: row() }));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(shut("bot_a:endpoint")).toBe(!open);
+    }
+  });
+
   it("has it read for an open chat that nobody knows the bot of yet, as after a reload, and closes that chat once its own row says it", async () => {
     const l = await list((id) => json({ session: row({ blocked: true }, id) }));
     await l.load();

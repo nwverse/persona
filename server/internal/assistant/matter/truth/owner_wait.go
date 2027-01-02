@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -107,7 +107,7 @@ func (p *Projection) Worker(id string, c proto.Session, awaiting, unread bool) {
 // A2A reads only participant rows for an already scoped session. A full page
 // cannot establish absence, even when a database returns no error.
 func (p *Projection) ReadA2A(ctx context.Context, store interface {
-	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error)
+	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]assistantwire.A2ARow, error)
 }, owner, machine, session string, ids []string) {
 	if machine == "" || session == "" {
 		p.Missing("a2a")
@@ -163,16 +163,16 @@ func (p *Projection) Unreachable(id string) {
 }
 
 type ParticipantReader interface {
-	A2AWaitingParticipants(context.Context, []db.A2AParticipant) ([]db.A2AParticipant, error)
+	A2AWaitingParticipants(context.Context, []assistantwire.A2AParticipant) ([]assistantwire.A2AParticipant, error)
 }
 
 // ReadParticipants takes one consistent cut across every linked session.
-func ReadParticipants[T comparable](ctx context.Context, p *Projection, st ParticipantReader, refs map[T][]string, participant func(T) db.A2AParticipant) {
+func ReadParticipants[T comparable](ctx context.Context, p *Projection, st ParticipantReader, refs map[T][]string, participant func(T) assistantwire.A2AParticipant) {
 	if len(refs) == 0 {
 		return
 	}
-	ids := make(map[db.A2AParticipant][]string, len(refs))
-	keys := make([]db.A2AParticipant, 0, len(refs))
+	ids := make(map[assistantwire.A2AParticipant][]string, len(refs))
+	keys := make([]assistantwire.A2AParticipant, 0, len(refs))
 	for ref, list := range refs {
 		key := participant(ref)
 		if key.Machine == "" || key.Session == "" || key.Owner == "" {

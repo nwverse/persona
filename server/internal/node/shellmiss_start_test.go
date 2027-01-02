@@ -180,7 +180,7 @@ func TestAsyncStartKeepsTheRefusalsCode(t *testing.T) {
 		s.StartErrorArgs["pane_shell"] != "bash" || s.StartErrorArgs["delivered"] != "" || !s.UpdatedAt.After(began) {
 		t.Errorf("listed %+v", s)
 	}
-	err := n.starts.Wait(t.Context(), startID)
+	err := n.sessionLaunch.Wait(t.Context(), startID)
 	if runtimeextras.RPCCode(err) != proto.CodeLauncherMissing {
 		t.Errorf("a message waiting for it: %v", err)
 	}

@@ -1,3 +1,4 @@
+import { projectedGraphLayout } from './GraphLayoutProjection.ts';
 import type { ExtensionViewRecord } from './ExtensionViewTree';
 import type { ViewVisibility } from './ViewExpr';
 
@@ -377,6 +378,10 @@ function layeredPlacement(tree: GraphTopology, visible: Set<string>, folded: Set
 
 /** Follows the shared graph-layout fixtures. The coordinates are in node slots. */
 export function layoutGraph(graph: GraphComponent, foldOverride?: string[]): GraphRenderLayout {
+  return projectedGraphLayout(graph, foldOverride, (): GraphRenderLayout => localLayoutGraph(graph, foldOverride));
+}
+
+function localLayoutGraph(graph: GraphComponent, foldOverride?: string[]): GraphRenderLayout {
   const tree = topology(graph);
   const folded = new Set<string>(foldOverride || graph.folded || []);
   const visible = reachable(tree.roots, tree.children, folded);

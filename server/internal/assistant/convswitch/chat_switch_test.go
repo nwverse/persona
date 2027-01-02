@@ -28,18 +28,6 @@ func TestChatSwitchReceipts(t *testing.T) {
 	}
 }
 
-type chatHost struct {
-	fakeHost
-	switches ConversationSwitch
-}
-
-func (h chatHost) ConversationSwitch() ConversationSwitch { return h.switches }
-func (h chatHost) Models() SwitchModels                   { return chatModels{} }
-
-type chatModels struct{ SwitchModels }
-
-func (chatModels) ExecDecl(context.Context) models.ExecDecl { return models.ExecDecl{} }
-
 type chatSwitches struct {
 	ConversationSwitch
 	mode   string
@@ -63,7 +51,7 @@ func TestChatSwitchResetReplaysOnce(t *testing.T) {
 	b := platformtest.NewBase(t)
 	b.SetSessions("server", proto.Session{SessionID: "side", Assistant: true})
 	mh := &chatSwitches{}
-	c := New(chatHost{fakeHost: fakeHost{FakeBase: b}, switches: mh})
+	c := New(fakeHost{FakeBase: b}, testOpts(mh)...)
 	q := assistantwire.ChatModelSwitchReq{Target: assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, MachineID: "server", SessionID: "side"}, MessageID: "one", Reset: true}
 	for range 2 {
 		got, err := c.ChatSwitch(ctx, q)
@@ -86,7 +74,7 @@ func TestChatSwitchResetReplaysOnce(t *testing.T) {
 func TestSwitchRequiresConfirmationForExpandedPermission(t *testing.T) {
 	b := platformtest.NewBase(t)
 	h := &chatSwitches{mode: "plan"}
-	c := New(chatHost{fakeHost: fakeHost{b}, switches: h})
+	c := New(fakeHost{b}, testOpts(h)...)
 	a := ConversationsSwitchArgs{Machine: "server", ConversationIDs: []string{"side"}, Launcher: proto.ExternalLauncherPrefix + strings.Repeat("a", 32)}
 	resolve := func(context.Context, string, string) (proto.Session, error) {
 		return proto.Session{Assistant: true, SessionID: "side", MachineID: "server", Status: proto.StatusIdle}, nil

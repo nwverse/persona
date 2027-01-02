@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -252,7 +253,7 @@ func TestAssistantCodexLiveChecklist(t *testing.T) {
 	}
 	row := func() proto.Session {
 		t.Helper()
-		for _, session := range n.assistantSessionsIn(nil) {
+		for _, session := range n.AssistantSessionsIn(nil) {
 			if session.SessionID == testThread {
 				return session
 			}
@@ -498,6 +499,12 @@ type fakeHub struct {
 type pushRow struct {
 	status string
 	at     time.Time
+}
+
+func (h *fakeHub) answers(f func(proto.Interaction) proto.Resolution) {
+	h.mu.Lock()
+	h.answer = f
+	h.mu.Unlock()
 }
 
 func (h *fakeHub) setCatalog(digest string, probe func()) {
@@ -967,8 +974,8 @@ func TestQuickMetaFindsAFirstPromptPastLongInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	if m := readQuickMeta(path, st); m.first != "今天有什么会" {
-		t.Fatalf("first prompt %q", m.first)
+	if m := metadata.Read(path, st); m.Tail().First != "今天有什么会" {
+		t.Fatalf("first prompt %q", m.Tail().First)
 	}
 }
 
@@ -1180,7 +1187,7 @@ func TestAssistantCodexTurnError(t *testing.T) {
 		})
 	}
 	session := func() proto.Session {
-		list := n.assistantSessionsIn(nil)
+		list := n.AssistantSessionsIn(nil)
 		for _, s := range list {
 			if s.SessionID == testThread {
 				return s
