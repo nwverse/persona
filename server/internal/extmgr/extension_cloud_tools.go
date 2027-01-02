@@ -116,11 +116,10 @@ func (h *Manager) callCloudTool(ctx context.Context, sessionID, name string, arg
 		return cloudToolErr(f, lang)
 	}
 	safety := f.safety
-	b, t, f := h.cloudBound(ctx, m)
+	b, t, f := h.cloudBound(ctx, h.userLang(), m)
 	if f != nil {
 		return cloudToolErr(f, lang)
 	}
-	t.p = h.cloudIn(t.p, h.userLang())
 	summary := h.cloudCardSummary(h.userLang(), m, b, t, in, safety) // the card is the user's, in their language
 	input, _ := json.Marshal(map[string]any{"machine": m.cfg.ID, "instance": b.Instance, "action": in.Action, "id": in.ID,
 		"name": in.Name, "reconnect": in.Reconnect, "safety": safety})

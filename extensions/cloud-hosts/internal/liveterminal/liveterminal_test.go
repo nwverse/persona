@@ -19,13 +19,14 @@ const token = "test-liveterminal-token-0001"
 
 // fakeMCP is the documented MCP server with one VPS. Field names are this fake's: the documentation gives none.
 type fakeMCP struct {
-	mu    sync.Mutex
-	read  bool // the token has the read role
-	sse   bool // answers as an event stream
-	state string
-	list  any // vps_list's answer when set
-	calls []string
-	keys  []string
+	mu     sync.Mutex
+	read   bool // the token has the read role
+	sse    bool // answers as an event stream
+	state  string
+	onList func() // called when vps_list is asked
+	list   any    // vps_list's answer when set
+	calls  []string
+	keys   []string
 }
 
 func (f *fakeMCP) vps() map[string]any {
@@ -92,6 +93,9 @@ func (f *fakeMCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case q.Params.Name == "vps_list" && f.list != nil:
 			result = text(f.list)
 		case q.Params.Name == "vps_list":
+			if f.onList != nil {
+				f.onList()
+			}
 			result = map[string]any{"structuredContent": map[string]any{"vpss": []any{f.vps()}}}
 		case id != "vps_1":
 			result = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": `{"code":"not_found","detail":"No such VPS."}`}}}
@@ -201,5 +205,37 @@ func TestFailures(t *testing.T) {
 	}
 	if _, err := New(Config{}); coretest.Code(err) != wire.CloudErrorCodeNotSignedIn {
 		t.Errorf("no token: %v", err)
+	}
+}
+
+// A slow account takes nothing from the others: each is read at the same time and is named when it fails.
+func TestAccountsAreReadAtOnce(t *testing.T) {
+	good := &fakeMCP{read: true, state: "running"}
+	waiting, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer slow-token" {
+			select {
+			case <-waiting:
+			default:
+				close(waiting)
+			}
+			<-release
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		<-waiting // answered only once the slow account is being asked as well
+		good.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	a, err := New(Config{Tokens: "slow=slow-token\nfast=" + token, BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := make(chan struct{})
+	good.onList = func() { close(listed) }
+	go func() { <-listed; close(release) }() // the slow one ends only after the fast one was listed
+	l, problems, err := a.Instances(context.Background())
+	if err != nil || len(l) != 1 || l[0].Account != "fast" || len(problems) != 1 || problems[0] != "slow" {
+		t.Fatalf("%v %v %v", l, problems, err)
 	}
 }

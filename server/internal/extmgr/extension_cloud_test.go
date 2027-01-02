@@ -158,6 +158,7 @@ func cloudPackage(t *testing.T, out string) string {
 	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
 	_ = os.MkdirAll(filepath.Join(dir, "l10n"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "l10n", "ja.json"), []byte(`{"cloud_hosts": {"broken": {"name": "壊れたホスト"}, "main": {"name": "サンプルホスト", "custom_actions": {"renew": {"title": "更新", "confirm": "一期間更新しますか？"}}}}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "l10n", "zh-Hans.json"), []byte(`{"cloud_hosts": {"main": {"name": "示例主机"}}}`), 0o644)
 	return dir
 }
 
@@ -349,11 +350,10 @@ func TestCloudRoutes(t *testing.T) {
 		body["binding"].(map[string]any)["public_ip"] != "198.51.100.7" || body["binding"].(map[string]any)["vendor"] != "examplehosts" {
 		t.Fatalf("bind %d %v", c, body)
 	}
-	if c, body := bind("mac-spot", "i-spot"); c != 200 {
-		t.Fatalf("bind spot %d %v", c, body)
-	}
-	if c, body := bind("mac-stuck", "i-stuck"); c != 200 {
-		t.Fatalf("bind stuck %d %v", c, body)
+	for mid, instance := range map[string]string{"mac-spot": "i-spot", "mac-stuck": "i-stuck"} {
+		if c, body := bind(mid, instance); c != 200 {
+			t.Fatalf("bind %s %d %v", mid, c, body)
+		}
 	}
 	for _, tc := range [][3]string{{"ja", "/api/v1/machines/mac-spot/cloud", "一期間更新しますか？"}, {"ja", "/api/v1/extensions/-/cloud/bindings", "サンプルホスト"}, {"en", "/api/v1/extensions/-/cloud/bindings", "Example Hosts"}, // what is stored stays the manifest's own
 		{"ja", "/api/v1/extensions/-/cloud/instances", "壊れたホスト にサインインしていません。拡張機能の設定を確認してください（The API key was refused）"}} {
@@ -627,7 +627,7 @@ func TestCloudRoutes(t *testing.T) {
 		t.Fatalf("disable %d %v", c, body)
 	}
 	c, view = call(t, mux, "GET", "/api/v1/machines/mac-run/cloud", master, "")
-	if pr, _ := view["problem"].(map[string]any); c != 200 || view["bound"] != true || pr == nil || pr["code"] != "provider_off" || pr["error"] == "" || view["host"] != nil {
+	if pr, _ := view["problem"].(map[string]any); c != 200 || view["bound"] != true || pr == nil || pr["code"] != "provider_off" || !strings.HasPrefix(fmt.Sprint(pr["error"]), "示例主机") || view["host"] != nil {
 		t.Fatalf("provider off %d %v", c, view)
 	}
 	if c, body := act("mac-run", `{"action": "stop", "confirm": true}`); c != 409 || body["code"] != "provider_off" {

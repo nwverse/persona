@@ -156,8 +156,11 @@ type cloudTarget struct {
 	hp *hubExtension
 }
 
-// setUp reports whether the user set t up, as far as its program has said.
+// setUp reports whether the user set t up, as far as its program has said: one that does not run has said nothing.
 func (t cloudTarget) setUp() bool {
+	if t.hp == nil || t.hp.proc == nil {
+		return true
+	}
 	res, _ := t.hp.proc.Result()
 	return cloudanswer.SetUp(res.Contributes, t.p.contribution)
 }
@@ -286,7 +289,7 @@ func (h *Manager) cloudProvidersOn() []cloudProvider {
 
 // cloudTargetOf is the provider (extension, contribution) with its program: 404 when it is not installed, 409
 // provider_off when it is switched off, 502 when its program does not take calls.
-func (h *Manager) cloudTargetOf(ext string, contribution wire.CloudProviderID) (cloudTarget, *cloudFailure) {
+func (h *Manager) cloudTargetOf(lang i18n.Lang, ext string, contribution wire.CloudProviderID) (cloudTarget, *cloudFailure) {
 	if h.extensions == nil {
 		return cloudTarget{}, cloudFail(http.StatusNotFound, codeCloudNotFound, cloudErr("no_provider"))
 	}
@@ -294,6 +297,7 @@ func (h *Manager) cloudTargetOf(ext string, contribution wire.CloudProviderID) (
 	if !ok {
 		return cloudTarget{}, cloudFail(http.StatusNotFound, codeCloudNotFound, cloudErr("no_provider"))
 	}
+	p = h.cloudIn(p, lang) // before its name goes into an error
 	if !p.on {
 		return cloudTarget{p: p}, cloudFail(http.StatusConflict, codeCloudProviderOff, cloudErr("provider_off", i18n.Args{"name": p.name}))
 	}
@@ -319,13 +323,12 @@ func (h *Manager) cloudHosts(ctx context.Context, lang i18n.Lang, refresh bool) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t, f := h.cloudTargetOf(p.extension, p.contribution)
-			t.p = h.cloudIn(t.p, lang)
+			t, f := h.cloudTargetOf(lang, p.extension, p.contribution)
 			if f == nil && t.setUp() {
 				answers[i].list, f = h.cloudInstanceList(ctx, lang, t, refresh)
 			}
 			// Checked again after the call: a program that was still starting had not said yet what is set up.
-			if t.hp != nil && !t.setUp() { // no failure: the apps offer to set it up
+			if !t.setUp() { // no failure: the apps offer to set it up
 				f = cloudFail(http.StatusConflict, codeCloudNotConfigured, cloudErr("not_configured", i18n.Args{"name": t.p.name}))
 			}
 			answers[i].f = f

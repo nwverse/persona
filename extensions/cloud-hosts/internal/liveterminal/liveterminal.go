@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/core"
@@ -37,6 +38,7 @@ const (
 	listBudget      = 18 * time.Second
 	callBudget      = 14 * time.Second
 	writeBudget     = 28 * time.Second
+	parallel        = 8 // accounts read at once
 )
 
 // Config is the adapter's setup.
@@ -456,22 +458,30 @@ func (s *session) instance(account string, m map[string]any, loc string) wire.Cl
 func (a *adapter) Instances(ctx context.Context) ([]wire.CloudInstance, []string, error) {
 	ctx, cancel := context.WithTimeout(ctx, listBudget)
 	defer cancel()
+	lists, errs := make([][]wire.CloudInstance, len(a.accounts)), make([]error, len(a.accounts))
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	for i, acct := range a.accounts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			lists[i], errs[i] = a.list(ctx, acct)
+		}()
+	}
+	wg.Wait()
 	var out []wire.CloudInstance
 	var problems []string
-	var first error
-	for _, acct := range a.accounts {
-		l, err := a.list(ctx, acct)
-		if err != nil {
+	for i, acct := range a.accounts {
+		if errs[i] != nil {
 			problems = append(problems, acct.Account)
-			if first == nil {
-				first = err
-			}
 			continue
 		}
-		out = append(out, l...)
+		out = append(out, lists[i]...)
 	}
 	if len(problems) == len(a.accounts) {
-		return nil, nil, first
+		return nil, nil, errs[0]
 	}
 	return out[:min(len(out), core.MaxInstances)], problems, nil
 }

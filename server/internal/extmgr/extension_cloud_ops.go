@@ -212,8 +212,7 @@ func (h *Manager) cloudMachineView(ctx context.Context, lang i18n.Lang, m *Machi
 	}
 	shown := h.cloudBindingIn(*b, lang)
 	out := wire.CloudMachine{Bound: true, Binding: &shown, Recovery: h.cloudRecoveryOf(mid)}
-	t, f := h.cloudTargetOf(b.Extension, b.Provider)
-	t.p = h.cloudIn(t.p, lang)
+	t, f := h.cloudTargetOf(lang, b.Extension, b.Provider)
 	if f == nil {
 		var inst wire.CloudInstance
 		if inst, f = h.cloudInstance(ctx, lang, t, wire.CloudInstanceRef{Account: b.Account, ID: b.Instance}, refresh); f == nil {
@@ -236,8 +235,7 @@ func (h *Manager) cloudBind(ctx context.Context, lang i18n.Lang, actor string, m
 	if h.store == nil {
 		return wire.CloudMachine{}, cloudStoreFailure(errCloudNoDatabase)
 	}
-	t, f := h.cloudTargetOf(in.Extension, in.Provider)
-	t.p = h.cloudIn(t.p, lang)
+	t, f := h.cloudTargetOf(lang, in.Extension, in.Provider)
 	if f != nil {
 		return wire.CloudMachine{}, f
 	}
@@ -306,7 +304,7 @@ func (h *Manager) cloudUnbind(ctx context.Context, actor string, m *Machine) (wi
 }
 
 // cloudBound is m's binding with its provider, or why there is none to act on.
-func (h *Manager) cloudBound(ctx context.Context, m *Machine) (wire.CloudBinding, cloudTarget, *cloudFailure) {
+func (h *Manager) cloudBound(ctx context.Context, lang i18n.Lang, m *Machine) (wire.CloudBinding, cloudTarget, *cloudFailure) {
 	b, err := h.cloudBindingOf(ctx, wire.CloudMachineID(m.cfg.ID))
 	if err != nil {
 		return wire.CloudBinding{}, cloudTarget{}, cloudStoreFailure(err)
@@ -314,7 +312,7 @@ func (h *Manager) cloudBound(ctx context.Context, m *Machine) (wire.CloudBinding
 	if b == nil {
 		return wire.CloudBinding{}, cloudTarget{}, cloudFail(http.StatusNotFound, codeCloudNotBound, cloudErr("not_bound", i18n.Args{"machine": m.name()}))
 	}
-	t, f := h.cloudTargetOf(b.Extension, b.Provider)
+	t, f := h.cloudTargetOf(lang, b.Extension, b.Provider)
 	return *b, t, f
 }
 
@@ -341,8 +339,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 		(in.Name != "" && in.Action != wire.CloudActionKindSnapshotCreate) {
 		return wire.CloudActionOutcome{}, bad
 	}
-	b, t, f := h.cloudBound(ctx, m)
-	t.p = h.cloudIn(t.p, lang)
+	b, t, f := h.cloudBound(ctx, lang, m)
 	if f != nil {
 		return wire.CloudActionOutcome{}, f
 	}
@@ -468,8 +465,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 // cloudSnapshots are the snapshots of the instance m is bound to, newest first: asked only when the instance offers
 // snapshot_list.
 func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine) (wire.CloudSnapshots, *cloudFailure) {
-	b, t, f := h.cloudBound(ctx, m)
-	t.p = h.cloudIn(t.p, lang)
+	b, t, f := h.cloudBound(ctx, lang, m)
 	if f != nil {
 		return wire.CloudSnapshots{}, f
 	}
