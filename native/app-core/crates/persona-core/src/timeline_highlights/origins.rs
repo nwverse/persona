@@ -27,10 +27,11 @@ pub(super) enum OriginFormat {
     Wire,
 }
 
-/// A future origin is still a non-user turn. Only the empty string denotes user input.
+/// Snapshot origins are already on the wire. Only translate the two known spellings
+/// for display. Every other nonempty value is an opaque non-user origin.
 pub(super) enum EncodedOrigin<'a> {
     Known(Origin, OriginFormat),
-    Unknown(&'a str),
+    Snapshot(&'a str),
 }
 
 impl Serialize for EncodedOrigin<'_> {
@@ -39,23 +40,19 @@ impl Serialize for EncodedOrigin<'_> {
             Self::Known(Origin::Scheduled, OriginFormat::Wire) => s.serialize_str("scheduled_task"),
             Self::Known(Origin::Relay, OriginFormat::Wire) => s.serialize_str("conversation"),
             Self::Known(value, _) => value.serialize(s),
-            Self::Unknown(raw) => s.serialize_str(raw),
+            Self::Snapshot(raw) => s.serialize_str(raw),
         }
     }
 }
 
 impl<'a> EncodedOrigin<'a> {
     pub(super) fn from_snapshot(raw: &'a str, format: OriginFormat) -> Option<Self> {
-        let origin = match raw {
-            "" => return None,
-            "scheduled_task" | "scheduled" => Origin::Scheduled,
-            "conversation" | "relay" => Origin::Relay,
-            "supervision" => Origin::Supervision,
-            "extension" => Origin::Extension,
-            "system" => Origin::System,
-            _ => return Some(Self::Unknown(raw)),
-        };
-        Some(Self::Known(origin, format))
+        match (raw, format) {
+            ("", _) => None,
+            ("scheduled_task", OriginFormat::Display) => Some(Self::Known(Origin::Scheduled, format)),
+            ("conversation", OriginFormat::Display) => Some(Self::Known(Origin::Relay, format)),
+            _ => Some(Self::Snapshot(raw)),
+        }
     }
 }
 

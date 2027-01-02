@@ -372,6 +372,8 @@ pub(super) fn overlays() -> Vec<Case> {
         ("future", Some("starred")),
         ("system", Some("future")),
         ("system", None),
+        ("relay", Some("starred")),
+        ("scheduled", Some("starred")),
     ]
     .into_iter()
     .map(|(origin, mark)| {
@@ -486,11 +488,13 @@ pub(super) fn concerns() -> Vec<Case> {
 fn future_overlay_metadata_survives_until_filtering() {
     for case in overlays() {
         assert_eq!(timeline(&case.input), case.want, "{}", case.name);
-        if case.input["inputs"][0]["origin"] != "scheduled_task" {
-            let mut display = case.input;
-            display.as_object_mut().unwrap().remove("origin_format");
-            assert_eq!(timeline(&display), case.want, "{}", case.name);
+        let mut display = case.input;
+        display.as_object_mut().unwrap().remove("origin_format");
+        let mut expected = case.want;
+        if display["inputs"][0]["origin"] == "scheduled_task" {
+            expected["inputs"][0]["origin"] = json!("scheduled");
         }
+        assert_eq!(timeline(&display), expected, "{}", case.name);
     }
 }
 

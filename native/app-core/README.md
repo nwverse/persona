@@ -1319,8 +1319,8 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   `interrupted`, `delivered` and the old `changed_files` count field. It keeps other nonempty marks once,
   in first-seen order after the four known priorities. Only an empty origin denotes a user. An unfamiliar
   origin survives verbatim if the turn has a mark after the star overlay; otherwise the turn is hidden.
-  The default `origin_format: "display"` uses `scheduled` and `relay`; `"wire"` emits
-  the original `scheduled_task` and `conversation` spellings. Both are checked separately. The transcript classifier
+  The default `origin_format: "display"` maps `scheduled_task` and `conversation` to `scheduled` and `relay`.
+  `"wire"` preserves the snapshot spelling, even if it is already a display alias. The transcript classifier
   accepts the host's already resolved `starred_item_ids`; only the cold overlay consumes raw star records.
   Stable star IDs match before sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
   This is not the manager's durable fingerprint lookup, historical interaction lookup, model judgment or density cap.
