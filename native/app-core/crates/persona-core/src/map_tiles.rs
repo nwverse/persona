@@ -130,6 +130,8 @@ fn valid_template(template: &str) -> bool {
         return false;
     }
     let url = PLACEHOLDERS.iter().fold(template.to_owned(), |s, p| s.replace(p, "0"));
+    // Go net/url.Parse splits off #fragment before parse calls stringContainsCTLByte on the base.
+    // Match server/internal/extmgr/map_tiles.go: raw control bytes are allowed after #, not in the base.
     let (base, fragment) = url.split_once('#').unwrap_or((&url, ""));
     if base.bytes().any(|b| b.is_ascii_control()) || !valid_escapes(fragment) {
         return false;
@@ -248,4 +250,20 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
         Operation::IsShifted => serde_json::to_string(&point()?.is_shifted()),
     }
     .map_err(|_| INVALID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_template;
+
+    #[test]
+    fn go_accepts_control_bytes_in_the_fragment_but_not_the_path_or_query() {
+        let template = "https://tile.example.com/{z}/{x}/{y}.png";
+        for byte in ['\n', '\r', '\x7f', '\0'] {
+            assert!(valid_template(&format!("{template}#a{byte}b")));
+            assert!(!valid_template(&format!("{template}/a{byte}b#frag")));
+            assert!(!valid_template(&format!("{template}?q=a{byte}b#frag")));
+        }
+        assert!(!valid_template(&format!("{template}#a%zzb")));
+    }
 }
