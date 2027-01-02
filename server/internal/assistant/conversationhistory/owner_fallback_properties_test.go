@@ -105,22 +105,19 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 		batch := receipts.NewReceiptBatch(false)
 		batch.SetFallbackEnabled(true)
 
-		type ispec struct {
-			phrase string
-			ts     time.Time
-			seg2   bool
-			botmux bool
-			id     string
-		}
 		items := make([]proto.Item, 0, nItems)
 		for i := range nItems {
 			phrase := phrases[rapid.IntRange(0, len(phrases)-1).Draw(rt, "iphrase")]
 			ts := base.Add(time.Duration(rapid.IntRange(-60, 1200).Draw(rt, "its-sec")) * time.Second)
 			seg2 := rapid.Bool().Draw(rt, "seg2")
 			botmux := rapid.Bool().Draw(rt, "botmux")
-			id := "line-x#0"
+			stem := "line-x"
+			if rapid.Bool().Draw(rt, "claimed-id") {
+				stem = "line-already" // matches the pre-claimed receipt item_id stem
+			}
+			id := stem + "#0"
 			if seg2 {
-				id = "segment:seg2:line-x#0"
+				id = "segment:seg2:" + id
 			}
 			it := proto.Item{Seq: i + 1, TS: ts, Role: "user", Kind: proto.KindText, Text: phrase, ID: id}
 			if botmux {

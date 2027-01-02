@@ -410,6 +410,9 @@ func (o Options) ReadMessages(
 				}
 			}
 			if !until.IsZero() && !it.TS.IsZero() && !it.TS.Before(until) {
+				// The until boundary can still leave window-eligible candidates after it unobserved, so the batch is
+				// partial; disable fallback claims/persistence rather than binding from the local subset.
+				truncated = true
 				result := flush()
 				// If the output limit was already reached earlier in this page, unemitted in-range items remain
 				// between the last emitted seq and this until boundary; keep a cursor so the next read fetches them

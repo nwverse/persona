@@ -937,3 +937,66 @@ func TestReadMessagesFallbackClaimIsDurableAcrossReads(t *testing.T) {
 		t.Fatalf("second origin = %q, want channel_human", second.Messages[0].Origin)
 	}
 }
+
+// TestReadMessagesPartialHistoryDoesNotClaimBotmuxSameText verifies fail-closed behavior for an after_seq read and an
+// until-truncated read: a same-text Botmux group item is not fallback-claimed and no item_id is persisted.
+func TestReadMessagesPartialHistoryDoesNotClaimBotmuxSameText(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "feishu-om-owner", "Group phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {rcpt},
+	}}}
+	botmux := proto.Item{
+		Seq: 2, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-2#0", Text: "Group phrase.",
+		Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser},
+	}
+
+	t.Run("after_seq", func(t *testing.T) {
+		call := func(_ context.Context, _, _ string, params any, out any) error {
+			res := out.(*struct {
+				Items     []proto.Item `json:"items"`
+				MoreAfter bool         `json:"more_after"`
+			})
+			res.Items = []proto.Item{botmux}
+			return nil
+		}
+		opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+		res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 1, time.Time{}, time.Time{}, 20, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginChannelHuman {
+			t.Fatalf("after_seq message = %+v, want channel_human", res.Messages)
+		}
+		if len(store.claims) != 0 {
+			t.Fatalf("partial after_seq read persisted claims: %v", store.claims)
+		}
+	})
+
+	t.Run("until_truncation", func(t *testing.T) {
+		first := proto.Item{
+			Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-1#0", Text: "Group phrase.",
+			Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser},
+		}
+		afterUntil := fallbackItem(2, created.Add(10*time.Minute), "Later note.")
+		call := func(_ context.Context, _, _ string, _ any, out any) error {
+			res := out.(*struct {
+				Items     []proto.Item `json:"items"`
+				MoreAfter bool         `json:"more_after"`
+			})
+			res.Items = []proto.Item{first, afterUntil}
+			return nil
+		}
+		opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+		res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, created.Add(5*time.Minute), 20, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginChannelHuman {
+			t.Fatalf("until message = %+v, want channel_human unclaimed", res.Messages)
+		}
+		if len(store.claims) != 0 {
+			t.Fatalf("until-truncated read persisted claims: %v", store.claims)
+		}
+	})
+}
