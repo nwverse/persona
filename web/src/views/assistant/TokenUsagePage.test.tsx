@@ -202,6 +202,25 @@ async function show(node: React.ReactNode) {
   await act(async () => {});
 }
 
+// The info tip panel is a lazy chunk (ui/InfoTip.tsx): under parallel CI load its cold transform can outlast
+// vi.waitFor's 1s default. Settle dynamic imports inside act each round and check only after the round finishes, so
+// an expired deadline never leaves an act running into the next test.
+const TIP_TIMEOUT_MS = 5_000;
+async function untilTip(check: () => void) {
+  const deadline = Date.now() + TIP_TIMEOUT_MS;
+  for (;;) {
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+    }
+  }
+}
+
 describe("TokenUsagePage", () => {
   it("reads a year of days and the week by the hour, and shows every section", async () => {
     await show(<TokenUsage />);
@@ -237,9 +256,12 @@ describe("TokenUsagePage", () => {
     expect(text).not.toContain("每个方格代表");
     const tip = page.querySelector<HTMLButtonElement>('[data-tu="kinds"] button[aria-label]')!;
     expect(tip.getAttribute("aria-label")).toContain("按类别");
+    // Warm the lazy InfoTipPanel chunk before the tap so the cold transform does not race the assertion.
+    await act(async () => {
+      await import("../../ui/InfoTipPanel");
+    });
     await act(async () => tip.click());
-    await vi.waitFor(async () => {
-      await act(async () => {});
+    await untilTip(() => {
       expect(document.body.textContent).toContain("与本页顶部「今日 Token」的统计一致");
     });
     expect(page.querySelector('[data-tu="hours"] button[aria-label]')).not.toBeNull();
