@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -142,6 +143,26 @@ func (c agyCLI) segmentWork(h *runtimeConn, id string) (turn, background bool) {
 // conversation, the session is at rest.
 func (c agyCLI) segmentSettled(id, status string) (string, bool) {
 	return nodeassistant.CompanionRest(status, func() bool { _, _, held := c.n.agyOpenIn(id); return held })
+}
+
+// emptySegments names the engine of a conversation prepared for its first message (segment_empty.go).
+type emptySegments struct{ n *Node }
+
+func (e emptySegments) SegmentRuntime(launcher string) bool {
+	return e.n.assistantRuntime(launcher) != nil
+}
+func (e emptySegments) SegmentAgent(ctx context.Context, launcher string) (string, error) {
+	return e.n.assistantAgent(ctx, launcher)
+}
+
+// reopenableSegment is id's record when it is a conversation segment_empty.go says still exists.
+func (n *Node) reopenableSegment(ctx context.Context, id string) (record.View, bool, error) {
+	if n.state == nil {
+		return record.View{}, false, nil
+	}
+	st, _ := n.state.Get(id)
+	ok, err := nodeassistant.EmptySegmentReopens(ctx, emptySegments{n}, nodeassistant.NewEmptySegment(st, validID(id)))
+	return st, ok, err
 }
 
 func (n *Node) segmentHasInteraction(id string) bool {

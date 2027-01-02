@@ -81,6 +81,16 @@ func SessionInfoMap(
 	}
 }
 
+// EmptySegmentInfoMap is SessionInfoMap for a Persona conversation prepared at started with nothing said yet, so with no
+// transcript.
+func EmptySegmentInfoMap(
+	id, cwd, model, launcher, mode, effort string, started time.Time, stopCause proto.StopCause,
+	taskID, workspaceID, workspaceLabel string,
+) map[string]any {
+	return SessionInfoMap(id, "", cwd, model, launcher, mode, effort, transcript.Meta{StartedAt: started, LastActivity: started}, true,
+		stopCause, taskID, workspaceID, workspaceLabel)
+}
+
 // ClaudeProbe runs the local Claude version command with a bounded 10s timeout.
 // When the login shell reports claude missing (for example right after an installer
 // wrote ~/.local/bin/claude before shell rc files reloaded), it falls back to

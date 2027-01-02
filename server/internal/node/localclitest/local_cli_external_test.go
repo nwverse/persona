@@ -212,7 +212,8 @@ func startShell(t *testing.T, shell, name string, seed func(*harness) map[string
 	if seed != nil {
 		sessions = seed(h)
 	}
-	n, err := node.New("0.15.0-test")
+	// Not the Codex processes this computer happens to run: one it can't read leaves every session list incomplete.
+	n, err := node.New("0.15.0-test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
@@ -298,6 +299,21 @@ func (h *harness) call(method string, params, out any) {
 	if err := h.manager.Call(ctx, method, params, out); err != nil {
 		h.t.Fatalf("%s: %v", method, err)
 	}
+}
+
+// ask is one call about a session, and the node's refusal of it. A node lists its sessions again first; until it has done
+// so in full, as right after its start, sessions.exists says only that, and is asked again. Any other answer stands.
+func (h *harness) ask(method string, params, out any) (err error) {
+	h.t.Helper()
+	poll(h.t, func() bool {
+		h.call("sessions.list", map[string]any{}, nil)
+		ctx, cancel := context.WithTimeout(h.t.Context(), 30*time.Second)
+		defer cancel()
+		err = h.manager.Call(ctx, method, params, out)
+		var remote *rpc.Error
+		return !errors.As(err, &remote) || remote.Code != "" || remote.Message != "sessions.exists: fresh session inventory unavailable"
+	}, func() string { return "the node never listed its sessions in full" })
+	return err
 }
 
 // poll asks done every 20 ms until it holds, and fails with what after 20 s.

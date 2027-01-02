@@ -297,18 +297,12 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 	if n.state != nil {
 		st, hasState = n.state.Get(id)
 	}
-	if st.SegmentOperation() != "" && st.AwaitingFirstMessage() && validID(id) && !st.RuntimeAssistant() && n.assistantRuntime(st.Launcher()) == nil {
-		// An empty Claude start has no transcript. Its reserved ID can be opened with --session-id again.
-		agent, _ := n.assistantAgent(ctx, st.Launcher())
-		switch agent {
-		case "claude":
-			return nil
-		case "codex":
-			return nodeassistant.W122SegmentMissingGeneration(ctx)
-		}
+	known, unsure := nodeassistant.EmptySegmentResumable(ctx, emptySegments{n}, nodeassistant.NewEmptySegment(st, validID(id)))
+	if known {
+		return unsure
 	}
 	if n.runtimes == nil {
-		return fmt.Errorf("conversation %s is gone", id)
+		return cmp.Or(unsure, fmt.Errorf("conversation %s is gone", id))
 	}
 	rl := launcherOr(st.Launcher(), launcher)
 	rt := n.assistantRuntime(rl)
@@ -361,7 +355,7 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 			return n.runtimeAway(ctx, cmp.Or(rl, rtID))
 		}
 	}
-	return fmt.Errorf("conversation %s is gone", id)
+	return cmp.Or(unsure, fmt.Errorf("conversation %s is gone", id))
 }
 
 // assistantInputOrigin resolves an existing conversation's origin for both content checks and sends.

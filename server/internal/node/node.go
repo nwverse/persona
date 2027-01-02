@@ -3347,6 +3347,13 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 			}
 			return nodekit.CodexUnavailableSessionInfo(id, src.Thread(), model, effort, n.effectiveStopCause(id)), nil
 		}
+		if st, ok, unsure := n.reopenableSegment(ctx, id); unsure != nil {
+			return nil, unsure
+		} else if ok {
+			mode, effort := n.modesOf(id)
+			return nodekit.EmptySegmentInfoMap(id, st.Cwd(), st.Model(), st.Launcher(), mode, effort, st.StartedAt(),
+				n.effectiveStopCause(id), st.TaskID(), st.WorkspaceID(), st.WorkspaceLabel()), nil
+		}
 		var nt noTranscript
 		if errors.As(err, &nt) {
 			return nil, desktopDeleted("", true, err)

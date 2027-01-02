@@ -33,5 +33,6 @@ func (n *Node) sessionsExists(ctx context.Context, p devicewire.SessionsExistsPa
 	if err := ctx.Err(); err != nil {
 		return none, err
 	}
-	return devicewire.SessionsExistsReply{Exists: false}, nil
+	_, reopenable, unsure := n.reopenableSegment(ctx, string(p.SessionID))
+	return devicewire.SessionsExistsReply{Exists: reopenable}, unsure
 }
