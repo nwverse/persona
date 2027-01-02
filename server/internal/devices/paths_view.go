@@ -94,6 +94,7 @@ func (d *Devices) measureNodes(ctx context.Context) {
 		m.logCall("ping", err, time.Since(start), 1)
 		if err == nil {
 			m.recordPathRTT(probe, max(1, int(time.Since(start).Milliseconds())))
+			m.stall.answered(probe.peer) // the node answers again: reads on this connection go out at once (stall.go)
 		}
 		if ctx.Err() == nil {
 			m.pingAnswered(probe.peer, err)

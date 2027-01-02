@@ -99,6 +99,7 @@ type Machine struct {
 	spooled     spoolSeen        // spool_ids of what a resident node replayed (spooldedupe.go)
 	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	capManifest capManifestState // cached read-only capability manifest (capability_manifest.go)
+	stall       callStall        // reads refused at once while the connection answers nothing (stall.go)
 
 	mu   sync.Mutex
 	peer *rpc.Peer
@@ -1044,7 +1045,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 			m.d.handedTrace(m.cfg.ID, wireTP)
 		}
 	}
-	err := p.Call(ctx, method, params, out)
+	err := m.callStalled(p, method, func() error { return p.Call(ctx, method, params, out) })
 	if err != nil && errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, context.Canceled) && (p.Lost() || m.expectedReload()) {
 		return reconnectingNotSent(err)
 	}

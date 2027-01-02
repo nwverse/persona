@@ -4536,3 +4536,18 @@ resumed, the assistant started during the dump and crash-looped: `InstallHealthA
 on every start, which needs `ACCESS EXCLUSIVE` even with nothing to drop. Use `CREATE OR REPLACE TRIGGER`, and look up a
 name before dropping it. `TestManagerStartsWhileADumpHoldsItsTables` runs the startup with every table held. The reverse also
 bites: a queued exclusive lock blocks the dump behind it, so bound the dump's lock wait.
+
+## A hint sent from a request handler must not wait on the bus (#53209)
+
+An assistant conversation's `after_seq` items read took 11-15s while the node's `session.items` span took 2ms. After
+the node answered, the handler told the assistant manager about the page's cards with a bus notify on
+`context.Background()`. `rpc.Peer.NotifyContext` bounds only queue admission by its context and then waits for the
+physical write, so a backed-up bus held the read for as long as the backlog lasted. When a child span is short and
+its parent is long, look at what the handler does after the call. An event the receiver may drop goes through
+`sessioncache.Hints`: a bounded per-destination queue with a deadline on each send, dropped when full.
+
+On the manager, a half-open ssh link left every periodic read (`usage.windows`, `agentbot.roster`, `launchers.list`,
+`session.echo_status`, the apps' `session.items`) waiting out its full timeout until two pings had been missed, again
+after every reconnect. `devices/stall.go` refuses reads on a connection after two written reads in a row time out with
+nothing received. A pong, an answered call or a new connection ends the refusal. Never gate calls that change something
+on such a guess.

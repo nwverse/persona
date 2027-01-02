@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -15,12 +16,16 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func navItemsRequest(t *testing.T, m *Machine, query string) *httptest.ResponseRecorder {
+// readItems reads s1's items with query through h (a bare Hub when nil), then waits for the hints the read sent.
+func readItems(t *testing.T, h *Hub, m *Machine, query string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest("GET", "/api/v1/sessions/m/s1/items?"+query, nil)
+	req, w := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?"+query, nil), httptest.NewRecorder()
 	req.SetPathValue("sid", "s1")
-	w := httptest.NewRecorder()
-	(&Hub{}).sessionItems(w, req, m)
+	h = cmp.Or(h, &Hub{})
+	h.sessionItems(w, req, m)
+	if err := h.sessionCache.Hints().Wait(t.Context()); err != nil {
+		t.Fatalf("hints not sent: %v", err)
+	}
 	return w
 }
 
@@ -32,7 +37,7 @@ func TestSessionNavigationCompactIgnoresLegacyExcerpts(t *testing.T) {
 		}
 		return json.RawMessage(`{"total":2,"inputs":[{"id":"input#0","seq":7,"preview":"Question","answer":"Reply"},{"id":"photo#0","seq":91,"attachments":3}],"history":"h"}`)
 	})
-	w := navItemsRequest(t, m, "user_inputs=1&meta_only=1&before_seq=5")
+	w := readItems(t, nil, m, "user_inputs=1&meta_only=1&before_seq=5")
 	want := `{"total":2,"inputs":[{"id":"input#0","seq":7},{"id":"photo#0","seq":91}],"history":"h"}`
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("got %d %s, want %s", w.Code, w.Body, want)
@@ -48,7 +53,7 @@ func TestSessionNavigationHighlightsForwardsFlagAndPreservesMarks(t *testing.T) 
 		}
 		return json.RawMessage(`{"total":2,"inputs":[{"id":"input#0","seq":7,"preview":"Q","marks":["needs_you","delivered"],"changed_files":3},{"id":"sup#0","seq":12,"preview":"Sup","marks":["error"],"origin":"supervision"}],"history":"h"}`)
 	})
-	w := navItemsRequest(t, m, "user_inputs=1&meta_only=1&highlights=1")
+	w := readItems(t, nil, m, "user_inputs=1&meta_only=1&highlights=1")
 	want := `{"total":2,"inputs":[{"id":"input#0","seq":7,"marks":["needs_you","delivered"],"changed_files":3},{"id":"sup#0","seq":12,"marks":["error"],"origin":"supervision"}],"history":"h"}`
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("got %d %s, want %s", w.Code, w.Body, want)
@@ -67,7 +72,7 @@ func TestSessionNavigationHighlightsPreviewForwardsFlag(t *testing.T) {
 		}
 		return proto.InputPreviews{History: "h", Inputs: []proto.UserInputPosition{{ID: "sup#0", Seq: 12, Preview: "Release review", Answer: "Accepted"}}}, nil
 	})
-	w := navItemsRequest(t, m, "preview=12:sup%230&history=h&highlights=1")
+	w := readItems(t, nil, m, "preview=12:sup%230&history=h&highlights=1")
 	want := `{"inputs":[{"id":"sup#0","seq":12,"preview":"Release review","answer":"Accepted"}],"history":"h"}`
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("got %d %s, want %s", w.Code, w.Body, want)
@@ -97,12 +102,12 @@ func TestSessionNavigationPreviewsAndTargetWindowWire(t *testing.T) {
 			return nil, nil
 		}
 	})
-	w := navItemsRequest(t, m, "preview="+url.QueryEscape("40:"+id)+"&preview=50:unknown%230&preview=73:gone%230&history=h")
+	w := readItems(t, nil, m, "preview="+url.QueryEscape("40:"+id)+"&preview=50:unknown%230&preview=73:gone%230&history=h")
 	want := `{"inputs":[{"id":"segment:second:question#0","seq":40,"ts":"2026-03-03T14:02:00Z","preview":"Question","answer":"Reply","attachments":2},{"id":"unknown#0","seq":50,"preview":"Next"}],"history":"h"}`
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("got %d %s, want %s", w.Code, w.Body, want)
 	}
-	w = navItemsRequest(t, m, "around_seq=40&radius=2&history=h")
+	w = readItems(t, nil, m, "around_seq=40&radius=2&history=h")
 	var out proto.ItemsWindow
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.History != "h" || out.FromSeq != 37 ||
 		out.ToSeq != 42 || !out.HasMore || !out.MoreAfter || len(out.Items) != 1 || out.Items[0].Seq != 40 ||
@@ -129,7 +134,7 @@ func TestSessionNavigationRejectsMalformedOrUnboundedQueries(t *testing.T) {
 	} {
 		t.Run(query, func(t *testing.T) {
 			// A bad query is rejected before it can reach a node or fall through to a body read.
-			w := navItemsRequest(t, nil, query)
+			w := readItems(t, nil, nil, query)
 			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "bad_request") {
 				t.Fatalf("invalid query yielded %d %s", w.Code, w.Body)
 			}
@@ -162,7 +167,7 @@ func TestSessionNavigationHandlesOldNodesAndStalePositions(t *testing.T) {
 				}
 				return c.reply, c.err
 			})
-			w := navItemsRequest(t, m, c.query)
+			w := readItems(t, nil, m, c.query)
 			var body struct {
 				Code string `json:"code"`
 			}
@@ -182,7 +187,7 @@ func TestSessionNavigationWindowClampsSequenceLimit(t *testing.T) {
 		}
 		return proto.ItemsWindow{Items: []proto.Item{}, FromSeq: p.FromSeq - 1, ToSeq: p.ThroughSeq, HasMore: true}, nil
 	})
-	w := navItemsRequest(t, m, "around_seq="+strconv.Itoa(proto.MaxNavigationSeq))
+	w := readItems(t, nil, m, "around_seq="+strconv.Itoa(proto.MaxNavigationSeq))
 	if w.Code != http.StatusOK {
 		t.Fatalf("near-limit window %d %s", w.Code, w.Body)
 	}

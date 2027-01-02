@@ -657,18 +657,12 @@ func wireItemEvents(t *testing.T, add wireAdder, now time.Time, items []proto.It
 	m := wireNode(t, func(json.RawMessage) any {
 		return map[string]any{"items": items, "has_more": false, "more_after": true, "history": "history_example", "from_seq": 0, "to_seq": 8}
 	})
-	req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?after_seq=0&lazy_images=1", nil)
-	req.SetPathValue("sid", "s1")
-	w := httptest.NewRecorder()
-	(&Hub{}).sessionItems(w, req, m)
+	w := readItems(t, nil, m, "after_seq=0&lazy_images=1")
 	add("items", "items_http_after", "HTTP 增量页保留连续性、后续页标记和图片占位。", "items_after", wireBody(t, w, 200), map[string]any{"/from_seq": 0, "/to_seq": 8, "/more_after": true, "/items/1/image/lazy": true}, "server/internal/hub/http.go: Hub.sessionItems", "apple/Shared/APIClient.swift: APIClient.ItemsResponse, APIClient.NewerResponse")
 	rangeNode := wireNode(t, func(json.RawMessage) any {
 		return map[string]any{"items": items[:1], "more": true}
 	})
-	req = httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?from_seq=1&through_seq=8", nil)
-	req.SetPathValue("sid", "s1")
-	w = httptest.NewRecorder()
-	(&Hub{}).sessionItems(w, req, rangeNode)
+	w = readItems(t, nil, rangeNode, "from_seq=1&through_seq=8")
 	add("items", "items_fold_range", "展开折叠的分页使用 more 表示范围尚未读完。", "items_range", wireBody(t, w, 200),
 		map[string]any{"/items/0/id": "entry_text#0", "/more": true},
 		"server/internal/hub/http.go: Hub.sessionItems", "apple/Shared/APIClient.swift: APIClient.foldedWork.Range")

@@ -60,13 +60,10 @@ func TestItemsKeepHTMLCharactersOnTheWire(t *testing.T) {
 		return map[string]any{"items": items, "has_more": false}
 	})
 
-	req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items", nil)
-	req.SetPathValue("sid", "s1")
-	w := httptest.NewRecorder()
-	h.sessionItems(w, req, m)
+	w := readItems(t, h, m, "")
 	checkToolInput(t, "page", firstToolInput(t, "page", w.Body.Bytes()), want)
 
-	req = httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items/i1", nil)
+	req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items/i1", nil)
 	req.SetPathValue("sid", "s1")
 	req.SetPathValue("iid", "i1")
 	w = httptest.NewRecorder()

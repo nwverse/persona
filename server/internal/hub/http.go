@@ -599,9 +599,9 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 		}
 	}
 	if len(cards) > 0 {
-		h.asstOf(h.sessionOwner(machine, sid)).notify(assistantwire.EventInlineViewPage, assistantwire.SessionItems{
+		h.sessionCache.Hints().Send(h.asstOf(h.sessionOwner(machine, sid)).to(context.Background()), assistantwire.EventInlineViewPage, assistantwire.SessionItems{
 			MachineID: machine, SessionID: sid, Items: cards, History: history, SettledCount: settledCount, HasNewer: hasNewer,
-		})
+		}, h.notifyBusContext, h.logf) // never waits on the bus: a backed-up one held items reads for 11-15s (#53209)
 	}
 }
 
@@ -637,8 +637,8 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 	it := full.Item
 	if !strict && !principalOf(r.Context()).facts().ReadOnly() {
 		// A client opened an item whole. Let the channels following its view see it too (fleet_follow.go).
-		h.asstOf(h.sessionOwner(m.cfg.ID, r.PathValue("sid"))).notify(assistantwire.EventSessionItems, assistantwire.SessionItems{MachineID: m.cfg.ID, SessionID: r.PathValue("sid"),
-			Items: []proto.Item{it}})
+		h.sessionCache.Hints().Send(h.asstOf(h.sessionOwner(m.cfg.ID, r.PathValue("sid"))).to(context.Background()), assistantwire.EventSessionItems,
+			assistantwire.SessionItems{MachineID: m.cfg.ID, SessionID: r.PathValue("sid"), Items: []proto.Item{it}}, h.notifyBusContext, h.logf)
 	}
 	if it.RuntimePlaceholder && transcript.ReplyPlaceholder(it.Text) {
 		if row, listed := m.session(r.PathValue("sid")); listed && m.isAssistant(row) {
