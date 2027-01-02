@@ -32,6 +32,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -47,7 +48,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLE = "sdk/examples/quicknotes"
 ID = FLAG = "quicknotes"
 ROUTE = "/api/v1/quicknotes/notes"
+ROUTE_READY_TIMEOUT = 90
+HUB_LOG_DIAGNOSTIC_CHARS = 12000
 TITLES = {"en": "Quick notes", "zh-Hans": "速记", "ja": "クイックメモ"}  # i18n-ignore: the sample's l10n files
+_ACCESS_LINE_RE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(\S+)\s+->\s+(\d{3})\b")
 
 _spec = importlib.util.spec_from_file_location("core_only_smoke", ROOT / "scripts/ci/core-only-smoke.py")
 smoke = importlib.util.module_from_spec(_spec)
@@ -150,6 +154,109 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def format_hub_log_for_failure(text, max_chars=HUB_LOG_DIAGNOSTIC_CHARS):
+    """Collapse consecutive repetitive HTTP access lines so pre-poll startup and install logs are never buried."""
+    lines = text.splitlines()
+    collapsed = []
+    i = 0
+    while i < len(lines):
+        m = _ACCESS_LINE_RE.search(lines[i])
+        if not m:
+            collapsed.append(lines[i])
+            i += 1
+            continue
+        key = m.groups()
+        j = i + 1
+        while j < len(lines):
+            m2 = _ACCESS_LINE_RE.search(lines[j])
+            if not m2 or m2.groups() != key:
+                break
+            j += 1
+        run_len = j - i
+        if run_len >= 3:
+            collapsed.append(lines[i])
+            collapsed.append(f"... ({run_len - 2} repeated {key[0]} {key[1]} -> {key[2]} lines omitted) ...")
+            collapsed.append(lines[j - 1])
+        else:
+            collapsed.extend(lines[i:j])
+        i = j
+    out = "\n".join(collapsed)
+    if text.endswith("\n") and out:
+        out += "\n"
+    if len(out) <= max_chars:
+        return out
+    omitted = len(out) - max_chars
+    head = max_chars // 2
+    tail = max_chars - head
+    return f"{out[:head]}\n... ({omitted} chars omitted) ...\n{out[-tail:] if tail else ''}"
+
+
+def wait_route(hub, base, token, what, timeout=ROUTE_READY_TIMEOUT):
+    """Wait for the sample's HTTP route to answer 200, failing fast if the hub exits and reporting the last status."""
+    last = {"status": None, "body": ""}
+
+    def probe():
+        if hub is not None:
+            rc = hub.poll()
+            check(rc is None, f"the hub exited ({rc}) while waiting for {what}")
+        status, body = call(base, token, "GET", ROUTE)
+        last["status"], last["body"] = status, body
+        return status == 200
+
+    try:
+        smoke.wait_for(what, timeout, probe)
+    except TimedOut as exc:
+        if last["status"] is not None:
+            body_preview = str(last["body"]).replace("\n", " ")[:200]
+            raise TimedOut(f"{exc} (last status={last['status']}, body={body_preview})") from exc
+        raise
+
+
+def _summarize_extension_show(raw):
+    try:
+        detail = json.loads(raw)
+    except ValueError:
+        return raw[-800:]
+    if not isinstance(detail, dict):
+        return raw[-800:]
+    summary = {k: detail[k] for k in ("id", "version", "enabled", "status", "error", "needs_setup", "warnings", "sandbox") if k in detail}
+    return json.dumps(summary, ensure_ascii=False)
+
+
+def collect_failure_diagnostics(bindir, env, cwd, base, token, log, last_write=""):
+    """Gather non-destructive hub/extension diagnostics on failure or timeout before the sandbox hub is torn down."""
+    sections = ["--- core-sample failure diagnostics ---"]
+    if last_write:
+        sections.append(f"last extension write:\n{last_write[-1000:]}")
+    if base:
+        try:
+            status, body = smoke.http(base + "/api/v1/health", timeout=5)
+            try:
+                parsed = json.loads(body)
+                sections.append(f"health: status={status} features={parsed.get('features')}")
+            except ValueError:
+                sections.append(f"health: status={status} body={body[:300]}")
+        except Exception as exc:
+            sections.append(f"health: <unavailable: {exc}>")
+    if bindir is not None and env is not None and cwd is not None:
+        for label, args, transform in (
+            ("extension list", ("extension", "list"), lambda s: s[-1000:]),
+            (f"extension show {ID}", ("extension", "show", ID), _summarize_extension_show),
+        ):
+            try:
+                code, out = run_personad(bindir, env, cwd, *args, timeout=10)
+                rendered = transform(out) if out else "<empty>"
+                sections.append(f"{label} (exit {code}):\n{rendered}")
+            except Exception as exc:
+                sections.append(f"{label}: <unavailable: {exc}>")
+    if log is not None and log.exists():
+        try:
+            sections.append("hub log:\n" + format_hub_log_for_failure(log.read_text()))
+        except Exception as exc:
+            sections.append(f"hub log: <unavailable: {exc}>")
+    return "\n".join(sections) + "\n"
+
+
 def packed_package(sample_dir):
     """The tarball `personad extension pack` writes for the sample: ``dist/<manifest id>-<manifest version>.tar.gz``.
 
@@ -177,6 +284,7 @@ def main():
     bindir, home, log = work / "bin", work / "home", work / "hub.log"
     container = "persona-core-sample-" + secrets.token_hex(4)
     hub, seen, started = None, {}, time.monotonic()
+    base, token, env, last_write = None, None, None, ""
     try:
         # Build only the 3 hub/CLI programs this gate runs (skip persona-node), start Postgres, and run the
         # sample's own unit tests concurrently on a temp copy so the checkout gets no build output.
@@ -252,8 +360,8 @@ def main():
         seen["refused"] = {"expect_home": wrong_home, "exit": code, "list": same}
         print(f"refused: install with --expect-home {wrong_home} exited {code} with the mismatch printed; "
               f"extension list unchanged ({same or 'no extensions listed'}), no flag, no entry", flush=True)
-        write(bindir, env, sample, resolved, "extension", "install", str(package), "--yes")
-        smoke.wait_for("the sample's route", 60, lambda: call(base, token, "GET", ROUTE)[0] == 200)
+        last_write = write(bindir, env, sample, resolved, "extension", "install", str(package), "--yes")
+        wait_route(hub, base, token, "the sample's route")
         check(FLAG in features(base), "installed: the hub does not announce the flag")
         titles = {}
         for lang, title in TITLES.items():
@@ -275,7 +383,7 @@ def main():
 
         # off: entry points and new activity go; what is stored stays.
         confirm_target(bindir, env, work, resolved)
-        write(bindir, env, work, resolved, "extension", "disable", ID)
+        last_write = write(bindir, env, work, resolved, "extension", "disable", ID)
         smoke.wait_for("the flag to go", 30, lambda: FLAG not in features(base))
         check(not entries(base, token), "off: the navigation entry is still listed")
         read, _ = call(base, token, "GET", ROUTE)
@@ -290,8 +398,8 @@ def main():
 
         # on again: the same data, nothing rewritten.
         confirm_target(bindir, env, work, resolved)
-        write(bindir, env, work, resolved, "extension", "enable", ID)
-        smoke.wait_for("the sample's route again", 60, lambda: call(base, token, "GET", ROUTE)[0] == 200)
+        last_write = write(bindir, env, work, resolved, "extension", "enable", ID)
+        wait_route(hub, base, token, "the sample's route again")
         status, body = call(base, token, "GET", ROUTE)
         check(body == {"notes": [note]}, f"on again: the route lists {body}, want the note stored before")
         check(FLAG in features(base) and len(entries(base, token)) == 1, "on again: the flag or the entry is missing")
@@ -300,7 +408,7 @@ def main():
         print("on again: flag and entry back, the stored note read back, file unchanged", flush=True)
 
         confirm_target(bindir, env, work, resolved)
-        write(bindir, env, work, resolved, "extension", "uninstall", ID)
+        last_write = write(bindir, env, work, resolved, "extension", "uninstall", ID)
         smoke.wait_for("the flag to go after uninstall", 30, lambda: FLAG not in features(base))
         check(not entries(base, token), "uninstalled: the navigation entry is still listed")
         status, _ = call(base, token, "GET", ROUTE)
@@ -311,11 +419,11 @@ def main():
         print("uninstalled: flag and entry gone, route 404, Core answers, stored note unchanged", flush=True)
 
         confirm_target(bindir, env, sample, resolved)
-        write(bindir, env, sample, resolved, "extension", "install", str(package), "--yes")
-        smoke.wait_for("the reinstalled sample's route", 60, lambda: call(base, token, "GET", ROUTE)[0] == 200)
+        last_write = write(bindir, env, sample, resolved, "extension", "install", str(package), "--yes")
+        wait_route(hub, base, token, "the reinstalled sample's route")
         check(call(base, token, "GET", ROUTE)[1] == {"notes": [note]}, "reinstall lost the stored note")
         confirm_target(bindir, env, work, resolved)
-        write(bindir, env, work, resolved, "extension", "uninstall", ID, "--purge")
+        last_write = write(bindir, env, work, resolved, "extension", "uninstall", ID, "--purge")
         smoke.wait_for("the flag to go after purge", 30, lambda: FLAG not in features(base))
         check(not stored.parent.exists(), f"purged: the data directory remains at {stored.parent}")
         seen["purged"] = {"flag": False, "data_dir_exists": False}
@@ -331,8 +439,8 @@ def main():
         return 0
     except (Failed, TimedOut) as e:
         verdict = "TIMEOUT" if isinstance(e, TimedOut) else "FAIL"
-        if log.exists():
-            sys.stderr.write(log.read_text()[-6000:])
+        sys.stderr.write(collect_failure_diagnostics(bindir, env, work, base, token, log, last_write=last_write))
+        sys.stderr.flush()
         print(f"{verdict} core-only sample: {e}")
         return 1
     finally:

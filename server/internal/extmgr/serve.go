@@ -593,10 +593,7 @@ func (h *Manager) BusUp() {
 	case <-time.After(time.Minute):
 		return
 	}
-	h.reportMu.Lock()
-	h.reportSent = nil
-	h.reportMu.Unlock()
-	h.sendReport()
+	h.publishReport(true)
 }
 
 // Request takes the hub's extensions.* calls (handled false: not one).
@@ -923,32 +920,19 @@ func (h *Manager) AppCall(ctx context.Context, p assistantwire.AppCall) (result 
 // ---- the report ----
 
 // sendReport tells the hub what it shows of the extensions, when it changed since it was told last.
-func (h *Manager) sendReport() {
+func (h *Manager) sendReport() { h.publishReport(false) }
+
+func (h *Manager) publishReport(force bool) {
 	select {
 	case <-h.started:
 	default:
 		return
 	}
-	r := h.report()
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return
+	var notify func(json.RawMessage) error
+	if h.opts.Hub != nil {
+		notify = func(raw json.RawMessage) error { return h.opts.Hub.Notify(extwire.EventReport, raw) }
 	}
-	h.reportMu.Lock()
-	same := string(raw) == string(h.reportSent)
-	if !same {
-		h.reportSent = raw
-		h.reportBotIdentities = r.BotIdentities
-	}
-	h.reportMu.Unlock()
-	if same || h.opts.Hub == nil {
-		return
-	}
-	if err := h.opts.Hub.Notify(extwire.EventReport, json.RawMessage(raw)); err != nil {
-		h.reportMu.Lock()
-		h.reportSent = nil // told again when the hub is back (BusUp)
-		h.reportMu.Unlock()
-	}
+	h.reports.Send(force, h.report, notify)
 }
 
 // report is what the hub shows of the extensions now.

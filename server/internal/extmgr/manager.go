@@ -49,6 +49,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
+	"github.com/nwverse/persona/server/internal/extmgr/reportpub"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
@@ -425,10 +426,8 @@ type Manager struct {
 	// disabled by default until explicitly enabled.
 	jobRunner *jobrunner.Runner
 
-	reportMu            sync.Mutex
-	reportSent          []byte
-	reportBotIdentities []extwire.BotIdentity
-	lookRefs            extension.LookRefCache
+	reports  reportpub.Publisher
+	lookRefs extension.LookRefCache
 	// reservedLogged are the "<extension> <feature>" pairs whose reserved module feature was dropped and logged once
 	// (extension_api.go).
 	reservedLogged sync.Map
