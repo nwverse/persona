@@ -323,18 +323,25 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	if got, ok := s.workEntry(key); !ok || got.Work.Phase != "" || got.Work.On != "" {
 		t.Fatalf("PR merge left stale runtime wait: ok=%v %+v", ok, got)
 	}
-	// Read paths (loadedWorkReport, triageStatus, loadWork) converge zombies while preserving background/limit waits.
+	// Read paths (loadedWorkReport, the view, loadWork) converge zombies while preserving background/limit waits.
 	bg := db.SessionWork{MachineID: a.MachineID, SessionID: "bg", TurnAt: now, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, By: "rule", Line: "1 background task running", TurnAt: now}}
 	lim := db.SessionWork{MachineID: a.MachineID, SessionID: "lim", TurnAt: now, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, By: "rule", ResetsAt: now.Add(time.Hour), Line: "resets later", TurnAt: now}}
 	s.putWork(ctx, zombie)
 	s.putWork(ctx, bg)
 	s.putWork(ctx, lim)
-	if rep := s.loadedWorkReport(ctx); len(rep.Sessions) != 2 {
+	rep := s.loadedWorkReport(ctx)
+	if len(rep.Sessions) != 2 {
 		t.Fatalf("loadedWorkReport sessions = %+v, want only bg and lim", rep.Sessions)
 	}
-	c.Work = &zombie.Work
-	if st := triageStatus(todoNow(s, task.ID), func(_, _ string) (proto.Session, bool) { return c, true }, now.Add(2*time.Minute)); st == "waiting" {
-		t.Fatalf("triageStatus treated zombie runtime wait as waiting")
+	for i := range rep.Sessions { // the view reads a run's work as the report carries it
+		if rep.Sessions[i].SessionID == a.SessionID {
+			c.Work = &rep.Sessions[i].Work
+		}
+	}
+	unparked := todoNow(s, task.ID)
+	unparked.Supervision, unparked.PRURL, unparked.PRStatus = nil, "", nil // only the run could still wait
+	if v := todoViewForTest(listedTodo{Todo: unparked}, func(_, _ string) (proto.Session, bool) { return c, true }, now.Add(2*time.Minute)); v.Section == assistantwire.TodoListSectionWaiting || v.Section == assistantwire.TodoListSectionWorking {
+		t.Fatalf("the view treated a zombie runtime wait as waiting: %+v", v)
 	}
 	restarted := newServiceOn(t, f, &workMemStore{rows: map[[2]string]db.SessionWork{key: zombie, {a.MachineID, "bg"}: bg, {a.MachineID, "lim"}: lim}})
 	putTodo(restarted, todoNow(s, task.ID))

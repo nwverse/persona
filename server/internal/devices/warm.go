@@ -15,9 +15,22 @@ import (
 // own (its settings); the hub keeps what it saw reported in its own (hub/devices_warm.go saveDevicesWarm).
 
 // reconnectGrace: a running hub shows a machine whose node just disconnected as it was this long, while it reconnects
-// (a resident node restarting on a new binary takes about 2 s). Each machine copies it (Machine.reconnectGrace), so a
-// test shortens it on its own machine instead of swapping a package var under another test's goroutines.
-const reconnectGrace = 5 * time.Second
+// (a resident node restarting on a new binary takes about 2 s). Remote connector machines (kindService) traverse
+// higher-RTT networks where resident hot restarts under load or GC/TCP reconnect jitter can take 5-7 s, so they use
+// serviceReconnectGrace to avoid spurious offline flaps. Each machine copies its default from defaultReconnectGrace
+// (Machine.reconnectGrace), so a test shortens it on its own machine instead of swapping a package var under another
+// test's goroutines.
+const (
+	reconnectGrace        = 5 * time.Second
+	serviceReconnectGrace = 12 * time.Second
+)
+
+func defaultReconnectGrace(kind string) time.Duration {
+	if kind == kindService {
+		return serviceReconnectGrace
+	}
+	return reconnectGrace
+}
 
 const (
 	warmKey   = "hub.warm_machines"

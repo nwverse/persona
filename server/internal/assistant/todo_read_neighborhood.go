@@ -1,16 +1,16 @@
 package assistant
 
 import (
-	"slices"
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 )
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
-	if !slices.ContainsFunc(rows, func(r listedTodo) bool { return r.StartError != "" && !r.Cancelled() }) {
+	if !todolist.Any(rows, func(r *listedTodo) bool { return r.StartError != "" && !r.Cancelled() }) {
 		return nil
 	}
 	candidates := make([]todobook.Todo, len(rows))

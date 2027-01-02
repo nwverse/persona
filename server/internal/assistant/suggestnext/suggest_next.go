@@ -82,6 +82,9 @@ func claudeInTerminal(sess *proto.Session) bool {
 // Drop forgets the session's suggestion and cancels a call still on its way: a turn started or a message went
 // in. It reports whether there was one to drop.
 func (c *Component) Drop(machine, sid string) bool {
+	if c == nil {
+		return false
+	}
 	b := &c.nextSug
 	k := [2]string{machine, sid}
 	b.mu.Lock()
@@ -110,19 +113,25 @@ func nonHumanSession(sess *proto.Session) bool {
 }
 
 func (c *Component) fallbackModelEligible(ctx context.Context, machine string, sess proto.Session) bool {
-	return standaloneSuggestion(&sess) && sess.PendingInteractions == 0 && !sess.Starting && !c.host.TurnFailed(sess) &&
+	if c == nil {
+		return false
+	}
+	return standaloneSuggestion(&sess) && sess.PendingInteractions == 0 && !sess.Starting && !c.turnFailed(sess) &&
 		!claudeInTerminal(&sess) && sess.Suggestion == "" && !nonHumanSession(&sess) &&
-		c.host.SessionWatched(machine, sess.SessionID) && c.host.NextSuggestionsOn(ctx)
+		c.sessionWatched(machine, sess.SessionID) && c.nextSuggestionsOn(ctx)
 }
 
 // TurnEnded is told of every turn that ended (working to done or idle, the root's fleet_sessions.go): it starts
 // the turn's one suggestion when the rules say so, and reports whether it did.
 func (c *Component) TurnEnded(machine string, sess proto.Session) bool {
+	if c == nil {
+		return false
+	}
 	ctx := context.Background()
 	if !standaloneSuggestion(&sess) || sess.PendingInteractions > 0 || sess.Starting {
 		return false
 	}
-	if c.host.TurnFailed(sess) {
+	if c.turnFailed(sess) {
 		return false
 	}
 	// An explicit proposal belongs to this turn even if its owner opens the app later.
@@ -131,7 +140,7 @@ func (c *Component) TurnEnded(machine string, sess proto.Session) bool {
 	// When the node reports NativeSuggestionPending, check for an explicit reportedNextStep immediately but
 	// defer the Hub fallback model until the node either produces a native suggestion or clears pending.
 	modelEligible := !claudeInTerminal(&sess) && sess.Suggestion == "" && !nonHumanSession(&sess) &&
-		c.host.SessionWatched(machine, sess.SessionID) && c.host.NextSuggestionsOn(ctx)
+		c.sessionWatched(machine, sess.SessionID) && c.nextSuggestionsOn(ctx)
 	awaitingNative := modelEligible && sess.NativeSuggestionPending()
 	model := modelEligible && !awaitingNative
 	cctx, cancel := context.WithTimeout(ctx, suggestCallTimeout)
@@ -187,7 +196,7 @@ func (c *Component) runTurnSuggestion(cctx context.Context, cancel context.Cance
 		st.Reply, st.cancel, st.modelCancel, st.awaitingNative, st.fallbackQueued = reply, nil, nil, false, false
 		done := b.done
 		b.mu.Unlock()
-		c.host.PublishSessions(machine)
+		c.publishSessions(machine)
 		if done != nil {
 			done(machine, sid, reply.text)
 		}
@@ -248,7 +257,7 @@ func (c *Component) runTurnSuggestion(cctx context.Context, cancel context.Cance
 	done := b.done
 	b.mu.Unlock()
 	if reply.text != "" {
-		c.host.PublishSessions(machine)
+		c.publishSessions(machine)
 	}
 	if done != nil {
 		done(machine, sid, reply.text)
@@ -261,6 +270,9 @@ func (c *Component) runTurnSuggestion(cctx context.Context, cancel context.Cance
 //   - If a turn was waiting on a node-side native prediction (awaitingNative) and the node cleared
 //     NativeSuggestionPending without producing a suggestion, launch the Hub `suggest.next` fallback once.
 func (c *Component) ObserveSession(machine string, sess proto.Session) {
+	if c == nil {
+		return
+	}
 	if sess.Status != proto.StatusDone && sess.Status != proto.StatusIdle {
 		return
 	}
@@ -337,7 +349,7 @@ func (c *Component) ObserveSession(machine string, sess proto.Session) {
 		done := b.done
 		b.mu.Unlock()
 		if reply.text != "" {
-			c.host.PublishSessions(machine)
+			c.publishSessions(machine)
 		}
 		if done != nil {
 			done(machine, sess.SessionID, reply.text)
@@ -347,6 +359,9 @@ func (c *Component) ObserveSession(machine string, sess proto.Session) {
 
 // Suggestions snapshots the machine's current suggestions by session.
 func (c *Component) Suggestions(machine string) map[string]Reply {
+	if c == nil {
+		return nil
+	}
 	b := &c.nextSug
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -379,8 +394,8 @@ func (c *Component) readSuggestionItems(ctx context.Context, machine, sid string
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
-	if err := c.host.Call(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": count, "lazy_images": true}, &res); err != nil {
-		c.host.Logf("suggest %s: %v", textfmt.Short(sid), err)
+	if err := c.hostCall(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": count, "lazy_images": true}, &res); err != nil {
+		c.hostLogf("suggest %s: %v", textfmt.Short(sid), err)
 		return nil, false
 	}
 	return res.Items, true
@@ -402,7 +417,7 @@ func (c *Component) readExplicitNext(ctx context.Context, machine, sid string, m
 
 // makeModelSuggestion calls the Hub's small fallback model on items.
 func (c *Component) makeModelSuggestion(ctx context.Context, machine, sid string, items []proto.Item) Reply {
-	if ctx.Err() != nil {
+	if c == nil || ctx.Err() != nil {
 		return Reply{}
 	}
 	if latestTurnIsBackground(items) {
@@ -412,13 +427,17 @@ func (c *Component) makeModelSuggestion(ctx context.Context, machine, sid string
 	if len(turns) == 0 {
 		return Reply{}
 	}
-	signals := latestTurnSignals(c.host.LastTurn(items))
-	system := prompts.RenderNextMessage(prompts.NextMessage{Language: answerlang.Of(c.host.Hello(ctx).Locale)})
-	r, err := c.host.Models().PurposeModel(models.PurposeSuggestNext).Chat(ctx, ai.Request{System: system,
+	mc := c.models()
+	if mc == nil {
+		return Reply{}
+	}
+	signals := latestTurnSignals(c.lastTurn(items))
+	system := prompts.RenderNextMessage(prompts.NextMessage{Language: answerlang.Of(c.hostHello(ctx).Locale)})
+	r, err := mc.PurposeModel(models.PurposeSuggestNext).Chat(ctx, ai.Request{System: system,
 		Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderNextMessageContext(prompts.NextMessageInput{Turns: turns, Signals: signals})}}, MaxTokens: suggestMaxTokens})
 	if err != nil {
 		if ctx.Err() == nil && !ai.IsPaused(err) {
-			c.host.Logf("suggest %s: %v", textfmt.Short(sid), err)
+			c.hostLogf("suggest %s: %v", textfmt.Short(sid), err)
 		}
 		return Reply{}
 	}
@@ -431,7 +450,10 @@ func (c *Component) makeModelSuggestion(ctx context.Context, machine, sid string
 // reportedNextStep only reads the most recent assistant answer, after the last user input,
 // tool or thought. A truncated preview cannot establish where its work report ends.
 func (c *Component) reportedNextStep(ctx context.Context, machine, sid string, items []proto.Item) string {
-	last := c.host.LastTurn(items)
+	if c == nil {
+		return ""
+	}
+	last := c.lastTurn(items)
 	for i := len(last) - 1; i >= 0; i-- {
 		it := last[i]
 		if it.Kind == schedule.TurnDurationKind || it.Kind == proto.KindNotice && !it.IsError && it.Text != turnread.UserStoppedNotice && it.ModelRefusal == nil {
@@ -444,13 +466,13 @@ func (c *Component) reportedNextStep(ctx context.Context, machine, sid string, i
 			if it.ID == "" {
 				return ""
 			}
-			full, err := c.host.FullItem(ctx, machine, sid, it.ID)
+			full, err := c.fullItem(ctx, machine, sid, it.ID)
 			if err != nil || full.ID != it.ID || full.FullSize > 0 || !proposalAnswer(full) {
 				return ""
 			}
 			it = full
 		}
-		if record := c.host.DeliveryCloseout(it.Text); record != "" {
+		if record := c.deliveryCloseout(it.Text); record != "" {
 			rec, _, _ := closeout.Parse(record)
 			return rec.Next
 		}

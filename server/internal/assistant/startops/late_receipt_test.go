@@ -8,8 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -22,14 +22,14 @@ func TestLateReceiptNeedsBoundTimeoutAndPositiveProof(t *testing.T) {
 		optedIn, bind, expire, pending bool
 		result                         Outcome
 		wantProbes                     int
-		state                          db.AssistantStartOpState
+		state                          startopstore.AssistantStartOpState
 	}{
-		{"older hub", false, true, true, false, Unknown(http.StatusBadGateway, nil), 0, db.AssistantStartOpUnknown},
-		{"no target", true, false, true, false, Unknown(http.StatusBadGateway, nil), 0, db.AssistantStartOpUnknown},
-		{"before deadline", true, true, false, false, Unknown(http.StatusBadGateway, nil), 0, db.AssistantStartOpUnknown},
-		{"definite refusal", true, true, true, false, Failed(http.StatusConflict, nil), 0, db.AssistantStartOpFailed},
-		{"no evidence", true, true, true, false, Unknown(http.StatusBadGateway, nil), 1, db.AssistantStartOpUnknown},
-		{"still pending", true, true, true, true, Unknown(http.StatusBadGateway, nil), -1, db.AssistantStartOpUnknown},
+		{"older hub", false, true, true, false, Unknown(http.StatusBadGateway, nil), 0, startopstore.AssistantStartOpUnknown},
+		{"no target", true, false, true, false, Unknown(http.StatusBadGateway, nil), 0, startopstore.AssistantStartOpUnknown},
+		{"before deadline", true, true, false, false, Unknown(http.StatusBadGateway, nil), 0, startopstore.AssistantStartOpUnknown},
+		{"definite refusal", true, true, true, false, Failed(http.StatusConflict, nil), 0, startopstore.AssistantStartOpFailed},
+		{"no evidence", true, true, true, false, Unknown(http.StatusBadGateway, nil), 1, startopstore.AssistantStartOpUnknown},
+		{"still pending", true, true, true, true, Unknown(http.StatusBadGateway, nil), -1, startopstore.AssistantStartOpUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -100,7 +100,7 @@ func TestLateReceiptCanFinishRecoveredClaim(t *testing.T) {
 			return Done(http.StatusOK, []byte(`{"session":{"session_id":"original"}}`)), true
 		})
 		row, err := st.AssistantStartOp(t.Context(), id)
-		if w.Code != http.StatusOK || err != nil || row == nil || row.State != db.AssistantStartOpDone {
+		if w.Code != http.StatusOK || err != nil || row == nil || row.State != startopstore.AssistantStartOpDone {
 			t.Fatalf("after recovery = %d, %+v, %v", w.Code, row, err)
 		}
 	})

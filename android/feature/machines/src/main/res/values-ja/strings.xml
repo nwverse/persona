@@ -208,6 +208,26 @@
     <string name="machines_browser_analytics_off">ego の使用統計はオフです</string>
     <string name="machines_browser_switch_failed_on">オンにできませんでした：%1$s</string>
     <string name="machines_browser_switch_failed_off">オフにできませんでした：%1$s</string>
+    <string name="machines_browser_switch_detail_linux">ローカルの Chromium ブラウザでページを開き、タップ、フォーム入力、スクリーンショット</string>
+    <string name="machines_browser_switch_detail_unknown">このコンピューターのブラウザでページを開き、タップ、フォーム入力、スクリーンショット</string>
+    <string name="machines_browser_missing_windows">この Windows コンピューターにはまだ ego lite が入っていません</string>
+    <string name="machines_browser_missing_unknown">このコンピューターにはまだ ego lite が入っていません</string>
+    <string name="machines_browser_install_note_windows">winget が使える場合は winget で ego lite をインストールします。winget がない場合や失敗した場合は、https://lite.ego.app/ から ego lite を手動でインストールし、初回設定を終えてからもう一度確認してください。</string>
+    <string name="machines_browser_install_note_unknown">このコンピューターに ego lite をインストールします。自動でインストールできない場合は、https://lite.ego.app/ から ego lite を手動でインストールし、初回設定を終えてからもう一度確認してください。</string>
+    <string name="machines_browser_opened_windows">その Windows コンピューターで ego lite を開きました。以下の手順で初回設定を完了してください</string>
+    <string name="machines_browser_opened_unknown">そのコンピューターで ego lite を開きました。以下の手順で初回設定を完了してください</string>
+    <string name="machines_browser_step_open_windows">「ego lite を開く」をタップすると、その Windows コンピューターのデスクトップで開きます。設定はそのコンピューターで行います。そのコンピューターのロックを解除してサインインしたままにしてください</string>
+    <string name="machines_browser_step_open_unknown">「ego lite を開く」をタップすると、そのコンピューターで開きます。設定はそのコンピューターで行います</string>
+    <string name="machines_browser_step_import_generic">初回設定で Chrome（または別のブラウザ）からデータを読み込むを選ぶと、サイトのログイン状態も引き継がれます。読み込みはスキップできます</string>
+    <string name="machines_browser_not_ready_linux">ローカルの Chromium CDP ブラウザはまだ準備完了していません</string>
+    <string name="machines_browser_not_ready_unknown">ブラウザはまだ動いていません</string>
+    <string name="machines_browser_linux_guidance">Linux コンピューターでは ego lite の代わりに、Chrome DevTools Protocol（CDP）経由でローカルの Chromium ブラウザを使います。Chromium を --remote-debugging-port=&lt;port&gt; --remote-debugging-address=127.0.0.1 で起動するか、そのコンピューターで PERSONA_BROWSER_CDP_PORT または PERSONA_BROWSER_CDP_URL を設定してから「もう一度確認」をタップしてください。ログインを引き継ぐときは、そのコンピューターの Chromium ブラウザで使うサイトに直接ログインしてください。</string>
+    <string name="machines_browser_windows_unready_hint">ego lite の実行中は、その Windows コンピューターのロックを解除してサインインしたままにしてから「もう一度確認」をタップしてください。</string>
+    <string name="machines_browser_ready_linux">準備完了 · アシスタントがこの Linux コンピューターのブラウザを使えます</string>
+    <string name="machines_browser_ready_version_linux">準備完了 · アシスタントがこの Linux コンピューターのブラウザを使えます · %1$s</string>
+    <string name="machines_browser_ready_linux_cdp">ローカルの Chromium CDP ブラウザに接続済み</string>
+    <string name="machines_browser_analytics_on_windows">ego の使用統計をオフに：その Windows コンピューターの ego lite で「設定 › 同期とサービス」を開き、「Automatically sends usage statistics and crash reports to Citro Labs」をオフにしてください</string>
+    <string name="machines_browser_analytics_on_unknown">ego の使用統計をオフに：そのコンピューターの ego lite で「設定 › 同期とサービス」を開き、「Automatically sends usage statistics and crash reports to Citro Labs」をオフにしてください</string>
     <string name="machines_usage_title">サブスクリプションの利用上限</string>
     <string name="machines_usage_scale_used">使用済み</string>
     <string name="machines_usage_scale_remaining">残り</string>

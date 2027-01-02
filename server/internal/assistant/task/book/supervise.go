@@ -95,6 +95,62 @@ func (v *Supervision) Assigned() bool {
 	return v != nil && v.Supervisor != "" && v.SupervisorSource != ""
 }
 
+// DecideYourselfReviewAnchor returns the anchor timestamp of the latest review when it is a
+// needs_user review answered "decide_yourself", or zero otherwise.
+func DecideYourselfReviewAnchor(t Todo) time.Time {
+	v := t.Supervision
+	if v == nil || len(v.Reviews) == 0 {
+		return time.Time{}
+	}
+	prev := v.Reviews[len(v.Reviews)-1]
+	if prev.Verdict != ReviewNeedsUser || prev.OwnerResponse != "decide_yourself" {
+		return time.Time{}
+	}
+	return taskapp.DecideYourselfAnchor(prev.OwnerResponseAt, prev.At)
+}
+
+// SameDecideYourselfRound reports whether prev (a needs_user review answered "decide_yourself")
+// still belongs to the current round: no reopen, new review/turn/report/wait, or recorded owner
+// instruction has arrived after prev's anchor timestamp.
+func SameDecideYourselfRound(t Todo, prev TaskReview) bool {
+	v := t.Supervision
+	if v == nil {
+		return false
+	}
+	anchor := taskapp.DecideYourselfAnchor(prev.OwnerResponseAt, prev.At)
+	after := func(at time.Time) bool { return !at.IsZero() && (anchor.IsZero() || at.After(anchor)) }
+	afterPtr := func(at *time.Time) bool { return at != nil && after(*at) }
+	if afterPtr(t.ReopenedAt) || afterPtr(v.PendingSince) || afterPtr(v.ResumedAt) {
+		return false
+	}
+	if v.Waits != nil && after(v.Waits.At) {
+		return false
+	}
+	if v.Progress != nil && after(v.Progress.At) {
+		return false
+	}
+	for _, w := range v.OwnerWork {
+		if w.Instruction != nil && after(w.Instruction.At) {
+			return false
+		}
+	}
+	return true
+}
+
+// RestatedDecisionError checks a needs_user review against an earlier "You decide" response in the same round.
+func RestatedDecisionError(t Todo, verdict, whyOwner, decisionElse string, ownerWrote, newNeverDefault bool, optionCount int) error {
+	v := t.Supervision
+	if verdict != ReviewNeedsUser || v == nil || len(v.Reviews) == 0 {
+		return nil
+	}
+	prev := v.Reviews[len(v.Reviews)-1]
+	if whyOwner == "" {
+		whyOwner = "visible_to_others"
+	}
+	return taskapp.RestatedDecisionError(verdict, prev.Verdict, prev.OwnerResponse, whyOwner, decisionElse,
+		!ownerWrote && SameDecideYourselfRound(t, prev), newNeverDefault, optionCount)
+}
+
 // TaskProgress is a supervised task's agent's latest report: its kind, the step it is on of how many (0: not said),
 // what it said in a line, and when. Line and Detail are for the apps only (#3181): no prompt, supervision message,
 // briefing, card or push reads them.

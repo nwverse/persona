@@ -64,6 +64,15 @@ func (m *Machine) queueNote(event string, params json.RawMessage) {
 	}
 }
 
+// hasBulkNotes reports whether any bulk stream notes (data, EOF, close) are currently queued or being written.
+func (m *Machine) hasBulkNotes() bool {
+	n := &m.bulkNotes
+	n.mu.Lock()
+	busy := n.writing || len(n.q) > 0
+	n.mu.Unlock()
+	return busy
+}
+
 // waitBulkNotes waits up to maxWait for queued bulk stream notes (data, EOF, close) to be written to the peer.
 func (m *Machine) waitBulkNotes(maxWait time.Duration) {
 	n := &m.bulkNotes

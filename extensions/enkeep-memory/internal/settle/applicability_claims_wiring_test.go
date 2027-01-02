@@ -764,6 +764,22 @@ func TestReadClaimsMembers_Ruling6ConditionsAndByteIdenticalFallback(t *testing.
 		}
 	})
 
+	t.Run("cond2_top_level_corrected_leaf_beside_clean_container_bails_to_main", func(t *testing.T) {
+		// Top-level live leaf with a user correction alongside an unrelated clean
+		// container (containing a restricted sub-leaf and an owner-verified sibling)
+		// must bail the entire reading to main via the depth==1 guard.
+		mTopCorrected := makeEntryBackedMember(t, "m-top-corrected", ownerKeyAny, "chats/synth-top-corr", ownerChat, ownerEv("chats/synth-top-corr"), exclPlace)
+		members := []ClaimsMember{
+			mTopCorrected,
+			{ID: "c-clean-sibling", Members: []ClaimsMember{mRestricted, mOwner}},
+		}
+		ctx := ClaimsContext{ID: "lr-top-corr-beside-clean", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, members, ctx, now)
+		if len(got.Groups) != 3 {
+			t.Fatalf("top-level corrected leaf beside clean container must bail to main: got %d groups, want 3", len(got.Groups))
+		}
+	})
+
 	t.Run("cond2_top_level_container_with_own_exclusion_matches_main", func(t *testing.T) {
 		cTopRestricted := ClaimsMember{
 			ID:          "c-top-excl",

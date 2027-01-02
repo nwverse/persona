@@ -88,13 +88,34 @@ export function PixelGrid({ className = "" }: { className?: string }) {
   );
 }
 
-export function useNow(every = 1000, on = true) {
+/** Now, moved on every `every` ms while `on`. A hidden page's clocks stop: nobody reads them, and each tick woke the
+ *  page and rendered its component (web/e2e/energy-profile.mjs, #53206). Shown again, they move on at once. `shownIn`
+ *  is the document the clock is drawn in when that is not this page's (a Picture-in-Picture window stays shown while
+ *  the tab that opened it is hidden). */
+export function useNow(every = 1000, on = true, shownIn?: Document) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!on) return;
-    const t = setInterval(() => setNow(Date.now()), every);
-    return () => clearInterval(t);
-  }, [every, on]);
+    let t: ReturnType<typeof setInterval> | undefined;
+    const doc = shownIn ?? (typeof document === "undefined" ? undefined : document);
+    const hidden = () => doc?.visibilityState === "hidden";
+    const run = () => {
+      clearInterval(t);
+      t = undefined;
+      if (hidden()) return;
+      t = setInterval(() => setNow(Date.now()), every);
+    };
+    const change = () => {
+      if (!hidden()) setNow(Date.now());
+      run();
+    };
+    run();
+    doc?.addEventListener("visibilitychange", change);
+    return () => {
+      clearInterval(t);
+      doc?.removeEventListener("visibilitychange", change);
+    };
+  }, [every, on, shownIn]);
   return now;
 }
 

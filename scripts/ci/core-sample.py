@@ -67,7 +67,8 @@ def call(base, token, method, path, body=None, lang="en"):
         with urllib.request.urlopen(req, timeout=10) as resp:
             status, raw = resp.status, resp.read().decode()
     except urllib.error.HTTPError as e:
-        status, raw = e.code, e.read().decode()
+        with e:
+            status, raw = e.code, e.read().decode()
     try:
         return status, json.loads(raw)
     except ValueError:

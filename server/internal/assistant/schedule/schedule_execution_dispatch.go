@@ -165,7 +165,11 @@ func (c *Component) startEmptyThreadThenSend(ctx context.Context, task, snapshot
 		params["once_id"] = dispatch.onceID
 	}
 	launched := assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}
-	if err := c.host.Models().FinishModel(ctx, "task."+task.ID, params, launched); err != nil {
+	m := c.modelsComp()
+	if m == nil {
+		return sess, false, errModelsUnavailable
+	}
+	if err := m.FinishModel(ctx, "task."+task.ID, params, launched); err != nil {
 		return sess, false, err
 	}
 	c.noteStartRound(sess.MachineID, sess.SessionID, task, time.Now(), snapshot, proof)

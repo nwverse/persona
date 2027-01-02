@@ -61,7 +61,7 @@ func TestKBGetSuggestsKindQualifiedAliasCandidate(t *testing.T) {
 	if err := h.e.Store.PutProject(&kb.Project{Slug: "alpha", Name: "Alpha", Status: "active"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(h).Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"projects","id":"阿尔法"}`))
+	_, err := h.component().Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"projects","id":"阿尔法"}`))
 	if err == nil || !strings.Contains(err.Error(), "projects/alpha") {
 		t.Fatalf("kb_get error = %v, want projects/alpha suggestion", err)
 	}
@@ -96,13 +96,13 @@ func TestKBGetSuggestionWithoutLexiconAndOutwardFilter(t *testing.T) {
 	h := newHost(t)
 	writeTopicMeta(t, h, "alpha-topic", "Alpha", "", 1)
 	args := json.RawMessage(`{"kind":"projects","id":"alpha"}`)
-	_, err := New(h).Tool(context.Background(), "kb_get", args)
+	_, err := h.component().Tool(context.Background(), "kb_get", args)
 	if err == nil || !strings.Contains(err.Error(), "topics/alpha-topic") {
 		t.Fatalf("owner without lexicon should get a direct joint-index suggestion: %v", err)
 	}
 
 	h.outward = true
-	_, err = New(h).Tool(context.Background(), "kb_get", args)
+	_, err = h.component().Tool(context.Background(), "kb_get", args)
 	if err == nil {
 		t.Fatal("outward missing entity unexpectedly resolved")
 	}

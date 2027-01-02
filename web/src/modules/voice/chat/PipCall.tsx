@@ -29,7 +29,7 @@ export function mountPipCall(w: Window, o: Outside): () => void {
 
 export function PipCall({ o, win }: { o: Outside; win?: Window }) {
   const snap = useVoiceSnapshot(o.call);
-  const now = useNow(1000, true);
+  const now = useNow(1000, true, win?.document); // the PiP window's own document: it stays shown while the tab hides
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
   const targetWin = win ?? (typeof window !== "undefined" ? window : null);
 

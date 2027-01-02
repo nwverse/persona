@@ -191,7 +191,7 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n
 // ownedByTask reports whether conversation sid on machine is a task's. It follows the default, also where a follow-up that
 // keeps the task's own model says that it does not.
 func (c *Component) ownedByTask(ctx context.Context, machine, sid string) bool {
-	return slices.ContainsFunc(c.host.TaskViews(ctx), func(t assistantwire.TaskView) bool { return t.RunSessionID == sid && t.RunMachineID == machine })
+	return slices.ContainsFunc(c.taskViews(ctx), func(t assistantwire.TaskView) bool { return t.RunSessionID == sid && t.RunMachineID == machine })
 }
 
 // sideTurn is a message with params to conversation from on machine, which never switched, as a segmentTurn. The model and

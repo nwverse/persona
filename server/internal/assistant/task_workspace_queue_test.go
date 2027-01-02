@@ -74,7 +74,7 @@ func TestTaskWorkspaceSerialQueueParksWithoutNeedsYouError(t *testing.T) {
 			t.Fatalf("card = %+v, err=%v; want waiting with %q", cards, err, pt.Queue.Reason)
 		}
 		// Triage must not place the queued to-do into "Needs you" (triageWaiting).
-		tr := triageTodo(listedTodo{Todo: td}, nil, time.Now(), time.Time{}, time.UTC, false)
+		tr := placeForTest(listedTodo{Todo: td}, nil, time.Now())
 		if tr.Section == triageWaiting {
 			t.Fatalf("queued to-do must not pollute Needs you: triage=%+v", tr)
 		}

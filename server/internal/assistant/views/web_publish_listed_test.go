@@ -56,6 +56,7 @@ func (h webPublishViewsHost) newComponent() *Component {
 	return New(h,
 		WithAssistantID(func() string { return h.assistantID }),
 		WithPageRoutines(func() PageRoutines { return webPublishPageRoutines{h: h} }),
+		WithViewSettings(h.ViewSettings),
 	)
 }
 func (r webPublishPageRoutines) Of(context.Context, string, string) (string, string, bool, error) {

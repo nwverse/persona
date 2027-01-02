@@ -14,7 +14,8 @@ spec/
     lines/            对话行
     sort/             排序和分组
     answer/           回复与交互
-    question-review/  multi-question review step (Swift answer oracle only)
+    question-review/  multi-question review step (Swift answer oracle and native host replays)
+    task-repositories/ repository link ownership, typed refs and preparation digests (Go, Web and native hosts)
     terminal/         终端
     wire/             协议解码
     wire-envelope/    WebSocket 共享 Envelope 的宽容解码，iOS 源码推导并由 Rust / Kotlin host JNI 回放
@@ -75,7 +76,7 @@ spec/
     chat-search/      searchable fields and index text per hub item, checked by Go, Web, Android and the shared Rust core
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
     screen-tiers/     display quality ladders, receiver measurements and decisions shared by Apple, Web and native hosts
-    runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
+    runtime-policy-rotation/ a changed policy starts a new session with full context on a rotating runtime (Go, OpenCode and native hosts)
     file-kinds/       the visual kind and optional named color of a filename, shared by Web, Apple and Rust
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
     screen-udp/       the live screen's video over UDP: sealing, packets, Reed-Solomon blocks, checked by the node (Go) and the iPhone
@@ -102,7 +103,9 @@ spec/
 | lines | 见各自 [README](fixtures/lines/README.md) |
 | sort | See the domain [README](fixtures/sort/README.md). The reference implementation is `persona_core::sort` in `native/app-core`, checked by these iOS-derived fixtures. HarmonyOS production uses the core projection through `coreProjectSort` (#7579, #8966). |
 | answer | 见各自 [README](fixtures/answer/README.md) |
-| question-review | [README](fixtures/question-review/README.md): the review step of a question card of several questions, replayed by the Swift answer oracle only (#8483) |
+| question-review | [README](fixtures/question-review/README.md): the review step before sending answers (#8483). The [native replays](../native/app-core/README.md#repository-selection-question-review-and-policy-rotation-53470) check all eight clicks separately from synchronous answer construction. |
+| task-repositories | [Contract](fixtures/task-repositories/README.md) and [15 link validation cases](fixtures/task-repositories/link-validation.json). Rust, C11, host JNI and the ArkTS host also check aliases, layouts, typed refs and the exact snapshot payload and digest. |
+| runtime-policy-rotation | [Nine cases](fixtures/runtime-policy-rotation/cases.json) for the node, OpenCode and native hosts. Compare joined text, not raw fields. |
 | terminal | 见各自 [README](fixtures/terminal/README.md) |
 | wire | 见各自 [README](fixtures/wire/README.md). The `items`, `items_after`, `items_range` cases and the `items` events are also replayed by the shared Rust core's `transport` decoders (`native/app-core`, `cargo test`), #7385 |
 | wire-envelope | [README](fixtures/wire-envelope/README.md): a narrow, source-derived current-iOS WebSocket Envelope slice (#8955), replayed by Rust and real host Kotlin/JNI; no iOS execution or production transport change |

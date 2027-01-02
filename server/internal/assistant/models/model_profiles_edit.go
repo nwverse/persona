@@ -631,7 +631,7 @@ func (c *Component) saveModelProfileLocked(ctx context.Context, revision *int64,
 	if err := c.putModelProfileSettings(ctx, map[string]any{ModelProfilesKey: ps, ModelProfileStateKey: state}); err != nil {
 		return p, "", err
 	}
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	return p, state.Active, nil
 }
 
@@ -671,7 +671,7 @@ func (c *Component) deleteModelProfileLocked(ctx context.Context, revision *int6
 	if err := c.putModelProfileSettings(ctx, map[string]any{ModelProfilesKey: ps, ModelProfileStateKey: state}); err != nil {
 		return "", err
 	}
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	return state.Active, nil
 }
 
@@ -680,7 +680,7 @@ func (c *Component) DeactivateModelProfile(ctx context.Context, by ProfileActor)
 	changed, err := c.DeactivateModelProfileLocked(ctx, by)
 	c.models.Mu.Unlock()
 	if err == nil && changed {
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, "")
 	}
 	return err
@@ -704,7 +704,7 @@ func (c *Component) ClearModelProfiles(ctx context.Context, revision *int64, by 
 	err := c.ClearModelProfilesLocked(ctx, revision, by)
 	c.models.Mu.Unlock()
 	if err == nil {
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, "")
 	}
 	return err
@@ -759,7 +759,7 @@ func (c *Component) saveTierProfilesLocked(ctx context.Context, edit func(int64,
 	if err := c.putModelProfileSettings(ctx, map[string]any{ModelProfilesKey: ps, ModelProfileStateKey: state}); err != nil {
 		return "", err
 	}
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	return state.Active, nil
 }
 

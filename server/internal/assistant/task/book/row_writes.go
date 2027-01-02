@@ -290,9 +290,16 @@ func HubClosedTask(t *Todo) bool {
 
 // ReadSelected returns detached selected rows.
 func (b *Book) ReadSelected(ctx context.Context, ids map[string]bool, keep func(Todo) bool, tx ...records.TodoReader) ([]Todo, error) {
-	return b.read(ctx, ids, func(t *Todo) bool {
-		return keep == nil || keep(CopyTodo(t))
-	}, tx...)
+	return b.read(ctx, ids, detachedKeep(keep), tx...)
+}
+
+// detachedKeep shows keep a detached copy of each row. No keep stays nil, so a read of every row sizes its result once
+// instead of growing it row by row.
+func detachedKeep(keep func(Todo) bool) func(*Todo) bool {
+	if keep == nil {
+		return nil
+	}
+	return func(t *Todo) bool { return keep(CopyTodo(t)) }
 }
 
 var errInventoryUnavailable = errors.New("todos service unavailable")

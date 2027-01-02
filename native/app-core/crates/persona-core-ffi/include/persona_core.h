@@ -221,6 +221,25 @@ PersonaCoreBytes persona_core_project_people_lookup_bounds(const uint8_t *input,
 PersonaCoreBytes persona_core_project_main_chat_background(const uint8_t *input, size_t length);
 // {preset, enabled?, before?, request_changes?} -> {changes} or {error}. Never applies a change.
 PersonaCoreBytes persona_core_project_onboard_presets(const uint8_t *input, size_t length);
+// {kind, url, allow_private} plus origin for blocked navigations -> node offer only, never permission to open a URL.
+PersonaCoreBytes persona_core_project_preview_handoff(const uint8_t *input, size_t length);
+// {conversation, plans, todos, now?} -> ordered cards keyed by plan ID, including empty lines.
+PersonaCoreBytes persona_core_project_plan_continuation(const uint8_t *input, size_t length);
+// {sessions, interactions, muted?} -> {card_ids} for one manager, in the supplied order.
+PersonaCoreBytes persona_core_project_persona_cards(const uint8_t *input, size_t length);
+// Offline replays only (512 KiB input; empty bytes on refusal; absent from Android Release).
+// {operation: control, input: text} -> {valid}; sequence takes [{kind,payload}] -> {abort,eof_delivered,data}.
+PersonaCoreBytes persona_core_project_port_halfclose(const uint8_t *input, size_t length);
+// Missing to-do and list evidence, including caller-supplied elapsed time -> {state,gone}.
+PersonaCoreBytes persona_core_project_handoff_todo_sync(const uint8_t *input, size_t length);
+// {calls} -> {plan_snapshots}, at most 8 MiB. A null element means the call carried no revision.
+PersonaCoreBytes persona_core_project_plan_snapshot(const uint8_t *input, size_t length);
+// {operation, input}: repository identity, links, draft, alias, layout, ref or preparation snapshot.
+PersonaCoreBytes persona_core_project_task_repositories(const uint8_t *input, size_t length);
+// {profile, interaction, operation, steps_enabled?} -> one review transition. A null resolution sends nothing.
+PersonaCoreBytes persona_core_project_question_review(const uint8_t *input, size_t length);
+// {running, sending, caps, assistant, carries_policy} -> joined policy texts and the rotation decision.
+PersonaCoreBytes persona_core_project_runtime_policy_rotation(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

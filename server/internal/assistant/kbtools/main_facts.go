@@ -73,6 +73,9 @@ func memoryQueryAllowed(query string) bool {
 // MainFacts serves authenticated owner turns in main and direction conversations.
 // Keep this read separate from shared scene reads and the standing cache.
 func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Entry {
+	if c == nil {
+		return nil
+	}
 	ctx, finish := BeginAutoInject(ctx)
 	entries := c.mainFacts(ctx, query, localMainFacts)
 	if len(entries) > 0 {
@@ -84,6 +87,9 @@ func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Ent
 }
 
 func (c *Component) mainFacts(ctx context.Context, query string, search func(context.Context, *kb.Engine, string) []memoryapp.Entry) []memoryapp.Entry {
+	if c == nil {
+		return nil
+	}
 	ctx = withInjectTrace(ctx)
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
@@ -99,7 +105,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 		noteInjectReason(ctx, injectTimeout)
 		return nil
 	}
-	if c.host.OutwardReader(ctx) {
+	if c.outwardReader(ctx) {
 		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
@@ -122,7 +128,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 	trace.queries(asked, len(query))
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
-	e, err := c.host.Knowledge(ctx)
+	e, err := c.knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
 		noteInjectReason(ctx, injectKnowledgeDown)
 		return nil

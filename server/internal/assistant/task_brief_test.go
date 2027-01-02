@@ -840,7 +840,8 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 	s, f, todo, posts, _ := conclusionService(t, false)
 	ctx := context.Background()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	mustDo(t, s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "pull/12 merged"}}, time.Now()))
+	_, err := s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "pull/12 merged"}}, time.Now())
+	mustDo(t, err)
 	waitsForReview(t, s, f, todo.ID, "PR #12 已合并 https://code.example.com/a/b/pull/12")
 	var receipt receiptBody
 	waitFor(t, "the done receipt", func() bool {

@@ -36,7 +36,8 @@ func TestPageRoutineOfWithoutStoreOrWithAFailedRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, fake := newFake(t)
-			c := New(&startingHost{fakeHost: fake, starts: &sessionauth.PageRoutineStartBook{}, sched: tc.sched})
+			sh := &startingHost{fakeHost: fake, starts: &sessionauth.PageRoutineStartBook{}, sched: tc.sched}
+			c := New(sh, sh.options()...)
 			routine, page, ok, err := c.Of(ctx, "server", "conv-1")
 			var identity *sessionauth.PageRoutineAuthorization
 			if tc.wantErr != errors.As(err, &identity) || ok || routine != "" || page != "" {

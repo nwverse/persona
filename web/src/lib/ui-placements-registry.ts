@@ -851,6 +851,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ...items(
         "core/usage.popover",
         "core/usage.refresh",
+        "core/usage.hide-accounts",
         "core/usage.view-toggle",
         "core/usage.scale-toggle",
         "core/usage.pinned-bar",

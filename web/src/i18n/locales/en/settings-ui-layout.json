@@ -971,6 +971,8 @@
   "item_tray_verify_desc": "Show completed tasks waiting for your verification in the task tray.",
   "item_tray_wrapup": "Wrap up",
   "item_tray_wrapup_desc": "Show handed-off inbox items waiting for follow-up in the task tray.",
+  "item_usage_hide_accounts": "Hide Accounts Button",
+  "item_usage_hide_accounts_desc": "Show the Hide accounts button beside Refresh to mask account emails in quota displays with a mosaic.",
   "item_usage_pinned_bar": "Pinned Accounts Bar",
   "item_usage_pinned_bar_desc": "Show the top pinned accounts summary and Reset default action.",
   "item_usage_refresh": "Refresh Quota",

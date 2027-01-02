@@ -241,7 +241,7 @@ func TestOverviewRefreshHonorsImmediateMode(t *testing.T) {
 				a.c.St.Dir = ""
 				a.dataDir = ""
 			}, func() {
-				a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+				a.runPublishRefreshWithMode(st, 0, false, a.pubCfgGen, immediate)
 			})
 			if reason != "curate" {
 				t.Fatalf("overview did not produce a real refresh change: reason=%q", reason)
@@ -263,7 +263,7 @@ func TestPortraitRefreshHonorsImmediateMode(t *testing.T) {
 			readServedPage(t, a, memsrc.Params{})
 			st := deleteServedGardenEntry(t, a, c)
 			before, after, reason := measurePublishRefreshWithRecallBlock(t, a, nil, func() {
-				a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+				a.runPublishRefreshWithMode(st, 0, false, a.pubCfgGen, immediate)
 			})
 			if reason != "portrait" {
 				t.Fatalf("portrait did not produce a real refresh change: reason=%q", reason)

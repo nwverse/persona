@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -1363,4 +1365,843 @@ func TestModelRelayDecompressionBombRejected(t *testing.T) {
 	if got := rig.devs.modelRelay.bufferedBytes.Load(); got != 0 {
 		t.Fatalf("bufferedBytes leaked after decompression bomb rejection: %d", got)
 	}
+}
+
+// startModelRelayShutdownRig wires a live Devices.Run manager to a connected in-process model-relay node peer so
+// shutdown tests exercise the exact Devices.Run drain -> modelRelayCutAll -> saveWarm -> links.closeAll sequence.
+func startModelRelayShutdownRig(t *testing.T, drainBudget time.Duration, resolve func(context.Context, string, string) (ModelRelayTarget, error)) (*Devices, *Machine, *netdiag.ModelRelayProxy, context.CancelFunc, <-chan struct{}, func() error) {
+	t.Helper()
+	d := New(Options{
+		ModelRelayResolve:       resolve,
+		ModelRelayShutdownDrain: drainBudget,
+		Logf:                    func(string, ...any) {},
+	})
+	d.mu.Lock()
+	rawMachine, _ := json.Marshal(MachineConfig{ID: "remote-drain", Name: "Remote Drain", Kind: "link"})
+	d.cfg = devicewire.Config{Machines: []json.RawMessage{rawMachine}}
+	d.got = true
+	m := newMachine(d, MachineConfig{ID: "remote-drain", Name: "Remote Drain", Kind: "link"})
+	d.entries = []*Machine{m}
+	d.byID = map[string]*Machine{"remote-drain": m}
+	d.mu.Unlock()
+	close(d.gotCh)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	var runErr atomic.Pointer[error]
+	go func() {
+		defer close(runDone)
+		err := d.Run(runCtx)
+		runErr.Store(&err)
+	}()
+	getRunErr := func() error {
+		if p := runErr.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}
+
+	// Wait until Run has populated d.ctx and reached <-ctx.Done().
+	eventually(t, 3*time.Second, "Devices.Run started", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.ctx != nil
+	})
+
+	peerCtx, cancelPeer := context.WithCancel(context.Background())
+	n2mR, n2mW := io.Pipe()
+	m2nR, m2nW := io.Pipe()
+
+	mgrPeer := rpc.New("mgr", m2nW)
+	mgrPeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == nodeproto.MethodModelRelayDial {
+			ctx = context.WithValue(ctx, modelRelayPeerKey{}, mgrPeer)
+		}
+		return m.onRequest(ctx, method, params)
+	}
+	mgrPeer.OnEvent = func(event string, params json.RawMessage) {
+		m.dispatchPeerEvent(mgrPeer, event, params)
+	}
+
+	nodePeer := rpc.New("node", n2mW)
+	nodeMux := streams.New(nodePeer.Notify)
+	nodePeer.OnEvent = func(event string, params json.RawMessage) {
+		nodeMux.Event(event, params)
+	}
+
+	m.mu.Lock()
+	m.peer = mgrPeer
+	m.online = true
+	m.info = proto.NodeInfo{
+		Protocol:     nodeproto.Version,
+		Capabilities: []string{nodeproto.ModelRelay},
+	}
+	m.mu.Unlock()
+
+	go func() { _ = mgrPeer.Serve(peerCtx, n2mR) }()
+	go func() { _ = nodePeer.Serve(peerCtx, m2nR) }()
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	conn := netdiag.NewModelRelayConn(nodeMux, nodePeer, func() bool { return true })
+	proxy.Bind(conn)
+
+	t.Cleanup(func() {
+		cancelRun()
+		<-runDone
+		proxy.Unbind(conn)
+		_ = proxy.Close()
+		nodeMux.CloseAll()
+		cancelPeer()
+		_ = n2mW.Close()
+		_ = m2nW.Close()
+		_ = n2mR.Close()
+		_ = m2nR.Close()
+	})
+
+	return d, m, proxy, cancelRun, runDone, getRunErr
+}
+
+// Regression test (#53367): during Devices.Run shutdown, an in-flight SSE Model Relay stream finishes cleanly within
+// the bounded drain window without abort/EOF while new model.relay.dial calls are immediately refused with unavailable.
+func TestModelRelayShutdownDrainAllowsInFlightStreamAndRejectsNewDial(t *testing.T) {
+	firstChunk := make(chan struct{})
+	releaseTail := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: chunk-1\n\n")
+		flusher.Flush()
+		close(firstChunk)
+		select {
+		case <-releaseTail:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: chunk-2\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	d, m, proxy, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, 3*time.Second, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	})
+	base := proxy.RouteURL("drain_sse_gw")
+
+	type streamResult struct {
+		status int
+		body   string
+		err    error
+	}
+	resCh := make(chan streamResult, 1)
+	go func() {
+		resp, err := http.Post(base+"/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+		if err != nil {
+			resCh <- streamResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(resp.Body)
+		resCh <- streamResult{status: resp.StatusCode, body: string(raw), err: rerr}
+	}()
+
+	select {
+	case <-firstChunk:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE first chunk")
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 1 {
+		t.Fatalf("activeCount before shutdown = %d, want 1", got)
+	}
+
+	// Trigger manager shutdown; Run must set stopping=true and wait inside modelRelayDrain rather than cutting immediately.
+	cancelRun()
+	eventually(t, 2*time.Second, "manager stopping flag set", d.stopping.Load)
+
+	// New model.relay.dial during the drain window must be refused immediately with unavailable.
+	rawNewDial, _ := json.Marshal(nodeproto.ModelRelayDial{
+		ID:            nodeproto.ModelStreamInitiatorPrefix + "during-drain",
+		Provider:      "drain_sse_gw",
+		StreamVersion: nodeproto.ModelStreamVersion,
+	})
+	_, dialErr := m.onModelRelayDial(context.Background(), rawNewDial)
+	var re *rpc.Error
+	if !errors.As(dialErr, &re) || re.Code != string(nodeproto.ModelRelayCodeUnavailable) {
+		t.Fatalf("new dial during shutdown drain = %v, want rpc error code %q", dialErr, nodeproto.ModelRelayCodeUnavailable)
+	}
+
+	// Run must still be draining while the SSE response has not finished.
+	select {
+	case <-runDone:
+		t.Fatalf("Devices.Run exited before active SSE stream drained: %v", runErr())
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release the SSE tail; client must receive the complete body with zero EOF/abort and Run must exit promptly.
+	releaseAt := time.Now()
+	close(releaseTail)
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("in-flight SSE stream failed during shutdown drain: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Fatalf("in-flight SSE status = %d, want 200", res.status)
+	}
+	if !strings.Contains(res.body, "chunk-1") || !strings.Contains(res.body, "chunk-2") {
+		t.Fatalf("in-flight SSE body = %q, want both chunk-1 and chunk-2", res.body)
+	}
+
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run returned %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(releaseAt); elapsed > 2*time.Second {
+			t.Fatalf("Devices.Run took too long after stream drained: %s", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Devices.Run did not exit after active SSE stream finished")
+	}
+
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after shutdown = %d, want 0", got)
+	}
+	eventually(t, 2*time.Second, "serveCount zero after shutdown", func() bool {
+		return d.modelRelay.serveCount.Load() == 0
+	})
+}
+
+// Regression test (#53367): when a Model Relay stream remains stuck beyond the shutdown drain budget, Devices.Run
+// forcibly cuts it via modelRelayCutAll so manager shutdown stays bounded.
+func TestModelRelayShutdownDrainTimeoutCutsStuckStream(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: open\n\n")
+		flusher.Flush()
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	const drainBudget = 120 * time.Millisecond
+	d, _, proxy, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, drainBudget, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	})
+	base := proxy.RouteURL("stuck_gw")
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(base + "/v1/messages")
+		if err != nil {
+			reqDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		reqDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stuck stream start")
+	}
+
+	begin := time.Now()
+	cancelRun()
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Devices.Run hung past shutdown drain timeout")
+	}
+	elapsed := time.Since(begin)
+	if elapsed < 90*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("Devices.Run shutdown elapsed = %s, want around %s drain budget", elapsed, drainBudget)
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after timeout cut = %d, want 0", got)
+	}
+	select {
+	case <-reqDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client request did not terminate after modelRelayCutAll")
+	}
+	eventually(t, 2*time.Second, "serveCount zero after timeout cut", func() bool {
+		return d.modelRelay.serveCount.Load() == 0
+	})
+}
+
+// Regression test (#53367): when no Model Relay streams are active, manager shutdown drain returns immediately with
+// zero added latency.
+func TestModelRelayShutdownDrainZeroDelayWhenIdle(t *testing.T) {
+	d, _, _, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, 5*time.Second, nil)
+
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("initial activeCount = %d, want 0", got)
+	}
+
+	// Direct unit check on modelRelayHost.drain with an already-idle host.
+	directStart := time.Now()
+	if err := d.modelRelay.drain(context.Background()); err != nil {
+		t.Fatalf("idle drain returned error: %v", err)
+	}
+	if elapsed := time.Since(directStart); elapsed > 50*time.Millisecond {
+		t.Fatalf("idle modelRelay.drain took %s, want immediate return", elapsed)
+	}
+
+	// End-to-end Devices.Run shutdown with a 5s drain budget must not wait anywhere near 5s when idle.
+	begin := time.Now()
+	cancelRun()
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle Devices.Run shutdown waited unexpectedly")
+	}
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Fatalf("idle Devices.Run shutdown took %s with 5s drain budget, want near-zero wait", elapsed)
+	}
+}
+
+// Regression test (#53367): when one stream remains stuck until the shutdown drain deadline expires, another stream
+// that completed before the deadline must still have its terminal mux frame and bulk notes flushed cleanly without
+// being truncated.
+func TestModelRelayShutdownDrainFlushesCompletedStreamWhenAnotherStalls(t *testing.T) {
+	fastStarted := make(chan struct{})
+	fastRelease := make(chan struct{})
+	stuckStarted := make(chan struct{})
+	stuckRelease := make(chan struct{})
+	defer close(stuckRelease)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		switch r.URL.Path {
+		case "/v1/fast":
+			_, _ = fmt.Fprint(w, "data: fast-1\n\n")
+			flusher.Flush()
+			close(fastStarted)
+			select {
+			case <-fastRelease:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, "data: fast-2\n\n")
+			flusher.Flush()
+		case "/v1/stuck":
+			_, _ = fmt.Fprint(w, "data: stuck-open\n\n")
+			flusher.Flush()
+			close(stuckStarted)
+			select {
+			case <-stuckRelease:
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	d, _, proxy, cancelRun, runDone, runErr := startModelRelayShutdownRig(t, 250*time.Millisecond, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	})
+	base := proxy.RouteURL("partial_flush_gw")
+
+	type streamResult struct {
+		status int
+		body   string
+		err    error
+	}
+	fastCh := make(chan streamResult, 1)
+	go func() {
+		resp, err := http.Get(base + "/v1/fast")
+		if err != nil {
+			fastCh <- streamResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		raw, rerr := io.ReadAll(resp.Body)
+		fastCh <- streamResult{status: resp.StatusCode, body: string(raw), err: rerr}
+	}()
+
+	stuckDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(base + "/v1/stuck")
+		if err != nil {
+			stuckDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		stuckDone <- err
+	}()
+
+	for _, ch := range []chan struct{}{fastStarted, stuckStarted} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for fast and stuck streams to start")
+		}
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 2 {
+		t.Fatalf("activeCount before shutdown = %d, want 2", got)
+	}
+
+	// Start manager shutdown; release the fast stream mid-drain while leaving the stuck stream open past deadline.
+	cancelRun()
+	eventually(t, 2*time.Second, "manager stopping flag set", d.stopping.Load)
+	close(fastRelease)
+
+	fastRes := <-fastCh
+	if fastRes.err != nil {
+		t.Fatalf("completed stream failed during partial shutdown drain: %v", fastRes.err)
+	}
+	if fastRes.status != http.StatusOK {
+		t.Fatalf("completed stream status = %d, want 200", fastRes.status)
+	}
+	if !strings.Contains(fastRes.body, "fast-1") || !strings.Contains(fastRes.body, "fast-2") {
+		t.Fatalf("completed stream body = %q, want both fast-1 and fast-2", fastRes.body)
+	}
+
+	select {
+	case <-runDone:
+		if err := runErr(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Devices.Run err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Devices.Run hung past partial drain deadline")
+	}
+	select {
+	case <-stuckDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stuck stream did not terminate after deadline cut")
+	}
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after partial shutdown = %d, want 0", got)
+	}
+	eventually(t, 2*time.Second, "serveCount zero after partial shutdown", func() bool {
+		return d.modelRelay.serveCount.Load() == 0
+	})
+}
+
+// Regression test (#53367): when a session is released right before modelRelayDrain snapshots active sessions
+// (between closeRelay -> release and the mux read pump enqueueing its final EventEOF onto bulkNotes), modelRelayDrain
+// must still wait for that pending tail's terminalQueued barrier and flush bulkNotes before returning.
+func TestModelRelayDrainFlushesReleasedPendingTailAndQueuedBulkNotes(t *testing.T) {
+	d := New(Options{Logf: func(string, ...any) {}})
+	m := newMachine(d, MachineConfig{ID: "slow-tail-node", Name: "Slow Tail Node", Kind: "link"})
+	d.mu.Lock()
+	d.entries = []*Machine{m}
+	d.mu.Unlock()
+
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess, code, msg := d.modelRelay.reserve(m, nodeproto.ModelStreamInitiatorPrefix+"tail-1", "gw", nil, cancel)
+	if code != "" {
+		t.Fatalf("reserve failed: %s %s", code, msg)
+	}
+
+	// Simulate closeRelay releasing the session before the mux reader enqueues the final EOF frame.
+	d.modelRelay.release(sess)
+	if got := d.modelRelay.activeCount.Load(); got != 0 {
+		t.Fatalf("activeCount after release = %d, want 0", got)
+	}
+
+	// Hold m.bulkNotes.idle open to simulate a slow link still writing queued bulk notes.
+	bulkIdle := make(chan struct{})
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = true
+	m.bulkNotes.idle = bulkIdle
+	m.bulkNotes.mu.Unlock()
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer dcancel()
+		d.modelRelayDrain(dctx)
+	}()
+
+	// Drain must stay blocked waiting for the released session's terminalQueued barrier.
+	select {
+	case <-drainDone:
+		t.Fatal("modelRelayDrain returned before released session enqueued its terminal frame")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Once terminalQueued is signaled, drain must still wait for m.bulkNotes to flush.
+	sess.markTerminalQueued()
+	select {
+	case <-drainDone:
+		t.Fatal("modelRelayDrain returned before bulkNotes finished flushing")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Completing the bulkNotes write unblocks modelRelayDrain immediately.
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = false
+	close(bulkIdle)
+	m.bulkNotes.idle = nil
+	m.bulkNotes.mu.Unlock()
+
+	select {
+	case <-drainDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modelRelayDrain did not return after bulkNotes flushed")
+	}
+
+	// Second case: session already marked terminalQueued before snapshot, but bulkNotes is still draining on a slow link.
+	bulkIdle2 := make(chan struct{})
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = true
+	m.bulkNotes.idle = bulkIdle2
+	m.bulkNotes.mu.Unlock()
+
+	drainDone2 := make(chan struct{})
+	go func() {
+		defer close(drainDone2)
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer dcancel()
+		d.modelRelayDrain(dctx)
+	}()
+
+	select {
+	case <-drainDone2:
+		t.Fatal("modelRelayDrain returned before pre-queued bulkNotes flushed")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	m.bulkNotes.mu.Lock()
+	m.bulkNotes.writing = false
+	close(bulkIdle2)
+	m.bulkNotes.idle = nil
+	m.bulkNotes.mu.Unlock()
+
+	select {
+	case <-drainDone2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("modelRelayDrain did not return after pre-queued bulkNotes flushed")
+	}
+}
+
+// Regression test (#53367): concurrent release() and markTerminalQueued() must never leak sessions into
+// modelRelayHost.pendingTails regardless of interleaving, and snapshotDrain() must never observe an already-completed
+// session stuck in pendingTails once both calls finish.
+func TestModelRelayReleaseAndMarkTerminalQueuedConcurrentNoLeak(t *testing.T) {
+	var h modelRelayHost
+	m := &Machine{cfg: MachineConfig{ID: "race-node", Name: "Race Node"}}
+
+	const iterations = 2000
+	for i := range iterations {
+		_, cancel := context.WithCancel(context.Background())
+		id := fmt.Sprintf("%srace-%d", nodeproto.ModelStreamInitiatorPrefix, i)
+		sess, code, msg := h.reserve(m, id, "gw", nil, cancel)
+		if code != "" {
+			cancel()
+			t.Fatalf("reserve %d failed: %s %s", i, code, msg)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			h.release(sess)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			sess.markTerminalQueued()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = h.snapshotDrain()
+		}()
+		close(start)
+		wg.Wait()
+		cancel()
+
+		if !sess.waitTerminalQueued(context.Background()) {
+			t.Fatalf("iteration %d: terminalQueued was not closed", i)
+		}
+	}
+
+	h.mu.Lock()
+	gotActive := len(h.active)
+	gotPending := len(h.pendingTails)
+	gotIdleNil := h.idle == nil
+	h.mu.Unlock()
+	if gotActive != 0 || gotPending != 0 || !gotIdleNil {
+		t.Fatalf("post-race host state: active=%d pendingTails=%d idleNil=%v, want active=0 pendingTails=0 idleNil=true",
+			gotActive, gotPending, gotIdleNil)
+	}
+}
+
+// Property test (#53367, REVIEW.md / server/REVIEW.md): verifies modelRelayHost reserve/release/closeSession/drain
+// and modelRelaySession beginShutdown/setShutdown/terminalQueued invariants across arbitrary interleavings of
+// concurrent dials, releases, pending tail completions, shutdown handshakes, cuts, and drain timeouts/cancellations.
+func TestModelRelayDrainProtocolRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var h modelRelayHost
+		numMachines := rapid.IntRange(1, 3).Draw(rt, "num_machines")
+		machines := make([]*Machine, numMachines)
+		for i := range machines {
+			machines[i] = &Machine{cfg: MachineConfig{ID: fmt.Sprintf("m-%d", i), Name: fmt.Sprintf("M%d", i)}}
+		}
+
+		type tracked struct {
+			sess         *modelRelaySession
+			machineIdx   int
+			shutdownRuns *atomic.Int32
+		}
+		var live []*tracked
+		var pending []*tracked
+		expectedPerMachine := make([]int, numMachines)
+		nextID := 0
+
+		checkInvariants := func() {
+			h.mu.Lock()
+			gotActive := len(h.active)
+			gotPending := len(h.pendingTails)
+			gotIdleNil := h.idle == nil
+			gotPerMachine := make(map[*Machine]int, len(h.perMachine))
+			for m, n := range h.perMachine {
+				gotPerMachine[m] = n
+			}
+			h.mu.Unlock()
+
+			if gotActive != len(live) {
+				rt.Fatalf("len(active) = %d, want %d", gotActive, len(live))
+			}
+			if gotPending != len(pending) {
+				rt.Fatalf("len(pendingTails) = %d, want %d", gotPending, len(pending))
+			}
+			if int(h.activeCount.Load()) != len(live) {
+				rt.Fatalf("activeCount = %d, want %d", h.activeCount.Load(), len(live))
+			}
+			if len(live) == 0 && !gotIdleNil {
+				rt.Fatal("idle channel must be nil when no streams are active")
+			}
+			if len(live) > 0 && gotIdleNil {
+				rt.Fatal("idle channel must be non-nil while streams are active")
+			}
+			for i, m := range machines {
+				if gotPerMachine[m] != expectedPerMachine[i] {
+					rt.Fatalf("perMachine[%d] = %d, want %d", i, gotPerMachine[m], expectedPerMachine[i])
+				}
+			}
+			snapActive, snapPending := h.snapshotDrain()
+			if len(snapActive) != len(live) || len(snapPending) != len(pending) {
+				rt.Fatalf("snapshotDrain = (%d, %d), want (%d, %d)", len(snapActive), len(snapPending), len(live), len(pending))
+			}
+		}
+
+		steps := rapid.IntRange(5, 40).Draw(rt, "steps")
+		for step := range steps {
+			op := rapid.SampledFrom([]string{
+				"reserve",
+				"release_before_terminal",
+				"release_after_terminal",
+				"complete_pending_tail",
+				"close_session",
+				"shutdown_handshake",
+				"drain_now",
+				"drain_concurrent_release",
+			}).Draw(rt, fmt.Sprintf("op_%d", step))
+
+			switch op {
+			case "reserve":
+				mIdx := rapid.IntRange(0, numMachines-1).Draw(rt, fmt.Sprintf("m_%d", step))
+				nextID++
+				id := fmt.Sprintf("%srapid-%d", nodeproto.ModelStreamInitiatorPrefix, nextID)
+				_, cancel := context.WithCancel(context.Background())
+				sess, code, _ := h.reserve(machines[mIdx], id, "gw", nil, cancel)
+				if code != "" {
+					cancel()
+					rt.Fatalf("unexpected reserve refusal %q", code)
+				}
+				runs := &atomic.Int32{}
+				setBefore := rapid.Bool().Draw(rt, fmt.Sprintf("set_before_%d", step))
+				if setBefore {
+					sess.setShutdown(func(context.Context) error {
+						runs.Add(1)
+						return nil
+					})
+				}
+				live = append(live, &tracked{sess: sess, machineIdx: mIdx, shutdownRuns: runs})
+				expectedPerMachine[mIdx]++
+
+			case "release_before_terminal":
+				if len(live) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("rel_pre_%d", step))
+				tr := live[idx]
+				h.release(tr.sess)
+				// Idempotent double release must not corrupt counts or panic.
+				h.release(tr.sess)
+				live = append(live[:idx], live[idx+1:]...)
+				expectedPerMachine[tr.machineIdx]--
+				pending = append(pending, tr)
+
+			case "release_after_terminal":
+				if len(live) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("rel_post_%d", step))
+				tr := live[idx]
+				tr.sess.markTerminalQueued()
+				tr.sess.markTerminalQueued()
+				h.release(tr.sess)
+				h.release(tr.sess)
+				live = append(live[:idx], live[idx+1:]...)
+				expectedPerMachine[tr.machineIdx]--
+
+			case "complete_pending_tail":
+				if len(pending) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(pending)-1).Draw(rt, fmt.Sprintf("tail_%d", step))
+				tr := pending[idx]
+				tr.sess.markTerminalQueued()
+				tr.sess.markTerminalQueued()
+				pending = append(pending[:idx], pending[idx+1:]...)
+
+			case "close_session":
+				if len(live) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("cut_%d", step))
+				tr := live[idx]
+				h.closeSession(tr.sess, "cut")
+				// Idempotent double closeSession must not panic or underflow.
+				h.closeSession(tr.sess, "cut-again")
+				if !tr.sess.waitTerminalQueued(context.Background()) {
+					rt.Fatal("closeSession did not close terminalQueued")
+				}
+				live = append(live[:idx], live[idx+1:]...)
+				expectedPerMachine[tr.machineIdx]--
+
+			case "shutdown_handshake":
+				if len(live) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live)-1).Draw(rt, fmt.Sprintf("sd_%d", step))
+				tr := live[idx]
+				// Exercise both beginShutdown-before-setShutdown and repeated beginShutdown calls: callback runs at most once.
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					tr.sess.beginShutdown(context.Background())
+				}()
+				go func() {
+					defer wg.Done()
+					tr.sess.beginShutdown(context.Background())
+				}()
+				wg.Wait()
+				tr.sess.mu.Lock()
+				hasFn := tr.sess.shutdown != nil
+				tr.sess.mu.Unlock()
+				if !hasFn {
+					done := make(chan struct{})
+					tr.sess.setShutdown(func(context.Context) error {
+						tr.shutdownRuns.Add(1)
+						close(done)
+						return nil
+					})
+					select {
+					case <-done:
+					case <-time.After(time.Second):
+						rt.Fatal("late setShutdown did not trigger queued shutdownCtx")
+					}
+				}
+				if got := tr.shutdownRuns.Load(); got != 1 {
+					rt.Fatalf("shutdown callback ran %d times, want 1", got)
+				}
+
+			case "drain_now":
+				if len(live) == 0 {
+					if err := h.drain(context.Background()); err != nil {
+						rt.Fatalf("idle drain returned error: %v", err)
+					}
+				} else {
+					cctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					if err := h.drain(cctx); !errors.Is(err, context.Canceled) {
+						rt.Fatalf("canceled active drain = %v, want context.Canceled", err)
+					}
+				}
+
+			case "drain_concurrent_release":
+				if len(live) == 0 {
+					continue
+				}
+				drainDone := make(chan error, 1)
+				go func() {
+					dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					drainDone <- h.drain(dctx)
+				}()
+				var relWG sync.WaitGroup
+				for _, tr := range live {
+					relWG.Add(1)
+					go func(tr *tracked) {
+						defer relWG.Done()
+						h.release(tr.sess)
+						tr.sess.markTerminalQueued()
+					}(tr)
+				}
+				relWG.Wait()
+				live = nil
+				clear(expectedPerMachine)
+				select {
+				case err := <-drainDone:
+					if err != nil {
+						rt.Fatalf("concurrent drain after releasing all streams failed: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					rt.Fatal("concurrent drain deadlocked after releasing all streams")
+				}
+			}
+
+			checkInvariants()
+		}
+
+		// Clean up any remaining active sessions and pending tails at the end of the trace and verify idle drain returns nil.
+		for _, tr := range live {
+			h.closeSession(tr.sess, "end")
+		}
+		live = nil
+		for _, tr := range pending {
+			tr.sess.markTerminalQueued()
+		}
+		pending = nil
+		clear(expectedPerMachine)
+		checkInvariants()
+		if err := h.drain(context.Background()); err != nil {
+			rt.Fatalf("final idle drain failed: %v", err)
+		}
+	})
 }

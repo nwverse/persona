@@ -7,8 +7,9 @@ import { t as tr } from "../i18n";
 import { countUse } from "../lib/ui-placement-activation";
 import { markId } from "../lib/agent-kind";
 import { useSidebarUsageMode, useUsageAlertAt } from "../lib/sidebar-usage";
+import { maskUsageAccountText, usageAccountShortPrefix, useUsageAccountsHidden } from "../lib/usage-account-mask";
 import { providerTitle, usagePools, type UsagePool } from "../lib/usage-pools";
-import { canonicalUsageProvider, displayUsageAccounts, hasCurrentUsageReading, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarUsageNotices, sidebarWindowTitle, sourceNames, tightestRemaining, usageUnreadSeats, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type RemainingTone, type SidebarUsageItem, type UnconnectedProvider, type UnreadUsageSeat, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
+import { canonicalUsageProvider, displayUsageAccounts, hasCurrentUsageReading, isHistoricalCodexReading, liveAccounts, protectReserve, remainingPercent, remainingTone, selectSidebarUsageItems, sidebarUsageNeedsAttention, sidebarUsageNotices, sidebarWindowTitle, sourceNames, tightestRemaining, usageUnreadSeats, usageWindowPinId, usedPercent, usePinnedUsageAccounts, useUsagePercentScale, useUsageWindows, type RemainingTone, type SidebarUsageItem, type UnconnectedProvider, type UnreadUsageSeat, type UsageAccount, type UsagePercentScale, type UsageWindow } from "../lib/usage-windows";
 import { AgentMark } from "../ui/AgentMark";
 import { cx } from "../ui/atoms";
 import { Icon } from "../ui/icons";
@@ -17,6 +18,7 @@ import { lazyDialog } from "./LazyOverlay";
 import type { RootOverlayProps } from "./shell/root-overlays";
 import type { SidebarUsageVariant } from "./sidebar-placements";
 import { USAGE_TONE_BG as TONE_BG, USAGE_TONE_TEXT as TONE_TEXT, UsageStripRingVisual } from "./UsageRing";
+import { renderUsageAccountText } from "./UsageAccountText";
 export { TONE_BG, TONE_TEXT };
 
 function StripRing(props: Parameters<typeof UsageStripRingVisual>[0]) {
@@ -44,9 +46,10 @@ function stripMarkAgent(provider: string, model?: string): string {
 }
 
 /** Short distinguishing token when multiple dense-mode items share the same brand icon (e.g. multiple Codex seats). */
-function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
+function collisionLabel(account: UsageAccount, w?: UsageWindow, hidden = false): string {
   if (w?.label) return w.label;
   const raw = account.name.trim();
+  if (hidden && raw.includes("@")) return usageAccountShortPrefix(raw);
   const at = raw.indexOf("@");
   if (at > 0) return raw.slice(0, Math.min(at, 4));
   const prov = canonicalUsageProvider(account.provider);
@@ -57,6 +60,8 @@ function collisionLabel(account: UsageAccount, w?: UsageWindow): string {
 /** What one ring of the strip says, for an account, one of its windows or a gateway's account pool. */
 interface QuotaView {
   name: string;
+  /** Accessible/tooltip-safe name (emails replaced with "Account hidden" when masked). */
+  safeName: string;
   /** Name and share in words, for the tooltip and the accessible label. */
   words: string;
   ringLabel: string;
@@ -73,7 +78,7 @@ interface QuotaView {
 }
 
 /** `tightest`: name the window that decides an account's share too, where the strip has room for one item only. */
-function accountView({ account: a, ...item }: Extract<SidebarUsageItem, { kind: "account" | "window" }>, scale: UsagePercentScale, tightest = false): QuotaView {
+function accountView({ account: a, ...item }: Extract<SidebarUsageItem, { kind: "account" | "window" }>, scale: UsagePercentScale, tightest = false, hidden = false): QuotaView {
   const w = "window" in item ? item.window : undefined;
   const headroom = (win: UsageWindow) => remainingPercent(win.used_percent) - (protectReserve(win.protect_percent) ?? 0);
   const named = w ?? (tightest && a.windows.length > 0 ? a.windows.reduce((best, cur) => (headroom(cur) < headroom(best) ? cur : best)) : undefined);
@@ -82,9 +87,10 @@ function accountView({ account: a, ...item }: Extract<SidebarUsageItem, { kind: 
   const value = scale === "used" ? used : remaining;
   const percent = shown(value);
   const name = w ? sidebarWindowTitle(a, w) : a.name;
-  const fullName = named ? `${name} ${named.label}` : name;
+  const safeName = maskUsageAccountText(name, hidden);
+  const fullName = named ? `${safeName} ${named.label}` : safeName;
   return {
-    name, value, tone: remainingTone(remaining, reserve), stale: a.stale, text: percent, windowLabel: named?.label,
+    name, safeName, value, tone: remainingTone(remaining, reserve), stale: a.stale, text: percent, windowLabel: named?.label,
     words: `${fullName} · ${scale === "used" ? tr("usage.used_short", { percent }) : tr("usage.left_short", { percent })}`,
     ringLabel: scale === "used" ? tr("usage.used_label", { name: fullName, percent }) : tr("usage.remaining_label", { name: fullName, percent }),
     sources: sourceNames(a).join(" · "),
@@ -95,7 +101,7 @@ function accountView({ account: a, ...item }: Extract<SidebarUsageItem, { kind: 
  *  reading there is nothing to say of now. */
 function poolView(p: UsagePool, name: string, scale: UsagePercentScale): QuotaView {
   const { available, total, average, reported } = p;
-  const view = { name, tone: p.tone, stale: p.stale, sources: p.gateway };
+  const view = { name, safeName: name, tone: p.tone, stale: p.stale, sources: p.gateway };
   if (p.stale) return { ...view, text: "—", words: name, ringLabel: `${name} · ${tr("usage.stale_title")}` };
   const seats = tr(reported ? "usage.composer_pool_available" : "usage.composer_pool_with_quota", { available, total });
   const count = `${name} · ${seats}`;
@@ -125,6 +131,7 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
   useEscapeClose(open, () => setOpen(false));
   const pinnedIds = usePinnedUsageAccounts();
   const percentScale = useUsagePercentScale();
+  const accountsHidden = useUsageAccountsHidden();
   const live = displayUsageAccounts(accounts, fixed);
   const pools = usagePools(accounts, unread, fixed);
   const { items } = selectSidebarUsageItems(live, pinnedIds, attentionOnly, pools);
@@ -165,6 +172,7 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
     const { agent, id } = resolvedAgents[idx];
     if (item.kind === "balance") {
       const a = item.account;
+      const safeName = maskUsageAccountText(a.name, accountsHidden);
       const amount = a.balance ? `${a.balance.currency} ${a.balance.amount}`.trim() : "—";
       return [
         item.key,
@@ -175,24 +183,26 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
             compact ? "gap-0.5" : "gap-1",
             dense ? "shrink-0" : "min-w-0 flex-1",
           )}
-          title={`${a.name} · ${amount}`}
+          title={`${safeName} · ${amount}`}
         >
-          <AgentMark agent={agent} label={a.name} size={compact ? 12 : 13} decorative className={cx("text-ink", a.stale && "opacity-60")} />
-          <span className={dense ? "sr-only" : ITEM_NAME}>{a.name}</span>
+          <AgentMark agent={agent} label={safeName} size={compact ? 12 : 13} decorative className={cx("text-ink", a.stale && "opacity-60")} />
+          <span className={dense ? "sr-only" : ITEM_NAME}>
+            {dense ? safeName : renderUsageAccountText(a.name, accountsHidden)}
+          </span>
           <span className={cx(ITEM_VALUE, !a.stale && (!a.balance || Number(a.balance.amount) === 0) ? "text-orange" : "text-ink-2")}>{amount}</span>
         </span>,
       ];
     }
-    const view = item.kind === "pool" ? poolView(item.pool, poolName(item.pool), percentScale) : accountView(item, percentScale);
+    const view = item.kind === "pool" ? poolView(item.pool, poolName(item.pool), percentScale) : accountView(item, percentScale, false, accountsHidden);
     const title = [view.words, view.sources && tr("usage.sources_title", { sources: view.sources }), view.stale && tr("usage.stale_title")].filter(Boolean).join(" · ");
     const subtag = dense && !compact && (markCounts.get(id) ?? 0) > 1
-      ? item.kind === "pool" ? item.pool.gateway.slice(0, 4) : collisionLabel(item.account, item.kind === "window" ? item.window : undefined)
+      ? item.kind === "pool" ? item.pool.gateway.slice(0, 4) : collisionLabel(item.account, item.kind === "window" ? item.window : undefined, accountsHidden)
       : "";
     return [
       item.key,
       <span
         data-usage-item={item.kind === "pool" ? "pool" : "quota"}
-        data-usage-window={item.kind === "window" ? item.key : undefined}
+        data-usage-window={item.kind === "window" ? (accountsHidden ? maskUsageAccountText(usageWindowPinId(maskUsageAccountText(item.account.id, true), item.window), true) : item.key) : undefined}
         className={cx(
           "flex max-w-full items-center overflow-hidden",
           compact ? "gap-0.5" : "gap-1",
@@ -207,10 +217,12 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
           label={view.ringLabel}
           valueText={view.seats}
           agent={agent}
-          markLabel={view.name}
+          markLabel={view.safeName}
           compact={compact}
         />
-        <span className={dense ? "sr-only" : ITEM_NAME}>{view.name}</span>
+        <span className={dense ? "sr-only" : ITEM_NAME}>
+          {dense ? view.safeName : renderUsageAccountText(view.name, accountsHidden)}
+        </span>
         {view.windowLabel && <span className={dense ? "sr-only" : "shrink-0 whitespace-nowrap text-submeta text-ink-3"}>{view.windowLabel}</span>}
         {subtag && <span data-usage-subtag className="min-w-0 truncate whitespace-nowrap text-submeta text-ink-3">{subtag}</span>}
         <span className={cx(ITEM_VALUE, "font-medium", view.stale || !view.tone ? "text-ink-2" : TONE_TEXT[view.tone])}>{view.text}</span>
@@ -220,16 +232,18 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
 
   for (const a of notices) {
     const text = a.notice?.trim() || a.headline?.trim() || "";
+    const safeName = maskUsageAccountText(a.name, accountsHidden);
+    const safeText = maskUsageAccountText(text, accountsHidden);
     entries.push([
       `n:${a.id}`,
       <span
-        data-usage-notice-strip={a.id}
+        data-usage-notice-strip={maskUsageAccountText(a.id, accountsHidden)}
         className={cx("flex min-w-0 items-center gap-1.5 overflow-hidden", wrap ? "basis-full" : "flex-1")}
-        title={`${a.name} · ${text}`}
+        title={`${safeName} · ${safeText}`}
       >
         <span className={cx("h-2 w-2 shrink-0 rounded-full bg-orange", a.stale && "opacity-60")} aria-hidden="true" />
-        <span className={cx("min-w-0 truncate text-submeta text-ink-2", wrap && "max-w-1/2")}>{a.name}</span>
-        <span className={cx("min-w-0 flex-1 text-submeta text-ink-3", !wrap && "truncate")}>{text}</span>
+        <span className={cx("min-w-0 truncate text-submeta text-ink-2", wrap && "max-w-1/2")}>{renderUsageAccountText(a.name, accountsHidden)}</span>
+        <span className={cx("min-w-0 flex-1 text-submeta text-ink-3", !wrap && "truncate")}>{renderUsageAccountText(text, accountsHidden)}</span>
       </span>,
     ]);
   }
@@ -258,30 +272,31 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
       const { agent } = resolvedAgents[0];
       if (primary.kind === "balance") {
         const a = primary.account;
+        const safeName = maskUsageAccountText(a.name, accountsHidden);
         const amount = a.balance ? `${a.balance.currency} ${a.balance.amount}`.trim() : "—";
         const warn = !a.balance || Number(a.balance.amount) === 0;
-        triggerLabel = `${tr("usage.title")} · ${a.name} · ${amount}`;
+        triggerLabel = `${tr("usage.title")} · ${safeName} · ${amount}`;
         compactBody = (
           <span data-usage-item="balance" className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-            <AgentMark agent={agent} label={a.name} size={12} decorative className={cx("text-ink", a.stale && "opacity-60")} />
+            <AgentMark agent={agent} label={safeName} size={12} decorative className={cx("text-ink", a.stale && "opacity-60")} />
             <span className={cx(ITEM_VALUE, "font-medium", warn && !a.stale ? "text-orange" : "text-ink-2")}>{amount}</span>
             {warn && <Icon name="warning" size={11} stroke={2.1} className={cx("shrink-0 text-orange", a.stale && "opacity-60")} aria-hidden="true" />}
           </span>
         );
         iconBody = (
           <span className="relative inline-flex items-center justify-center">
-            <AgentMark agent={agent} label={a.name} size={14} decorative className={cx("text-ink", a.stale && "opacity-60")} />
+            <AgentMark agent={agent} label={safeName} size={14} decorative className={cx("text-ink", a.stale && "opacity-60")} />
             {warn && !a.stale && <span aria-hidden="true" data-usage-alert="orange" className="absolute -top-1 -right-1 size-1.5 rounded-full bg-orange ring-1 ring-surface" />}
           </span>
         );
       } else {
-        const view = primary.kind === "pool" ? poolView(primary.pool, poolName(primary.pool), percentScale) : accountView(primary, percentScale, true);
+        const view = primary.kind === "pool" ? poolView(primary.pool, poolName(primary.pool), percentScale) : accountView(primary, percentScale, true, accountsHidden);
         const { tone } = view;
         const alertTone = !view.stale && (tone === "red" || tone === "orange") ? tone : undefined;
-        const ring = { value: view.value, tone, stale: view.stale, label: view.ringLabel, valueText: view.seats, agent, markLabel: view.name };
+        const ring = { value: view.value, tone, stale: view.stale, label: view.ringLabel, valueText: view.seats, agent, markLabel: view.safeName };
         triggerLabel = [tr("usage.title"), view.words, view.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
         compactBody = (
-          <span data-usage-item={primary.kind === "pool" ? "pool" : "quota"} data-usage-window={primary.kind === "window" ? primary.key : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <span data-usage-item={primary.kind === "pool" ? "pool" : "quota"} data-usage-window={primary.kind === "window" ? (accountsHidden ? maskUsageAccountText(usageWindowPinId(maskUsageAccountText(primary.account.id, true), primary.window), true) : primary.key) : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <StripRing {...ring} compact />
             {view.windowLabel && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{view.windowLabel}</span>}
             <span className={cx(ITEM_VALUE, "font-medium", view.stale || !tone ? "text-ink-2" : TONE_TEXT[tone])}>{view.text}</span>
@@ -307,11 +322,13 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
       }
     } else if (primaryNotice) {
       const text = primaryNotice.notice?.trim() || primaryNotice.headline?.trim() || "";
-      triggerLabel = `${tr("usage.title")} · ${primaryNotice.name} · ${text}`;
+      const safeName = maskUsageAccountText(primaryNotice.name, accountsHidden);
+      const safeText = maskUsageAccountText(text, accountsHidden);
+      triggerLabel = `${tr("usage.title")} · ${safeName} · ${safeText}`;
       compactBody = (
-        <span data-usage-notice-strip={primaryNotice.id} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        <span data-usage-notice-strip={maskUsageAccountText(primaryNotice.id, accountsHidden)} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <Icon name="warning" size={12} stroke={2.1} className={cx("shrink-0 text-orange", primaryNotice.stale && "opacity-60")} aria-hidden="true" />
-          <span className="min-w-0 truncate text-submeta text-ink-2">{primaryNotice.name}</span>
+          <span className="min-w-0 truncate text-submeta text-ink-2">{renderUsageAccountText(primaryNotice.name, accountsHidden)}</span>
         </span>
       );
       iconBody = <Icon name="warning" size={14} stroke={2} className={cx("text-orange", primaryNotice.stale && "opacity-60")} aria-hidden="true" />;

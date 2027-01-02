@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/phonewrite/phonewritestore"
 )
 
 // The phone write-queue list and cancel routes. The hub root owns queue persistence, the claim
@@ -16,8 +16,8 @@ import (
 type PhoneWriteList = phoneWriteList
 
 type phoneWriteList struct {
-	Items        []db.PhoneWrite `json:"items"`
-	PendingCount int             `json:"pending_count"`
+	Items        []phonewritestore.PhoneWrite `json:"items"`
+	PendingCount int                          `json:"pending_count"`
 }
 
 // Cancellation outcomes the root state machine returns; the route maps them to the same statuses
@@ -36,7 +36,7 @@ type phoneWriteDeps struct {
 	// List returns the queued writes (or only id when given) and the pending count.
 	List func(ctx context.Context, id string) (PhoneWriteList, error)
 	// Cancel cancels one write and returns it; the returned error classifies the outcome.
-	Cancel func(ctx context.Context, id string) (*db.PhoneWrite, error)
+	Cancel func(ctx context.Context, id string) (*phonewritestore.PhoneWrite, error)
 }
 
 // RegisterPhoneWriteRoutes mounts GET /api/v1/phone/write-queue and

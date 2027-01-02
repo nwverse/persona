@@ -33,7 +33,7 @@ func TestTaskHandoffPolicyMentions(t *testing.T) {
 		t.Fatal("missing decisions")
 	}
 	const title = "Water planning"
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		if p.Query != title || private || len(p.Projects) != 1 || p.Projects[0] != "orchard" {
 			t.Fatal("unexpected outbound query or scope")
 		}
@@ -68,7 +68,7 @@ func TestTaskHandoffUsesBriefAndTitle(t *testing.T) {
 	const title = "Water planning"
 	const goal = "Inspect reservoir capacity"
 	calls := 0
-	c := NewWithSync(newHost(t), semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+	c := newHost(t).componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		calls++
 		if p.Query != goal+"\n"+title {
 			t.Fatal("unexpected query")
@@ -86,7 +86,7 @@ func TestTaskHandoffUsesBriefAndTitle(t *testing.T) {
 
 func TestTaskHandoffReportsTimeoutAndDenial(t *testing.T) {
 	h := newHost(t)
-	c := NewWithSync(h, delayedFacts{delay: 3 * time.Second})
+	c := h.componentWithSync(delayedFacts{delay: 3 * time.Second})
 	for _, tc := range []struct {
 		query, want string
 		outward     bool

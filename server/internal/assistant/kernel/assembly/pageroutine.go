@@ -33,7 +33,14 @@ type pageRoutinePorts struct {
 // construction time so none can be silently dropped.
 func NewPageRoutine(base platform.Base, sessions platform.SessionLookup, p PageRoutinePorts) *pageroutine.Component {
 	requirePageRoutinePorts(base, sessions, p)
-	return pageroutine.New(pageRoutineHost{Base: base, SessionLookup: sessions, pageRoutinePorts: p})
+	runtime := pageRoutineRuntime{ports: p}
+	return pageroutine.New(
+		pageRoutineHost{Base: base, SessionLookup: sessions},
+		pageroutine.WithMachineIdentity(p.CanonicalMachine, p.SameMachine),
+		pageroutine.WithCallerPolicy(p.GuestOf, p.BackgroundSupervisor, p.OutwardReader),
+		pageroutine.WithSessionOrigin(p.SessionOrigin),
+		pageroutine.WithComponents(p.Schedule, func() pageroutine.Runtime { return runtime }, p.Pages),
+	)
 }
 
 func requirePageRoutinePorts(base platform.Base, sessions platform.SessionLookup, p PageRoutinePorts) {
@@ -58,30 +65,9 @@ func requirePageRoutinePorts(base platform.Base, sessions platform.SessionLookup
 type pageRoutineHost struct {
 	platform.Base
 	platform.SessionLookup
-	pageRoutinePorts
 }
 
 var _ pageroutine.Host = pageRoutineHost{}
-
-func (h pageRoutineHost) CanonicalMachine(machine string) string {
-	return h.pageRoutinePorts.CanonicalMachine(machine)
-}
-
-func (h pageRoutineHost) GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error) {
-	return h.pageRoutinePorts.GuestOf(ctx, machine, session)
-}
-
-func (h pageRoutineHost) BackgroundSupervisor(ctx context.Context, session string) bool {
-	return h.pageRoutinePorts.BackgroundSupervisor(ctx, session)
-}
-
-func (h pageRoutineHost) OutwardReader(ctx context.Context, machine string, session string) bool {
-	return h.pageRoutinePorts.OutwardReader(ctx, machine, session)
-}
-
-func (h pageRoutineHost) PageRoutineRuntime() pageroutine.Runtime {
-	return pageRoutineRuntime{ports: h.pageRoutinePorts}
-}
 
 type pageRoutineRuntime struct{ ports pageRoutinePorts }
 
@@ -91,21 +77,3 @@ func (r pageRoutineRuntime) Starts() *sessionauth.PageRoutineStartBook { return 
 func (r pageRoutineRuntime) StartingCount(machine string) int          { return r.ports.StartingCount(machine) }
 func (r pageRoutineRuntime) AccessChanged(ctx context.Context)         { r.ports.AccessChanged(ctx) }
 func (r pageRoutineRuntime) DiscoveryChanged()                         { r.ports.DiscoveryChanged() }
-
-func (h pageRoutineHost) SameMachine(a string, b string) bool {
-	return h.pageRoutinePorts.SameMachine(a, b)
-}
-
-func (h pageRoutineHost) Schedule() *schedule.Component { return h.pageRoutinePorts.Schedule() }
-
-func (h pageRoutineHost) SessionOrigin(ctx context.Context, machine string, session string) (origin, originMachine, ref string, found bool, err error) {
-	return h.pageRoutinePorts.SessionOrigin(ctx, machine, session)
-}
-
-func (h pageRoutineHost) Pages() pageroutine.Pages {
-	pages := h.pageRoutinePorts.Pages()
-	if pages == nil {
-		panic("assembly.pageRoutineHost: nil Pages collaborator")
-	}
-	return pages
-}

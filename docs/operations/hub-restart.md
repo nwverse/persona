@@ -326,7 +326,7 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
 
 - node: between the local resident node and the hub there is only a relay; after a hub restart it reconnects within 0.2 s and takes over the chats; ssh computers still reconnect in 2–8 s, hidden from clients by the warm start.
 - A node that disconnects and comes right back: the running hub keeps showing that machine unchanged for **5 s**
-  (`reconnectGrace`, `detach` in the manager's `devices/conn.go`), without changing that budget. Scheduling uses the same availability rule and calls wait for the
+  (or **12 s** for remote `service` connector machines; `defaultReconnectGrace` in `devices/warm.go`, `detach` in the manager's `devices/conn.go`), without changing that budget. Scheduling uses the same availability rule and calls wait for the
   reconnect. A planned `node.restarting` announcement avoids failure backoff on the old path; interruptions of the initial engine/node.info handshake retry within
   its existing 40-second budget instead of producing an immediate offline report. Only an explicit pre-execution `node_restarting` refusal or a call suspended
   before writing can retry; writes whose result is unknown cannot. A node still absent after the existing grace is genuinely offline. Persona Link computers

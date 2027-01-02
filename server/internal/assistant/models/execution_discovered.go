@@ -422,7 +422,7 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 		for _, id := range ModelConfigIDs {
 			readRecord(id, "model_config:"+id)
 		}
-		for _, tv := range s.host.TaskViews(ctx) {
+		for _, tv := range s.taskViews(ctx) {
 			readRecord("task."+tv.ID, "task:"+tv.ID)
 		}
 	}
@@ -1055,7 +1055,7 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
 	c.pruneDisallowedModelPicks(ctx, invalidateMachine)
-	c.host.ProfileChanged(ctx)
+	c.profileChanged(ctx)
 	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")

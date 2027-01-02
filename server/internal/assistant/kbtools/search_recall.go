@@ -133,7 +133,7 @@ func (r *searchSceneReader) PrimaryMemorySceneReads(ctx context.Context, bounds 
 func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool) ([]assistantwire.KBSemanticMatch, recallStatus) {
 	caller := kbrel.CallerFromContext(ctx)
 	guest := guestPartition(ctx)
-	if guest == "" && (c.host.OutwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
+	if guest == "" && (c.outwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
 		return nil, recallDenied
 	}
 	reader, ok := c.memorySource.(memorySearchReader)
@@ -161,8 +161,12 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		params.Projects = []string{project}
 	}
 	var callerFacts CallerFacts
-	if c.callerAuthority != nil {
-		callerFacts, _ = c.callerAuthority.RetireCallerFacts(readCtx)
+	if !isNilValue(c.callerAuthority) {
+		var err error
+		callerFacts, err = c.callerAuthority.RetireCallerFacts(readCtx)
+		if err != nil {
+			callerFacts = CallerFacts{}
+		}
 	}
 	params.CallerScene = searchCallerScene(ctx, guest, space, callerFacts)
 	if guest == "" && space == "" && len(params.Projects) == 0 && callerFacts.isLeader && callerFacts.boundProject != "" {

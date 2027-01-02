@@ -128,7 +128,7 @@ func (c *Component) inheritanceInputs(ctx context.Context) (inheritanceInputs, e
 			add(catalogPluginPurpose(lang, v.ID, v.Name))
 		}
 	}
-	tasks := c.host.TaskViews(ctx)
+	tasks := c.taskViews(ctx)
 	if tasks == nil {
 		return inputs, i18n.Err("assistant-models.err_read_tasks")
 	}

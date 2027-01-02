@@ -21,7 +21,7 @@ func TestCriteriaReportRejectsChangedTask(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	ctx := context.Background()
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"new first criterion", "new second criterion"}, 0)
-	err := s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "old first criterion"}}, time.Now())
+	_, err := s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "old first criterion"}}, time.Now())
 	if err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("stale report: %v", err)
 	}

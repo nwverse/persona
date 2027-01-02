@@ -584,6 +584,47 @@ var movedClusters = []struct {
 		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
 		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
 	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
+	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
+		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
+		"ActiveStopLossSnapshot", "ListStopLossDirectives",
+	}},
+	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
+		"ProjectReviewDelivery",
+		"RecordProjectReview", "NextProjectReview", "RetryProjectReview", "SettleProjectReview",
+		"ReserveProjectReviewHistory", "DowngradeProjectReview",
+		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
+	}},
+	// Conversation-start deduplication receipt persistence (#34788, #53509): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/startops/startopstore", []string{"assistant_start_ops.go"}, []string{
+		"AssistantStartOpState", "AssistantStartOpPending", "AssistantStartOpDone",
+		"AssistantStartOpFailed", "AssistantStartOpUnknown", "ParseAssistantStartOpState",
+		"AssistantStartOp",
+		"BeginAssistantStartOp", "BindAssistantStartTarget", "FinishAssistantStartOp",
+		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
+		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
@@ -980,6 +1021,15 @@ var movedClusters = []struct {
 		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
+	// The first part of the to-dos' read model (#43445): the pushed read's validator, the timeline's feed rules, the
+	// repository gate's inputs and the request echo filter. The row lists the names that left the root and those the
+	// package exports. todo_revision.go, todo_timeline.go and todo_projection.go stay as the root's callers, so only the
+	// echo filter's file has a prefix; the alias todoRevisionPrefs, the constant todoTimelineFeedCap and the gate's
+	// one-line functions stay for the root's other callers.
+	{"assistant", "assistant/todo/readmodel", []string{"task_brief_request_echo"}, []string{
+		"withoutRequestEcho", "withGoalReview", "todoRevisionMatches", "todoTimelineDecisions", "repoGatePRObservations", "toRepoGatePR",
+		"Reader", "Prefs", "RevisionMatches", "WithoutRequestEcho", "RepoGateInputs", "LinkedRepoGateInputs", "pullRequestsSeen",
+		"Timeline", "TimelineFeed", "TimelineFeedCap", "TimelineKinds", "NamesItsMachines"}},
 	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
 	// read, checked and laid over the hello, with the project review's section. main.go, service.go, bus.go, the other
 	// callers and the root's tests call ownconfig.Read and ReadCommandGatePolicy directly; the root's tests that go
@@ -1747,6 +1797,17 @@ var movedClusters = []struct {
 		"a2aInteractionRecorder", "a2aWakeFailure", "a2aWakeKey", "a2aWakeSenderKey",
 		"a2aWakeSenderMax", "a2aAssistantWakeAllowed", "a2aCannotDeliverReason",
 		"a2aIsManagedWaitingReason", "a2aReportSuperseded",
+	}},
+	// The sentinel recovery (#43445, #18675): the bounded automatic resume of an Agent whose turn ended on the runtime's
+	// "No response requested." stand-in, with its budget document, its in-flight deliveries and their drain. The root
+	// keeps sentinel_wire.go (the Host and the accessor), which does not match the prefix. The check reads no methods,
+	// so the names are the package-level ones the old file declared.
+	{"assistant", "assistant/task/sentinel", []string{"supervise_sentinel_recovery"}, []string{
+		"sentinelRecoveryKey", "sentinelRecoveryMaxNudgesDefault", "sentinelRecoveryGapDefault",
+		"sentinelNotReadyMostDefault", "sentinelRecoveryPromptMarker", "sentinelRecoveryGap", "sentinelNotReadyMost",
+		"sentinelEpisode", "sentinelRecoveryDoc", "sentinelRecoveryMaxNudges", "sentinelRecoveryCap",
+		"sentinelNudgeDelivery", "sentinelReadyTarget", "firstAgentMachine", "sentinelWorkerUnreadable",
+		"sentinelNotReadyEscalationDetail", "firstAgentSession", "sentinelRecoveryMsgID",
 	}},
 	// Stage 2 PEER-1 (#34788): the stateful node dial/link/pair/tunnel/auth core
 	// converged into the existing hub/federation application package beside task

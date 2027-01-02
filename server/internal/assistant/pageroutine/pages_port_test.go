@@ -73,9 +73,11 @@ type narrowPagesHost struct {
 	accessChanged int
 }
 
-func (h *narrowPagesHost) Pages() Pages                  { return h.pages }
-func (h *narrowPagesHost) PageRoutineRuntime() Runtime   { return h }
 func (h *narrowPagesHost) AccessChanged(context.Context) { h.accessChanged++ }
+
+func (h *narrowPagesHost) options() []Option {
+	return append(h.fakeHost.options(), WithComponents(nil, func() Runtime { return h }, func() Pages { return h.pages }))
+}
 
 func TestPagesNarrowPortWithoutViewsComponent(t *testing.T) {
 	ctx := context.Background()
@@ -91,7 +93,7 @@ func TestPagesNarrowPortWithoutViewsComponent(t *testing.T) {
 		}
 		pages := &recordingPages{manager: true, store: st, dashboardsOn: true}
 		h := &narrowPagesHost{fakeHost: base, pages: pages}
-		c := New(h)
+		c := New(h, h.options()...)
 
 		c.Unbound(ctx, "rt_1")
 		if h.accessChanged != 1 {
@@ -115,7 +117,7 @@ func TestPagesNarrowPortWithoutViewsComponent(t *testing.T) {
 		st := &narrowUnbindStore{unboundRow: draft, fullRow: draft}
 		pages := &recordingPages{manager: true, store: st, dashboardsOn: true}
 		h := &narrowPagesHost{fakeHost: base, pages: pages}
-		c := New(h)
+		c := New(h, h.options()...)
 
 		c.Unbound(ctx, "rt_draft")
 		if pages.redrawnID != draft.ID || pages.changedID != "" {
@@ -127,7 +129,7 @@ func TestPagesNarrowPortWithoutViewsComponent(t *testing.T) {
 		_, base := newFake(t)
 		pages := &recordingPages{manager: true}
 		h := &narrowPagesHost{fakeHost: base, pages: pages}
-		c := New(h)
+		c := New(h, h.options()...)
 
 		c.StatusChanged("pg_0000000000000003")
 		if pages.changedID != "pg_0000000000000003" || pages.changedKind != views.PageStatus {

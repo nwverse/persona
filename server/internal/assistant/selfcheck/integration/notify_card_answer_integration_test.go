@@ -73,8 +73,8 @@ func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*testing.T
 	}
 	store := repositorystore.New(managerDB)
 	hubProc.start()
-	app := dialRealApp(t, hubProc.url, realOwnerToken)
 	// The Manager has its computers, as in production: cards are recorded, routed and answered by its fleet.
+	// Connect the default manager before dialing the app so the Hub's initial-hello admission gate is open.
 	fleet, logs := node.Fleet(), &capturedLog{}
 	bh := assistant.NewBusHub(assistant.BusOptions{ID: realManagerID, Hub: hubProc.url, Token: realManagerToken, Logf: logs.Logf,
 		Backoff: 20 * time.Millisecond, Outbox: store, Devices: fleet})
@@ -88,6 +88,7 @@ func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*testing.T
 	if err := bh.WaitConnected(ctx); err != nil {
 		t.Fatalf("manager did not connect: %v", err)
 	}
+	app := dialRealApp(t, hubProc.url, realOwnerToken)
 	return &cardAnswerEnv{t: t, hub: hubProc, app: app, svc: svc, db: managerDB, store: store}
 }
 

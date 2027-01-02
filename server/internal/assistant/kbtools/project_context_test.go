@@ -33,7 +33,7 @@ func TestWorkspaceKBGetCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := &workspaceReader{}
-	c := NewWithSync(h, reader)
+	c := h.componentWithSync(reader)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	read := func(ctx context.Context, section string, want bool) {
 		t.Helper()

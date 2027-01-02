@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -16,15 +17,13 @@ import (
 )
 
 func TestCriterionArtifactsCaptureObservedHead(t *testing.T) {
-	task := todobook.Todo{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
+	task := todobook.Todo{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: strings.Repeat("a", 40)}}
 	input := []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: task.PRStatus.URL}}
-	got, err := cleanCriterionArtifacts(task, "", input)
-	if err != nil || got[0].HeadOid != "observed-head" {
+	if got, err := cleanCriterionArtifactsForSession(task, "", "", input, prvalidation.Settings{}, nil); err != nil || got[0].HeadOid != task.PRStatus.HeadOID || got[0].VersionUnverified {
 		t.Fatalf("registered: %+v, %v", got, err)
 	}
-	input[0].HeadOid = "checked-head"
-	got, err = cleanCriterionArtifacts(task, "", input)
-	if err != nil || got[0].HeadOid != "checked-head" {
+	input[0].HeadOid = strings.Repeat("b", 40)
+	if got, err := cleanCriterionArtifactsForSession(task, "", "", input, prvalidation.Settings{}, nil); err != nil || got[0].HeadOid != input[0].HeadOid || got[0].VersionUnverified {
 		t.Fatalf("overwrote checked head: %+v, %v", got, err)
 	}
 }
@@ -39,7 +38,7 @@ func TestCriterionArtifactsAgentReviewAndClone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.recordCriterionReports(ctx, task, "box", "s1", reports, at); err != nil {
+	if _, err = s.recordCriterionReports(ctx, task, "box", "s1", reports, at); err != nil {
 		t.Fatal(err)
 	}
 	got := todoNow(s, task.ID).Supervision
@@ -61,7 +60,7 @@ func TestCriterionArtifactsPersistAcrossRestart(t *testing.T) {
 	s, f, task := newSupervisedServiceOn(t, database)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindDeploy, Build: "build-persisted"}
-	if err := s.recordCriterionReports(context.Background(), task, "box", "s1", []criterionReport{{Number: 1, State: "met", Artifacts: []assistantwire.CriterionArtifact{artifact}}}, time.Now()); err != nil {
+	if _, err := s.recordCriterionReports(context.Background(), task, "box", "s1", []criterionReport{{Number: 1, State: "met", Artifacts: []assistantwire.CriterionArtifact{artifact}}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	restarted := newServiceOn(t, f, database)

@@ -933,6 +933,28 @@ export_replay!(
 );
 #[cfg(feature = "lookup-background-presets")]
 export_replay!(persona_core_project_onboard_presets, onboard_presets, REPLAY_LIMIT);
+#[cfg(feature = "handoff-replay")]
+export_replay!(persona_core_project_preview_handoff, preview_handoff, REPLAY_LIMIT);
+#[cfg(feature = "handoff-replay")]
+export_replay!(persona_core_project_plan_continuation, plan_continuation, REPLAY_LIMIT);
+#[cfg(feature = "handoff-replay")]
+export_replay!(persona_core_project_persona_cards, persona_cards, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_port_halfclose, port_halfclose, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_handoff_todo_sync, handoff_todo_sync, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_plan_snapshot, plan_snapshot, REPLAY_LIMIT);
+#[cfg(feature = "task-review-replay")]
+export_replay!(persona_core_project_task_repositories, task_repositories, REPLAY_LIMIT);
+#[cfg(feature = "task-review-replay")]
+export_replay!(persona_core_project_question_review, question_review, REPLAY_LIMIT);
+#[cfg(feature = "task-review-replay")]
+export_replay!(
+    persona_core_project_runtime_policy_rotation,
+    runtime_policy_rotation,
+    REPLAY_LIMIT
+);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

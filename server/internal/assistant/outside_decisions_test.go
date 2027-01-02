@@ -191,9 +191,14 @@ func TestOutsideDecisionSharesSupervisorNeedsYouCount(t *testing.T) {
 					t.Error("the outside decision has no ask on its own row")
 				}
 			}
-			legacy := triageTodos(page.Todos, lookupOf(nil), time.Now(), time.UTC, false)
-			if got := len(legacy.Sections[triageWaiting]); got != 2 {
-				t.Errorf("legacy Needs you count = %d, want one supervisor decision and outside decision %s", got, outside.ID)
+			waiting := 0
+			for _, row := range page.Todos {
+				if !row.Quiet && todoTriageFromProjectionView(row, *row.View, nil).Section == triageWaiting {
+					waiting++
+				}
+			}
+			if got := waiting; got != 2 {
+				t.Errorf("the hub's readers place %d to-dos in Needs you, want one supervisor decision and outside decision %s", got, outside.ID)
 			}
 		})
 	}

@@ -14,7 +14,7 @@ import (
 )
 
 func (c *Component) AgyProfiles(ctx context.Context, machine string) assistantwire.AgyProfiles {
-	if devices := c.host.DeviceLayer(); devices != nil {
+	if devices := c.deviceLayer(); devices != nil {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		if raw, err := devices.CallNode(ctx, machine, assistantwire.AgyProfilesListRPC, nil); err == nil {
@@ -192,12 +192,12 @@ func agyLowWater(accounts []proto.UsageAccount, model string, now time.Time) (us
 }
 
 func (c *Component) RankAgyAccounts(ctx context.Context, machine, model string, profiles assistantwire.AgyProfiles, allowed []string) []string {
-	devices := c.host.DeviceLayer()
+	devices := c.deviceLayer()
 	if devices == nil || len(allowed) == 0 {
 		return nil
 	}
 	active := make(map[string]int)
-	sessions, _ := c.host.NodeSessionsWhere(machine, proto.ActiveAgySession)
+	sessions := c.nodeSessionsWhere(machine, proto.ActiveAgySession)
 	for _, session := range sessions {
 		active[session.Launcher]++
 	}
