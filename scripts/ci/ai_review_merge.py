@@ -1394,6 +1394,9 @@ def run_exact_head_merge(
     can_update_branch = same_repo
 
     if mergeable_state == "dirty" or mergeable is False:
+        disabled = _revoke_unsafe_preexisting_auto_merge(
+            pr, reason=f"PR #{config.pr_number} has merge conflicts (mergeable_state={mergeable_state!r})"
+        )
         if not same_repo:
             comments = gh.list_issue_comments(config.pr_number)
             if not has_conflict_comment_for_head(comments, config.expected_head_sha):
@@ -1406,15 +1409,26 @@ def run_exact_head_merge(
                 if not config.dry_run:
                     gh.create_issue_comment(config.pr_number, notice)
                 log(f"Posted idempotent conflict notice on fork PR #{config.pr_number}")
-                return {"action": "conflict_notified", "head_sha": config.expected_head_sha}
+                return {
+                    "action": "conflict_notified",
+                    "head_sha": config.expected_head_sha,
+                    "disabled_preexisting_auto_merge": disabled,
+                }
             log(f"Conflict notice already posted for fork PR #{config.pr_number} ({config.expected_head_sha[:12]})")
-            return {"action": "conflict_already_notified", "head_sha": config.expected_head_sha}
+            return {
+                "action": "conflict_already_notified",
+                "head_sha": config.expected_head_sha,
+                "disabled_preexisting_auto_merge": disabled,
+            }
         reason = f"PR #{config.pr_number} has merge conflicts (mergeable_state={mergeable_state!r})"
         log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "blocked", "reason": reason}
+        return {"action": "blocked", "reason": reason, "disabled_preexisting_auto_merge": disabled}
 
     if mergeable_state == "behind":
         if can_update_branch:
+            disabled = _revoke_unsafe_preexisting_auto_merge(
+                pr, reason=f"PR #{config.pr_number} is behind base and updating branch"
+            )
             log(f"PR #{config.pr_number} is behind base; requesting update-branch on {config.expected_head_sha[:12]}")
             dispatched_after_update: list[str] = []
             new_head_sha: str | None = None
@@ -1432,18 +1446,21 @@ def run_exact_head_merge(
                 "head_sha": config.expected_head_sha,
                 "new_head_sha": new_head_sha,
                 "dispatched_workflows": dispatched_after_update,
+                "disabled_preexisting_auto_merge": disabled,
             }
         reason = (
             f"PR #{config.pr_number} is behind base on a cross-repository fork; deferring branch update "
             "because GITHUB_TOKEN updates do not trigger fork PR CI workflows"
         )
+        disabled = _revoke_unsafe_preexisting_auto_merge(pr, reason=reason)
         log(f"Not merging PR #{config.pr_number}: {reason}")
-        return {"action": "deferred", "reason": reason}
+        return {"action": "deferred", "reason": reason, "disabled_preexisting_auto_merge": disabled}
 
     if mergeable is None and mergeable_state in ("", "unknown"):
         reason = f"PR #{config.pr_number} mergeability is still computing (unknown); deferring"
+        disabled = _revoke_unsafe_preexisting_auto_merge(pr, reason=reason)
         log(reason)
-        return {"action": "deferred", "reason": reason}
+        return {"action": "deferred", "reason": reason, "disabled_preexisting_auto_merge": disabled}
 
     # Fetch immutable base & head objects and run trusted public repository gates.
     base_branch = str(((pr.get("base") or {}).get("ref")) or "main")

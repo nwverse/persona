@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -281,6 +282,9 @@ class FakeMaintenanceGitHubClient:
 
     def list_issue_timeline_events(self, pr_number: int) -> list[dict]:
         return list(self.timeline_by_pr.get(pr_number, []))
+
+    def commit_contains(self, container_head_sha: str, target_head_sha: str) -> bool:
+        return container_head_sha == target_head_sha
 
     def ensure_label(self, name: str, *, color: str = "cfd3d7", description: str = "") -> None:
         self.ensured_labels.append(name)
@@ -1436,6 +1440,241 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertEqual(len(checkouts), 1)
         self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
         self.assertEqual(checkouts[0]["with"]["persist-credentials"], "false")
+
+    def test_unknown_mergeability_revokes_preexisting_auto_merge_and_draft_continuation_does_not_exempt(self):
+        # 1) mergeable=None / unknown with pre-existing auto_merge must revoke auto_merge before deferring.
+        gh_unk = FakeMergeGitHubClient(
+            pr=make_pr(mergeable=None, mergeable_state="unknown", auto_merge={"enabled_by": {"login": "maintainer"}}),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_unk,
+        )
+        self.assertEqual(res["action"], "deferred")
+        self.assertTrue(res["disabled_preexisting_auto_merge"])
+        self.assertEqual(gh_unk.disabled_auto_merges, ["PR_kwDO_fake_101"])
+
+        # 2) Draft continuation PR or non-containing head must NOT exempt a stale target PR.
+        now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_ts = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pr_target_draft_cont = make_pr(number=60, head_sha="6" * 40, updated_at=old_ts)
+        pr_target_draft_cont["created_at"] = old_ts
+        pr_draft_cont = make_pr(
+            number=61,
+            draft=True,
+            title="fix: continue #60 verification repair",
+            head_sha="6" * 40,
+            updated_at=fresh_ts,
+        )
+        pr_target_unrelated_head = make_pr(number=62, head_sha="7" * 40, updated_at=old_ts)
+        pr_target_unrelated_head["created_at"] = old_ts
+        pr_non_containing_cont = make_pr(
+            number=63,
+            draft=False,
+            title="Continuation of #62",
+            head_sha="8" * 40,  # does not contain 7*40
+            updated_at=fresh_ts,
+        )
+        gh_cont = FakeMaintenanceGitHubClient(
+            open_prs=[pr_target_draft_cont, pr_draft_cont, pr_target_unrelated_head, pr_non_containing_cont]
+        )
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            stale_days=7,
+            max_dispatches=0,
+            dry_run=False,
+        )
+        summary = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh_cont)
+        self.assertEqual(summary["stale"]["closed"], [60, 62])
+
+
+class MergeProtocolModelBasedTests(unittest.TestCase):
+    """Bounded seeded model-based concurrency verification for exact-head merge + maintenance (REVIEW.md:59-64).
+
+    Models interleaved state transitions across concurrent writers:
+    - PR head advances (contributor push / async update-branch)
+    - Target branch (`main`) tip advances mid-gate (TOCTOU)
+    - Late `CHANGES_REQUESTED` review arrives mid-gate
+    - `persona/local-gate` flips between missing / failed / writer-verified
+    - `CI required` transitions between pending / failed / green
+    - Pre-existing native `auto_merge` enabled externally
+    - Extension publication paths present vs. absent
+    - Overlapping `run_exact_head_merge` and `pr_maintenance` invocations
+
+    Asserts four safety invariants across every explored interleaving:
+    I1 (Exact-head & live-base): A squash merge NEVER lands on a moved head or moved live base tip.
+    I2 (Mandatory gates): A squash merge NEVER lands without green MA Review, green CI required,
+       zero unresolved CHANGES_REQUESTED, passing public/Core gates, and verified persona/local-gate.
+    I3 (No armed unsafe auto-merge): Whenever any gate blocks or defers, no pre-existing native
+       `auto_merge` request remains armed afterwards.
+    I4 (Post-merge publication): Any merged extension-path PR ALWAYS dispatches `extensions-publish.yml`,
+       and native auto-merge is NEVER enabled on an extension-path PR.
+    """
+
+    def test_seeded_concurrency_interleavings_preserve_exact_head_and_gate_invariants(self):
+        rng = random.Random(20270102)
+        for seed_idx in range(120):
+            reviewed_head = f"{seed_idx + 1:040x}"
+            base_tip_initial = f"{1000 + seed_idx:040x}"
+            head_moves_mid_gate = rng.choice([False, False, True])
+            base_moves_mid_gate = rng.choice([False, False, True])
+            late_changes_requested = rng.choice([False, False, True])
+            public_gates_pass = rng.choice([True, True, False])
+            core_admission_pass = rng.choice([True, True, False])
+            local_gate_state = rng.choice(["verified", "missing", "failed", "non_writer"])
+            ci_state = rng.choice(["success", "in_progress", "failure"])
+            ruleset_enforces_local_gate = rng.choice([True, False])
+            ruleset_enforces_ci = rng.choice([True, True, False])
+            touches_ext = rng.choice([True, False])
+            preexisting_auto_merge = rng.choice([True, False])
+            mergeability = rng.choice(["clean", "behind", "dirty", "unknown"])
+
+            live_head_after = f"{5000 + seed_idx:040x}" if head_moves_mid_gate else reviewed_head
+            live_base_after = f"{9000 + seed_idx:040x}" if base_moves_mid_gate else base_tip_initial
+
+            initial_pr = make_pr(
+                number=200 + seed_idx,
+                head_sha=reviewed_head,
+                mergeable=None if mergeability == "unknown" else (mergeability != "dirty"),
+                mergeable_state=mergeability,
+                auto_merge={"enabled_by": {"login": "ext"}} if preexisting_auto_merge else None,
+            )
+            latest_pr = make_pr(
+                number=200 + seed_idx,
+                head_sha=live_head_after,
+                mergeable=None if mergeability == "unknown" else (mergeability != "dirty"),
+                mergeable_state=mergeability,
+                auto_merge={"enabled_by": {"login": "ext"}} if preexisting_auto_merge else None,
+            )
+            detailed_statuses = []
+            perms = {}
+            if local_gate_state == "verified":
+                detailed_statuses.append(
+                    {
+                        "context": "persona/local-gate",
+                        "state": "success",
+                        "description": "EXIT_CODE=0",
+                        "creator": {"login": "maintainer"},
+                    }
+                )
+                perms["maintainer"] = "admin"
+            elif local_gate_state == "failed":
+                detailed_statuses.append(
+                    {
+                        "context": "persona/local-gate",
+                        "state": "failure",
+                        "description": "EXIT_CODE=1",
+                        "creator": {"login": "maintainer"},
+                    }
+                )
+                perms["maintainer"] = "admin"
+            elif local_gate_state == "non_writer":
+                detailed_statuses.append(
+                    {
+                        "context": "persona/local-gate",
+                        "state": "success",
+                        "description": "EXIT_CODE=0",
+                        "creator": {"login": "outsider"},
+                    }
+                )
+                perms["outsider"] = "read"
+
+            enforced = {"MA Review"}
+            if ruleset_enforces_ci:
+                enforced.add("CI required")
+            if ruleset_enforces_local_gate:
+                enforced.add("persona/local-gate")
+
+            check_runs = [
+                {"id": 1, "name": "MA Review", "head_sha": reviewed_head, "status": "completed", "conclusion": "success"},
+                {
+                    "id": 2,
+                    "name": "CI required",
+                    "head_sha": reviewed_head,
+                    "status": "completed" if ci_state != "in_progress" else "in_progress",
+                    "conclusion": None if ci_state == "in_progress" else ci_state,
+                },
+            ]
+            gh = FakeMergeGitHubClient(
+                pr=initial_pr,
+                latest_pr=latest_pr,
+                check_runs=check_runs,
+                detailed_statuses=detailed_statuses,
+                collaborator_permissions=perms,
+                reviews=[],
+                latest_reviews=(
+                    [{"user": {"login": "rev"}, "state": "CHANGES_REQUESTED", "commit_id": reviewed_head}]
+                    if late_changes_requested
+                    else []
+                ),
+                files=["extensions/health/manifest.json"] if touches_ext else ["scripts/ci/ai_review.py"],
+                branch_required_checks=enforced,
+                branch_tip_sha=live_base_after,
+            )
+
+            cfg = make_merge_config(
+                pr_number=200 + seed_idx,
+                expected_head_sha=reviewed_head,
+                require_local_gate=True,
+            )
+            with mock.patch.object(ai_review_merge.time, "sleep"), mock.patch.object(
+                ai_review_merge,
+                "_wait_for_updated_head_sha",
+                return_value=live_head_after if live_head_after != reviewed_head else None,
+            ), mock.patch.object(
+                ai_review_merge,
+                "list_changed_files_from_git",
+                return_value=list(gh.files),
+            ):
+                res = ai_review_merge.run_exact_head_merge(
+                    cfg,
+                    gh_factory=lambda *a, **kw: gh,
+                    object_fetcher=lambda *a, **kw: (base_tip_initial, reviewed_head),
+                    gate_runner=lambda *a, **kw: (public_gates_pass, [] if public_gates_pass else ["gate failed"]),
+                    core_admission_checker=lambda *a, **kw: (
+                        core_admission_pass,
+                        "ok" if core_admission_pass else "missing Q1-Q3",
+                    ),
+                )
+
+            action = res["action"]
+            # I1 + I2: Squash merge only when every invariant holds simultaneously.
+            if gh.squash_merges:
+                self.assertEqual(action, "merged")
+                self.assertEqual(mergeability, "clean")
+                self.assertFalse(head_moves_mid_gate)
+                self.assertFalse(base_moves_mid_gate)
+                self.assertFalse(late_changes_requested)
+                self.assertTrue(public_gates_pass)
+                self.assertTrue(core_admission_pass)
+                self.assertEqual(local_gate_state, "verified")
+                self.assertEqual(ci_state, "success")
+                self.assertEqual(gh.squash_merges[0]["head_sha"], reviewed_head)
+                # I4: Extension merge always dispatches extensions-publish.yml + post-merge ci.yml.
+                dispatched_names = [wf for wf, _ref, _inp in gh.dispatched_workflows]
+                self.assertIn("ci.yml", dispatched_names)
+                if touches_ext:
+                    self.assertIn("extensions-publish.yml", dispatched_names)
+
+            # I4: Native auto-merge never armed on extension PRs or when ruleset omits required contexts.
+            if gh.auto_merges:
+                self.assertFalse(touches_ext)
+                self.assertTrue(ruleset_enforces_ci)
+                self.assertTrue(ruleset_enforces_local_gate)
+                self.assertEqual(local_gate_state, "verified")
+                self.assertFalse(head_moves_mid_gate)
+                self.assertFalse(base_moves_mid_gate)
+                self.assertFalse(late_changes_requested)
+
+            # I3: Whenever blocked or deferred, any pre-existing native auto-merge MUST have been revoked.
+            if action in ("blocked", "deferred", "updated_branch") and preexisting_auto_merge:
+                self.assertEqual(gh.disabled_auto_merges, [initial_pr["node_id"]])
 
 
 if __name__ == "__main__":

@@ -95,16 +95,45 @@ def has_label(pr: dict[str, Any], label_name: str) -> bool:
     return any(isinstance(lbl, dict) and str(lbl.get("name") or "") == label_name for lbl in labels)
 
 
-def find_prs_with_open_continuation(open_prs: list[dict[str, Any]]) -> set[int]:
-    """Return PR numbers that already have an open published continuation PR (matching title and body)."""
+def find_prs_with_open_continuation(
+    open_prs: list[dict[str, Any]],
+    *,
+    commit_contains_fn: Callable[[str, str], bool] | None = None,
+) -> set[int]:
+    """Return PR numbers that already have an open published (non-draft) continuation PR.
+
+    Draft PRs are never treated as published continuations. When `commit_contains_fn` is provided,
+    a candidate continuation PR only exempts target PR `#N` when the continuation head actually
+    contains target `#N`'s head commit (matching `docs/operations/pr-review-automation.md`).
+    """
+    target_head_by_number: dict[int, str] = {}
+    for pr in open_prs:
+        if isinstance(pr, dict) and isinstance(pr.get("number"), int):
+            sha = str(((pr.get("head") or {}).get("sha")) or "")
+            if ai_review.SHA_RE.match(sha):
+                target_head_by_number[int(pr["number"])] = sha
+
     covered: set[int] = set()
     for pr in open_prs:
         if not isinstance(pr, dict):
             continue
+        if str(pr.get("state") or "").lower() != "open" or pr.get("draft"):
+            continue
+        cont_num = pr.get("number")
+        cont_head = str(((pr.get("head") or {}).get("sha")) or "")
         combined = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+        referenced: set[int] = set()
         for pattern in CONTINUATION_PATTERNS:
             for match in pattern.finditer(combined):
-                covered.add(int(match.group(1)))
+                target_num = int(match.group(1))
+                if target_num != cont_num:
+                    referenced.add(target_num)
+        for target_num in referenced:
+            target_head = target_head_by_number.get(target_num, "")
+            if commit_contains_fn is not None and target_head and ai_review.SHA_RE.match(cont_head):
+                if not commit_contains_fn(cont_head, target_head):
+                    continue
+            covered.add(target_num)
     return covered
 
 
@@ -331,6 +360,23 @@ class GitHubMaintenanceClient(ai_review_merge.GitHubMergeClient):
             )
         return out
 
+    def compare_commits(self, base_sha: str, head_sha: str) -> dict[str, Any]:
+        return self.rest(
+            "GET",
+            f"repos/{self.repo}/compare/{urllib.parse.quote(base_sha, safe='')}...{urllib.parse.quote(head_sha, safe='')}",
+        )
+
+    def commit_contains(self, container_head_sha: str, target_head_sha: str) -> bool:
+        """Return True iff `target_head_sha` is an ancestor of (or identical to) `container_head_sha`."""
+        if container_head_sha == target_head_sha:
+            return True
+        try:
+            cmp_resp = self.compare_commits(target_head_sha, container_head_sha)
+        except Exception:  # noqa: BLE001 - unverified continuation does not exempt
+            return False
+        status = str((cmp_resp.get("status") if isinstance(cmp_resp, dict) else "") or "").lower()
+        return status in ("ahead", "identical")
+
     def close_pull_request(self, pr_number: int) -> dict[str, Any]:
         return self.rest("PATCH", f"repos/{self.repo}/pulls/{pr_number}", body={"state": "closed"})
 
@@ -361,7 +407,10 @@ def run_stale_cleanup(
     now: datetime,
 ) -> dict[str, Any]:
     """Identify stale non-draft open PRs without continuations, re-read before and after notice, and close."""
-    continuation_targets = find_prs_with_open_continuation(open_prs)
+    continuation_targets = find_prs_with_open_continuation(
+        open_prs,
+        commit_contains_fn=getattr(gh, "commit_contains", None),
+    )
     cutoff = now - timedelta(days=config.stale_days)
     candidates: list[int] = []
     listed_head_by_pr: dict[int, str] = {}
