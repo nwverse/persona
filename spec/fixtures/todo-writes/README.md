@@ -89,3 +89,25 @@ final `todo_send_state` the hub sends for that op id and the state it records th
   again changes nothing; only a receipt still `unknown` settles.
 - **An older manager** answers 409 `conflict` or 502 `accept_not_taken` with no `delivered`; the hub reads those as
   `unknown` (`server/internal/hub/todo_receipts.go`, `todoSendOutcome`), the cautious reading these cases replace.
+
+## Consumer scope and replay
+
+`outcomes.json` is consumed by the Go manager and hub tests, Android tests, and the shared native projection replays:
+
+- Go manager: `server/internal/assistant/todo_write_outcome_test.go` (`TestTodoWriteOutcomeFixtures`, loaded via
+  `server/internal/testkit/decisionrelay/outcomes.go`)
+- Go hub: `server/internal/hub/todo_send_state_test.go` (`TestTodoWriteOutcomeFixtures`)
+- Android:
+  - `android/core/domain/src/test/kotlin/persona/core/domain/tasks/TodoAnswerDeliveryOutcomesTest.kt` (replays
+    `outcomes.json`, including `settlements`)
+  - `android/core/hub/src/test/kotlin/persona/core/hub/TodoWriteOutcomesHubTest.kt` (MockWebServer and socket-trust
+    verification of `outcomes.json`)
+  - `android/core/rustcore/src/test/kotlin/persona/core/rustcore/TodoCommentsMapBindingFixtureTest.kt` (host JNI replay
+    of the 24 `outcome` and 3 `settle` cases through `native/app-core/tests/todo_comments_map_cases.py`)
+- Shared native core and HarmonyOS host replays: `native/app-core/tests/todo_comments_map_cases.py` expands the 24
+  `outcome` and 3 `settle` cases for Rust (`native/app-core/crates/persona-core/tests/todo_comments_map.rs`), the C11
+  client (`native/app-core/tests/c_abi_smoke.c`, invoked by `native/app-core/scripts/test-c-abi.sh`), Android host JNI
+  above, and HarmonyOS (`harmony/tests/core-host/todo-comments-map.test.mjs`).
+
+Web does not consume the manager-to-hub `todo_send_state` outcome table in `outcomes.json`, so there is no Web replay
+test requirement (`web/src/lib/todo-writes.ts` is Web's own HTTP write helper module, unrelated to this fixture set).

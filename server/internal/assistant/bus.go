@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/projectreview/projectreviewstore"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
@@ -407,7 +408,7 @@ func (b *BusHub) Serve(ctx context.Context, svc *Service) error {
 		if !ok {
 			return errors.New("project_review requires the manager's Postgres store")
 		}
-		svc.projectReview = &projectReview{projectReviewConfig: config, db: store, wake: make(chan struct{}, 1)}
+		svc.projectReview = &projectReview{projectReviewConfig: config, db: projectreviewstore.NewFromDB(store), wake: make(chan struct{}, 1)}
 	}
 	b.mu.Lock()
 	b.svc, b.ctx = svc, ctx
@@ -1476,7 +1477,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		go s.models().StartEnded(context.WithoutCancel(ctx), p)
+		go s.startEnded(context.WithoutCancel(ctx), p)
 		larkxComponent(s).OwnerStartEnded(p) // an app's start answered: under the id it names (larkxdm/visitor_starts.go)
 	case assistantwire.EventAgentTabNameStarted:
 		var p assistantwire.AgentTabNameStart
@@ -1664,6 +1665,13 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).
 	s.supervisorSettleOutcome(ctx, r)
 	s.northStar().RecordSend(ctx, r, outcome)
+}
+
+// startEnded records an app start's health/accounting outcome and triggers desktop session naming when accepted.
+func (s *Service) startEnded(ctx context.Context, p StartEnded) {
+	if s.models().StartEnded(ctx, p) && p.Started != nil {
+		s.agentNaming().NameDesktopStart(p.MachineID, *p.Started)
+	}
 }
 
 // appSendRefused: the manager refused an app's message to one of its conversations before the hub sent it

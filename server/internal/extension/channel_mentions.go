@@ -2,6 +2,13 @@ package extension
 
 import "slices"
 
+// acceptsMentionsFromBuild is the lowest hub build a manifest with accepts_mentions_from may ask for. Hubs from before
+// the field read manifests strictly and refuse the whole package, so the manifest has to keep itself away from them.
+// It is a UTC day after the field lands, as no exact build is known before then: raise it to the first published build
+// with the field if that one is later. scripts/extensions/catalog.py holds the publisher to the same number
+// (ACCEPTS_MENTIONS_FROM_BUILD; scripts/extensions/test-index.py compares the two).
+const acceptsMentionsFromBuild = 202701040000
+
 // ChannelAcceptsMentionsFrom reads the accepts_mentions_from wake-trust lists of a manifest's channel
 // contributions, keyed by channel id. A channel that declares no list is omitted. The composition root uses it to
 // provide, for a built-in channel, the same declaration an extension holder reads from its installed Manifest;

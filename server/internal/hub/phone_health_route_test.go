@@ -11,7 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/phonewrite/phonewritestore"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -224,7 +224,7 @@ func TestHealthWriteQueueSkipsIPadOS(t *testing.T) {
 	seedDeviceOS(h, "dev_iphone", "iOS")
 	ipad := connectPhoneWithOS(t, h, "ipad", "Test iPad", "ios", "iPadOS", "phone_health_write_sample")
 	got := h.callPhone(context.Background(), "phone_health_write_sample", json.RawMessage(`{"metric":"weight","value":70,"start":"2026-11-30T08:00:00Z","queue_if_offline":true}`))
-	var receipt db.PhoneWrite
+	var receipt phonewritestore.PhoneWrite
 	if got.IsError || json.Unmarshal([]byte(textOf(got)), &receipt) != nil || receipt.State != "queued" {
 		t.Fatalf("result = %+v", got)
 	}

@@ -6,22 +6,32 @@ import (
 	"encoding/hex"
 	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/trackapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"strings"
 )
 
 var (
 	errCollaboratorUnavailable   = errors.New("memorydream: collaborator unavailable")
 	errLogicalHistoryUnavailable = errors.New("memorydream: logical history unavailable")
+	dreamUsageTables             = trackapi.UsageTables()
 )
 
 // What the memory dreaming used of the root package's small helpers, here so it does not reach back for them. Each
@@ -198,4 +208,173 @@ func (c *Component) holdDeletes() func() {
 		return release
 	}
 	return func() {}
+}
+
+func (c *Component) originsBook() *origins.Book {
+	if c.originsOf == nil {
+		return nil
+	}
+	return c.originsOf()
+}
+
+func (c *Component) meetingSession() *meetingsessionapp.Service {
+	if c.meetingSessionOf == nil {
+		return nil
+	}
+	return c.meetingSessionOf()
+}
+
+func (c *Component) todoBook() *todobook.Book {
+	if c.todoBookOf == nil {
+		return nil
+	}
+	return c.todoBookOf()
+}
+
+func (c *Component) inboxConfig(ctx context.Context, cache bool) (assistantwire.InboxConfig, error) {
+	if cache {
+		if c.inboxConfigFreshFn == nil {
+			return assistantwire.InboxConfig{}, errCollaboratorUnavailable
+		}
+		return c.inboxConfigFreshFn(ctx)
+	}
+	if c.inboxConfigQueryFn == nil {
+		return assistantwire.InboxConfig{}, errCollaboratorUnavailable
+	}
+	return c.inboxConfigQueryFn(ctx)
+}
+
+func (c *Component) readNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
+	if c.notedSpacesCache == nil || c.notedSpacesMu == nil || c.host == nil {
+		return nil, errCollaboratorUnavailable
+	}
+	reader, _ := c.host.Store().(spacework.NoteReader)
+	return spacework.Notes(ctx, ids, c.notedSpacesCache, c.notedSpacesMu, reader)
+}
+
+func (c *Component) originRecord(ctx context.Context, session string, vis *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
+	if c.originRecordHook != nil {
+		return c.originRecordHook(ctx, session, vis)
+	}
+	if session == "" {
+		return true, "", "", true, true, false
+	}
+	ms := c.meetingSession()
+	if ms == nil {
+		return true, "", "", true, true, false
+	}
+	isGuest, err := ms.GuestExists(ctx, session)
+	if err != nil || isGuest {
+		return true, "", "", true, true, false
+	}
+	ob := c.originsBook()
+	if ob == nil {
+		return false, "", "", true, false, false
+	}
+	o, known := ob.Of(ctx, session)
+	if !known {
+		return false, "", "", true, false, false
+	}
+	kind := o.Kind()
+	ref := strings.TrimSpace(o.Ref())
+	if o.Is(conversationhistory.OriginLarkAgent) || o.Is(conversationhistory.OriginExtension) || o.Extension() != "" {
+		return false, kind, ref, true, false, false
+	}
+	inboxExcluded := false
+	if kind == conversationhistory.OriginInbox && ref != "" {
+		ia := c.inboxAccess()
+		if ia == nil {
+			inboxExcluded = true
+		} else {
+			inboxExcluded = ia.ItemIDExcluded(ctx, ref, vis)
+		}
+	}
+	if inboxExcluded {
+		return false, kind, ref, false, false, true
+	}
+	if c.infoTagWaiting == nil {
+		return false, kind, ref, false, true, false
+	}
+	return false, kind, ref, false, c.infoTagWaiting.Has(session), false
+}
+
+// originMachineRow is one machine step of the origin gate. A row in a space ends the check before the deletion record
+// is read, matching the root's previous check order. Missing collaborators fail closed.
+func (c *Component) originMachineRow(ctx context.Context, machine, session string) (proto.Session, bool, bool, string, bool, error) {
+	if c.host == nil {
+		return proto.Session{}, false, false, "", false, errCollaboratorUnavailable
+	}
+	row, ok := c.host.Session(ctx, machine, session)
+	if ok && (spaceOf(row) != "" || runSpace(row) != "") {
+		return row, true, false, "", false, nil
+	}
+	offline := false
+	if ok {
+		lh := c.logicalHistory()
+		if lh == nil {
+			return row, true, true, "", false, errLogicalHistoryUnavailable
+		}
+		offline = lh.IsLogicalOfflineRow(row)
+	}
+	if c.deletedSpaceFn == nil {
+		return row, ok, offline, "", false, errCollaboratorUnavailable
+	}
+	delSpace, found, err := c.deletedSpaceFn(ctx, machine, session)
+	return row, ok, offline, delSpace, found, err
+}
+
+// originPolicy reads conversation information-category and related-todo visibility facts for the origin gate. The
+// category store is read first; then the related to-dos are checked in their established order: any non-empty space on
+// the to-do, then the shared owner-style session/agent policy. An unreadable or unwired collaborator returns an error
+// or blocks, failing the origin closed.
+func (c *Component) originPolicy(ctx context.Context, session string) (bool, string, bool, error) {
+	if c.originPolicyHook != nil {
+		return c.originPolicyHook(ctx, session)
+	}
+	if c.host == nil {
+		return true, "", true, errCollaboratorUnavailable
+	}
+	if st, durable := c.host.Store().(infotag.CategoryStore); durable {
+		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
+		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
+		cancel()
+		if catErr != nil {
+			return false, "", false, catErr
+		}
+		var cats []string
+		for _, r := range rows[session] {
+			if !r.RemovedByUser {
+				cats = append(cats, r.Category)
+			}
+		}
+		if len(cats) > 0 {
+			norm, _ := trackapi.NormalCategories(cats)
+			if pol := dreamUsageTables.PolicyOf(sceneuse.InfoUse{Categories: norm, Known: true}); pol.DeniesKBWrite() || pol.Redacts() || pol.ConfirmsOutbound() {
+				return true, "", false, nil
+			}
+		}
+	}
+
+	if c.ensureTodosLoadedFn == nil {
+		return false, "", true, errCollaboratorUnavailable
+	}
+	if err := c.ensureTodosLoadedFn(ctx); err != nil {
+		return false, "", false, err
+	}
+	book := c.todoBook()
+	if book == nil {
+		return false, "", true, errCollaboratorUnavailable
+	}
+	ia := c.inboxAccess()
+	for _, t := range book.RelatedToSession(session) {
+		for _, sp := range t.Spaces {
+			if strings.TrimSpace(sp.Space) != "" {
+				return false, sp.Space, false, nil
+			}
+		}
+		if ia == nil || ia.TodoBlocked(ctx, t) {
+			return false, "", true, nil
+		}
+	}
+	return false, "", false, nil
 }

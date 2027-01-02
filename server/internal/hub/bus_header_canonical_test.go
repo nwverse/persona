@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -27,9 +28,8 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// busHeaderTestStore backs a real connected assistant.Service in memory so
-// end-to-end Hub -> Bus -> Manager HTTP tests can observe inbox senders,
-// cardanswer attribution, interactive turns, and startops caller scoping.
+// busHeaderTestStore backs a real connected assistant.Service in memory so end-to-end Hub -> Bus ->
+// Manager HTTP tests can observe inbox senders, cardanswer attribution, interactive turns, and startops caller scoping.
 type busHeaderTestStore struct {
 	*settingsStore
 	mu         sync.Mutex
@@ -137,7 +137,7 @@ func (s *busHeaderTestStore) RecoverAssistantTurns(context.Context, time.Time, t
 	return nil
 }
 
-func (s *busHeaderTestStore) BeginAssistantStartOp(ctx context.Context, op db.AssistantStartOp) (*db.AssistantStartOp, bool, error) {
+func (s *busHeaderTestStore) BeginAssistantStartOp(ctx context.Context, op startopstore.AssistantStartOp) (*startopstore.AssistantStartOp, bool, error) {
 	stored, claimed, err := s.MemStore.BeginAssistantStartOp(ctx, op)
 	if claimed {
 		s.mu.Lock()

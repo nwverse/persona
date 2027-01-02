@@ -136,7 +136,7 @@ func (h *Manager) extensionChannelCall(ctx context.Context, extensionID, method 
 		return nil, channelcall.Refusal(err)
 	}
 	if p.Record.Enabled {
-		if result, handled, err := h.botWakeChannelCall(ctx, extensionID, id, method, params); handled {
+		if result, handled, err := h.botWakeChannelCall(ctx, extensionID, p.Manifest.Channels(), id, method, params); handled {
 			return result, err
 		}
 	}

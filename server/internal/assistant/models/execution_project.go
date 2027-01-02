@@ -120,7 +120,7 @@ func (c *Component) ProjectPick(ctx context.Context, sid, machine string, in pro
 	if proto.IsExternalLauncher(in.Launcher) && strings.TrimSpace(in.Runtime) == "" && strings.TrimSpace(in.Channel) == "" {
 		return in, nil
 	}
-	on := c.host.LogicalExecutionMachine(ctx, c.host.ConversationMachine(ctx, sid, machine), sid)
+	on := c.logicalExecutionMachine(ctx, c.host.ConversationMachine(ctx, sid, machine), sid)
 	d := c.ExecDecl(WithLauncherPurpose(ctx, "assistant"))
 	var launcher string
 	switch {

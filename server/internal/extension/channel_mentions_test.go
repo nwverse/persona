@@ -2,6 +2,7 @@ package extension
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -10,7 +11,7 @@ func larkChannelManifest(t *testing.T, channels []any) []byte {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"manifest_version": 1, "id": "lark", "name": "Lark", "version": "0.1.0",
-		"engines": map[string]any{"extension_protocol": 1},
+		"engines": map[string]any{"persona": fmt.Sprintf(">=%d", acceptsMentionsFromBuild), "extension_protocol": 1},
 		"runtime": map[string]any{
 			"command": map[string]string{"linux-amd64": "lark"}, "rpc": "stdio",
 		},

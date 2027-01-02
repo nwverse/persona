@@ -264,7 +264,7 @@
             "artifacts": {
               "type": "array",
               "maxItems": 8,
-              "description": "Optional proof; PR head_oid/deploy build identify the version, live fields server-only.",
+              "description": "Optional proof; PR head_oid optional (unverified if unobserved), deploy build pins.",
               "items": {
                 "type": "object",
                 "required": [

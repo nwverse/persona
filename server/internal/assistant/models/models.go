@@ -744,7 +744,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 		return p, nil
 	}
 	if IsTaskPurpose(id) {
-		tasks := c.host.TaskViews(ctx)
+		tasks := c.taskViews(ctx)
 		if tasks == nil {
 			return ModelPurpose{}, i18n.Err("assistant-models.err_read_tasks")
 		}

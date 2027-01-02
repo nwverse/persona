@@ -19,22 +19,22 @@ func cleanCriterionReports(reports []criterionReport, doneWhen []string) ([]crit
 	return taskapp.CleanCriterionReports(reports, doneWhen)
 }
 
-func (s *Service) recordCriterionReports(ctx context.Context, t todobook.Todo, machine, session string, reports []criterionReport, at time.Time) error {
+func (s *Service) recordCriterionReports(ctx context.Context, t todobook.Todo, machine, session string, reports []criterionReport, at time.Time) (string, error) {
 	if len(reports) == 0 {
-		return nil
+		return "", nil
 	}
 	if t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending }) {
 		for _, r := range reports {
 			if r.Number < 1 || r.Number > len(t.Supervision.Criteria) || !t.Supervision.Criteria[r.Number-1].ReturnPending {
-				return supervisequeue.InvalidReport(fmt.Errorf("criteria: owner requested rework only on returned entries"))
+				return "", supervisequeue.InvalidReport(fmt.Errorf("criteria: owner requested rework only on returned entries"))
 			}
 		}
 	}
+	var warns []string
 	for i := range reports {
 		var err error
-		reports[i].Artifacts, err = cleanCriterionArtifactsForSession(t, machine, session, reports[i].Artifacts, s.settings(ctx).PRValidation)
-		if err != nil {
-			return supervisequeue.InvalidReport(fmt.Errorf("criteria[%d].%w", reports[i].Number, err))
+		if reports[i].Artifacts, err = cleanCriterionArtifactsForSession(t, machine, session, reports[i].Artifacts, s.settings(ctx).PRValidation, &warns); err != nil {
+			return "", supervisequeue.InvalidReport(fmt.Errorf("criteria[%d].%w", reports[i].Number, err))
 		}
 	}
 	out, changed, moved, err := s.book().RecordCriterionReports(ctx, t.ID, at, machine, session, reports, t, s.supervisionDB(), s.todoDB() != nil)
@@ -43,10 +43,10 @@ func (s *Service) recordCriterionReports(ctx context.Context, t todobook.Todo, m
 		s.notifyLedgerProgress(out.Progress())
 	}
 	if err == nil && !changed {
-		return fmt.Errorf("task or done_when changed: read the current task and report again")
+		return "", fmt.Errorf("task or done_when changed: read the current task and report again")
 	}
 	if err == nil && moved {
 		s.progressMade(machine, session, at)
 	}
-	return err
+	return taskapp.FormatArtifactWarnings(warns), err
 }

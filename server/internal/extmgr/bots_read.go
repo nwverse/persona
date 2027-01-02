@@ -101,7 +101,7 @@ func readSourceReply(set FeishuBotSettings, chatID, replyTo string, now time.Tim
 	}
 	return src.ChatID, true, nil
 }
-func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID, id, method string, params json.RawMessage) (any, bool, error) {
+func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID string, own []channel.Item, id, method string, params json.RawMessage) (any, bool, error) {
 	active := func() bool {
 		hp := h.extensions.runtimeAt(extensionID)
 		return hp != nil && hp.proc != nil && hp.proc.OwnsInvocation(ctx)
@@ -115,7 +115,7 @@ func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID, id, metho
 		}
 		return mentionTarget(api, set)
 	}
-	return h.botMention().Call(ctx, target, extensionID, id, method, params, active)
+	return h.botMention().Call(ctx, target, extensionID, own, id, method, params, active)
 }
 func (h *Manager) botMention() *botmention.Service {
 	h.bots.mentionsMu.Lock()

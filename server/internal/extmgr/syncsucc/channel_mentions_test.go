@@ -28,7 +28,7 @@ func channelManifestBytes(id, channelID string, list []string) []byte {
 	}
 	m := map[string]any{
 		"manifest_version": 1, "id": id, "name": "Lark", "version": "0.1.0",
-		"engines": map[string]any{"extension_protocol": 1},
+		"engines": map[string]any{"persona": ">=209901010000", "extension_protocol": 1},
 		"runtime": map[string]any{
 			"command": map[string]string{"linux-amd64": "lark"}, "rpc": "stdio",
 		},

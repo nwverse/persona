@@ -8,22 +8,15 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// ViewsPorts are the settings, boundary, sidebar and send questions the cards, pages and timeline
-// ask of the root. The exported alias names an unexported constructor record, keeping the composition API explicit
-// without adding an exported-field record to the domain ratchet.
+// ViewsPorts are the required page-policy authorization checks the views component asks of the root. The exported
+// alias names an unexported constructor record, keeping the composition API explicit without adding an exported-field
+// record to the domain ratchet.
 type ViewsPorts = viewsPorts
 
 type viewsPorts struct {
-	AgentCallerSpace      func(ctx context.Context, machine string, self string) string
-	ConversationAvailable func(ctx context.Context, machine string, id string) error
-	ConversationEvent     func(ctx context.Context, conversation string, ev any)
-	PageCallerBlock       func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard
-	PageOwnerSpaceHidden  func(ctx context.Context, callerSpace, ownerRef string) bool
-	PrepareOwnerSend      func(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
-	RedactPageAlert       func(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string)
-	SendOnce              func(ctx context.Context, machine string, params map[string]any) error
-	ShowInSidebar         func(ctx context.Context, keys []string) error
-	ViewSettings          func(ctx context.Context) views.SettingsView
+	PageCallerBlock      func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard
+	PageOwnerSpaceHidden func(ctx context.Context, callerSpace, ownerRef string) bool
+	RedactPageAlert      func(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string)
 }
 
 // NewViews constructs the views component on the root's narrow ports and construction options. Required authorization
@@ -53,18 +46,6 @@ type viewsHost struct {
 
 var _ views.Host = viewsHost{}
 
-func (h viewsHost) AgentCallerSpace(ctx context.Context, machine string, self string) string {
-	return h.viewsPorts.AgentCallerSpace(ctx, machine, self)
-}
-
-func (h viewsHost) ConversationAvailable(ctx context.Context, machine string, id string) error {
-	return h.viewsPorts.ConversationAvailable(ctx, machine, id)
-}
-
-func (h viewsHost) ConversationEvent(ctx context.Context, conversation string, ev any) {
-	h.viewsPorts.ConversationEvent(ctx, conversation, ev)
-}
-
 func (h viewsHost) PageCallerBlock(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 	return h.viewsPorts.PageCallerBlock(ctx, machine, session, listing, full)
 }
@@ -73,22 +54,6 @@ func (h viewsHost) PageOwnerSpaceHidden(ctx context.Context, callerSpace, ownerR
 	return h.viewsPorts.PageOwnerSpaceHidden(ctx, callerSpace, ownerRef)
 }
 
-func (h viewsHost) PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
-	return h.viewsPorts.PrepareOwnerSend(ctx, machine, conversation, params, lang, preempt)
-}
-
 func (h viewsHost) RedactPageAlert(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string) {
 	return h.viewsPorts.RedactPageAlert(ctx, l, ownerRef, title, body)
-}
-
-func (h viewsHost) SendOnce(ctx context.Context, machine string, params map[string]any) error {
-	return h.viewsPorts.SendOnce(ctx, machine, params)
-}
-
-func (h viewsHost) ShowInSidebar(ctx context.Context, keys []string) error {
-	return h.viewsPorts.ShowInSidebar(ctx, keys)
-}
-
-func (h viewsHost) ViewSettings(ctx context.Context) views.SettingsView {
-	return h.viewsPorts.ViewSettings(ctx)
 }

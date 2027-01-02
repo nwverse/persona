@@ -32,6 +32,53 @@ import (
 // A continuation or retry keeps the candidate its previous Agent ran on (candidate_keep.go) unless a clear problem
 // re-picks it.
 
+// TaskLauncherCatalog takes one authoritative snapshot for a direct launcher or all candidates of a tier,
+// including hidden launchers that the saved configuration explicitly names.
+func (c *Component) TaskLauncherCatalog(ctx context.Context, machine string, names ...string) (picker, fits []assistantwire.ConfiguredLauncher, known bool) {
+	stored, known := c.StoredLaunchersKnown(ctx)
+	if !known {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(WithUnhidden(WithManagedSnapshot(ctx, stored), names...), 10*time.Second)
+	defer cancel()
+	picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
+	if err != nil || !known {
+		return nil, nil, false
+	}
+	fits, err = c.ScheduledLaunchersOf(ctx, machine, picker)
+	if err != nil {
+		return nil, nil, false
+	}
+	return picker, fits, true
+}
+
+// TaskTierCandidates filters a tier's candidates to those compatible with a scheduled conversation on machine.
+func (s *Component) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []TierCandidate, requireCatalog bool) ([]TierCandidate, error) {
+	names := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		names = append(names, c.Launcher)
+	}
+	_, fits, known := s.TaskLauncherCatalog(ctx, machine, names...)
+	if !known && requireCatalog {
+		return nil, i18n.Err("assistant-schedule.execution_launcher_unverified", i18n.Args{"tier": tier, "machine": machine})
+	}
+	var eligible []TierCandidate
+	for _, c := range candidates {
+		// External adapters only serve explicit main-chat picks. An unreadable catalog at
+		// dispatch cannot establish that a previously saved launcher disappeared (#19241).
+		if ExternalProvider(LauncherProvider(c.Launcher)) {
+			continue
+		}
+		if !known || slices.ContainsFunc(fits, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == c.Launcher }) {
+			eligible = append(eligible, c)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, i18n.Err("assistant-schedule.tier_no_assistant", i18n.Args{"tier": tier, "machine": machine, "launchers": strings.Join(names, ", ")})
+	}
+	return eligible, nil
+}
+
 const (
 	TierReasonOverride    = "execution_override"
 	TierReasonOnly        = "only"        // the tier lists one candidate
@@ -239,7 +286,7 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 	configured := slices.Clone(s.ReprojectCandidates(ctx, t.List()))
 	if facts.ScheduledChat {
 		var err error
-		configured, err = s.host.TaskTierCandidates(ctx, name, facts.Machine, configured, facts.RequireTaskCatalog)
+		configured, err = s.TaskTierCandidates(ctx, name, facts.Machine, configured, facts.RequireTaskCatalog)
 		if err != nil {
 			return TierPick{}, err
 		}

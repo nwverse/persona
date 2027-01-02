@@ -16,6 +16,10 @@
     "long8",
     "visible_n",
     "visible",
+    "reason_est_n",
+    "reason_est",
+    "think_ms_n",
+    "think_ms",
     "tool_n",
     "tool_steps",
     "tools",
@@ -54,6 +58,8 @@
     long4: { unit: "", digits: 0 },
     long8: { unit: "", digits: 0 },
     visibleRate: { unit: "%", digits: 1, proxy: true },
+    reasonEstMean: { unit: "tok", digits: 0, proxy: true },
+    thinkDurationSec: { unit: "s", digits: 2, proxy: true },
     multiToolRate: { unit: "%", digits: 1 },
     trueOverlapRate: { unit: "%", digits: 1 },
     toolsPerToolStep: { unit: "", digits: 2 },
@@ -68,6 +74,8 @@
     "reasonTrigger",
     "reasonMeanActive",
     "visibleRate",
+    "reasonEstMean",
+    "thinkDurationSec",
     "multiToolRate",
     "trueOverlapRate",
     "toolsPerToolStep",
@@ -108,6 +116,8 @@
       modelsWord: (n) => (n === 1 ? "model" : "models"),
       variantsWord: (n) => (n === 1 ? "variant" : "variants"),
       stepsWord: (n) => (n === 1 ? "step" : "steps"),
+      overviewStepsPrefix: "",
+      metaStepsCount: (n) => n,
       filesWord: (n) => (n === 1 ? "file" : "files"),
       turnsWord: (n) => (n === 1 ? "turn" : "turns"),
       showFewer: "Show fewer models",
@@ -117,9 +127,9 @@
       methodologySummary: "Methodology & sources",
       methodologyNotes: (start, end, zone) => [
         "Steps count recognizable model output events; a single step can invoke multiple tools, and a turn often spans several steps. — means no usable sample is available. Metrics are separated by runtime and effort and grouped under each model.",
-        "TTFT is the mean time from request start to first token (seconds), counted per turn with explicit first-token timing. Est. TPS divides output tokens by total step elapsed time (including queueing and setup overhead) and is best compared within the same runtime.",
-        "Reasoning shows token-counted trigger rate, active mean, and ≥4k / ≥8k counts whenever reliable reasoning token counts are reported. When providers omit reasoning tokens or return placeholder zeros alongside thinking blocks, Visible proxy is displayed separately and never mixed.",
-        "Multi-tool is the share of tool-using steps that invoke ≥2 tools. Measured Overlap counts only multi-tool steps where every tool call has independent start and end timestamps whose intervals strictly overlap.",
+        "TTFT is the mean time from request start to first token (seconds), counted per turn with explicit first-token timing; runtimes that do not record first-token timing show Not logged. Est. step TPS (~ prefix) divides output tokens by total step elapsed time (including queueing and setup overhead) and is best compared within the same runtime.",
+        "Reasoning shows API-counted trigger rate, active mean, and ≥4k / ≥8k counts whenever reliable reasoning token counts are reported. When providers omit reasoning tokens or return placeholder zeros alongside thinking blocks, visible-thinking proxy ratio, deterministic text-estimated token mean (~tok), and explicit thinking duration (when logged) are displayed separately and never mixed.",
+        "Multi-tool is the share of tool-using steps that invoke ≥2 tools. Measured Overlap counts only multi-tool steps where every tool call has independent start and end timestamps whose intervals strictly overlap; otherwise average tools per tool step is shown.",
         `Aggregated from user-selected computers over Persona Link (${start} to ${end}, timezone ${zone}, 30-day rolling retention). Only derived daily numeric rows leave each computer; no prompts, messages, or file paths are transmitted.`,
       ],
       skippedErrors: (n) => `Skipped ${n} malformed log records`,
@@ -147,17 +157,57 @@
       dailyTrendAria: (label) => `${label} daily trend`,
       noData: "No data",
       todayLabel: (d) => `Today (${d})`,
-      estSub: "est",
+      notLogged: "Not logged",
+      notLoggedTtftTitle: "This runtime does not log time to first token",
+      noTtftSampleTitle: "No TTFT samples in this time range",
+      ttftCellTitle: (s, n, turns) => `TTFT: ${s}s (${n} ${turns})`,
+      estSub: "est. step",
+      tpsCellTitle: (s, n) => `Est. step TPS: ~${s} tok/s (n=${n}). Includes queueing and setup overhead; compare within the same runtime.`,
+      noTpsSampleTitle: "No timing samples in this time range",
+      reasonTrigUnit: "trig.",
+      reasonMeanSub: (v) => `avg ${v} tok`,
       zeroActiveSub: "0 active",
+      reasonVisibleUnit: "visible",
       visibleProxySub: "visible proxy",
+      visibleEstSub: (tok) => `~${tok} tok`,
+      visibleEstDurSub: (tok, sec) => `~${tok} tok · ${sec}s`,
+      visibleDurSub: (sec) => `avg ${sec}s`,
+      visibleEstOnlySub: "visible est.",
+      visibleEstOnlyDurSub: (sec) => `visible est. · ${sec}s`,
+      reasonExplicitTitle: (active, n, pct, mean) =>
+        `API-counted reasoning: ${active} / ${n} steps triggered (${pct}%)${mean ? `, avg ${mean} tok when active` : ""}`,
+      reasonVisibleTitle: (vis, n, pct, est, estN, dur, durN) =>
+        (est
+          ? `Visible thinking estimate (not API-counted): ${vis} / ${n} steps visible (${pct}%), avg ~${est} tok/step (n=${estN})`
+          : `Visible thinking proxy (no API token count): ${vis} / ${n} steps visible (${pct}%)`) +
+        (dur ? `, avg think time ${dur}s (n=${durN})` : ""),
+      reasonEstOnlyTitle: (est, estN, dur, durN) =>
+        `Visible thinking estimate (not API-counted): avg ~${est} tok/step (n=${estN})` +
+        (dur ? `, avg think time ${dur}s (n=${durN})` : ""),
+      noReasonTitle: "No reasoning data in this time range",
+      multiUnit: "multi",
       overlapSub: (pct) => `${pct}% overlap`,
-      perStepSub: (v) => `${v} /step`,
+      perStepSub: (v) => `avg ${v} /step`,
       callsSub: (v) => `${v} calls`,
       zeroToolStepsSub: "0 tool steps",
-      unreportedTag: "unreported",
+      toolsOverlapTitle: (multi, toolSteps, overlap, timed) =>
+        `Multi-tool: ${multi} / ${toolSteps} tool steps; measured overlap: ${overlap} / ${timed} timed multi-tool steps`,
+      toolsNoTimingTitle: (multi, toolSteps, tools) =>
+        `Multi-tool: ${multi} / ${toolSteps} tool steps (${tools} total tools). Independent tool timing unavailable; showing avg tools per tool step.`,
+      toolsZeroTitle: (n) => `${n} recorded steps with no tool calls`,
+      noToolsTitle: "No tool telemetry in this time range",
+      unreportedTag: "Not logged",
       noTimingTag: "no timing",
       timedSuffix: "timed",
-      visibleProxyNote: "Visible proxy reflects thinking text markers only, not token count.",
+      estTokensValue: (tok) => `~${tok} tok`,
+      thinkDurationValue: (sec) => `${sec}s`,
+      toolStepsValue: (n) => n,
+      visibleProxyNote: "Estimated from visible thinking text (CJK ~1.5 chars/tok, non-CJK ~4 chars/tok) and kept strictly separate from API-counted reasoning tokens.",
+      factTtftNotLoggedNote: (rt) => `${rt} transcripts do not record time to first token.`,
+      factReasonEstBody: "Estimated average reasoning tokens per step from visible thinking text (CJK ~1.5 chars/tok, non-CJK ~4 chars/tok), kept strictly separate from API-counted tokens.",
+      factReasonEstNote: (n) => (n > 0 ? `Estimated across ${fmtInt(n)} steps with non-empty visible thinking text.` : "— means no visible thinking text samples."),
+      factThinkDurBody: "Average thinking duration per step from explicit thinkingDurationMs fields (seconds).",
+      factThinkDurNote: (n) => (n > 0 ? `Measured across ${fmtInt(n)} steps with explicit thinking duration.` : "— means no thinking duration samples."),
       groupTitles: {
         speed: "Speed & Output",
         reasoning: "Reasoning",
@@ -165,13 +215,15 @@
       },
       factLabels: {
         ttft: "TTFT",
-        estimateTps: "Est. TPS",
+        estimateTps: "Est. Step TPS",
         outputMean: "Avg Output",
         reasonTrigger: "Token Trigger",
         reasonMeanActive: "Active Mean",
         reasonLong: "Long (≥4k / ≥8k)",
         reasonUnreported: "Reasoning Tokens",
         visibleRate: "Visible Proxy",
+        reasonEstMean: "Visible Est.",
+        thinkDurationSec: "Avg Think Time",
         toolSteps: "Tool Steps",
         totalPeak: "Total / Peak",
         multiToolRate: "Multi-tool",
@@ -180,13 +232,15 @@
       trendLabels: {
         steps: "Steps",
         ttft: "TTFT",
-        estimateTps: "Est. TPS",
+        estimateTps: "Est. Step TPS",
         outputMean: "Avg Output",
         reasonTrigger: "Reasoning %",
         reasonMeanActive: "Reasoning Mean",
         long4: "Reasoning ≥4k",
         long8: "Reasoning ≥8k",
         visibleRate: "Visible Proxy %",
+        reasonEstMean: "Visible Est. (tok)",
+        thinkDurationSec: "Avg Think Time (s)",
         multiToolRate: "Multi-tool %",
         trueOverlapRate: "Measured Overlap %",
         toolsPerToolStep: "Tools / step",
@@ -206,23 +260,23 @@
         },
         ttft: {
           title: "TTFT · Time to First Token",
-          body: "Mean latency from request dispatch to first token (seconds).",
-          note: "Measured over turns carrying explicit first-token timing (e.g. n=217 means 217 timed turns); — means no timing sample, not 0s.",
+          body: "Mean latency from request dispatch to first token (seconds), measured over turns carrying explicit first-token timing.",
+          note: "Not logged means the runtime does not record TTFT; — means a TTFT-capable runtime has no sample in this window (not 0s).",
         },
         tps: {
-          title: "TPS · Output Throughput (Estimated)",
-          body: "Estimated output tokens per second: output tokens divided by the step's total elapsed time, including queueing and setup overhead. The transcripts do not provide a separate decode-only streaming timing sample.",
+          title: "TPS · Output Throughput (Est. Step)",
+          body: "Estimated output tokens per second (~ prefix, est. step): output tokens divided by total step elapsed time, including queueing and setup overhead. Transcripts do not provide decode-only streaming timing.",
           note: "Compare within the same runtime; — means no timing sample.",
         },
         reasoning: {
           title: "Reasoning · Thinking Behavior",
-          body: "Shows reasoning-token trigger rate and active mean when reliable counts exist; otherwise shows visible thinking text ratio (visible proxy).",
-          note: "Token-counted and proxy metrics are never mixed; 0% means counted with zero triggers, — means unreported.",
+          body: "Shows API-counted trigger rate and active mean (trig. / avg X tok) when reliable counts exist; otherwise shows visible thinking ratio and text-estimated mean (visible / ~X tok) plus thinking duration when logged.",
+          note: "API-counted and visible-proxy metrics are never mixed; 0% means counted with zero triggers, — means no data.",
         },
         tools: {
           title: "Tools · Multi-tool & Parallel Overlap",
-          body: "multi is the share of tool-using steps calling ≥2 tools; overlap is the share of independently timed multi-tool steps with overlapping execution intervals.",
-          note: "0% multi means at most one tool per step (or no tool calls); — means no tool telemetry.",
+          body: "multi is the share of tool-using steps calling ≥2 tools; the sublabel shows measured parallel overlap when independent tool timings exist, or avg tools per tool step otherwise.",
+          note: "0% / 0 tool steps means recorded with no tool calls; — means no tool telemetry.",
         },
       },
       hostInfo: {
@@ -250,7 +304,7 @@
     },
     "zh-Hans": {
       htmlLang: "zh-Hans",
-      periods: { 1: "今日", 7: "7 天", 30: "30 天" },
+      periods: { 1: "今日", 7: "近 7 天", 30: "近 30 天" },
       allRuntimes: "全部运行环境",
       filterRuntimeAria: "按运行环境筛选",
       sortLabel: "排序：",
@@ -276,19 +330,21 @@
       bannerStale: "汇总快照已超过 10 分钟未更新，请检查已选电脑是否在线。",
       modelsWord: () => "个模型",
       variantsWord: () => "个档位",
-      stepsWord: () => "步",
+      stepsWord: () => "次调用",
+      overviewStepsPrefix: "共 ",
+      metaStepsCount: (n) => `${n} 次`,
       filesWord: () => "个文件",
-      turnsWord: () => "轮",
+      turnsWord: () => "轮次",
       showFewer: "收起其余模型",
       showMore: (m, v) => `展开其余 ${m} 个模型（${v} 个档位）`,
       footerHint: "点击任意档位查看每日趋势与明细",
       updatedAt: (ts) => `更新于 ${ts}`,
       methodologySummary: "数据口径与日志来源",
       methodologyNotes: (start, end, zone) => [
-        "Steps 为可识别的模型输出次数，单次输出可同时调用多个工具；— 表示暂无可用样本。不同 runtime 与 effort 分开统计、按模型聚拢。",
-        "TTFT 为发出请求到收到第一个字的平均等待时间（秒），按带首字计时的对话轮次统计。Est. TPS 按整步耗时估算，含排队与准备开销，建议在同 runtime 内对比；日志未提供独立的吐字解码计时。",
-        "Reasoning 有可靠思考 token 计数时统计触发率、触发均值及 ≥4k / ≥8k 次数；未上报计数或网关仅返回占位 0 时，单独显示 Visible proxy（日志里是否出现思考文字），两类统计不混算。",
-        "Multi-tool 为调用过工具的输出中单次调用 ≥2 个工具的比例；Measured Overlap 仅在多工具具备独立起止计时时统计真正并行重叠的比例。",
+        "调用次数为可识别的模型输出步数，单次调用可同时触发多个工具；— 表示暂无可用样本。不同运行环境与思考档位分开统计、按模型聚拢。",
+        "首字耗时（TTFT）为发出请求到收到第一个字的平均等待时间（秒），按带首字计时的对话轮次统计；日志未记录该字段的运行环境标记为「未上报」。吐字速度（TPS）按整步耗时估算（带 ~ 前缀、标「整步估算」），含排队与等待开销，建议在同一运行环境内对比；日志未提供独立的纯吐字解码计时。",
+        "深度思考有可靠 API 思考 token 计数时统计实测触发率、触发均值及 ≥4k / ≥8k 次数；未上报计数或网关仅返回占位 0 时，单独展示可见思考比例、按中英文文本估算的均值（约 X tok）及思考耗时（如 Claude Code），两类统计严格不混算。",
+        "工具调用中「多工具」为调用过工具的步数里单次触发 ≥2 个工具的比例；具备独立起止计时时展示真正并行重叠的比例（并行 X%），无计时时展示每次含工具调用的平均工具数（均 X 个/次）。",
         `由已选电脑通过 Persona Link 只读汇总（${start} 至 ${end}，时区 ${zone}，滚动保留近 30 天）。仅上传按天汇总的派生数值，不上传原始提示词、对话正文或文件路径。`,
       ],
       skippedErrors: (n) => `已跳过 ${n} 条异常日志记录`,
@@ -301,11 +357,11 @@
       },
       cols: {
         model: "模型",
-        steps: "步数",
-        ttft: "TTFT",
-        tps: "TPS",
-        reasoning: "思考",
-        tools: "工具",
+        steps: "调用次数",
+        ttft: "首字耗时",
+        tps: "吐字速度",
+        reasoning: "深度思考",
+        tools: "工具调用",
       },
       legendPrefix: "释义",
       legendAria: "指标释义",
@@ -315,52 +371,96 @@
       trendMetricAria: "每日趋势指标",
       dailyTrendAria: (label) => `${label} 每日趋势`,
       noData: "无数据",
-      todayLabel: (d) => `今日 (${d})`,
-      estSub: "估算",
-      zeroActiveSub: "0 触发",
+      todayLabel: (d) => `今日（${d}）`,
+      notLogged: "未上报",
+      notLoggedTtftTitle: "该客户端日志未记录首字耗时",
+      noTtftSampleTitle: "当前周期暂无首字耗时样本",
+      ttftCellTitle: (s, n, turns) => `首字耗时（TTFT）：${s}s（${n} 个计时${turns}）`,
+      estSub: "整步估算",
+      tpsCellTitle: (s, n) => `整步估算速度：约 ${s} tok/s（n=${n}）。包含排队与等待时间，建议在同一运行环境内对比。`,
+      noTpsSampleTitle: "当前周期暂无吐字速度计时样本",
+      reasonTrigUnit: "触发",
+      reasonMeanSub: (v) => `均 ${v} tok`,
+      zeroActiveSub: "未触发",
+      reasonVisibleUnit: "可见",
       visibleProxySub: "可见思考",
-      overlapSub: (pct) => `${pct}% 并行`,
-      perStepSub: (v) => `${v} /步`,
-      callsSub: (v) => `${v} 次调用`,
-      zeroToolStepsSub: "0 次工具步",
+      visibleEstSub: (tok) => `约 ${tok} tok`,
+      visibleEstDurSub: (tok, sec) => `约 ${tok} tok · ${sec}s`,
+      visibleDurSub: (sec) => `均耗时 ${sec}s`,
+      visibleEstOnlySub: "可见估算",
+      visibleEstOnlyDurSub: (sec) => `可见估算 · ${sec}s`,
+      reasonExplicitTitle: (active, n, pct, mean) =>
+        `API 实测思考：${active} / ${n} 次触发（${pct}%）${mean ? `，触发时平均 ${mean} tok` : ""}`,
+      reasonVisibleTitle: (vis, n, pct, est, estN, dur, durN) =>
+        (est
+          ? `按可见思考文本估算（非 API 计数）：${vis} / ${n} 次可见（${pct}%），平均约 ${est} tok/次（n=${estN}）`
+          : `按可见思考文本统计（无 API 思考计数）：${vis} / ${n} 次可见（${pct}%）`) +
+        (dur ? `，平均思考耗时 ${dur}s/次（n=${durN}）` : ""),
+      reasonEstOnlyTitle: (est, estN, dur, durN) =>
+        `按可见思考文本估算（非 API 计数）：平均约 ${est} tok/次（n=${estN}）` +
+        (dur ? `，平均思考耗时 ${dur}s/次（n=${durN}）` : ""),
+      noReasonTitle: "当前周期暂无深度思考数据",
+      multiUnit: "多工具",
+      overlapSub: (pct) => `并行 ${pct}%`,
+      perStepSub: (v) => `均 ${v} 个/次`,
+      callsSub: (v) => `共 ${v} 次`,
+      zeroToolStepsSub: "无工具调用",
+      toolsOverlapTitle: (multi, toolSteps, overlap, timed) =>
+        `多工具调用：${multi} / ${toolSteps} 次含工具调用；实测并行重叠：${overlap} / ${timed} 次带计时的多工具调用`,
+      toolsNoTimingTitle: (multi, toolSteps, tools) =>
+        `多工具调用：${multi} / ${toolSteps} 次含工具调用，累计 ${tools} 个工具。该运行环境缺少单工具起止计时，未统计并行重叠率，副行展示平均每次含工具调用的工具数。`,
+      toolsZeroTitle: (n) => `已记录 ${n} 次调用，均未触发工具`,
+      noToolsTitle: "暂无工具调用日志",
       unreportedTag: "未上报",
-      noTimingTag: "无独立计时",
-      timedSuffix: "有计时",
-      visibleProxyNote: "可见思考仅依据日志文本标记，不等于真实思考 token 量。",
+      noTimingTag: "无计时",
+      timedSuffix: "计时",
+      estTokensValue: (tok) => `约 ${tok} tok`,
+      thinkDurationValue: (sec) => `${sec}s/次`,
+      toolStepsValue: (n) => `${n} 次`,
+      visibleProxyNote: "按可见思考文本估算（中文约 1.5 字/tok，英文约 4 字符/tok），不与 API 实测计数混算。",
+      factTtftNotLoggedNote: (rt) => `${rt} 客户端日志未记录首字耗时。`,
+      factReasonEstBody: "按可见思考文本长度估算的单次平均思考 token（中文约 1.5 字/tok，英文约 4 字符/tok），严格不混入 API 实测计数。",
+      factReasonEstNote: (n) => (n > 0 ? `仅按含非空可见思考文本的 ${fmtInt(n)} 次调用估算。` : "— 表示暂无可见思考文本样本。"),
+      factThinkDurBody: "来自日志 thinkingDurationMs 字段的单次平均思考耗时（秒）。",
+      factThinkDurNote: (n) => (n > 0 ? `共统计 ${fmtInt(n)} 次记录了思考耗时的调用。` : "— 表示当前日志未记录思考耗时。"),
       groupTitles: {
         speed: "速度与输出",
-        reasoning: "思考行为",
-        tools: "工具与并行",
+        reasoning: "深度思考",
+        tools: "工具调用与并行",
       },
       factLabels: {
-        ttft: "TTFT",
-        estimateTps: "估算 TPS",
-        outputMean: "平均输出",
+        ttft: "首字耗时",
+        estimateTps: "整步估算",
+        outputMean: "平均输出量",
         reasonTrigger: "思考触发率",
-        reasonMeanActive: "触发均值",
-        reasonLong: "长思考 (≥4k / ≥8k)",
-        reasonUnreported: "思考 token",
-        visibleRate: "可见思考",
-        toolSteps: "含工具步",
-        totalPeak: "总数 / 峰值",
-        multiToolRate: "多工具步",
-        trueOverlapRate: "实测并行率",
+        reasonMeanActive: "触发时均值",
+        reasonLong: "长思考 ≥4k / ≥8k",
+        reasonUnreported: "API 思考计数",
+        visibleRate: "可见思考比例",
+        reasonEstMean: "可见思考估算",
+        thinkDurationSec: "平均思考耗时",
+        toolSteps: "含工具调用",
+        totalPeak: "总数 / 单次峰值",
+        multiToolRate: "多工具比例",
+        trueOverlapRate: "实测并行重叠",
       },
       trendLabels: {
-        steps: "步数",
-        ttft: "TTFT",
-        estimateTps: "估算 TPS",
-        outputMean: "平均输出",
-        reasonTrigger: "思考触发率 %",
-        reasonMeanActive: "触发均值",
-        long4: "长思考 ≥4k",
-        long8: "超长思考 ≥8k",
-        visibleRate: "可见思考 %",
-        multiToolRate: "多工具步 %",
-        trueOverlapRate: "实测并行率 %",
-        toolsPerToolStep: "每工具步调用数",
+        steps: "调用次数",
+        ttft: "首字耗时",
+        estimateTps: "整步估算速度",
+        outputMean: "平均输出量",
+        reasonTrigger: "思考触发率",
+        reasonMeanActive: "触发时均思考量",
+        long4: "长思考（≥4k）",
+        long8: "超长思考（≥8k）",
+        visibleRate: "可见思考比例",
+        reasonEstMean: "可见思考估算量",
+        thinkDurationSec: "平均思考耗时",
+        multiToolRate: "多工具比例",
+        trueOverlapRate: "并行重叠率",
+        toolsPerToolStep: "均工具数/次",
         tools: "工具调用总数",
-        peak: "单步工具峰值",
+        peak: "单次工具峰值",
       },
       toastUpdated: "已更新汇总快照",
       toastRefreshFail: (msg) => `刷新失败：${msg}`,
@@ -369,29 +469,29 @@
       loadFailed: "加载模型体检数据失败。",
       columnInfo: {
         steps: {
-          title: "步数 · 模型输出次数",
-          body: "模型输出的总次数。单次输出可以同时调用多个工具，一轮对话里常包含多次模型输出。",
+          title: "调用次数 · 模型输出步数",
+          body: "模型完成输出的总次数。一轮对话常包含多次模型调用，单次调用也可同时触发多个工具。",
           note: "不同运行环境与思考档位分开统计；— 表示暂无记录。",
         },
         ttft: {
-          title: "TTFT · 首字等待时间",
-          body: "发出请求到收到第一个字的平均耗时（秒）。",
-          note: "按带首字计时的对话轮次统计（如 n=217 表示 217 个计时轮次）；— 表示暂无计时样本，不是 0 秒。",
+          title: "首字耗时（TTFT）",
+          body: "发出请求到收到第一个字的平均等待耗时（秒），按带首字计时的对话轮次统计。",
+          note: "「未上报」表示该客户端日志未记录首字耗时；「—」表示支持记录但当前周期暂无样本（并非 0 秒）。",
         },
         tps: {
-          title: "TPS · 输出速度（估算）",
-          body: "估算每秒输出 token 数：输出 token 除以整步耗时，含排队和准备开销。日志未提供独立的吐字解码计时，因此没有实测 TPS。",
-          note: "建议在同环境内对比；— 表示暂无计时样本。",
+          title: "吐字速度（TPS）",
+          body: "按整步耗时估算的每秒输出 token 数（带 ~ 前缀，标「整步估算」），含排队与等待开销；日志未提供独立的纯吐字解码计时。",
+          note: "建议在同一运行环境内对比；— 表示暂无计时样本。",
         },
         reasoning: {
-          title: "思考 · 触发与用量",
-          body: "有思考 token 计数时显示触发率和触发均值；没有计数时只显示日志里可见思考的比例（可见思考）。",
-          note: "两类统计分开显示不混算；0% 表示已计数但未触发，— 表示未上报。",
+          title: "深度思考",
+          body: "有 API 思考 token 计数时显示实测触发率与触发均值（标「触发 / 均 X tok」）；无计数但日志含可见思考文本时，显示可见思考比例与按文本估算的均值（标「可见 / 约 X tok」）。",
+          note: "API 实测与可见文本估算严格分层不混算；日志另含思考耗时（如 Claude Code）时，副行会一并显示平均耗时。0% 表示已计数但未触发。",
         },
         tools: {
-          title: "工具 · 多工具与并行",
-          body: "多工具比例表示调用过工具的输出里单次调用 ≥2 个工具的占比；并行率表示有独立计时且执行时间真正重叠的比例。",
-          note: "0% 可能是每次只调 1 个工具或未调用工具；— 表示无工具记录。",
+          title: "工具调用",
+          body: "「多工具」表示调用过工具的输出中，单次调用 ≥2 个工具的比例；副行在具备独立起止计时时显示真正并行的「并行 X%」，无计时时显示每次含工具调用的平均工具数（均 X 个/次）。",
+          note: "0% / 无工具调用 表示已记录但未调用工具；— 表示无工具日志。",
         },
       },
       hostInfo: {
@@ -446,6 +546,8 @@
       modelsWord: () => "モデル",
       variantsWord: () => "バリアント",
       stepsWord: () => "ステップ",
+      overviewStepsPrefix: "",
+      metaStepsCount: (n) => n,
       filesWord: () => "ファイル",
       turnsWord: () => "ターン",
       showFewer: "表示を減らす",
@@ -455,9 +557,9 @@
       methodologySummary: "集計仕様とデータソース",
       methodologyNotes: (start, end, zone) => [
         "Steps は認識されたモデル出力回数です。1 回の出力で複数ツールを呼び出す場合があり、1 ターンは複数ステップを含むことがあります。— はサンプルなしを示します。",
-        "TTFT はリクエスト開始から最初のトークンまでの平均遅延（秒）です。推定 TPS は出力トークン数をステップ全体の経過時間（待機・準備のオーバーヘッドを含む）で割って算出し、同一ランタイム内での比較を推奨します。ログに個別の生成時間サンプルはありません。",
-        "推論トークン数が信頼できる場合は発動率・発動時平均・≥4k / ≥8k 回数を表示します。未報告またはプレースホルダー 0 の場合は可視推論（プロキシ）を分けて表示します。",
-        "複数ツール率はツール呼び出しを含むステップのうち 2 個以上呼んだ割合です。実測並列率は独立した開始・終了時刻が重複した割合のみを数えます。",
+        "TTFT はリクエスト開始から最初のトークンまでの平均遅延（秒）です。TTFT を記録しないランタイムは「未記録」と表示されます。ステップ推定 TPS（~ 付き）は出力トークン数をステップ全体の経過時間（待機・準備を含む）で割って算出し、同一ランタイム内での比較を推奨します。",
+        "推論トークン数が信頼できる場合は発動率・発動時平均・≥4k / ≥8k 回数を表示します。未報告またはプレースホルダー 0 の場合は可視推論率とテキストからの推定量（約 X tok）・思考時間（記録がある場合）を分けて表示し、API 計測値とは合算しません。",
+        "複数ツール率はツール呼び出しを含むステップのうち 2 個以上呼んだ割合です。実測並列率は独立した開始・終了時刻が重複した割合のみを数え、時刻がない場合はツールステップあたりの平均ツール数を表示します。",
         `Persona Link 経由で選択したコンピューターから集計しています（${start} 〜 ${end}、タイムゾーン ${zone}、30 日保持）。プロンプト本文やファイルパスは送信しません。`,
       ],
       skippedErrors: (n) => `不正なログ行 ${n} 件をスキップしました`,
@@ -485,17 +587,57 @@
       dailyTrendAria: (label) => `${label} の日次推移`,
       noData: "データなし",
       todayLabel: (d) => `今日 (${d})`,
-      estSub: "推定",
-      zeroActiveSub: "0 発動",
+      notLogged: "未記録",
+      notLoggedTtftTitle: "このランタイムは TTFT を記録していません",
+      noTtftSampleTitle: "この期間に TTFT サンプルがありません",
+      ttftCellTitle: (s, n, turns) => `TTFT: ${s}s（${n} ${turns}）`,
+      estSub: "ステップ推定",
+      tpsCellTitle: (s, n) => `ステップ推定速度: ~${s} tok/s（n=${n}）。待機・準備時間を含むため同一ランタイム内で比較してください。`,
+      noTpsSampleTitle: "この期間に速度計測サンプルがありません",
+      reasonTrigUnit: "発動",
+      reasonMeanSub: (v) => `平均 ${v} tok`,
+      zeroActiveSub: "発動なし",
+      reasonVisibleUnit: "可視",
       visibleProxySub: "可視プロキシ",
-      overlapSub: (pct) => `${pct}% 重複`,
-      perStepSub: (v) => `${v} /ステップ`,
-      callsSub: (v) => `${v} 回`,
-      zeroToolStepsSub: "ツール 0 回",
-      unreportedTag: "未報告",
+      visibleEstSub: (tok) => `約 ${tok} tok`,
+      visibleEstDurSub: (tok, sec) => `約 ${tok} tok · ${sec}s`,
+      visibleDurSub: (sec) => `平均 ${sec}s`,
+      visibleEstOnlySub: "可視推定",
+      visibleEstOnlyDurSub: (sec) => `可視推定 · ${sec}s`,
+      reasonExplicitTitle: (active, n, pct, mean) =>
+        `API 計測の推論: ${active} / ${n} 回発動（${pct}%）${mean ? `、発動時平均 ${mean} tok` : ""}`,
+      reasonVisibleTitle: (vis, n, pct, est, estN, dur, durN) =>
+        (est
+          ? `可視思考テキストからの推定（API 非計測）: ${vis} / ${n} 回可視（${pct}%）、平均 約 ${est} tok/回（n=${estN}）`
+          : `可視思考プロキシ（API トークン未計測）: ${vis} / ${n} 回可視（${pct}%）`) +
+        (dur ? `、平均思考時間 ${dur}s/回（n=${durN}）` : ""),
+      reasonEstOnlyTitle: (est, estN, dur, durN) =>
+        `可視思考テキストからの推定（API 非計測）: 平均 約 ${est} tok/回（n=${estN}）` +
+        (dur ? `、平均思考時間 ${dur}s/回（n=${durN}）` : ""),
+      noReasonTitle: "この期間に推論データがありません",
+      multiUnit: "複数",
+      overlapSub: (pct) => `並列 ${pct}%`,
+      perStepSub: (v) => `平均 ${v} /回`,
+      callsSub: (v) => `計 ${v} 回`,
+      zeroToolStepsSub: "ツール呼出なし",
+      toolsOverlapTitle: (multi, toolSteps, overlap, timed) =>
+        `複数ツール: ${multi} / ${toolSteps} 回；実測並列重複: ${overlap} / ${timed} 回`,
+      toolsNoTimingTitle: (multi, toolSteps, tools) =>
+        `複数ツール: ${multi} / ${toolSteps} 回（計 ${tools} ツール）。独立時刻がないため平均ツール数を表示します。`,
+      toolsZeroTitle: (n) => `記録された ${n} ステップでツール呼び出しなし`,
+      noToolsTitle: "ツール記録がありません",
+      unreportedTag: "未記録",
       noTimingTag: "時刻なし",
       timedSuffix: "計測あり",
-      visibleProxyNote: "可視プロキシはログ内の思考テキスト有無のみを示し、トークン数ではありません。",
+      estTokensValue: (tok) => `約 ${tok} tok`,
+      thinkDurationValue: (sec) => `${sec}s/回`,
+      toolStepsValue: (n) => `${n} 回`,
+      visibleProxyNote: "可視思考テキストから推定した値（日中韓 約 1.5 文字/tok・その他 約 4 文字/tok）であり、API 計測の推論トークン数とは合算しません。",
+      factTtftNotLoggedNote: (rt) => `${rt} のログには TTFT が記録されていません。`,
+      factReasonEstBody: "可視思考テキストの長さから推定した 1 回あたりの平均推論トークン数です（API 計測値とは厳密に分離）。",
+      factReasonEstNote: (n) => (n > 0 ? `可視思考テキストを含む ${fmtInt(n)} ステップから推定しました。` : "— は可視思考テキストのサンプルなしを示します。"),
+      factThinkDurBody: "ログの thinkingDurationMs フィールドから集計した 1 回あたりの平均思考時間（秒）です。",
+      factThinkDurNote: (n) => (n > 0 ? `思考時間が記録された ${fmtInt(n)} ステップの平均です。` : "— は思考時間のサンプルなしを示します。"),
       groupTitles: {
         speed: "速度・出力",
         reasoning: "推論",
@@ -503,13 +645,15 @@
       },
       factLabels: {
         ttft: "TTFT",
-        estimateTps: "推定 TPS",
+        estimateTps: "ステップ推定 TPS",
         outputMean: "平均出力",
         reasonTrigger: "推論発動率",
         reasonMeanActive: "発動時平均",
         reasonLong: "長推論 (≥4k / ≥8k)",
         reasonUnreported: "推論トークン",
         visibleRate: "可視プロキシ",
+        reasonEstMean: "可視推論推定",
+        thinkDurationSec: "平均思考時間",
         toolSteps: "ツールステップ",
         totalPeak: "合計 / 最大",
         multiToolRate: "複数ツール",
@@ -518,13 +662,15 @@
       trendLabels: {
         steps: "ステップ",
         ttft: "TTFT",
-        estimateTps: "推定 TPS",
+        estimateTps: "ステップ推定 TPS",
         outputMean: "平均出力",
         reasonTrigger: "推論発動率 %",
         reasonMeanActive: "発動時平均",
         long4: "長推論 ≥4k",
         long8: "超長推論 ≥8k",
         visibleRate: "可視プロキシ %",
+        reasonEstMean: "可視推論推定 (tok)",
+        thinkDurationSec: "平均思考時間 (s)",
         multiToolRate: "複数ツール %",
         trueOverlapRate: "実測並列率 %",
         toolsPerToolStep: "ツール/ステップ",
@@ -545,22 +691,22 @@
         ttft: {
           title: "TTFT · 初回トークン待ち時間",
           body: "リクエスト送信から最初のトークン受信までの平均時間（秒）です。",
-          note: "計測があるターン数で算出します。— はサンプルなし（0 秒ではありません）。",
+          note: "「未記録」はこのランタイムが TTFT を記録していないことを示します。「—」は対応ランタイムでこの期間にサンプルがない状態です（0 秒ではありません）。",
         },
         tps: {
-          title: "TPS · 出力速度（推定）",
-          body: "推定の毎秒出力トークン数です。出力トークン数をステップ全体の経過時間（待機・準備を含む）で割ります。ログに個別の生成時間サンプルはないため、実測 TPS は表示しません。",
+          title: "TPS · 出力速度（ステップ推定）",
+          body: "ステップ推定の毎秒出力トークン数（~ 付き、ステップ推定）です。出力トークン数をステップ全体の経過時間（待機・準備を含む）で割ります。個別の生成時間サンプルはないため実測 TPS は表示しません。",
           note: "同一ランタイム内での比較を推奨します。— は時間サンプルなしを示します。",
         },
         reasoning: {
           title: "推論 · 発動率と量",
-          body: "推論トークン数がある場合は発動率と平均値を、ない場合は可視思考テキスト率（可視プロキシ）を表示します。",
-          note: "2 種類は混在させません。0% は計測済みで発動なし、— は未報告です。",
+          body: "API 推論トークン数がある場合は発動率と平均値（発動 / 平均 X tok）を、ない場合は可視思考テキスト率と推定量（可視 / 約 X tok）・思考時間を表示します。",
+          note: "API 計測と可視プロキシは混在させません。0% は計測済みで発動なし、— は記録なしです。",
         },
         tools: {
           title: "ツール · 複数呼び出しと並列",
-          body: "複数ツールは 1 ステップで 2 個以上呼んだ割合、並列率は独立した時刻が実際に重複した割合です。",
-          note: "0% は常に 1 ツール以下または未呼び出し、— は記録なしです。",
+          body: "「複数」は 1 ステップで 2 個以上呼んだ割合です。独立した時刻がある場合は「並列 X%」、ない場合は平均ツール数（平均 X /回）を表示します。",
+          note: "0% / ツール呼出なし は記録済みで未呼び出し、— は記録なしです。",
         },
       },
       hostInfo: {
@@ -876,6 +1022,8 @@
       reasonTrigger: acc.reason_n > 0 ? acc.active / acc.reason_n : null,
       reasonMeanActive: acc.active > 0 ? acc.reason / acc.active : null,
       visibleRate: acc.visible_n > 0 ? acc.visible / acc.visible_n : null,
+      reasonEstMean: acc.reason_est_n > 0 ? acc.reason_est / acc.reason_est_n : null,
+      thinkDurationSec: acc.think_ms_n > 0 ? acc.think_ms / acc.think_ms_n / 1000 : null,
       estimateTps: acc.estimate_n > 0 && acc.estimate_ms > 0 ? (1000 * acc.estimate_tokens) / acc.estimate_ms : null,
       ttft: acc.ttft_n > 0 ? acc.ttft_ms / acc.ttft_n / 1000 : null,
       multiToolRate: acc.tool_steps > 0 ? acc.multi / acc.tool_steps : null,
@@ -938,9 +1086,25 @@
     return ordered;
   }
 
+  function computeRuntimeCapabilities(snap) {
+    const caps = new Map();
+    for (const r of Array.isArray(snap?.rows) ? snap.rows : []) {
+      if (!r?.runtime) continue;
+      const rt = String(r.runtime);
+      let c = caps.get(rt);
+      if (!c) {
+        c = { hasTtft: false };
+        caps.set(rt, c);
+      }
+      if (nonNeg(r.ttft_n) > 0) c.hasTtft = true;
+    }
+    return caps;
+  }
+
   function aggregateGrouped(snapshot) {
     const dates = buildDateRange(resolveTodayYmd(snapshot), state.periodDays);
     const datesSet = new Set(dates);
+    const runtimeCaps = computeRuntimeCapabilities(snapshot);
     const variantMap = new Map();
 
     for (const r of snapshot.rows || []) {
@@ -1011,6 +1175,7 @@
     return {
       dates,
       datesSet,
+      runtimeCaps,
       groups,
       totalSteps,
       totalVariants,
@@ -1028,8 +1193,9 @@
         if (m.estimateTps !== null) return { tier: 0, value: m.estimateTps };
         return { tier: 2, value: null };
       case "reasoning":
-        if (m.reasonTrigger !== null) return { tier: 0, value: m.reasonTrigger };
-        if (m.visibleRate !== null) return { tier: 1, value: m.visibleRate };
+        if (m.reasonTrigger !== null) return { tier: 0, value: m.reasonTrigger, secondary: m.reasonMeanActive ?? 0 };
+        if (m.visibleRate !== null) return { tier: 1, value: m.visibleRate, secondary: m.reasonEstMean ?? 0 };
+        if (m.reasonEstMean !== null) return { tier: 1, value: 0, secondary: m.reasonEstMean };
         return { tier: 2, value: null };
       case "tools":
         if (m.multiToolRate !== null) return { tier: 0, value: m.multiToolRate };
@@ -1046,6 +1212,9 @@
     if (tb.value === null) return -1;
     if (ta.tier !== tb.tier) return ta.tier - tb.tier;
     if (ta.value !== tb.value) return dir * (ta.value - tb.value);
+    const sa = ta.secondary ?? 0;
+    const sb = tb.secondary ?? 0;
+    if (sa !== sb) return dir * (sa - sb);
     return 0;
   }
 
@@ -1086,6 +1255,11 @@
   function fmtInt(n) {
     if (n === null || n === undefined || !Number.isFinite(n)) return "—";
     return Math.round(n).toLocaleString("en-US");
+  }
+
+  function fmtThinkSec(sec) {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) return "—";
+    return sec < 1 ? sec.toFixed(2) : sec.toFixed(1);
   }
 
   function fmtMetric(value, field, withUnit = true) {
@@ -1368,7 +1542,7 @@
 
   // ── Dynamic Point-of-Use Metric Explanations ──
 
-  function buildFactInfo(factId, variant) {
+  function buildFactInfo(factId, variant, rtCap) {
     const a = variant.total;
     const m = computeMetrics(a);
     const label = T.factLabels[factId] || factId;
@@ -1377,7 +1551,12 @@
         return {
           title: T.columnInfo.ttft.title,
           body: T.columnInfo.ttft.body,
-          note: a.ttft_n > 0 ? `n=${fmtInt(a.ttft_n)} (${fmtInt(a.steps)} ${T.stepsWord(a.steps)})` : T.columnInfo.ttft.note,
+          note:
+            a.ttft_n > 0
+              ? `n=${fmtInt(a.ttft_n)} (${fmtInt(a.steps)} ${T.stepsWord(a.steps)})`
+              : rtCap && !rtCap.hasTtft
+                ? T.factTtftNotLoggedNote(variant.runtime)
+                : T.columnInfo.ttft.note,
         };
       case "estimateTps":
         return {
@@ -1421,6 +1600,18 @@
           body: T.visibleProxyNote,
           note: `${fmtInt(a.visible)} / ${fmtInt(a.visible_n)}`,
         };
+      case "reasonEstMean":
+        return {
+          title: label,
+          body: T.factReasonEstBody,
+          note: T.factReasonEstNote(a.reason_est_n),
+        };
+      case "thinkDurationSec":
+        return {
+          title: label,
+          body: T.factThinkDurBody,
+          note: T.factThinkDurNote(a.think_ms_n),
+        };
       case "toolSteps":
         return {
           title: label,
@@ -1431,7 +1622,7 @@
         return {
           title: label,
           body: T.columnInfo.tools.body,
-          note: m.toolsPerToolStep !== null ? `${m.toolsPerToolStep.toFixed(2)}/step` : `${fmtInt(a.tools)} / ${fmtInt(a.peak)}`,
+          note: m.toolsPerToolStep !== null ? T.perStepSub(m.toolsPerToolStep.toFixed(2)) : `${fmtInt(a.tools)} / ${fmtInt(a.peak)}`,
         };
       case "multiToolRate":
         return {
@@ -1459,10 +1650,10 @@
     };
   }
 
-  function buildTrendMetricInfo(metricId, variant) {
+  function buildTrendMetricInfo(metricId, variant, rtCap) {
     const val = metricValue(variant.total, metricId);
     const label = T.trendLabels[metricId] || metricId;
-    const base = buildFactInfo(metricId, variant);
+    const base = buildFactInfo(metricId, variant, rtCap);
     if (base) return base;
     return {
       title: label,
@@ -1650,11 +1841,11 @@
     const runtimeList = collectRuntimes(snap, datesSet);
     const allSteps = runtimeList.reduce((acc, item) => acc + item.steps, 0);
     const runtimeOptions = [
-      { value: "ALL", label: T.allRuntimes, meta: fmtInt(allSteps) },
+      { value: "ALL", label: T.allRuntimes, meta: T.metaStepsCount(fmtInt(allSteps)) },
       ...runtimeList.map((item, i) => ({
         value: item.runtime,
         label: item.runtime,
-        meta: fmtInt(item.steps),
+        meta: T.metaStepsCount(fmtInt(item.steps)),
         separatorBefore: i === 0,
       })),
     ];
@@ -1770,11 +1961,17 @@
 
     if (m.estimateTps !== null) {
       const val = el("span", "mv-val");
-      val.append(document.createTextNode(m.estimateTps.toFixed(1)), el("span", "mv-unit mv-unit-spaced", "tok/s"));
+      val.append(
+        el("span", "mv-approx", "~"),
+        document.createTextNode(m.estimateTps.toFixed(1)),
+        el("span", "mv-unit mv-unit-spaced", "tok/s")
+      );
       cell.append(val);
       cell.append(el("span", "mv-sub", T.estSub));
+      cell.title = T.tpsCellTitle(m.estimateTps.toFixed(1), fmtInt(agg.estimate_n));
     } else {
       cell.append(el("span", "mv-val mv-val-missing", "—"));
+      cell.title = T.noTpsSampleTitle;
     }
     return cell;
   }
@@ -1786,17 +1983,70 @@
 
     if (m.reasonTrigger !== null) {
       const val = el("span", "mv-val");
-      val.append(document.createTextNode((m.reasonTrigger * 100).toFixed(1)), el("span", "mv-unit", "%"));
+      val.append(
+        document.createTextNode((m.reasonTrigger * 100).toFixed(1)),
+        el("span", "mv-unit", "%"),
+        el("span", "mv-unit mv-unit-spaced", T.reasonTrigUnit)
+      );
       cell.append(val);
-      const subText = m.reasonMeanActive !== null ? `${m.reasonMeanActive.toFixed(1)} tok` : T.zeroActiveSub;
-      cell.append(el("span", "mv-sub", subText));
+      const meanStr =
+        m.reasonMeanActive !== null
+          ? T.reasonMeanSub(m.reasonMeanActive < 10 ? m.reasonMeanActive.toFixed(1) : fmtInt(m.reasonMeanActive))
+          : T.zeroActiveSub;
+      cell.append(el("span", "mv-sub", meanStr));
+      cell.title = T.reasonExplicitTitle(
+        fmtInt(agg.active),
+        fmtInt(agg.reason_n),
+        (m.reasonTrigger * 100).toFixed(1),
+        m.reasonMeanActive !== null ? m.reasonMeanActive.toFixed(1) : ""
+      );
     } else if (m.visibleRate !== null) {
       const val = el("span", "mv-val mv-val-proxy");
-      val.append(document.createTextNode((m.visibleRate * 100).toFixed(1)), el("span", "mv-unit", "%"));
+      val.append(
+        document.createTextNode((m.visibleRate * 100).toFixed(1)),
+        el("span", "mv-unit", "%"),
+        el("span", "mv-unit mv-unit-spaced", T.reasonVisibleUnit)
+      );
       cell.append(val);
-      cell.append(el("span", "mv-sub", T.visibleProxySub));
+      let subText = T.visibleProxySub;
+      if (m.reasonEstMean !== null) {
+        subText =
+          m.thinkDurationSec !== null
+            ? T.visibleEstDurSub(fmtInt(m.reasonEstMean), fmtThinkSec(m.thinkDurationSec))
+            : T.visibleEstSub(fmtInt(m.reasonEstMean));
+      } else if (m.thinkDurationSec !== null) {
+        subText = T.visibleDurSub(fmtThinkSec(m.thinkDurationSec));
+      }
+      cell.append(el("span", "mv-sub", subText));
+      cell.title = T.reasonVisibleTitle(
+        fmtInt(agg.visible),
+        fmtInt(agg.visible_n),
+        (m.visibleRate * 100).toFixed(1),
+        m.reasonEstMean !== null ? fmtInt(m.reasonEstMean) : "",
+        fmtInt(agg.reason_est_n),
+        m.thinkDurationSec !== null ? fmtThinkSec(m.thinkDurationSec) : "",
+        fmtInt(agg.think_ms_n)
+      );
+    } else if (m.reasonEstMean !== null) {
+      const val = el("span", "mv-val mv-val-proxy");
+      val.append(
+        el("span", "mv-approx", "~"),
+        document.createTextNode(fmtInt(m.reasonEstMean)),
+        el("span", "mv-unit mv-unit-spaced", "tok")
+      );
+      cell.append(val);
+      cell.append(
+        el("span", "mv-sub", m.thinkDurationSec !== null ? T.visibleEstOnlyDurSub(fmtThinkSec(m.thinkDurationSec)) : T.visibleEstOnlySub)
+      );
+      cell.title = T.reasonEstOnlyTitle(
+        fmtInt(m.reasonEstMean),
+        fmtInt(agg.reason_est_n),
+        m.thinkDurationSec !== null ? fmtThinkSec(m.thinkDurationSec) : "",
+        fmtInt(agg.think_ms_n)
+      );
     } else {
       cell.append(el("span", "mv-val mv-val-missing", "—"));
+      cell.title = T.noReasonTitle;
     }
     return cell;
   }
@@ -1811,20 +2061,24 @@
       val.append(
         document.createTextNode((m.multiToolRate * 100).toFixed(1)),
         el("span", "mv-unit", "%"),
-        el("span", "mv-unit mv-unit-spaced", "multi")
+        el("span", "mv-unit mv-unit-spaced", T.multiUnit)
       );
       cell.append(val);
       if (m.trueOverlapRate !== null) {
         cell.append(el("span", "mv-sub", T.overlapSub((m.trueOverlapRate * 100).toFixed(1))));
+        cell.title = T.toolsOverlapTitle(fmtInt(agg.multi), fmtInt(agg.tool_steps), fmtInt(agg.overlap), fmtInt(agg.timed_multi));
       } else {
         const avg = m.toolsPerToolStep !== null ? T.perStepSub(m.toolsPerToolStep.toFixed(2)) : T.callsSub(fmtInt(agg.tools));
         cell.append(el("span", "mv-sub", avg));
+        cell.title = T.toolsNoTimingTitle(fmtInt(agg.multi), fmtInt(agg.tool_steps), fmtInt(agg.tools));
       }
     } else if (agg.tool_n > 0) {
       cell.append(el("span", "mv-val mv-val-missing", "0%"));
       cell.append(el("span", "mv-sub", T.zeroToolStepsSub));
+      cell.title = T.toolsZeroTitle(fmtInt(agg.tool_n));
     } else {
       cell.append(el("span", "mv-val mv-val-missing", "—"));
+      cell.title = T.noToolsTitle;
     }
     return cell;
   }
@@ -1840,7 +2094,7 @@
       steps: ["steps"],
       ttft: ["ttft", "estimateTps", "steps"],
       tps: ["estimateTps", "steps"],
-      reasoning: ["reasonTrigger", "visibleRate", "steps"],
+      reasoning: ["reasonTrigger", "visibleRate", "reasonEstMean", "steps"],
       tools: ["multiToolRate", "trueOverlapRate", "tools", "steps"],
       model: ["steps"],
     };
@@ -1851,7 +2105,7 @@
     return choices[0] || "steps";
   }
 
-  function renderDetail(variant, dates) {
+  function renderDetail(variant, dates, rtCap) {
     const a = variant.total;
     const m = computeMetrics(a);
     const box = el("div", "mv-detail");
@@ -1908,7 +2162,7 @@
         createInfoButton({
           id: `trend-metric:${variant.key}:${activeMetric}`,
           ariaLabel: T.explainTrendAria(activeLabel),
-          getPayload: () => buildTrendMetricInfo(activeMetric, variant),
+          getPayload: () => buildTrendMetricInfo(activeMetric, variant, rtCap),
           size: 13,
           className: "mv-info-btn-ctrl",
         })
@@ -2007,7 +2261,7 @@
             createInfoButton({
               id: `fact:${variant.key}:${row.factId}`,
               ariaLabel: T.explainAria(row.label),
-              getPayload: () => buildFactInfo(row.factId, variant),
+              getPayload: () => buildFactInfo(row.factId, variant, rtCap),
               size: 12,
               className: "mv-info-btn-sm",
             })
@@ -2015,7 +2269,7 @@
         }
         li.append(kWrap);
 
-        const isMissing = row.valueText === "—";
+        const isMissing = row.isMissing || row.valueText === "—";
         li.append(el("span", `mv-fact-main${isMissing ? " is-missing" : ""}`, row.valueText));
 
         if (hasMeta) {
@@ -2045,10 +2299,12 @@
       return groupEl;
     };
 
+    const ttftMissingText = rtCap && !rtCap.hasTtft ? T.notLogged : "—";
     const gSpeed = renderFactGroup(T.groupTitles.speed, [
       {
         label: T.factLabels.ttft,
-        valueText: m.ttft !== null ? `${m.ttft.toFixed(2)}s` : "—",
+        valueText: m.ttft !== null ? `${m.ttft.toFixed(2)}s` : ttftMissingText,
+        isMissing: m.ttft === null,
         sampleText: a.ttft_n ? `n=${fmtInt(a.ttft_n)}` : "",
         factId: "ttft",
         sampleKind: "ttft",
@@ -2056,7 +2312,7 @@
       },
       {
         label: T.factLabels.estimateTps,
-        valueText: m.estimateTps !== null ? `${m.estimateTps.toFixed(1)} tok/s` : "—",
+        valueText: m.estimateTps !== null ? `~${m.estimateTps.toFixed(1)} tok/s` : "—",
         sampleText: a.estimate_n ? `n=${fmtInt(a.estimate_n)}` : "",
         factId: "estimateTps",
         sampleKind: "estimateTps",
@@ -2095,8 +2351,8 @@
     } else {
       reasonRows.push({
         label: T.factLabels.reasonUnreported,
-        valueText: "—",
-        sampleText: T.unreportedTag,
+        valueText: T.unreportedTag,
+        isMissing: true,
         factId: "reasonUnreported",
       });
     }
@@ -2108,24 +2364,44 @@
         factId: "visibleRate",
       });
     }
+    if (a.reason_est_n > 0) {
+      reasonRows.push({
+        label: T.factLabels.reasonEstMean,
+        valueText: T.estTokensValue(fmtInt(m.reasonEstMean)),
+        sampleText: `n=${fmtInt(a.reason_est_n)}`,
+        factId: "reasonEstMean",
+        sampleKind: "reasonEstMean",
+        sampleCount: a.reason_est_n,
+      });
+    }
+    if (a.think_ms_n > 0) {
+      reasonRows.push({
+        label: T.factLabels.thinkDurationSec,
+        valueText: T.thinkDurationValue(fmtThinkSec(m.thinkDurationSec)),
+        sampleText: `n=${fmtInt(a.think_ms_n)}`,
+        factId: "thinkDurationSec",
+        sampleKind: "thinkDurationSec",
+        sampleCount: a.think_ms_n,
+      });
+    }
     const gReason = renderFactGroup(
       T.groupTitles.reasoning,
       reasonRows,
-      !a.reason_n && a.visible_n > 0 ? T.visibleProxyNote : ""
+      !a.reason_n && (a.reason_est_n > 0 || a.visible_n > 0) ? T.visibleProxyNote : ""
     );
 
     const toolStepPct = a.tool_n > 0 ? `${((100 * a.tool_steps) / a.tool_n).toFixed(1)}%` : "";
     const gTools = renderFactGroup(T.groupTitles.tools, [
       {
         label: T.factLabels.toolSteps,
-        valueText: a.tool_n > 0 ? fmtInt(a.tool_steps) : "—",
+        valueText: a.tool_n > 0 ? T.toolStepsValue(fmtInt(a.tool_steps)) : "—",
         sampleText: toolStepPct,
         factId: "toolSteps",
       },
       {
         label: T.factLabels.totalPeak,
         valueText: a.tool_n > 0 ? `${fmtInt(a.tools)} / ${fmtInt(a.peak)}` : "—",
-        sampleText: m.toolsPerToolStep !== null ? `${m.toolsPerToolStep.toFixed(2)}/step` : "",
+        sampleText: m.toolsPerToolStep !== null ? T.perStepSub(m.toolsPerToolStep.toFixed(2)) : "",
         factId: "totalPeak",
       },
       {
@@ -2136,8 +2412,14 @@
       },
       {
         label: T.factLabels.trueOverlapRate,
-        valueText: m.trueOverlapRate !== null ? `${(m.trueOverlapRate * 100).toFixed(1)}%` : "—",
-        sampleText: a.timed_multi ? `${fmtInt(a.overlap)}/${fmtInt(a.timed_multi)} ${T.timedSuffix}` : a.multi > 0 ? T.noTimingTag : "",
+        valueText:
+          m.trueOverlapRate !== null
+            ? `${(m.trueOverlapRate * 100).toFixed(1)}%`
+            : a.multi > 0
+              ? T.noTimingTag
+              : "—",
+        isMissing: m.trueOverlapRate === null,
+        sampleText: a.timed_multi ? `${fmtInt(a.overlap)}/${fmtInt(a.timed_multi)} ${T.timedSuffix}` : "",
         factId: "trueOverlapRate",
       },
     ]);
@@ -2149,7 +2431,7 @@
 
   // ── Model-Grouped Table Surface ──
 
-  function renderTableSurface(snap, groups, dates) {
+  function renderTableSurface(snap, groups, dates, runtimeCaps) {
     const surface = el("section", "mv-surface");
     surface.setAttribute("aria-label", "Model vitals");
 
@@ -2248,6 +2530,7 @@
 
       for (const variant of group.variants) {
         const isOpen = state.expandedKey === variant.key;
+        const rtCap = runtimeCaps.get(variant.runtime) || { hasTtft: false };
         const row = el("button", "mv-grid mv-row");
         row.type = "button";
         row.setAttribute("aria-expanded", String(isOpen));
@@ -2279,9 +2562,13 @@
           const val = el("span", "mv-val");
           val.append(document.createTextNode(m.ttft.toFixed(2)), el("span", "mv-unit", "s"));
           ttftCell.append(val);
-          ttftCell.title = `TTFT: ${m.ttft.toFixed(2)}s (${fmtInt(variant.total.ttft_n)} ${T.turnsWord(variant.total.ttft_n)})`;
+          ttftCell.title = T.ttftCellTitle(m.ttft.toFixed(2), fmtInt(variant.total.ttft_n), T.turnsWord(variant.total.ttft_n));
+        } else if (!rtCap.hasTtft) {
+          ttftCell.append(el("span", "mv-val mv-val-unreported", T.notLogged));
+          ttftCell.title = T.notLoggedTtftTitle;
         } else {
           ttftCell.append(el("span", "mv-val mv-val-missing", "—"));
+          ttftCell.title = T.noTtftSampleTitle;
         }
         row.append(ttftCell);
 
@@ -2290,7 +2577,7 @@
         row.append(renderToolsCell(variant.total));
 
         section.append(row);
-        if (isOpen) section.append(renderDetail(variant, dates));
+        if (isOpen) section.append(renderDetail(variant, dates, rtCap));
       }
 
       surface.append(section);
@@ -2391,7 +2678,7 @@
       return;
     }
 
-    const { dates, datesSet, groups, totalSteps, totalVariants } = aggregateGrouped(snap);
+    const { dates, datesSet, runtimeCaps, groups, totalSteps, totalVariants } = aggregateGrouped(snap);
     const main = el("main", "mv-main");
 
     main.append(renderToolbar(snap, datesSet));
@@ -2414,14 +2701,15 @@
     const sVars = el("span");
     sVars.append(el("strong", "mv-num", fmtInt(totalVariants)), document.createTextNode(` ${T.variantsWord(totalVariants)}`));
     const sSteps = el("span");
+    if (T.overviewStepsPrefix) sSteps.append(document.createTextNode(T.overviewStepsPrefix));
     sSteps.append(el("strong", "mv-num", fmtInt(totalSteps)), document.createTextNode(` ${T.stepsWord(totalSteps)}`));
-    stats.append(sModels, sVars, sSteps);
+    stats.append(sModels, el("span", "mv-meta-sep", "·"), sVars, el("span", "mv-meta-sep", "·"), sSteps);
 
     const rangeLabel = dates.length > 1 ? `${shortDate(dates[0])} – ${shortDate(dates[dates.length - 1])}` : shortDate(dates[0]);
     metaStrip.append(stats, el("span", "mv-num", rangeLabel));
     main.append(metaStrip);
 
-    main.append(renderTableSurface(snap, groups, dates));
+    main.append(renderTableSurface(snap, groups, dates, runtimeCaps));
 
     const footer = el("footer", "mv-footer");
     footer.append(

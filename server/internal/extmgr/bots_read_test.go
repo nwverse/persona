@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -299,9 +300,8 @@ func TestBotMentionWakeSyntheticSourcePermitsOneGroupCard(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	raw := json.RawMessage(`{"wake":{"app_id":"cli_test","open_chat_id":"oc_ask","larkx_message_id":"7400000000000000001","larkx_chat_id":"7200000000000000001","question":"check","invite_status":"joined","invited":true,"create_time_ms":` + strconv.FormatInt(time.Now().UnixMilli(), 10) + `}}`)
-	api, set := w.h.botAPI()
-	target := func() botport.MentionTarget { return mentionTarget(api, set) }
-	if _, _, err := w.h.botMention().Call(w.ctx, target, "larkx", "larkx", "feishu_bot_wake", raw, func() bool { return true }); err != nil {
+	target := func() botport.MentionTarget { return mentionTarget(w.h.botAPI()) }
+	if _, _, err := w.h.botMention().Call(w.ctx, target, "larkx", []channel.Item{{ID: "larkx"}}, "larkx", "feishu_bot_wake", raw, func() bool { return true }); err != nil {
 		t.Fatal(err)
 	}
 	ids := w.handed()

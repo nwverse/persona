@@ -40,6 +40,8 @@ func (h *timelineCacheHost) newComponent() *Component {
 		WithTimelineModels(func() TimelineModels { return h }),
 		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
 		WithLogicalHistory(func() LogicalHistory { return h }),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
 	)
 }
 

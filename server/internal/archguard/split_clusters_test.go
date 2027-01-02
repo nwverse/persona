@@ -584,6 +584,47 @@ var movedClusters = []struct {
 		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
 		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
 	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
+	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
+	// db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
+		"PhoneWritePendingLimit", "PhoneWriteHistoryLimit", "PhoneWriteArgsLimit",
+		"PhoneWriteResultLimit", "PhoneWriteRetention",
+		"ErrPhoneWriteQueueFull", "PhoneWrite",
+		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
+		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
+	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
+	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
+		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
+		"ActiveStopLossSnapshot", "ListStopLossDirectives",
+	}},
+	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
+		"ProjectReviewDelivery",
+		"RecordProjectReview", "NextProjectReview", "RetryProjectReview", "SettleProjectReview",
+		"ReserveProjectReviewHistory", "DowngradeProjectReview",
+		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
+	}},
+	// Conversation-start deduplication receipt persistence (#34788, #53509): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/startops/startopstore", []string{"assistant_start_ops.go"}, []string{
+		"AssistantStartOpState", "AssistantStartOpPending", "AssistantStartOpDone",
+		"AssistantStartOpFailed", "AssistantStartOpUnknown", "ParseAssistantStartOpState",
+		"AssistantStartOp",
+		"BeginAssistantStartOp", "BindAssistantStartTarget", "FinishAssistantStartOp",
+		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
+		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

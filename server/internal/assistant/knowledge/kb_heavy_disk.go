@@ -163,8 +163,22 @@ func (c *Component) heavyDiskStep(ctx context.Context, e *kb.Engine, step string
 	if !ok {
 		return false
 	}
+	defer e.Store.DeferContextCallbacks()()
 	defer s.End()
 	f(heavydisk.WithSession(ctx, s))
+	return true
+}
+
+// admittedDiskStep checks host exclusion before mixed maintenance. Such work
+// includes provider and index callbacks, so it uses store mutation locks rather
+// than holding a process-wide disk claim across the entire operation.
+func (c *Component) admittedDiskStep(ctx context.Context, e *kb.Engine, step string, yieldToPressure bool, f func()) bool {
+	s, ok := c.beginHeavyDisk(ctx, e, step, yieldToPressure)
+	if !ok {
+		return false
+	}
+	s.End()
+	f()
 	return true
 }
 

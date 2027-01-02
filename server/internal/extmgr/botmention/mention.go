@@ -192,17 +192,19 @@ func (s *Service) Mentions() botport.Mentions {
 	return s.mentions
 }
 
-// Call keeps the Core connector authorization and dispatches the two legacy wire methods.
-// W2 authorizes the caller through the target channel manifest's accepts_mentions_from claim.
-func (s *Service) Call(ctx context.Context, target func() botport.MentionTarget, extensionID, channelID, method string,
-	params json.RawMessage, active func() bool) (any, bool, error) {
+// Call keeps the Core connector authorization and dispatches the two legacy wire methods. The caller is extensionID;
+// own is the channels its installed manifest contributes, and channelID the one it names as the source of the mention.
+// The target channel's manifest trusts extensions, not channels (accepts_mentions_from), so the two ids may differ.
+func (s *Service) Call(ctx context.Context, target func() botport.MentionTarget, extensionID string, own []channel.Item,
+	channelID, method string, params json.RawMessage, active func() bool) (any, bool, error) {
 	if method != "feishu_bot_identity" && method != "feishu_bot_wake" {
 		return nil, false, nil
 	}
-	// The extension may only speak for its own channel contribution. That channel's current holder must then trust
-	// it in accepts_mentions_from, and its process must own the invocation. The list is resolved before the paired
-	// client target is built; a missing resolver fails closed.
-	if extensionID == "" || channelID != extensionID {
+	// The extension may only speak for a channel it contributes. The target channel's current holder must then trust
+	// the extension in accepts_mentions_from, and its process must own the invocation. The list is resolved before the
+	// paired client target is built; a missing resolver fails closed.
+	if extensionID == "" || channelID == "" ||
+		!slices.ContainsFunc(own, func(it channel.Item) bool { return it.ID == channelID }) {
 		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
 	}
 	if s.deps.MentionsFrom == nil || !slices.Contains(s.deps.MentionsFrom(ctx, channel.Feishu), extensionID) {

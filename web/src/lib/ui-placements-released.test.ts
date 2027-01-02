@@ -529,18 +529,19 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const res = projectUsagePopover(undefined, formFactor);
     assertBooleanVisibility(gen, {
       "core/usage.refresh": res.showRefresh,
+      "core/usage.hide-accounts": res.showHideAccounts,
       "core/usage.view-toggle": res.showViewToggle,
       "core/usage.scale-toggle": res.showScaleToggle,
       "core/usage.pinned-bar": res.showPinnedBar,
       "core/usage.reset-timeline": res.showResetTimeline,
       "core/usage.unconnected": res.showUnconnected,
     });
-    const headerIds = new Set(["core/usage.refresh", "core/usage.view-toggle", "core/usage.scale-toggle"]);
+    const headerIds = new Set(["core/usage.refresh", "core/usage.hide-accounts", "core/usage.view-toggle", "core/usage.scale-toggle"]);
     expect(res.headerActionOrder).toEqual(
       gen.entries.filter((e) => headerIds.has(e.id) && e.visibility !== "hidden").map((e) => e.id),
     );
     const lim = projectUsagePopover(limitProbe, formFactor);
-    assertObservedCountRule(gen.count_rule, lim.headerActionOrder.length === 3 ? "none" : "truncate");
+    assertObservedCountRule(gen.count_rule, lim.headerActionOrder.length === 4 ? "none" : "truncate");
   });
 
   // 9. core/usage.task-outcomes

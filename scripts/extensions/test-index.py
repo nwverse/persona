@@ -40,6 +40,33 @@ class RepositoryHostsFloorTests(unittest.TestCase):
         self.assertFalse(catalog.needs_fallback(dict(manifest([]), contributes={}), previous))
 
 
+class ChannelMentionsFloorTests(unittest.TestCase):
+    def manifest(self, floor=None, version="1.1.0", **channel):
+        return {"manifest_version": 1, "id": "demo", "name": "Demo", "version": version,
+                "engines": {"extension_protocol": 1, **({"persona": floor} if floor else {})},
+                "contributes": {"channel": [{"id": "demochat", "name": "Demo", "kind": "im", "capabilities": {},
+                                             **channel}]}}
+
+    def test_a_mention_trust_list_needs_a_floor_and_keeps_the_legacy_package(self):
+        """Older Hubs refuse the field, so they keep the release before it; one without the field changes nothing."""
+        previous = {"manifest": self.manifest(version="1.0.0"), "packages": []}
+        build = catalog.ACCEPTS_MENTIONS_FROM_BUILD
+        for trusted in (["friend"], [], None):
+            for floor in (None, ">=1", f">={build - 1}", "<209912312359"):
+                with self.subTest(trusted=trusted, floor=floor), \
+                        self.assertRaisesRegex(ValueError, "accepts_mentions_from requires engines.persona"):
+                    catalog.needs_fallback(self.manifest(floor, accepts_mentions_from=trusted), previous)
+            for floor in (f">={build}", f">={build + 1} <209912312359"):
+                with self.subTest(trusted=trusted, floor=floor):
+                    self.assertTrue(
+                        catalog.needs_fallback(self.manifest(floor, accepts_mentions_from=trusted), previous))
+        self.assertFalse(catalog.needs_fallback(self.manifest(), previous))
+
+    def test_the_hub_and_the_publisher_ask_for_the_same_build(self):
+        source = (catalog.ROOT / "server/internal/extension/channel_mentions.go").read_text(encoding="utf-8")
+        self.assertIn(f"const acceptsMentionsFromBuild = {catalog.ACCEPTS_MENTIONS_FROM_BUILD}\n", source)
+
+
 class FieldsFloorTests(unittest.TestCase):
     def test_a_field_older_hubs_do_not_know_needs_a_floor(self):
         """Publication refuses such a manifest, and with it every extension's, so a PR has to refuse it first."""

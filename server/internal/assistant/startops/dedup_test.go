@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -305,7 +305,7 @@ type pollHookStore struct {
 	onRead func(opID proto.StartOpID)
 }
 
-func (s *pollHookStore) AssistantStartOp(ctx context.Context, opID proto.StartOpID) (*db.AssistantStartOp, error) {
+func (s *pollHookStore) AssistantStartOp(ctx context.Context, opID proto.StartOpID) (*startopstore.AssistantStartOp, error) {
 	if s.onRead != nil {
 		s.onRead(opID)
 	}
@@ -324,7 +324,7 @@ func TestSlotSwitchLateFinishGraceAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Slot 1 claimed the start and Slot 2 ran startup recovery while Slot 1 is still draining.
-	if _, claimed, err := sharedDB.BeginAssistantStartOp(t.Context(), db.AssistantStartOp{
+	if _, claimed, err := sharedDB.BeginAssistantStartOp(t.Context(), startopstore.AssistantStartOp{
 		OpID: opLate, Caller: "ext:lark", Digest: digest,
 	}); err != nil || !claimed {
 		t.Fatalf("seed claim: claimed=%v err=%v", claimed, err)
@@ -344,7 +344,7 @@ func TestSlotSwitchLateFinishGraceAndExpiry(t *testing.T) {
 			if id == opLate {
 				finishedOnce.Do(func() {
 					raw, _ := json.Marshal(storedResult{Status: http.StatusOK, Body: []byte(`{"session":{"session_id":"s-slot1"}}`)})
-					_, _ = sharedDB.FinishAssistantStartOp(context.Background(), opLate, db.AssistantStartOpDone, raw)
+					_, _ = sharedDB.FinishAssistantStartOp(context.Background(), opLate, startopstore.AssistantStartOpDone, raw)
 				})
 			}
 		},
@@ -364,7 +364,7 @@ func TestSlotSwitchLateFinishGraceAndExpiry(t *testing.T) {
 
 	// Past late-finish grace with no result written: returns send_in_doubt without executing twice.
 	const opLost proto.StartOpID = "77777777-7777-4777-8777-777777777777"
-	if _, claimed, err := sharedDB.BeginAssistantStartOp(t.Context(), db.AssistantStartOp{
+	if _, claimed, err := sharedDB.BeginAssistantStartOp(t.Context(), startopstore.AssistantStartOp{
 		OpID: opLost, Caller: "ext:lark", Digest: digest,
 	}); err != nil || !claimed {
 		t.Fatalf("seed lost claim: claimed=%v err=%v", claimed, err)
@@ -542,7 +542,7 @@ func TestAbandonedRunLeavesUnknownReceipt(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &body); w.Code != http.StatusBadGateway || err != nil || body["code"] != codeSendInDoubt || body["delivered"] != "unknown" {
 		t.Fatalf("abandoned start answered %d %s, want 502 %s", w.Code, w.Body.String(), codeSendInDoubt)
 	}
-	if op, err := st.AssistantStartOp(t.Context(), opID); err != nil || op == nil || op.State != db.AssistantStartOpUnknown {
+	if op, err := st.AssistantStartOp(t.Context(), opID); err != nil || op == nil || op.State != startopstore.AssistantStartOpUnknown {
 		t.Fatalf("abandoned receipt = %+v err=%v, want unknown", op, err)
 	}
 }
@@ -553,7 +553,7 @@ const panicChildEnv = "STARTOPS_PANIC_CHILD"
 // printingStore says each receipt write on stdout before making it, so a parent sees what a dying child wrote.
 type printingStore struct{ *MemStore }
 
-func (p printingStore) FinishAssistantStartOp(ctx context.Context, opID proto.StartOpID, state db.AssistantStartOpState, result []byte) (bool, error) {
+func (p printingStore) FinishAssistantStartOp(ctx context.Context, opID proto.StartOpID, state startopstore.AssistantStartOpState, result []byte) (bool, error) {
 	fmt.Fprintf(os.Stdout, "receipt %s %s\n", opID, state)
 	return p.MemStore.FinishAssistantStartOp(ctx, opID, state, result)
 }
@@ -620,7 +620,7 @@ func TestStartRecoveredBeforeBinding(t *testing.T) {
 			})
 	}
 	row, err := st.AssistantStartOp(t.Context(), id)
-	if err != nil || row == nil || row.State != db.AssistantStartOpUnknown || row.TargetMachineID != "" || runs.Load() != 1 {
+	if err != nil || row == nil || row.State != startopstore.AssistantStartOpUnknown || row.TargetMachineID != "" || runs.Load() != 1 {
 		t.Fatalf("receipt %+v, err %v, runs %d", row, err, runs.Load())
 	}
 }

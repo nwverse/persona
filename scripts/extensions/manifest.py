@@ -840,8 +840,9 @@ def check():
         try:
             entry = catalog.source_entry(m)
             inventory.append(entry)
-            # These two need no published catalog, so they hold in every PR.
+            # These need no published catalog, so they hold in every PR.
             catalog.check_repository_hosts_floor(m)
+            catalog.check_channel_mentions_floor(m)
             catalog.check_fields_floor(entry["manifest"])
             if catalog.CATALOG.exists():
                 prior_entry = previous.get(id)

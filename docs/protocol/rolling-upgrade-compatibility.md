@@ -1720,3 +1720,14 @@ The `503 hub_waking` error code (`proto.CodeHubWaking`), optional `wake_state` r
 | New hub or reverse proxy + new client | New clients branch strictly on the explicit `code: "hub_waking"` / `wake_state` fields or `type: "hub_status"` frame (never by sniffing server version strings) to display calm waking progress feedback and retry per `Retry-After`. |
 | Older hub + new client | Older hubs continue emitting existing `200 {"ready":true}` and `503 {"ready":false,"reason":...}` readiness responses without `hub_waking` or `hub_status`; new clients keep standard reconnect and error handling unchanged. |
 
+## Mention trust list in channel manifests (`accepts_mentions_from`, #52956)
+
+`accepts_mentions_from` is an optional field of a `channel` contribution in an extension manifest (`docs/extensions/channels.md`). Hubs decode manifests strictly, so a hub from before the field refuses the whole package. A manifest with the field therefore needs an `engines.persona` lower bound of at least `202701040000` (`acceptsMentionsFromBuild` in `server/internal/extension/channel_mentions.go`, `ACCEPTS_MENTIONS_FROM_BUILD` in `scripts/extensions/catalog.py`; raise both if the first published build with the field is later). No client or node protocol floor changes.
+
+| Combination | Behavior |
+| --- | --- |
+| Any hub + extension without the field | Nothing changes: the manifest needs no new lower bound, and the hub writes no new key for its channels. |
+| Older hub + release with the field | The release names a newer hub, so the older hub is not offered it. The marketplace publisher keeps the previous release as the top-level package, which the older hub goes on installing and running. |
+| New hub + release with the field but without the lower bound | `extension.Parse` refuses the package and names the build to ask for; `scripts/extensions/manifest.py check` and publication refuse it first. A manifest already stored keeps loading. |
+| New hub + release with the field and the lower bound | It installs, and the hub reads the trust list from the channel's current holder. |
+| Lark module built into the hub | The hub reads the list from the manifest embedded in its own binary, so `engines.persona` decides nothing there. |

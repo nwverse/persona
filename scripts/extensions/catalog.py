@@ -70,6 +70,9 @@ SPEECH_PROVIDER_BUILD = 202612131627
 # by every Hub built from main up to this one (nwverse/persona#38391). Raise it to the first published build that
 # takes both once that build exists.
 REPOSITORY_HOSTS_REFUSED_BUILD = 202612261246
+# First Hub build a manifest whose channel declares accepts_mentions_from may ask for (nwverse/persona#52956). Keep it
+# equal to acceptsMentionsFromBuild in server/internal/extension/channel_mentions.go.
+ACCEPTS_MENTIONS_FROM_BUILD = 202701040000
 RESERVED_REPOSITORY_HOSTS = {
     "github.com", "www.github.com", "api.github.com", "ssh.github.com", "gitlab.com", "altssh.gitlab.com"}
 # Packaged manifest fields in the Hub immediately before nwverse/persona#14833.
@@ -248,6 +251,16 @@ def check_repository_hosts_floor(manifest):
                          f"Hub build that accepts them (later than {REPOSITORY_HOSTS_REFUSED_BUILD})")
 
 
+def check_channel_mentions_floor(manifest):
+    """Refuse a mention trust list offered to Hubs from before the field: they cannot read the manifest at all."""
+    contributes = manifest.get("contributes")
+    items = contributes.get("channel") if isinstance(contributes, dict) else None
+    declares = isinstance(items, list) and any(isinstance(item, dict) and "accepts_mentions_from" in item
+                                               for item in items)
+    if declares and persona_floor(manifest) < ACCEPTS_MENTIONS_FROM_BUILD:
+        raise ValueError(f"channel accepts_mentions_from requires engines.persona >= {ACCEPTS_MENTIONS_FROM_BUILD}")
+
+
 def check_fields_floor(manifest):
     """Refuse a manifest with a field old Hubs do not know when it names no Hub build: they cannot read it at all."""
     newer = sorted(manifest.keys() - LEGACY_MANIFEST_FIELDS)
@@ -264,6 +277,7 @@ def needs_fallback(manifest, previous):
     if understates_speech_provider_floor(manifest):
         raise ValueError(f"x-speech-provider / speech.provide requires engines.persona >= {SPEECH_PROVIDER_BUILD}")
     check_repository_hosts_floor(manifest)
+    check_channel_mentions_floor(manifest)
     return (raises_floor(manifest, previous)
             and not withdrawn(previous)
             and not understates_secrets_floor(previous["manifest"])

@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -12,6 +13,7 @@ func TestAcceptsMentionsFromIsNotPartOfPermissions(t *testing.T) {
 	manifest := func(list []string) []byte {
 		return with(t, func(m map[string]any) {
 			m["activation_events"] = []any{"on_startup"}
+			m["engines"].(map[string]any)["persona"] = fmt.Sprintf(">=%d", acceptsMentionsFromBuild)
 			channelItem := map[string]any{
 				"id":   "examplechat",
 				"name": "Example Chat",

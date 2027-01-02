@@ -49,6 +49,11 @@ export interface CriterionArtifact {
   machine_id?: MachineID;
   label?: string;
   head_oid?: string;
+  /**
+   * Server-set when a PR artifact had no valid or observed head_oid; unverified artifacts are never treated as
+   * verified or merged proof.
+   */
+  version_unverified?: boolean;
   build?: string;
   current_build?: string;
   stale?: boolean;

@@ -57,10 +57,12 @@ def expected_tasks(source, android_root=None):
                 f"{project}:testDebugUnitTestCore",
             ])
         elif project == ":feature:chat":
-            # Heavy Robolectric feature suite splits into three strictly complementary, cacheable Test tasks
-            # (Shots, CoreA, and CoreB) so Shots U CoreA U CoreB covers 100% of unit tests (#51464, #52100, #53034).
+            # Heavy Robolectric feature suite splits into four strictly complementary, cacheable Test tasks
+            # (ShotsA, ShotsB, CoreA, and CoreB) so ShotsA U ShotsB U CoreA U CoreB covers 100% of unit tests
+            # (#51464, #52100, #53034, #53480).
             unit_tests.extend([
-                f"{project}:testDebugUnitTestShots",
+                f"{project}:testDebugUnitTestShotsA",
+                f"{project}:testDebugUnitTestShotsB",
                 f"{project}:testDebugUnitTestCoreA",
                 f"{project}:testDebugUnitTestCoreB",
             ])
@@ -74,7 +76,7 @@ def expected_tasks(source, android_root=None):
 
 
 class ShardTests(unittest.TestCase):
-    def test_thirty_nine_lanes_run_every_test_lint_and_build_task_disjointly(self):
+    def test_forty_lanes_run_every_test_lint_and_build_task_disjointly(self):
         synthetic = (
             'include(":app", ":core:hub", ":core:new", ":feature:chat", ":feature:settings", '
             '":feature:agents", ":feature:assistant", ":feature:a", ":feature:b", '
@@ -91,7 +93,7 @@ class ShardTests(unittest.TestCase):
         projects = shards.modules(SETTINGS)
         lintable = shards.lintable_modules(projects, ANDROID_ROOT)
         lanes = {lane: shards.tasks(SETTINGS, lane, android_root=ANDROID_ROOT) for lane in CI_LANES}
-        self.assertEqual(len(lanes), 39)
+        self.assertEqual(len(lanes), 40)
         for task in expected_tasks(SETTINGS, android_root=ANDROID_ROOT):
             self.assertEqual(sum(task in selected for selected in lanes.values()), 1, task)
         special_empty = (
@@ -117,7 +119,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(lanes["lint-spacepro"], [":spacepro:lint"])
         self.assertEqual(lanes["build-apk"], [":app:assembleDebug", ":app:moduleGuard"])
         self.assertEqual(lanes["build-guards"], [])
-        self.assertEqual(lanes["test-feature-chat-shots"], [":feature:chat:testDebugUnitTestShots"])
+        self.assertEqual(lanes["test-feature-chat-shots-1"], [":feature:chat:testDebugUnitTestShotsA"])
+        self.assertEqual(lanes["test-feature-chat-shots-2"], [":feature:chat:testDebugUnitTestShotsB"])
         self.assertEqual(lanes["test-feature-chat-core-1"], [":feature:chat:testDebugUnitTestCoreA"])
         self.assertEqual(lanes["test-feature-chat-core-2"], [":feature:chat:testDebugUnitTestCoreB"])
         self.assertEqual(lanes["test-feature-settings-shots-1"], [":feature:settings:testDebugUnitTestShotsA"])
@@ -170,7 +173,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(shards.tasks(source, "lint-spacepro"), [])
         self.assertEqual(shards.tasks(source, "build-apk"), [":app:assembleDebug", ":app:moduleGuard"])
         self.assertEqual(shards.tasks(source, "build-guards"), [])
-        self.assertEqual(shards.tasks(source, "test-feature-chat-shots"), [])
+        self.assertEqual(shards.tasks(source, "test-feature-chat-shots-1"), [])
+        self.assertEqual(shards.tasks(source, "test-feature-chat-shots-2"), [])
         self.assertEqual(shards.tasks(source, "test-feature-chat-core-1"), [])
         self.assertEqual(shards.tasks(source, "test-feature-chat-core-2"), [])
         self.assertEqual(shards.tasks(source, "test-feature-settings-shots-1"), [])
@@ -303,7 +307,7 @@ class ShardTests(unittest.TestCase):
         self.assertIn("lenient(false)", prefetch_script)
         self.assertNotIn("lenient(true)", prefetch_script)
         self.assertNotIn("catch (Throwable", prefetch_script)
-        self.assertIn("max-parallel: 39", workflow)
+        self.assertIn("max-parallel: 40", workflow)
         self.assertIn("compression-level: 1", android_job)
         self.assertIn("!android/app/build/reports/tests/conversation-layout-shots/", android_job)
         self.assertIn("matrix.lane == 'test-feature-assistant-shots-1'", android_job)
@@ -319,7 +323,8 @@ class ShardTests(unittest.TestCase):
         self.assertIn("matrix.lane == 'core-alone-test-shots'", android_job)
         self.assertIn("matrix.lane == 'core-alone-test-core-1'", android_job)
         self.assertIn("matrix.lane == 'core-alone-test-core-2'", android_job)
-        self.assertIn("matrix.lane == 'test-feature-chat-shots'", android_job)
+        self.assertIn("matrix.lane == 'test-feature-chat-shots-1'", android_job)
+        self.assertIn("matrix.lane == 'test-feature-chat-shots-2'", android_job)
         self.assertIn("matrix.lane == 'test-feature-chat-core-1'", android_job)
         self.assertIn("matrix.lane == 'test-feature-chat-core-2'", android_job)
         self.assertIn("matrix.lane == 'test-feature-settings-core-1'", android_job)
@@ -574,7 +579,8 @@ class ShellLaneTests(unittest.TestCase):
         for lane in (
             "lint-feature-chat", "lint-feature-settings", "lint-feature-agents", "lint-feature-assistant",
             "build-apk", "build-guards",
-            "test-feature-chat-shots", "test-feature-chat-core-1", "test-feature-chat-core-2",
+            "test-feature-chat-shots-1", "test-feature-chat-shots-2",
+            "test-feature-chat-core-1", "test-feature-chat-core-2",
             "test-feature-settings-shots-1", "test-feature-settings-shots-2",
             "test-feature-settings-core-1", "test-feature-settings-core-2",
             "test-feature-assistant-shots-1", "test-feature-assistant-shots-2", "test-feature-assistant-core",
@@ -609,7 +615,7 @@ class ShellLaneTests(unittest.TestCase):
                 saved = self.env[key]
                 self.env[key] = bad
                 try:
-                    result = self.run_lane("--lane", "test-feature-chat-shots")
+                    result = self.run_lane("--lane", "test-feature-chat-shots-1")
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(key, result.stderr)
                     self.assertFalse(self.log.exists())
@@ -701,7 +707,7 @@ class ShellLaneTests(unittest.TestCase):
                      ["--lane", "lint-build"], ["--lane", "lint-feature"], ["--lane", "lint-feature-heavy"],
                      ["--lane", "lint-app-platform"],
                      ["--lane", "build-checks"], ["--lane", "test-core-module"],
-                     ["--lane", "test-feature-chat"], ["--lane", "test-feature-chat-core"],
+                     ["--lane", "test-feature-chat"], ["--lane", "test-feature-chat-shots"], ["--lane", "test-feature-chat-core"],
                      ["--lane", "test-feature-settings"], ["--lane", "test-feature-settings-core"],
                      ["--lane", "test-feature-assistant"], ["--lane", "test-feature-assistant-agents"],
                      ["--lane", "test-feature-0"], ["--lane", "test-feature-1-app"], ["--lane", "test-app-platform"],

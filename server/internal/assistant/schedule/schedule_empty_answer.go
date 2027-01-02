@@ -46,7 +46,14 @@ func (t Task) emptyInput(own assistantwire.ModelBinding) string {
 // emptyInputOf is t's empty-answer fingerprint now, with its own model record. When the record cannot be read the
 // recorded fingerprint stands, so a store error neither releases nor restarts a streak.
 func (c *Component) emptyInputOf(ctx context.Context, t Task) string {
-	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	m := c.modelsComp()
+	if m == nil {
+		if t.EmptyAnswerInput != "" {
+			return t.EmptyAnswerInput
+		}
+		return t.emptyInput(assistantwire.ModelBinding{})
+	}
+	record, err := m.ModelRecord(ctx, "task."+t.ID)
 	if err != nil {
 		if t.EmptyAnswerInput != "" {
 			return t.EmptyAnswerInput
