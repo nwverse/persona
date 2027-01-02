@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/publicshare/delegationstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"pgregory.net/rapid"
@@ -26,27 +27,27 @@ func (m fakeMachineView) KeptSessions() []proto.Session { return nil }
 
 type fakeDelegationStore struct {
 	mu           sync.Mutex
-	putTurns     map[string]db.ShareDelegationTurn
+	putTurns     map[string]delegationstore.ShareDelegationTurn
 	revokedTurns []string
-	putGrants    []db.SharePlanStartGrant
+	putGrants    []delegationstore.SharePlanStartGrant
 
 	putTurnErr    error
 	putGrantsErr  error
-	verifyTurnFn  func(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (db.ShareDelegationTurnIdentity, bool, error)
-	consumePlanFn func(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (db.ShareDelegationTurnIdentity, bool, error)
+	verifyTurnFn  func(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (delegationstore.ShareDelegationTurnIdentity, bool, error)
+	consumePlanFn func(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (delegationstore.ShareDelegationTurnIdentity, bool, error)
 
 	verifyTurnCalls  atomic.Int32
 	consumePlanCalls atomic.Int32
 }
 
-func (s *fakeDelegationStore) PutShareDelegationTurn(_ context.Context, rawToken string, turn db.ShareDelegationTurn) error {
+func (s *fakeDelegationStore) PutShareDelegationTurn(_ context.Context, rawToken string, turn delegationstore.ShareDelegationTurn) error {
 	if s.putTurnErr != nil {
 		return s.putTurnErr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.putTurns == nil {
-		s.putTurns = map[string]db.ShareDelegationTurn{}
+		s.putTurns = map[string]delegationstore.ShareDelegationTurn{}
 	}
 	s.putTurns[rawToken] = turn
 	return nil
@@ -59,15 +60,15 @@ func (s *fakeDelegationStore) RevokeShareDelegationTurn(_ context.Context, rawTo
 	return nil
 }
 
-func (s *fakeDelegationStore) VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (db.ShareDelegationTurnIdentity, bool, error) {
+func (s *fakeDelegationStore) VerifyShareDelegationTurn(ctx context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (delegationstore.ShareDelegationTurnIdentity, bool, error) {
 	s.verifyTurnCalls.Add(1)
 	if s.verifyTurnFn != nil {
 		return s.verifyTurnFn(ctx, rawToken, managerID, convMachine, convSession, clientMsgID, issuer)
 	}
-	return db.ShareDelegationTurnIdentity{}, false, nil
+	return delegationstore.ShareDelegationTurnIdentity{}, false, nil
 }
 
-func (s *fakeDelegationStore) PutSharePlanStartGrants(_ context.Context, grants []db.SharePlanStartGrant) error {
+func (s *fakeDelegationStore) PutSharePlanStartGrants(_ context.Context, grants []delegationstore.SharePlanStartGrant) error {
 	if s.putGrantsErr != nil {
 		return s.putGrantsErr
 	}
@@ -77,12 +78,12 @@ func (s *fakeDelegationStore) PutSharePlanStartGrants(_ context.Context, grants 
 	return nil
 }
 
-func (s *fakeDelegationStore) ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (db.ShareDelegationTurnIdentity, bool, error) {
+func (s *fakeDelegationStore) ConsumeSharePlanStartGrant(ctx context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (delegationstore.ShareDelegationTurnIdentity, bool, error) {
 	s.consumePlanCalls.Add(1)
 	if s.consumePlanFn != nil {
 		return s.consumePlanFn(ctx, rawToken, managerID, planID, taskIndex, todoID, issuer, machineID)
 	}
-	return db.ShareDelegationTurnIdentity{}, false, nil
+	return delegationstore.ShareDelegationTurnIdentity{}, false, nil
 }
 
 type fakeRoutingStore struct {
@@ -414,19 +415,19 @@ func TestSharingVerifyDelegationRefusalsAndHappyPaths(t *testing.T) {
 
 	makeHost := func() (*delegationHost, *fakeDelegationStore, *fakeRoutingStore) {
 		delStore := &fakeDelegationStore{
-			verifyTurnFn: func(_ context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (db.ShareDelegationTurnIdentity, bool, error) {
+			verifyTurnFn: func(_ context.Context, rawToken, managerID, convMachine, convSession, clientMsgID, issuer string) (delegationstore.ShareDelegationTurnIdentity, bool, error) {
 				if rawToken != "turn-tok" || managerID != "mgr-1" || issuer != "hub-1" {
-					return db.ShareDelegationTurnIdentity{}, false, nil
+					return delegationstore.ShareDelegationTurnIdentity{}, false, nil
 				}
-				return db.ShareDelegationTurnIdentity{
+				return delegationstore.ShareDelegationTurnIdentity{
 					Issuer: issuer, CredentialID: "cred-1", OwnerSubject: "sub-a", BindingRevision: 2, AdmissionID: "adm-turn",
 				}, true, nil
 			},
-			consumePlanFn: func(_ context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (db.ShareDelegationTurnIdentity, bool, error) {
+			consumePlanFn: func(_ context.Context, rawToken, managerID, planID string, taskIndex int, todoID, issuer, machineID string) (delegationstore.ShareDelegationTurnIdentity, bool, error) {
 				if rawToken != "plan-tok" || managerID != "mgr-1" || planID != "plan-1" || taskIndex != 0 || todoID != "todo_1" || issuer != "hub-1" || machineID != "m-1" {
-					return db.ShareDelegationTurnIdentity{}, false, nil
+					return delegationstore.ShareDelegationTurnIdentity{}, false, nil
 				}
-				return db.ShareDelegationTurnIdentity{
+				return delegationstore.ShareDelegationTurnIdentity{
 					Issuer: issuer, CredentialID: "cred-1", OwnerSubject: "sub-a", BindingRevision: 3, AdmissionID: "adm-plan",
 				}, true, nil
 			},

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -351,6 +352,9 @@ type shareCursor struct {
 }
 
 func (d *Devices) shareDB() *db.DB { s, _ := d.opts.Store.(*db.DB); return s }
+func (d *Devices) shareClaimStore() *shareclaimstore.Store {
+	return shareclaimstore.StoreOf(d.opts.Store)
+}
 func (d *Devices) currentShareAuthority(machine string) (devicewire.ShareAuthority, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1813,7 +1817,7 @@ func (d *Devices) prepareShareCall(ctx context.Context, p devicewire.NodeCall, p
 					var intent db.SessionCreationIntent
 					var err error
 					if p.ShareMode == devicewire.ShareCreationCandidate {
-						intent, err = store.BeginSessionCreationCandidate(ctx, p.MachineID, *p.Caller, *p.Authority)
+						intent, err = d.shareClaimStore().BeginSessionCreationCandidate(ctx, p.MachineID, *p.Caller, *p.Authority)
 						result = "candidate_intent_created"
 					} else {
 						intent, err = store.BeginSessionCreation(ctx, p.MachineID, *p.Caller, *p.Authority)

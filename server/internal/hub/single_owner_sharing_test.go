@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +36,6 @@ import (
 func TestHubSingleOwnerSelfClaimAndConcurrency(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
 	h, store, issuer, subjA, credA, tokA := setupDelegationHub(t)
 
 	// Add an unenrolled full device and an answer-only watch device.
@@ -345,7 +345,7 @@ func TestHubSingleOwnerSelfClaimAndConcurrency(t *testing.T) {
 	foundSelf := 0
 	for _, raw := range attrAudits {
 		row := raw.(map[string]any)
-		if row["actor_kind"] == db.AttributionActorOwnerSelfClaim && row["credential_id"] == credA && row["device_name"] == "Owner Mac" {
+		if row["actor_kind"] == shareclaimstore.AttributionActorOwnerSelfClaim && row["credential_id"] == credA && row["device_name"] == "Owner Mac" {
 			foundSelf++
 		}
 	}
@@ -360,7 +360,7 @@ func TestHubSingleOwnerSelfClaimAndConcurrency(t *testing.T) {
 	foundSelfRow := 0
 	for _, raw := range sessRows {
 		row := raw.(map[string]any)
-		if row["attribution_actor_kind"] == db.AttributionActorOwnerSelfClaim && row["attribution_device_name"] == "Owner Mac" {
+		if row["attribution_actor_kind"] == shareclaimstore.AttributionActorOwnerSelfClaim && row["attribution_device_name"] == "Owner Mac" {
 			foundSelfRow++
 		}
 	}

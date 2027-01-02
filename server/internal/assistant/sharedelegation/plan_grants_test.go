@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -26,11 +26,11 @@ func (f *fakePlanIssuer) IssueSharePlanGrants(_ context.Context, p assistantwire
 }
 
 type fakeOriginReader struct {
-	origin *db.TaskPlanShareOrigin
+	origin *shareclaimstore.TaskPlanShareOrigin
 	err    error
 }
 
-func (f fakeOriginReader) TaskPlanShareOrigin(context.Context, string) (*db.TaskPlanShareOrigin, error) {
+func (f fakeOriginReader) TaskPlanShareOrigin(context.Context, string) (*shareclaimstore.TaskPlanShareOrigin, error) {
 	return f.origin, f.err
 }
 
@@ -89,7 +89,7 @@ func TestIssuePlanGrantsOriginPropagationAndFailClosed(t *testing.T) {
 		}}
 		var book PlanGrantBook
 		reason := IssuePlanGrants(ctx, issuer, fakeOriginReader{
-			origin: &db.TaskPlanShareOrigin{PlanID: "plan-1", Issuer: "hub-1", OwnerSubject: "sub-a"},
+			origin: &shareclaimstore.TaskPlanShareOrigin{PlanID: "plan-1", Issuer: "hub-1", OwnerSubject: "sub-a"},
 		}, &book, "plan-1", items)
 		if reason != "" || !issuer.called || issuer.params.OriginIssuer != "hub-1" || issuer.params.OriginOwnerSubject != "sub-a" {
 			t.Fatalf("unexpected issuer params: reason=%q called=%v params=%+v", reason, issuer.called, issuer.params)
@@ -121,7 +121,7 @@ func TestIssuePlanGrantsOriginPropagationAndFailClosed(t *testing.T) {
 		issuer := &fakePlanIssuer{res: assistantwire.ShareIssuePlanGrantsResult{Issued: false, Reason: "origin_mismatch"}}
 		var book PlanGrantBook
 		reason := IssuePlanGrants(ctx, issuer, fakeOriginReader{
-			origin: &db.TaskPlanShareOrigin{PlanID: "plan-1", Issuer: "hub-1", OwnerSubject: "sub-a"},
+			origin: &shareclaimstore.TaskPlanShareOrigin{PlanID: "plan-1", Issuer: "hub-1", OwnerSubject: "sub-a"},
 		}, &book, "plan-1", items)
 		if reason != "origin_mismatch" {
 			t.Fatalf("reason = %q, want origin_mismatch", reason)

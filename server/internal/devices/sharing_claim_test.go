@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -167,7 +168,7 @@ func TestPrepareShareCallCandidateModeLegacyCompatAndForgery(t *testing.T) {
 	if owner, _ := store.SessionShareOwner(ctx, machineNew, sidNew); owner != nil {
 		t.Fatalf("candidate start must not create direct ownership: %+v", owner)
 	}
-	if cand, _ := store.SessionShareClaimCandidate(ctx, machineNew, sidNew); cand == nil || cand.CandidateSubject != subjectA {
+	if cand, _ := shareclaimstore.NewFromDB(store).SessionShareClaimCandidate(ctx, machineNew, sidNew); cand == nil || cand.CandidateSubject != subjectA {
 		t.Fatalf("expected candidate for subject A, got %+v", cand)
 	}
 	if subs, _ := store.ShareSubmissions(ctx, machineNew, sidNew, got["incarnation"].(string)); len(subs) != 0 {
@@ -380,7 +381,7 @@ func TestCallNodePathAOldVsNewNodeDelegation(t *testing.T) {
 	if o, _ := store.SessionShareOwner(ctx, machineNew, "sess-"+machineNew); o != nil {
 		t.Fatalf("Path A candidate created direct ownership: %+v", o)
 	}
-	if c, _ := store.SessionShareClaimCandidate(ctx, machineNew, "sess-"+machineNew); c == nil || c.CandidateSubject != subjectA {
+	if c, _ := shareclaimstore.NewFromDB(store).SessionShareClaimCandidate(ctx, machineNew, "sess-"+machineNew); c == nil || c.CandidateSubject != subjectA {
 		t.Fatalf("Path A candidate missing: %+v", c)
 	}
 	if subs, _ := store.ShareSubmissions(ctx, machineNew, "sess-"+machineNew, inc); len(subs) != 0 {
@@ -418,7 +419,7 @@ func TestCallNodePathAOldVsNewNodeDelegation(t *testing.T) {
 	if o, _ := store.SessionShareOwner(ctx, machineNew, directSID); o == nil || o.Subject != subjectA || o.Incarnation != incDirect {
 		t.Fatalf("Path A plan_start expected direct session_share_ownership for %s, got %+v", subjectA, o)
 	}
-	if c, _ := store.SessionShareClaimCandidate(ctx, machineNew, directSID); c != nil {
+	if c, _ := shareclaimstore.NewFromDB(store).SessionShareClaimCandidate(ctx, machineNew, directSID); c != nil {
 		t.Fatalf("Path A direct plan_start must NOT write candidate, got %+v", c)
 	}
 	if subs, _ := store.ShareSubmissions(ctx, machineNew, directSID, incDirect); len(subs) != 0 {
@@ -442,7 +443,7 @@ func TestOwnershipClaimHTTPFlowAndProtections(t *testing.T) {
 	callerA2 := devicewire.Caller{Kind: devicewire.CallerKindDevice, Issuer: issuer, CredentialID: "cred-a2", OwnerSubject: subjectA, BindingRevision: 1, AdmissionID: "adm-a2"}
 	callerB := devicewire.Caller{Kind: devicewire.CallerKindDevice, Issuer: issuer, CredentialID: "cred-b1", OwnerSubject: subjectB, BindingRevision: 1, AdmissionID: "adm-b1"}
 
-	intent, err := store.BeginSessionCreationCandidate(ctx, machine, callerA, auth)
+	intent, err := shareclaimstore.NewFromDB(store).BeginSessionCreationCandidate(ctx, machine, callerA, auth)
 	if err != nil {
 		t.Fatalf("BeginSessionCreationCandidate: %v", err)
 	}
@@ -931,7 +932,7 @@ func TestSingleOwnerSelfClaimHTTPFlowAndRefusals(t *testing.T) {
 	foundSelfClaimOwn := 0
 	for _, raw := range ownerships {
 		row := raw.(map[string]any)
-		if row["attribution_actor_kind"] == db.AttributionActorOwnerSelfClaim && row["attribution_credential_id"] == "cred-single-1" {
+		if row["attribution_actor_kind"] == shareclaimstore.AttributionActorOwnerSelfClaim && row["attribution_credential_id"] == "cred-single-1" {
 			foundSelfClaimOwn++
 		}
 	}
@@ -942,7 +943,7 @@ func TestSingleOwnerSelfClaimHTTPFlowAndRefusals(t *testing.T) {
 	foundSelfClaimAudit := 0
 	for _, raw := range audits {
 		row := raw.(map[string]any)
-		if row["actor_kind"] == db.AttributionActorOwnerSelfClaim && row["credential_id"] == "cred-single-1" {
+		if row["actor_kind"] == shareclaimstore.AttributionActorOwnerSelfClaim && row["credential_id"] == "cred-single-1" {
 			foundSelfClaimAudit++
 		}
 	}

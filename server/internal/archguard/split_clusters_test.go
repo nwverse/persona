@@ -625,6 +625,26 @@ var movedClusters = []struct {
 		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
 		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
 	}},
+	// Session sharing claim candidates, attribution audits, and task-plan share origins (#34788, #53550):
+	// manager-owned tables extracted out of internal/db/session_share_claims.go onto db.Executor /
+	// db.NewExecutor(d) in devices/shareclaimstore, keeping cmd/persona-hub free of manager tables.
+	{"db", "devices/shareclaimstore", []string{"session_share_claims.go"}, []string{
+		"AttributionActorAdmin", "AttributionActorCandidateDevice", "AttributionActorOwnerSelfClaim",
+		"AttributionReasonCandidateConfirmed", "AttributionReasonOwnerSelfClaimed",
+		"ErrClaimNotFound", "ErrClaimChanged",
+		"SessionAttributionAudit", "SessionShareClaimCandidate", "TaskPlanShareOrigin",
+		"BeginSessionCreationCandidate", "AdminSessionClaimCandidates",
+		"ConfirmSessionClaim", "ConfirmOwnerSelfClaim",
+		"AdminSessionAttributionAudits", "PutTaskPlanShareOrigin",
+	}},
+	// Delegated sharing turn tokens and one-time plan-start grants (#34788, #53550): hub-owned tables
+	// extracted out of internal/db/session_share_claims.go onto db.Executor / db.NewExecutor(d)
+	// in hub/publicshare/delegationstore, keeping cmd/persona-manager free of hub tables.
+	{"db", "hub/publicshare/delegationstore", []string{"session_share_claims.go"}, []string{
+		"ShareDelegationTurn", "ShareDelegationTurnIdentity", "SharePlanStartGrant",
+		"PutShareDelegationTurn", "RevokeShareDelegationTurn", "VerifyShareDelegationTurn",
+		"PutSharePlanStartGrants", "ConsumeSharePlanStartGrant",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

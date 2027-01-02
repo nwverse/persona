@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,7 +17,7 @@ import (
 type shareClaimInspection struct {
 	ClaimKind  string
 	Snapshot   shareSnapshot
-	Candidate  db.SessionShareClaimCandidate
+	Candidate  shareclaimstore.SessionShareClaimCandidate
 	Credential devicewire.CredentialID
 	BindingRev int64
 	ID         string
@@ -34,7 +35,7 @@ const (
 
 type shareClaimTarget struct {
 	kind      string
-	candidate *db.SessionShareClaimCandidate
+	candidate *shareclaimstore.SessionShareClaimCandidate
 	authority devicewire.ShareAuthority
 }
 
@@ -105,7 +106,7 @@ func (d *Devices) canClaimSession(ctx context.Context, machine, session string) 
 	if err != nil || owner != nil {
 		return devicewire.ShareAuthority{}, "", false
 	}
-	cand, err := store.SessionShareClaimCandidate(ctx, machine, session)
+	cand, err := d.shareClaimStore().SessionShareClaimCandidate(ctx, machine, session)
 	if err != nil {
 		return devicewire.ShareAuthority{}, "", false
 	}
@@ -140,7 +141,7 @@ func (d *Devices) claimSessionContext(ctx context.Context, machine, session stri
 		}
 		return shareClaimTarget{}, shareMissing()
 	}
-	cand, err := d.shareDB().SessionShareClaimCandidate(ctx, machine, session)
+	cand, err := d.shareClaimStore().SessionShareClaimCandidate(ctx, machine, session)
 	if err != nil {
 		return shareClaimTarget{}, err
 	}
@@ -190,7 +191,7 @@ func claimInspectionMatches(insp shareClaimInspection, target shareClaimTarget, 
 	if target.kind == shareClaimKindCandidate {
 		return target.candidate != nil && insp.Candidate == *target.candidate
 	}
-	return insp.Candidate == (db.SessionShareClaimCandidate{})
+	return insp.Candidate == (shareclaimstore.SessionShareClaimCandidate{})
 }
 
 func (d *Devices) shareClaimInspect(w http.ResponseWriter, r *http.Request) error {
@@ -274,7 +275,7 @@ func (d *Devices) shareClaimInspect(w http.ResponseWriter, r *http.Request) erro
 			}
 			snap = insp.Snapshot
 		} else {
-			var candCopy db.SessionShareClaimCandidate
+			var candCopy shareclaimstore.SessionShareClaimCandidate
 			if target.candidate != nil {
 				candCopy = *target.candidate
 			}
@@ -318,9 +319,9 @@ func mapClaimConfirmErr(err error) error {
 	switch {
 	case errors.Is(err, db.ErrEnrollmentConflict):
 		return shareFail("ownership_conflict")
-	case errors.Is(err, db.ErrClaimNotFound):
+	case errors.Is(err, shareclaimstore.ErrClaimNotFound):
 		return shareMissing()
-	case errors.Is(err, db.ErrClaimChanged):
+	case errors.Is(err, shareclaimstore.ErrClaimChanged):
 		return shareFail("inspection_changed")
 	case errors.Is(err, db.ErrOwnerAdmission):
 		return shareFault{403, "owner_enrollment_required"}
@@ -369,9 +370,9 @@ func (d *Devices) claimBindDirect(ctx context.Context, machine, session string, 
 		if p.Frontier.Incarnation != target.candidate.Incarnation {
 			return db.SessionShareOwnership{}, shareFail("source_changed")
 		}
-		o, err = d.shareDB().ConfirmSessionClaim(ctx, machine, session, c, target.authority, target.candidate.Incarnation, shareValueHash(p.Frontier))
+		o, err = d.shareClaimStore().ConfirmSessionClaim(ctx, machine, session, c, target.authority, target.candidate.Incarnation, shareValueHash(p.Frontier))
 	} else {
-		o, err = d.shareDB().ConfirmOwnerSelfClaim(ctx, machine, session, c, target.authority, p.Frontier.Incarnation, shareValueHash(p.Frontier))
+		o, err = d.shareClaimStore().ConfirmOwnerSelfClaim(ctx, machine, session, c, target.authority, p.Frontier.Incarnation, shareValueHash(p.Frontier))
 	}
 	if err != nil {
 		return db.SessionShareOwnership{}, mapClaimConfirmErr(err)
@@ -478,9 +479,9 @@ func (d *Devices) shareClaimConfirm(w http.ResponseWriter, r *http.Request) erro
 	}
 	var o db.SessionShareOwnership
 	if target.kind == shareClaimKindCandidate {
-		o, err = d.shareDB().ConfirmSessionClaim(r.Context(), machine, session, c, target.authority, target.candidate.Incarnation, shareValueHash(p.Frontier))
+		o, err = d.shareClaimStore().ConfirmSessionClaim(r.Context(), machine, session, c, target.authority, target.candidate.Incarnation, shareValueHash(p.Frontier))
 	} else {
-		o, err = d.shareDB().ConfirmOwnerSelfClaim(r.Context(), machine, session, c, target.authority, snap.Owner.Incarnation, shareValueHash(p.Frontier))
+		o, err = d.shareClaimStore().ConfirmOwnerSelfClaim(r.Context(), machine, session, c, target.authority, snap.Owner.Incarnation, shareValueHash(p.Frontier))
 	}
 	if err != nil {
 		return mapClaimConfirmErr(err)

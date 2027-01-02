@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/devices/shareclaimstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -448,7 +449,7 @@ func TestSingleOwnerAutoBindOnCreateMultiMemberOneClickAndConcurrency(t *testing
 	raceSID := "sess-race-autobind-" + rand.Text()
 
 	// Seed assistant-started candidate sessions for single-owner and multi-member flows.
-	intentSingle, err := store.BeginSessionCreationCandidate(ctx, machine, callerSingle, auth)
+	intentSingle, err := shareclaimstore.NewFromDB(store).BeginSessionCreationCandidate(ctx, machine, callerSingle, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +459,7 @@ func TestSingleOwnerAutoBindOnCreateMultiMemberOneClickAndConcurrency(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	intentMulti, err := store.BeginSessionCreationCandidate(ctx, machine, callerMultiA, auth)
+	intentMulti, err := shareclaimstore.NewFromDB(store).BeginSessionCreationCandidate(ctx, machine, callerMultiA, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
