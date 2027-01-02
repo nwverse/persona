@@ -6,32 +6,37 @@ import (
 	"time"
 )
 
-// A named wall time is safe only when one real instant maps back to it.
-// Check the constant-offset spans around that civil reading, including
-// both sides of a non-hour transition.
-func resolveWall(wall time.Time, loc *time.Location) (time.Time, error) {
+// Find the real instants behind a wall-clock reading in UTC order.
+// An explicit time needs a unique result. A generated recurrence uses
+// different rules for nonexistent and repeated wall times.
+func wallInstants(wall time.Time, loc *time.Location) (time.Time, int, error) {
 	if loc == time.UTC {
-		return wall.UTC(), nil
+		return wall.UTC(), 1, nil
 	}
-	var result time.Time
-	found := false
+	var first time.Time
+	count := 0
 	err := zoneSegments(wall.Add(-26*time.Hour), wall.Add(26*time.Hour), loc, func(segment interval, offset int64) error {
 		at := wall.Add(-time.Duration(offset) * time.Second)
 		if at.Unix() >= segment.start && at.Unix() < segment.end {
-			if found {
-				return errBusyClock
+			if count == 0 {
+				first = at.UTC()
 			}
-			found, result = true, at.UTC()
+			count++
 		}
 		return nil
 	})
+	return first, count, err
+}
+
+func resolveWall(wall time.Time, loc *time.Location) (time.Time, error) {
+	first, count, err := wallInstants(wall, loc)
 	if err != nil {
 		return time.Time{}, err
 	}
-	if !found {
+	if count != 1 {
 		return time.Time{}, errBusyClock
 	}
-	return result, nil
+	return first, nil
 }
 
 type calendarPoint struct {
@@ -177,73 +182,114 @@ func durationEnd(start calendarPoint, value string) (time.Time, error) {
 	return end.Add(time.Duration(seconds) * time.Second), nil
 }
 
-func (r *busyReader) event(c busyComponent) error {
+// The concrete and recurring paths validate the same extent. An
+// explicit DTEND fixes elapsed length for subsequent timed events.
+// DURATION retains its calendar units and must be applied afresh.
+type eventExtent struct {
+	start    calendarPoint
+	end      time.Time
+	nominal  string
+	floating bool
+	instant  bool
+}
+
+func (r *busyReader) disposition(c busyComponent) (bool, error) {
 	r.result.Events++
 	f := c.fields
 	if len(c.periods) > 0 || len(f["DURATION"].params) > 0 || len(f["TRANSP"].params) > 0 || len(f["STATUS"].params) > 0 ||
 		f["DURATION"].key != "" && f["DTEND"].key != "" {
-		return errBusyFormat
+		return false, errBusyFormat
 	}
 	status, transparency := strings.ToUpper(f["STATUS"].value), strings.ToUpper(f["TRANSP"].value)
 	if status == "CANCELLED" {
 		r.result.Canceled++
-		return nil
+		return false, nil
 	}
 	if status != "" && status != "TENTATIVE" && status != "CONFIRMED" {
-		return errBusyFormat
+		return false, errBusyFormat
 	}
 	if transparency == "TRANSPARENT" {
 		r.result.Transparent++
-		return nil
+		return false, nil
 	}
 	if transparency != "" && transparency != "OPAQUE" {
-		return errBusyFormat
+		return false, errBusyFormat
 	}
+	return true, nil
+}
+
+func (r *busyReader) extent(c busyComponent) (eventExtent, error) {
+	f := c.fields
+	var none eventExtent
 	start, err := r.point(f["DTSTART"], false)
 	if err != nil {
-		return err
+		return none, err
 	}
-	var end time.Time
-	floating := start.floating
+	spec := eventExtent{start: start, floating: start.floating}
 	switch {
 	case f["DTEND"].key != "":
 		last, err := r.point(f["DTEND"], false)
 		if err != nil {
-			return err
+			return none, err
 		}
 		if last.day != start.day {
-			return errBusyFormat
+			return none, errBusyFormat
 		}
-		if start.day {
-			end = last.wall
-		} else {
-			end = last.at
-		}
-		floating = floating || last.floating
+		spec.end = last.key()
+		spec.floating = spec.floating || last.floating
 	case f["DURATION"].key != "":
-		end, err = durationEnd(start, f["DURATION"].value)
+		spec.nominal = f["DURATION"].value
 	case start.day:
-		end, err = durationEnd(start, "P1D")
+		spec.nominal = "P1D"
 	default:
-		// A date-time without an end or duration has zero length.
-		if floating {
-			r.result.Floating++
+		spec.instant = true
+		return spec, nil
+	}
+	if spec.nominal != "" {
+		spec.end, err = durationEnd(start, spec.nominal)
+		if err != nil {
+			return none, err
 		}
+	}
+	if !spec.end.After(start.key()) {
+		return none, errBusyFormat
+	}
+	return spec, nil
+}
+
+func (p calendarPoint) key() time.Time {
+	if p.day {
+		return p.wall
+	}
+	return p.at.UTC()
+}
+
+func (r *busyReader) includeEvent(e eventExtent) error {
+	if e.start.day {
+		return r.includeDates(e.start.wall, e.end)
+	}
+	if e.floating {
+		r.result.Floating++
+	}
+	if e.instant {
 		r.result.Instants++
 		return nil
 	}
+	if !e.end.After(e.start.at) {
+		return errBusyFormat
+	}
+	r.include(interval{e.start.at.Unix(), e.end.Unix()})
+	return nil
+}
+
+func (r *busyReader) event(c busyComponent) error {
+	ok, err := r.disposition(c)
+	if err != nil || !ok {
+		return err
+	}
+	e, err := r.extent(c)
 	if err != nil {
 		return err
 	}
-	if start.day {
-		return r.includeDates(start.wall, end)
-	}
-	if !end.After(start.at) {
-		return errBusyFormat
-	}
-	if floating {
-		r.result.Floating++
-	}
-	r.include(interval{start.at.Unix(), end.Unix()})
-	return nil
+	return r.includeEvent(e)
 }

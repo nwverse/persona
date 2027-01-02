@@ -484,6 +484,13 @@
   from 24 elapsed hours. Never return a truncated participant after the
   merged interval count exceeds the planner limit.
 
+- A changed calendar appointment can enter the selected dates even if
+  its original start is outside them (#45400). Group detached changes
+  before filtering. Count generated starts before exclusions, skip
+  nonexistent generated clocks and distinguish elapsed event length
+  from a nominal calendar day. A failed series invalidates the whole
+  busy-time conversion.
+
 - An all-day event has a date, even if that date has no midnight
   (#45313). Intersect each date with the intervals over which its UTC
   offset applies. Check both midnights of a repeated hour, a skipped

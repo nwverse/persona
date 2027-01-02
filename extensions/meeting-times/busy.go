@@ -25,6 +25,7 @@ var (
 )
 
 type busyInput struct {
+	Expand   bool   `json:"expand_recurrences,omitempty"`
 	Calendar string `json:"icalendar"`
 	Zone     string `json:"zone"`
 	From     string `json:"from"`
@@ -33,37 +34,39 @@ type busyInput struct {
 }
 
 type busyReport struct {
-	Dates              []busyDate   `json:"dates"`
-	NoElapsedWindow    bool         `json:"no_elapsed_window,omitempty"`
-	PublishedSeconds   int64        `json:"published_window_seconds"`
-	Zone               string       `json:"zone"`
-	From               string       `json:"from"`
-	Through            string       `json:"through"`
-	Join               int          `json:"join_gap_minutes"`
-	WindowMinutes      int          `json:"window_minutes"`
-	PublishedMinutes   int          `json:"published_window_minutes"`
-	PartialPublication bool         `json:"free_busy_window_incomplete,omitempty"`
-	Events             int          `json:"events"`
-	Canceled           int          `json:"cancelled_events"`
-	Transparent        int          `json:"transparent_events"`
-	Instants           int          `json:"instant_events"`
-	AllDay             int          `json:"all_day_events"`
-	Floating           int          `json:"floating_events"`
-	FreeBusy           int          `json:"free_busy_components"`
-	Periods            int          `json:"published_periods"`
-	Free               int          `json:"free_periods"`
-	Outside            int          `json:"outside_window"`
-	Clipped            int          `json:"clipped_intervals"`
-	Rounded            int          `json:"outward_rounded_intervals"`
-	Segments           int          `json:"segments"`
-	BusyMinutes        int          `json:"busy_minutes"`
-	AddedMinutes       int          `json:"additional_minutes"`
-	ReservedMinutes    int          `json:"reserved_minutes"`
-	TooMany            bool         `json:"too_many_intervals"`
-	Participant        *participant `json:"participant,omitempty"`
+	Expansions         *recurrenceStats `json:"recurrence,omitempty"`
+	Dates              []busyDate       `json:"dates"`
+	NoElapsedWindow    bool             `json:"no_elapsed_window,omitempty"`
+	PublishedSeconds   int64            `json:"published_window_seconds"`
+	Zone               string           `json:"zone"`
+	From               string           `json:"from"`
+	Through            string           `json:"through"`
+	Join               int              `json:"join_gap_minutes"`
+	WindowMinutes      int              `json:"window_minutes"`
+	PublishedMinutes   int              `json:"published_window_minutes"`
+	PartialPublication bool             `json:"free_busy_window_incomplete,omitempty"`
+	Events             int              `json:"events"`
+	Canceled           int              `json:"cancelled_events"`
+	Transparent        int              `json:"transparent_events"`
+	Instants           int              `json:"instant_events"`
+	AllDay             int              `json:"all_day_events"`
+	Floating           int              `json:"floating_events"`
+	FreeBusy           int              `json:"free_busy_components"`
+	Periods            int              `json:"published_periods"`
+	Free               int              `json:"free_periods"`
+	Outside            int              `json:"outside_window"`
+	Clipped            int              `json:"clipped_intervals"`
+	Rounded            int              `json:"outward_rounded_intervals"`
+	Segments           int              `json:"segments"`
+	BusyMinutes        int              `json:"busy_minutes"`
+	AddedMinutes       int              `json:"additional_minutes"`
+	ReservedMinutes    int              `json:"reserved_minutes"`
+	TooMany            bool             `json:"too_many_intervals"`
+	Participant        *participant     `json:"participant,omitempty"`
 }
 
 type busyReader struct {
+	expansion       *recurrenceBudget
 	result          busyReport
 	home            *time.Location
 	zones           map[string]*time.Location
@@ -176,6 +179,10 @@ func convertBusy(ctx context.Context, raw []byte) (busyReport, error) {
 	}
 	r := busyReader{home: loc, zones: map[string]*time.Location{q.Zone: loc}}
 	r.result = busyReport{Zone: q.Zone, From: q.From, Through: until.AddDate(0, 0, -1).Format(time.DateOnly), Join: q.Join}
+	if q.Expand {
+		r.expansion = newRecurrenceBudget()
+		r.result.Expansions = &recurrenceStats{}
+	}
 	if err := r.selectDates(from, until); err != nil {
 		return none, err
 	}

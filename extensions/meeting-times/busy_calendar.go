@@ -119,8 +119,9 @@ func calendarLines(ctx context.Context, text string, read func(busyProperty) err
 }
 
 type busyComponent struct {
-	fields  map[string]busyProperty
-	periods []busyProperty
+	additional, excluded []busyProperty
+	fields               map[string]busyProperty
+	periods              []busyProperty
 }
 
 func (c *busyComponent) accept(p busyProperty) error {
@@ -144,6 +145,7 @@ func (r *busyReader) calendar(ctx context.Context, source string) error {
 	var stack []string
 	var version, method string
 	var part busyComponent
+	var events []busyComponent
 	closed := false
 	seen := map[string]bool{}
 	components := 0
@@ -201,6 +203,10 @@ func (r *busyReader) calendar(ctx context.Context, source string) error {
 			case "VCALENDAR":
 				closed = true
 			case "VEVENT", "VFREEBUSY":
+				if kind == "VEVENT" && r.expansion != nil {
+					events = append(events, part)
+					return nil
+				}
 				if uid := part.fields["UID"].value; uid != "" {
 					if seen[uid] {
 						return errBusySeries
@@ -229,10 +235,13 @@ func (r *busyReader) calendar(ctx context.Context, source string) error {
 					return errBusyFormat
 				}
 				method = strings.ToUpper(p.value)
-			case "DTSTART", "DTEND", "DURATION", "RRULE", "FREEBUSY":
+			case "DTSTART", "DTEND", "DURATION", "RRULE", "FREEBUSY", "RECURRENCE-ID", "RDATE", "EXDATE", "EXRULE":
 				return errBusyFormat
 			}
 		case "VEVENT", "VFREEBUSY":
+			if parent == "VEVENT" && r.expansion != nil {
+				return part.acceptRecurring(p)
+			}
 			return part.accept(p)
 			// Alarms and embedded zone definitions have no execution path.
 			// Named event times use the installed IANA database exclusively.
@@ -243,8 +252,11 @@ func (r *busyReader) calendar(ctx context.Context, source string) error {
 		return err
 	}
 	if !closed || len(stack) != 0 || version != "2.0" || components == 0 ||
-		method != "" && method != "PUBLISH" && !(method == "REPLY" && r.result.Events == 0) {
+		method != "" && method != "PUBLISH" && !(method == "REPLY" && r.result.Events == 0 && len(events) == 0) {
 		return errBusyFormat
+	}
+	if len(events) > 0 {
+		return r.expandEvents(ctx, events, seen)
 	}
 	return nil
 }

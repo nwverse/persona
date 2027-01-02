@@ -410,10 +410,11 @@ and elapsed hours, minutes and seconds, up to 366 days. A canceled or
 transparent event does not block time. Tentative events do.
 
 Free/busy periods use UTC. Supply a calendar export, a publication or a
-free/busy reply. Export repeating events as individual occurrences first.
-The reader rejects incomplete or ambiguous input, recurring rules and
-exceptions, repeated event identifiers, nonexistent or repeated wall
-times, and unsupported components. Use UTC for ambiguous clock readings.
+free/busy reply. The default accepts individual occurrences only. To
+read a supported recurring series directly, use the option below.
+The reader rejects ambiguous groups, unsupported components and explicitly
+supplied wall times that are missing or repeated. Use UTC for ambiguous
+clock readings.
 Embedded time zone definitions do not override the installed time zone
 database.
 
@@ -423,6 +424,70 @@ zones including the participant's. The limits are 4,096 physical lines
 and 8 KiB per unfolded line. The converter neither reads files nor opens
 links. It does not store the document or return event text, IDs, alarms,
 attendees or locations.
+
+### Expand repeating events
+
+For a complete calendar containing ordinary daily or weekly commitments,
+set `expand_recurrences` to true on `meetingtimes_import_busy`. Keep it
+false for an export that already contains only individual events. Supply
+the master event and all its exceptions, including changes whose original
+dates are outside the window. A missing exception cannot be inferred.
+
+For example, this synthetic series has four original weekday meetings.
+Exclude Tuesday and add a Friday appointment at a different time.
+
+```json
+{
+  "zone": "Europe/Paris",
+  "from": "2028-03-06",
+  "days": 7,
+  "expand_recurrences": true,
+  "icalendar": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly-example\r\nDTSTART;TZID=Europe/Paris:20280306T090000\r\nDURATION:PT30M\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE;TZID=Europe/Paris:20280307T090000\r\nRDATE;TZID=Europe/Paris:20280310T140000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+```
+
+The result reserves Monday, Wednesday and Thursday at 09:00 and Friday
+at 14:00 Paris time. Excluding an occurrence never extends the count.
+
+- A recurring event needs a unique `UID` and a valid `DTSTART`. Use
+  `FREQ=DAILY` or `FREQ=WEEKLY`. Optional `INTERVAL` is 1–366. `BYDAY`
+  accepts distinct weekday codes without ordinals and must include the
+  initial weekday. Weekly `WKST` defaults to Monday.
+- Choose `COUNT` from 1 to 1,000,000 or an inclusive `UNTIL`, or omit
+  both for an open-ended rule. Use a date for an all-day rule, a floating
+  clock for a floating rule and UTC for a timed rule with a named zone or
+  UTC start. Preserve the same local time for each generated occurrence.
+  A nonexistent generated clock consumes no occurrence. A repeated
+  generated time uses the first instant.
+- `RDATE` can add individual dates or times with or without a rule.
+  `EXDATE` removes matching starts after combining additions with the
+  original pattern. Repeated starts occupy time once. Preserve the date,
+  floating or absolute form of the series. A UTC exception can identify
+  a named-zone occurrence.
+- A detached event with the same `UID` and `RECURRENCE-ID` identifies one
+  original occurrence. A cancellation or transparent exception removes
+  it. A reschedule needs the replacement start and its extent. The new
+  time can fall on either side of the selected window. Conflicting or
+  orphaned changes cause a refusal.
+- A timed `DTEND` fixes the elapsed duration for the series. A `DURATION`
+  with calendar days is applied to each occurrence in its own local clock.
+  A date-only end stays exclusive. See the [iCalendar recurrence rules](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.8.5.3).
+
+`recurrence` gives aggregate counts when expansion is enabled. The
+in-window count is for contributing occurrences before merging overlaps.
+Additional dates count supplied values, while exclusions count distinct
+starts within each series. Clock diagnostics cover evaluated candidates,
+including any earlier dates needed to verify a count. The report does
+not enumerate an entire open-ended series.
+
+The reader allows up to 65,536 examined rule dates, 512 explicit
+addition, exclusion and exception values, and 4,096 candidate starts
+across the calendar. The original input, selected-date and final
+16-interval limits still apply. Unsupported patterns include monthly
+or yearly rules, interval-valued additions, multiple rules on one event
+and changes to all future occurrences. Export the affected series as
+individual occurrences if a rule or limit prevents conversion. Never
+discard a conflicting event to make the list fit.
 
 ## Integration
 
