@@ -19,7 +19,7 @@ func TestKBSourceAdapterWithFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := `{
-  "source": "openwechat",
+  "source": "whatsapp",
   "kind": "dm",
   "name": "Synthetic English DM",
   "messages": 3,
@@ -63,7 +63,7 @@ func TestKBSourceAdapterWithFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metaOut.Source != "openwechat" || metaOut.Messages != 3 {
+	if metaOut.Source != "whatsapp" || metaOut.Messages != 3 {
 		t.Fatalf("GetChatMeta = %+v", metaOut)
 	}
 	if got := metaOut.LastAt.Format("2006-01-02T15:04:05Z07:00"); got != "2025-06-15T10:00:00Z" {

@@ -50,7 +50,7 @@ const status = (o: Partial<HubUpdateStatus>): HubUpdateStatus => ({
 });
 
 const updateCard = () => host.querySelector('[data-settings-group="hub-update"]')!;
-const versionCard = () => host.querySelector('[data-settings-group="hub-version"]')!;
+const versionCard = () => host.querySelector('[data-settings-group="hub-update"]')!;
 const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent === label);
 
 const mount = async (s: HubUpdateStatus) => {
@@ -126,7 +126,7 @@ describe("Settings › Hub update source", () => {
     await act(async () => button("Check for updates")!.click());
 
     expect(updateApi).toHaveBeenCalledWith("/hub/update/check", expect.objectContaining({ method: "POST", query: { async: "1" } }));
-    expect(host.querySelector('[data-settings-row="hub-channel"]')?.textContent).toContain("Web development");
+    expect(host.querySelector('[data-settings-row="hub-version"]')?.textContent).toContain("Web development");
     expect(updateCard().textContent).toContain(version);
     expect(updateCard().querySelector("time")?.getAttribute("datetime")).toBe(released);
     expect(updateCard().querySelector('[data-update-guidance="neutral"]')).not.toBeNull();
@@ -283,7 +283,7 @@ describe("Settings › Hub update source", () => {
         latest: undefined,
         last_check: undefined,
       },
-      expectedNextStep: "switch back to an available update source above",
+      expectedNextStep: "switch back to an available update source in Update settings below",
     },
     {
       label: "no_source without dev",

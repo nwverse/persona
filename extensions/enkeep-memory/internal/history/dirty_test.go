@@ -18,7 +18,7 @@ func TestDirtySetMergeAndCompact(t *testing.T) {
 	records := []DirtyRecord{
 		{Chat: "chat-a", What: "messages", SeenAt: "2026-12-05T01:00:00Z"},
 		{Chat: "chat-b", What: "messages", SeenAt: "2026-12-05T01:01:00Z"},
-		{Chat: "chat-a", Source: "openwechat", What: "messages", SeenAt: "2026-12-05T01:02:00Z"},
+		{Chat: "chat-a", Source: "whatsapp", What: "messages", SeenAt: "2026-12-05T01:02:00Z"},
 		{Chat: "  chat-c  ", SeenAt: "2026-12-05T01:03:00Z"},
 	}
 	for _, rec := range records {
@@ -34,7 +34,7 @@ func TestDirtySetMergeAndCompact(t *testing.T) {
 		t.Fatalf("merged ids = %d, want 3: %+v", len(merged), merged)
 	}
 	a := merged["chat-a"]
-	if a.Source != "openwechat" || a.SeenAt != "2026-12-05T01:02:00Z" {
+	if a.Source != "whatsapp" || a.SeenAt != "2026-12-05T01:02:00Z" {
 		t.Fatalf("latest chat-a record should win and keep source: %+v", a)
 	}
 	if _, ok := merged["chat-c"]; !ok {

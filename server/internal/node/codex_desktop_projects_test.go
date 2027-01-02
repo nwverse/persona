@@ -3,6 +3,7 @@
 package node
 
 import (
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,16 +50,16 @@ func TestCodexNativeProjectsDriveSessionCatalogAndGrouping(t *testing.T) {
 	if _, listed := rows[appArchived]; listed {
 		t.Fatal("archived native thread listed")
 	}
-	if a, b := rows[appChat], rows[appOld]; a.SpaceID != codexDesktopProjectID(home, "a") ||
-		b.SpaceID != codexDesktopProjectID(home, "b") || a.SpaceID == b.SpaceID ||
+	if a, b := rows[appChat], rows[appOld]; a.SpaceID != desktopws.ProjectID(home, "a") ||
+		b.SpaceID != desktopws.ProjectID(home, "b") || a.SpaceID == b.SpaceID ||
 		a.SpaceName != "First project" || b.SpaceName != "Second project" || a.RepoRoot != b.RepoRoot {
 		t.Fatalf("projects sharing directory = %+v, %+v", a, b)
 	}
-	if a, b := rows[appExec], rows[appDeleted]; a.SpaceID != codexDesktopProjectID(home, "multi") ||
+	if a, b := rows[appExec], rows[appDeleted]; a.SpaceID != desktopws.ProjectID(home, "multi") ||
 		a.SpaceID != b.SpaceID || a.RepoRoot != root || b.RepoRoot != other || a.SpaceIndex != 3 || b.SpaceIndex != 3 {
 		t.Fatalf("multi-root project placement = %+v, %+v", a, b)
 	}
-	workspaces, sources, errs := n.desktopWorkspaces()
+	workspaces, sources, errs := n.desktopWorkspace().Workspaces()
 	if len(workspaces) != 4 || sources != 1 || len(errs) != 0 {
 		t.Fatalf("native-only catalog = %+v, %d, %+v", workspaces, sources, errs)
 	}

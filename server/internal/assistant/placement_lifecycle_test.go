@@ -39,7 +39,7 @@ func TestAgentStartTodoAssociation(t *testing.T) {
 	if _, err := e.s.runTool(ctx, "hub-1", "conv_pub", "agent_start", raw); err != nil {
 		t.Fatalf("agent_start(todo_id): %v", err)
 	}
-	current, ok := e.s.todoNow(todo.ID)
+	current, ok := e.s.book().Now(todo.ID)
 	if !ok || len(current.Agents) != 1 || current.Agents[0].SessionID != "s1" {
 		t.Fatalf("existing todo agents = %+v", current.Agents)
 	}
@@ -47,8 +47,8 @@ func TestAgentStartTodoAssociation(t *testing.T) {
 		current.Supervision.DoneWhen[0] != "original acceptance" || current.Supervision.ExpectMinutes != 45 {
 		t.Fatalf("existing supervision was replaced: %+v", current.Supervision)
 	}
-	if len(e.s.todos.todos) != 1 {
-		t.Fatalf("agent_start created a second todo: %d", len(e.s.todos.todos))
+	if len(todoRowsForTest(e.s)) != 1 {
+		t.Fatalf("agent_start created a second todo: %d", len(todoRowsForTest(e.s)))
 	}
 	second, _ := e.s.createTodo(ctx, "Second task", "", "conv_pub", "")
 	if _, err := e.s.resolveAgentStartTodo(ctx, "conv_pub", "", "work on "+todo.ID+" and "+second.ID); err == nil ||

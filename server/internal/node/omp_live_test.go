@@ -63,7 +63,7 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	}
 	for {
 		if s, ok := findJoinedRow(); ok {
-			if owner, _, known := n.runtimes.belongs(s.SessionID); !known || owner == nil {
+			if owner, _, known := n.runtimes.Belongs(s.SessionID); !known || owner == nil {
 				t.Fatalf("the omp row has a pane but no connected extension: %+v", s)
 			}
 			t.Logf("LIVE omp %s joined herdr pane %s without sending", s.SessionID, s.PaneID)

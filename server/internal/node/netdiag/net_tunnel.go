@@ -58,6 +58,13 @@ type Tunnels struct {
 	lastExposed []int
 	hasExposed  bool
 	exposeGen   uint64
+
+	// modelRelay binds this connection to a process-long (or standalone) loopback ModelRelayProxy and tracks
+	// whether the connected manager advertised nodeproto.ModelRelay during handshake.
+	modelRelay          *ModelRelayProxy
+	modelRelayOwned     bool
+	modelRelayConn      *ModelRelayConn
+	modelRelaySupported atomic.Bool
 }
 
 // NewTunnels is the tunnels of the connection mux and peer belong to. dial only ever gets this computer's loopback
@@ -65,6 +72,47 @@ type Tunnels struct {
 func NewTunnels(dir string, logf func(format string, args ...any), mux *streams.Mux, peer *rpc.Peer, supported func() bool,
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)) *Tunnels {
 	return &Tunnels{dir: dir, logf: logf, streams: mux, peer: peer, supported: supported, dial: dial}
+}
+
+// NewTunnelsWithModelRelay creates Tunnels and binds shared (or a standalone proxy when shared is nil) to this
+// connection, notifying attach with the active ModelRelayProxy when non-nil.
+func NewTunnelsWithModelRelay(dir string, logf func(format string, args ...any), mux *streams.Mux, peer *rpc.Peer, supported func() bool,
+	dial func(ctx context.Context, network, addr string) (net.Conn, error), shared *ModelRelayProxy, attach func(*ModelRelayProxy)) *Tunnels {
+	t := NewTunnels(dir, logf, mux, peer, supported, dial)
+	proxy := t.BindModelRelay(shared)
+	if attach != nil {
+		attach(proxy)
+	}
+	return t
+}
+
+// BindModelRelay attaches shared (or a standalone proxy when shared is nil) to this connection and returns the active
+// proxy so ManagedLaunchers can resolve loopback URLs for RelayViaHub providers.
+func (t *Tunnels) BindModelRelay(shared *ModelRelayProxy) *ModelRelayProxy {
+	if t == nil {
+		return shared
+	}
+	proxy := shared
+	owned := false
+	if proxy == nil {
+		proxy = NewModelRelayProxy(t.logf)
+		owned = true
+	}
+	conn := NewModelRelayConn(t.streams, t.peer, t.modelRelaySupported.Load)
+	proxy.Bind(conn)
+	t.mu.Lock()
+	t.modelRelay = proxy
+	t.modelRelayOwned = owned
+	t.modelRelayConn = conn
+	t.mu.Unlock()
+	return proxy
+}
+
+// SetModelRelaySupported records whether the connected manager announced nodeproto.ModelRelay in node.info.
+func (t *Tunnels) SetModelRelaySupported(ok bool) {
+	if t != nil {
+		t.modelRelaySupported.Store(ok)
+	}
 }
 
 // Close forgets the connection's accepted streams and reported list. An accept still dialing sees the list as changed
@@ -75,7 +123,15 @@ func (t *Tunnels) Close() {
 	t.lastExposed = nil
 	t.hasExposed = false
 	t.exposeGen++
+	proxy, owned, conn := t.modelRelay, t.modelRelayOwned, t.modelRelayConn
+	t.modelRelay, t.modelRelayOwned, t.modelRelayConn = nil, false, nil
 	t.mu.Unlock()
+	if proxy != nil {
+		proxy.Unbind(conn)
+		if owned {
+			_ = proxy.Close()
+		}
+	}
 }
 
 // dialLoopback dials port on this computer's loopback only (127.0.0.1, then ::1), each bounded by

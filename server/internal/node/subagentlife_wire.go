@@ -16,7 +16,7 @@ func (n *Node) subagentFile(id string) (*transcript.File, error) {
 	if !ok {
 		return nil, fmt.Errorf("bad subagent id %q", id)
 	}
-	dir := subagentlife.Directory(n.transcriptPath(parent))
+	dir := subagentlife.Directory(n.TranscriptPath(parent))
 	if dir == "" {
 		return nil, noTranscript{parent}
 	}
@@ -30,12 +30,12 @@ func (n *Node) subagentFile(id string) (*transcript.File, error) {
 }
 
 func (n *Node) subagentsInPass(parent string, pass *listFS) []proto.Subagent {
-	dir := subagentlife.Directory(n.transcriptPath(parent))
+	dir := subagentlife.Directory(n.TranscriptPath(parent))
 	var listDir func(string) ([]string, error)
 	if pass != nil {
 		listDir = pass.dirNames
 	}
-	return subagentlife.List(parent, dir, listDir, n.subagentRunning(n.transcriptPath(parent)))
+	return subagentlife.List(parent, dir, listDir, n.subagentRunning(n.TranscriptPath(parent)))
 }
 
 // subagentRunning adapts the background transcript scan's per-subagent ended verdict under its own lock.
@@ -53,6 +53,6 @@ func (n *Node) subagentRunning(path string) func(id, toolUseID string) (bool, bo
 
 // setBackground fills s's background work from the session meta: the listed workflows and the tasks still running.
 func (n *Node) setBackground(s *proto.Session, m quickMeta) {
-	s.Workflows = subagentlife.Workflows(subagentlife.Directory(n.transcriptPath(s.SessionID)), s.SessionID, m.wf, m.wfScript)
+	s.Workflows = subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(s.SessionID)), s.SessionID, m.wf, m.wfScript)
 	subagentlife.ApplyBackground(s, m.bg, m.bgEnded)
 }

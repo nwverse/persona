@@ -9,17 +9,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionorigin"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -367,7 +369,7 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if level == "" {
 		level = cardPushLevel(ix)
-		if ix.ToolName != cardAskUser {
+		if !toolcaps.ForQuestion(ix.ToolName).Ask() {
 			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
 			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
 				level = assistantwire.LevelP0
@@ -475,7 +477,7 @@ func (s *Service) supervisedTurn(machine, session string, start time.Time) bool 
 	if s.ensureTodosLoaded(context.Background()) != nil {
 		return false // the to-dos cannot be read: pushed as ever
 	}
-	return s.todos.turnSupervised([2]string{s.canonical(machine), session}, start)
+	return s.book().TurnSupervised([2]string{s.canonical(machine), session}, start)
 }
 
 // chatBridgeFinish: sess runs in a Lark chat bridge (sessionorigin.ChatBridge: its own pane, the Agents rows' "Lark

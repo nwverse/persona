@@ -268,7 +268,6 @@ type fakeWatchControlHost struct {
 func (h *fakeWatchControlHost) Lang(context.Context) i18n.Lang        { return i18n.En }
 func (h *fakeWatchControlHost) IsFull(*http.Request) bool             { return true }
 func (h *fakeWatchControlHost) LoadTodos(context.Context) error       { return nil }
-func (h *fakeWatchControlHost) LockWrite() func()                     { return func() {} }
 func (h *fakeWatchControlHost) HasStore() bool                        { return true }
 func (h *fakeWatchControlHost) Logf(f string, args ...any)            { h.logs = append(h.logs, f) }
 func (h *fakeWatchControlHost) StartSweep(context.Context, time.Time) { h.sweepCalls++ }
@@ -276,11 +275,11 @@ func (h *fakeWatchControlHost) PutWatch(context.Context, db.ParkWatchRow) error 
 	h.putCalls++
 	return nil
 }
-func (h *fakeWatchControlHost) StopLedger(context.Context, string, time.Time) error {
+func (h *fakeWatchControlHost) StopWatch(context.Context, string, time.Time, time.Time) (bool, error) {
 	h.stopCalls++
-	return nil
+	return true, nil
 }
-func (h *fakeWatchControlHost) ControlWatch(context.Context, string, time.Time, bool, time.Time) (bool, error) {
+func (h *fakeWatchControlHost) CheckWatch(context.Context, string, time.Time, time.Time) (bool, error) {
 	return true, nil
 }
 func (h *fakeWatchControlHost) LookupWatch(id string, parkAt time.Time) (string, *db.ParkWatchCondition, time.Time, bool) {

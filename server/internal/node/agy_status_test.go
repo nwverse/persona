@@ -24,7 +24,7 @@ func TestAgyStatusBlockedTerminalWiring(t *testing.T) {
 		t.Fatalf("terminal mapping lost AGY blocked: %+v", a)
 	}
 	n := &Node{home: t.TempDir()}
-	n.workSent.mark(a.PaneID, now)
+	n.workSent.Mark(a.PaneID, now)
 	if got := n.liveStatusIn("agy-test", a, now, nil); got != proto.StatusBlocked {
 		t.Fatalf("unhealed blocked liveStatus = %q, want %q", got, proto.StatusBlocked)
 	}

@@ -100,7 +100,7 @@ func testTaskPlanContainerMirrorPrepare(t *testing.T, inline bool) {
 		t.Fatal(err)
 	}
 	waitFor(t, "workspace agent link", func() bool {
-		todo, ok := h.s.todoNow(plan.Tasks[0].ReservedTodoID)
+		todo, ok := h.s.book().Now(plan.Tasks[0].ReservedTodoID)
 		return ok && len(todo.Agents) == 1
 	})
 	h.mu.Lock()
@@ -273,10 +273,10 @@ func TestTaskDispatchPreparesWorkspaceOnNode(t *testing.T) {
 			_, err = h.s.startPlanWithOptions(ctx, plan.ID, nil, false, opts)
 			mustDo(t, err)
 			waitFor(t, "managed workspace launch", func() bool {
-				todo, ok := h.s.todoNow(id)
+				todo, ok := h.s.book().Now(id)
 				return ok && (len(todo.Agents) == 1 || todo.StartError != "")
 			})
-			todo, _ := h.s.todoNow(id)
+			todo, _ := h.s.book().Now(id)
 			require(t, len(todo.Agents) == 1 && todo.Agents[0].Cwd == dir, "dispatch failed: %s, %+v", todo.StartError, todo.Agents)
 			h.mu.Lock()
 			start, prepared, prepares, starts := h.lastStart, h.lastPrepare, h.prepareCalls, h.startCalls
@@ -409,10 +409,10 @@ func TestTaskDispatchLinkOnlyRepoUsesLocalCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "link-only dispatch uses local checkout", func() bool {
-			got, ok := h.s.todoNow(todo.ID)
+			got, ok := h.s.book().Now(todo.ID)
 			return ok && (len(got.Agents) == 1 || got.StartError != "")
 		})
-		gotTodo, _ := h.s.todoNow(todo.ID)
+		gotTodo, _ := h.s.book().Now(todo.ID)
 		if gotTodo.StartError != "" || len(gotTodo.Agents) != 1 {
 			t.Fatalf("dispatch failed: err=%q agents=%+v", gotTodo.StartError, gotTodo.Agents)
 		}
@@ -495,7 +495,7 @@ func TestTaskDispatchLinkOnlyRepoUsesLocalCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "catalog repo with sibling links", func() bool {
-			got, ok := h.s.todoNow(todo.ID)
+			got, ok := h.s.book().Now(todo.ID)
 			return ok && (len(got.Agents) == 1 || got.StartError != "")
 		})
 		h.mu.Lock()
@@ -719,7 +719,7 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				}
 			}
 			waitFor(t, "the start outcome", func() bool {
-				todo, ok := h.s.todoNow(todo.ID)
+				todo, ok := h.s.book().Now(todo.ID)
 				if !ok {
 					return false
 				}

@@ -168,6 +168,11 @@ def receipt(plan_path, run_id, artifact_id, digest):
     parsed_run_id = _positive_int(run_id, "GitHub run ID")
     parsed_artifact_id = _positive_int(artifact_id, "release artifact ID")
     result = {key: plan[key] for key in required_keys}
+    if "supersedes" in plan and plan["supersedes"]:
+        supersedes = plan["supersedes"]
+        if not isinstance(supersedes, list) or not all(isinstance(item, str) for item in supersedes):
+            raise CheckError("release plan supersedes must be a list of version=commit strings")
+        result["supersedes"] = list(supersedes)
     result.update(run_id=parsed_run_id, artifact_id=parsed_artifact_id, digest="sha256:" + digest,
                   plan_sha256=hashlib.sha256(raw).hexdigest())
     return result

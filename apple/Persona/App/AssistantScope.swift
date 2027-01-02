@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // What the pages list once a hub has several assistants (docs/assistant/managers.md "Clients"): the current one's
 // computers, agents, cards, inbox items and to-dos, with no manager headings. The hub's lists and pushes stay whole, each

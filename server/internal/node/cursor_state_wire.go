@@ -4,27 +4,13 @@ import (
 	"context"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type cursorState struct {
-	on atomic.Bool
-
-	history cursor.HistoryStore
-
-	wmu     sync.Mutex
-	watches map[string]*cursorWatchHandle
-
-	hooksMu    sync.Mutex
-	hooksWait  sync.WaitGroup
-	preCompact cursor.PreCompactStore
-	roots      cursor.AssistantRootStore
-}
 
 type cursorACPBridgeState struct {
 	mu          sync.Mutex
@@ -35,17 +21,12 @@ type cursorACPBridgeState struct {
 	active      *cursor.ACPBridge
 }
 
-type cursorWatchHandle struct {
-	cancel context.CancelFunc
-	stored bool
-}
-
 // cursorRuntime is Cursor CLI behind a connection.
 type cursorRuntime struct{ plainRuntime }
 
 // compose: a session whose row names no model goes on with the one the node last knew.
-func (cursorRuntime) compose(n *Node, h *runtimeConn, session, _ string, req *agentexec.SendRequest) {
-	if row, _ := h.row(session); n.state == nil || strings.TrimSpace(row.Model) != "" {
+func (cursorRuntime) compose(n *Node, h *runtimeowner.Conn, session, _ string, req *agentexec.SendRequest) {
+	if row, _ := h.Row(session); n.state == nil || strings.TrimSpace(row.Model) != "" {
 		return
 	}
 	if st, ok := n.state.Get(session); ok && strings.TrimSpace(st.Model()) != "" {
@@ -53,11 +34,11 @@ func (cursorRuntime) compose(n *Node, h *runtimeConn, session, _ string, req *ag
 	}
 }
 
-func (cursorRuntime) describe(n *Node, _ *runtimeConn, _ string, row *proto.Session, _, _ string, _ *proto.SwarmSummary, info map[string]any) {
+func (cursorRuntime) describe(n *Node, _ *runtimeowner.Conn, _ string, row *proto.Session, _, _ string, _ *proto.SwarmSummary, info map[string]any) {
 	if row == nil {
 		return
 	}
-	pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+	pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), n.cursor.PreCompactStore())
 	if pc.ContextTokens() > 0 {
 		info["context_tokens"] = pc.ContextTokens()
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -55,7 +56,7 @@ func (s *Service) independentFollowup(cfg Settings, g supervisequeue.Signal) boo
 		!supervisequeue.IndependentNotice(g.Kind, g.To, g.Recipient, cfg.Main, cfg.BackgroundSupervisor) {
 		return false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Cancelled() || t.Origin != cfg.Main || t.Supervision == nil || t.Supervision.Supervisor != cfg.Main ||
 		t.Supervision.Assigned() || t.IsConcern() || t.DirectionID != "" || !t.CreatedAt.After(*cfg.IndependentSupervisionSince) {
 		return false
@@ -109,7 +110,7 @@ func (s *Service) isBackground(ctx context.Context, id string) bool {
 }
 
 // backgroundSupervises: self is the legacy background supervisor and has durable evidence for task t. A pre-upgrade
-func (s *Service) backgroundSupervises(ctx context.Context, self string, t Todo) bool {
+func (s *Service) backgroundSupervises(ctx context.Context, self string, t todobook.Todo) bool {
 	self = s.supervisionHoldKey(ctx, self) // an attested round fork uses its base's legacy evidence, never its own grant
 	if t.Origin == "" || t.Supervision == nil || !s.isBackground(ctx, self) || s.isLeaderRef(t.Supervision.Supervisor) {
 		return false
@@ -150,7 +151,7 @@ func (s *Service) noMainOriginFallback(cfg Settings, conversation string, g supe
 	if cfg.Main != "" || conversation != cfg.BackgroundSupervisor || g.Todo == "" {
 		return false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	return ok && t.Origin == conversation
 }
 
@@ -251,7 +252,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 		title = short(to)
 		if cfg := s.settings(ctx); cfg.MachineID != "" {
 			if c, ok := s.session(ctx, cfg.MachineID, to); ok {
-				title = conversationName(c, cfg.Main)
+				title = s.conversationDisplayName(ctx, c, cfg)
 			}
 		}
 	}

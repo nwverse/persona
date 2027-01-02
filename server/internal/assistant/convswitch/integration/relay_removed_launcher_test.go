@@ -30,7 +30,9 @@ import (
 // relaySendHub is the handoff tests' hub, which keeps the messages its computer was sent and what the owner was told.
 type relaySendHub struct {
 	*handoffTestHub
-	away   atomic.Bool // its computer can't be reached
+	away   atomic.Bool                      // its computer can't be reached
+	drops  func(assistant.DeviceCall) error // why one call does not reach the computer, nil when it does
+	back   atomic.Int64                     // when it connected again, in Unix nanoseconds
 	mu     sync.Mutex
 	sends  []sentRelay
 	pushes []assistantwire.Notification
@@ -49,6 +51,11 @@ type sentRelay struct {
 func (h *relaySendHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 	if h.away.Load() && (p.Method == assistant.DeviceAssistantSend || p.Method == "assistant.segment.check") {
 		return nil, apierr.ErrOffline
+	}
+	if h.drops != nil {
+		if err := h.drops(p); err != nil {
+			return nil, err
+		}
 	}
 	if p.Method == "assistant.segment.prepare" { // the new session that a switch of chat makes
 		return json.RawMessage(`{"session_id":"fresh","prepared":true}`), nil
@@ -116,6 +123,14 @@ type relaySendDevices struct {
 	hub *relaySendHub
 }
 
+// ConnectedAt is when the computer last connected, once a test has it come back (relaySendHub.back).
+func (d relaySendDevices) ConnectedAt(machine string) time.Time {
+	if at := d.hub.back.Load(); at != 0 {
+		return time.Unix(0, at)
+	}
+	return d.lookupTestDevices.ConnectedAt(machine)
+}
+
 func (d relaySendDevices) CallNode(ctx context.Context, machine, method string, params json.RawMessage) (json.RawMessage, error) {
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: machine, Method: method, Params: params})
 }
@@ -125,6 +140,7 @@ func (d relaySendDevices) CallNode(ctx context.Context, machine, method string, 
 type relayRig struct {
 	*assistant.Service
 	st          *db.DB
+	store       assistant.Store // st, or one in memory
 	hub         *relaySendHub
 	devs        *lookupTestDevices
 	substitutes []string
@@ -141,6 +157,7 @@ func newRelayRig(t *testing.T, engine, def string, substitutes []string, pin str
 	r := &relayRig{hub: &relaySendHub{handoffTestHub: newHandoffTestHub()}, substitutes: substitutes}
 	r.hub.engines["gw-key"] = "claude"
 	r.st, _, _ = pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
+	r.store = r.st
 	must(t, r.st.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat", "peer"}}))
 	must(t, r.st.PutSetting(ctx, "assistant.segments", map[string]bool{"enabled": true}))
 	r.setDefault(t, def, 1)
@@ -171,7 +188,7 @@ func (r *relayRig) start() {
 		r.Close()
 	}
 	r.Service = assistant.New(assistant.Options{Hub: recoveryRelayHub{r.hub, map[string][]string{"gw": r.substitutes}}, Devices: relaySendDevices{r.devs, r.hub},
-		Store: func() assistant.Store { return r.st }, Modules: []modapi.Module{},
+		Store: func() assistant.Store { return r.store }, Modules: []modapi.Module{},
 		Logf: func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
 			if !strings.HasPrefix(line, "relay ") {

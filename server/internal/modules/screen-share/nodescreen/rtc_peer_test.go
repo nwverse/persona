@@ -32,6 +32,7 @@ func (h rtcTestHost) Session(string) screenport.Session                 { return
 func (h rtcTestHost) PreviewInputBridge() screenport.PreviewInputBridge { return h.bridge }
 
 var _ screenport.PreviewRTCSignaler = (*Service)(nil)
+var _ screenport.PreviewRTCAdmission = (*Service)(nil)
 
 func newRTCTestService(bridge screenport.PreviewInputBridge) *Service {
 	return New(rtcTestHost{bridge: bridge})
@@ -58,7 +59,7 @@ func rtcTestCandidate() *nodeproto.PreviewRTCICECandidate {
 func rtcSignal(kind nodeproto.PreviewRTCSignalKind, session, tab string, epoch, generation uint64) nodeproto.PreviewRTCSignal {
 	sig := nodeproto.PreviewRTCSignal{
 		Version: nodeproto.PreviewRTCSignalVersion, Kind: kind,
-		Session: session, Tab: tab, Epoch: epoch, Generation: generation,
+		Session: nodeproto.PreviewSessionID(session), Tab: nodeproto.PreviewTabID(tab), Epoch: epoch, Generation: generation,
 	}
 	switch kind {
 	case nodeproto.PreviewRTCSignalOffer, nodeproto.PreviewRTCSignalAnswer:
@@ -66,7 +67,7 @@ func rtcSignal(kind nodeproto.PreviewRTCSignalKind, session, tab string, epoch, 
 	case nodeproto.PreviewRTCSignalCandidate:
 		sig.Candidate = rtcTestCandidate()
 	case nodeproto.PreviewRTCSignalDegrade:
-		sig.Degrade = &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCFallbackError}
+		sig.Degrade = &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCDegradeError}
 	}
 	return sig
 }
@@ -333,7 +334,7 @@ func TestRTCPeerBoundsSessionOrderingTombstones(t *testing.T) {
 			first = session
 		}
 		last = session
-		key := rtcPeerKey{session: session, tab: "tab-1"}
+		key := rtcPeerKey{session: nodeproto.PreviewSessionID(session), tab: "tab-1"}
 		bridge.mu.Lock()
 		bridge.tabs[key] = true
 		bridge.mu.Unlock()
@@ -341,7 +342,7 @@ func TestRTCPeerBoundsSessionOrderingTombstones(t *testing.T) {
 		if err != nil || !res.Accepted {
 			t.Fatalf("session %d signal = %+v, %v", i, res, err)
 		}
-		bridge.closeTab(session, "tab-1")
+		bridge.closeTab(nodeproto.PreviewSessionID(session), "tab-1")
 		if got := svc.rtcManager().sessionCount(); got > rtcMaxSessions {
 			t.Fatalf("session tombstone count after %d closed sessions = %d, cap %d", i+1, got, rtcMaxSessions)
 		}
@@ -391,7 +392,7 @@ func TestRTCPeerTimeoutDegradesToCDP(t *testing.T) {
 	}
 	eventually(t, "connect timeout transitions to degraded_cdp/ice_timeout", func() bool {
 		snap, ok := rtcPeerSnapshotForTest(svc, key)
-		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == nodeproto.PreviewRTCFallbackICETimeout
+		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == string(nodeproto.PreviewRTCFallbackICETimeout)
 	})
 	res, err = svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalOffer, "v1", "tab-1", 2, 1))
 	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateDegradedCDP ||
@@ -412,19 +413,19 @@ func TestRTCPeerTimeoutDegradesToCDP(t *testing.T) {
 func TestRTCPeerBoundsPeersAndCandidates(t *testing.T) {
 	keys := make([]rtcPeerKey, 0, rtcMaxPeers+1)
 	for i := 0; i < rtcMaxPeers+1; i++ {
-		keys = append(keys, rtcPeerKey{session: "s", tab: "tab-" + string(rune('a'+i))})
+		keys = append(keys, rtcPeerKey{session: "s", tab: nodeproto.PreviewTabID("tab-" + string(rune('a'+i)))})
 	}
 	bridge := newRTCTestBridge(keys...)
 	svc := newRTCTestService(bridge)
 	defer svc.EndAll()
 	ctx := context.Background()
 	for i := 0; i < rtcMaxPeers; i++ {
-		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", keys[i].tab, uint64(i+1), 1))
+		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", string(keys[i].tab), uint64(i+1), 1))
 		if err != nil || !res.Accepted {
 			t.Fatalf("peer %d: %+v, %v", i, res, err)
 		}
 	}
-	if _, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", keys[rtcMaxPeers].tab, 100, 1)); rtcRPCCode(err) != "resource_exhausted" {
+	if _, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", string(keys[rtcMaxPeers].tab), 100, 1)); rtcRPCCode(err) != "resource_exhausted" {
 		t.Fatalf("peer cap error = %v, want resource_exhausted", err)
 	}
 	svc.EndAll()
@@ -445,7 +446,7 @@ func TestRTCPeerBoundsPeersAndCandidates(t *testing.T) {
 		t.Fatalf("candidate cap error = %v, want resource_exhausted", lastErr)
 	}
 	snap, ok := rtcPeerSnapshotForTest(cs, key)
-	if !ok || snap.State != nodeproto.PreviewRTCStateDegradedCDP || snap.Reason != nodeproto.PreviewRTCFallbackError {
+	if !ok || snap.State != nodeproto.PreviewRTCStateDegradedCDP || snap.Reason != string(nodeproto.PreviewRTCFallbackError) {
 		t.Fatalf("candidate flood snapshot = %+v/%v", snap, ok)
 	}
 }
@@ -459,7 +460,7 @@ func TestRTCPeerTabCloseAndEndAllTeardown(t *testing.T) {
 	defer svc.EndAll()
 	ctx := context.Background()
 	for _, key := range []rtcPeerKey{k1, k2, k3} {
-		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalAnswer, key.session, key.tab, 1, 1))
+		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalAnswer, string(key.session), string(key.tab), 1, 1))
 		if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateConnecting {
 			t.Fatalf("connect %+v = %+v, %v", key, res, err)
 		}
@@ -503,6 +504,98 @@ func TestRTCPeerTabCloseAndEndAllTeardown(t *testing.T) {
 	}
 }
 
+type blockingRTCBindBridge struct {
+	*rtcTestBridge
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingRTCBindBridge) BindPreviewRTCPeer(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, closeFn func()) (func(), error) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.rtcTestBridge.BindPreviewRTCPeer(session, tab, closeFn)
+}
+
+// Signaling admission is fenced against the disable/EndAll transition: an admission already in progress finishes
+// registration before disable returns, EndAll closes it, no new peer is admitted while off, and re-enabling resumes
+// cleanly with fresh ordering state.
+func TestRTCSignalAdmissionSynchronizedWithDisableAndEndAll(t *testing.T) {
+	key := rtcPeerKey{session: "v1", tab: "tab-1"}
+	base := newRTCTestBridge(key)
+	bridge := &blockingRTCBindBridge{rtcTestBridge: base, entered: make(chan struct{}), release: make(chan struct{})}
+	svc := newRTCTestService(bridge)
+	svc.rtcTimeout = time.Hour
+
+	signalDone := make(chan error, 1)
+	go func() {
+		res, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-1", 1, 1))
+		if err != nil {
+			if rtcRPCCode(err) == "unavailable" {
+				signalDone <- nil // EndAll closed the admitted peer before the command completed
+				return
+			}
+			signalDone <- err
+			return
+		}
+		if !res.OK || !res.Accepted {
+			signalDone <- fmt.Errorf("in-flight signal result = %+v", res)
+			return
+		}
+		signalDone <- nil
+	}()
+	select {
+	case <-bridge.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight signal never reached admission")
+	}
+
+	disableDone := make(chan struct{})
+	go func() {
+		svc.SetPreviewRTCActive(false)
+		svc.EndAll()
+		close(disableDone)
+	}()
+	select {
+	case <-disableDone:
+		t.Fatal("disable completed while a signaling admission was in flight")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(bridge.release)
+	if err := <-signalDone; err != nil {
+		t.Fatalf("in-flight signal: %v", err)
+	}
+	select {
+	case <-disableDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("disable and EndAll did not complete")
+	}
+	if peers := svc.rtcManager().peerCount(); peers != 0 {
+		t.Fatalf("peers after disable = %d, want 0", peers)
+	}
+	if bound := base.boundCount(); bound != 0 {
+		t.Fatalf("bound closers after disable = %d, want 0", bound)
+	}
+	if _, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-1", 2, 1)); rtcRPCCode(err) != "unavailable" {
+		t.Fatalf("signal while disabled error = %v, want unavailable", err)
+	}
+
+	svc.SetPreviewRTCActive(true)
+	res, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-1", 1, 1))
+	if err != nil || !res.Accepted || res.Epoch != 1 || res.Generation != 1 {
+		t.Fatalf("signal after re-enable = %+v, %v, want accepted 1/1", res, err)
+	}
+	if peers := svc.rtcManager().peerCount(); peers != 1 {
+		t.Fatalf("peers after re-enable = %d, want 1", peers)
+	}
+	svc.EndAll()
+	if peers := svc.rtcManager().peerCount(); peers != 0 {
+		t.Fatalf("peers after final EndAll = %d, want 0", peers)
+	}
+}
+
 func TestRTCPeerDataChannelDegradeEventTeardown(t *testing.T) {
 	key := rtcPeerKey{session: "v1", tab: "tab-1"}
 	bridge := newRTCTestBridge(key)
@@ -515,10 +608,10 @@ func TestRTCPeerDataChannelDegradeEventTeardown(t *testing.T) {
 	if p == nil {
 		t.Fatal("missing peer")
 	}
-	p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: nodeproto.PreviewRTCFallbackUnsupported})
+	p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: string(nodeproto.PreviewRTCFallbackUnsupported)})
 	eventually(t, "data channel degrade transitions to degraded_cdp", func() bool {
 		snap, ok := rtcPeerSnapshotForTest(svc, key)
-		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == nodeproto.PreviewRTCFallbackUnsupported
+		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == string(nodeproto.PreviewRTCFallbackUnsupported)
 	})
 }
 
@@ -680,7 +773,7 @@ func TestRTCLoopbackDataChannelIntegration(t *testing.T) {
 	degrade, err := svc.Signal(ctx, nodeproto.PreviewRTCSignal{
 		Version: nodeproto.PreviewRTCSignalVersion, Kind: nodeproto.PreviewRTCSignalDegrade,
 		Session: "v1", Tab: "tab-1", Epoch: 2, Generation: 1,
-		Degrade: &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCFallbackError, Detail: "viewer chose cdp"},
+		Degrade: &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCDegradeError, Detail: "viewer chose cdp"},
 	})
 	if err != nil || !degrade.Accepted || degrade.State != nodeproto.PreviewRTCStateDegradedCDP ||
 		degrade.Transport != nodeproto.PreviewRTCTransportCDP || degrade.Fallback != nodeproto.PreviewRTCFallbackError {
@@ -965,13 +1058,13 @@ type rapidRTCPeerReference struct {
 }
 
 type rapidRTCSignalReference struct {
-	sessions map[string]rapidRTCSessionCounters
+	sessions map[nodeproto.PreviewSessionID]rapidRTCSessionCounters
 	peers    map[rtcPeerKey]*rapidRTCPeerReference
 }
 
 func newRapidRTCSignalReference() *rapidRTCSignalReference {
 	return &rapidRTCSignalReference{
-		sessions: map[string]rapidRTCSessionCounters{},
+		sessions: map[nodeproto.PreviewSessionID]rapidRTCSessionCounters{},
 		peers:    map[rtcPeerKey]*rapidRTCPeerReference{},
 	}
 }
@@ -1004,9 +1097,8 @@ func (r *rapidRTCSignalReference) apply(sig nodeproto.PreviewRTCSignal) (accepte
 		if peer.state != "degraded_cdp" {
 			reason := "error"
 			if sig.Degrade != nil {
-				switch sig.Degrade.Reason {
-				case "capability_absent", "ice_timeout", "error", "unsupported":
-					reason = sig.Degrade.Reason
+				if sig.Degrade.Reason.Valid() {
+					reason = string(sig.Degrade.Reason)
 				}
 			}
 			peer.state = "degraded_cdp"
@@ -1025,8 +1117,8 @@ func drawRapidRTCSignal(rt *rapid.T, sessions, tabs []string) nodeproto.PreviewR
 	sig := nodeproto.PreviewRTCSignal{
 		Version:    nodeproto.PreviewRTCSignalVersion,
 		Kind:       kind,
-		Session:    rapid.SampledFrom(sessions).Draw(rt, "session"),
-		Tab:        rapid.SampledFrom(tabs).Draw(rt, "tab"),
+		Session:    nodeproto.PreviewSessionID(rapid.SampledFrom(sessions).Draw(rt, "session")),
+		Tab:        nodeproto.PreviewTabID(rapid.SampledFrom(tabs).Draw(rt, "tab")),
 		Epoch:      uint64(rapid.IntRange(1, 7).Draw(rt, "epoch")),
 		Generation: uint64(rapid.IntRange(1, 7).Draw(rt, "generation")),
 	}
@@ -1043,11 +1135,11 @@ func drawRapidRTCSignal(rt *rapid.T, sessions, tabs []string) nodeproto.PreviewR
 		}
 	case nodeproto.PreviewRTCSignalDegrade:
 		sig.Degrade = &nodeproto.PreviewRTCDegrade{
-			Reason: rapid.SampledFrom([]string{
-				nodeproto.PreviewRTCFallbackCapabilityAbsent,
-				nodeproto.PreviewRTCFallbackICETimeout,
-				nodeproto.PreviewRTCFallbackError,
-				nodeproto.PreviewRTCFallbackUnsupported,
+			Reason: rapid.SampledFrom([]nodeproto.PreviewRTCDegradeReason{
+				nodeproto.PreviewRTCDegradeCapabilityAbsent,
+				nodeproto.PreviewRTCDegradeICETimeout,
+				nodeproto.PreviewRTCDegradeError,
+				nodeproto.PreviewRTCDegradeUnsupported,
 			}).Draw(rt, "degrade_reason"),
 		}
 	}
@@ -1085,7 +1177,7 @@ func TestRapidRTCServiceSignalOrderingMatchesOracle(t *testing.T) {
 					i, sig, res, wantAccepted, wantState, wantReason, wantEpoch, wantGeneration)
 			}
 			if wantState == "degraded_cdp" {
-				if res.Fallback != wantReason || res.Transport != nodeproto.PreviewRTCTransportCDP {
+				if string(res.Fallback) != wantReason || res.Transport != nodeproto.PreviewRTCTransportCDP {
 					rt.Fatalf("step %d: degraded result %+v, oracle reason %q", i, res, wantReason)
 				}
 			} else if res.Fallback != "" {
@@ -1108,7 +1200,7 @@ type rapidRTCConcurrentAction struct {
 	tab        string
 	epoch      uint64
 	generation uint64
-	reason     string
+	reason     nodeproto.PreviewRTCDegradeReason
 }
 
 func drawRapidRTCConcurrentAction(rt *rapid.T) rapidRTCConcurrentAction {
@@ -1118,10 +1210,10 @@ func drawRapidRTCConcurrentAction(rt *rapid.T) rapidRTCConcurrentAction {
 		tab:        rapid.SampledFrom([]string{"tab-1", "tab-2"}).Draw(rt, "tab"),
 		epoch:      uint64(rapid.IntRange(1, 6).Draw(rt, "epoch")),
 		generation: uint64(rapid.IntRange(1, 6).Draw(rt, "generation")),
-		reason: rapid.SampledFrom([]string{
-			nodeproto.PreviewRTCFallbackError,
-			nodeproto.PreviewRTCFallbackUnsupported,
-			nodeproto.PreviewRTCFallbackCapabilityAbsent,
+		reason: rapid.SampledFrom([]nodeproto.PreviewRTCDegradeReason{
+			nodeproto.PreviewRTCDegradeError,
+			nodeproto.PreviewRTCDegradeUnsupported,
+			nodeproto.PreviewRTCDegradeCapabilityAbsent,
 		}).Draw(rt, "reason"),
 	}
 }
@@ -1129,8 +1221,8 @@ func drawRapidRTCConcurrentAction(rt *rapid.T) rapidRTCConcurrentAction {
 func rapidRTCSignalForAction(a rapidRTCConcurrentAction) nodeproto.PreviewRTCSignal {
 	sig := nodeproto.PreviewRTCSignal{
 		Version:    nodeproto.PreviewRTCSignalVersion,
-		Session:    a.session,
-		Tab:        a.tab,
+		Session:    nodeproto.PreviewSessionID(a.session),
+		Tab:        nodeproto.PreviewTabID(a.tab),
 		Epoch:      a.epoch,
 		Generation: a.generation,
 	}
@@ -1190,7 +1282,7 @@ func TestRapidRTCConcurrentSignalEndAllTabCloseNoDeadlock(t *testing.T) {
 				for _, a := range actions {
 					switch a.kind {
 					case 4:
-						svc.ClosePreviewRTC(a.session, a.tab)
+						svc.ClosePreviewRTC(nodeproto.PreviewSessionID(a.session), nodeproto.PreviewTabID(a.tab))
 					case 5:
 						svc.EndPreviewRTC()
 					default:

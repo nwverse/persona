@@ -1,6 +1,8 @@
 package cursor
 
 import (
+	"context"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -108,5 +110,145 @@ func TestModelList(t *testing.T) {
 		if _, err := modelList([]byte(bad)); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+func TestApplyCursorACPContextsSynthesizes1MVariants(t *testing.T) {
+	raw := "Available models\n\n" +
+		"auto - Auto (default)\n" +
+		"gemini-4-neon-low - Gemini Neon Low\n" +
+		"gemini-4-neon-medium - Gemini Neon Medium\n" +
+		"gemini-4-neon-high - Gemini Neon High\n" +
+		"gemini-4-neon-xhigh - Gemini Neon Extra High\n" +
+		"gpt-6.2-sol-low - GPT-6.2 Sol Low\n" +
+		"gpt-6.2-sol-high - GPT-6.2 Sol High\n" +
+		"gpt-6.2-sol-low-fast - GPT-6.2 Sol Low Fast\n" +
+		"gpt-6.2-sol-high-fast - GPT-6.2 Sol High Fast\n" +
+		"grok-4.7-low - Grok 4.7 Low\n" +
+		"grok-4.7-high - Grok 4.7 High\n" +
+		"gpt-5.6-sol-low - GPT-5.6 Sol 1M Low\n" +
+		"gpt-5.6-sol-high - GPT-5.6 Sol 1M High\n" +
+		"solo-1m - Solo 1M Only\n"
+	base, err := modelList([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty contexts returns base list unchanged (graceful fallback).
+	if unchanged := applyCursorACPContexts(base, nil); len(unchanged) != len(base) {
+		t.Fatalf("nil contexts changed length: got %d, want %d", len(unchanged), len(base))
+	}
+
+	contexts := map[string]cursorACPModelContext{
+		"gemini-4-neon": {DefaultWindow: 300_000, Has1M: true},
+		"gpt-6.2-sol":   {DefaultWindow: 272_000, Has1M: true},
+		"grok-4.7":      {DefaultWindow: 256_000, Has1M: false},
+		"gpt-5.6-sol":   {DefaultWindow: 272_000, Has1M: true},
+		"solo-1m":       {DefaultWindow: 1_000_000, Has1M: false},
+	}
+	got := applyCursorACPContexts(base, contexts)
+
+	byID := make(map[string]proto.AgentModel, len(got))
+	for _, m := range got {
+		byID[m.ID] = m
+		if !proto.ValidModelID(m.ID) {
+			t.Fatalf("synthesized model ID %q failed ValidModelID", m.ID)
+		}
+	}
+
+	// Base gemini-4-neon carries 300k default window; sibling [1m] carries 1M and mapped efforts.
+	neonBase := byID["gemini-4-neon"]
+	if neonBase.ContextWindow != 300_000 {
+		t.Fatalf("gemini-4-neon ContextWindow = %d, want 300000", neonBase.ContextWindow)
+	}
+	neon1M, ok := byID["gemini-4-neon[1m]"]
+	if !ok {
+		t.Fatalf("missing gemini-4-neon[1m] in %+v", got)
+	}
+	wantNeon1MOpts := []proto.ModelEffortOption{
+		{ID: "low", Model: "gemini-4-neon-low[1m]"},
+		{ID: "medium", Model: "gemini-4-neon-medium[1m]"},
+		{ID: "high", Model: "gemini-4-neon-high[1m]"},
+		{ID: "xhigh", Model: "gemini-4-neon-xhigh[1m]"},
+	}
+	if neon1M.Name != "Gemini Neon (1M)" || neon1M.ContextWindow != 1_000_000 || neon1M.Default ||
+		!slices.Equal(neon1M.Efforts, []string{"low", "medium", "high", "xhigh"}) ||
+		neon1M.DefaultEffort != "high" ||
+		!slices.Equal(neon1M.EffortOptions, wantNeon1MOpts) ||
+		neon1M.EffortModels["xhigh"] != "gemini-4-neon-xhigh[1m]" ||
+		!slices.Contains(neon1M.Aliases, "gemini-4-neon-high[1m]") {
+		t.Fatalf("unexpected gemini-4-neon[1m] row: %+v", neon1M)
+	}
+
+	// -fast sibling also inherits multi-tier context and synthesizes -fast[1m].
+	solFast := byID["gpt-6.2-sol-fast"]
+	solFast1M, ok := byID["gpt-6.2-sol-fast[1m]"]
+	if !ok || solFast.ContextWindow != 272_000 || solFast1M.ContextWindow != 1_000_000 ||
+		solFast1M.Name != "GPT-6.2 Sol Fast (1M)" || solFast1M.EffortModels["high"] != "gpt-6.2-sol-high-fast[1m]" {
+		t.Fatalf("unexpected fast track 1m synthesis: base=%+v 1m=%+v", solFast, solFast1M)
+	}
+
+	// Model without 1m tier (256k/500k) gets base ContextWindow only, no [1m] variant.
+	if grok := byID["grok-4.7"]; grok.ContextWindow != 256_000 {
+		t.Fatalf("grok-4.7 ContextWindow = %d, want 256000", grok.ContextWindow)
+	}
+	if _, dup := byID["grok-4.7[1m]"]; dup {
+		t.Fatalf("grok-4.7 should not synthesize [1m] variant")
+	}
+
+	// Model whose display name already ends in "1M" uses "(1M context)" to stay distinct from base.
+	if sol56 := byID["gpt-5.6-sol[1m]"]; sol56.Name != "GPT-5.6 Sol 1M (1M context)" || sol56.ContextWindow != 1_000_000 {
+		t.Fatalf("unexpected gpt-5.6-sol[1m] row: %+v", sol56)
+	}
+
+	// Single-tier 1m-only model annotates base without synthesizing a duplicate [1m] entry.
+	if solo := byID["solo-1m"]; solo.ContextWindow != 1_000_000 {
+		t.Fatalf("solo-1m ContextWindow = %d, want 1000000", solo.ContextWindow)
+	}
+	if _, dup := byID["solo-1m[1m]"]; dup {
+		t.Fatalf("solo-1m should not synthesize duplicate [1m] variant")
+	}
+}
+
+func TestProbeCursorACPContextsAndFallback(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	srv := newFakeACPServer(t, cursorHome, "parameterized", "52345678-1234-4321-8123-1234567890ab")
+
+	prevProbe := openCursorACPProbeTransport
+	openCursorACPProbeTransport = func(ctx context.Context, cwd string) (cursorACPTransport, error) {
+		return srv.open(ctx, cwd, "", nil)
+	}
+	t.Cleanup(func() { openCursorACPProbeTransport = prevProbe })
+
+	models := []proto.AgentModel{
+		{ID: "auto-smart", Name: "Auto"},
+		{ID: "gemini-4-neon", Name: "Gemini Neon", Efforts: []string{"low", "medium", "high", "xhigh"}},
+		{ID: "gpt-5.3-codex", Name: "Codex 5.3"},
+		{ID: "gpt-5.5", Name: "GPT-5.5"},
+	}
+	contexts := defaultProbeCursorACPContexts(context.Background(), t.TempDir(), models)
+	got, ok := contexts["gemini-4-neon"]
+	if !ok || got.DefaultWindow != 300_000 || !got.Has1M {
+		t.Fatalf("probed gemini-4-neon context = (%+v, %v), want (300000, Has1M=true)", got, ok)
+	}
+	if _, has := contexts["gpt-5.5"]; has {
+		t.Fatalf("gpt-5.5 has no ACP context option, got %+v", contexts["gpt-5.5"])
+	}
+
+	// Graceful fallback when ACP transport is unavailable.
+	openCursorACPProbeTransport = func(context.Context, string) (cursorACPTransport, error) {
+		return cursorACPTransport{}, errCursorACPUnavailable
+	}
+	if fallback := defaultProbeCursorACPContexts(context.Background(), t.TempDir(), models); len(fallback) != 0 {
+		t.Fatalf("unavailable probe returned %+v, want nil/empty", fallback)
+	}
+
+	// Graceful fallback on already-canceled context.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if fallback := defaultProbeCursorACPContexts(canceled, t.TempDir(), models); len(fallback) != 0 {
+		t.Fatalf("canceled probe returned %+v, want nil/empty", fallback)
 	}
 }

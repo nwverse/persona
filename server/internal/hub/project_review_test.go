@@ -86,7 +86,7 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: "review-watch", Name: "Test watch", Role: roleAnswer}, hashToken(answerToken)); err != nil {
 		t.Fatal(err)
 	}
-	h.byID["box"].setSessions([]proto.Session{{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle}}) // answer-only sends need a listed session
+	h.reg().MachineByID("box").setSessions([]proto.Session{{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle}}) // answer-only sends need a listed session
 	post("answer-only", answerToken, sendPath)
 	post("answer-only-shared", answerToken, sendPath, `"via":"share",`)
 

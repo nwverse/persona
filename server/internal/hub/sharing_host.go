@@ -153,8 +153,8 @@ func (a sharingHost) GatewayRoutingStore() httpauth.ShareRoutingStore {
 
 func (a sharingHost) ShareMachineState(id string) (bool, bool, string) {
 	h := a.h
-	m := h.localMachine(id)
-	owner := h.machineOwner(id)
+	m := h.reg().MachineByID(id)
+	owner := h.reg().MachineOwner(id)
 	if m == nil {
 		return false, false, owner
 	}
@@ -165,13 +165,15 @@ func (a sharingHost) ShareMachineState(id string) (bool, bool, string) {
 }
 
 func (a sharingHost) AdmitAdmin(w http.ResponseWriter, r *http.Request) (string, bool) {
-	session, ok := a.h.adminSession(w, r)
+	session, ok := a.h.adminCore().Session(w, r)
 	if !ok {
 		return "", false
 	}
 	return session.IDHash, true
 }
-func (a sharingHost) AdminWriteCheck(r *http.Request) (string, error) { return adminWriteCheck(r) }
+func (a sharingHost) AdminWriteCheck(r *http.Request) (string, error) {
+	return httpauth.AdminWriteCheck(r)
+}
 
 func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	if machine == "" || session == "" {
@@ -180,7 +182,7 @@ func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	if a.h.isMainOn(machine, session) {
 		return true
 	}
-	m := a.h.localMachine(machine)
+	m := a.h.reg().MachineByID(machine)
 	if m == nil {
 		return false
 	}
@@ -192,8 +194,8 @@ func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	return false
 }
 
-func (a sharingHost) MachineUntrusted(id string) bool { return a.h.machineUntrusted(id) }
-func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.isRevokedID(id) }
+func (a sharingHost) MachineUntrusted(id string) bool { return a.h.trust.Untrusted(id) }
+func (a sharingHost) IsMachineRevoked(id string) bool { return a.h.machineAccess().RevokedID(id) }
 
 func (a sharingHost) ShareDelegation() publicshare.ShareDelegationStore {
 	s, _ := a.h.store.(publicshare.ShareDelegationStore)
@@ -232,13 +234,13 @@ func (a sharingHost) BusIdentities(ctx context.Context) ([]db.BusIdentity, error
 }
 
 func (a sharingHost) LocalMachine(id string) publicshare.MachineView {
-	if m := a.h.localMachine(id); m != nil {
+	if m := a.h.reg().MachineByID(id); m != nil {
 		return machineView{m}
 	}
 	return nil
 }
 func (a sharingHost) MachinesNow() []publicshare.MachineView {
-	ms := a.h.machinesNow()
+	ms := a.h.reg().MachinesNow()
 	out := make([]publicshare.MachineView, 0, len(ms))
 	for _, m := range ms {
 		out = append(out, machineView{m})
@@ -246,14 +248,14 @@ func (a sharingHost) MachinesNow() []publicshare.MachineView {
 	return out
 }
 func (a sharingHost) AdminMachines() []publicshare.AdminMachineView {
-	ms := a.h.adminMachines()
+	ms := a.h.adminCore().Machines()
 	out := make([]publicshare.AdminMachineView, 0, len(ms))
 	for _, m := range ms {
 		out = append(out, adminMachineView{m})
 	}
 	return out
 }
-func (a sharingHost) MachineOwner(mid string) string { return a.h.machineOwner(mid) }
+func (a sharingHost) MachineOwner(mid string) string { return a.h.reg().MachineOwner(mid) }
 func (a sharingHost) FetchManagerInventory(ctx context.Context, managerID, adminHash, machineID string, includeShares bool) (publicshare.InventoryResponse, bool) {
 	inv, ok := a.h.fetchManagerSharingInventory(ctx, managerID, adminHash, machineID, includeShares)
 	if !ok {
@@ -295,10 +297,12 @@ func (a sharingHost) Record(id string) publicshare.HubRecordView {
 	}
 	return nil
 }
-func (a sharingHost) TLSPin() (int, string)                    { return a.h.tlsPin() }
-func (a sharingHost) PushConfigNow()                           { a.h.pushDevicesConfigNow() }
-func (a sharingHost) MeshTouch()                               { a.h.peerComponent().MeshTouch() }
-func (a sharingHost) MemberRefuses(w http.ResponseWriter) bool { return a.h.memberRefuses(w) }
+func (a sharingHost) TLSPin() (int, string) { return a.h.tlsPin() }
+func (a sharingHost) PushConfigNow()        { a.h.pushDevicesConfigNow() }
+func (a sharingHost) MeshTouch()            { a.h.peerComponent().MeshTouch() }
+func (a sharingHost) MemberRefuses(w http.ResponseWriter) bool {
+	return a.h.adminCore().MemberRefuses(w)
+}
 func (a sharingHost) MemberForward(next http.Handler) http.Handler {
 	return a.h.memberForward(next)
 }
@@ -329,7 +333,7 @@ type machineView struct{ m *Machine }
 func (v machineView) ID() string                    { return v.m.cfg.ID }
 func (v machineView) KeptSessions() []proto.Session { return v.m.keptSessions() }
 
-type adminMachineView struct{ m adminMachine }
+type adminMachineView struct{ m httpauth.Machine }
 
 func (v adminMachineView) ID() string   { return v.m.ID }
 func (v adminMachineView) Name() string { return v.m.Name }

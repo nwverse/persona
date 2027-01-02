@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -113,9 +114,8 @@ func TestAgyPaneListMergesRuntimeRowTurnError(t *testing.T) {
 		a["agent_status"] = status
 		seedAgents(t, n, f, a)
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 
 	resetsAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	setCompanion := func(errText, kind, code string, reset *time.Time, afterWork, resumes bool) {
@@ -130,7 +130,7 @@ func TestAgyPaneListMergesRuntimeRowTurnError(t *testing.T) {
 			TurnErrorAfterWork: afterWork,
 			TurnErrorResumes:   resumes,
 		}
-		n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
+		n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
 	}
 	paneRow := func() proto.Session {
 		t.Helper()

@@ -328,8 +328,8 @@ func TestHubWSHistoryTerminalOpenClose(t *testing.T) {
 			})
 			h := newTestHub(t)
 			m.cfg.ID = "m"
-			h.byID = map[string]*Machine{"m": m}
-			h.devices.absorbed = map[string]string{"alias": "m"}
+			h.reg().ReplaceRosterIndex(map[string]*Machine{"m": m})
+			h.reg().SetAbsorbed(map[string]string{"alias": "m"})
 			// Intercept node events while retaining the real RPC call for open.
 			m.peer = &historyNodeEvents{nodeCaller: m.peer, events: closeEvents}
 			c := termClient(h, roleFull)

@@ -122,7 +122,7 @@ func TestCCPluginCompactionLiveRefreshesAndEndsOnProcessOrTimeout(t *testing.T) 
 	restore()
 
 	n.ccPlugins.BeginCompaction(sidA, peer.PluginCompaction{Pid: os.Getpid(), Started: now}, now)
-	if live := n.pluginCompactionLive(sidA, now.Add(ccPluginCompactionTTL+time.Second)); live != nil {
+	if live := n.pluginCompactionLive(sidA, now.Add(peer.PluginCompactionTTL+time.Second)); live != nil {
 		t.Fatalf("expired: %+v", live)
 	}
 	if _, ok := n.ccPlugins.Compaction(sidA); ok {

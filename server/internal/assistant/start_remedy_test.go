@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -28,7 +29,7 @@ func TestAStartWhoseTabIsKeptIsRemediedFirst(t *testing.T) {
 	waitFor(t, "the supervision message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
 	for _, want := range []string{"Agent 没开起来，它的启动标签在电脑上保留到", "停在一个提问上「[oh-my-zsh] Would you like to update? [Y/n]」",
-		"| Last login:", "还能重试 3 次", "signal=failed"} {
+		"| Last login:", "signal=failed"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("message lacks %q:\n%s", want, n)
 		}
@@ -185,21 +186,46 @@ func TestRemedyExpiresWithItsTab(t *testing.T) {
 	}
 }
 
-// Three retries at most: a fourth is refused, and a failure after the third is not remedied again.
-func TestRemedyRetriesAreCapped(t *testing.T) {
+// The automatic remedy stays bounded after the cap; explicit retries are no longer refused by the count.
+func TestRemedyAutomaticBudgetStopsBeginRemedy(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
-	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = startRemedyRetries }))
-	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
-	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err == nil || !strings.Contains(err.Error(), "3 times") {
-		t.Fatalf("a fourth retry: %v", err)
-	}
+	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = 9; pt.Start.AutoAttempt = startRemedyRetries }))
 	loaded, _ := s.loadPlan(ctx, p.ID)
 	if s.beginRemedy(ctx, p.ID, 0, loaded.Tasks[0], keptRefusal(proto.CodeShellWaiting), proto.CodeShellWaiting,
 		map[string]string{"pane": "w1:p2", "kept_until": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}, "x") {
-		t.Fatal("remedied after the last retry")
+		t.Fatal("automatic remedy still armed after the retry budget")
 	}
+	// The explicit task_retry tool is not blocked by the attempt count.
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil && strings.Contains(err.Error(), "already started again") {
+		t.Fatalf("explicit retry was capped by the automatic budget: %v", err)
+	}
+}
+
+// An explicit retry after the automatic budget is spent gets a fresh budget: the next kept-tab failure re-arms.
+func TestRemedyAfterManyExplicitRetriesStillHeldByPlanAndRetryable(t *testing.T) {
+	s, f := newQuietService(t)
+	ctx := context.Background()
+	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
+	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) {
+		pt.Start.Attempt = 9
+		pt.Start.AutoAttempt = startRemedyRetries
+		pt.Start.Until = time.Now().Add(time.Minute).UTC()
+	}))
+	if err := s.heldByStart(ctx, todoNow(s, todo.ID), false); err == nil || !strings.Contains(err.Error(), "use task_retry") {
+		t.Fatalf("heldByStart = %v, want the open remedy to point at task_retry", err)
+	}
+	f.setFailStart(keptRefusal(proto.CodeShellWaiting))
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil {
+		t.Fatalf("task_retry: %v", err)
+	}
+	waitFor(t, "the next failure re-arms the remedy", func() bool {
+		r := remedyState(t, s, p.ID)
+		return r != nil && r.State == remedying && r.AutoAttempt == 1 && r.Attempt == 10
+	})
 }
 
 // An assistant's retry that fails so no tab is kept (the shell refused the line twice) fails the start for good at
@@ -313,7 +339,7 @@ func sideRemedyService(t *testing.T) (*Service, *fakeHub) {
 }
 
 // startSideTask dispatches through the same tool a side conversation uses.
-func startSideTask(t *testing.T, s *Service) Todo {
+func startSideTask(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	ctx := t.Context()
 	result := s.Tool(ctx, ToolCall{MachineID: "server", SessionID: "side1", Name: "task_plan", Arguments: planArgs(true)})
@@ -406,7 +432,7 @@ func TestSideSupervisorRetriesItsFailedStart(t *testing.T) {
 	d.setSessions("server", conversations)
 	busyStale(d)
 	plan, task := queuedStartFor(t, s, "busy", "side1", "plan")
-	failSupervisionIf(t, plan.Tasks[0].Queue == nil || supervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
+	failSupervisionIf(t, plan.Tasks[0].Queue == nil || todobook.SupervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
 	timeOutQueue(t, s, plan.ID)
 	waitFor(t, "the timed-out start told to its supervising conversation", func() bool {
 		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
@@ -434,7 +460,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 				if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 					t.Fatal(err)
 				}
-				got := supervisorOf(todoNow(s, task.ID))
+				got := todobook.SupervisorOf(todoNow(s, task.ID))
 				failSupervisionIf(t, got != "conv1", "failed start handed to %q, want conv1", got)
 				checkRemedyRefused(t, s, "side1", "task_retry", task.ID, "Ask the main conversation")
 			}
@@ -454,7 +480,7 @@ func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
-	got := supervisorOf(todoNow(s, task.ID))
+	got := todobook.SupervisorOf(todoNow(s, task.ID))
 	failSupervisionIf(t, got != "conv1", "kept start handed to %q, want conv1", got)
 	for _, name := range []string{"task_start_screen", "task_start_keys", "task_retry"} {
 		checkRemedyRefused(t, s, "side1", name, task.ID, "Ask the main conversation")

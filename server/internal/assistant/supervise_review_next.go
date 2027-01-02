@@ -6,11 +6,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
-func (s *Service) reviewNextStepAdvisory(ctx context.Context, parent Todo, note, reason, scope, followUpID string) string {
+func (s *Service) reviewNextStepAdvisory(ctx context.Context, parent todobook.Todo, note, reason, scope, followUpID string) string {
 	texts := []string{note, reason}
-	if a := lastAgent(parent); a.SessionID != "" && a.ReleasedAt == nil && a.DismissedAt == nil {
+	if a := todobook.LastAgent(parent); a.SessionID != "" && a.ReleasedAt == nil && a.DismissedAt == nil {
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		answer := s.lastTurnAnswer(readCtx, a.MachineID, a.SessionID)
 		cancel()

@@ -181,7 +181,10 @@ type StoredChannel struct {
 	// RemoteBaseURL and MachineBaseURLs follow the same precedence as a stored launcher.
 	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
 	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
-	EnvSealed       string            `json:"env_sealed,omitempty"`
+	// HubRelay and HubRelayMachines control opt-in hub-relayed model gateway routing for remote computers.
+	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
+	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
+	EnvSealed        string             `json:"env_sealed,omitempty"`
 	// KeySealed is the key, sealed: the value itself, which every use opens (execution_channel_credentials.go).
 	KeySealed string `json:"key_sealed,omitempty"`
 	// KeyReferenceSealed is the secret reference KeySealed was read from (extension.SealedReference), sealed: read
@@ -398,6 +401,13 @@ func (c StoredChannel) View(caps map[string]proto.RuntimeCapability) proto.Chann
 			v.MachineBaseURLs[id] = new(base)
 		}
 	}
+	if c.HubRelay != "" && c.HubRelay != proto.HubRelayOff {
+		v.HubRelay = new(c.HubRelay)
+	}
+	if len(c.HubRelayMachines) != 0 {
+		machines := slices.Clone(c.HubRelayMachines)
+		v.HubRelayMachines = &machines
+	}
 	if v.Endpoints == nil {
 		v.Endpoints = []proto.ChannelEndpoint{}
 	}
@@ -472,7 +482,8 @@ func (c StoredChannel) Alias(r ChannelRun) StoredLauncher {
 	if agent == "claude" {
 		agent = "" // as a launcher made by hand names Claude Code
 	}
-	l := StoredLauncher{RemoteBaseURL: c.RemoteBaseURL, MachineBaseURLs: maps.Clone(c.MachineBaseURLs), EnvSealed: c.EnvSealed,
+	l := StoredLauncher{RemoteBaseURL: c.RemoteBaseURL, MachineBaseURLs: maps.Clone(c.MachineBaseURLs),
+		HubRelay: c.HubRelay, HubRelayMachines: slices.Clone(c.HubRelayMachines), EnvSealed: c.EnvSealed,
 		KeySealed: c.KeySealed, HeadersSealed: c.HeadersSealed, DisplayName: c.DisplayName, Share: c.Share,
 		ScopeMachines: slices.Clone(c.ScopeMachines), Created: c.Created, Updated: c.Updated, ChannelAlias: c.Name}
 	l.ManagedLauncher = proto.ManagedLauncher{Agent: agent, API: r.API, Name: r.Name, BaseURL: r.BaseURL,
@@ -1010,6 +1021,10 @@ func (c *StoredChannel) foldLauncher(l StoredLauncher, slot proto.ChannelReplace
 		maps.Copy(bases, c.MachineBaseURLs)
 		c.MachineBaseURLs = bases
 	}
+	if c.HubRelay == "" && l.HubRelay != "" && l.HubRelay != proto.HubRelayOff {
+		c.HubRelay = l.HubRelay
+		c.HubRelayMachines = slices.Clone(l.HubRelayMachines)
+	}
 	c.KeepAliasName(n)
 	return nil
 }
@@ -1024,7 +1039,7 @@ func (s *Component) SaveChannel(ctx context.Context, in proto.ChannelConfig, rev
 func (s *Component) saveChannel(ctx context.Context, in proto.ChannelConfig, revision *int64, proxy *string, proxyChanged *bool) error {
 	in = trimChannelConfig(in)
 	now := time.Now().UTC()
-	addresses := scopeInput{RemoteBaseURL: in.RemoteBaseURL, MachineBaseURLs: in.MachineBaseURLs}
+	addresses := scopeInput{RemoteBaseURL: in.RemoteBaseURL, MachineBaseURLs: in.MachineBaseURLs, HubRelay: in.HubRelay, HubRelayMachines: in.HubRelayMachines}
 	if err := s.checkScope(ctx, addresses); err != nil {
 		return err
 	}
@@ -1099,6 +1114,7 @@ func (s *Component) saveChannel(ctx context.Context, in proto.ChannelConfig, rev
 		old := r.catalog[i].upgradeLegacy(caps)
 		c.Created, c.KeySealed, c.HeadersSealed = old.Created, old.KeySealed, old.HeadersSealed
 		c.RemoteBaseURL, c.MachineBaseURLs, c.EnvSealed = old.RemoteBaseURL, old.MachineBaseURLs, old.EnvSealed
+		c.HubRelay, c.HubRelayMachines = old.HubRelay, slices.Clone(old.HubRelayMachines)
 		c.KeyReferenceSealed, c.Credential = old.KeyReferenceSealed, old.Credential
 		c.Extension = cloneChannelExtensionBinding(old.Extension)
 		c.DiscoveredModels = old.DiscoveredModels
@@ -1174,6 +1190,9 @@ func (s *Component) saveChannel(ctx context.Context, in proto.ChannelConfig, rev
 		return err
 	}
 	c.RemoteBaseURL, c.MachineBaseURLs = addresses.baseURLs(c.RemoteBaseURL, c.MachineBaseURLs)
+	if c.HubRelay, c.HubRelayMachines, err = addresses.hubRelayPolicy(c.HubRelay, c.HubRelayMachines); err != nil {
+		return err
+	}
 	if key != nil {
 		cred := key.credential
 		c.KeySealed, c.KeyReferenceSealed, c.Credential = key.keySealed, key.referenceSealed, &cred

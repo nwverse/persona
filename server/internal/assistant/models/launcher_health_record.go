@@ -917,8 +917,8 @@ func (c *Component) recordStartFailure(ctx context.Context, machine, launcher, t
 }
 
 // RecordStartSuccess: an agent started with launcher on machine, so the terminal there runs it: terminal-only records
-// (not_in_terminal and hooks_review) clear. Any other record stays: a start that came up says nothing of the model
-// route or the key a check found broken.
+// (not_in_terminal and hooks_review) and stale start-specific failures (other/timeout) clear. Account, quota and
+// model-route records stay: a start that came up says nothing of the key, plan or model the check found broken.
 func (c *Component) RecordStartSuccess(ctx context.Context, machine, launcher string) {
 	c.recordStartSuccess(ctx, machine, launcher, true)
 }
@@ -928,7 +928,12 @@ func (c *Component) recordStartSuccess(ctx context.Context, machine, launcher st
 		launcher = "claude"
 	}
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
-	if !ok || r.State == HealthOK || !(r.Kind == ErrKindNotInTerminal || confirmed && r.Kind == ErrKindTerminalReview) {
+	if !ok || r.State == HealthOK {
+		return
+	}
+	terminal := r.Kind == ErrKindNotInTerminal || confirmed && r.Kind == ErrKindTerminalReview
+	staleStart := r.Source == HealthSourceStart && (r.Kind == ErrKindOther || r.Kind == ErrKindTimeout)
+	if !terminal && !staleStart {
 		return
 	}
 	c.RecordHealth(ctx, machine, launcher, HealthResult{Ok: true, Source: HealthSourceStart, Observed: &r})
@@ -1034,7 +1039,7 @@ func LimitResetOf(r HealthResult, at time.Time) *time.Time {
 func (c *Component) LauncherLimitTurnEnded(ctx context.Context, machine, sid string) {
 	// Once the turn stayed still, as a task's end is judged (settleDelay): right after a write the node's list may not
 	// have read the transcript yet (its meta is read again at most every few seconds), and says no error meanwhile.
-	time.Sleep(c.host.SettleDelay(ctx))
+	time.Sleep(c.settleDelay(ctx))
 	c.LauncherLimitTurnSettled(ctx, machine, sid)
 }
 
@@ -1044,13 +1049,13 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 	// As the node lists it, when the fleet is here: the fields below are the node's, and the decorated copy
 	// session.get answers with costs a pass over the machine's whole list.
 	sess, ok := c.host.NodeSession(machine, sid)
-	if !c.host.FleetOn() {
+	if !c.fleetOn() {
 		sess, ok = c.host.Session(ctx, machine, sid)
 	}
 	if !ok || sess.Launcher == "" {
 		return
 	}
-	errText, errKind := c.host.LatestTurnError(sess)
+	errText, errKind := LatestTurnError(sess)
 	if (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) && errText == "" && errKind == "" {
 		// An empty stop can establish a baseline for a newly reported start. Only a non-empty reply can recover.
 		c.recoverTerminalReviews(ctx, machine, []proto.Session{sess}, nil, true)
@@ -1098,7 +1103,7 @@ func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine stri
 		c.recordAccountQuota(ctx, machine, []proto.Session{sess}, time.Now())
 		return
 	}
-	lim := c.host.LimitOfTurn(sess)
+	lim := LimitOfTurn(sess)
 	if lim.TurnErrorKind != proto.TurnErrorUsageLimit || lim.TurnError == "" {
 		return
 	}

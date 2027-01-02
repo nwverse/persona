@@ -15,7 +15,7 @@ type startSteps struct{ launched, installed, opened int }
 func (s *startSteps) Launched(string, *Runner)  { s.launched++ }
 func (s *startSteps) Installed(*Process)        { s.installed++ }
 func (s *startSteps) OpenThread(*Process) error { s.opened++; return nil }
-func (s *startSteps) ThreadOpened(*Process)     { s.opened++ }
+func (s *startSteps) Published(*Process)        { s.opened++ }
 
 // A runner that could not start its program ran nothing: nobody is told of a process, so nothing can end one that never
 // was, and the request stays without one.
@@ -27,7 +27,7 @@ func TestAStartThatRanNothingChangesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.Start(t.Context(), agentexec.LaunchPlan{}, agentexec.StartParams{SessionID: wireids.SessionID("c1"), Dir: t.TempDir()}, l); err == nil {
+	if _, err := target.start(t.Context(), agentexec.LaunchPlan{}, agentexec.StartParams{SessionID: wireids.SessionID("c1"), Dir: t.TempDir()}, l); err == nil {
 		t.Fatal("a runner without a process started one")
 	}
 	if steps != (startSteps{}) || target.Ref() != (Ref{}) || o.Count() != 0 {

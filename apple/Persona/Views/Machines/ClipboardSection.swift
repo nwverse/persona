@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Clipboard on a computer's page (#3064), while its hub reports clipboard support: the per-computer switch (off by

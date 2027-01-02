@@ -24,12 +24,6 @@ func (s *Service) agentsHighlightsRoutes() {
 	})
 }
 
-type highlightsTodoInfo struct {
-	title       string
-	urgent      bool
-	directionID string
-}
-
 func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now instant.Now) assistantwire.AgentsHighlights {
 	display, err := s.agentPrefs().ReadDisplay(ctx)
 	showBotmux := err != nil || display.ShowBotmux
@@ -74,7 +68,7 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 	var originErr error // retry a failed origin-book load on the next request
 
 	for _, m := range s.listFleetMachines(false) { // fleet machine IDs are already canonical
-		mark := s.archiveMark()
+		mark := s.archives().Mark()
 		shown, _, _ := s.decoratedApart(m.ID, mark)
 		roundForks := s.hiddenBackgroundRoundForks(ctx, m.ID, shown)
 
@@ -149,7 +143,12 @@ func (s *Service) agentsHighlightsAt(ctx context.Context, nowTime time.Time, now
 
 func (s *Service) highlightsTodoIndex(ctx context.Context, now time.Time) (map[string]highlightsTodoInfo, map[[2]string]string) {
 	_, _ = s.loadTodoInventory(ctx)
-	return s.todos.highlights(now)
+	rows, sessions := s.book().HighlightIndex(now)
+	out := make(map[string]highlightsTodoInfo, len(rows))
+	for id, info := range rows {
+		out[id] = highlightsTodoInfo{title: info.Title, urgent: info.Urgent, directionID: info.DirectionID}
+	}
+	return out, sessions
 }
 
 func todoIDForSession(sess *proto.Session, activeID string) string {
@@ -178,4 +177,10 @@ func (s *Service) highlightsDirectionSessions(ctx context.Context, cfg Settings,
 		}
 	}
 	return out
+}
+
+type highlightsTodoInfo struct {
+	title       string
+	urgent      bool
+	directionID string
 }

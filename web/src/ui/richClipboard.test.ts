@@ -31,6 +31,25 @@ describe("clipboard HTML", () => {
     expect(root.content.querySelector("img")?.getAttribute("src")).toBe("https://example.com/img?width=200");
     expect(html).not.toMatch(/button|aria-hidden|data-code-bar|data-reply-bar|data-side-bar|data-reply-model|data-latest-time|data-reaction-badge|data-table-copy|1m ago|14:05|decoration|not shown|sample|srcset|iframe/);
   });
+
+  it("keeps PersonPill display names while stripping interactive button chrome, private avatar images, and monogram fallback badges", () => {
+    const html = clipboardHtml(`
+      <p>Approved by (
+        <button type="button" data-person-pill="" class="person-pill">
+          <img src="/api/v1/avatars/larkx/YWxpY2U?size=32&amp;sig=secret" alt="" width="16" height="16" class="person-pill-avatar">
+          <span class="person-pill-name">Alice Chen</span>
+        </button>,
+        <button type="button" data-person-pill="" class="person-pill">
+          <span aria-hidden="true" data-person-mono="accent" class="person-pill-avatar person-pill-mono">B</span>
+          <span class="person-pill-name">Bob Lin</span>
+        </button>
+      )<button type="button">Copy</button></p>
+    `);
+    expect(html).toContain("Alice Chen");
+    expect(html).toContain("Bob Lin");
+    expect(html).not.toContain("BBob Lin");
+    expect(html).not.toMatch(/<button|<img|\/api\/v1\/avatars|secret|Copy|aria-hidden/);
+  });
 });
 
 describe("copyMarkdown", () => {

@@ -302,6 +302,13 @@ nonisolated extension APIClient {
         var permissionTierExplicit: Bool?
         /// Canonical global permission tiers advertised by the manager; nil from older 3-tier or intermediate 4-tier managers.
         var permissionTiers: [String]?
+        /// Canonical 3+1 permission policy projection and migration state derived once on the server (#51621).
+        /// Both are nil from a hub that predates the 3+1 model; an unreadable projection reads as nil and never
+        /// drops the rest of the assistant state.
+        @OddIsNil var permissionPolicy: PermissionPolicyProjection?
+        @OddIsNil var permissionMigration: PermissionMigrationView?
+        /// Server-localized plain-language hint shown when legacy settings need owner reconciliation.
+        var permissionTierMigrationHint: String?
         /// Opt-in plain-language AI explanations for hard-to-summarize approval requests; nil from an older manager.
         var approvalPlainExplain: Bool?
         /// Whether Tier 1 internal reversible settings auto-approve; nil from an older manager.
@@ -403,6 +410,9 @@ nonisolated extension APIClient {
             case permissionTier = "permission_tier"
             case permissionTierExplicit = "permission_tier_explicit"
             case permissionTiers = "permission_tiers"
+            case permissionPolicy = "permission_policy"
+            case permissionMigration = "permission_migration"
+            case permissionTierMigrationHint = "permission_tier_migration_hint"
             case approvalPlainExplain = "approval_plain_explain"
             case autoApproveReversibleSettings = "auto_approve_reversible_settings"
             case agentCardSupervision = "agent_card_supervision"
@@ -720,6 +730,9 @@ nonisolated extension APIClient {
         /// Unified global permission tier (`"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`).
         /// Escalating to `"bypassPermissions"` requires `confirmAutonomous = true`.
         var permissionTier: String?
+        /// Canonical 3+1 policy write (#51621): a preset or a complete policy document. Never combined with legacy
+        /// permission fields; an authority escalation also sends `confirmAutonomous = true`.
+        var permissionPolicy: PermissionPolicyWrite?
         /// Opt-in plain-language AI explanations for approval cards.
         var approvalPlainExplain: Bool?
         var nextSuggestions: Bool?
@@ -791,6 +804,7 @@ nonisolated extension APIClient {
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
             case permissionTier = "permission_tier"
+            case permissionPolicy = "permission_policy"
             case approvalPlainExplain = "approval_plain_explain"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"

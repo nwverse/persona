@@ -201,7 +201,8 @@ func rankedUsage(shares []usage.Share, includeTotal bool) any {
 func (s *server) summary(args json.RawMessage) (any, error) {
 	var p struct {
 		usageSelection
-		GroupBy *string `json:"group_by"`
+		GroupBy         *string `json:"group_by"`
+		IncludeCoverage bool    `json:"include_coverage"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil, fmt.Errorf("invalid usage_summary arguments")
@@ -225,6 +226,9 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 		out["token_count"] = r.Total.Total()
 	} else {
 		out["before"] = r.Before
+	}
+	if p.IncludeCoverage {
+		out["coverage"] = r.Coverage(s.loc, !calendar)
 	}
 	want := func(dim string) bool { return p.GroupBy == nil || *p.GroupBy == dim }
 	if want("model") {

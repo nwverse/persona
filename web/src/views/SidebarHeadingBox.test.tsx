@@ -23,6 +23,7 @@ import type { Session } from "../lib/types";
 import { Icon } from "../ui/icons";
 import { SESSION_LIST_STYLE } from "../ui/list-metrics";
 import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class FakeSocket {
@@ -92,6 +93,7 @@ const foldAll = async (titles: string[], folded: boolean) => {
 };
 
 beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
+beforeAll(loadSidebarParts, 60_000);
 beforeEach(() => {
   localStorage.clear();
   localStorage.setItem("sidebar.agents.always_show", "1");

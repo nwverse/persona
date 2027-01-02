@@ -3,12 +3,11 @@
 PERSONA_TEST_POSTGRES_BIN=/path/to/postgres/bin python3 -B -m unittest -v scripts/test/test_web_development_postgres.py
 No existing database or network listener is used. The binaries must already be installed.
 """
-import ctypes
-import ctypes.util
 import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,9 @@ import unittest
 from urllib.parse import quote, urlencode
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "scripts/test"), str(ROOT / "server/internal/update")]
+import fake_exe  # noqa: E402
+import webdev  # noqa: E402
 BIN = os.environ.get("PERSONA_TEST_POSTGRES_BIN")
 
 
@@ -54,9 +56,15 @@ class PostgreSQLBackup(unittest.TestCase):
         result = command('psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-d', 'source', '-c',
                          "CREATE TABLE history(id integer PRIMARY KEY, body text); INSERT INTO history VALUES (1,'synthetic saved history'), (2,'synthetic second row')")
         if result.returncode: raise RuntimeError("synthetic history setup failed")
-        pq = ctypes.CDLL(ctypes.util.find_library('pq'))
-        print('Real backup fixture:', subprocess.check_output([str(Path(BIN)/'pg_dump'), '--version'], text=True).strip(),
-              'libpq', pq.PQlibVersion(), flush=True)
+        # Record the exact command lines without depending on /proc.
+        cls.shims = cls.root / 'shims'
+        cls.shims.mkdir()
+        cls.command_lines = cls.root / 'command-lines'
+        for name in ('psql', 'pg_dump', 'pg_restore'):
+            fake_exe.write(cls.shims / name, f"#!/bin/sh\nprintf '%s ' {name} \"$@\" >>{shlex.quote(str(cls.command_lines))}\n"
+                           f"exec {shlex.quote(str(Path(BIN) / name))} \"$@\"\n")
+        cls.env['PATH'] = os.pathsep.join((str(cls.shims), BIN, cls.env['PATH']))
+        print('Real backup fixture:', subprocess.check_output([str(Path(BIN)/'pg_dump'), '--version'], text=True).strip(), flush=True)
 
     def sql(self, query, database='source'):
         result = subprocess.run([str(Path(BIN)/'psql'), '-XAt', '-v', 'ON_ERROR_STOP=1', '-d', database, '-c', query],
@@ -85,53 +93,15 @@ class PostgreSQLBackup(unittest.TestCase):
                    'executables':{'personad':str(program)}, 'candidate':{'commit':'a'*40},
                    'result':str(runtime/'result.json'), 'config':{'backup':{
                        'quiesce':[sys.executable,'-c','pass'], 'resume':[sys.executable,'-c','pass']}}}
-        # Hold a real table lock long enough to inspect the actual pg_dump command line.
-        locker = subprocess.Popen([str(Path(BIN)/'psql'), '-qXAt', '-d', 'source'], env=dict(self.env, PGAPPNAME='persona_fixture_lock_'+tag),
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        def close_locker():
-            self.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='persona_fixture_lock_"+tag+"'")
-            if locker.poll() is None: locker.terminate()
-            locker.wait(timeout=5)
-            for stream in (locker.stdin, locker.stdout, locker.stderr): stream.close()
-        self.addCleanup(close_locker)
-        locker.stdin.write("BEGIN; LOCK TABLE history IN ACCESS EXCLUSIVE MODE; SELECT 'fixture-locked'; SELECT pg_sleep(30);\n")
-        locker.stdin.flush()
-        deadline = time.monotonic()+10
-        import select
-        locked = False
-        while time.monotonic() < deadline:
-            if select.select([locker.stdout], [], [], .2)[0] and locker.stdout.readline().strip() == 'fixture-locked':
-                locked = True; break
-        self.assertTrue(locked, 'synthetic table lock did not start')
-        with subprocess.Popen([sys.executable,str(ROOT/'server/internal/update/webdev.py')], env=self.env,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as helper:
-            helper.stdin.write(json.dumps(request)); helper.stdin.close(); helper.stdin = None
-            try:
-                deadline = time.monotonic()+15
-                while time.monotonic() < deadline:
-                    if helper.poll() is not None: break
-                    if self.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='"+app+"' AND wait_event_type='Lock'") == '1':
-                        break
-                    time.sleep(.05)
-                else: self.fail('real pg_dump did not reach the isolated table')
-                if helper.poll() is not None:
-                    stdout, stderr = helper.communicate(timeout=5)
-                    self.assertEqual(helper.returncode, 0, 'real helper failed before reaching the isolated table lock (private output withheld)')
-                children = Path(f'/proc/{helper.pid}/task/{helper.pid}/children').read_text().split()
-                self.assertTrue(children, 'pg_dump did not remain alive for argv inspection')
-                command_line = b' '.join(Path(f'/proc/{pid}/cmdline').read_bytes() for pid in children)
-                self.assertIn(b'pg_dump', command_line)
-                self.assertNotIn(self.password.encode(), command_line)
-                self.assertNotIn(quote(self.password, safe='').encode(), command_line)
-                self.assertNotIn(dsn.encode(), command_line)
-                self.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='persona_fixture_lock_"+tag+"'")
-                locker.wait(timeout=5)
-                stdout, stderr = helper.communicate(timeout=30)
-                self.assertEqual(helper.returncode, 0, 'real helper backup failed (private output withheld)')
-                self.assertNotIn(self.password, stdout+stderr)
-                self.assertNotIn(quote(self.password, safe=''), stdout+stderr)
-            finally:
-                if helper.poll() is None: helper.kill(); helper.wait(timeout=5)
+        result = subprocess.run([sys.executable, str(ROOT/'server/internal/update/webdev.py')], env=self.env,
+                                input=json.dumps(request), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, 'real helper backup failed (private output withheld)')
+        command_lines = self.command_lines.read_text()
+        for command in ('psql --no-psqlrc', 'pg_dump --format=custom', 'pg_restore --list'):
+            self.assertIn(command, command_lines)
+        for output in (command_lines, result.stdout, result.stderr):
+            for private in (self.password, quote(self.password, safe=''), dsn):
+                self.assertNotIn(private, output)
         receipt = json.loads((runtime/'result.json').read_text())
         self.assertNotIn(self.password, json.dumps(receipt))
         archive = runtime/'update/development-backups'/receipt['id']/'database-0.dump'
@@ -166,6 +136,80 @@ class PostgreSQLBackup(unittest.TestCase):
 
     def test_uri_query_credentials_and_real_dump_restore(self): self.exercise()
     def test_keyword_parameters_and_real_dump_restore(self): self.exercise(keywords=True)
+
+    def database(self, name, setup):
+        self.sql('CREATE DATABASE ' + name, 'postgres')
+        self.sql(setup, name)
+        return dict(self.env, PGDATABASE=name)
+
+    def waiting(self, name):
+        return self.sql(f"SELECT count(*) FROM pg_stat_activity WHERE datname='{name}' AND wait_event_type='Lock'", 'postgres')
+
+    def test_dump_reads_the_pinned_point_after_writers_resume(self):
+        env = self.database('pinned', "CREATE TABLE history(id serial, body text); INSERT INTO history(body) VALUES ('before');"
+                            ' CREATE SCHEMA "odd name"; CREATE TABLE "odd name"."Quoted ""table"(n int)')
+        # Shorter than the dump below has to wait: the pinned session must not be ended for being idle.
+        self.sql("ALTER DATABASE pinned SET idle_in_transaction_session_timeout='200ms'", 'postgres')
+        target = self.root / 'pinned.dump'
+        progress = webdev.Progress('backing_up')
+        progress.step('database_dump')
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ['PATH'] = env['PATH']
+        with webdev.pinned_database(env) as point:
+            self.sql("INSERT INTO history(body) VALUES ('after')", 'pinned')
+            for statement in ('TRUNCATE history', 'DROP TABLE "odd name"."Quoted ""table"'):
+                blocked = subprocess.run([str(Path(BIN)/'psql'), '-X', '-c', "SET lock_timeout='100ms'", '-c', statement],
+                                         env=env, capture_output=True, text=True, timeout=10)
+                self.assertIn('lock timeout', blocked.stderr, statement)
+            time.sleep(.6)
+            webdev.dump_database(target, env, point, progress, 0, '--compress=1', lambda: None)
+        self.sql('TRUNCATE history', 'pinned')  # The pin released its locks.
+        self.sql('CREATE DATABASE restored_pinned', 'postgres')
+        subprocess.run([str(Path(BIN)/'pg_restore'), '--exit-on-error', '--no-owner', '--dbname=restored_pinned', str(target)],
+                       env=self.env, check=True, capture_output=True, timeout=20)
+        self.assertEqual(self.sql('SELECT body FROM history', 'restored_pinned'), 'before')
+        with self.assertRaises(subprocess.CalledProcessError):  # A released point is refused, never read later.
+            webdev.dump_database(target, env, point, progress, 0, '--compress=1', lambda: None)
+
+    def test_dump_behind_a_waiting_exclusive_lock_fails_and_releases_its_own(self):
+        env = self.database('queued', "CREATE TABLE history(body text); INSERT INTO history VALUES ('kept')")
+        runtime = self.root / 'queued'
+        (runtime/'data').mkdir(parents=True)
+        (runtime/'data/history.txt').write_text('synthetic file history')
+        (runtime/'hub.json').write_text(json.dumps({'database_url':'queued'}))
+        program = runtime/'personad'; program.write_bytes(b'synthetic installed program')
+        # Resume only once another session is queued for an exclusive lock. It waits for the pin, the dump waits
+        # behind it, and the pin waits for the dump. PostgreSQL sees no deadlock there.
+        resume = fake_exe.write(self.root / 'resume-queued', fake_exe.PYTHON + f"""import subprocess, time
+psql = [{str(Path(BIN)/'psql')!r}, '-XAt', '-c']
+subprocess.Popen([*psql, 'ALTER TABLE history ADD COLUMN later int'], start_new_session=True,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    if subprocess.check_output([*psql, "SELECT count(*) FROM pg_stat_activity WHERE datname='queued' AND wait_event_type='Lock'"]) == b'1\\n':
+        raise SystemExit(0)
+    time.sleep(.02)
+raise SystemExit(3)
+""")
+        request = {'operation':'backup', 'runtime':str(runtime), 'hub_database':'queued', 'result':str(runtime/'result.json'),
+                   'executables':{'personad':str(program)}, 'candidate':{'commit':'a'*40},
+                   'config':{'backup':{'quiesce':[sys.executable,'-c','pass'], 'resume':[str(resume)]}}}
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, str(ROOT/'server/internal/update/webdev.py')], env=env,
+                                input=json.dumps(request), capture_output=True, text=True, timeout=60)
+        elapsed = time.monotonic() - started
+        limit = webdev.DUMP_LOCK_TIMEOUT_MS / 1000
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads((runtime/'failure.json').read_text())['reason'], 'command')
+        self.assertGreaterEqual(elapsed, limit, result.stderr)
+        self.assertLess(elapsed, limit + 15)
+        store = runtime/'update/development-backups'
+        self.assertEqual([p.name for p in store.iterdir()], ['.lock'])
+        deadline = time.monotonic() + 5
+        while self.waiting('queued') != '0' and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual(self.sql("SELECT body, later IS NULL FROM history", 'queued'), 'kept|t')
 
     def test_named_assistant_database_takes_precedence_over_saved_url(self):
         self.sql('CREATE DATABASE manager_source', 'postgres')

@@ -28,7 +28,7 @@ func TestLivePanes(t *testing.T) {
 	n := &Node{hosts: herdrHosts(client), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords()}
 	ctx := context.Background()
 
-	list, err := n.listPanes(ctx)
+	list, err := n.browser().ListPanes(ctx, n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 {
 		t.Fatalf("list = %+v, %v", list, err)
 	}

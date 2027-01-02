@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 #if canImport(UIKit)
 import UIKit

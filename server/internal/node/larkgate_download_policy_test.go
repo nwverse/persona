@@ -59,19 +59,19 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 				"./artifacts/img.png",
 			} {
 				n, fh, _, work := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: false}, mode)
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, dl+" --output "+out,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, dl+" --output "+out,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
 				if mode == proto.ModeBypass { // Full access lets the download through without a card (#25228)
-					if res.decision != "allow" || len(fh.interactions()) != 0 {
-						t.Fatalf("mode=%s out=%s: decision=%q cards=%d, want allow without card", mode, out, res.decision, len(fh.interactions()))
+					if res.Decision() != "allow" || len(fh.interactions()) != 0 {
+						t.Fatalf("mode=%s out=%s: decision=%q cards=%d, want allow without card", mode, out, res.Decision(), len(fh.interactions()))
 					}
 					continue
 				}
-				if res.decision == "allow" || len(fh.interactions()) != 1 {
-					t.Fatalf("mode=%s out=%s: decision=%q cards=%d, want card when disabled", mode, out, res.decision, len(fh.interactions()))
+				if res.Decision() == "allow" || len(fh.interactions()) != 1 {
+					t.Fatalf("mode=%s out=%s: decision=%q cards=%d, want card when disabled", mode, out, res.Decision(), len(fh.interactions()))
 				}
 			}
 		}
@@ -99,13 +99,13 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 				"cd " + filepath.Join(home, ".persona", "lark-read", "om_1") + " && " + dl + " --output lark-im-resources/img_1.png",
 			} {
 				before := len(fh.interactions())
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, cmd,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == proto.ModeBypass && res.decision != "allow" {
-					t.Fatalf("mode=%s cmd=%q: decision=%q reason=%q, want allow", mode, cmd, res.decision, res.reason)
+				if mode == proto.ModeBypass && res.Decision() != "allow" {
+					t.Fatalf("mode=%s cmd=%q: decision=%q reason=%q, want allow", mode, cmd, res.Decision(), res.Reason())
 				}
 				if len(fh.interactions()) != before {
 					t.Fatalf("mode=%s cmd=%q raised unexpected card: %+v", mode, cmd, fh.interactions()[before:])
@@ -117,13 +117,13 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 	t.Run("hard redline 2 denies lark-cli config paths even when enabled", func(t *testing.T) {
 		n, fh, _, work := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeBypass)
 		for _, out := range []string{"~/.lark-cli/config.json", "~/.config/lark-cli/x"} {
-			res, err := n.larkCheckOutcome(context.Background(), testThread, work, dl+" --output "+out,
+			res, err := n.commandGate().Evaluate(context.Background(), testThread, work, dl+" --output "+out,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res.decision != "deny" || len(fh.interactions()) != 0 {
-				t.Fatalf("out=%s: decision=%q cards=%d, want hard DENY", out, res.decision, len(fh.interactions()))
+			if res.Decision() != "deny" || len(fh.interactions()) != 0 {
+				t.Fatalf("out=%s: decision=%q cards=%d, want hard DENY", out, res.Decision(), len(fh.interactions()))
 			}
 		}
 	})
@@ -228,16 +228,16 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				before := len(fh.interactions())
-				res, err := n.larkCheckOutcome(context.Background(), testThread, work, tc.cmd,
+				res, err := n.commandGate().Evaluate(context.Background(), testThread, work, tc.cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if res.decision == "allow" {
+				if res.Decision() == "allow" {
 					t.Fatalf("%s (%q) was allowed without card; want card or deny", tc.name, tc.cmd)
 				}
-				if len(fh.interactions()) == before && res.decision != "deny" {
-					t.Fatalf("%s (%q): decision=%q with no card", tc.name, tc.cmd, res.decision)
+				if len(fh.interactions()) == before && res.Decision() != "deny" {
+					t.Fatalf("%s (%q): decision=%q with no card", tc.name, tc.cmd, res.Decision())
 				}
 			})
 		}
@@ -253,19 +253,19 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		if err := os.MkdirAll(spaceDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		res, err := nSpace.larkCheckOutcome(context.Background(), testThread, spaceDir, cmd,
+		res, err := nSpace.commandGate().Evaluate(context.Background(), testThread, spaceDir, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision == "allow" || len(fhSpace.interactions()) != 1 {
-			t.Fatalf("space session: decision=%q cards=%d err=%v, want card", res.decision, len(fhSpace.interactions()), err)
+		if err != nil || res.Decision() == "allow" || len(fhSpace.interactions()) != 1 {
+			t.Fatalf("space session: decision=%q cards=%d err=%v, want card", res.Decision(), len(fhSpace.interactions()), err)
 		}
 
 		// 2. origin:inbox session -> DENY (Hard Redline 3)
 		nInbox, fhInbox, _, workInbox := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeDefault)
 		nInbox.processes.Session(testThread).TakenFor(originInbox)
-		res, err = nInbox.larkCheckOutcome(context.Background(), testThread, workInbox, cmd,
+		res, err = nInbox.commandGate().Evaluate(context.Background(), testThread, workInbox, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision != "deny" || len(fhInbox.interactions()) != 0 {
-			t.Fatalf("inbox session: decision=%q cards=%d err=%v, want DENY", res.decision, len(fhInbox.interactions()), err)
+		if err != nil || res.Decision() != "deny" || len(fhInbox.interactions()) != 0 {
+			t.Fatalf("inbox session: decision=%q cards=%d err=%v, want DENY", res.Decision(), len(fhInbox.interactions()), err)
 		}
 
 		// 3. Guest session -> card
@@ -273,19 +273,19 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		stGuest, _ := recordtest.Get(nGuest.state, testThread)
 		stGuest.Guest = []string{"kb_search"}
 		recordtest.Put(nGuest.state, testThread, stGuest)
-		res, err = nGuest.larkCheckOutcome(context.Background(), testThread, workGuest, cmd,
+		res, err = nGuest.commandGate().Evaluate(context.Background(), testThread, workGuest, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision == "allow" || len(fhGuest.interactions()) != 1 {
-			t.Fatalf("guest session: decision=%q cards=%d err=%v, want card", res.decision, len(fhGuest.interactions()), err)
+		if err != nil || res.Decision() == "allow" || len(fhGuest.interactions()) != 1 {
+			t.Fatalf("guest session: decision=%q cards=%d err=%v, want card", res.Decision(), len(fhGuest.interactions()), err)
 		}
 
 		// 4. Remote runtime session -> card
 		nRemote, fhRemote, _, workRemote := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeBypass)
-		nRemote.gates().MarkRemote(testThread)
-		res, err = nRemote.larkCheckOutcome(context.Background(), testThread, workRemote, cmd,
+		nRemote.commandLink().Proxy().MarkRemote(testThread)
+		res, err = nRemote.commandGate().Evaluate(context.Background(), testThread, workRemote, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision == "allow" || len(fhRemote.interactions()) != 1 {
-			t.Fatalf("remote runtime session: decision=%q cards=%d err=%v, want card", res.decision, len(fhRemote.interactions()), err)
+		if err != nil || res.Decision() == "allow" || len(fhRemote.interactions()) != 1 {
+			t.Fatalf("remote runtime session: decision=%q cards=%d err=%v, want card", res.Decision(), len(fhRemote.interactions()), err)
 		}
 	})
 
@@ -297,20 +297,20 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		nDeny.editPolicy(func(c *proto.AssistantLark) {
 			c.Rules = []proto.LarkRule{{Method: "CLI", Path: "/im/+messages-resources-download", Action: "deny"}}
 		})
-		res, err := nDeny.larkCheckOutcome(context.Background(), testThread, workDeny, cmd,
+		res, err := nDeny.commandGate().Evaluate(context.Background(), testThread, workDeny, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision != "deny" || len(fhDeny.interactions()) != 0 {
-			t.Fatalf("explicit deny rule: decision=%q cards=%d err=%v", res.decision, len(fhDeny.interactions()), err)
+		if err != nil || res.Decision() != "deny" || len(fhDeny.interactions()) != 0 {
+			t.Fatalf("explicit deny rule: decision=%q cards=%d err=%v", res.Decision(), len(fhDeny.interactions()), err)
 		}
 
 		nConfirm, fhConfirm, _, workConfirm := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeDefault)
 		nConfirm.editPolicy(func(c *proto.AssistantLark) {
 			c.Rules = []proto.LarkRule{{Method: "CLI", Path: "/im/+messages-resources-download", Action: "confirm"}}
 		})
-		res, err = nConfirm.larkCheckOutcome(context.Background(), testThread, workConfirm, cmd,
+		res, err = nConfirm.commandGate().Evaluate(context.Background(), testThread, workConfirm, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision == "allow" || len(fhConfirm.interactions()) != 1 {
-			t.Fatalf("explicit confirm rule: decision=%q cards=%d err=%v", res.decision, len(fhConfirm.interactions()), err)
+		if err != nil || res.Decision() == "allow" || len(fhConfirm.interactions()) != 1 {
+			t.Fatalf("explicit confirm rule: decision=%q cards=%d err=%v", res.Decision(), len(fhConfirm.interactions()), err)
 		}
 	})
 
@@ -327,10 +327,10 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		if !n.policyConfig().Policy.IsZero() {
 			t.Fatalf("invalidated cache did not zero Policy: %+v", n.policyConfig().Policy)
 		}
-		res, err := n.larkCheckOutcome(context.Background(), testThread, work, cmd,
+		res, err := n.commandGate().Evaluate(context.Background(), testThread, work, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
-		if err != nil || res.decision != "deny" || len(fh.interactions()) != 0 {
-			t.Fatalf("invalidated node: decision=%q cards=%d err=%v, want fail-closed deny", res.decision, len(fh.interactions()), err)
+		if err != nil || res.Decision() != "deny" || len(fh.interactions()) != 0 {
+			t.Fatalf("invalidated node: decision=%q cards=%d err=%v, want fail-closed deny", res.Decision(), len(fh.interactions()), err)
 		}
 	})
 }
@@ -361,16 +361,16 @@ func TestLarkDownloadCaseFoldedStartupPathsViaNode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := len(fh.interactions())
-			res, err := n.larkCheckOutcome(context.Background(), testThread, work, dl+" --output "+tc.out,
+			res, err := n.commandGate().Evaluate(context.Background(), testThread, work, dl+" --output "+tc.out,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res.decision == "allow" {
+			if res.Decision() == "allow" {
 				t.Fatalf("%s (%s) was auto-allowed; want confirm or deny", tc.name, tc.out)
 			}
-			if len(fh.interactions()) == before && res.decision != "deny" {
-				t.Fatalf("%s (%s): decision=%q with no card", tc.name, tc.out, res.decision)
+			if len(fh.interactions()) == before && res.Decision() != "deny" {
+				t.Fatalf("%s (%s): decision=%q with no card", tc.name, tc.out, res.Decision())
 			}
 		})
 	}

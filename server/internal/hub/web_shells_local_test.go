@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestLocalWebShellWithoutManager(t *testing.T) {
@@ -25,7 +27,7 @@ func TestLocalWebShellWithoutManager(t *testing.T) {
 	handler := h.webHandler(filepath.Join(h.cfg.dir, "web"))
 	get := func(path, selector string, worker bool) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
-		r.AddCookie(&http.Cookie{Name: webShellCookie, Value: selector})
+		r.AddCookie(&http.Cookie{Name: httpauth.WebShellCookie, Value: selector})
 		if worker {
 			r.Header.Set("Service-Worker", "script")
 		}
@@ -35,7 +37,7 @@ func TestLocalWebShellWithoutManager(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/reports/today"} {
 		w := get(path, "local%2F"+id, false)
-		if w.Code != http.StatusOK || w.Body.String() != "Local shell" || w.Header().Get(webShellHeader) != "local/"+id {
+		if w.Code != http.StatusOK || w.Body.String() != "Local shell" || w.Header().Get(httpauth.WebShellHeader) != "local/"+id {
 			t.Fatalf("%s: %d %q %v", path, w.Code, w.Body, w.Header())
 		}
 	}
@@ -52,7 +54,7 @@ func TestLocalWebShellWithoutManager(t *testing.T) {
 		t.Fatalf("escape hatch: %d %v", w.Code, w.Header())
 	}
 	for _, selector := range []string{"local/", "local/missing", "local/incomplete", "local/../web", "local/%2e%2e%2fweb", "local/UPPER", "local/a/b", "local/" + strings.Repeat("a", 65)} {
-		if w := get("/", selector, false); w.Code != http.StatusOK || w.Body.String() != "Builtin shell" || w.Header().Get(webShellHeader) != "" {
+		if w := get("/", selector, false); w.Code != http.StatusOK || w.Body.String() != "Builtin shell" || w.Header().Get(httpauth.WebShellHeader) != "" {
 			t.Errorf("%s: %d %q %v", selector, w.Code, w.Body, w.Header())
 		}
 	}
@@ -60,7 +62,7 @@ func TestLocalWebShellWithoutManager(t *testing.T) {
 		if err := os.Symlink("../web", filepath.Join(h.cfg.dir, "shells", "escape")); err != nil {
 			t.Skipf("cannot create symlinks: %v", err)
 		}
-		if w := get("/", "local/escape", false); w.Header().Get(webShellHeader) != "" {
+		if w := get("/", "local/escape", false); w.Header().Get(httpauth.WebShellHeader) != "" {
 			t.Fatal("selected a shell outside the shells directory")
 		}
 		write("outside.js", "outside the shell")

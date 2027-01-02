@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -28,28 +29,30 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// The ledger of what Persona wrote as the user (sent_as_user, docs/extensions/connectors.md "Sent as the user", #5278). The
-// connectors' write gate runs here, so this is where a write that went out is known with the conversation that asked
-// and the card the user answered. Registry.SetSent tells recordSent of every gated write whose action succeeded;
-// refusals, declines, failures and the user's own sends (Registry.Run) never get here. A send an extension's connector
-// made on its own, outside the gate, comes in through sent.record instead (extensionSentRecord), and a write the
-// node's Lark gate proxy forwarded through lark.sent (RecordNodeSent).
+// The sent-as-user ledger (sent_as_user, docs/extensions/connectors.md "Sent as the user", #5278): records gated writes
+// via Registry.SetSent, extension writes via sent.record, and node Lark gate proxy writes via lark.sent.
 
-// sentStore keeps and reads the ledger (db.RecordSentAsUser…).
+// sentStore keeps and reads the ledger (sentstore.Store).
 type sentStore interface {
-	RecordSentAsUser(ctx context.Context, s db.SentAsUser) (int64, error)
-	SentAsUsers(ctx context.Context, before int64, limit int, connector string) ([]db.SentAsUser, int64, error)
+	RecordSentAsUser(ctx context.Context, s connectorwire.SentAsUser) (int64, error)
+	SentAsUsers(ctx context.Context, before int64, limit int, connector string) ([]connectorwire.SentAsUser, int64, error)
 	PruneSentAsUser(ctx context.Context, before time.Time) (int64, error)
 }
-
 type nodeSentInteractionStore interface {
 	InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error)
 }
 
 var (
-	_ sentStore                = (*db.DB)(nil)
+	_ sentStore                = (*sentstore.Store)(nil)
 	_ nodeSentInteractionStore = (*db.DB)(nil)
 )
+
+func (h *Manager) sentLedgerStore() any {
+	if h == nil {
+		return nil
+	}
+	return h.sentStore.For(h.store)
+}
 
 const (
 	sentLedgerDays  = 90 // how long a row is kept unless manager.json sent_ledger_days says otherwise
@@ -105,7 +108,7 @@ func (h *Manager) recordSent(ctx context.Context, s connector.Sent) {
 		draftHash := connector.PayloadHash(s.Connector, s.Action, s.Args)
 		h.logf("visiblewrite: %s", formatVisibleWriteTelemetryLog("connector", s.Connector, s.Action, obsRes, draftHash, 0))
 	}
-	st, _ := h.store.(sentStore)
+	st, _ := h.sentLedgerStore().(sentStore)
 	if st == nil {
 		return
 	}
@@ -123,14 +126,14 @@ func (h *Manager) recordSent(ctx context.Context, s connector.Sent) {
 
 // sentRow is the ledger's row for s: what the connector's arguments say of where it went and what it said, who asked
 // and how the gate let it through.
-func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
+func sentRow(s connector.Sent, trace *sentTrace) connectorwire.SentAsUser {
 	row, _ := sentRowWithConnector(s, trace, nil)
 	return row
 }
 
-func sentRowWithConnector(s connector.Sent, trace *sentTrace, c connector.Connector) (db.SentAsUser, visiblewrite.Result) {
+func sentRowWithConnector(s connector.Sent, trace *sentTrace, c connector.Connector) (connectorwire.SentAsUser, visiblewrite.Result) {
 	target, brief := sentTarget(s.Action, s.Args)
-	row := db.SentAsUser{At: s.At, Connector: s.Connector, Action: s.Action, Target: mustJSON(target), Text: cleanText(s.Text),
+	row := connectorwire.SentAsUser{At: s.At, Connector: s.Connector, Action: s.Action, Target: mustJSON(target), Text: cleanText(s.Text),
 		MessageRef: proto.CleanMessageRef(s.MessageRef)}
 	row.Summary = sentSummary(s, brief)
 	origin := map[string]any{}
@@ -451,7 +454,7 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 	}
 	var st sentStore
 	if ps.h != nil {
-		st, _ = ps.h.store.(sentStore)
+		st, _ = ps.h.sentLedgerStore().(sentStore)
 	}
 	if st == nil {
 		return nil, &rpc.Error{Code: "no_database", Message: "sent.record: no database, there is no ledger"}
@@ -473,7 +476,7 @@ func (ps *extensions) extensionSentRecord(ctx context.Context, id string, raw js
 		summary = strings.TrimSuffix(strings.TrimSpace(p.Contribution+": "+brief), ":")
 	}
 	summary, _, _ = strings.Cut(summary, "\n") // the given line or the made one: a value in the target may have several
-	row := db.SentAsUser{At: time.Now(), Connector: p.Contribution, Action: sentRecordAction, Target: mustJSON(target),
+	row := connectorwire.SentAsUser{At: time.Now(), Connector: p.Contribution, Action: sentRecordAction, Target: mustJSON(target),
 		Text: cutRunes(cleanText(*p.Text), connector.SentTextMost), Summary: cutRunes(strings.TrimSpace(summary), sentSummaryMost),
 		Origin: mustJSON(origin), LetThrough: mustJSON(through), MessageRef: proto.CleanMessageRef(p.MessageRef),
 		OriginKind: connectorwire.SentOriginAPI, Authored: authored, ToneCard: p.ToneCard,
@@ -606,7 +609,7 @@ func (h *Manager) RecordNodeSent(ctx context.Context, machineID string, raw json
 		through["user_rule"] = true
 	}
 	nodeEventID := outboundvoice.EnsureEventIDInMap(through, "")
-	st, _ := h.store.(sentStore)
+	st, _ := h.sentLedgerStore().(sentStore)
 	if st == nil {
 		return nil, &rpc.Error{Code: "no_database", Message: "lark.sent: no database, there is no ledger"}
 	}
@@ -622,7 +625,7 @@ func (h *Manager) RecordNodeSent(ctx context.Context, machineID string, raw json
 		origin["session_id"] = v
 	}
 	action := method + " " + path
-	row := db.SentAsUser{At: time.Now(), Connector: connector.Lark, Action: action, Target: mustJSON(target),
+	row := connectorwire.SentAsUser{At: time.Now(), Connector: connector.Lark, Action: action, Target: mustJSON(target),
 		Text: cutRunes(cleanText(p.Text), connector.SentTextMost), Summary: cutRunes(action, sentSummaryMost),
 		Origin: mustJSON(origin), LetThrough: mustJSON(through),
 		OriginKind: connectorwire.SentOriginAPI, NodeID: wireids.MachineID(machineID),
@@ -866,7 +869,7 @@ func newSentEventID() string { return outboundvoice.NewOutboundEventID() }
 // pruneSentLedger deletes the rows older than the days the ledger is kept (sent_ledger_days). The cut is counted in
 // UTC: in local time, N calendar days back across a DST change is N×24 h ± 1 h.
 func (h *Manager) pruneSentLedger(ctx context.Context) {
-	st, _ := h.store.(sentStore)
+	st, _ := h.sentLedgerStore().(sentStore)
 	days := h.cfg.SentLedgerDays
 	if st == nil || days < 0 {
 		return
@@ -885,7 +888,7 @@ func (h *Manager) pruneSentLedger(ctx context.Context) {
 
 // sentLedgerLoop prunes the ledger at the start and every few hours after.
 func (h *Manager) sentLedgerLoop(ctx context.Context) {
-	if _, ok := h.store.(sentStore); !ok || h.cfg.SentLedgerDays < 0 {
+	if _, ok := h.sentLedgerStore().(sentStore); !ok || h.cfg.SentLedgerDays < 0 {
 		return
 	}
 	h.pruneSentLedger(ctx)
@@ -911,20 +914,20 @@ func (h *Manager) sentRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusForbidden, errors.New("only a device with full rights reads what was sent as the user"))
 			return
 		}
-		st, _ := h.store.(sentStore)
+		st, _ := h.sentLedgerStore().(sentStore)
 		if st == nil {
 			writeErrCode(w, http.StatusServiceUnavailable, "no_database", errors.New("no database: there is no ledger"))
 			return
 		}
 		q := r.URL.Query()
-		limit := db.SentAsUserDefault
+		limit := sentstore.SentAsUserDefault
 		if v := q.Get("limit"); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 1 {
 				writeErr(w, http.StatusBadRequest, fmt.Errorf("limit %q: a number from 1", v))
 				return
 			}
-			limit = min(n, db.SentAsUserMost)
+			limit = min(n, sentstore.SentAsUserMost)
 		}
 		var before int64
 		if v := q.Get("before"); v != "" {
@@ -941,7 +944,7 @@ func (h *Manager) sentRoutes(api *http.ServeMux) {
 			return
 		}
 		if rows == nil {
-			rows = []db.SentAsUser{}
+			rows = []connectorwire.SentAsUser{}
 		}
 		var nextOut any // null on the last page
 		if next > 0 {

@@ -4,13 +4,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -43,7 +44,7 @@ import (
 // ---- following a task's agents ----
 
 // taskAgents are the sessions of t's active agents, as the clients see them (with state).
-func (s *Service) taskAgents(ctx context.Context, t Todo) []proto.Session {
+func (s *Service) taskAgents(ctx context.Context, t todobook.Todo) []proto.Session {
 	return s.taskAgentsIn(ctx, t, machineSessions{})
 }
 
@@ -62,7 +63,7 @@ func (s *Service) resolveTaskSession(ctx context.Context, machine, id string) (p
 	return taskapp.ResolveTaskSession(ctx, machine, id, s.session, s.sessions)
 }
 
-func (s *Service) taskAgentsIn(ctx context.Context, t Todo, lists machineSessions) []proto.Session {
+func (s *Service) taskAgentsIn(ctx context.Context, t todobook.Todo, lists machineSessions) []proto.Session {
 	var active [][2]string
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil {
@@ -105,7 +106,7 @@ func (s *Service) sessionsReachedState(ctx context.Context, machine string) (lis
 	return taskapp.SessionsReachedState(ctx, attempts, backoff, func(c context.Context) ([]proto.Session, error) { return s.sessions(c, machine) }, func(err error) bool { return errors.Is(err, ErrNoDevice) })
 }
 
-func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto.Session, reached bool) {
+func (s *Service) taskAgentsReached(ctx context.Context, t todobook.Todo) (agents []proto.Session, reached bool) {
 	_, _, maxWait := s.reachBounds()
 	var active [][2]string
 	for _, a := range t.Agents {
@@ -119,14 +120,14 @@ func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto
 	return s.withPersonWait(agents), reached
 }
 
-func (s *Service) taskNeedsRecheck(ctx context.Context, t Todo) (waits, known bool) {
+func (s *Service) taskNeedsRecheck(ctx context.Context, t todobook.Todo) (waits, known bool) {
 	agents, reached := s.taskAgentsReached(ctx, t)
 	return reached && taskapp.AnySessionWaiting(agents), reached
 }
 
 // taskWaits: one of t's agents still waits for the user. A machine the recheck cannot reach is not an answer: it
 // is taken as still waiting, so a needs notice is never dropped on a transient RPC failure.
-func (s *Service) taskWaits(ctx context.Context, t Todo) bool {
+func (s *Service) taskWaits(ctx context.Context, t todobook.Todo) bool {
 	waits, known := s.taskNeedsRecheck(ctx, t)
 	return waits || !known
 }
@@ -144,7 +145,7 @@ type closedTurnLog struct {
 	format                 string
 }
 
-func (ts *tasksState) firstClosedTurnLog(t *Todo, machine, session string, format string) bool {
+func (ts *tasksState) firstClosedTurnLog(t *todobook.Todo, machine, session string, format string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	return taskapp.TrackClosedTurnLog(&ts.closedTurnLogs, closedTurnLog{todo: t.ID, machine: machine, session: session, doneAt: t.DoneAt.UTC(), format: format}, maxClosedTurnLogs)
@@ -212,7 +213,7 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row turns.St
 // taskWorks begins the stretch on open task t, clearing prior judgment and wait state for new work. A nonzero
 // recoveredEndAt preserves the automatic review after that turn. s.tasks.completionMu is held (taskWorking,
 // or taskStartMissed for a start nobody heard).
-func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, recoveredEndAt time.Time, reserved ...time.Time) {
+func (s *Service) taskWorks(ctx context.Context, t todobook.Todo, nativeLoop, keepReportedWait bool, recoveredEndAt time.Time, reserved ...time.Time) {
 	keepAuto := !recoveredEndAt.IsZero()
 	if !keepAuto {
 		mid, sid := codereview.TurnStartSourceFrom(ctx)
@@ -282,7 +283,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 // whose signals go to it: one whose ledger names the main conversation or no one (digestTo). A task another
 // conversation supervises sends that conversation its review signals, so the background supervisor's send leaves it
 // closed. Any other conversation's send is its own business with the agent.
-func (s *Service) sendReopens(ctx context.Context, self string, t Todo) bool {
+func (s *Service) sendReopens(ctx context.Context, self string, t todobook.Todo) bool {
 	if self == "" {
 		return false
 	}
@@ -315,7 +316,7 @@ type closedTurnLogKey struct {
 	ended   bool
 }
 
-func (s *Service) shouldLogClosedTurn(t Todo, mid, sid string, ended bool) bool {
+func (s *Service) shouldLogClosedTurn(t todobook.Todo, mid, sid string, ended bool) bool {
 	var doneAt int64
 	if t.DoneAt != nil {
 		doneAt = t.DoneAt.UnixNano()
@@ -340,7 +341,7 @@ func (s *Service) shouldLogClosedTurn(t Todo, mid, sid string, ended bool) bool 
 // answer. The owner can still reopen one by hand,
 // and todo_reopen does too. That covers an acceptance by the judge's own spot check (supervise_sample.go), which is a
 // review too.
-func (s *Service) closedTurnReopens(t Todo, mid, sid string) closedTurn {
+func (s *Service) closedTurnReopens(t todobook.Todo, mid, sid string) closedTurn {
 	if t.DoneBy != db.DoneByReview {
 		return closedTurnOpens
 	}
@@ -665,7 +666,7 @@ func (s *Service) settleTurn(ctx context.Context, machine, sid, unheard string) 
 	return s.settleTurnReporting(ctx, machine, sid, unheard, nil)
 }
 
-func taskReportedDoneProgress(t Todo) bool {
+func taskReportedDoneProgress(t todobook.Todo) bool {
 	return t.Supervision != nil && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == supervisequeue.UpReportDone
 }
 
@@ -697,7 +698,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				s.logf(droppedClosedEnd, closed.ID, machine, short(sid))
 			}
 		} else if unheard == "" {
-			if open, found := s.todos.activeTodo([2]string{machine, sid}); found && open.Origin == "" && taskReportedDoneProgress(open) {
+			if open, found := s.book().ActiveTodo([2]string{machine, sid}); found && open.Origin == "" && taskReportedDoneProgress(open) {
 				s.logf("task %s: settle skipped for %s/%s: origin empty", open.ID, machine, short(sid))
 			}
 		}
@@ -706,7 +707,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if unheard != "" && t.ID != unheard {
 		return settleRefused // the session is another task's agent now: its turns are not this todo's
 	}
-	if current, ok := s.todoNow(t.ID); ok && (current.Cancelled() || current.AgentAborted(machine, sid)) {
+	if current, ok := s.book().Now(t.ID); ok && (current.Cancelled() || current.AgentAborted(machine, sid)) {
 		s.logf("task %s: cancelled or agent %s/%s aborted: skipping turn end", t.ID, machine, sid)
 		return settleRefused
 	}
@@ -1099,8 +1100,8 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	// A paged reply may have lost its tail (the file lines and the closeout are there): read the whole item.
 	text = s.taskAnswer(cctx, last.MachineID, last.SessionID, items, text)
-	current, ok := s.todoNow(t.ID)
-	if !ok || current.Cancelled() || current.AgentAborted(machine, sid) || missedStart && named && t.Supervision != nil && current.Supervision != nil && !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At }) {
+	current, ok := s.book().Now(t.ID)
+	if !ok || current.Cancelled() || current.AgentAborted(machine, sid) || missedStart && named && t.Supervision != nil && current.Supervision != nil && !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r todobook.TaskReview) time.Time { return r.At }) {
 		s.logf("task %s: cancelled, reviewed, or agent %s/%s aborted: not issuing done receipt", t.ID, machine, sid)
 		return settleRefused
 	}
@@ -1138,7 +1139,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		MachineID: last.MachineID, SessionID: last.SessionID, Reroute: s.rerouteOfTask(cctx, t.ID, t.PlanID)}
 	// Persona follows up on a supervised stop through supervisequeue.SigReview or supervisequeue.SigIdle after judgment; the receipt need not wait.
 	// needs_user waits on the user instead. Read the latest todo in case it changed while reading the reply.
-	if current, ok := s.todoNow(t.ID); ok {
+	if current, ok := s.book().Now(t.ID); ok {
 		if current.DoneAt == nil && current.Supervision != nil && current.Supervision.StateOf(current) != todobook.ReviewNeedsUser {
 			body.Review = &receiptReview{State: taskapp.ReceiptReviewState(current.Supervision.StateOf(current) == todobook.ReviewPending), Criteria: len(current.Supervision.DoneWhen)}
 		}
@@ -1183,7 +1184,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	if s.closedWhileRead(t.ID) {
 		sup := false
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			sup = cur.Supervision != nil
 		}
 		s.tasks.turns.RecordJudgment(cctx, t.ID, sup, turns.TaskDoneCheck{}, nil, "done") // nothing to judge: the sweep does not ask again
@@ -1191,7 +1192,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	if handledDecision {
 		sup := false
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			sup = cur.Supervision != nil
 		}
 		s.tasks.turns.RecordJudgment(cctx, t.ID, sup, turns.TaskDoneCheck{}, nil, "agent_decision_handled")
@@ -1205,7 +1206,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		return settleTaken
 	}
 	skipZero := !read || todobook.StoppedOnPerson(last)
-	if cur, ok := s.todoNow(t.ID); ok && (cur.Phase == assistantwire.TaskPhaseWaiting || (cur.Supervision != nil && cur.Supervision.StateOf(cur) == todobook.ReviewNeedsUser)) {
+	if cur, ok := s.book().Now(t.ID); ok && (cur.Phase == assistantwire.TaskPhaseWaiting || (cur.Supervision != nil && cur.Supervision.StateOf(cur) == todobook.ReviewNeedsUser)) {
 		skipZero = true
 	}
 	s.observeTaskSoftFail(cctx, t, last, items, false, skipZero)
@@ -1222,7 +1223,7 @@ func (s *Service) softFailTracker() *softfail.Tracker {
 	return taskapp.EnsureSoftFailTracker(&s.tasks.softFail)
 }
 
-func (s *Service) observeTaskSoftFail(ctx context.Context, t Todo, sess proto.Session, items []proto.Item, isErr, skipZero bool) softfail.Result {
+func (s *Service) observeTaskSoftFail(ctx context.Context, t todobook.Todo, sess proto.Session, items []proto.Item, isErr, skipZero bool) softfail.Result {
 	sess.MachineID = s.canonical(sess.MachineID)
 	ro, roErr := s.isReadonlyTaskSession(ctx, sess.MachineID, sess.SessionID)
 	if roErr != nil {
@@ -1251,7 +1252,7 @@ func (s *Service) softFailSuppressesRetry(ctx context.Context, machine string, c
 // receipt written for that end says how the turn ended, and that is all: no notice, stage, report, judgment or
 // supervision signal for a task that is over (#7539).
 func (s *Service) closedWhileRead(id string) bool {
-	if t, ok := s.todoNow(id); ok && t.DoneAt == nil {
+	if t, ok := s.book().Now(id); ok && t.DoneAt == nil {
 		return false
 	}
 	s.logf("task %s: closed while its agent's turn end was read: receipt only", id)
@@ -1260,7 +1261,7 @@ func (s *Service) closedWhileRead(id string) bool {
 
 // taskHasNoOpenRound reports whether task id is already closed or resting in a reviewed state with no open round.
 func (s *Service) taskHasNoOpenRound(id string) bool {
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	hasSup := cur.Supervision != nil
 	return roundbind.TaskHasNoOpenRound(ok, cur.DoneAt != nil, hasSup, hasSup && cur.Supervision.ResumedAt != nil, cur.Supervision.StateOf(cur))
 }
@@ -1277,7 +1278,7 @@ func (s *Service) unheardPeersSettled(ctx context.Context, agents []proto.Sessio
 }
 
 // emitNativeInterruptedTurn records and reports a native turn abort (Claude Esc / Codex turn_aborted) without judging.
-func (s *Service) emitNativeInterruptedTurn(ctx context.Context, t Todo, last proto.Session, machineName string, items []proto.Item, read bool) {
+func (s *Service) emitNativeInterruptedTurn(ctx context.Context, t todobook.Todo, last proto.Session, machineName string, items []proto.Item, read bool) {
 	s.logf("task %s: interrupted: native turn abort on %s/%s", t.ID, last.MachineID, short(last.SessionID))
 	where, summary := [2]string{last.MachineID, last.SessionID}, i18n.T(s.lang(ctx), "assistant-tasks.user_stopped")
 	body := receiptBody{Title: t.Title, State: "interrupted", Summary: summary, Machine: machineName, Cause: causeUserStopped}
@@ -1321,10 +1322,10 @@ func (s *Service) taskTurnEndedAfter(ctx context.Context, machine, sid string, a
 // has no send on record for closedTurnReopens, and its first turn may have started before it was linked, while the
 // task was still closed). A start that definitely failed (refused, or it never went out: rpc.ErrNotSent) asked for
 // nothing, and the task stays as it was (#7539).
-func (s *Service) successorOpens(ctx context.Context, t Todo, started proto.Session) {
+func (s *Service) successorOpens(ctx context.Context, t todobook.Todo, started proto.Session) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
-	if cur, ok := s.todoNow(t.ID); !ok || cur.DoneAt == nil || !sameInstant(*cur.DoneAt, *t.DoneAt) {
+	if cur, ok := s.book().Now(t.ID); !ok || cur.DoneAt == nil || !sameInstant(*cur.DoneAt, *t.DoneAt) {
 		return // opened already (its new agent's first turn), or moved since
 	}
 	if err := s.reopenTodo(ctx, t.ID); err != nil {
@@ -1351,7 +1352,7 @@ func (s *Service) routeToTask(ctx context.Context, conversation, todoID, text st
 	var err error
 	var feedItem assistantwire.FeedItem
 	rerouted := false
-	if t, ok := s.todoNow(todoID); ok && t.Origin == conversation && t.StartError == "" {
+	if t, ok := s.book().Now(todoID); ok && t.Origin == conversation && t.StartError == "" {
 		a, _ := s.accept.Ask(todoID)
 		if pending := a.PendingFeedback(); pending != nil {
 			rerouted = true
@@ -1404,7 +1405,7 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 		return assistantwire.FeedItem{}, i18n.Err("http-status.unavailable")
 	}
 	defer turn.End()
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok || t.Origin != conversation || t.Supervision == nil {
 		return assistantwire.FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
 	}
@@ -1449,7 +1450,7 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 		}
 		return item, err
 	}
-	item, sendErr := s.routeToTaskChecked(ctx, conversation, id, text, func(cur Todo) bool {
+	item, sendErr := s.routeToTaskChecked(ctx, conversation, id, text, func(cur todobook.Todo) bool {
 		return cur.DoneAt == nil && cur.Origin == conversation && cur.Supervision != nil && cur.Supervision.StateOf(cur) == todobook.ReviewUserCheck && !a.Stale(taskFacts(cur))
 	})
 	if sendErr != nil && !sendUnknown(sendErr) && writeDelivered(sendErr) == "none" {
@@ -1466,7 +1467,7 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 
 // routeToTaskChecked lets automatic decisions recheck their task after slow session/device lookups.
 // Direct user messages retain routeToTask's ability to reuse a completed task's agent.
-func (s *Service) routeToTaskChecked(ctx context.Context, conversation, todoID, text string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
+func (s *Service) routeToTaskChecked(ctx context.Context, conversation, todoID, text string, guard func(todobook.Todo) bool) (assistantwire.FeedItem, error) {
 	return s.routeToTaskAs(ctx, conversation, todoID, text, "", "", guard)
 }
 
@@ -1487,7 +1488,7 @@ func noAgentCanTake(err error) bool {
 // relayToTask is routeToTaskChecked for what the hub words on the owner's behalf (routedRelay).
 // answer is the concise option or reply being relayed, kept on the routed item so clients can draw a compact line
 // without parsing the third-person prompt text.
-func (s *Service) relayToTask(ctx context.Context, conversation, todoID, text, answer string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
+func (s *Service) relayToTask(ctx context.Context, conversation, todoID, text, answer string, guard func(todobook.Todo) bool) (assistantwire.FeedItem, error) {
 	return s.routeToTaskAs(ctx, conversation, todoID, text, routedRelay, answer, guard)
 }
 
@@ -1497,7 +1498,7 @@ func filterTaskRouteAgents(agents []proto.Session, restricted bool) (live []prot
 
 // routeToTaskAs is routeToTaskChecked; relay marks the routed item it leaves ("": the owner's own words), and answer
 // carries the concise label to display when relay is set.
-func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text, relay, answer string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
+func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text, relay, answer string, guard func(todobook.Todo) bool) (assistantwire.FeedItem, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return assistantwire.FeedItem{}, err
 	}
@@ -1533,7 +1534,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 	}
 	if len(live) == 0 { // every agent has stopped (read-only, #4754): the user's message starts a new one (tasks_successor.go)
 		if guard != nil {
-			cur, ok := s.todoNow(todoID)
+			cur, ok := s.book().Now(todoID)
 			if !ok || !guard(cur) {
 				return assistantwire.FeedItem{}, db.ErrTodoCompleted
 			}
@@ -1589,7 +1590,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		}
 		started, err := s.startTaskSuccessor(ctx, t, last, text)
 		_, uncertain := errors.AsType[*uncertainTaskStart](err)
-		if hubClosedTask(&t) && (err == nil || uncertain) { // a start that never went out asked for nothing
+		if todobook.HubClosedTask(&t) && (err == nil || uncertain) { // a start that never went out asked for nothing
 			s.successorOpens(ctx, t, started) // before a message that waited for the start goes to its agent
 		}
 		s.tasks.starts.Finish(st, started, uncertain)
@@ -1611,7 +1612,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 // on when the app stops waiting, as the start does, so the text is not lost; it is bounded by taskStartWait.
 // relay/answer identify an owner's decision relayed by the hub: such an answer never starts another Agent, but it
 // does wait for a handoff that is already bringing the replacement up.
-func (s *Service) routeAfterStart(ctx context.Context, conversation, todoID, text, relay, answer string, guard func(Todo) bool, st taskapp.StartClaim) (assistantwire.FeedItem, error) {
+func (s *Service) routeAfterStart(ctx context.Context, conversation, todoID, text, relay, answer string, guard func(todobook.Todo) bool, st taskapp.StartClaim) (assistantwire.FeedItem, error) {
 	c, err := st.Wait(taskStartWait(), relay != "")
 	if err != nil {
 		return assistantwire.FeedItem{}, err
@@ -1626,8 +1627,8 @@ func (s *Service) routeAfterStart(ctx context.Context, conversation, todoID, tex
 	return s.sendToTaskAgent(context.WithoutCancel(ctx), conversation, todoID, c, text, relay, answer, guard)
 }
 
-func (s *Service) newlyLinkedAgent(t Todo, todoID string) (proto.Session, bool) {
-	cur, ok := s.todoNow(todoID)
+func (s *Service) newlyLinkedAgent(t todobook.Todo, todoID string) (proto.Session, bool) {
+	cur, ok := s.book().Now(todoID)
 	if !ok {
 		return proto.Session{}, false
 	}
@@ -1673,14 +1674,14 @@ func ownerAnswerContext(ctx context.Context) (*ownerDecisionAnswer, bool) {
 }
 
 // sendToTaskAgent sends text to c, an agent of task todoID, and keeps it in conversation's feed (routeToTaskAs).
-func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID string, c proto.Session, text, relay, answer string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
+func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID string, c proto.Session, text, relay, answer string, guard func(todobook.Todo) bool) (assistantwire.FeedItem, error) {
 	_, machineKnown := s.device(ctx, c.MachineID)
 	if !machineKnown && (!agentdelivery.IsAGYDecisionAddress(c.SessionID) || !agentdelivery.HasDecisionProbe(ctx)) {
 		return assistantwire.FeedItem{}, agentUnavailable("assistant-tasks.route_offline")
 	}
 	target := c
 	if guard != nil {
-		cur, ok := s.todoNow(todoID)
+		cur, ok := s.book().Now(todoID)
 		if !ok {
 			return assistantwire.FeedItem{}, db.ErrTodoNotFound
 		}
@@ -1729,7 +1730,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	if (ownerAns || devicewire.IsOwnerAnswer(ctx)) && s.autonomyEngine().DetectExternalDataTurn(text, nil, false) == "" {
 		s.autonomyEngine().PrepareOwnerSend(s.canonical(c.MachineID), c.SessionID, clientMsgID, text, params, time.Now())
 	} else {
-		todo, _ := s.todoNow(todoID)
+		todo, _ := s.book().Now(todoID)
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().PropagateTaskTaint(ctx, "", conversation, todo.InboxItem, "", text, time.Now()))
 	}
 	if err := agentdelivery.CheckDecisionRecipient(sctx, s.decisionRecipientSessions); err != nil {

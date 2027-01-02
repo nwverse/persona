@@ -99,6 +99,12 @@ nonisolated struct TokenCalendarLayout: Equatable, Sendable {
         return min(max(n, Theme.Heat.minWeeks), Theme.Heat.maxWeeks)
     }
 
+    /// Total width occupied by `weeks` square columns and their inner gaps, clamped to `>= 0`.
+    static func gridWidth(weeks: Int) -> CGFloat {
+        guard weeks > 0 else { return 0 }
+        return max(CGFloat(weeks) * (Theme.Heat.cell + Theme.Heat.gap) - Theme.Heat.gap, 0)
+    }
+
     init() {}
 
     init(days: [UsageDay], weeks: Int, locale: Locale = .autoupdatingCurrent) {
@@ -302,7 +308,7 @@ struct UsageCalendar: View {
             VStack(alignment: .trailing, spacing: Theme.Space.xxs) {
                 months
                 Color.clear
-                    .frame(maxWidth: .infinity)
+                    .frame(minWidth: .zero, maxWidth: .infinity)
                     .frame(height: gridHeight)
                     .onGeometryChange(for: Int.self) { proxy in
                         TokenCalendarLayout.weeks(width: proxy.size.width)
@@ -315,7 +321,9 @@ struct UsageCalendar: View {
                             picked = cell.flatMap(layout.date(at:))
                         }
                     }
+                    .clipped()
             }
+            .frame(minWidth: .zero, maxWidth: .infinity)
         }
         .onChange(of: LayoutKey(days: days, weeks: weeks), initial: true) { _, key in
             layout = TokenCalendarLayout(days: key.days, weeks: key.weeks)
@@ -341,21 +349,32 @@ struct UsageCalendar: View {
     }
 
     /// The months over the weeks they start in.
+    /// Placed in a zero-min-width trailing overlay (matching `HeatGrid`) and clipped so a previously measured
+    /// wide week count (e.g. 53 weeks on full-width Duo landscape) never props open the parent `VStack` and
+    /// deadlocks `onGeometryChange` when the container narrows (e.g. opening the split sidebar).
     private var months: some View {
         let step = Theme.Heat.cell + Theme.Heat.gap
-        let width = CGFloat(layout.levels.count) * step - Theme.Heat.gap
-        return ZStack(alignment: .topLeading) {
-            ForEach(layout.months, id: \.column) { m in
-                Text(m.name)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .offset(x: CGFloat(m.column) * step)
+        let width = TokenCalendarLayout.gridWidth(weeks: layout.levels.count)
+        return Text(" ")
+            .font(Theme.Font.label)
+            .lineLimit(1)
+            .hidden()
+            .frame(minWidth: .zero, maxWidth: .infinity, alignment: .trailing)
+            .overlay(alignment: .trailing) {
+                ZStack(alignment: .topLeading) {
+                    ForEach(layout.months, id: \.column) { m in
+                        Text(m.name)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .offset(x: CGFloat(m.column) * step)
+                    }
+                }
+                .font(Theme.Font.label)
+                .foregroundStyle(.secondary)
+                .frame(width: width, alignment: .topLeading)
             }
-        }
-        .font(Theme.Font.label)
-        .foregroundStyle(.secondary)
-        .frame(width: max(width, 0), alignment: .topLeading)
-        .accessibilityHidden(true)
+            .clipped()
+            .accessibilityHidden(true)
     }
 
     private var accessibilityValue: String {

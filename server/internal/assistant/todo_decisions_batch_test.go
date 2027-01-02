@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func batchDecisionsRequest(s *Service, role, body string) *httptest.ResponseRecorder {
@@ -25,7 +27,7 @@ func batchDecisionsRequest(s *Service, role, body string) *httptest.ResponseReco
 }
 
 // newBatchDecisionEnv creates a service with n supervised tasks, each linked to its own active agent.
-func newBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
+func newBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []todobook.Todo) {
 	t.Helper()
 	st := todoTestDB(t)
 	s, f := newQuietServiceOn(t, st)
@@ -53,24 +55,20 @@ func newBatchDecisionEnv(t *testing.T, n int) (*Service, *fakeHub, []Todo) {
 		t.Fatal(err)
 	}
 	waitFor(t, "all task agent links", func() bool {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
 		linked := 0
-		for _, td := range s.todos.todos {
+		for _, td := range todoRowsForTest(s) {
 			if len(td.Agents) == 1 {
 				linked++
 			}
 		}
 		return linked == n
 	})
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
+	var todos []todobook.Todo
+	for _, td := range todoRowsForTest(s) {
 		if len(td.Agents) == 1 {
 			todos = append(todos, *td)
 		}
 	}
-	s.todos.mu.RUnlock()
 	if len(todos) != n {
 		t.Fatalf("got %d linked todos, want %d", len(todos), n)
 	}

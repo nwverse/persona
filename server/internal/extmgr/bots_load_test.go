@@ -100,7 +100,7 @@ func newBotLoadWorld(t *testing.T, outage bool, saved bool) *botLoadWorld {
 		set := FeishuBotSettings{Enabled: true, AppID: "cli_test", SecretEnc: secret, Domain: api.srv.URL,
 			Owner:      &BotOwner{OpenID: "ou_owner", ChatID: "oc_owner", Name: "Owner", At: w.now.Add(-time.Hour)},
 			Pairing:    &botPairing{Code: "123456", Expires: w.now.Add(time.Minute)},
-			Features:   BotFeatures{Agents: true, ReadGroup: true, Reports: true},
+			Features:   assistantwire.FeishuFeatures{Agents: true, ReadGroup: true, Reports: true},
 			TopicChats: []BotChat{{ChatID: "oc_topic", Home: true, RequireOwnerMention: true, At: w.now}},
 			NudgeAfter: &nudge, SourceReportDelayMinutes: &delay, LarkCLIProfile: "saved-profile"}
 		if err := st.botStore.PutSetting(context.Background(), botSettingsKey, set); err != nil {

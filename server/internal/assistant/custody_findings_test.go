@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,13 +24,11 @@ func TestTodoListSelfFindsPlannedAndTiedTasks(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos["todo_planned"] = &Todo{ID: "todo_planned", Title: "Planned by the space conversation",
-		Origin: "space-conv", Supervision: &Supervision{Supervisor: "space-conv"}}
-	s.todos.todos["todo_tied"] = &Todo{ID: "todo_tied", Title: "Tied to the space conversation", ConversationID: "space-conv"}
-	s.todos.todos["todo_other"] = &Todo{ID: "todo_other", Title: "Planned by another conversation",
-		Origin: "other-conv", Supervision: &Supervision{Supervisor: "other-conv"}}
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: "todo_planned", Title: "Planned by the space conversation",
+		Origin: "space-conv", Supervision: &todobook.Supervision{Supervisor: "space-conv"}})
+	putTodo(s, todobook.Todo{ID: "todo_tied", Title: "Tied to the space conversation", ConversationID: "space-conv"})
+	putTodo(s, todobook.Todo{ID: "todo_other", Title: "Planned by another conversation",
+		Origin: "other-conv", Supervision: &todobook.Supervision{Supervisor: "other-conv"}})
 	args, err := json.Marshal(map[string]string{"conversation_id": "self"})
 	if err != nil {
 		t.Fatal(err)

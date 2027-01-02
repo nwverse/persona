@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,6 +81,7 @@ type AudioRangeState struct {
 	gaps        [][2]int64
 	confirmedTo int64
 	final       bool
+	until       time.Time
 }
 
 // Spans returns the held sample ranges as a union.
@@ -101,12 +103,17 @@ type audioRangeStateWire struct {
 	Gaps        [][2]int64 `json:"gaps"`
 	ConfirmedTo int64      `json:"confirmed_to"`
 	Final       bool       `json:"final"`
+	AudioUntil  string     `json:"audio_until,omitempty"`
 }
 
 // MarshalJSON emits the stable snake_case wire document.
 func (s AudioRangeState) MarshalJSON() ([]byte, error) {
+	audioUntil := ""
+	if !s.until.IsZero() {
+		audioUntil = s.until.UTC().Format(time.RFC3339Nano)
+	}
 	return json.Marshal(audioRangeStateWire{
-		Spans: s.spans, Gaps: s.gaps, ConfirmedTo: s.confirmedTo, Final: s.final,
+		Spans: s.spans, Gaps: s.gaps, ConfirmedTo: s.confirmedTo, Final: s.final, AudioUntil: audioUntil,
 	})
 }
 
@@ -444,7 +451,7 @@ func (s *Store) audioWriteAuthorityAtLocked(id string, now time.Time) error {
 	if _, gone := s.tombstones()[id]; gone {
 		return recordingwire.ErrRecordingDeleted
 	}
-	raw, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	raw, err := s.readFileOpened(s.path(KindRecording, id, "meta.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrNotFound
@@ -741,47 +748,64 @@ func syncAudioRangeDirForOS(goos, dir string) error {
 	return errors.Join(syncErr, closeErr)
 }
 
-// dayAudioFirstChunkTTL is the legacy PutDayAudio staging window.
+// dayAudioFirstChunkTTL is the default PutDayAudio staging window.
 const dayAudioFirstChunkTTL = 36 * time.Hour
+const dayAudioFirstChunkTTLEnv = "PERSONA_DAY_AUDIO_TTL"
+
+// parseDayAudioFirstChunkTTL accepts the operator's Go duration and clamps the
+// staging window to 1h-168h. Unset, blank and malformed values keep the default.
+func parseDayAudioFirstChunkTTL(raw string) time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return dayAudioFirstChunkTTL
+	}
+	return min(max(d, time.Hour), 168*time.Hour)
+}
+
+func configuredDayAudioFirstChunkTTL() time.Duration {
+	return parseDayAudioFirstChunkTTL(os.Getenv(dayAudioFirstChunkTTLEnv))
+}
 
 // ensureDayAudioFirstChunkWindowLocked establishes the one staging window for
-// an empty day recording. The caller holds rec.mu and recFilesMu, and has
-// already applied delete/trim/final/deadline authority and sample bounds.
-func (s *Store) ensureDayAudioFirstChunkWindowLocked(id string, rec *audioRangeRec, now time.Time) error {
-	raw, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+// an empty day recording and returns its unchanged deadline. The caller holds
+// rec.mu and recFilesMu, and has already applied delete/trim/final/deadline
+// authority and sample bounds.
+func (s *Store) ensureDayAudioFirstChunkWindowLocked(id string, rec *audioRangeRec, now time.Time) (time.Time, error) {
+	raw, err := s.readFileOpened(s.path(KindRecording, id, "meta.json"))
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	var meta struct {
 		Kind recordingwire.RecordingKind `json:"kind"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil || meta.Kind != RecordingDay {
-		return recordingwire.ErrNotHub
+		return time.Time{}, recordingwire.ErrNotHub
 	}
 	due, err := s.dayAudioDeadlineLocked(recordingwire.ID(id))
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if due.IsZero() {
 		// due.IsZero means the audio directory is absent or empty. Also refuse
 		// an in-memory chunk history defensively rather than extending it.
 		if len(rec.chunks) != 0 || rec.confirmedTo != 0 {
-			return recordingwire.ErrTranscriptionFinal
+			return time.Time{}, recordingwire.ErrTranscriptionFinal
 		}
 		dir := s.dayAudioDir(recordingwire.ID(id))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
+			return time.Time{}, err
 		}
-		deadline := now.UTC().Add(dayAudioFirstChunkTTL).Format(time.RFC3339Nano)
+		due = now.UTC().Add(configuredDayAudioFirstChunkTTL())
+		deadline := due.Format(time.RFC3339Nano)
 		if err := writeRecordingFile(filepath.Join(dir, recordingwire.DayAudioDeadlineFile), []byte(deadline)); err != nil {
-			return err
+			return time.Time{}, err
 		}
-		return nil
+		return due, nil
 	}
 	if !now.Before(due) {
-		return recordingwire.ErrTranscriptionFinal
+		return time.Time{}, recordingwire.ErrTranscriptionFinal
 	}
-	return nil
+	return due, nil
 }
 
 // audioWriteRange stores only the not-yet-held parts of pcm at sample from.
@@ -816,17 +840,22 @@ func (s *Store) audioWriteRange(id string, from int64, pcm []byte, dayFirstChunk
 	if from > audioRangeMaxSamples || from+n > audioRangeMaxSamples {
 		return rec.stateLocked(), recordingwire.ErrAudioFull
 	}
+	var dayUntil time.Time
 	if dayFirstChunk {
-		if err := s.ensureDayAudioFirstChunkWindowLocked(id, rec, now); err != nil {
+		due, err := s.ensureDayAudioFirstChunkWindowLocked(id, rec, now)
+		if err != nil {
 			return rec.stateLocked(), err
 		}
+		dayUntil = due
 	}
 	for _, m := range audioMissing(rec.chunks, from, from+n) {
 		if err := rec.putLocked(s, id, m[0], pcm[(m[0]-from)*2:(m[1]-from)*2]); err != nil {
 			return rec.stateLocked(), err
 		}
 	}
-	return rec.stateLocked(), nil
+	state := rec.stateLocked()
+	state.until = dayUntil
+	return state, nil
 }
 
 // AudioAppend streams one bounded PCM16 frame at sample from. It validates the
@@ -841,9 +870,9 @@ func (s *Store) AudioAppend(id string, from int64, pcm []byte) (AudioRangeState,
 
 // AudioAppendDayFirstChunk is AudioAppend with the host's explicit day-audio
 // opt-in. For an empty day recording with no marker or chunk history it creates
-// day.until = now+36h before the first PCM write. Existing deadlines are reused
-// and never extended. Ordinary meetings and orphaned chunk directories keep
-// the fail-closed no-marker behavior.
+// one configured window (36h by default) before the first PCM write. Existing
+// deadlines are reused and never extended. Ordinary meetings and orphaned
+// chunk directories keep the fail-closed no-marker behavior.
 func (s *Store) AudioAppendDayFirstChunk(id string, from int64, pcm []byte, now time.Time) (AudioRangeState, error) {
 	if err := validateAudioAppend(from, pcm); err != nil {
 		return AudioRangeState{}, err
@@ -903,11 +932,18 @@ func (s *Store) AudioPutRangeDayFirstChunk(id string, from int64, pcm []byte, no
 	if len(pcm) > audioRangePutMost {
 		return AudioRangeState{}, ErrAudioRangePutLarge
 	}
-	st, err := s.audioWriteRange(id, from, pcm, true, now)
+	written, err := s.audioWriteRange(id, from, pcm, true, now)
 	if err != nil {
-		return st, err
+		return written, err
 	}
-	return s.audioSyncAt(id, now)
+	synced, err := s.audioSyncAt(id, now)
+	if err != nil {
+		return synced, err
+	}
+	// The deadline was fixed under the write lock and never moves; carry it
+	// through the separate sync projection so the PUT can return it.
+	synced.until = written.until
+	return synced, nil
 }
 
 // AudioSync durably persists appended PCM and the index, returning the latest

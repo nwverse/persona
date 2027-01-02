@@ -5,6 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -14,15 +20,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"reflect"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 // judgedTask starts an agent turn on box/s1 that stops with text and judge answer.
-func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (Todo, time.Time) {
+func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (todobook.Todo, time.Time) {
 	t.Helper()
 	todo := startedTask(t, s, f)
 	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
@@ -39,7 +40,7 @@ func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (Todo,
 	return todoNow(s, todo.ID), work
 }
 
-func keptCheck(s *Service, id string) *TodoCheck {
+func keptCheck(s *Service, id string) *todobook.TodoCheck {
 	return s.taskStage(context.Background(), id).Check
 }
 
@@ -84,12 +85,12 @@ func TestAutoFinishKeepsTheCheck(t *testing.T) {
 
 func TestEnsureDeliveryEvidenceReusesCurrentBinding(t *testing.T) {
 	report := &assistantwire.DeliveryVerification{SchemaVersion: 1, Binding: "review:current"}
-	if got := ensureDeliveryEvidence(context.Background(), &Service{}, Todo{Check: &TodoCheck{DeliveryVerification: report}}, "review:current", "", ""); got != report {
+	if got := ensureDeliveryEvidence(context.Background(), &Service{}, todobook.Todo{Check: &todobook.TodoCheck{DeliveryVerification: report}}, "review:current", "", ""); got != report {
 		t.Fatalf("fresh report = %p, want reused %p", got, report)
 	}
 }
 
-func newDeliveryVerifyFixture(t *testing.T, prURL, sha string) (*Service, *fakeHub, Todo, *fakeForge, *atomic.Int32, *atomic.Int32) {
+func newDeliveryVerifyFixture(t *testing.T, prURL, sha string) (*Service, *fakeHub, todobook.Todo, *fakeForge, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	st := newMemRepoStore()
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -160,7 +161,7 @@ func TestEnsureDeliveryEvidenceReportDonePersistsAndReviewReuses(t *testing.T) {
 	s, f, todo, forge, commitCalls, gateCalls := newDeliveryVerifyFixture(t, "https://github.com/o/r/pull/77", sha)
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusDone})
 	now, detail := time.Now().UTC().Truncate(time.Microsecond), "shipped, compare https://github.com/o/r/pull/9"
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, Text: detail, Evidence: []string{"commit: " + sha}, At: now})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: detail, Evidence: []string{"commit: " + sha}, At: now})
 	sig := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Key: now.Format(time.RFC3339Nano), At: now, Detail: detail, Evidence: []string{"commit: " + sha}}
 	entry, ok, _ := s.digestEntryRecheck(ctx, sig, "", false)
 	if !ok || !strings.Contains(entry.DeliveryEvidence, "pr: verified") || !strings.Contains(entry.DeliveryEvidence, "commit: verified") {
@@ -187,7 +188,7 @@ func TestDeliveryEvidenceRespectsExcludedAndForgottenPR(t *testing.T) {
 		t.Fatalf("expected only %s verified: report=%+v calls=%d", right, got, forge.calls)
 	}
 	stale := &assistantwire.DeliveryVerification{SchemaVersion: 1, Binding: "review:" + reviewKey(todo.Supervision)}
-	s.storeTaskCheck(ctx, todo.ID, &TodoCheck{Verdict: verdictDone, Reason: "done", DeliveryVerification: stale})
+	s.storeTaskCheck(ctx, todo.ID, &todobook.TodoCheck{Verdict: verdictDone, Reason: "done", DeliveryVerification: stale})
 	if err := s.forgetTaskPR(ctx, todo.ID, wrong, right); err != nil || todoNow(s, todo.ID).Check == nil || keptCheck(s, todo.ID) == nil || todoNow(s, todo.ID).Check.Verdict != verdictDone || todoNow(s, todo.ID).Check.DeliveryVerification != nil || keptCheck(s, todo.ID).DeliveryVerification != nil || reviewDeliveryEvidence(ctx, s, todoNow(s, todo.ID), false) != nil {
 		t.Fatalf("forgetTaskPR kept stale evidence or dropped verdict: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))
 	}
@@ -196,7 +197,7 @@ func TestDeliveryEvidenceRespectsExcludedAndForgottenPR(t *testing.T) {
 		t.Fatalf("pruneTaskStagePRs kept stale evidence: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))
 	}
 	_, _ = st.SetTodoRepositoryLinks(ctx, todo.ID, "repo_o_r", repository.LinksInput{})
-	s.storeTaskCheck(ctx, todo.ID, &TodoCheck{DeliveryVerification: stale})
+	s.storeTaskCheck(ctx, todo.ID, &todobook.TodoCheck{DeliveryVerification: stale})
 	s.setTaskStage(ctx, todo.ID, "review", wrong)
 	if err := s.forgetTaskPR(ctx, todo.ID, wrong, ""); err != nil || todoNow(s, todo.ID).Check != nil || keptCheck(s, todo.ID) != nil {
 		t.Fatalf("evidence-only check survived forgetTaskPR: err=%v mem=%+v kept=%+v", err, todoNow(s, todo.ID).Check, keptCheck(s, todo.ID))

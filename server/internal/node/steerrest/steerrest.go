@@ -10,10 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 // ScreenSettleQuiet is the short transcript-quiet window the interactive TUI
@@ -81,18 +79,6 @@ func (m *InterruptMarker) Take() time.Time {
 	m.at = time.Time{}
 	m.mu.Unlock()
 	return at
-}
-
-// AtRest reports whether a runtime status is a settled state after an
-// interrupt: idle, done, explicitly interrupted, or offline. An interrupted
-// request is settled even before the process busy flag is cleared (#33479).
-func AtRest(status string) bool {
-	switch status {
-	case proto.StatusIdle, proto.StatusDone, proto.StatusInterrupted, proto.StatusOffline:
-		return true
-	default:
-		return false
-	}
 }
 
 // InterruptedResult reports whether a stream-json result text says the turn was
@@ -345,5 +331,5 @@ func Settled(busy bool, interruptedAt, issuedAt time.Time, paneLive bool, paneSt
 	if InterruptEvidenceFresh(interruptedAt, issuedAt) {
 		return true
 	}
-	return paneLive && AtRest(paneStatus)
+	return paneLive && sessionexec.AtRest(paneStatus)
 }

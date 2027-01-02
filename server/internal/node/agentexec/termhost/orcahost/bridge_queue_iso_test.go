@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,29 +21,28 @@ import (
 // isoPicture is a PNG of one pixel.
 const isoPicture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
-// pictureLocal is the node of these tests with pictures: the one they send lies in dir, and they are read back as the real
-// node reads them.
-type pictureLocal struct {
-	*bookBridgeLocal
-	dir string
+// pictureDeps builds BridgeDeps whose images are written into dir and read back via orca.Pictures.
+func pictureDeps(dir string) orcahost.BridgeDeps {
+	local := &bookBridgeLocal{book: orca.OpenBook("")}
+	return orcahost.WithImagesForTest(
+		orcahost.NewBridgeDeps(local, local, func(img *proto.Image, _ int) (*proto.Image, error) { return img, nil }),
+		func(images []proto.Image) (paths []string, err error) {
+			for _, img := range images {
+				raw, err := base64.StdEncoding.DecodeString(img.Data)
+				if err != nil {
+					return nil, err
+				}
+				path := filepath.Join(dir, "picture.png")
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					return nil, err
+				}
+				paths = append(paths, path)
+			}
+			return paths, nil
+		},
+		orca.Pictures,
+	)
 }
-
-func (l pictureLocal) Images(images []proto.Image) (paths []string, err error) {
-	for _, img := range images {
-		raw, err := base64.StdEncoding.DecodeString(img.Data)
-		if err != nil {
-			return nil, err
-		}
-		path := filepath.Join(l.dir, "picture.png")
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			return nil, err
-		}
-		paths = append(paths, path)
-	}
-	return paths, nil
-}
-
-func (pictureLocal) Pictures(paths []string) []proto.Image { return orca.Pictures(paths) }
 
 // An Orca chat's waiting messages (#41192) in a real Orca, isolated (docs/operations/testing.md "Isolated Orca runtime
 // (#17058)"), with a stand-in for the chat's agent (orcaisotest.ChatAgent): no model, no account, no network. Messages sent
@@ -62,7 +62,7 @@ func TestOrcaIsolatedChatQueue(t *testing.T) {
 			if err := o.Client.CreateChat(orcaisotest.Context(t), "persona-"+id, "", "id:"+o.Space, tc.agent, "one", nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			r := runBridgeOn(t, o.Client, pictureLocal{&bookBridgeLocal{book: orca.OpenBook("")}, t.TempDir()}, 50*time.Millisecond)
+			r := runBridgeOn(t, o.Client, pictureDeps(t.TempDir()), 50*time.Millisecond)
 			within := func(what string, ok func() bool) {
 				t.Helper()
 				for end := time.Now().Add(20 * time.Second); !ok(); <-time.After(20 * time.Millisecond) {

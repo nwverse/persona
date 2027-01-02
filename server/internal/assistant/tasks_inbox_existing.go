@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"fmt"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
-func (s *Service) planExistingTaskInbox(ctx context.Context, machine, conversation string, source *PlanTask, todo Todo) error {
+func (s *Service) planExistingTaskInbox(ctx context.Context, machine, conversation string, source *PlanTask, todo todobook.Todo) error {
 	if err := s.planInboxSource(ctx, machine, conversation, source); err != nil {
 		return err
 	}
@@ -17,7 +19,7 @@ func (s *Service) planExistingTaskInbox(ctx context.Context, machine, conversati
 
 // A follow-up may belong to an existing task with a different original Inbox
 // source. Keep that source and append this item's backlink and Agent chain.
-func (s *Service) checkExistingTaskInbox(conversation string, source PlanTask, todo Todo) error {
+func (s *Service) checkExistingTaskInbox(conversation string, source PlanTask, todo todobook.Todo) error {
 	if todo.ID != "" && !taskOpen(todo) {
 		return fmt.Errorf("task %s is not open; its Inbox item was not linked", todo.ID)
 	}

@@ -29,7 +29,7 @@ import (
 // before. The downstream delivery chain still proves the result was delivered
 // (settled rows, raw session state, agent turn end, history reply or live
 // supervision round with a substantive result).
-func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
+func (s *Service) ownerResultCompactTail(ctx context.Context, t todobook.Todo) bool {
 	turn, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !ok || turn.State != turns.Done || turn.Key == "" {
 		return false

@@ -18,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -627,7 +628,7 @@ func TestAnExtensionReadsNoNameOfATodoItIsNotShown(t *testing.T) {
 				kind               func() any
 			}{
 				{"task_plans", "id", "tasks", func() any { return new([]assistant.PlanTask) }},
-				{"todo_supervision", "todo_id", "reviews", func() any { return new([]assistant.TaskReview) }},
+				{"todo_supervision", "todo_id", "reviews", func() any { return new([]todobook.TaskReview) }},
 				{"task_briefs", "id", "brief", func() any { return new(briefs.TaskBrief) }},
 			} {
 				list, err := tx.Query(ctx, "SELECT "+record.key+", "+record.column+" FROM "+record.table)

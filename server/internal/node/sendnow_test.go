@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -130,11 +131,11 @@ func TestAutomaticClaudeSendNowOwnsOneMessageAndRequiresAbsorptionReceipt(t *tes
 					t.Fatal("duplicate native delivery")
 				}
 			case "other queued input", "unknown hint", "unsafe hint", "local draft", "wrong screen":
-				if err == nil || maybeDelivered(err) || len(h.keys) != 0 {
+				if err == nil || sessionexec.MaybeDelivered(err) || len(h.keys) != 0 {
 					t.Fatalf("unsafe preflight: %v keys=%v", err, h.keys)
 				}
 			default:
-				if err == nil || !maybeDelivered(err) || len(h.keys) != 1 {
+				if err == nil || !sessionexec.MaybeDelivered(err) || len(h.keys) != 1 {
 					t.Fatalf("uncertain receipt: %v keys=%v", err, h.keys)
 				}
 			}

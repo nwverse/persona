@@ -1,5 +1,6 @@
 import Foundation
 import os
+import PersonaWire
 
 // A bot whose folder the user has blocked on its computer (#50237; docs/protocol/protocol.md, `bot.blocked`): Persona goes
 // on listing it, and only Orca reads and answers its chats. The hub says so on the bot's row, on a session's or a card's

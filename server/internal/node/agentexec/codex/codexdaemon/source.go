@@ -57,6 +57,9 @@ func (r *Registry) registerPath(home, thread, path string, assistant bool, stat 
 		if retry {
 			continue
 		}
+		if update.next.home != "" && update.next.home != update.legacy {
+			r.noteExternalHomes([]string{update.next.home})
+		}
 		if discovered {
 			r.Remember()
 		}

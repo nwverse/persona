@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,7 +53,7 @@ func TestPureOwnerSamplesForCalibrationAntiContaminationAndClamp(t *testing.T) {
 
 	ledger.addSent(
 		// Pure hand-typed owner send via Persona composer -> MUST BE INCLUDED.
-		db.SentAsUser{
+		connectorwire.SentAsUser{
 			ID:         1,
 			At:         at(2, 10, 0),
 			Connector:  "lark",
@@ -66,7 +65,7 @@ func TestPureOwnerSamplesForCalibrationAntiContaminationAndClamp(t *testing.T) {
 			Authored:   proto.SentAuthoredOwner,
 		},
 		// Model-authored draft -> MUST BE EXCLUDED.
-		db.SentAsUser{
+		connectorwire.SentAsUser{
 			ID:         2,
 			At:         at(1, 10, 0),
 			Connector:  "lark",
@@ -78,7 +77,7 @@ func TestPureOwnerSamplesForCalibrationAntiContaminationAndClamp(t *testing.T) {
 			Authored:   proto.SentAuthoredModel,
 		},
 		// Model-edited draft -> MUST BE EXCLUDED.
-		db.SentAsUser{
+		connectorwire.SentAsUser{
 			ID:         3,
 			At:         at(1, 11, 0),
 			Connector:  "lark",
@@ -90,7 +89,7 @@ func TestPureOwnerSamplesForCalibrationAntiContaminationAndClamp(t *testing.T) {
 			Authored:   proto.SentAuthoredModelEdited,
 		},
 		// Bot-identity send -> MUST BE EXCLUDED.
-		db.SentAsUser{
+		connectorwire.SentAsUser{
 			ID:         4,
 			At:         at(1, 12, 0),
 			Connector:  "larkcli",
@@ -396,7 +395,7 @@ func TestPureOwnerSamplesForCalibrationBackfillSafetyAndAccountIsolation(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID:         99,
 		At:         at(1, 12),
 		Connector:  "lark",

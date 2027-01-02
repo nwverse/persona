@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// The meeting page (#3862, docs/assistant/meeting-minutes.md「The meeting card」): a room meeting's one page. While it

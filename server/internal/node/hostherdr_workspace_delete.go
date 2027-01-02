@@ -10,13 +10,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type herdrWorkspaceDeletion struct {
 	host      *herdrHost
-	route     herdrRoute
+	route     classic.Route
 	workspace host.Space
 	panes     string
 	socket    os.FileInfo
@@ -27,7 +29,7 @@ type herdrWorkspaceDeletion struct {
 
 func (n *Node) inspectHerdrDeletion(ctx context.Context, id string, closeOnly bool) (*herdrWorkspaceDeletion, localws.WorktreeDeleteSnapshot, error) {
 	var zero localws.WorktreeDeleteSnapshot
-	h, err := n.hostOfKind(host.Herdr)
+	h, err := n.browser().HostOfKind(host.Herdr, n.defaultKind)
 	if err != nil {
 		return nil, zero, err
 	}
@@ -191,7 +193,7 @@ func (n *Node) herdrWorktreeDelete(ctx context.Context, id string, in workspaceD
 		}
 		var native *herdr.Error
 		if errors.As(err, &native) && native.Code == "workspace_group_close_required" {
-			return nil, refusal("worktree_herdr_children", localws.ComposerError(ctx, "herdr_children").Error(), nil)
+			return nil, sessionexec.Refusal("worktree_herdr_children", localws.ComposerError(ctx, "herdr_children").Error(), nil)
 		}
 		if !in.CloseOnly && localws.RemoveSeededPaths(seeded) {
 			err = target.route.Client().WorktreeRemove(ctx, target.route.PaneID(), in.Force)

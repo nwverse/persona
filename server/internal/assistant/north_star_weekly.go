@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/northstarweekly"
@@ -101,8 +102,8 @@ func NorthStarWeeklyAt(ctx context.Context, manager, hub *db.DB, date, tz string
 	if err != nil {
 		return northstarweekly.Report{}, err
 	}
-	archives := map[string]agentArchive{}
-	if _, err := manager.Setting(ctx, agentArchivesKey, &archives); err != nil {
+	archives, err := agentarchive.StoredActivity(ctx, manager)
+	if err != nil {
 		return northstarweekly.Report{}, err
 	}
 
@@ -112,7 +113,7 @@ func NorthStarWeeklyAt(ctx context.Context, manager, hub *db.DB, date, tz string
 		Agents(agents, agentsReady).
 		Dispatched(weeklyDispatchTimes(dispatched), dispatchOn).
 		Continuations(continuations, continuationsReady).
-		Archives(weeklyArchivedTimes(archives)).
+		Archives(archives).
 		Features(reviewOn, ownErr == nil)
 
 	report, err := northstarweekly.Build(ctx, manager, in, days)
@@ -176,16 +177,6 @@ func weeklyDispatchTimes(tasks []dispatchTask) []time.Time {
 	return at
 }
 
-func weeklyArchivedTimes(records map[string]agentArchive) map[string]time.Time {
-	out := map[string]time.Time{}
-	for id, record := range records {
-		if record.Archived {
-			out[id] = record.Session.UpdatedAt
-		}
-	}
-	return out
-}
-
 // weeklyIndependentReview keeps the existing root-package unit test's call shape for its single synthetic week.
 func weeklyIndependentReview(weeks []northStarWeek, rawReviews []json.RawMessage, agents []db.TodoAgentRow, ready, enabled, configUnknown bool) northStarRowOut {
 	var since, until time.Time
@@ -219,9 +210,6 @@ func (s *Service) northStar() *northstar.Component {
 // NorthStar is the readout (northstar.Readout): the workspace pure-core test and the hub's notify-delivery test decode
 // one.
 type NorthStar = northstar.Readout
-
-// probeDir is northstar.ProbeDir: self_check.go and self_check_throughput.go.
-func probeDir(cwd string) bool { return northstar.ProbeDir(cwd) }
 
 // errCode is northstar.ErrCode: supervise_placeholder_resume.go and tasks_start.go.
 func errCode(err error) string { return northstar.ErrCode(err) }

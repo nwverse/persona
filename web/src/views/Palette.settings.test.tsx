@@ -16,6 +16,7 @@ import { getShellEntry, HOME_FEATURE, setShellEntry } from "../lib/shell-entry";
 import { getAlwaysShowSidebarAgents, setAlwaysShowSidebarAgents } from "../lib/sidebar-agents-visibility";
 import { getSidebarTerminals, setSidebarTerminals } from "../lib/sidebar-terminals";
 import { setStarredEnabled, starredEnabled } from "../lib/starred-summary";
+import { getState as getStoreState } from "../lib/store";
 import type { AssistantInfo, Machine, Session } from "../lib/types";
 import { setSurfaceStyle, surfaceStyle } from "../ui/look";
 import { replyMotionEnabled, setReplyMotionEnabled } from "../ui/stream/reply-motion";
@@ -659,6 +660,33 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
     const firstSettingIdx = allOpts.findIndex((el) => Boolean(el.dataset.settingAnchor));
     expect(cmdIdx).toBe(0);
     expect(firstSettingIdx).toBeGreaterThan(cmdIdx);
+  });
+
+  it("filters changelog auto-popup from palette search when read-only or hub_changelog is absent", async () => {
+    await initI18n("en");
+    const query = t("whats-new.auto_popup");
+    const prevReadOnly = getStoreState().readOnlySession;
+    try {
+      getStoreState().readOnlySession = false;
+      expect(searchPaletteSettings(query, { features: ["hub_changelog"] }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+        .toContain("changelog-auto-popup");
+      expect(searchPaletteSettings(query, { features: ["hub_changelog"], readOnlySession: true }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+        .not.toContain("changelog-auto-popup");
+      expect(searchPaletteSettings(query, { features: [] }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+        .not.toContain("changelog-auto-popup");
+
+      // Uncontrolled Palette search inherits live store readOnlySession without adding bytes to Palette's idle bundle.
+      getStoreState().readOnlySession = true;
+      expect(searchPaletteSettings(query, { features: ["hub_changelog"] }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+        .not.toContain("changelog-auto-popup");
+      expect(searchPaletteSettings(query, { features: ["hub_changelog"], controlledScope: true }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+        .toContain("changelog-auto-popup");
+
+      await mount(makeProps({ query, features: ["hub_changelog"] }));
+      expect(document.querySelector('[data-setting-anchor="changelog-auto-popup"]')).not.toBeNull();
+    } finally {
+      getStoreState().readOnlySession = prevReadOnly;
+    }
   });
 
   it("keeps palette search placeholders and AI search chat-only scope copy synced across en, zh-Hans, and ja", async () => {

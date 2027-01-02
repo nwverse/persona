@@ -124,15 +124,13 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			requireSupervisionOK(t, s.tbriefs.Link(context.Background(), s, brief.ID, second.ID, first.ID, "the first Agent did not start"))
 			requireSupervisionOK(t, s.linkTodoAgent(context.Background(), second.ID, "box", "legacy-agent", title, "/code/app", "claude"))
 			stoppedAt := time.Now().Add(-time.Minute)
-			s.todos.mu.Lock()
-			s.todos.todos[second.ID].Agents[0].ReleasedAt = &stoppedAt
-			s.todos.mu.Unlock()
+			bookEditFull(s, second.ID, func(t *todobook.Todo) { t.Agents[0].ReleasedAt = &stoppedAt })
 			s.superviseTodo(context.Background(), second.ID, "conv1", brief.Criteria, brief.ExpectNow)
 
 			raw, err := s.todoView(context.Background(), second.ID)
 			requireSupervisionOK(t, err)
 			var view struct {
-				Lineage []LineageStep `json:"lineage"`
+				Lineage []todobook.LineageStep `json:"lineage"`
 			}
 			if err := json.Unmarshal(raw, &view); err != nil || len(view.Lineage) != 2 ||
 				view.Lineage[0].TodoID != first.ID || view.Lineage[1].TodoID != second.ID || view.Lineage[1].Continues != first.ID {

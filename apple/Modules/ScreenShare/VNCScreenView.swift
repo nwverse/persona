@@ -1,4 +1,5 @@
 import AVFoundation
+import PersonaWire
 import SwiftUI
 
 /// How touches on the Mac's screen work (#1343), kept per Mac on this device: Mouse Mode (the default) points where

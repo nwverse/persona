@@ -29,6 +29,7 @@ import { Sidebar } from "./shell/navigation/Sidebar";
 import { SessionRow, SidebarFooterLink } from "./shell/navigation/SidebarRows";
 import { GroupCount } from "./SidebarSection";
 import { MachineSection, SessionTally } from "./SidebarTree";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -63,7 +64,7 @@ const flush = async () => {
   for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
 };
 
-beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
+beforeAll(() => Promise.all([loadPages(), preloadSidebarPageList()])); // the paged list and page list load on demand
 beforeEach(() => {
   localStorage.clear();
   localStorage.setItem("sidebar.agents.always_show", "1");

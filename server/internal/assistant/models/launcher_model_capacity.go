@@ -540,7 +540,7 @@ func (c *Component) cachedLauncherDefaultModel(ctx context.Context, machine, lau
 	}
 	machines := make([]string, 0, 2)
 	if c.host != nil {
-		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+		if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 			machines = append(machines, canon)
 		}
 	}
@@ -601,7 +601,7 @@ func (c *Component) filterCooldownsForPurpose(ctx context.Context, purposeFilter
 	}
 	var out []assistantwire.ModelCapacityCooldown
 	for _, cd := range cooldowns {
-		if p.MachineID != "" && cd.Machine != p.MachineID && (c.host == nil || !c.host.SameMachine(cd.Machine, p.MachineID)) {
+		if p.MachineID != "" && cd.Machine != p.MachineID && (c.host == nil || !c.samePhysicalMachine(cd.Machine, p.MachineID)) {
 			continue
 		}
 		for _, t := range targets {

@@ -9,10 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // UrgentCallPorts are the root questions and side effects urgent calls ask for. The exported alias names an
@@ -21,49 +18,29 @@ import (
 type UrgentCallPorts = urgentCallPorts
 
 type urgentCallPorts struct {
-	ChannelsCopied   func(machine, session, title, body string)
-	ChannelsPushed   func(machine, session, title, body string)
-	ExitRedacts      func(ctx context.Context, text, sid, space string) bool
-	JustMeNow        func(machine, sid string) bool
 	MainConversation func(ctx context.Context) (machine, conversation string)
-	NorthStarNoted   func()
 	PendingIx        func(id string) (proto.Interaction, bool)
 	Presence         func(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence
 	PushResult       func(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
-	RecordNotify     func(ctx context.Context, machine, session, missed string)
-	RedactedNotice   func(ctx context.Context, l i18n.Lang, space string) (string, string)
-	ReviewCallLive   func(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time)
-	Ringer           func() urgentcall.CallRinger
-	SelfSpace        func(ctx context.Context, self string) (string, bool)
-	ToolsChanged     func()
-	TrackRedacts     func(ctx context.Context, space string) bool
+	RedactNotice     func(ctx context.Context, conv, title, body string) (string, string, urgentcall.NoticeRedaction)
+	SyncChannels     func(kind urgentcall.ChannelSyncKind, machine, session, title, body string)
 	WorkEvent        func(machine, session, kind string, detail map[string]any)
 }
 
-// NewUrgentCall constructs urgent calls on the root's narrow ports.
-func NewUrgentCall(base platform.Base, routes platform.Routes, p UrgentCallPorts) *urgentcall.Component {
+// NewUrgentCall constructs urgent calls on the root's narrow ports and construction-time collaborators.
+func NewUrgentCall(base platform.Base, routes platform.Routes, p UrgentCallPorts, opts ...urgentcall.Option) *urgentcall.Component {
 	requirePorts("NewUrgentCall",
 		portCheck{"Base", base != nil},
 		portCheck{"Routes", routes != nil},
-		portCheck{"ChannelsCopied", p.ChannelsCopied != nil},
-		portCheck{"ChannelsPushed", p.ChannelsPushed != nil},
-		portCheck{"ExitRedacts", p.ExitRedacts != nil},
-		portCheck{"JustMeNow", p.JustMeNow != nil},
 		portCheck{"MainConversation", p.MainConversation != nil},
-		portCheck{"NorthStarNoted", p.NorthStarNoted != nil},
 		portCheck{"PendingIx", p.PendingIx != nil},
 		portCheck{"Presence", p.Presence != nil},
 		portCheck{"PushResult", p.PushResult != nil},
-		portCheck{"RecordNotify", p.RecordNotify != nil},
-		portCheck{"RedactedNotice", p.RedactedNotice != nil},
-		portCheck{"ReviewCallLive", p.ReviewCallLive != nil},
-		portCheck{"Ringer", p.Ringer != nil},
-		portCheck{"SelfSpace", p.SelfSpace != nil},
-		portCheck{"ToolsChanged", p.ToolsChanged != nil},
-		portCheck{"TrackRedacts", p.TrackRedacts != nil},
+		portCheck{"RedactNotice", p.RedactNotice != nil},
+		portCheck{"SyncChannels", p.SyncChannels != nil},
 		portCheck{"WorkEvent", p.WorkEvent != nil},
 	)
-	return urgentcall.New(urgentCallHost{Base: base, Routes: routes, urgentCallPorts: p})
+	return urgentcall.New(urgentCallHost{Base: base, Routes: routes, urgentCallPorts: p}, opts...)
 }
 
 type urgentCallHost struct {
@@ -72,47 +49,25 @@ type urgentCallHost struct {
 	urgentCallPorts
 }
 
+var _ urgentcall.Host = urgentCallHost{}
+
 func (h urgentCallHost) Presence(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence {
 	return h.urgentCallPorts.Presence(ctx, now, itemKey)
-}
-func (h urgentCallHost) ChannelsCopied(machine, session, title, body string) {
-	h.urgentCallPorts.ChannelsCopied(machine, session, title, body)
-}
-func (h urgentCallHost) ChannelsPushed(machine, session, title, body string) {
-	h.urgentCallPorts.ChannelsPushed(machine, session, title, body)
-}
-func (h urgentCallHost) ExitRedacts(ctx context.Context, text, sid, space string) bool {
-	return h.urgentCallPorts.ExitRedacts(ctx, text, sid, space)
-}
-func (h urgentCallHost) JustMeNow(machine, sid string) bool {
-	return h.urgentCallPorts.JustMeNow(machine, sid)
 }
 func (h urgentCallHost) MainConversation(ctx context.Context) (string, string) {
 	return h.urgentCallPorts.MainConversation(ctx)
 }
-func (h urgentCallHost) NorthStarNoted() { h.urgentCallPorts.NorthStarNoted() }
 func (h urgentCallHost) PendingIx(id string) (proto.Interaction, bool) {
 	return h.urgentCallPorts.PendingIx(id)
 }
 func (h urgentCallHost) PushResult(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
 	return h.urgentCallPorts.PushResult(ctx, n)
 }
-func (h urgentCallHost) RecordNotify(ctx context.Context, machine, session, missed string) {
-	h.urgentCallPorts.RecordNotify(ctx, machine, session, missed)
+func (h urgentCallHost) RedactNotice(ctx context.Context, conv, title, body string) (string, string, urgentcall.NoticeRedaction) {
+	return h.urgentCallPorts.RedactNotice(ctx, conv, title, body)
 }
-func (h urgentCallHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
-	return h.urgentCallPorts.RedactedNotice(ctx, l, space)
-}
-func (h urgentCallHost) ReviewCallLive(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
-	h.urgentCallPorts.ReviewCallLive(ctx, c, state, device, now)
-}
-func (h urgentCallHost) Ringer() urgentcall.CallRinger { return h.urgentCallPorts.Ringer() }
-func (h urgentCallHost) SelfSpace(ctx context.Context, self string) (string, bool) {
-	return h.urgentCallPorts.SelfSpace(ctx, self)
-}
-func (h urgentCallHost) ToolsChanged() { h.urgentCallPorts.ToolsChanged() }
-func (h urgentCallHost) TrackRedacts(ctx context.Context, space string) bool {
-	return h.urgentCallPorts.TrackRedacts(ctx, space)
+func (h urgentCallHost) SyncChannels(kind urgentcall.ChannelSyncKind, machine, session, title, body string) {
+	h.urgentCallPorts.SyncChannels(kind, machine, session, title, body)
 }
 func (h urgentCallHost) WorkEvent(machine, session, kind string, detail map[string]any) {
 	h.urgentCallPorts.WorkEvent(machine, session, kind, detail)

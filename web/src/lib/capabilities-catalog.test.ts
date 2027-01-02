@@ -4,8 +4,8 @@ import fixture from "../../../spec/fixtures/capabilities-catalog/views.json";
 import { initI18n } from "../i18n";
 import { setPairedToken } from "./api";
 import {
-  decodeCapabilitiesCatalog, decodeCapabilityDetail, readCapabilitiesCatalog, readCapabilityDetail,
-  supportsCapabilitiesCatalog,
+  decodeCapabilitiesCatalog, decodeCapabilityDetail, isExtensionProviderMissing,
+  readCapabilitiesCatalog, readCapabilityDetail, supportsCapabilitiesCatalog,
 } from "./capabilities-catalog";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { setRoster, type ManagerList } from "./managers";
@@ -173,4 +173,87 @@ it("sends X-Persona-Manager and requested lang and isolates equal ids across man
     { url: "/api/v1/assistant/capabilities?lang=ja", manager: "assistant" },
     { url: "/api/v1/assistant/capabilities/builtin_module/briefing?lang=ja", manager: "work" },
   ]);
+});
+
+it("keeps server-owned catalog items and category counts verbatim across current and older Hubs", () => {
+  const decoded = decodeCapabilitiesCatalog({
+    categories: [
+      { id: "apps", label: "Apps", order: 0, count: 3 },
+      { id: "data", label: "Data", order: 1, count: 2 },
+    ],
+    items: [
+      {
+        ref: { manager: "assistant", kind: "extension", id: "health" },
+        name: "Health",
+        origin: "builtin_extension",
+        categories: ["apps"],
+        tier: "featured",
+        availability: { state: "unavailable", reason: "runtime_error" },
+        module_lifecycle: { module_id: "health", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
+      },
+      {
+        ref: { manager: "assistant", kind: "extension", id: "recording" },
+        name: "Recording",
+        origin: "builtin_extension",
+        categories: ["apps"],
+        tier: "featured",
+        availability: { state: "unavailable", reason: "runtime_error" },
+        module_lifecycle: {
+          module_id: "recording", enabled: true, loaded: false, compiled: true,
+          restart_required: false, hot_reload: false, reason: "Failed to load module.",
+        },
+        effective: {
+          usable: false, state: "unavailable", reason_code: "module_load_failed",
+          next_action: "inspect_error", provider_missing: true,
+        },
+      },
+      {
+        ref: { manager: "assistant", kind: "extension", id: "live-builtin" },
+        name: "Live Builtin",
+        origin: "builtin_extension",
+        categories: ["apps", "data"],
+        tier: "featured",
+        availability: { state: "available" },
+        module_lifecycle: { module_id: "live-builtin", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+        effective: { usable: true, state: "ready", next_action: "none", provider_missing: false },
+      },
+    ],
+    total: 3,
+  }, "assistant");
+  // Server owns catalog membership and category aggregation across all clients; older-Hub placeholders
+  // remain aligned with server counts and are rendered neutrally via isExtensionProviderMissing().
+  expect(decoded.items.map((item) => item.ref.id)).toEqual(["health", "recording", "live-builtin"]);
+  expect(decoded.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 3], ["data", 2]]);
+  expect(decoded.total).toBe(3);
+  expect(isExtensionProviderMissing(decoded.items[0]!)).toBe(true);
+  expect(isExtensionProviderMissing(decoded.items[1]!)).toBe(false);
+  expect(isExtensionProviderMissing(decoded.items[2]!)).toBe(false);
+});
+
+it("accepts canonical extension details resolved from builtin_module and retired connector aliases, and rejects unrelated items", () => {
+  const placeholder = {
+    item: {
+      ref: { manager: "assistant", kind: "extension", id: "github" },
+      name: "GitHub",
+      origin: "builtin_extension",
+      categories: ["data"],
+      tier: "featured",
+      availability: { state: "needs_setup" },
+      module_lifecycle: {
+        module_id: "github", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true,
+      },
+      effective: {
+        usable: false, state: "unavailable", reason_code: "missing_dependency",
+        next_action: "install", provider_missing: true,
+      },
+      contributions: [{ point: "connectors", count: 1, names: ["github"] }],
+    },
+    sections: [],
+  };
+
+  expect(decodeCapabilityDetail(placeholder, "assistant", "builtin_module", "github").item.ref.id).toBe("github");
+  expect(decodeCapabilityDetail(placeholder, "assistant", "connector", "github").item.ref.id).toBe("github");
+  expect(() => decodeCapabilityDetail(placeholder, "assistant", "builtin_module", "other")).toThrow(AssistantScopeUnverified);
+  expect(() => decodeCapabilityDetail(placeholder, "assistant", "connector", "other")).toThrow(AssistantScopeUnverified);
 });

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Claude Code's permission modes and effort levels as the app shows them (server: node/modes.go).

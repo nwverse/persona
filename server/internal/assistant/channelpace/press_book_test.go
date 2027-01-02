@@ -25,11 +25,6 @@ import (
 // The chat of TestRapidPresses: pressChat's cards and messages, over the channels' real book. The database outlives the
 // manager; the manager can stop at any moment, and what it still does then reaches nobody.
 
-func init() {
-	botport.Provide("lark", botport.Provider{BotSuccessor: capabilitywire.SuccessorDecl{
-		Capability: "example.bot", Point: "channel", ExtensionID: "example", ContributionID: channel.Feishu}})
-}
-
 var errOutage = errors.New("synthetic outage")
 
 // The moments of an answer at which something else can happen, once.
@@ -176,7 +171,7 @@ type managerStore struct {
 }
 
 func (s managerStore) CapabilityTenure(context.Context, string) (capabilitywire.Tenure, error) {
-	return capabilitywire.Tenure{Generation: s.m.owner, Owner: capabilitywire.OwnerExtension, Extension: "example"}, nil
+	return botport.ChannelHold(channel.Feishu, s.m.owner).Tenure, nil
 }
 func (s managerStore) write(hold *capabilitywire.Hold) error {
 	if s.m.dead || s.m.unkept {

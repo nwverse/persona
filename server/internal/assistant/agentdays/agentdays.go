@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -174,7 +175,7 @@ func (r *Reader) read(ctx context.Context, machine, session string, from time.Ti
 			Items   []proto.Item `json:"items"`
 			HasMore bool         `json:"has_more"`
 		}
-		cctx, cancel := context.WithTimeout(ctx, callTimeout)
+		cctx, cancel := context.WithTimeout(devicewire.WithBackfillRead(ctx), callTimeout)
 		err := r.host.Call(cctx, machine, assistantwire.DeviceSessionItems, params, &page)
 		cancel()
 		if err != nil {

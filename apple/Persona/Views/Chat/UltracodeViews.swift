@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Claude Code's ultracode switch in the chat and in New Agent (#1307, docs/apple/ios.md "Claude Code ultracode"): the

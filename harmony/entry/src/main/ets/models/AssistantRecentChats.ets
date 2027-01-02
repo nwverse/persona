@@ -2,6 +2,7 @@ import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { phoneWhenText } from '../core/PhoneDate';
 import { sortByConversationOrder } from '../core/ConversationOrder';
+import { coreSidebarOrder } from '../core/SidebarChatProjection.ts';
 import { effectiveConversationPins } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
 import {
@@ -379,6 +380,10 @@ type ChatOrderPurpose = 'display' | 'arrange';
 function updatedAt(row: ResourceRow, purpose: ChatOrderPurpose): number {
   const data = row.readData();
   const value = Wire.text(data, 'updated_at', purpose === 'arrange' ? Wire.text(data, 'created_at') : '');
+  return activityStamp(value);
+}
+
+function activityStamp(value: string): number {
   const stamp = Date.parse(value), fraction = value.match(/:\d{2}\.\d{3}(\d+)/);
   return Number.isFinite(stamp) ? stamp + (fraction ? Number('0.' + fraction[1]) : 0) : Number.NEGATIVE_INFINITY;
 }
@@ -469,6 +474,18 @@ export function visibleSidebarRecents(ordered: ResourceRow[], runningIds?: Reado
   });
 }
 
+// Both sidebars have already resolved scope, main machine, leaders, pin precedence and scheduled
+// history here. Keep the local activity window after the shared ordering, including its legacy top five.
+export function orderedSidebarRecents(rows: ResourceRow[], order: readonly string[], runningIds?: ReadonlySet<string>,
+  limit?: number): ResourceRow[] {
+  const ordered = coreSidebarOrder(rows, order, (row: ResourceRow): string => row.session || row.id,
+    (row: ResourceRow): number | undefined => {
+      const value = Wire.text(row.readData(), 'updated_at');
+      return value.length <= 64 ? activityStamp(value) : undefined;
+    }) ?? sortByConversationOrder(newestChats(rows), order, (row: ResourceRow): string => row.session || row.id);
+  return visibleSidebarRecents(ordered, runningIds, limit);
+}
+
 export function assistantSidebarChats(conversations: ResourceRow[], main: string, mainMachine: string,
   options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string,
   order: readonly string[] = [], runningIds?: ReadonlySet<string>, limit?: number): SidebarChats {
@@ -509,8 +526,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const row = pinnedRows.get(pin.conversation_id);
     if (row) { result.pinned.push(row); pinnedRows.delete(pin.conversation_id); }
   }
-  const ordered = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = visibleSidebarRecents(ordered, runningIds, limit);
+  result.recent = orderedSidebarRecents(result.recent, order, runningIds, limit);
   return result;
 }
 
@@ -541,6 +557,9 @@ export class SidebarTaskHistory {
           !Array.isArray(pages[0]['tasks']) || !hasRunsList) return;
       this.cache.set(scope,new ScheduledChatOrigins(Wire.rows(pages[0],'tasks'),runRows));
       this.revision++;
-    } catch (_) { /* Keep the last successful read for this Hub and assistant. */ }
+    } catch (_) {
+      // Keep the last successful read for this Hub and assistant.
+      return;
+    }
   }
 }

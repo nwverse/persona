@@ -10,17 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func runtimeWaitFixture(t *testing.T) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func runtimeWaitFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	s, f, task, worker, now := automaticFixture(t, "")
-	s.todos.mu.Lock()
-	s.todos.activeBySession = map[[2]string]string{{worker.MachineID, worker.SessionID}: task.ID}
-	s.todos.todos[task.ID].Agents[0].LinkedAt = now.Add(-2 * time.Hour)
-	s.todos.mu.Unlock()
+	replaceActiveForTest(s, map[[2]string]string{{worker.MachineID, worker.SessionID}: task.ID})
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Agents[0].LinkedAt = now.Add(-2 * time.Hour) })
 	return s, f, task, worker, now
 }
 
@@ -153,7 +152,7 @@ func TestDoneWithUnobservedExternalWaitCannotBackfillPark(t *testing.T) {
 	if _, ok := runtimeCloseoutPark(got, now); !ok {
 		t.Fatal("expected the timer-only progress wait to qualify for parking")
 	}
-	s.noteProgress(t.Context(), task.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: now})
+	s.noteProgress(t.Context(), task.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, At: now})
 	got = todoNow(s, task.ID)
 	if park, ok := runtimeCloseoutPark(got, now); ok {
 		t.Fatalf("legacy done report qualified for parking: %+v", park)
@@ -217,10 +216,9 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 				wait.Until = deadline
 			}
 			if tc.legacy {
-				s.todos.mu.Lock()
-				row := s.todos.todos[task.ID]
-				row.Phase, row.WaitState, row.RuntimeAt = assistantwire.TaskPhaseWaiting, &wait, at
-				s.todos.mu.Unlock()
+				bookEditRuntime(s, task.ID, func(st *stages.TodoStage) {
+					st.Phase, st.WaitState, st.RuntimeAt = assistantwire.TaskPhaseWaiting, &wait, at
+				})
 			} else {
 				c.UpdatedAt = now.Add(time.Minute)
 				f.setSessions(c.MachineID, c)
@@ -288,9 +286,7 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 			s.noReportHold = false
 			f.setSessions("server", proto.Session{MachineID: "server", SessionID: "direction1",
 				Assistant: true, State: proto.StateIdle, Status: proto.StatusIdle})
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Supervision.Supervisor = "direction1"
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "direction1" })
 
 			deadline := at.Add(tc.delay)
 			wait := tc.wait

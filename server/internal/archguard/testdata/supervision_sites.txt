@@ -429,7 +429,6 @@ internal/assistant/supervisors/supervisionstore/store_test.go|TestSupervisorMigr
 internal/assistant/supervisors/supervisionstore/store_test.go|TestSupervisorMigrationAndAPI|Leaders|ab5e47eb87a8755d|2 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
 internal/assistant/task/taskapp/integration/workspace_switch_test.go|TestTaskWorkspaceSwitchesPreserveScopedLedger|Leaders|b3f29ebf96d6b894|1 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
 internal/assistant/task/taskapp/integration/workspace_switch_test.go|TestTaskWorkspaceSwitchesPreserveScopedLedger|Leaders|b3f29ebf96d6b894|2 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
-internal/assistant/task_brief_test.go|TestScopeRiskFollowsDecisionRights|Leaders|6c16390e37873fcd|1 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
 internal/assistant/task_leader_test.go|TestNeedsUserFromTaskLeaderIsReviewedByMain|Leaders|6c16390e37873fcd|1 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
 internal/assistant/task_leader_test.go|TestTaskLeaderUnderALeaderConversation|Leaders|6c16390e37873fcd|1 existing fixture or compatibility assertion; new supervision tests use registry-backed roles
 internal/assistant/task_leader_test.go|TestWritableTaskPlanNeedsNoExplicitPermission|Leaders|6c16390e37873fcd|1 existing fixture or compatibility assertion; new supervision tests use registry-backed roles

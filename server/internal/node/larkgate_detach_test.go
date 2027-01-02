@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -30,7 +32,7 @@ func TestRuntimeGateCardKeepsTheCompleteToolInput(t *testing.T) {
 	r.n.mu.Unlock()
 	recordtest.Put(r.n.state, testThread, recordtest.Row{Cwd: cwd, Launcher: "claude"})
 	raw := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"first body\"}"]}`)
-	result := r.n.assistantGateTool(context.Background(), &g, testThread, raw)
+	result := nodeassistant.AssistantGateTool(context.Background(), gateExecDeps{gateCatalogDeps{r.n}}, &g, testThread, raw)
 	r.hub.mu.Lock()
 	created := len(r.hub.created)
 	r.hub.mu.Unlock()
@@ -115,7 +117,7 @@ func TestLarkEditDetachedRetryUsesOriginalApprovalGrant(t *testing.T) {
 	updated, _ := retry["updatedInput"].(map[string]any)
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
-	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 	if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 		t.Fatalf("edited retry is not the same standalone call: %q\n%+v", innerCommand, v)
 	}

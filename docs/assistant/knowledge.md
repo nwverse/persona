@@ -309,7 +309,7 @@ cannot use this owner path.
     log-<n>.log             # The files read since the last segment was written
 ```
 
-Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the backups taken before each history import run ("History import", "Backups").
+Beside the data directory, `kb-backups/kb-YYYYMMDDHHMMSS.tar.gz` are the history import recovery points ("History import", "Backups").
 
 ## Tags
 
@@ -951,6 +951,22 @@ The owner's `slow` request remains in the existing status file. Its two hours st
 authorized connector read. The program applies the slow variant of the configured profile.
 Set `media: false` to skip attachment downloads for the source.
 
+For a self-hosted source with short-lived cursors, the existing advanced
+`kb.history.sources.<source>` settings accept `very_slow_rest_seconds` as a ceiling
+on the profile's rest after a very slow call. For example, `120` caps a steady
+profile's fifteen-minute rest at two minutes. Omitted or zero keeps the profile's
+default; negative values are rejected and values above 1800 are clamped to 1800
+before duration conversion. The ceiling never lengthens a shorter local rest.
+It applies to both pacing tracks and refreshes at the next gate. It does not
+shorten source-requested pauses or change any remote default without an explicit
+source override. Remove the override or set it to zero to restore the default.
+The ceiling also bounds the extra rest after a second coded read timeout. Before
+sharing a positive override, the host uses a source-free `probe_rest_limit`
+capability request on the version-2 history bridge. An older program that rejects
+the probe receives no new setting: only that source waits with the existing
+extension-update hint, while sources without the override can still run. Standard
+version-2 probes and zero/default source settings retain their previous bytes.
+
 #### Errors and stops
 
 A chat-specific refusal ends that chat. A missing conversation becomes unreadable. A deferred chat
@@ -970,10 +986,27 @@ The import holds `history/run.lock` for a round. It honors a prior manager's lea
 The log records call counts, timings, result codes and control events in `history/log-YYYY-MM-DD.jsonl`.
 The status tool and supervised jobs read the same plan, STOP and per-chat checkpoints. Source pauses
 and historical pace records remain in `history/status.json`. Unknown fields survive updates.
+Empty or invalid known timestamp fields fall back to zero time when status is
+read and are repaired on the next successful status update. Valid timestamps,
+counters, control markers and unknown fields survive. Warnings contain only a
+repair count; source content and invalid timestamp values are never logged.
+If either endpoint of a saved quiet interval is invalid or missing, the whole
+interval is discarded. Display-field damage is recoverable per field; corrupt
+source control rows are isolated without clearing healthy source status or
+writing a global STOP. Opaque malformed source rows survive another source's write.
+Malformed file JSON remains an error. Malformed source control records remain
+unavailable for that source rather than silently discarding its control markers.
 
 #### Backups
 
-The import rewrites day files, so once per active import round before the first authorized read the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
+The import rewrites day files, so before the first authorized read each active
+round requires a recovery point. A complete nonempty backup no older than six
+hours can be reused, including after a restart. Reuse verifies the tar stream,
+expected data-directory prefix and gzip checksum/trailer, without walking the
+live data directory or recompressing it. The window is measured from the UTC
+filename timestamp and is never extended by reuse. Future-dated, temporary,
+linked, empty, truncated or corrupt archives cannot satisfy this check. Without
+a reusable recovery point, the data directory is archived to `<parent of the data directory>/kb-backups/kb-YYYYMMDDHHMMSS.tar.gz`
 (UTC; written to a temporary name and renamed; the file 0600, the directory 0700). Every `attachments/` directory is left out (never rewritten by the import, and possibly tens
 of gigabytes), and so are the search index (`.search/`: built again from the files wherever they are restored), the lock files and anything that is not a regular file or a directory. A data directory that is a link is archived where it leads, and a
 backup that would hold no file fails (the import's own plan is there at least), so an empty archive never counts as one of the three. If the backup fails, the run does not
@@ -1568,7 +1601,7 @@ original update behavior.
 - Historical associations and summaries remain on disk; linked-entity rosters and project deduplication member counts omit ignored/self accounts without deleting those records. `kb.list` for people omits ignored accounts before ranking and pagination, so totals and offsets count only listed people; self accounts remain listed. Ignored accounts can still be explicitly read by ID with `kb.get` and corrected with `kb.update`. This does not synchronize `self` into the separate encrypted `kb.owner` record.
 - Manual writes lock fields touched by default, including person `note` and `status`, summaries, project descriptions and associations. Background writes reread current protected fields at write time so corrections made during a model call cannot be overwritten by stale objects.
 - `lock: false` adds no locks in this update, letting extensions choose continued background maintenance; it does not remove existing locks. Legacy `locked` tag protection remains effective.
-- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases` remove associations or project aliases, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` applies to projects. The user's removals also keep that one link out of automatic writes ("Removed links" below).
+- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases`, `remove_dirs` remove associations, project aliases or project code directories, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` and `remove_dirs` apply to projects. `dirs` entries are `<machine>:<path>` in the machine's own path syntax, stored cleaned (`kb/project_dirs.go`): an entry naming no directory is left out, and `remove_dirs` takes one off however it is written (a trailing slash, `C:/` for `C:\`, Windows case), on the machine it names only. Without a machine, `C:\code`, `c:\code` and `C:/code` are Windows paths, while `c:/code` is `/code` on a machine named `c`. The user's removals also keep that one link out of automatic writes ("Removed links" below).
 - Automatic deduplication skips manually protected projects and associations. Explicit merging retains existing merge precedence, updates locked reverse associations and concatenates both pinned values; the source remains a merged record with its original protected metadata readable.
 
 For example, remove a project member while recording a confirmed fact:
@@ -1690,7 +1723,7 @@ Every write path (`kb.update`, HTTP `PUT`, the assistant's `kb_update`) takes on
 
 | Kind | Also takes |
 | --- | --- |
-| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
+| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs` / `remove_dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
 | chats | `name`, `summary`, `projects` / `remove_projects`, `remove_people` |
 | people | `note`, `status`, `profile`, `projects` / `remove_projects`, `remove_chats` |
 | docs, meetings, events | `note`, `projects` / `remove_projects` |
@@ -1755,10 +1788,16 @@ An extension that curates (a daily and weekly pass: triage, sourced summaries, d
 
 ### Placing Agent sessions in projects (#19980)
 
-By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. That
-cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land in the one
-project that owns the directory. An extension that can tell what a session works on (from its content, a to-do, a
-ticket) says so with a **placement**:
+By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. A
+directory above one Persona keeps for itself, such as the home directory above `~/.persona`, does not reach into it:
+neither the state directory (`~/.persona`, or the `PERSONA_HOME` configured on the knowledge base's computer, with the
+assistant's, the tracks' and the managers' directories), nor the knowledge base, nor `task-workspaces/` and to-do
+folders (`scratch/todo_…`) under another work root (`PERSONA_WORK_DIR`). Only an entry at or below such a directory
+holds what runs there.
+
+That default cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land
+in the one project that owns the directory. An extension that can tell what a session works on (from its content, a
+to-do, a ticket) says so with a **placement**:
 
 - `PUT /api/v1/kb/agent-projects/<machine>~<session>` with `{"projects": [...]}` (scope `kb.write`) names the projects,
   each by slug, else by name or alias the way every other reference to a project is resolved (a name beats an alias,
@@ -2273,6 +2312,32 @@ read from disk):
 At 396,000 lines (36,000 day files): cold Find 0.25 s → 0.15 s for a rare or absent word and unchanged, 0.27 s, for a word on every line (a chat
 has 18 days there, fewer than the first round reads); `kb_search` for an absent word 0.74 s → 0.10 s; the first index takes 2 s and 27 MB. With
 the one repeated line the benchmarks used before, the 4M index is 22 MB and builds in 14 s: measure an index on text that varies.
+
+## Optional storage and context SPIs (`BlobCodec` and `ContextBackend`)
+
+Local plaintext Markdown and JSON files under `~/.persona/data` (with the PostgreSQL index) remain the sole default
+source of truth for self-hosted Persona installations. `server/internal/kbwire` and `server/internal/kb` expose two
+minimal, domain-neutral, disabled-by-default Go interfaces for deployments that want opt-in storage-layer envelope
+codecs or external context indexing without embedding vendor SDKs in Persona Core:
+
+- **`BlobCodec` (`WithBlobCodec`, `Store.SetBlobCodec`)**: defines `Seal(ctx, scope, aad, plaintext)` and `Open(ctx, scope, aad, ciphertext)`
+  with opaque `KeyScope` tags (`ScopePersonal = "personal"` and `SharedKeyScope(groupID)` producing `"shared:<group_id>"`).
+  The default `IdentityBlobCodec` (and an unset `nil` codec) keeps the unchanged plaintext fast path with zero extra
+  allocation or format change. Use `NewStoreWithOptions` or `OpenReadOnlyWithOptions` with `WithBlobCodec` so startup
+  ingest/recording recovery and read-only metadata validation use the codec from the start, and
+  `Store.SearchAgentBackground` or `SearchAgentBackgroundWithOptions` when searching background excerpts in a sealed
+  archive. When configured, core entity metadata (`meta.json`, `<id>.json`) and summaries (`summary.md`) are sealed
+  before atomic temp-file replacement and opened on read with deterministic AAD (`kb/v1/<kind>/<id>/<file>`). Any
+  `Seal` or `Open` error fails closed without corrupting or overwriting existing files.
+- **`ContextBackend` (`WithContextBackend`, `Store.SetContextBackend`, `Store.SearchExternalContext`)**: defines
+  post-commit mutation callbacks (`PutEntity(ctx, EntityEnvelope)` and `DeleteEntity(ctx, EntityRef)`) and federated
+  external retrieval (`SearchContext(ctx, ContextQuery)` returning `[]ContextHit`), with closed `ContextEntityKind`
+  values, per-kind `ContextEntityID` validation (`ParseEntityRef`, `ContextQuery.Validate`), and `NoopContextBackend`
+  (and unset `nil`) as the zero-overhead default. All `PutEntity` and `DeleteEntity` callbacks run strictly *after*
+  local atomic file commits and *after* every `Store` lock (including outer `applyMu`, `ingestMu`, `chatMu`, `personMu`,
+  `topicMu`, `docMu`, and `recMu`) has been released, so external backends cannot deadlock re-entrant reads/writes or
+  affect local crash recovery; callback errors never roll back committed local files and can be observed via
+  `Store.SetContextBackendErrorHandler`.
 
 ## Pages (checked with real data 2026-10-31)
 

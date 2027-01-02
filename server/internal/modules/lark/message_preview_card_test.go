@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
@@ -17,7 +18,7 @@ func TestPermissionCardRendersMessagePreviewAndTruncationNotice(t *testing.T) {
 	ix := syntheticOutboundPermission(botKey, []proto.SenderOption{
 		{Key: botKey, Label: "Team Bot", Identity: proto.OutboundIdentityBot},
 	})
-	ix.EditableText = strings.Repeat("x", maxEditInputRunes+50)
+	ix.EditableText = strings.Repeat("x", botcard.MaxEditInputRunes+50)
 	ix.MessagePreview = &proto.ApprovalMessagePreview{
 		Channel:        "message_send",
 		Operation:      "send",
@@ -45,7 +46,7 @@ func TestPermissionCardRendersMessagePreviewAndTruncationNotice(t *testing.T) {
 		t.Fatal("expected edit_text_too_long_in_card note")
 	}
 
-	longBody := strings.Repeat("A", maxMessagePreviewRunes+120)
+	longBody := strings.Repeat("A", botcard.MaxMessagePreviewRunes+120)
 	ix.MessagePreview = &proto.ApprovalMessagePreview{
 		Channel:       "message_send",
 		Operation:     "send",
@@ -101,7 +102,7 @@ func TestPermissionCardTruncatedPreviewWithoutOriginalRunesUsesGenericNotice(t *
 		Channel:          "mcp_outward",
 		Operation:        "write",
 		TargetName:       "Ops room",
-		Body:             strings.Repeat("D", maxMessagePreviewRunes+120),
+		Body:             strings.Repeat("D", botcard.MaxMessagePreviewRunes+120),
 		Truncated:        true,
 		TruncationReason: proto.MessagePreviewTruncationPreview,
 	}
@@ -114,7 +115,7 @@ func TestPermissionCardTruncatedPreviewWithoutOriginalRunesUsesGenericNotice(t *
 		Channel:    "message_send",
 		Operation:  "send",
 		TargetName: "Ops room",
-		Body:       strings.Repeat("A", maxMessagePreviewRunes+120),
+		Body:       strings.Repeat("A", botcard.MaxMessagePreviewRunes+120),
 	}
 	js, _ = parseCardMap(t, interactionCard(i18n.En, ix, assistantwire.AskView{Agent: "Persona", Tool: "Send message"}))
 	if !strings.Contains(js, "2620") || strings.Contains(js, "full length is unavailable") {
@@ -152,7 +153,7 @@ func TestPermissionPreviewReviewGateCases(t *testing.T) {
 		"absent":                       {proto.Interaction{Kind: proto.IxPermission, ToolName: "larkx_send"}, true},
 		"blank body":                   {proto.Interaction{Kind: proto.IxPermission, ToolName: "larkx_send", MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: "  "}}, true},
 		"requires review":              {proto.Interaction{Kind: proto.IxPermission, ToolName: "larkx_send", RequiresReview: true, MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: "hi"}}, true},
-		"card clipped":                 {proto.Interaction{Kind: proto.IxPermission, ToolName: "larkx_send", MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: strings.Repeat("x", maxMessagePreviewRunes+1)}}, true},
+		"card clipped":                 {proto.Interaction{Kind: proto.IxPermission, ToolName: "larkx_send", MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: strings.Repeat("x", botcard.MaxMessagePreviewRunes+1)}}, true},
 		"requires review non outward":  {proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", RequiresReview: true}, true},
 		"exact owner proposal":         {proto.Interaction{Kind: proto.IxPermission, ToolName: "owner_action_item", OutwardWrite: true, OwnerProposal: true, ApprovalBatchID: "batch_1"}, false},
 		"owner proposal without batch": {proto.Interaction{Kind: proto.IxPermission, ToolName: "owner_action_item", OutwardWrite: true, OwnerProposal: true}, true},
@@ -280,12 +281,12 @@ func TestPermissionReviewGateProperty(t *testing.T) {
 		case "truncated":
 			ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hi", Truncated: true}
 		case "too_long":
-			ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: strings.Repeat("x", maxMessagePreviewRunes+1)}
+			ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: strings.Repeat("x", botcard.MaxMessagePreviewRunes+1)}
 		case "full":
 			ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hello"}
 		}
 		blocked := permissionNeedsFullReview(ix)
-		if want := ix.RequiresReview || !outwardBodyFullyVisible(ix); blocked != want {
+		if want := ix.RequiresReview || !botcard.OutwardBodyFullyVisible(ix); blocked != want {
 			rt.Fatalf("blocked=%v want=%v ix=%+v", blocked, want, ix)
 		}
 		js, root := parseCardMap(t, interactionCard(i18n.En, ix, outwardGateView()))

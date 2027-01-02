@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/nodeadapters"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -41,8 +42,8 @@ func (n nodeRepositoryAdapters) NodeProviders(ctx context.Context) []repository.
 type taskRepoMachineKey struct{}
 
 func (s *Service) withTaskRepoMachine(ctx context.Context, taskID string) context.Context {
-	if task, ok := s.todoNow(taskID); ok {
-		if machine := lastAgent(task).MachineID; machine != "" {
+	if task, ok := s.book().Now(taskID); ok {
+		if machine := todobook.LastAgent(task).MachineID; machine != "" {
 			return context.WithValue(ctx, taskRepoMachineKey{}, machine)
 		}
 	}

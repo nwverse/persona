@@ -46,7 +46,8 @@ const goBack = () => act(async () => {
 
 beforeAll(async () => {
   await initI18n("en");
-});
+  await import("./GitPanel"); // the side panel draws it from a chunk of its own
+}, 60_000);
 
 beforeEach(async () => {
   media.narrow = true;

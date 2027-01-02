@@ -64,7 +64,7 @@ func UpdateFields(u Update) []string {
 	var fields []string
 	for key, set := range map[string]bool{
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
-		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
+		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs)+len(u.RemoveDirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
 		"pinned": u.Pinned != nil, "communication_style": u.CommunicationStyle != nil,
 	} {
@@ -298,6 +298,8 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 	}
 	profile := u.Profile // the extension's own profile: nobody else's to conflict with (profile.go)
 	u.Profile = nil
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if kind == KindProject {
@@ -477,6 +479,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 		s.mu.Lock()
 	}
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		if kind == KindChat {
 			s.mu.Unlock()
@@ -487,6 +490,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 		}
 		if err == nil && changed {
 			s.notify(kind, id, "metadata")
+			s.notifyContextPut(kind, id, committedMeta, "", false)
 		}
 	}()
 	if kind == KindChat {
@@ -496,13 +500,13 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 	}
 	path := s.entityPath(kind, id)
 	current := map[string]json.RawMessage{}
-	read := readJSON
+	read := s.readCodecJSON
 	var replayEdit replayMetadataEdit
 	if len(replay) != 0 {
 		replayEdit = replay[0]
 	}
 	if replayEdit.opID != "" {
-		read = readRegularJSONStrict
+		read = s.readCodecJSONStrict
 	}
 	exists, err := read(path, &current)
 	if err != nil || !exists {
@@ -541,7 +545,10 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 	after, _ := json.Marshal(next)
 	changed = !bytes.Equal(before, after)
 	if changed {
-		err = writeJSON(path, next)
+		err = s.writeEntityJSON(kind, id, path, next)
+		if err == nil {
+			committedMeta = after
+		}
 	}
 	return err
 }

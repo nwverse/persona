@@ -21,7 +21,7 @@ func newDismissals(s *Service) *acceptance.Dismissals {
 
 // currentDecisionReview names the latest review while it waits for the owner, not the separately generated acceptance
 // ask. Legacy needs_user reviews can have only a note and no ask; nothing is synthesized.
-func currentDecisionReview(t Todo) *projection.DecisionReview {
+func currentDecisionReview(t todobook.Todo) *projection.DecisionReview {
 	v := t.Supervision
 	if t.DoneAt != nil || v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
 		return nil
@@ -68,21 +68,7 @@ func (s *Service) changeDecisionDismissalLocked(ctx context.Context, turn *accep
 	if !readable {
 		return nil, acceptance.ErrStore
 	}
-	// Freeze the review until the change is stored. No task field is changed.
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t, ok := s.todos.todos[id]
-	if !ok {
-		return nil, acceptance.ErrReviewChanged
-	}
-	r := currentDecisionReview(copyTodoLocked(t))
-	if r == nil || !r.ReviewAt.Equal(at) || a.IsDecision() && !a.AcceptedAt.IsZero() && !a.AskedAt.Before(r.ReviewAt) {
-		return nil, acceptance.ErrReviewChanged
-	}
-	if undo {
-		return s.dismissals.Undo(ctx, turn, *r, receipt)
-	}
-	return s.dismissals.Dismiss(ctx, turn, *r)
+	return s.book().ChangeDecisionReview(ctx, id, at, a.IsDecision(), a.AcceptedAt, a.AskedAt, turn, s.dismissals, undo, receipt)
 }
 
 func (s *Service) taskReviewDismissalRoutes() {

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -35,7 +36,7 @@ func testInboxAssociationOutboundChat(t *testing.T, recalled bool) {
 	todo := agentTask(t, s, f)
 	ref := todo.Agents[0]
 	now := time.Now()
-	store.rows = []db.SentAsUser{{Connector: connector.Lark, At: now.Add(-time.Minute),
+	store.rows = []connectorwire.SentAsUser{{Connector: connector.Lark, At: now.Add(-time.Minute),
 		Target: replyJSON(t, map[string]string{"method": "POST", "path": "/conversations/test-chat/messages"}),
 		Origin: replyJSON(t, SessionRef{MachineID: ref.MachineID, SessionID: ref.SessionID})}}
 	if recalled {

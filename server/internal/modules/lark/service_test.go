@@ -512,8 +512,8 @@ type fakeCore interface {
 	ChatNow() time.Time
 	PostNow() time.Time
 	PostLater(d time.Duration, f func())
-	CanSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool
-	ResolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool)
+	CanSendLocalImage(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool
+	ResolveAnswerImage(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool)
 }
 
 func given(c fakeCore) Start {
@@ -803,22 +803,25 @@ func (s *Service) SecondOpinion() assistantwire.CardReview {
 	return s.secondOpinion
 }
 
-func (s *Service) CanSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool {
+func (s *Service) CanSendLocalImage(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool {
 	s.tmu.Lock()
 	fn := s.canSendLocalImage
 	s.tmu.Unlock()
 	if fn != nil {
-		return fn(ctx, machine, sessionCwd, isNew)
+		return channel.PrivateReply(run.Ext) && run.TargetKind != channel.TargetAgent && fn(ctx, run.MachineID, sessionCwd, isNew)
 	}
 	return false
 }
 
-func (s *Service) ResolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool) {
+func (s *Service) ResolveAnswerImage(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool) {
 	s.tmu.Lock()
 	fn := s.resolveAnswerImage
 	s.tmu.Unlock()
 	if fn != nil {
-		return fn(ctx, machine, allowLocal, address)
+		if run == nil {
+			return fn(ctx, "", false, address)
+		}
+		return fn(ctx, run.MachineID, channel.PrivateReply(run.Ext) && run.TargetKind != channel.TargetAgent, address)
 	}
 	return channel.Blob{}, false
 }

@@ -154,7 +154,7 @@ func TestSubscribeWhileARestartedManagerWaitsForTheComputer(t *testing.T) {
 	// The watch is still out, waiting for the node: the ping did not just follow a call that failed at once. The
 	// manager's own catch-up (watchAgain, run when the new manager attaches) may queue a second sync for the same
 	// session behind the subscriber's, so the slot is held by one or more calls, not exactly one.
-	m := mh.h.localMachine("box")
+	m := mh.h.reg().MachineByID("box")
 	eventually(t, readLoopLimit, "the watch still waiting for the node", func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()

@@ -6,39 +6,42 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchtest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func spawnFixture(t *testing.T, launcher, mode string) (*Service, *fakeHub, Todo) {
+func spawnFixture(t *testing.T, launcher, mode string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
-	return spawnFixtureOn(t, launcher, mode, nil)
+	return spawnFixtureOn(t, launcher, mode, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
 }
 
-func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service, *fakeHub, Todo) {
+func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	// Install metadata before any asynchronous dispatch starts using the hub.
 	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
 	// An ordinary worker, not a task leader, may split sessions within its existing assignment.
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = "manual" })
 	f.launcherList = []proto.Launcher{{Name: launcher, Agent: launcher}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: launcher, Launcher: launcher,
 		Cwd: "/code/app", PermissionMode: mode, Status: proto.StatusWorking})
@@ -60,7 +63,7 @@ func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	if res.IsError {
 		t.Fatal(res.Content)
 	}
-	var out map[string]string
+	var out map[string]any
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -85,13 +88,13 @@ func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	}
 }
 
-func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
+func spawnKBFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.hello.KB = &KBSettings{}
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
+	s := newServiceOnOpts(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, Options{KB: &knowledge.Options{Dir: t.TempDir()}})
 	t.Cleanup(s.knowledge.End)
 	shortSupervise(t, s)
 	f.setHello(func(h *Hello) { h.Assistant.MachineID = "server" })
@@ -100,9 +103,7 @@ func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = "manual" })
 	f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Launcher: "codex",
 		Cwd: "/code/app", PermissionMode: "plan", Status: proto.StatusWorking})
@@ -143,9 +144,7 @@ func TestTaskSpawnExplicitProjectAndDirectionBeatForeignCwd(t *testing.T) {
 				t.Fatal(err)
 			}
 			if ownership == "todo" {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Project = "explicit"
-				s.todos.mu.Unlock()
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Project = "explicit" })
 			} else {
 				setSettings(t, s, func(v *Settings) { v.Main = "main"; v.Leaders = []string{"conv1"} })
 				editDirections(t, s, func(m map[string]*directionowner.Direction) {
@@ -201,21 +200,18 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			s, f, todo := spawnFixture(t, "codex", "plan")
 			mid, sid := "box", "s1"
-			s.todos.mu.Lock()
 			switch state {
 			case "unlinked":
 				sid = "unrelated"
 			case "other-machine":
 				mid = "other"
 			case "released":
-				delete(s.todos.activeBySession, [2]string{mid, sid})
+				bookDeleteActiveSession(s, mid, sid)
 			case "done":
-				now := time.Now()
-				s.todos.todos[todo.ID].DoneAt = &now
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { now := time.Now(); t.DoneAt = &now })
 			case "unsupervised":
-				s.todos.todos[todo.ID].Supervision = nil
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision = nil })
 			}
-			s.todos.mu.Unlock()
 			n := len(f.starts)
 			if res := s.mcpCall(context.Background(), mid, sid, "task_spawn", json.RawMessage(spawnArgs), false); !res.IsError ||
 				len(f.starts) != n || toolListed(s.sessionMCPTools(context.Background(), mid, sid, false, false), "task_spawn") {
@@ -225,36 +221,11 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 	}
 }
 
-func TestTaskSpawnDoesNotElevatePermissions(t *testing.T) {
-	for _, tc := range []struct{ launcher, mode, ceiling, want string }{
-		{"codex", "plan", "full", "plan"},
-		{"claude", "default", "full", "default"},
-		{"codex", "default", "workspace", "default"},
-		{"claude", "bypassPermissions", "workspace", "default"},
-		{"claude", "plan", "full", "plan"},
-		{"codex", "", "full", "bypassPermissions"}, // the original assignment's persisted mode
-	} {
-		t.Run(tc.launcher+"/"+tc.mode, func(t *testing.T) {
-			s, f, _ := spawnFixture(t, tc.launcher, tc.mode)
-			s.recordCustodyResolvedLaunch(t.Context(), "box", "s1", assistantwire.ResolvedLaunchWire{Runtime: tc.launcher, Capability: tc.ceiling}, launchCustodyMeta{})
-			res := s.mcpCall(t.Context(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
-			if res.IsError {
-				t.Fatal(res.Content)
-			}
-			if got := f.starts[len(f.starts)-1]["permission_mode"]; got != tc.want {
-				t.Fatalf("child mode = %v, want %s", got, tc.want)
-			}
-		})
-	}
-}
-
 // A spawned child is the one bounded layer (#11999): discovery hides task_spawn and a direct call is refused
 // before any start or link, so a second layer cannot be formed even with repeated attempts.
 func TestTaskSpawnRefusesASpawnedCaller(t *testing.T) {
 	s, f, todo := spawnFixture(t, "codex", "plan")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = sourceSpawned
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = sourceSpawned })
 	ctx := context.Background()
 	if tools := s.sessionMCPTools(ctx, "box", "s1", false, false); toolListed(tools, "task_spawn") {
 		t.Fatalf("task_spawn listed for a spawned caller: %+v", tools)
@@ -320,9 +291,7 @@ func TestTaskSpawnComparesTodoNotesWithoutPlan(t *testing.T) {
 	if err := s.patchPlanTask(ctx, todo.PlanID, 0, func(task *PlanTask) { task.TodoID = "" }); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Notes = "legacy notes: investigate the flaky queue"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Notes = "legacy notes: investigate the flaky queue" })
 	n := len(f.starts)
 	args := json.RawMessage(`{"title":"x","prompt":"  legacy notes: investigate the flaky queue  "}`)
 	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); !res.IsError || len(f.starts) != n {
@@ -430,6 +399,7 @@ func TestTaskSpawnModelFollowsTheAssignment(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			ctx = devicewire.WithSourcePermission(ctx, testSourcePermission("s1", "task_spawn", json.RawMessage(spawnArgs), "prompting"))
 			res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 			if res.IsError {
 				t.Fatal(res.Content)
@@ -562,7 +532,7 @@ func TestTaskSpawnKeepsExactGatewayID(t *testing.T) {
 	}
 }
 
-func TestTaskSpawnAmbiguousContinuationAssignmentStaysReadOnly(t *testing.T) {
+func TestTaskSpawnAmbiguousContinuationAssignmentCannotSupplyPermissions(t *testing.T) {
 	s, f, todo := spawnFixture(t, "codex", "")
 	ctx := context.Background()
 	if err := s.patchPlanTask(ctx, todo.PlanID, 0, func(task *PlanTask) { task.TodoID = "" }); err != nil {
@@ -575,12 +545,10 @@ func TestTaskSpawnAmbiguousContinuationAssignmentStaysReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	n := len(startsOf(f))
 	res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
-	if res.IsError {
-		t.Fatal(res.Content)
-	}
-	if got := f.starts[len(f.starts)-1]["permission_mode"]; got != "plan" {
-		t.Fatalf("ambiguous current assignments elevated the child to %v", got)
+	if !res.IsError || !strings.Contains(resultText(res), "verify") || len(startsOf(f)) != n {
+		t.Fatalf("unknown parent permission admitted: %v", res)
 	}
 	if _, _, _, err := s.remedyOf(ctx, todo.ID); !errors.Is(err, errTaskNotInPlan) {
 		t.Fatalf("ambiguous current assignments did not fail retry/remedy closed: %v", err)
@@ -611,10 +579,7 @@ func TestTaskSpawnFailureDoesNotLeaveAnUntrackedChild(t *testing.T) {
 				f.failStart = errors.New("start refused")
 			} else {
 				f.onStart = func(_ *fakeHub, _ map[string]any) {
-					s.todos.mu.Lock()
-					now := time.Now()
-					s.todos.todos[todo.ID].DoneAt = &now
-					s.todos.mu.Unlock()
+					bookEditRow(s, todo.ID, func(t *todobook.Todo) { now := time.Now(); t.DoneAt = &now })
 				}
 			}
 			res := s.mcpCall(context.Background(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
@@ -668,6 +633,7 @@ func TestTaskSpawnCodexEffortSkipsParentRouteNotice(t *testing.T) {
 					f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
 				}
 			}
+			ctx = devicewire.WithSourcePermission(ctx, testSourcePermission("s1", "task_spawn", json.RawMessage(spawnArgs), "bypass"))
 			res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 			if res.IsError {
 				t.Fatalf("task_spawn failed: %+v", res.Content)
@@ -692,6 +658,150 @@ func TestTaskSpawnCodexEffortSkipsParentRouteNotice(t *testing.T) {
 						t.Fatalf("%s: spawned subagent emitted parent codex notice: %+v", conv, item)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestChildLaunchMatrix(t *testing.T) {
+	for _, tool := range []string{"a2a_send", "dispatch_start", "task_spawn"} {
+		for _, source := range []string{"trusted", "guest", "inbox", "wake", "external-turn", "unverified"} {
+			for _, tc := range launchtest.ChildCases(tool, source) {
+				t.Run(tool+"/"+tc.Name+"/"+source, func(t *testing.T) {
+					runChildLaunch(t, tc, tool, source, false)
+				})
+			}
+		}
+	}
+}
+
+func TestDerivedLaunchRechecksQueueWithoutReissuing(t *testing.T) {
+	for _, tc := range launchtest.QueuedCases() {
+		t.Run(tc.Name, func(t *testing.T) {
+			runChildLaunch(t, tc, "a2a_send", "trusted", true)
+		})
+	}
+}
+
+func runChildLaunch(t *testing.T, tc launchtest.ChildCase, tool, source string, queued bool) {
+	ctx := t.Context()
+	machine, sid := "mac", "caller-0001"
+	var s *Service
+	var f *fakeHub
+	var st *memA2AStore
+	raw, dir := tc.Request(t, tool, source, spawnArgs)
+	switch tool {
+	case "task_spawn":
+		machine, sid = "box", "s1"
+		s, f, _ = spawnFixture(t, tc.Launcher(), tc.Current)
+	case "dispatch_start":
+		s, f, _ = newDispatchService(t, true)
+	case "a2a_send":
+		var h *a2aTestHub
+		s, h, st, _, _ = memA2AFixture(t)
+		f = h.fakeHub
+		f.fakeModel(t)
+	}
+	f.mu.Lock()
+	parent, before := tc.Caller(f.sessions[machine][0], tool, source, dir), len(f.starts)
+	f.sessions[machine][0], f.startReply, f.launcherList = parent, tc.Reply, tc.Launchers()
+	f.mu.Unlock()
+	s.models().InvalidateLauncherListCache("box") // the fixture may have read its own list
+	if source == "wake" {
+		s.noteExternalWatchWake(machine, sid, "wake", time.Now(), time.Now())
+	}
+	if source == "external-turn" {
+		ctx = outsideDataTurn(ctx)
+	}
+	s.recordCustodyResolvedLaunch(ctx, machine, sid, tc.ParentLaunch(), launchCustodyMeta{})
+	if tc.Proof != "" {
+		proof := testSourcePermission(sid, tool, raw, tc.Proof)
+		if tc.Name == "misbound" {
+			proof = testSourcePermission(sid, tool, json.RawMessage(`{}`), tc.Proof)
+		}
+		ctx = devicewire.WithSourcePermission(ctx, proof)
+	}
+	res := s.mcpCall(ctx, machine, sid, tool, raw, false)
+	text, failed := resultText(res), res.IsError
+	if st != nil && source == "trusted" && (queued || tc.Want != "" && !failed) {
+		id := tc.PendingID(t, text)
+		if queued {
+			row, limit := tc.AfterAdmission(parent)
+			f.setSessions(machine, row)
+			switch tc.Name {
+			case "archived", "deleted", "hidden", "unlisted-machine":
+				d := newFleetDevs()
+				d.add("box", "box")
+				if tc.Name != "unlisted-machine" {
+					d.add(machine, machine)
+					d.setSessions(machine, []proto.Session{row})
+				}
+				s.devs = d
+			case "missing-parent":
+				f.setSessions(machine)
+			case "disconnected":
+				f.setMachineDown(s, machine, true)
+			case "external-turn":
+				s.autonomyEngine().MarkExternalDataTurn(machine, sid, "external data", time.Now())
+			case "lower":
+				replay := s.mcpCall(t.Context(), machine, sid, tool, raw, false)
+				if got := tc.PendingID(t, resultText(replay)); replay.IsError || got != id {
+					t.Fatalf("replay changed %q to %q", id, got)
+				}
+			case "readonly", "boundary":
+				s.recordCustodyResolvedLaunch(ctx, machine, sid, limit, launchCustodyMeta{})
+			case "legacy-write", "legacy-read":
+				old, err := a2ahop.DecodeA2A(st.A2AGet(ctx, id))
+				if err != nil || old == nil || old.Launch == nil || old.Launch.Resolved == nil {
+					t.Fatalf("missing admission: %v", err)
+				}
+				old.Launch.CallerCeilingSource = "session_mode"
+				if err := s.a2aHop.A2ASave(ctx, st, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		result := processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
+		waitFor(t, "child launch result", func() bool {
+			result, _ = a2ahop.DecodeA2A(st.A2AGet(ctx, id))
+			return result != nil && result.Launch != nil && !result.Launch.Pending
+		})
+		text, failed = string(replyJSON(t, result.View())), result.State == "failed"
+		if queued {
+			processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
+		}
+	}
+	if tc.Name == "full" && source == "trusted" && tool == "task_spawn" && !failed {
+		sibling := json.RawMessage(`{"title":"Second file","prompt":"Update the second file only."}`)
+		second := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(sid, tool, sibling, "bypass")), machine, sid, tool, sibling, false)
+		if second.IsError || len(f.started()) != before+2 {
+			t.Fatal(resultText(second))
+		}
+	}
+	f.mu.Lock()
+	calls := slices.Clone(f.calls)
+	f.mu.Unlock()
+	tc.Check(t, tool, source, dir, f.started()[before:], calls, failed, text)
+}
+
+func TestDerivedLaunchPreservesBoundaries(t *testing.T) {
+	for _, tool := range []string{"task_spawn", "a2a_send", "dispatch_start"} {
+		t.Run(tool, func(t *testing.T) {
+			s, _, _ := spawnFixture(t, "codex", proto.ModeBypass)
+			raw := json.RawMessage(spawnArgs)
+			ctx := devicewire.WithSourcePermission(t.Context(), testSourcePermission("s1", tool, raw, "bypass"))
+			bc := &proto.BoundaryConstraints{NoFileWrites: true, NoGitPushMerge: true}
+			launch := assistantwire.ResolvedLaunchWire{Runtime: "codex", Capability: "full", LegacyMode: proto.ModeBypass, Workdir: "/code/app", BoundaryConstraints: bc}
+			s.recordCustodyResolvedLaunch(ctx, "box", "s1", launch, launchCustodyMeta{})
+			d := assistantwire.LaunchDraftInput{Machine: "box", Workdir: "/code/app"}
+			if _, got, err := s.deriveLaunch(ctx, "box", "s1", tool, raw, &d); err != nil || !got.Equal(bc) {
+				t.Fatalf("boundary=%+v err=%v", got, err)
+			}
+			launch.BoundaryConstraints = &proto.BoundaryConstraints{WritableRoots: []string{"/code/app"}}
+			s.recordCustodyResolvedLaunch(ctx, "box", "s1", launch, launchCustodyMeta{})
+			d.Machine = "remote"
+			if _, _, err := s.deriveLaunch(ctx, "box", "s1", tool, raw, &d); err == nil {
+				t.Fatal("local roots crossed hosts")
 			}
 		})
 	}

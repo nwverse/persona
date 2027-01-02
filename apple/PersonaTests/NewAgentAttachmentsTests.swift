@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// New Agent's attachments (#2321): what the first message says, what holds Start Chat back, and the files of a computer
 /// picked before.

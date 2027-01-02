@@ -124,7 +124,7 @@ func TestTriageRelatedKeysFollowTheSharedCases(t *testing.T) {
 }
 
 func TestTriageDueByUsesUTCWithoutAUserZone(t *testing.T) {
-	td := Todo{ID: "due", DueDate: "2026-11-10"}
+	td := todobook.Todo{ID: "due", DueDate: "2026-11-10"}
 	got, ok := triageDueBy(td, nil)
 	if !ok || got.Location() != time.UTC || got.Format(time.RFC3339) != "2026-11-10T23:59:59Z" {
 		t.Fatalf("nil zone: got %v (%v), ok=%v", got, got.Location(), ok)
@@ -139,7 +139,7 @@ func TestTriageDueByUsesUTCWithoutAUserZone(t *testing.T) {
 // Dismissed agents are not the apps' (formatTodo leaves them out): one still asking does not make the to-do wait.
 func TestTriageTransientReplacementWithTurnErrorOutranksOldInterruption(t *testing.T) {
 	now := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
-	td := Todo{ID: "t", CreatedAt: now.Add(-time.Hour), UpdatedAt: now, Agents: []TodoAgent{
+	td := todobook.Todo{ID: "t", CreatedAt: now.Add(-time.Hour), UpdatedAt: now, Agents: []todobook.TodoAgent{
 		{MachineID: "m", SessionID: "old"}, {MachineID: "m", SessionID: "replacement"},
 	}}
 	old := proto.Session{MachineID: "m", SessionID: "old", State: proto.StateIdle, Status: proto.StatusDone,
@@ -162,8 +162,8 @@ func TestTriageTransientReplacementWithTurnErrorOutranksOldInterruption(t *testi
 func TestTriageLeavesDismissedAgentsOut(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	gone := now.Add(-time.Hour)
-	td := listedTodo{Todo: Todo{ID: "t", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-time.Hour), Origin: "c",
-		Agents: []TodoAgent{{MachineID: "m", SessionID: "ask", DismissedAt: &gone}}}}
+	td := listedTodo{Todo: todobook.Todo{ID: "t", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-time.Hour), Origin: "c",
+		Agents: []todobook.TodoAgent{{MachineID: "m", SessionID: "ask", DismissedAt: &gone}}}}
 	look := lookupOf([]proto.Session{{MachineID: "m", SessionID: "ask", State: proto.StateNeedsYou, UpdatedAt: now}})
 	if got := triageTodo(td, look, now, time.Time{}, time.UTC, false); got.Rule != ruleRest {
 		t.Fatalf("got %+v", got)
@@ -172,9 +172,9 @@ func TestTriageLeavesDismissedAgentsOut(t *testing.T) {
 
 func TestExplicitParkOutranksStoppedExternalWait(t *testing.T) {
 	now := time.Now()
-	todo := listedTodo{Todo: Todo{ID: "example", Stage: "review",
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "worker"}},
-		Supervision: &Supervision{State: todobook.ReviewParked}}}
+	todo := listedTodo{Todo: todobook.Todo{ID: "example", Stage: "review",
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}},
+		Supervision: &todobook.Supervision{State: todobook.ReviewParked}}}
 	session := proto.Session{MachineID: "box", SessionID: "worker", State: proto.StateIdle,
 		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal}}
 	check := func(want, rule string) {
@@ -207,7 +207,7 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 	facts := func() *stages.TodoPRStatus {
 		return &stages.TodoPRStatus{URL: url, State: "open", Review: "approved", Checks: "success", CheckedAt: now}
 	}
-	base := listedTodo{Todo: Todo{ID: "pr", Title: "PR task", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), Origin: "main", PRURL: url}}
+	base := listedTodo{Todo: todobook.Todo{ID: "pr", Title: "PR task", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), Origin: "main", PRURL: url}}
 	withFacts := func() listedTodo {
 		td := base
 		td.PRStatus = facts()
@@ -234,7 +234,7 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 		t.Errorf("unaccepted live task with a fresh open PR: %+v (counts as open: %v)", got, triageCountsAsOpen(live.Todo, got))
 	}
 	accepted := withFacts()
-	accepted.Supervision = &Supervision{Supervisor: "main", State: todobook.ReviewAccepted, Reviews: []TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewAccepted}}}
+	accepted.Supervision = &todobook.Supervision{Supervisor: "main", State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewAccepted}}}
 	got = triageTodo(accepted, nil, now, time.Time{}, time.UTC, false)
 	if got.Section != triageDone || got.Rule != ruleAccepted || triageCountsAsOpen(accepted.Todo, got) {
 		t.Errorf("accepted task with a fresh open PR: %+v (counts as open: %v)", got, triageCountsAsOpen(accepted.Todo, got))
@@ -266,13 +266,13 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 
 	for _, state := range []string{proto.StateWorking, proto.StateNeedsYou} {
 		active := withFacts()
-		active.Agents = []TodoAgent{{MachineID: "m", SessionID: state}}
+		active.Agents = []todobook.TodoAgent{{MachineID: "m", SessionID: state}}
 		look := lookupOf([]proto.Session{{MachineID: "m", SessionID: state, State: state, Status: proto.StatusWorking, UpdatedAt: now}})
 		assertNotPR("active "+state, active, look)
 	}
 
 	decision := withFacts()
-	decision.Supervision = &Supervision{State: todobook.ReviewNeedsUser}
+	decision.Supervision = &todobook.Supervision{State: todobook.ReviewNeedsUser}
 	assertNotPR("owner review", decision, nil)
 	decision = withFacts()
 	decision.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide}}
@@ -285,7 +285,7 @@ func TestTriageWaitingForMergeUsesFreshMatchingPRFacts(t *testing.T) {
 func TestTriageNeverShelvesAConcern(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-5 * 24 * time.Hour)
-	concern := Todo{ID: "c", Kind: db.KindConcern, Origin: "main", CreatedAt: old, UpdatedAt: old}
+	concern := todobook.Todo{ID: "c", Kind: db.KindConcern, Origin: "main", CreatedAt: old, UpdatedAt: old}
 	task := concern
 	task.ID, task.Kind = "t", ""
 	none := lookupOf(nil)
@@ -296,7 +296,7 @@ func TestTriageNeverShelvesAConcern(t *testing.T) {
 		t.Fatalf("a quiet concern: %+v", got)
 	}
 	running := concern
-	running.Agents = []TodoAgent{{MachineID: "m", SessionID: "s"}}
+	running.Agents = []todobook.TodoAgent{{MachineID: "m", SessionID: "s"}}
 	look := lookupOf([]proto.Session{{MachineID: "m", SessionID: "s", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now}})
 	if got := triageTodo(listedTodo{Todo: running}, look, now, time.Time{}, time.UTC, false); got.Section != triageWorking {
 		t.Fatalf("a concern with an agent working: %+v", got)
@@ -312,10 +312,10 @@ func TestTriageNeverShelvesAConcern(t *testing.T) {
 		t.Fatalf("a concern whose agent failed to start days ago: %+v", got)
 	}
 	accepted := concern
-	accepted.Supervision = &Supervision{State: todobook.ReviewAccepted, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, At: old}}}
+	accepted.Supervision = &todobook.Supervision{State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, At: old}}}
 	live := concern
 	live.Delivery = &stages.TodoDelivery{State: stages.DeliveryLive, At: old}
-	for name, c := range map[string]Todo{"accepted": accepted, "deployed": live} {
+	for name, c := range map[string]todobook.Todo{"accepted": accepted, "deployed": live} {
 		if got := triageTodo(listedTodo{Todo: c}, none, now, time.Time{}, time.UTC, false); got.Section != triageOther {
 			t.Fatalf("a %s concern: %+v", name, got)
 		}
@@ -346,12 +346,12 @@ func TestPRFactsCannotReopenCompletedTasks(t *testing.T) {
 		{"deployed concern", "", stages.DeliveryLive, db.KindConcern, false, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			td := Todo{ID: "pr-task", Kind: tc.kind, Origin: "main", CreatedAt: old, UpdatedAt: old,
+			td := todobook.Todo{ID: "pr-task", Kind: tc.kind, Origin: "main", CreatedAt: old, UpdatedAt: old,
 				PRURL: pr, Stage: "review",
 				PRStatus: &stages.TodoPRStatus{URL: pr, State: "open", CheckedAt: now},
 				Delivery: &stages.TodoDelivery{State: tc.delivery, At: old}}
 			if tc.review != "" {
-				td.Supervision = &Supervision{State: tc.review, Reviews: []TaskReview{{Verdict: tc.review, At: old}}}
+				td.Supervision = &todobook.Supervision{State: tc.review, Reviews: []todobook.TaskReview{{Verdict: tc.review, At: old}}}
 			}
 			if tc.closed {
 				td.DoneAt = &old
@@ -372,12 +372,12 @@ func TestPRFactsCannotReopenCompletedTasks(t *testing.T) {
 
 func TestTriageDeferredWorkCardNotInterrupted(t *testing.T) {
 	now := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
-	td := Todo{
+	td := todobook.Todo{
 		ID:        "t-deferred",
 		CreatedAt: now.Add(-time.Hour),
 		UpdatedAt: now,
 		Origin:    "main",
-		Agents:    []TodoAgent{{MachineID: "m4", SessionID: "s1"}},
+		Agents:    []todobook.TodoAgent{{MachineID: "m4", SessionID: "s1"}},
 	}
 	base := proto.Session{
 		MachineID:     "m4",
@@ -413,29 +413,25 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	s, _ := newQuietService(t)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	failedAt, cancelAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
-	failedLogin := &Todo{ID: "todo_fail_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
-	failedDocs := &Todo{ID: "todo_fail_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
-	activeLogin := &Todo{ID: "todo_active_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: now.Add(-10 * time.Minute)}
-	cancelledDocs := &Todo{ID: "todo_cancel_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, CancelledAt: &cancelAt, DoneBy: db.DoneByCancelled}
-	openConcernDocs := &Todo{ID: "todo_concern_docs", Title: "Update account guide", Kind: db.KindConcern, CreatedAt: cancelAt, UpdatedAt: now.Add(-30 * time.Minute)}
-	failedClosedPlan := &Todo{ID: "todo_fail_closed_plan", Title: "Deploy billing service", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "no launcher"}
-	doneClosedPlan := &Todo{ID: "todo_done_closed_plan", Title: "Verify billing rollout", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, DoneBy: db.DoneByReview}
+	failedLogin := &todobook.Todo{ID: "todo_fail_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	failedDocs := &todobook.Todo{ID: "todo_fail_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "box offline"}
+	activeLogin := &todobook.Todo{ID: "todo_active_login", Title: "Fix login crash #512", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: now.Add(-10 * time.Minute)}
+	cancelledDocs := &todobook.Todo{ID: "todo_cancel_docs", Title: "Update account guide", PlanID: "plan_batch", CreatedAt: cancelAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, CancelledAt: &cancelAt, DoneBy: db.DoneByCancelled}
+	openConcernDocs := &todobook.Todo{ID: "todo_concern_docs", Title: "Update account guide", Kind: db.KindConcern, CreatedAt: cancelAt, UpdatedAt: now.Add(-30 * time.Minute)}
+	failedClosedPlan := &todobook.Todo{ID: "todo_fail_closed_plan", Title: "Deploy billing service", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "no launcher"}
+	doneClosedPlan := &todobook.Todo{ID: "todo_done_closed_plan", Title: "Verify billing rollout", PlanID: "plan_done", CreatedAt: failedAt, UpdatedAt: cancelAt, DoneAt: &cancelAt, DoneBy: db.DoneByReview}
 
 	somedayUntil := now.Add(24 * time.Hour)
-	somedayDocs := &Todo{
+	somedayDocs := &todobook.Todo{
 		ID: "todo_someday_docs", Title: "Update docs", SomedayUntil: &somedayUntil,
 		CreatedAt: now.Add(-20 * time.Minute), UpdatedAt: now,
 	}
-	all := []*Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, somedayDocs, failedClosedPlan, doneClosedPlan}
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = make(map[string]*Todo, len(all))
-	s.todos.childrenByTodo, s.todos.closedByRelation, s.todos.byWorkIdentity = nil, nil, nil
+	all := []*todobook.Todo{failedLogin, failedDocs, activeLogin, cancelledDocs, openConcernDocs, somedayDocs, failedClosedPlan, doneClosedPlan}
+	seed := map[string]*todobook.Todo{}
 	for _, td := range all {
-		s.todos.todos[td.ID] = td
-		s.todos.indexTodoLocked(td, true)
+		seed[td.ID] = td
 	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, seed)
 
 	rows := make([]listedTodo, len(all))
 	for i, td := range all {
@@ -455,11 +451,7 @@ func TestTodoBookSupersededActiveReplacementAndPlanIsolation(t *testing.T) {
 	if !gotTriage[failedLogin.ID] || gotTriage[failedDocs.ID] || !gotTriage[failedClosedPlan.ID] {
 		t.Fatalf("triageSupersededFailedStarts = %v", gotTriage)
 	}
-	s.todos.mu.Lock()
-	s.todos.indexTodoLocked(activeLogin, false)
-	activeLogin.Title = "Completely unrelated follow-up"
-	s.todos.indexTodoLocked(activeLogin, true)
-	s.todos.mu.Unlock()
+	bookEditRow(s, activeLogin.ID, func(t *todobook.Todo) { t.Title = "Completely unrelated follow-up" })
 	if target, ok := s.todoSupersededFor([]listedTodo{{Todo: *failedLogin}}, now)[failedLogin.ID]; ok {
 		t.Fatalf("after retitling activeLogin, failedLogin should no longer be superseded; got %v", target)
 	}

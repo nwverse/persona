@@ -29,8 +29,8 @@ func WithIdleReceipt(ctx context.Context, rows *record.Store, id string, policy 
 // BeforeInput runs under the conversation life lease. A successful explicit
 // compaction satisfies the idle gate for this message as well.
 func (c Compactions) BeforeInput(ctx context.Context, p *Process, text string, images []proto.Image, wait time.Duration, usage func(string) (int, int)) error {
-	g := &compactGate{Compactions: c, p: p, wait: wait, usage: usage}
-	done, err := compactbeforeinput.RunExplicit(ctx, g, compactbeforeinput.NewRequest(p.ID(), text, images))
+	g := &compactGate{Compactions: c, p: p, usage: usage}
+	done, err := compactbeforeinput.RunExplicit(ctx, g, compactbeforeinput.NewRequest(p.ID(), text, images).WithTimeout(CompactTimeout))
 	if err != nil || done {
 		return err
 	}
@@ -39,13 +39,12 @@ func (c Compactions) BeforeInput(ctx context.Context, p *Process, text string, i
 		return nil
 	}
 	c.records.NoteIdleCompactionInput(p.ID(), input.at, input.policy, input.source == nil)
-	return compactbeforeinput.RunIdle(ctx, g, c.records, p.ID(), compactbeforeinput.NewIdleInput(input.policy, input.source))
+	return compactbeforeinput.RunIdle(ctx, g, c.records, p.ID(), compactbeforeinput.NewIdleInput(input.policy, input.source).WithWait(wait))
 }
 
 type compactGate struct {
 	Compactions
 	p     *Process
-	wait  time.Duration
 	usage func(string) (int, int)
 }
 
@@ -64,10 +63,7 @@ func (g *compactGate) Logf(format string, args ...any) {
 		g.logger.Printf(format, args...)
 	}
 }
-func (g *compactGate) ShortID(id string) string         { return shortID(id) }
-func (g *compactGate) ContextUse(id string) (int, int)  { return g.usage(id) }
-func (g *compactGate) CompactionTimeout() time.Duration { return CompactTimeout }
-func (g *compactGate) IdleWait() time.Duration          { return g.wait }
+func (g *compactGate) ContextUse(id string) (int, int) { return g.usage(id) }
 func (g *compactGate) StartCompaction(ctx context.Context, at time.Time, origin string) error {
 	return g.Start(ctx, g.p, at, origin)
 }

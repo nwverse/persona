@@ -10,21 +10,21 @@ const read = file => JSON.parse(readFileSync(new URL(file, root), 'utf8'));
 const manifest = JSON.parse(readFileSync(new URL('../../../native/app-core/tests/entries_manifest.json', import.meta.url), 'utf8'));
 assert.deepEqual(Object.keys(manifest).sort(), ['cases.json', 'tray/cases.json']);
 const cases = [];
-for (const [file, count] of [['cases.json', 52], ['tray/cases.json', 10]]) {
+for (const [file, count] of [['cases.json', 64], ['tray/cases.json', 13]]) {
   const doc = read(file);
   assert.equal(doc.version, 1);
   assert.equal(doc.cases.length, count);
   assert.deepEqual(doc.cases.map(c => c.name), manifest[file], `${file}: exact ordered manifest`);
   for (const c of doc.cases) cases.push({ ...c, file });
 }
-assert.equal(new Set(cases.map(c => c.name)).size, 62);
+assert.equal(new Set(cases.map(c => c.name)).size, 77);
 
 function compare(c, value) {
   const actual = c.file === 'cases.json' ? value : { tray: value.tray };
   assert.deepEqual(actual, c.expected, `${c.file}/${c.name}: complete expected object`);
 }
 
-test('ArkTS host: 52 Assistant entries snapshots and 10 complete grouped trays', async t => {
+test('ArkTS host: 64 Assistant entries snapshots and 13 complete grouped trays', async t => {
   const host = startCore();
   t.after(() => host.kill());
   for (const c of cases) {
@@ -36,7 +36,8 @@ test('ArkTS host: 52 Assistant entries snapshots and 10 complete grouped trays',
   }
   const { input } = cases[0];
   for (const bad of [{}, [], { ...input, now: 'not a date' }, { ...input, conversation: '' },
-    { ...input, todos: [{}] }, { ...input, sessions: {} }, { ...input, expected: {} }]) {
+    { ...input, todos: [{}] }, { ...input, sessions: {} }, { ...input, expected: {} },
+    { ...input, excluded_cross_chat_spaces: 'local' }]) {
     await assert.rejects(host.projection('entries', bad), /entries:/);
   }
   await assert.rejects(host.projectionJSON('not JSON'), /not valid JSON/);

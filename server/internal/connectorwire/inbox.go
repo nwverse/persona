@@ -409,6 +409,8 @@ const (
 	TagChat   = "chat"
 	TagSender = "sender"
 	TagBranch = "branch"
+	// TagFeedGroup names a personal custom feed group (for example "listen") supplied by a connector's metadata.
+	TagFeedGroup = "feed_group"
 	// TagExternalObject is a canonical source object URL when the row opens a related view instead.
 	TagExternalObject = "external_object"
 )

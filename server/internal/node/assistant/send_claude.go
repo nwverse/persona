@@ -72,8 +72,8 @@ type claudeCarrier struct {
 // ThroughClaude has the request's message go to the Claude Code it is bound to, for execution. chain is the recovery
 // that sends it, nil for none; urgent: it goes ahead of the messages that wait, which
 // journal keeps until their outcome is known.
-func (t *Target) ThroughClaude(effects ClaudeEffects, trace string, execution modelswitch.Execution, chain *Recovery, fromRecovery bool, in agentexec.ProcessInput, urgent bool, journal string, tries StartTries) {
-	t.in.carrier = &claudeCarrier{effects: effects, trace: trace, execution: execution, chain: chain, fromRecovery: fromRecovery, in: in, urgent: urgent, journal: journal, tries: tries.orUsual()}
+func (t *Target) ThroughClaude(effects ClaudeEffects, trace string, execution modelswitch.Execution, chain *Recovery, fromRecovery bool, in agentexec.ProcessInput, urgent bool, journal string) {
+	t.in.carrier = &claudeCarrier{effects: effects, trace: trace, execution: execution, chain: chain, fromRecovery: fromRecovery, in: in, urgent: urgent, journal: journal, tries: t.in.tries.orUsual()}
 }
 
 // Tries is the next try of the message. fresh: the process the request goes on with was started for it. unset is why the

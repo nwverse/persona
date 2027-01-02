@@ -543,7 +543,36 @@ class HttpTasksApiTest {
         } finally { choice.reset(); choice.forgetItems() }
     }
 
-    /** The hub sends null for the task cards of a page it could not work them out for, and names no open plans or says nothing of them. */
+    @Test fun feedReadsRequestTimelineMetaWhenOwnerAdvertisesAssistantTimelineV1() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        try {
+            MockWebServer().use { server ->
+                choice.choose(null, "assistant", "assistant")
+                val api = api(server, features = MutableStateFlow(setOf(persona.core.contracts.AssistantTimelineFeature)))
+                choice.noteRoster(persona.core.contracts.api.ManagerRoster(
+                    listOf(
+                        persona.core.contracts.api.HubManager("assistant", isDefault = true, online = true, feedTail = true, assistantTimelineV1 = true),
+                        persona.core.contracts.api.HubManager("legacy", online = true, feedTail = true, assistantTimelineV1 = false),
+                    ),
+                    "assistant",
+                ))
+                val metaJson = """{"items":[{"id":"r1","conversation":"c1","at":"2026-12-20T10:00:00Z","kind":"routed","body":{"from":"assistant","text":"PR update"}}],
+                    "older_cursor":"","watermark":"2026-12-20T10:00:01Z",
+                    "timeline_entries":[{"id":"feed:r1","class_id":"supervision","eligibility":"movable","anchor":{"source_kind":"feed","item_id":"r1"}}]}"""
+                server.enqueue(MockResponse().setBody(metaJson))
+                val tail = requireNotNull(api.feedPages("c1").tail()).page
+                assertEquals(1, tail.timelineEntries.size)
+                assertEquals("feed:r1", tail.timelineEntries.single().id.raw)
+                assertEquals("1", server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+
+                // Legacy manager must not be asked for timeline_meta=1.
+                api.noteFeedOwner(persona.core.contracts.FeedItem("old", "c-legacy"), "legacy")
+                server.enqueue(MockResponse().setBody("""{"items":[],"older_cursor":"","watermark":"2026-12-20T10:00:01Z"}"""))
+                requireNotNull(api.feedPages("c-legacy").tail())
+                assertNull(server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+            }
+        } finally { choice.reset(); choice.forgetItems() }
+    }
     @Test fun aTailPageTellsNoneFromNotSaid() = runBlocking {
         val choice = persona.core.contracts.api.AssistantManagerChoice
         try {

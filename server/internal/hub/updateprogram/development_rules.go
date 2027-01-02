@@ -171,12 +171,12 @@ func DevelopmentPhaseError(operation, step string) error {
 
 // DevelopmentRunError formats a development helper error, surfacing recognized backup reasons when available.
 func DevelopmentRunError(operation, step string, err error) error {
-	if reason, code := update.DevelopmentBackupReason(err); reason != "" && step != "" {
+	if reason, args := update.DevelopmentBackupReason(err); reason != "" && step != "" {
 		key := "hub-selfupdate.backup_reason_" + reason
 		if i18n.Has(key) {
 			return i18n.Err("hub-selfupdate.err_development_detail", i18n.Args{
 				"step": i18n.Err("hub-selfupdate.development_step_" + step), "phase": operation,
-				"reason": i18n.Err(key, i18n.Args{"code": code}),
+				"reason": i18n.Err(key, args),
 			})
 		}
 	}

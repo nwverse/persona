@@ -1,11 +1,15 @@
 package updateprogram_test
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -59,6 +63,185 @@ func TestUpdateNodesSetsAsideWhatTheReleaseDoesNotCarry(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(nodes, kept)); err != nil {
 			t.Errorf("%s: %v", kept, err)
 		}
+	}
+}
+
+// The hub's earlier update published a platform that this one leaves out, labelled with that version. The manager knows
+// such a build by the package index, which now names the new version: still labelled, it would pass for one the owner
+// pinned by hand, and a computer of that platform added later would get the old version (#52680).
+func TestUpdateNodesSetsAsideWhatAnEarlierUpdatePublished(t *testing.T) {
+	nodes := t.TempDir()
+	t.Setenv("PERSONA_NODE_BINARIES", nodes)
+	write := func(dir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(from, version string, number int64, names ...string) {
+		t.Helper()
+		staged := t.TempDir()
+		for _, name := range names {
+			write(staged, name, version+" "+name)
+		}
+		if err := updateprogram.PublishConfirmedNodes(update.Pending{Nodes: staged, FromVersion: from}, nodes, version,
+			update.Build{Number: number, Commit: "fixture"}, func() bool { return true }, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("v0", "v1", 1, "personad-linux-amd64", "personad-windows-arm64.exe", "persona-node-windows-arm64.exe")
+	write(nodes, "personad-darwin-arm64", "pinned by hand")
+	write(nodes, "personad-darwin-arm64.version", "v0-custom\n")
+
+	publish("v1", "v1", 1, "personad-linux-amd64") // the same version again: its builds stay
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-windows-arm64.exe.version")); err != nil || string(b) != "v1\n" {
+		t.Fatalf("a reinstall of the same version unlabelled its own build: %q %v", b, err)
+	}
+
+	publish("v1", "v2", 2, "personad-linux-amd64")
+	for _, gone := range []string{"personad-windows-arm64.exe", "personad-windows-arm64.exe.version"} {
+		if _, err := os.Stat(filepath.Join(nodes, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s of v1 still passes for a build to send: %v", gone, err)
+		}
+	}
+	for name, want := range map[string]string{
+		"personad-windows-arm64.exe.prev":        "v1 personad-windows-arm64.exe",
+		"persona-node-windows-arm64.exe.version": "v1\n", // only ever used with the hub's own version beside it
+		"personad-darwin-arm64":                  "pinned by hand",
+		"personad-darwin-arm64.version":          "v0-custom\n",
+		"personad-linux-amd64":                   "v2 personad-linux-amd64",
+		"personad-linux-amd64.version":           "v2\n",
+	} {
+		if b, err := os.ReadFile(filepath.Join(nodes, name)); err != nil || string(b) != want {
+			t.Errorf("%s: %q %v, want %q", name, b, err, want)
+		}
+	}
+
+	write(nodes, update.PackageIndex, "{damaged")
+	publish("v2", "v3", 3, "personad-linux-amd64")
+	if b, err := os.ReadFile(filepath.Join(nodes, "personad-linux-amd64.version")); err != nil || string(b) != "v3\n" {
+		t.Errorf("a damaged index kept the update from publishing: %q %v", b, err)
+	}
+}
+
+// A file under the daemon's old name is an earlier update's only when it is a personad build of that platform. Any other
+// one is the owner's: it keeps its version file, even one that says the version this hub published (#52680).
+func TestUpdateNodesKeepsAForeignFileUnderTheOldName(t *testing.T) {
+	nodes := t.TempDir()
+	write := func(dir, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := t.TempDir()
+	write(src, "go.mod", "module github.com/nwverse/persona/server\n\ngo 1.21\n")
+	if err := os.MkdirAll(filepath.Join(src, "cmd", "personad"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(src, "cmd/personad/main.go", "package main\n\nfunc main() {}\n")
+	foreign, ours := compat.DaemonBinary+"-windows-amd64.exe", compat.DaemonBinary+"-linux-arm64"
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", filepath.Join(nodes, ours), "./cmd/personad")
+	build.Dir, build.Env = src, append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	built, err := os.ReadFile(filepath.Join(nodes, ours))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(nodes, foreign, "the owner's own file")
+	write(nodes, foreign+".version", "v1\n")
+	write(nodes, ours+".version", "v1\n")
+	write(nodes, update.PackageIndex, `{"version":"v1"}`)
+	staged := t.TempDir()
+	write(staged, "personad-linux-amd64", "v2 linux")
+	if err := publishNodesForTest(t, nodes, staged, "v1", "v2", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{foreign: "the owner's own file", foreign + ".version": "v1\n"} {
+		if b, err := os.ReadFile(filepath.Join(nodes, name)); err != nil || string(b) != want {
+			t.Errorf("%s: %q %v, want %q", name, b, err, want)
+		}
+	}
+	for _, gone := range []string{ours, ours + ".version"} {
+		if _, err := os.Stat(filepath.Join(nodes, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s of v1 still passes for a build to send: %v", gone, err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(nodes, ours+".prev")); err != nil || !bytes.Equal(b, built) {
+		t.Errorf("the build set aside is not the one that was there: %d bytes %v, want %d", len(b), err, len(built))
+	}
+}
+
+// What this hub did not publish, or cannot read, neither changes nor keeps the update's packages from going in: only
+// a regular version file beside a build of Persona's can be one an earlier update wrote (#52680).
+func TestUpdateNodesPublishesBesideVersionFilesItDidNotWrite(t *testing.T) {
+	const canonical, next = "personad-windows-arm64.exe", "personad-linux-amd64"
+	foreign := compat.DaemonBinary + "-windows-amd64.exe"
+	unreadable := func(t *testing.T, path string) {
+		t.Helper()
+		if os.Geteuid() == 0 {
+			t.Skip("root reads every file")
+		}
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(t *testing.T, path string) {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "label")
+		if err := errors.Join(os.Remove(path), os.WriteFile(target, []byte("v1\n"), 0o644), os.Symlink(target, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, file string // file is labelled v1, the version in the index
+		edit       func(t *testing.T, nodes, label string)
+		refused    bool
+	}{
+		{name: "a directory beside a foreign file", file: foreign, edit: func(t *testing.T, _, label string) {
+			if err := errors.Join(os.Remove(label), os.Mkdir(label, 0o755)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "a link beside a foreign file", file: foreign, edit: func(t *testing.T, _, label string) { link(t, label) }},
+		{name: "an unreadable label of a foreign file", file: foreign, edit: func(t *testing.T, _, label string) { unreadable(t, label) }},
+		{name: "an unreadable foreign file", file: foreign, edit: func(t *testing.T, nodes, _ string) { unreadable(t, filepath.Join(nodes, foreign)) }},
+		{name: "a link beside a build the update leaves out", file: canonical, edit: func(t *testing.T, _, label string) { link(t, label) }},
+		{name: "a link beside a build the update replaces", file: next, refused: true, edit: func(t *testing.T, _, label string) { link(t, label) }},
+		{name: "an unreadable index", file: foreign, edit: func(t *testing.T, nodes, _ string) { unreadable(t, filepath.Join(nodes, update.PackageIndex)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes, staged := t.TempDir(), t.TempDir()
+			label := filepath.Join(nodes, tc.file+".version")
+			for path, body := range map[string]string{
+				filepath.Join(nodes, tc.file): "v1 build", label: "v1\n",
+				filepath.Join(nodes, update.PackageIndex): `{"version":"v1"}`, filepath.Join(staged, next): "v2 linux",
+			} {
+				if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.edit(t, nodes, label)
+			before, err := os.Lstat(label)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = publishNodesForTest(t, nodes, staged, "v1", "v2", true, nil)
+			if (err != nil) != tc.refused {
+				t.Fatalf("published: %v, want it refused: %t", err, tc.refused)
+			}
+			if after, err := os.Lstat(label); err != nil || !os.SameFile(before, after) {
+				t.Errorf("the version file was replaced or removed: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(nodes, tc.file)); err != nil {
+				t.Errorf("the file itself: %v", err)
+			}
+			if b, _ := os.ReadFile(filepath.Join(nodes, next)); !tc.refused && string(b) != "v2 linux" {
+				t.Errorf("the update's package was not published: %q", b)
+			}
+		})
 	}
 }
 

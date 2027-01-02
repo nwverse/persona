@@ -90,7 +90,7 @@ func TestSharedGroupPolicyPerChatDirectKeysMatchLegacy(t *testing.T) {
 	view := sharedDMView()
 	shared := sharedDMRouting(t, view, channel.PrivatePolicyPerChat(), channel.GroupPolicyShared())
 	legacy := channelroute.For(view, channel.ThreadModePerChatAndTopic)
-	topicKey := channelroute.TopicKey("dm", "root")
+	topicKey := channel.TopicKey("dm", "root")
 	cases := []struct {
 		name        string
 		m           channel.Message
@@ -128,8 +128,8 @@ func TestSharedGroupPolicyOldAliasConflictProtection(t *testing.T) {
 	routing := sharedDMRouting(t, view, channel.PrivatePolicyPerChat(), channel.GroupPolicyShared())
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	const ttl = 2 * time.Hour
-	topicA := channelroute.TopicKey("dm1", "rootA")
-	topicB := channelroute.TopicKey("dm1", "rootB")
+	topicA := channel.TopicKey("dm1", "rootA")
+	topicB := channel.TopicKey("dm1", "rootB")
 	topics := &assistantwire.ChannelTopics{
 		Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{
 			"idA": {Generation: 1, StructuredKey: topicA},
@@ -170,7 +170,7 @@ func TestSharedGroupPolicyOldAliasConflictProtection(t *testing.T) {
 		t.Fatalf("matching alias keys = primary %q alias %q topic %q, want unchanged", kept.Primary(), kept.Alias(), kept.Topic())
 	}
 
-	topicC := channelroute.TopicKey("dm2", "rootC")
+	topicC := channel.TopicKey("dm2", "rootC")
 	keysC := routing.Keys(sharedDMMsg(channel.ChatKindDirect, "dm2", "rootC", ""))
 	if keysC.Primary() != topicC || keysC.Alias() != "" || keysC.Topic() != topicC {
 		t.Fatalf("threadless topic keys = primary %q alias %q topic %q, want %q",
@@ -234,7 +234,7 @@ func TestSharedGroupPolicyLeavesGuestBranchUnchanged(t *testing.T) {
 
 	perChat := sharedDMRouting(t, withThreads, channel.PrivatePolicyPerChat(), channel.GroupPolicyShared())
 	gotPerChat := perChat.Keys(guest)
-	wantTopic := channelroute.TopicKey("dm_guest", "om_root")
+	wantTopic := channel.TopicKey("dm_guest", "om_root")
 	if gotPerChat.Primary() != wantTopic || gotPerChat.Alias() != "dm_guest:om_root" || gotPerChat.Topic() != wantTopic || gotPerChat.DirectChat() != "" {
 		t.Fatalf("per_chat+shared guest keys = primary %q alias %q topic %q directChat %q, want structured topic %q with legacy alias",
 			gotPerChat.Primary(), gotPerChat.Alias(), gotPerChat.Topic(), gotPerChat.DirectChat(), wantTopic)
@@ -258,7 +258,7 @@ func TestRapidSharedGroupPolicyDoesNotChangeDirectKeys(t *testing.T) {
 	topicPool := []string{"", "root", "t:2", " om_root ", "v2:topic:2:dm1:root"}
 	threadPool := []string{
 		"", "opaque", "dm1:root", "dm1:1",
-		channelroute.DirectKey("dm1"), channelroute.TopicKey("dm1", "root"), channelroute.GroupKey("dm1"),
+		channelroute.DirectKey("dm1"), channel.TopicKey("dm1", "root"), channelroute.GroupKey("dm1"),
 	}
 	var sharedChecks, defaultChecks, legacyOracleChecks, targetChecks, perChatChecks int
 

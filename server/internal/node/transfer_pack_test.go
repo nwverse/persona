@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -95,7 +96,7 @@ func TestFilePackFile(t *testing.T) {
 	for _, f := range []string{"proj/.env", "proj/.env.production", "proj/deploy/server.pem", "proj/hub.json", "proj/certs/tls.key",
 		"proj/id_ed25519", "proj/store.p12", "backup/hub.json.bak", "proj/.aws/config"} {
 		putModeFile(t, filepath.Join(home, f), "secret", 0o600)
-		if _, err := n.filePack(context.Background(), proto.FilePackRequest{Path: "~/" + f}); rpcCode(err) != proto.CodeTransferSecret {
+		if _, err := n.filePack(context.Background(), proto.FilePackRequest{Path: "~/" + f}); runtimeextras.RPCCode(err) != proto.CodeTransferSecret {
 			t.Errorf("%s: %v, want refused as a credential", f, err)
 		}
 	}
@@ -115,7 +116,7 @@ func TestFilePackFile(t *testing.T) {
 			t.Error("a link to a key was packed")
 		}
 	}
-	if _, err := n.filePack(context.Background(), proto.FilePackRequest{Path: "~/proj/missing"}); rpcCode(err) != proto.CodeNotFound {
+	if _, err := n.filePack(context.Background(), proto.FilePackRequest{Path: "~/proj/missing"}); runtimeextras.RPCCode(err) != proto.CodeNotFound {
 		t.Errorf("missing: %v", err)
 	}
 	if _, err := n.filePack(context.Background(), proto.FilePackRequest{Path: "relative/path"}); err == nil {
@@ -211,7 +212,7 @@ func TestPathUploadChecksSHA256(t *testing.T) {
 	n, home := writeNode(t)
 	data := bytes.Repeat([]byte("x"), proto.UploadChunkBytes+10)
 	_, _, err := callTransferUpload(t, n, map[string]any{"name": "a.bin", "dest": proto.UploadDestPath, "path": "~/proj/", "sha256": sha([]byte("other"))}, data)
-	if rpcCode(err) != proto.CodeChecksumMismatch {
+	if runtimeextras.RPCCode(err) != proto.CodeChecksumMismatch {
 		t.Fatalf("mismatch: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, "proj", "a.bin")); !errors.Is(err, fs.ErrNotExist) {
@@ -253,7 +254,7 @@ func TestPathUploadNamesConflictsAndBounds(t *testing.T) {
 	if out, err := put("~/new/deep/renamed.txt", "2", nil); err != nil || out.Path != filepath.Join(home, "new", "deep", "renamed.txt") {
 		t.Fatalf("a new path: %+v %v", out, err)
 	}
-	if _, err := put("~/proj/src.txt", "3", nil); rpcCode(err) != proto.CodeExists {
+	if _, err := put("~/proj/src.txt", "3", nil); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("a taken name: %v, want exists", err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(home, "proj", "src.txt")); string(b) != "1" {
@@ -274,7 +275,7 @@ func TestPathUploadNamesConflictsAndBounds(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, "proj", "dir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := put(filepath.Join(home, "proj"), "7", map[string]any{"name": "dir", "conflict": proto.UploadConflictReplace}); rpcCode(err) != proto.CodeExists {
+	if _, err := put(filepath.Join(home, "proj"), "7", map[string]any{"name": "dir", "conflict": proto.UploadConflictReplace}); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("a file over a folder: %v", err)
 	}
 	outside := t.TempDir()
@@ -374,7 +375,7 @@ func TestPathUploadUnpacksAFolder(t *testing.T) {
 	noParts(t, filepath.Join(home, "work"))
 
 	// Taken: refused before any byte, then merged with replace.
-	if _, _, err := unpack("~/work", nil); rpcCode(err) != proto.CodeExists {
+	if _, _, err := unpack("~/work", nil); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("a taken folder: %v", err)
 	}
 	putModeFile(t, filepath.Join(got, "a.txt"), "old a", 0o644)
@@ -392,7 +393,7 @@ func TestPathUploadUnpacksAFolder(t *testing.T) {
 
 	// Never in place of a file.
 	putModeFile(t, filepath.Join(home, "files", "proj"), "a file", 0o644)
-	if _, _, err := unpack("~/files", map[string]any{"conflict": proto.UploadConflictReplace}); rpcCode(err) != proto.CodeExists {
+	if _, _, err := unpack("~/files", map[string]any{"conflict": proto.UploadConflictReplace}); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("over a file: %v", err)
 	}
 	// A new name.
@@ -408,7 +409,7 @@ func TestPathUploadUnpacksAFolder(t *testing.T) {
 		}
 	}
 	// A zip that does not hash to what was sent is not unpacked.
-	if _, _, err := unpack("~/bad", map[string]any{"sha256": sha([]byte("x"))}); rpcCode(err) != proto.CodeChecksumMismatch {
+	if _, _, err := unpack("~/bad", map[string]any{"sha256": sha([]byte("x"))}); runtimeextras.RPCCode(err) != proto.CodeChecksumMismatch {
 		t.Fatalf("mismatch: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, "bad", "proj")); !errors.Is(err, fs.ErrNotExist) {
@@ -498,7 +499,7 @@ func TestUnpackStaysInsideItsFolder(t *testing.T) {
 	}
 	_, err = up("~/in", buildZip(t, [][2]string{{"proj/", ""}, {"proj/sub/", ""}, {"proj/sub/x.txt", "x"}}, nil),
 		map[string]any{"conflict": proto.UploadConflictReplace})
-	if rpcCode(err) != proto.CodeExists {
+	if runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("merge through a link: %v", err)
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 0 {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -149,7 +150,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 				st.Cwd = cwd
 			}
 			recordtest.Put(n.state, id, st)
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: tc.status}})
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: tc.status}})
 			host.mu.Lock()
 			host.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]bool{"ok": true}, nil
@@ -212,7 +213,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 		const id = "agy-interject-e2e-1"
 		cwd := identity.AssistantDir(n.home)
 		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, AppMode: proto.ModeDefault})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
 		host.mu.Lock()
 		host.answer = func(method string, _ json.RawMessage) (any, error) {
 			return map[string]bool{"ok": true}, nil
@@ -246,7 +247,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 		cwd := identity.AssistantDir(n.home)
 		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, AppMode: proto.ModeDefault})
 		row := proto.Session{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}
-		n.runtimes.setSessions(conn, []proto.Session{row})
+		n.runtimes.SetSessions(conn, []proto.Session{row})
 		host.mu.Lock()
 		host.answer = func(method string, raw json.RawMessage) (any, error) {
 			if method != "session.send" {
@@ -265,7 +266,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 
 		send := func(text string) bool {
 			t.Helper()
-			ctx, queued := withSendQueued(sessionassistant.WithInterject(context.Background(), true))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionassistant.WithInterject(context.Background(), true))
 			if _, err := n.sendRuntimeInput(ctx, bound(n, id), conn, id, cwd, agyAgent, text, nil, proto.ModeDefault, true, false, false, "", false, nil, 0); err != nil {
 				t.Fatalf("sendRuntimeInput: %v", err)
 			}
@@ -276,7 +277,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 		}
 		// A delayed row still describes the previously settled foreground answer.
 		row.Status = proto.StatusDone
-		n.runtimes.setSessions(conn, []proto.Session{row})
+		n.runtimes.SetSessions(conn, []proto.Session{row})
 		if send("Summarize it too.") {
 			t.Fatal("the cached foreground settlement sent the second interjection to the queue")
 		}

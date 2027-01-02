@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // The user's per-chat rules (#5278, docs/extensions/connectors.md "Sent as the user"): from a row of the ledger the user says
@@ -57,13 +57,13 @@ var errNoRuleStore = errors.New("no place to keep the user's rules")
 // the gated call of a command, whichever gate it was (every gate with credentials is recorded as "lark"), and a rule is
 // only for the Lark gate: the node names the gate's command in every write it tells of, so a row that names none, or
 // one of another command, is not one to make a rule from.
-func (h *Manager) chatRuleOfRow(row db.SentAsUser) (connector.UserRule, error) {
+func (h *Manager) chatRuleOfRow(row connectorwire.SentAsUser) (connector.UserRule, error) {
 	return chatRuleOfRowFor(row, func() []string { return h.extensions.gateCommands(connector.Lark) })
 }
 
 // chatRuleOfRowFor is chatRuleOfRow with the commands of the Lark gates given as a function that is called only when a
 // row needs them (a page of the ledger asks of every row).
-func chatRuleOfRowFor(row db.SentAsUser, larkCommands func() []string) (connector.UserRule, error) {
+func chatRuleOfRowFor(row connectorwire.SentAsUser, larkCommands func() []string) (connector.UserRule, error) {
 	if row.Connector == connector.Lark && isGateCall(row.Action) {
 		// A row whose target does not say a command (nothing, null, {}, [], a number, a command that is not text) is not
 		// the node's report of a gated write: it is data that is wrong, and nothing is let through on it.
@@ -227,7 +227,7 @@ func (h *Manager) recordUserRuleUsed(ctx context.Context, id string, used int) {
 // the rule and whether it is new, or the *connector.NoChatRuleError that says why the row offers none; an error from the
 // store leaves the rules as they were. Adding a chat that has an active rule is no change: the rule it has is returned,
 // as it was made.
-func (h *Manager) addChatRule(ctx context.Context, row db.SentAsUser) (rule connector.UserRule, created bool, err error) {
+func (h *Manager) addChatRule(ctx context.Context, row connectorwire.SentAsUser) (rule connector.UserRule, created bool, err error) {
 	rule, err = h.chatRuleOfRow(row)
 	if err != nil {
 		return connector.UserRule{}, false, err

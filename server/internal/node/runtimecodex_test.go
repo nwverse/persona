@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -135,16 +137,15 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 func TestCodexThreadNamedTwice(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b1"
 	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	reg := newRuntimeRegistry()
-	h := reg.add(nil)
-	h.hello, h.ready = runtimeHello{Runtime: "paseo", Name: "Paseo"}, true
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "paseo", Name: "Paseo"})
 	list := []proto.Session{
 		{SessionID: "paseo-a", Status: proto.StatusOffline, UpdatedAt: at.Add(time.Hour)},
 		{SessionID: "paseo-b", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-c", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-d", Status: proto.StatusWorking, UpdatedAt: at},
 	}
-	reg.setSessions(h, list)
+	reg.SetSessions(h, list)
 	for _, c := range []struct {
 		name  string
 		named []string
@@ -160,14 +161,14 @@ func TestCodexThreadNamedTwice(t *testing.T) {
 		for _, id := range c.named {
 			m[id] = thread
 		}
-		h.setCodexThreads(m)
+		reg.TakeSessionList(h, runtimeowner.NewListPush(list).WithExtras(&runtimewire.RowExtras{Threads: m}), nil)
 		for range 20 { // map order must not show
-			if got := reg.codexThreads()[thread]; got.session != c.want || got.live != (c.want != "" && c.want != "paseo-a") {
+			if got := reg.CodexThreads()[thread]; got.Session != c.want || got.Live != (c.want != "" && c.want != "paseo-a") {
 				t.Fatalf("%s: listed as %+v, want %q", c.name, got, c.want)
 			}
 		}
 	}
-	if (*runtimeRegistry)(nil).codexThreads() != nil || (*listRound)(nil).runtimeOf(thread) != (codexClaim{}) {
+	if (*runtimeowner.Directory)(nil).CodexThreads() != nil || (*listRound)(nil).runtimeOf(thread) != (runtimewire.CodexThreadClaim{}) {
 		t.Fatal("no registry, no pass: nothing named")
 	}
 }

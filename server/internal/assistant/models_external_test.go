@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -677,7 +678,7 @@ func TestExternalRelaysFailClosedBeforeTheOldOrdinaryConversationRuns(t *testing
 						t.Fatal("an internal relay silently used the old ordinary connection")
 					}
 				case "quiet task notice":
-					s.quiet.pending = map[string]*quietNotice{"sample-task": {todo: Todo{ID: "sample-task", Title: "Sample task", Origin: "main", Quiet: true}, state: "done"}}
+					s.quiet.pending = map[string]*quietNotice{"sample-task": {todo: todobook.Todo{ID: "sample-task", Title: "Sample task", Origin: "main", Quiet: true}, state: "done"}}
 					s.sendQuietNotice("sample-task")
 					if s.relays.QueueCount("main") != 1 {
 						t.Fatal("a refused quiet task notice did not remain queued")

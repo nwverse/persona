@@ -6,10 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // otherSave marks the context of the concurrent save in TestInboxUndoBeforeOtherSave.
@@ -36,7 +37,7 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 			return len(res.Failed) == 1 && len(res.Changed) == 0
 		}},
 		{"parent", func(h *inboxHub) bool {
-			_, _, err := h.Service.setInboxParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
+			_, _, err := h.Service.inbox.organizer.SetParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
 			return err == ledger.ErrNotPersisted
 		}},
 	} {

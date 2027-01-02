@@ -155,6 +155,67 @@ func TestConfirmedEnvironmentValueClosesPreviousInterval(t *testing.T) {
 	}
 }
 
+func TestEnvironmentSlotConfirmedWinnerBeatsLaterToolEvidence(t *testing.T) {
+	t.Run("direct_self_correction", func(t *testing.T) {
+		c := lockedCurator(t)
+		c.Now = func() time.Time { return time.Date(2026, 2, 7, 12, 0, 0, 0, time.UTC) }
+		c.Loc = time.UTC
+		old := &entry.Entry{
+			ID: "old-ram", Facet: entry.Tools, Grain: entry.Action, Status: entry.Stable,
+			Text: "The fixture has 8 GiB of RAM.", First: "2026-02-01", Last: "2026-02-07",
+			Object: "fixture-device", Scopes: []entry.Scope{{Kind: entry.ScopeObject, Name: "fixture-room"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcTools, Ref: "tools/probe", Day: "2026-02-07", Role: "assistant", Quote: "The fixture has 8 GiB of RAM."}},
+		}
+		current := &entry.Entry{
+			ID: "new-ram", Facet: entry.Tools, Grain: entry.Action, Status: entry.Candidate,
+			Text: "The fixture has 16 GiB of RAM.", First: "2026-02-06", Last: "2026-02-06",
+			Object: "fixture-device", Scopes: []entry.Scope{{Kind: entry.ScopeObject, Name: "fixture-room"}},
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcAssistant, Ref: "chats/fixture", Day: "2026-02-06", Who: entry.WhoSelf, Role: "user",
+				Authority: entry.AuthDirectSelfCorrection, Chg: true, Quote: "The fixture has 16 GiB of RAM.",
+			}},
+		}
+		c.St.PutNewEntry(old)
+		c.St.PutNewEntry(current)
+		c.supersedeEnvironmentSlots("2026-02-07", "fixture")
+		if !current.Live() || current.ValidTo != "" {
+			t.Fatalf("confirmed winner must not be reversed by later tool evidence: %+v", current)
+		}
+		if old.Live() || old.ValidTo != "2026-02-06" || !slices.Contains(old.Flags, flagSupersededBy+current.ID) {
+			t.Fatalf("unconfirmed loser with later tool evidence should be closed by confirmed winner: %+v", old)
+		}
+	})
+
+	t.Run("user_confirmed_act_right", func(t *testing.T) {
+		c := lockedCurator(t)
+		c.Now = func() time.Time { return time.Date(2026, 2, 6, 12, 0, 0, 0, time.UTC) }
+		c.Loc = time.UTC
+		old := &entry.Entry{
+			ID: "old-limit", Facet: entry.Tools, Grain: entry.Action, Status: entry.Stable,
+			Text: "Memory threshold is 8 GiB.", First: "2026-02-01", Last: "2026-02-07",
+			Object: "fixture-device", Scopes: []entry.Scope{{Kind: entry.ScopeObject, Name: "fixture-room"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcTools, Ref: "tools/probe", Day: "2026-02-07", Role: "assistant", Quote: "Memory threshold is 8 GiB."}},
+		}
+		current := &entry.Entry{
+			ID: "new-limit", Facet: entry.Tools, Grain: entry.Action, Status: entry.Stable,
+			Text: "Memory threshold updated to 16 GiB.", First: "2026-02-06", Last: "2026-02-06",
+			Object: "fixture-device", Scopes: []entry.Scope{{Kind: entry.ScopeObject, Name: "fixture-room"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/fixture", Day: "2026-02-06", Role: "assistant", Quote: "Memory threshold updated to 16 GiB."}},
+		}
+		c.St.PutNewEntry(old)
+		c.St.PutNewEntry(current)
+		if err := c.UserAct(current.ID, ActRight, "synthetic confirmation"); err != nil {
+			t.Fatal(err)
+		}
+		if !current.Live() || current.ValidTo != "" {
+			t.Fatalf("ActRight-confirmed winner must stay live despite later tool evidence on loser: %+v", current)
+		}
+		if old.Live() || old.ValidTo != "2026-02-06" || !slices.Contains(old.Flags, flagSupersededBy+current.ID) {
+			t.Fatalf("loser with later tool evidence should be closed by ActRight winner: %+v", old)
+		}
+	})
+}
+
 func TestConsolidationRequiresExplicitSituation(t *testing.T) {
 	for _, tt := range []struct {
 		name, text, situation, sourceSituation, want string

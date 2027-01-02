@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -155,7 +155,7 @@ func TestCacheInvalidationEventsOnHubMutations(t *testing.T) {
 		"device_id":   "phone-demote",
 		"device_name": "Test Phone",
 		"platform":    "ios",
-		"tools":       []proto.Tool{{Name: runtimeCLITool}},
+		"tools":       []proto.Tool{{Name: httpauth.RuntimeCLITool}},
 	})
 	if err != nil {
 		t.Fatal(err)

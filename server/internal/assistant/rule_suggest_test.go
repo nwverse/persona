@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -251,8 +253,8 @@ func TestRuleNotNowIsRememberedThirtyDays(t *testing.T) {
 
 // ruleMergeAnswers puts a task with an agent in /code/app on box, and n times the owner's Yes to merging there.
 func ruleMergeAnswers(s *Service, ev *fakeRuleEvidence, n int) {
-	putTodo(s, Todo{ID: "todo1", Title: "Fix login", Origin: "conv1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
+	putTodo(s, todobook.Todo{ID: "todo1", Title: "Fix login", Origin: "conv1",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
 	for i := range n {
 		ev.decisions = append(ev.decisions, db.TodoDecisionRow{ID: "d", TodoID: "todo1", Question: "Merge the PR now?", Choice: "Yes",
 			Source: db.DecisionCard, SourceMessage: "card" + string(rune('a'+i)), CreatedAt: ruleAgo(time.Duration(10-i) * time.Hour)})
@@ -261,7 +263,7 @@ func ruleMergeAnswers(s *Service, ev *fakeRuleEvidence, n int) {
 
 func ruleDecision(why string) *acceptance.Ask {
 	return &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "The PR is green. What next?", WhyOwner: why,
-		Options: []DecisionOption{{Label: "Merge"}, {Label: "Wait for the review"}}}
+		Options: []todobook.DecisionOption{{Label: "Merge"}, {Label: "Wait for the review"}}}
 }
 
 // Three go-aheads to merge in one directory: the next decision that offers it carries the suggestion, and Always
@@ -294,7 +296,7 @@ func TestStandingSuggestionAndAlways(t *testing.T) {
 		}
 	}
 	plain := ruleDecision("")
-	plain.Options = []DecisionOption{{Label: "Rewrite it"}, {Label: "Keep it"}}
+	plain.Options = []todobook.DecisionOption{{Label: "Rewrite it"}, {Label: "Keep it"}}
 	if s.askSuggestion(ctx, "todo1", plain, i18n.En) != nil {
 		t.Fatal("suggested on a decision without the go-ahead")
 	}
@@ -344,7 +346,7 @@ func TestStandingSuggestionAndAlways(t *testing.T) {
 func TestRuleNeverForActionsThatCannotBeUndone(t *testing.T) {
 	ctx := context.Background()
 	s, ev := newRuleService(t)
-	putTodo(s, Todo{ID: "todo1", Title: "Ship", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
+	putTodo(s, todobook.Todo{ID: "todo1", Title: "Ship", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
 	for i, q := range []string{"Deploy-production now?", "Send the message now?", "Delete the files?", "Spend the money?"} {
 		for j := range 3 {
 			ev.decisions = append(ev.decisions, db.TodoDecisionRow{ID: "d", TodoID: "todo1", Question: q, Choice: "Yes",
@@ -448,7 +450,7 @@ func TestOwnerStartedIsTheHubsToSet(t *testing.T) {
 func TestIrreversibleDecisionsNeverEarnARule(t *testing.T) {
 	ctx := context.Background()
 	s, ev := newRuleService(t)
-	putTodo(s, Todo{ID: "todo1", Title: "Ship", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
+	putTodo(s, todobook.Todo{ID: "todo1", Title: "Ship", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/app"}}})
 	id := ruleSuggestionID(ruleKindStanding, ruleStandingScope("box", "/code/app", "merge"))
 	answers := func(why string) {
 		ev.decisions, ev.events = nil, nil

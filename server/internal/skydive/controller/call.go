@@ -233,7 +233,7 @@ func (s *Call) Reconcile(st skydive.State) skydive.Report {
 		return s.EmergencyStop(reason)
 	}
 	if st.HumanPreempted || st.Phase == skydive.PhasePaused {
-		if st.HumanEpoch < cur.HumanEpoch {
+		if st.HumanEpoch > 0 && st.HumanEpoch < cur.HumanEpoch {
 			if callLatched(cur) {
 				s.ClearVideo()
 			}

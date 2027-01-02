@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -205,7 +206,7 @@ func (s *Service) pendingInteractionsForSession(machine, session string) []proto
 		}
 	}
 	for _, ix := range raw {
-		if ix.ToolName == sessionReviewTool && !reviewCurrent[ix.ID] {
+		if toolcaps.ForQuestion(ix.ToolName).Review() && !reviewCurrent[ix.ID] {
 			continue
 		}
 		add(ix)

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // What a voice call puts into the conversation's page beside the bar (docs/assistant/voice.md 6.2): its captions as the thread's

@@ -40,6 +40,9 @@ const (
 	slowRead = 1500 * time.Millisecond
 	// standingResolveWait bounds live standing resolution during stand-in so a held lock cannot stall stand-in.
 	standingResolveWait = 200 * time.Millisecond
+	// standingLKGResolveWait bounds the cache-only second pass after the live
+	// pass fails to answer in time. A host hit returns without provider I/O.
+	standingLKGResolveWait = 200 * time.Millisecond
 )
 
 // ReadFunc answers one assistant.context request, as a node request handler does.
@@ -80,8 +83,8 @@ func (b *Book) Answer(ctx context.Context, machine string, params json.RawMessag
 		// The last message's read is still stuck: another one would wait behind it and take a connection more.
 		a, ok := b.lastLocked(who)
 		b.mu.Unlock()
-		resolver, mayStandIn := late.standInAuth()
-		out, commit := buildStandIn(ctx, a, ok, resolver, mayStandIn)
+		resolver, lkgResolver, mayStandIn := late.standInAuth()
+		out, commit := buildStandIn(ctx, a, ok, resolver, lkgResolver, mayStandIn)
 		if err := ctx.Err(); err != nil {
 			return nil, true, err
 		}
@@ -125,8 +128,8 @@ func (b *Book) Answer(ctx context.Context, machine string, params json.RawMessag
 	b.late[who] = r
 	a, ok := b.lastLocked(who)
 	b.mu.Unlock()
-	resolver, mayStandIn := r.standInAuth()
-	out, commit := buildStandIn(ctx, a, ok, resolver, mayStandIn)
+	resolver, lkgResolver, mayStandIn := r.standInAuth()
+	out, commit := buildStandIn(ctx, a, ok, resolver, lkgResolver, mayStandIn)
 	r.leave()
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
@@ -188,7 +191,7 @@ func (b *Book) lastLocked(who caller) (answer, bool) {
 // only when this round's live resolution confirms a non-empty section; whenever current permission
 // cannot be confirmed (no resolver, timeout, cancellation, resolver failure, or unconfirmed empty),
 // the old snapshot's standing section is stripped while the rest of the snapshot stays unchanged.
-func buildStandIn(ctx context.Context, a answer, ok bool, resolver StandingResolverFunc, mayStandIn bool) (assistantwire.ContextResult, func()) {
+func buildStandIn(ctx context.Context, a answer, ok bool, resolver, lkgResolver StandingResolverFunc, mayStandIn bool) (assistantwire.ContextResult, func()) {
 	if !ok || !mayStandIn {
 		return assistantwire.ContextResult{}, nil
 	}
@@ -202,6 +205,14 @@ func buildStandIn(ctx context.Context, a answer, ok bool, resolver StandingResol
 		if liveSec, _, _, commitFn, resolved := resolveStandingBounded(ctx, resolver); resolved {
 			desiredStanding = liveSec
 			commit = commitFn
+		} else if lkgResolver != nil {
+			// The live pass missed its bound. The second pass is explicitly
+			// cache-only: invalid, withdrawn or expired snapshots resolve to an
+			// empty section and the old standing block is still stripped.
+			if lkgSec, _, _, lkgCommit, lkgResolved := resolveStandingLKG(ctx, lkgResolver); lkgResolved {
+				desiredStanding = lkgSec
+				commit = lkgCommit
+			}
 		}
 	}
 	text = replaceStandingSection(text, a.standingSection, desiredStanding)
@@ -209,6 +220,14 @@ func buildStandIn(ctx context.Context, a answer, ok bool, resolver StandingResol
 }
 
 func resolveStandingBounded(ctx context.Context, resolver StandingResolverFunc) (section, scope string, confirmedEmpty bool, commit func(), resolved bool) {
+	return resolveStandingWithin(ctx, resolver, standingResolveWait, false)
+}
+
+func resolveStandingLKG(ctx context.Context, resolver StandingResolverFunc) (section, scope string, confirmedEmpty bool, commit func(), resolved bool) {
+	return resolveStandingWithin(ctx, resolver, standingLKGResolveWait, true)
+}
+
+func resolveStandingWithin(ctx context.Context, resolver StandingResolverFunc, wait time.Duration, lkgOnly bool) (section, scope string, confirmedEmpty bool, commit func(), resolved bool) {
 	type outcome struct {
 		section        string
 		scope          string
@@ -216,10 +235,13 @@ func resolveStandingBounded(ctx context.Context, resolver StandingResolverFunc) 
 		commit         func()
 		resolved       bool
 	}
-	resCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), standingResolveWait)
+	resCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	defer cancel()
+	if lkgOnly {
+		resCtx = assistantwire.WithMemoryLKGOnly(resCtx)
+	}
 	ch := make(chan outcome, 1)
 	go func() {
-		defer cancel()
 		out := outcome{}
 		func() {
 			defer func() {
@@ -232,7 +254,7 @@ func resolveStandingBounded(ctx context.Context, resolver StandingResolverFunc) 
 		}()
 		ch <- out
 	}()
-	timer := time.NewTimer(standingResolveWait)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case out := <-ch:
@@ -308,14 +330,15 @@ type reading struct {
 	err      error
 	finished bool // under Book.mu
 
-	mu               sync.Mutex
-	authorized       bool
-	standingResolver StandingResolverFunc
-	left             bool // the message went without this read
-	begin            func(*memrecall.TurnDedup)
-	step             string
-	stepAt           time.Time
-	took             []string
+	mu                  sync.Mutex
+	authorized          bool
+	standingResolver    StandingResolverFunc
+	standingLKGResolver StandingResolverFunc
+	left                bool // the message went without this read
+	begin               func(*memrecall.TurnDedup)
+	step                string
+	stepAt              time.Time
+	took                []string
 }
 
 func newReading() *reading {
@@ -354,10 +377,22 @@ func Authorized(ctx context.Context) {
 // AuthorizedWithStanding marks the read in ctx as authorized and attaches resolver so stand-in refreshes
 // and live-filters standing memory before emitting a cached snapshot.
 func AuthorizedWithStanding(ctx context.Context, resolver StandingResolverFunc) {
+	authorizeStanding(ctx, resolver, nil)
+}
+
+// AuthorizedWithStandingLKG also attaches a cache-only resolver used once when
+// the live pass misses its bound. The same render function can honor
+// assistantwire.WithMemoryLKGOnly through the memory host.
+func AuthorizedWithStandingLKG(ctx context.Context, resolver StandingResolverFunc) {
+	authorizeStanding(ctx, resolver, resolver)
+}
+
+func authorizeStanding(ctx context.Context, resolver, lkgResolver StandingResolverFunc) {
 	if r := readingOf(ctx); r != nil {
 		r.mu.Lock()
 		r.authorized = true
 		r.standingResolver = resolver
+		r.standingLKGResolver = lkgResolver
 		r.mu.Unlock()
 	}
 	Step(ctx, "roles")
@@ -389,10 +424,10 @@ func (r *reading) leave() {
 	}
 }
 
-func (r *reading) standInAuth() (StandingResolverFunc, bool) {
+func (r *reading) standInAuth() (StandingResolverFunc, StandingResolverFunc, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.standingResolver, r.authorized
+	return r.standingResolver, r.standingLKGResolver, r.authorized
 }
 
 func (r *reading) steps() string {

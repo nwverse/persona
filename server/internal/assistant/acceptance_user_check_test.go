@@ -39,9 +39,7 @@ func TestUserCheckKeepsTaskAndAgentOpenUntilPass(t *testing.T) {
 
 	// An owner taking longer than the ordinary stalled-task limit must not lose this Agent.
 	old := time.Now().Add(-100 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].UpdatedAt = old
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.UpdatedAt = old })
 	f.setSessions("box", idleAgent(old))
 	seen := doneSeen{}
 	s.closeDoneTaskAgents(ctx, taskCloseRefused{}, seen)
