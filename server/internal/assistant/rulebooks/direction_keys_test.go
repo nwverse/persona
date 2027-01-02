@@ -56,12 +56,12 @@ func TestRulebooksAskTheSeatsOnce(t *testing.T) {
 	} {
 		store := &seatedStore{Store: &platformtest.MemStore{}}
 		host := seatedHost{fakeHost{FakeBase: &platformtest.FakeBase{}, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}, store}
-		if err := read(New(host)); !errors.Is(err, errSeats) || store.reads != 1 {
+		if err := read(New(host, withTestInstalled(func() bool { return true }))); !errors.Is(err, errSeats) || store.reads != 1 {
 			t.Errorf("%s: read the seats %d times (%v), want once", name, store.reads, err)
 		}
 		host.rulebooks = []assistantwire.RulebookConfig{{Slug: "all", Title: "All", Audience: assistantwire.RulebookAudience{Roles: []string{"leader", "main"}}}}
 		if store.reads = 0; name != "set" {
-			if err := read(New(host)); err != nil || store.reads != 0 {
+			if err := read(New(host, withTestInstalled(func() bool { return true }))); err != nil || store.reads != 0 {
 				t.Errorf("%s: read the seats %d times (%v) for no direction", name, store.reads, err)
 			}
 		}
