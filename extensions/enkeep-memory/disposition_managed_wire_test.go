@@ -413,6 +413,30 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 	mkGrant := func(typ, res, op string, count int) map[string]any {
 		return map[string]any{"type": typ, "resource": res, "operation": op, "entry_count": count}
 	}
+	badLedgerWrite := dispositionArgs{LedgerID: "other-ledger", Decisions: validWrite1.Decisions}
+	bothArgs := dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: "rop-000001-synth", Decisions: validWrite1.Decisions}
+	neitherArgs := dispositionArgs{LedgerID: dispositionLedgerID}
+	strCountGrant := map[string]any{"type": "local_revocable", "resource": dispositionLedgerID, "operation": "write", "entry_count": "1"}
+	spoofedArgs := map[string]any{
+		"ledger_id":      dispositionLedgerID,
+		"managed_ledger": mkGrant("local_revocable", dispositionLedgerID, "write", 1),
+		"decisions":      validWrite1.Decisions,
+	}
+	routeProjArgs := dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "project", Target: "synth", Landed: "recorded"}}}
+	routeSpaceArgs := dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "space", Target: "synth", Landed: "recorded"}}}
+	routeEmptyArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "route", "correction_ids": []string{e.ID}}}}
+	discardDestArgs := dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Destination: "space"}}}
+	discardLandedArgs := dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Landed: "saved"}}}
+	discardTargetArgs := dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Target: "synth"}}}
+	nullDestArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "destination": nil}}}
+	nullLandedArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "landed": nil}}}
+	nullTargetArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "target": nil}}}
+	emptyDestArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "destination": ""}}}
+	caseDestArgs := map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "Destination": nil}}}
+	nonDispUndoArgs := dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: nonDispOpID}
+	otherLedgerUndoArgs := dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: "rulebook-op-0001"}
+	validGrant1 := mkGrant("local_revocable", dispositionLedgerID, "write", 1)
+	validUndoGrant := mkGrant("local_revocable", dispositionLedgerID, "undo", 1)
 
 	rejectCases := []struct {
 		name       string
@@ -426,63 +450,38 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 		{"type_wrong_case", []string{"leader"}, "scheduled", mkGrant("LOCAL_REVOCABLE", dispositionLedgerID, "write", 1), validWrite1},
 		{"resource_empty", []string{"leader"}, "scheduled", mkGrant("local_revocable", "", "write", 1), validWrite1},
 		{"resource_mismatch", []string{"leader"}, "scheduled", mkGrant("local_revocable", "other-ledger", "write", 1), validWrite1},
-		{"resource_padded", []string{"leader"}, "scheduled", mkGrant("local_revocable", " " + dispositionLedgerID + " ", "write", 1), validWrite1},
-		{"resource_and_arg_both_wrong", []string{"leader"}, "scheduled", mkGrant("local_revocable", "other-ledger", "write", 1),
-			dispositionArgs{LedgerID: "other-ledger", Decisions: validWrite1.Decisions}},
-		{"op_write_with_undo_grant", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 1), validWrite1},
+		{"resource_padded", []string{"leader"}, "scheduled", mkGrant("local_revocable", " "+dispositionLedgerID+" ", "write", 1), validWrite1},
+		{"resource_and_arg_both_wrong", []string{"leader"}, "scheduled", mkGrant("local_revocable", "other-ledger", "write", 1), badLedgerWrite},
+		{"op_write_with_undo_grant", []string{"leader"}, "scheduled", validUndoGrant, validWrite1},
 		{"op_write_with_empty_grant", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "", 1), validWrite1},
-		{"op_undo_with_write_grant", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 1), validUndoArgs},
+		{"op_undo_with_write_grant", []string{"leader"}, "scheduled", validGrant1, validUndoArgs},
 		{"op_undo_with_empty_grant", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "", 1), validUndoArgs},
-		{"op_both_decisions_and_undo", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: "rop-000001-synth", Decisions: validWrite1.Decisions}},
-		{"op_neither_decisions_nor_undo", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 0),
-			dispositionArgs{LedgerID: dispositionLedgerID}},
-		{"count_too_low_write", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 1), validWrite2},
+		{"op_both_decisions_and_undo", []string{"leader"}, "scheduled", validGrant1, bothArgs},
+		{"op_neither_decisions_nor_undo", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 0), neitherArgs},
+		{"count_too_low_write", []string{"leader"}, "scheduled", validGrant1, validWrite2},
 		{"count_too_high_write", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 2), validWrite1},
 		{"count_zero_write", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 0), validWrite1},
 		{"count_zero_undo", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 0), validUndoArgs},
 		{"count_two_undo", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 2), validUndoArgs},
 		{"grant_empty_object", []string{"leader"}, "scheduled", map[string]any{}, validWrite1},
 		{"grant_non_object", []string{"leader"}, "scheduled", "local_revocable", validWrite1},
-		{"grant_string_entry_count", []string{"leader"}, "scheduled",
-			map[string]any{"type": "local_revocable", "resource": dispositionLedgerID, "operation": "write", "entry_count": "1"}, validWrite1},
-		{"grant_spoofed_in_args_only", []string{"leader"}, nil, nil, map[string]any{
-			"ledger_id":      dispositionLedgerID,
-			"managed_ledger": mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			"decisions":      validWrite1.Decisions,
-		}},
-		{"grant_spoofed_in_args_with_bad_outer", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 99), map[string]any{
-			"ledger_id":      dispositionLedgerID,
-			"managed_ledger": mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			"decisions":      validWrite1.Decisions,
-		}},
-		{"grant_valid_but_worker_role", []string{"worker"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 1), validWrite1},
-		{"grant_blocks_route_without_scheduled_turn_source", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "project", Target: "synth", Landed: "recorded"}}}},
-		{"grant_blocks_route_with_interactive_turn_source", []string{"main"}, "interactive", mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "space", Target: "synth", Landed: "recorded"}}}},
-		{"grant_blocks_route_empty_fields", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "route", "correction_ids": []string{e.ID}}}}},
-		{"grant_blocks_destination_without_scheduled", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Destination: "space"}}}},
-		{"grant_blocks_landed_without_scheduled", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Landed: "saved"}}}},
-		{"grant_blocks_target_without_scheduled", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "x", Target: "synth"}}}},
-		{"grant_blocks_null_destination", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "destination": nil}}}},
-		{"grant_blocks_null_landed", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "landed": nil}}}},
-		{"grant_blocks_null_target", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "target": nil}}}},
-		{"grant_blocks_empty_destination_key", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "destination": ""}}}},
-		{"grant_blocks_case_variant_destination", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "Destination": nil}}}},
-		{"undo_rejects_non_disposition_retire_op", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: nonDispOpID}},
-		{"undo_rejects_other_ledger_op_id", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: "rulebook-op-0001"}},
+		{"grant_string_entry_count", []string{"leader"}, "scheduled", strCountGrant, validWrite1},
+		{"grant_spoofed_in_args_only", []string{"leader"}, nil, nil, spoofedArgs},
+		{"grant_spoofed_in_args_with_bad_outer", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 99), spoofedArgs},
+		{"grant_valid_but_worker_role", []string{"worker"}, "scheduled", validGrant1, validWrite1},
+		{"grant_blocks_route_without_scheduled_turn_source", []string{"main"}, nil, validGrant1, routeProjArgs},
+		{"grant_blocks_route_with_interactive_turn_source", []string{"main"}, "interactive", validGrant1, routeSpaceArgs},
+		{"grant_blocks_route_empty_fields", []string{"main"}, nil, validGrant1, routeEmptyArgs},
+		{"grant_blocks_destination_without_scheduled", []string{"main"}, nil, validGrant1, discardDestArgs},
+		{"grant_blocks_landed_without_scheduled", []string{"main"}, nil, validGrant1, discardLandedArgs},
+		{"grant_blocks_target_without_scheduled", []string{"main"}, nil, validGrant1, discardTargetArgs},
+		{"grant_blocks_null_destination", []string{"main"}, nil, validGrant1, nullDestArgs},
+		{"grant_blocks_null_landed", []string{"main"}, nil, validGrant1, nullLandedArgs},
+		{"grant_blocks_null_target", []string{"main"}, nil, validGrant1, nullTargetArgs},
+		{"grant_blocks_empty_destination_key", []string{"main"}, nil, validGrant1, emptyDestArgs},
+		{"grant_blocks_case_variant_destination", []string{"main"}, nil, validGrant1, caseDestArgs},
+		{"undo_rejects_non_disposition_retire_op", []string{"leader"}, "scheduled", validUndoGrant, nonDispUndoArgs},
+		{"undo_rejects_other_ledger_op_id", []string{"leader"}, "scheduled", validUndoGrant, otherLedgerUndoArgs},
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,10 +491,6 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 		})
 	}
 	// Scheduled describe must also reject explicit null forbidden field keys via the shared check.
-	nullDestArgs := map[string]any{
-		"ledger_id": dispositionLedgerID,
-		"decisions": []map[string]any{{"action": "harden", "rule_id": r.ID, "expected_revision": 0, "destination": nil}},
-	}
 	if _, err := a.connector(t.Context(), "actions.describe", dispositionEnvelopeWithSource("", []string{"leader"}, "scheduled", nullDestArgs)); err == nil {
 		t.Fatalf("scheduled actions.describe unexpectedly accepted null destination")
 	}
@@ -538,8 +533,7 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 		t.Fatalf("managed write did not apply both decisions")
 	}
 	// Duplicate replay with wrong entry_count must fail before dedup; matching entry_count returns duplicate=true.
-	if _, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-dup-bad", []string{"leader"}, "scheduled",
-		mkGrant("local_revocable", dispositionLedgerID, "write", 1), validWrite2)); err == nil {
+	if _, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-dup-bad", []string{"leader"}, "scheduled", validGrant1, validWrite2)); err == nil {
 		t.Fatalf("duplicate replay with wrong entry_count unexpectedly succeeded")
 	}
 	resDup, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-dup-ok", []string{"leader"}, "scheduled", writeGrant, validWrite2))
@@ -551,12 +545,11 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 	}
 	// Undo of the committed op with wrong resource is rejected; matching undo grant succeeds and restores both stores.
 	undoArgs := dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: opID}
-	if _, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-undo-bad-res", []string{"leader"}, "scheduled",
-		mkGrant("local_revocable", "other-ledger", "undo", 1), undoArgs)); err == nil {
+	badUndoGrant := mkGrant("local_revocable", "other-ledger", "undo", 1)
+	if _, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-undo-bad-res", []string{"leader"}, "scheduled", badUndoGrant, undoArgs)); err == nil {
 		t.Fatalf("managed undo with wrong resource unexpectedly succeeded")
 	}
-	resUndo, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-undo-ok", []string{"leader"}, "scheduled",
-		mkGrant("local_revocable", dispositionLedgerID, "undo", 1), undoArgs))
+	resUndo, err := a.connector(t.Context(), "actions.do", dispositionEnvelopeFull("req-grant-undo-ok", []string{"leader"}, "scheduled", validUndoGrant, undoArgs))
 	if err != nil {
 		t.Fatalf("valid managed_ledger undo failed: %v", err)
 	}
