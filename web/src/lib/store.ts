@@ -300,9 +300,11 @@ let notifyFrame: number | undefined;
 let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 // a hidden tab runs no animation frames: the timer tells the views in the end anyway
 const NOTIFY_FALLBACK_MS = 100;
-// A hidden tab's views are told at most this often: nobody sees them, and each telling rendered the page for every
-// pushed frame (web/e2e/energy-profile.mjs, #53206). Shown again, they are told at once.
+// A hidden tab's views are told about pushed frames at most this often: nobody sees them, and each telling rendered
+// the page for every pushed frame (web/e2e/energy-profile.mjs, #53206). The state and its derived passes stay on the
+// usual schedule; only the views wait. Shown again, they are told at once.
 export const HIDDEN_NOTIFY_MS = 3_000;
+let heldTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Derived passes deferred during WebSocket bursts (`pushing === true`) and drained once per frame
 // right before `notify()`, or immediately on any state/seen-visit read, non-pushing `set()`, `hello`, or `error`.
@@ -388,7 +390,8 @@ function notify() {
   flushDerived();
   if (notifyFrame !== undefined) cancelAnimationFrame(notifyFrame);
   clearTimeout(notifyTimer);
-  notifyFrame = notifyTimer = undefined;
+  clearTimeout(heldTimer);
+  notifyFrame = notifyTimer = heldTimer = undefined;
   listeners.forEach((l) => l());
 }
 
@@ -397,7 +400,12 @@ const pageHidden = () => typeof document !== "undefined" && document.visibilityS
 function notifySoon() {
   if (notifyTimer !== undefined) return;
   if (pageHidden()) {
-    notifyTimer = setTimeout(notify, HIDDEN_NOTIFY_MS);
+    notifyTimer = setTimeout(() => {
+      notifyTimer = undefined;
+      if (!pageHidden()) return notify();
+      flushDerived();
+      heldTimer ??= setTimeout(notify, HIDDEN_NOTIFY_MS - NOTIFY_FALLBACK_MS);
+    }, NOTIFY_FALLBACK_MS);
     return;
   }
   notifyTimer = setTimeout(notify, NOTIFY_FALLBACK_MS);
@@ -1911,7 +1919,12 @@ export function checkSocket() {
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
-    if (notifyTimer !== undefined) notify(); // what the hidden tab held back, before anything else reads the page
+    // What the hidden tab held back from its views; its derived passes already ran. A pending fallback tells them itself.
+    if (heldTimer !== undefined) {
+      clearTimeout(heldTimer);
+      heldTimer = undefined;
+      listeners.forEach((l) => l());
+    }
     // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.

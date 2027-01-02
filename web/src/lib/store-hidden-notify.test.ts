@@ -64,6 +64,7 @@ it("tells a hidden tab's views once for a burst of frames, and at once when it i
   expect(told).toHaveBeenCalledTimes(1);
 
   FakeSocket.last!.push(machine("later"));
+  vi.advanceTimersByTime(100); // its derived passes run on the usual schedule; only the views wait
   expect(told).toHaveBeenCalledTimes(1);
   visibility = "visible";
   document.dispatchEvent(new Event("visibilitychange"));

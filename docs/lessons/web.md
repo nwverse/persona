@@ -2928,3 +2928,10 @@ needs the list as well. The test had one list, where both are the same: give the
 
 One dialog guarded its own reads against a late answer, and a title kept on the side was written by every read, also those of
 another view. What more than one reader writes has to check the order itself, by when each read was asked.
+
+## Energy (#53206)
+
+- **A running loop animation costs every display frame, however cheap each frame is.** With `web/e2e/energy-profile.mjs`, a conversation left open with working Agents spent about 800 ms/s of CPU across the renderer and GPU processes. The page's script was about 2 ms/s of that, and pausing the loops removed about 97% of it. Composited transform and opacity loops still make the compositor draw and the GPU process composite every vsync. When one loop needs a main-thread frame, every other running animation is restyled in that frame too. Fewer loops help little while any one still runs. What helps is pausing them all when nobody is watching (`lib/motion-rest.ts`) and keeping new loops off the main thread (no `background-position`, `box-shadow` or size keyframes).
+- Pause loops with `Animation.pause()` on infinite animations only (`getComputedTiming().iterations === Infinity`), never a blanket `animation-play-state: paused`. A blanket pause freezes a one-off entrance animation with `both` fill half way, so a message arriving while the page rests stays invisible.
+- Headless Chromium keeps `document.visibilityState === "visible"` even behind another tab or when minimized, though it stops drawing a covered tab. To profile a hidden tab, cover it with another tab and also override `visibilityState` and `hasFocus` and dispatch the events. Timers are not throttled then, so hidden timer counts are an upper bound.
+- Headless frame rates for the same page vary widely from one browser context to the next (7 to 70 main frames a second). Compare builds with alternating runs (`--compare`) and CPU time (trace `tdur`, `SystemInfo.getProcessInfo`), not wall time on a shared machine.

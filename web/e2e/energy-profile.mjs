@@ -3,8 +3,8 @@
 //   [--only idle,away,stream,hidden,blur,scroll]
 //   [--chromium <executable>] [--runs <n>] [--attribute]
 // Build the dist with readable names for attribution: npx vite build --minify false --sourcemap --outDir <dist directory>
-// With --compare, each scenario's runs alternate between the two builds (A, B, A, B, ...) so a busy machine weighs on
-// both alike; results.json holds both and compare.md the table. CPU figures are thread and process CPU time, which a
+// With --compare, each scenario's runs alternate between the two builds in ABBA order so a busy machine and the run
+// order weigh on both alike; results.json holds both and compare.md the table. CPU figures are thread and process CPU time, which a
 // loaded machine inflates less than wall time.
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -16,12 +16,13 @@ const flag = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? 
 const dist = args[0];
 const output = args[1];
 if (!dist || !output || output.startsWith("--") || !existsSync(join(dist, "index.html"))) {
-  console.error("usage: node web/e2e/energy-profile.mjs <dist directory> <artifact-directory> [--secs <n>] [--only idle,away,stream,hidden,blur,scroll] [--runs <n>] [--away-wait <s>] [--attribute] [--chromium <executable>]");
+  console.error("usage: node web/e2e/energy-profile.mjs <dist directory> <artifact-directory> [--secs <n>] [--only idle,away,stream,hidden,blur,scroll] [--runs <n>] [--away-wait <s>] [--attribute] [--theme dark|light] [--screenshot] [--chromium <executable>]");
   process.exit(2);
 }
 mkdirSync(output, { recursive: true });
 const SECS = Number(flag("--secs", 20));
 const RUNS = Number(flag("--runs", 1));
+const THEME = flag("--theme", "dark");
 const AWAY_WAIT = Number(flag("--away-wait", 75));
 const ATTRIBUTE = args.includes("--attribute");
 const ONLY = (flag("--only", "") || "").split(",").filter(Boolean);
@@ -150,11 +151,11 @@ const sessions = () => [sessionRow(MAIN), ...AGENTS.map((sid) => sessionRow(sid)
 const MACHINE = { id: MID, name: "Example computer", online: true, os: "linux" };
 
 async function openPage(browser, origin, route) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US", colorScheme: "dark", reducedMotion: "no-preference", serviceWorkers: "block" });
-  await context.addInitScript(() => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US", colorScheme: THEME, reducedMotion: "no-preference", serviceWorkers: "block" });
+  await context.addInitScript((theme) => {
     localStorage.setItem("persona.token", "synthetic-token");
     localStorage.setItem("persona.language", "en");
-    localStorage.setItem("persona.theme", "dark");
+    localStorage.setItem("persona.theme", theme);
     // Hidden-tab emulation: headless Chromium keeps one visible page, so the scenario flips these and dispatches the events.
     let hidden = false;
     Object.defineProperty(Document.prototype, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
@@ -166,7 +167,7 @@ async function openPage(browser, origin, route) {
       if (value) { window.dispatchEvent(new Event("blur")); document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })); }
       else { window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })); document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new Event("focus")); }
     };
-  });
+  }, THEME);
   // --dom-writes: which attributes the page sets and removes, on which elements (costly itself; for finding, not timing).
   if (args.includes("--dom-writes")) await context.addInitScript(() => {
     const counts = (window.__energyWrites = new Map());
@@ -236,7 +237,7 @@ async function openPage(browser, origin, route) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(`${origin}${route}`);
-  await page.waitForFunction(() => (document.querySelector("[data-chat-scroll]")?.textContent ?? "").includes("Answer "), null, { timeout: 30000, polling: 200 });
+  await page.waitForFunction(() => (document.querySelector("[data-chat-scroll]")?.textContent ?? "").includes("Answer "), null, { timeout: 90_000, polling: 200 });
   await page.waitForTimeout(3000);
   const send = (msg) => { if (socket) { frames++; socket.send(JSON.stringify(msg)); } };
   return { context, page, errors, requests, send, frames: () => frames };
@@ -571,6 +572,8 @@ async function runScenario(browser, name, origin) {
     processCpuMsPerSec.total = round(Object.values(processCpuMsPerSec).reduce((a, b) => a + b, 0));
     const after = await metrics(cdp);
     const audit = await domAudit(s.page);
+    // --screenshot: what the scenario ended on, per build (A, B) and theme, for checking nothing looks different.
+    if (args.includes("--screenshot") && name !== "hidden") await s.page.screenshot({ path: join(output, `${name}-${origin === originA ? "A" : "B"}-${THEME}.png`) });
     if (args.includes("--timer-sources")) audit.intervals = await s.page.evaluate(() => [...window.__energyTimers].sort((a, b) => b[1] - a[1]).slice(0, 25));
     if (args.includes("--dom-writes")) audit.writes = await s.page.evaluate(() => [...window.__energyWrites].map(([k, v]) => [k, v.n, Math.round(v.ms)]).sort((a, b) => b[2] - a[2]).slice(0, 25));
     const attribution = ATTRIBUTE && name === "idle" ? await attribute(browser, s.page, cdp) : undefined;
@@ -619,6 +622,10 @@ const summary = (rows) => Object.fromEntries(ROWS.map(([label, pick]) => [label,
 // Playwright keeps the process alive on SIGTERM to close the browser; a watchdog ends an overrunning run for sure.
 const watchdog = setTimeout(() => { console.error("energy-profile: watchdog"); process.exit(124); }, Number(flag("--max-minutes", 60)) * 60_000);
 watchdog.unref();
+// A run whose page never drew (a busy machine) is tried once more, not counted.
+async function retry(run) {
+  try { return await run(); } catch (e) { console.error(`  retrying after: ${String(e).split("\n")[0]}`); return run(); }
+}
 let browser;
 const results = { dist, compare: COMPARE, secs: SECS, runs: RUNS, scenarios: [] };
 try {
@@ -630,13 +637,16 @@ try {
   for (const name of SCENARIOS) {
     if (ONLY.length && !ONLY.includes(name)) continue;
     const runs = { a: [], b: [] };
+    // ABBA: the second run of a pair pays for what the first left behind (an A/A control measured +7% main-thread
+    // and +37% GPU CPU in the second slot), so the order flips every pair.
+    const one = async (side, r) => {
+      const row = await retry(() => runScenario(browser, name, side === "a" ? originA : originB));
+      runs[side].push(row);
+      console.error(`  ${name} ${side.toUpperCase()} run ${r + 1}: main CPU ${row.trace.mainCpuMsPerSec} ms/s`);
+    };
     for (let r = 0; r < RUNS; r++) {
-      runs.a.push(await runScenario(browser, name, originA));
-      console.error(`  ${name} A run ${r + 1}: main CPU ${runs.a.at(-1).trace.mainCpuMsPerSec} ms/s`);
-      if (originB) {
-        runs.b.push(await runScenario(browser, name, originB));
-        console.error(`  ${name} B run ${r + 1}: main CPU ${runs.b.at(-1).trace.mainCpuMsPerSec} ms/s`);
-      }
+      const order = !originB ? ["a"] : r % 2 ? ["b", "a"] : ["a", "b"];
+      for (const side of order) await one(side, r);
     }
     const pick = (rows) => {
       const row = [...rows].sort((x, y) => x.trace.mainCpuMsPerSec - y.trace.mainCpuMsPerSec)[Math.floor(rows.length / 2)];
@@ -653,7 +663,7 @@ try {
   writeFileSync(join(output, "results.json"), JSON.stringify(results, null, 2) + "\n");
   if (COMPARE) {
     const pct = (a, b) => (a ? `${Math.round(((b - a) / a) * 100)}%` : "-");
-    const lines = [`Medians of ${RUNS} alternating runs of ${SECS} s each; A = ${dist}, B = ${COMPARE}.`, ""];
+    const lines = [`Medians of ${RUNS} runs per build in ABBA order of ${SECS} s each; A = ${dist}, B = ${COMPARE}.`, ""];
     for (const e of results.scenarios) {
       lines.push(`### ${e.name}`, "", "| Metric | A | B | Change |", "|---|---:|---:|---:|");
       for (const [label] of ROWS) lines.push(`| ${label} | ${e.a.median[label]} | ${e.b.median[label]} | ${pct(e.a.median[label], e.b.median[label])} |`);
