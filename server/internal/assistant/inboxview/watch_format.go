@@ -29,8 +29,9 @@ func WatchWakeMessage(l i18n.Lang, answerLang string, watch assistantwire.Extern
 		URL:         work.URL,
 	}
 	msgSource := &proto.MessageSource{
-		Kind:  proto.SourceFollowup,
-		Title: textfmt.FirstNonEmpty(watch.Title, work.Title, source),
+		Kind:            proto.SourceFollowup,
+		Title:           textfmt.FirstNonEmpty(watch.Title, work.Title, source),
+		OwnerSubscribed: !watch.CreatorVisitor && watch.CreatorDMVisitor == "",
 	}
 	return message, msgSource
 }

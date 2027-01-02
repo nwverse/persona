@@ -8,13 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -122,7 +122,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	if n.isAssistantSession(id) {
 		return fmt.Errorf("Persona 对话的模型在对话上方的芯片里换")
 	}
-	if n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return fmt.Errorf("Codex / TRAE CLI 的会话不支持在手机上切换模型")
 	}
 	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
@@ -181,7 +181,8 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	} else {
 		record = ""
 	}
-	return modelswitch.RunModelCommand(ctx, modelCommandPort{claudeSpeedDeps{n}}, id, pane, model, cmd, record, from, recordFrom, queued)
+	port := modelCommandPort{claudeSpeedDeps{n}}
+	return modelswitch.RunModelCommand(ctx, port, port, modelswitch.NewModelCommandTiming(modelLook), id, pane, model, cmd, record, from, recordFrom, queued)
 }
 
 type modelCommandPort struct{ claudeSpeedDeps }
@@ -190,10 +191,8 @@ func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *re
 	return p.n.terminalEdits().InputReady(ctx, id, pane, q)
 }
 
-func (p modelCommandPort) NoteModel(id, model, from string)      { p.n.noteModel(id, model, from) }
-func (p modelCommandPort) AwaitModel(id string, a awaitedModel)  { p.n.awaitModel(id, a) }
-func (p modelCommandPort) WaitForModel(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
-func (p modelCommandPort) DialogRefusal(text string) error       { return termflow.DialogRefusal(text) }
+func (p modelCommandPort) NoteModel(id, model, from string)     { p.n.noteModel(id, model, from) }
+func (p modelCommandPort) AwaitModel(id string, a awaitedModel) { p.n.awaitModel(id, a) }
 func (p modelCommandPort) InputHeld(id, text string) bool {
 	return p.n.terminalAwaitingInput(id) || terminalInputHeld(text)
 }
@@ -233,7 +232,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", "", nil
 		}
 		// A Codex in a pane on the terminal route: Codex's own /model, typed into its box (codex_terminal_modes.go).
-		if t, why, ok := n.codexOnTerminalCtx(ctx, id, true); ok {
+		if t, why, ok := n.terminalModes().OnTerminalCtx(ctx, id, true); ok {
 			if err := n.switching().Refusal(id); err != nil {
 				return false, false, "", err
 			}
@@ -246,7 +245,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 			if why != nil {
 				return false, false, "", why
 			}
-			changed, err := n.setCodexTerminalSettings(ctx, id, t, model, effort)
+			changed, err := n.terminalModes().SetTerminalSettings(ctx, id, t, model, effort)
 			return false, changed, "", err
 		}
 		if mode == "" && (model != "" || effort != "") {
@@ -283,7 +282,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		}
 	}
 	if model != "" {
-		if queued == nil && !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.codexPath(id) == "" && n.traexPath(id) == "" {
+		if queued == nil && !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.identityReader().Path(id) == "" && n.traexPath(id) == "" {
 			if pane, pErr := n.terminalRoutes().PaneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
 				if saved, changedAny, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, mode, effort); saveErr != nil {
 					return false, false, "", saveErr
@@ -343,4 +342,20 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *lis
 	n.state.ClaimTerminalModel(id, model)
 	switchConnection{n}.NoteSwitchedModel(id, proto.PendingSwitch{Model: model}) // the app's pick in memory is this one, or none
 	s.RequestedModel = &model
+}
+
+// ccPluginSetSettings sends a session-scoped model / effort switch to a live outside Claude session via Persona's
+// plugin, or queues it for a resting Claude Desktop session that will open in the app on next send.
+func (n *Node) ccPluginSetSettings(ctx context.Context, id, model, effort string) (handled bool, err error) {
+	if c, ok := n.outsideClaude(id); ok && outsidePane(c) == "" {
+		return n.pluginDelivery.Settings(ctx, &n.ccPlugins, id, c.pid, model, effort)
+	}
+	if claudeDesktopOpens && readClaudeDesktopIndex(n.home).About[id].Local != "" && ccplugin.DesktopReady(n.claudePluginStatus()) {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		n.ccPlugins.QueueSettings(id, model, effort)
+		return true, nil
+	}
+	return false, nil
 }

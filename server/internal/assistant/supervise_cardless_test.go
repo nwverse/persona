@@ -200,7 +200,7 @@ func TestOwnerWaitCardlessSupervisionGoesBackOnce(t *testing.T) {
 			ctx := context.Background()
 			stopOnOwner(t, s, f, todo.ID)
 			if state != "" {
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State = state
 					return true
 				}); err != nil {
@@ -241,34 +241,34 @@ func TestOwnerWaitCardlessSupervisionGoesBackOnce(t *testing.T) {
 func TestOwnerWaitCardlessSupervisionGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		edit func(context.Context, *Service, *fakeHub, Todo)
-		at   func(Todo) time.Time
+		edit func(context.Context, *Service, *fakeHub, todobook.Todo)
+		at   func(todobook.Todo) time.Time
 	}{
-		{name: "inside_settle", at: func(t Todo) time.Time { return t.Supervision.Waits.At.Add(cardlessSettle - time.Minute) }},
-		{name: "needs_user", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+		{name: "inside_settle", at: func(t todobook.Todo) time.Time { return t.Supervision.Waits.At.Add(cardlessSettle - time.Minute) }},
+		{name: "needs_user", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 				t.Error(err)
 			}
 		}},
-		{name: "parked", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		{name: "parked", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewParked
-				v.Reviews = append(v.Reviews, TaskReview{Verdict: todobook.ReviewParked, At: time.Now().UTC(), Until: time.Now().Add(time.Hour).UTC()})
+				v.Reviews = append(v.Reviews, todobook.TaskReview{Verdict: todobook.ReviewParked, At: time.Now().UTC(), Until: time.Now().Add(time.Hour).UTC()})
 				return true
 			}); err != nil {
 				t.Error(err)
 			}
 		}},
-		{name: "open_ask", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
+		{name: "open_ask", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
 			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 		}},
-		{name: "worker_working", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ Todo) {
+		{name: "worker_working", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ todobook.Todo) {
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
 		}},
-		{name: "worker_needs_user", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ Todo) {
+		{name: "worker_needs_user", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ todobook.Todo) {
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", State: proto.StateNeedsYou, PendingInteractions: 1})
 		}},
-		{name: "worker_unreachable", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ Todo) {
+		{name: "worker_unreachable", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ todobook.Todo) {
 			f.mu.Lock()
 			f.sessionsFail["box"] = 100
 			f.mu.Unlock()
@@ -291,7 +291,7 @@ func TestOwnerWaitCardlessSupervisionGuards(t *testing.T) {
 	}
 }
 
-func pastOwnerWait(t Todo) time.Time {
+func pastOwnerWait(t todobook.Todo) time.Time {
 	return t.Supervision.Waits.At.Add(cardlessSettle + time.Minute)
 }
 
@@ -319,21 +319,21 @@ func TestOwnerWaitCardlessSupervisionWaitsForStop(t *testing.T) {
 func TestOwnerWaitCardlessDigestDropsStaleClaim(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		edit func(context.Context, *Service, *fakeHub, Todo)
+		edit func(context.Context, *Service, *fakeHub, todobook.Todo)
 	}{
-		{name: "worker_resumes", edit: func(_ context.Context, _ *Service, f *fakeHub, _ Todo) {
+		{name: "worker_resumes", edit: func(_ context.Context, _ *Service, f *fakeHub, _ todobook.Todo) {
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
 		}},
-		{name: "open_ask", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
+		{name: "open_ask", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
 			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 		}},
-		{name: "wait_cleared", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Waits = nil; return true }); err != nil {
+		{name: "wait_cleared", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Waits = nil; return true }); err != nil {
 				t.Error(err)
 			}
 		}},
-		{name: "reviewed", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+		{name: "reviewed", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo todobook.Todo) {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 				t.Error(err)
 			}
 		}},
@@ -741,7 +741,7 @@ func queueAndDeliverCardlessDigest(s *Service, g supervisequeue.Signal) bool {
 // legacyLedgerRow is v's row with its UpdatedAt put back to stamp, as a manager from before PendingSince left it.
 // The write is guarded by the ledger's stored time (#18538), so the row names the time it replaces, not the
 // back-dated one.
-func legacyLedgerRow(v *Supervision, todoID string, stamp time.Time) db.TodoSupervisionRow {
+func legacyLedgerRow(v *todobook.Supervision, todoID string, stamp time.Time) db.TodoSupervisionRow {
 	stored := v.UpdatedAt
 	v.UpdatedAt = stamp
 	row := v.Row(todoID)
@@ -771,11 +771,12 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "Ready for review.")
 			legacy := strings.HasPrefix(mode, "legacy_")
 			if legacy {
-				s.todos.mu.Lock()
-				v := s.todos.todos[todo.ID].Supervision
-				v.PendingSince = nil
-				row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
-				s.todos.mu.Unlock()
+				var row db.TodoSupervisionRow
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+					v := t.Supervision
+					v.PendingSince = nil
+					row = legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
+				})
 				requireSupervisionOK(t, store.DB.PutTodoSupervision(context.Background(), row))
 			}
 			runCardlessManager(t, s)
@@ -865,27 +866,72 @@ func TestCardlessClaimRecoveryRechecksRoundUnderWriteLock(t *testing.T) {
 	store.mu.Lock()
 	store.failMarker = false
 	store.mu.Unlock()
-	// Start the recovery attempt below after this test holds the write lock.
-	again, _ := restartCardlessClaimWithManualDigest(t, store)
-	again.supervise.writeMu.Lock()
+	// Park recovery in its real worker-session read. The claim's first round check passed before this read; the
+	// commit path rechecks the round against the current ledger afterwards, just as it did under the old write lock.
+	again, nextHub := restartCardlessClaimWithManualDigest(t, store)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	var gated atomic.Bool
+	nextHub.answerNode(DeviceSessionsList, func(machine string, _ json.RawMessage) (any, error) {
+		// Other background loops also list "box"; gate only the recovery goroutine's read.
+		if machine == "box" && !gated.Load() && strings.Contains(goroutineStacks()[0], "completeCardlessClaim") && gated.CompareAndSwap(false, true) {
+			sessions := nextHub.sessions[machine]
+			nextHub.mu.Unlock() // answerNode runs under the fake lock; do not hold it across the gate
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			nextHub.mu.Lock()
+			return map[string]any{"sessions": sessions}, nil
+		}
+		return map[string]any{"sessions": nextHub.sessions[machine]}, nil
+	})
 	done := make(chan [2]bool, 1)
+	finished := make(chan struct{})
 	go func() {
 		valid, retry := again.completeCardlessClaim(context.Background(), g)
 		done <- [2]bool{valid, retry}
+		close(finished)
 	}()
-	waitForSuperviseMutex(t, "completeCardlessClaim", &again.supervise.writeMu)
+	defer func() {
+		unblock()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Error("cardless recovery did not finish after releasing its worker read")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cardless recovery did not reach its worker-session read")
+	}
+	// Replace the pending round while recovery is outside the ledger writer: rework, then a new pending round.
 	for _, state := range []string{todobook.ReviewRework, todobook.ReviewPending} {
-		if _, _, err := again.updateSupervisionLockedAt(context.Background(), todo.ID, time.Now().Add(time.Minute), func(v *Supervision) bool {
-			v.State = state
-			return true
-		}); err != nil {
-			again.supervise.writeMu.Unlock()
+		v := seedSupervisionCopy(t, again, todo.ID)
+		at := time.Now().Add(time.Minute)
+		v.State = state
+		v.UpdatedAt = at
+		v.CardlessToldAt = nil
+		if state == todobook.ReviewPending {
+			v.PendingSince = &at
+		} else {
+			v.PendingSince = nil
+		}
+		if _, _, err := seedSupervisionValue(context.Background(), again, todo.ID, v); err != nil {
 			t.Fatal(err)
 		}
 	}
-	again.supervise.writeMu.Unlock()
-	if got := <-done; got != [2]bool{false, false} {
-		t.Fatalf("stale claim after a new review round: valid/retry = %v", got)
+	unblock()
+	select {
+	case got := <-done:
+		if got != [2]bool{false, false} {
+			t.Fatalf("stale claim after a new review round: valid/retry = %v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cardless recovery did not return")
 	}
 	failSupervisionIf(t, todoNow(again, todo.ID).Supervision.CardlessToldAt != nil, "the old pending claim stamped the new review round")
 }
@@ -944,11 +990,12 @@ func TestCardlessClaimLegacyRetryDuringRecovery(t *testing.T) {
 	holdDigest(s)
 	waitsForReview(t, s, f, todo.ID, "Ready for review.")
 	stopCardlessManager(s) // this test drives watch and digest explicitly, with no timer racing the RPC gate
-	s.todos.mu.Lock()
-	v := s.todos.todos[todo.ID].Supervision
-	v.PendingSince = nil
-	row := legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
-	s.todos.mu.Unlock()
+	var row db.TodoSupervisionRow
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+		v := t.Supervision
+		v.PendingSince = nil
+		row = legacyLedgerRow(v, todo.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
+	})
 	requireSupervisionOK(t, store.DB.PutTodoSupervision(context.Background(), row))
 	store.mu.Lock()
 	store.failMarker = true
@@ -1091,7 +1138,7 @@ func (s *cardlessClaimStore) PutTodoSupervision(ctx context.Context, row db.Todo
 	}
 	told := row.CardlessToldAt != nil
 	if !told && len(row.Waits) > 0 {
-		var wait OwnerWait
+		var wait todobook.OwnerWait
 		told = json.Unmarshal(row.Waits, &wait) == nil && wait.CardlessToldAt != nil
 	}
 	if fail && told {

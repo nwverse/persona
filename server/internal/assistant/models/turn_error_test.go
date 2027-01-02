@@ -1,9 +1,10 @@
 package models
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,7 +61,7 @@ func (n *Node) terminalStartSpeedSupported(ctx context.Context, launcher string)
 	if proto.IsExternalLauncher(launcher) || isDesktopLauncher(launcher) || isCodexAppLauncher(launcher) {
 		return false
 	}
-	if _, runtime := engineRuntimes[n.StartKind(ctx)]; runtime {
+	if runtime := runtimeowner.IsEngine(n.StartKind(ctx)); runtime {
 		return false
 	}
 	h, _ := n.startRuntimeIn(ctx, launcher)

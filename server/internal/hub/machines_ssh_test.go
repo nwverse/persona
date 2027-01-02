@@ -150,7 +150,7 @@ func TestSSHSetupProbesBeforePublishing(t *testing.T) {
 				return m != nil && m.snapshot().Online
 			})
 			mc := h.knownEntry(id)
-			if mc == nil || mc.Kind != kindSSH || mc.SSHHost != alias || mc.Name != alias || h.machinePending(id) {
+			if mc == nil || mc.Kind != kindSSH || mc.SSHHost != alias || mc.Name != alias || h.trust.Pending(id) {
 				t.Fatalf("registered computer: %+v", mc)
 			}
 			if file != "" {

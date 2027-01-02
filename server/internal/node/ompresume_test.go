@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -47,7 +49,7 @@ func ompResumeHerdr(t *testing.T, f *fakeHerdr, cwd, id string, rt *fakeRuntime)
 			return
 		}
 		b, _ := os.ReadFile(m[1])
-		var file codexStartFile
+		var file codexstart.StartFile
 		_ = json.Unmarshal(b, &file)
 		mu.Lock()
 		argv = file.Argv
@@ -258,8 +260,8 @@ func leftExtension(t *testing.T, n *Node, rh *RuntimeHost, id, cwd string) {
 	t.Helper()
 	old := ompExtension(t, rh, "omp-gone", map[string]any{"session_id": id, "status": "idle", "pane_id": "w1:p9", "cwd": cwd})
 	_ = old.conn.Close()
-	waitFor(t, "the omp extension to leave", func() bool { return rh.reg.ownerOf(id) == nil })
-	if h, _, known := n.runtimes.belongs(id); h != nil || !known {
+	waitFor(t, "the omp extension to leave", func() bool { return rh.reg.OwnerOf(id) == nil })
+	if h, _, known := n.runtimes.Belongs(id); h != nil || !known {
 		t.Fatalf("the left extension: connection %v, known %v", h, known)
 	}
 }

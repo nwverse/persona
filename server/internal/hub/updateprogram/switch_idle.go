@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,16 +27,17 @@ type IdleSource struct {
 	uid, owner string
 	device     string
 	refusal    string
+	hosted     bool
 }
 
 func unavailableIdleSource(device, reason string) IdleSource {
 	return IdleSource{device: device, refusal: reason}
 }
 
-// NewIdleSource only uses the new RPC on a peer announcing NativeIdle.
-// Legacy nodes continue serving normally. Defer planned release until they
-// can attest to native activity and guard admission, even with update_busy=false.
-func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owner, mid string, rows []proto.Session, cards map[[2]string][2]int, online, ready bool) IdleSource {
+// NewIdleSource pins the serving connection. An ordinary Hub update needs
+// no native idle proof from a node that keeps all its own sessions.
+func NewIdleSource(peer idlePeer, connected time.Time, owner string, m MachineActivity, cards map[[2]string][2]int, online, ready, restart bool) IdleSource {
+	mid, info := m.ID, m.Info
 	if !online {
 		return unavailableIdleSource(mid, "device_offline")
 	}
@@ -45,12 +47,16 @@ func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owne
 	if peer == nil || !reflect.TypeOf(peer).Comparable() || info.MachineUID == "" {
 		return unavailableIdleSource(mid, "connection_unavailable")
 	}
-	if !slices.Contains(info.Capabilities, nodeproto.NativeIdle) {
+	hosted := restart && m.hosted()
+	if !hosted && !slices.Contains(info.Capabilities, nodeproto.NativeIdle) {
 		return unavailableIdleSource(mid, "native_idle_unsupported")
 	}
-	for _, row := range rows {
-		if plannedSwitchBlocks(&row, cards[[2]string{mid, row.SessionID}]) {
-			return unavailableIdleSource(mid, "session_busy_or_unknown")
+	if !hosted {
+		for i := range m.Sessions {
+			row := &m.Sessions[i]
+			if interrupts(*row, cards[[2]string{mid, row.SessionID}], restart) {
+				return unavailableIdleSource(mid, "session_busy_or_unknown")
+			}
 		}
 	}
 	select {
@@ -58,7 +64,7 @@ func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owne
 		return unavailableIdleSource(mid, "connection_unavailable")
 	default:
 	}
-	return IdleSource{peer: peer, connected: connected, uid: info.MachineUID, owner: owner, device: mid}
+	return IdleSource{peer: peer, connected: connected, uid: info.MachineUID, owner: owner, device: mid, hosted: hosted}
 }
 
 type idleRefusal struct {
@@ -95,11 +101,15 @@ func BusyRefusal(items []BusyItem) error {
 }
 
 // CheckIdleRoster pins fleet membership independently of the filtered list.
-// No admission is paused until the whole roster returns fresh native proof.
+// Reserve admission only on nodes whose work can be interrupted.
 // An authoritative empty roster needs no node RPC.
 // The deadline is below Edge's idleCheckWait, including the final native read.
-func CheckIdleRoster[T comparable](roster func() ([]T, error), source func(T) IdleSource, busy func() error, reserve bool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+func CheckIdleRoster[T comparable](until time.Time, roster func() ([]T, error), source func(T) IdleSource, busy func() error, reserve bool) error {
+	limit := time.Now().Add(4 * time.Second)
+	if !until.IsZero() && until.Before(limit) {
+		limit = until
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), limit)
 	defer cancel()
 	machines, err := roster()
 	if err != nil {
@@ -132,6 +142,9 @@ func CheckIdleRoster[T comparable](roster func() ([]T, error), source func(T) Id
 		var wg sync.WaitGroup
 		refusals := make([]string, len(targets))
 		for i, t := range targets {
+			if t.hosted {
+				continue
+			}
 			wg.Go(func() {
 				var response struct {
 					Proof string `json:"proof"`
@@ -209,79 +222,62 @@ func UnwaitedCards(cards []proto.Interaction) map[[2]string][2]int {
 	return out
 }
 
-// AppendSwitchBlockers projects the rows that would refuse NewIdleSource on one
-// machine. Unlike AppendBlockers it includes session-hosted work: a planned
-// switch waits for native quiescence even where a Hub restart alone would not
-// interrupt the session.
-func AppendSwitchBlockers(out []BusyItem, mid, name string, rows []proto.Session,
-	cards map[[2]string][2]int, title func(proto.Session) string) []BusyItem {
-	for _, row := range rows {
-		if !plannedSwitchBlocks(&row, cards[[2]string{mid, row.SessionID}]) {
-			continue
-		}
-		code := BusyConversationTurn
-		if row.Status != proto.StatusWorking && row.State == proto.StateNeedsYou {
-			code = BusyConversationNeedsYou
-		}
-		out = append(out, BusyItem{MachineID: mid, Machine: name, SessionID: row.SessionID, Title: title(row), Code: code})
-	}
-	return out
+// SessionHost and NodeResume are announced only by nodes which keep
+// conversations across a disconnect. A local connection can be resident too.
+// Older supervisors without either signal can only be identified on a remote
+// slot. Publishing node packages later has no bearing on a Hub restart.
+func (m machineActivity) hosted() bool {
+	info := m.Info
+	return info.Protocol > 0 && (slices.Contains(info.Capabilities, nodeproto.SessionHost) ||
+		slices.Contains(info.Capabilities, nodeproto.NodeResume) ||
+		!m.Local && m.LocalSlot && info.NodeUpdate)
 }
 
-// plannedSwitchBlocks applies the same card discount as NewIdleSource before the
-// shared switch predicate, and leaves out the messages other conversations sent
-// (QueuedRelayed): the manager keeps those and delivers them after a restart
-// (#42059). Native activity, the runtime's own queue, uncertain states and
-// actual waiting prompts still block.
-func plannedSwitchBlocks(s *proto.Session, cards [2]int) bool {
-	if proto.IndependentRuntimeTurn(*s) {
+// interrupts is shared by the busy list, precheck and last look. A pane's
+// process belongs to the terminal app. A migration still needs its idle proof.
+// Work queued by another conversation is durable at the manager (#42059).
+func interrupts(s proto.Session, cards [2]int, restart bool) bool {
+	if restart && (s.Host == proto.EngineHerdr || s.Host == proto.EngineHerdrCore || s.Host == proto.EngineOrca) {
 		return false
 	}
-	if s.State == proto.StateNeedsYou && waitsOnlyUnwaited(s, cards) {
+	if s.State == proto.StateNeedsYou && waitsOnlyUnwaited(&s, cards) {
 		s.State, s.PendingInteractions = "", 0
 	}
 	s.Queued = s.Queued[:max(0, len(s.Queued)-int(s.QueuedRelayed))]
 	s.QueuedRelayed = 0
-	return proto.BlocksPlannedSwitch(*s)
+	return proto.BlocksHubSwitch(s)
 }
 
-// AppendBlockers projects the restart blockers shown to the caller. A planned
-// Edge release independently verifies the native tasks on every machine.
-func AppendBlockers(out []BusyItem, mid, name string, info proto.NodeInfo, local, slot, hubOnly bool,
-	list, archived []proto.Session, unwaited map[[2]string][2]int, title func(proto.Session) string) []BusyItem {
-	resident := info.NodeUpdate // advertised only by a resident supervisor
-	// Sessions hosted by the node's session host (session_host_v1) outlive a Hub restart whatever else the node
-	// advertises: the host is unconditional in current nodes, and node_update only says whether the node can
-	// update itself right now, which says nothing about the sessions. Requiring it kept such sessions "busy" for
-	// hours (the node could not self-update). The legacy node_runner_v1 opt-in keeps its original conditions.
-	sessionHost := info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SessionHost)
-	legacyRunner := info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.NodeRunner)
-	for _, rows := range [2][]proto.Session{list, archived} {
+func (m machineActivity) appendBlockers(out []BusyItem, cards map[[2]string][2]int, lang i18n.Lang) []BusyItem {
+	if m.hosted() {
+		return out
+	}
+	// An uncertain computer needs one check. Only name conversations for
+	// which we know there is a turn or an unanswered request.
+	unknown := false
+	for _, rows := range [2][]proto.Session{m.Sessions, m.Archived} {
 		for i := range rows {
-			s := &rows[i]
-			// Terminal-host sessions outlive the node transport: herdr's and the Herdr App's panes, and Orca's
-			// terminals and chats, belong to that app's own process. Unknown hosts and direct assistant
-			// processes still wait: an ephemeral SSH node may own them.
-			if !local && (sessionHost || slot && resident && legacyRunner) {
+			row := &rows[i]
+			if !interrupts(*row, cards[[2]string{m.ID, row.SessionID}], true) {
 				continue
 			}
-			if slot && hubOnly && !local &&
-				(resident || s.Host == proto.EngineHerdr || s.Host == proto.EngineHerdrCore || s.Host == proto.EngineOrca) {
-				continue
-			}
-			if proto.IndependentRuntimeTurn(*s) {
-				continue
-			}
-			// On a turn, not working on in the background (#2228): a server an agent left running would hold the
-			// update back for as long as it runs, and the restart does not stop it.
-			if s.Status == proto.StatusWorking || s.State == proto.StateNeedsYou && !waitsOnlyUnwaited(s, unwaited[[2]string{mid, s.SessionID}]) {
-				code := BusyConversationNeedsYou
-				if s.Status == proto.StatusWorking {
-					code = BusyConversationTurn
+			code := BusyConversationTurn
+			if row.Status != proto.StatusWorking {
+				if row.State != proto.StateNeedsYou {
+					unknown = true
+					continue
 				}
-				out = append(out, BusyItem{MachineID: mid, Machine: name, SessionID: s.SessionID, Title: title(*s), Code: code})
+				code = BusyConversationNeedsYou
 			}
+			title := agentTitle(*row)
+			if title == "" {
+				title = updateText(lang, "broadcast_busy")
+			}
+			out = append(out, BusyItem{MachineID: m.ID, Machine: m.Name, SessionID: row.SessionID, Title: title, Code: code})
 		}
+	}
+	if unknown {
+		out = append(out, BusyItem{MachineID: m.ID, Machine: m.Name, Title: updateText(lang, "busy_idle_unconfirmed"), Code: BusyOther})
 	}
 	return out
 }

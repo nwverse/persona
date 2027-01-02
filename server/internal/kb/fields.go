@@ -19,7 +19,7 @@ var commonFields = []string{"importance", "lock", "pinned", "relevance", "tags"}
 
 var kindFields = map[string][]string{
 	KindProject: {"aliases", "chats", "dirs", "goal", "log", "merge_into", "my_role", "name", "note", "people", "project_kind",
-		"remove_aliases", "remove_chats", "remove_people", "source", "status", "summary"},
+		"remove_aliases", "remove_chats", "remove_dirs", "remove_people", "source", "status", "summary"},
 	KindChat:    {"communication_style", "name", "projects", "remove_people", "remove_projects", "summary"},
 	KindPerson:  {"chats", "communication_style", "note", "profile", "projects", "remove_chats", "remove_projects", "status"},
 	KindDoc:     {"note", "projects", "remove_projects"},
@@ -35,7 +35,7 @@ func setFields(u Update) []string {
 	var out []string
 	for name, set := range map[string]bool{
 		"pinned": u.Pinned != nil, "lock": u.Lock != nil, "remove_people": len(u.RemovePeople) > 0, "remove_chats": len(u.RemoveChats) > 0,
-		"remove_aliases": len(u.RemoveAliases) > 0, "remove_projects": len(u.RemoveProjects) > 0, "name": u.Name != "",
+		"remove_aliases": len(u.RemoveAliases) > 0, "remove_dirs": len(u.RemoveDirs) > 0, "remove_projects": len(u.RemoveProjects) > 0, "name": u.Name != "",
 		"project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "",
 		"importance": u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "summary": u.Summary != "",
 		"log": u.Log != "", "source": u.Source != "", "aliases": len(u.Aliases) > 0, "chats": len(u.Chats) > 0,
@@ -85,6 +85,8 @@ func stripUnsupported(kind string, u Update) Update {
 			u.RemoveChats = nil
 		case "remove_aliases":
 			u.RemoveAliases = nil
+		case "remove_dirs":
+			u.RemoveDirs = nil
 		case "remove_projects":
 			u.RemoveProjects = nil
 		case "name":

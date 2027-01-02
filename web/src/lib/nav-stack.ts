@@ -1,25 +1,21 @@
-// The app's bounded page-history stack: what the Back / Forward arrows, their history menu, the platform shortcuts
-// and the mouse side buttons walk. Each logical page visit is one record { idx, path, title, kind }; the cursor in
-// `history.state` (under personaNav) and a copy in sessionStorage keep the stack aligned with the browser's own
-// history across Back / Forward and reloads. Pure state apart from the small browser reads and writes it guards, so
-// it is tested without React.
+// The app's bounded page-history stack: the platform history shortcuts and mouse side buttons walk it, and the
+// router, settings navigation and the sidebar's todo scroll hold keep it aligned with the browser's own history.
+// Each logical page visit is one record { idx, path }; the cursor in `history.state` (under personaNav) and a copy
+// in sessionStorage keep the stack aligned across Back / Forward and reloads. Pure state apart from the small
+// browser reads and writes it guards, so it is tested without React.
 import { stripBase } from "./base";
 
-/** How many page visits the stack keeps; older ones fall off the back and are never reached by the arrows. */
+/** How many page visits the stack keeps; older ones fall off the back and are never reached by the shortcuts. */
 export const NAV_STACK_LIMIT = 80;
 /** The history.state field that carries the cursor (and the browser position used to step between pages). */
 export const NAV_STATE_KEY = "personaNav";
 /** Where the stack lives for this tab, so a reload on a visited page keeps its Back / Forward entries. */
 export const NAV_STORAGE_KEY = "persona.nav.history";
 
-export type NavEntryKind = "chat" | "agent" | "terminal" | "settings" | "extension" | "page";
-
 /** One page visit in the stack. `idx` is its stable id and cursor value, `path` the app-relative address. */
 export interface NavEntry {
   idx: number;
   path: string;
-  title: string;
-  kind: NavEntryKind;
 }
 
 export interface NavHistorySnapshot {
@@ -28,9 +24,9 @@ export interface NavHistorySnapshot {
   current: number;
   canGoBack: boolean;
   canGoForward: boolean;
-  /** The entry the Back arrow goes to, when there is one. */
+  /** The entry the Back command goes to, when there is one. */
   back: NavEntry | null;
-  /** The entry the Forward arrow goes to, when there is one. */
+  /** The entry the Forward command goes to, when there is one. */
   forward: NavEntry | null;
 }
 
@@ -44,19 +40,6 @@ interface StoredNavHistory {
 interface NavMeta {
   idx: number;
   pos: number;
-}
-
-const KINDS: ReadonlySet<string> = new Set<NavEntryKind>(["chat", "agent", "terminal", "settings", "extension", "page"]);
-
-/** The page family a path belongs to, kept with each record so the history menu can group or label entries. */
-export function navKindForPath(path: string): NavEntryKind {
-  const pathname = path.split("?")[0] ?? "";
-  if (pathname === "/settings" || pathname.startsWith("/settings/")) return "settings";
-  if (pathname === "/" || pathname === "/persona" || pathname.startsWith("/persona/") || pathname.startsWith("/s/") || pathname.startsWith("/t/") || pathname.startsWith("/tracks/")) return "chat";
-  if (pathname === "/a" || pathname.startsWith("/a/") || pathname === "/agents" || pathname.startsWith("/agents/") || pathname.startsWith("/compare/") || pathname === "/split") return "agent";
-  if (pathname === "/terminal" || pathname.startsWith("/terminal/") || pathname === "/shell" || pathname.startsWith("/shell/")) return "terminal";
-  if (pathname.startsWith("/extension/") || pathname.startsWith("/plugin/")) return "extension";
-  return "page";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -76,9 +59,7 @@ function parseMeta(state: unknown): NavMeta | null {
 function validEntry(value: unknown): value is NavEntry {
   if (!isRecord(value)) return false;
   return typeof value.idx === "number" && Number.isFinite(value.idx) && value.idx > 0
-    && typeof value.path === "string" && value.path.startsWith("/")
-    && typeof value.title === "string"
-    && typeof value.kind === "string" && KINDS.has(value.kind);
+    && typeof value.path === "string" && value.path.startsWith("/");
 }
 
 let entries: NavEntry[] = [];
@@ -154,7 +135,7 @@ function load(): boolean {
     if (!raw) return false;
     const data = JSON.parse(raw) as Partial<StoredNavHistory>;
     if (!Array.isArray(data.entries)) return false;
-    const kept = data.entries.filter(validEntry).map((entry) => ({ idx: entry.idx, path: entry.path, title: entry.title, kind: entry.kind }));
+    const kept = data.entries.filter(validEntry).map((entry) => ({ idx: entry.idx, path: entry.path }));
     if (!kept.length) return false;
     kept.sort((a, b) => a.idx - b.idx);
     const bounded = kept.slice(-NAV_STACK_LIMIT);
@@ -179,7 +160,7 @@ function load(): boolean {
 
 function seedAt(path: string) {
   const idx = nextIdx++;
-  entries = [{ idx, path, title: "", kind: navKindForPath(path) }];
+  entries = [{ idx, path }];
   cursor = idx;
   positions = new Map([[idx, 0]]);
 }
@@ -196,7 +177,6 @@ function ensureInit() {
     const entry = currentEntry();
     if (entry && entry.path !== here) {
       entry.path = here;
-      entry.kind = navKindForPath(here);
     }
     snapshot = buildSnapshot();
     return;
@@ -227,7 +207,6 @@ function syncBeforeNavigate() {
     const entry = currentEntry();
     if (entry && entry.path !== here) {
       entry.path = here;
-      entry.kind = navKindForPath(here);
     }
     snapshot = buildSnapshot();
     return;
@@ -265,7 +244,7 @@ export function prepareNavPush(to: string, state: Record<string, unknown> | null
   for (const idx of [...positions.keys()]) if (idx > cursor) positions.delete(idx);
   const idx = nextIdx++;
   const pos = (positions.get(cursor) ?? 0) + 1;
-  entries.push({ idx, path, title: "", kind: navKindForPath(path) });
+  entries.push({ idx, path });
   if (entries.length > NAV_STACK_LIMIT) {
     const dropped = entries.splice(0, entries.length - NAV_STACK_LIMIT);
     for (const entry of dropped) positions.delete(entry.idx);
@@ -277,7 +256,7 @@ export function prepareNavPush(to: string, state: Record<string, unknown> | null
   return withMeta(state, { idx, pos });
 }
 
-/** The state for a replace: the current entry's path (and kind) change in place; its cursor and position stay. */
+/** The state for a replace: the current entry's path changes in place; its cursor and position stay. */
 export function prepareNavReplace(to: string, state: Record<string, unknown> | null): Record<string, unknown> | null {
   syncBeforeNavigate();
   const path = navPathOf(to);
@@ -286,7 +265,6 @@ export function prepareNavReplace(to: string, state: Record<string, unknown> | n
   if (entry) {
     if (entry.path !== path) {
       entry.path = path;
-      entry.kind = navKindForPath(path);
       changed = true;
     }
   } else {
@@ -321,7 +299,6 @@ export function navUpdateCurrentPath(url: string) {
   const entry = currentEntry();
   if (!entry || entry.path === path) return;
   entry.path = path;
-  entry.kind = navKindForPath(path);
   persist();
   notify();
 }
@@ -333,7 +310,6 @@ export function navStateForInPage(state: unknown, url: string, push: boolean): R
   const entry = currentEntry();
   if (entry && entry.path !== path) {
     entry.path = path;
-    entry.kind = navKindForPath(path);
   }
   if (push) {
     const pos = (positions.get(cursor) ?? 0) + 1;
@@ -359,7 +335,6 @@ export function navOnPopstate() {
     const entry = currentEntry();
     if (entry && entry.path !== here) {
       entry.path = here;
-      entry.kind = navKindForPath(here);
     }
     persist();
     notify();
@@ -375,7 +350,6 @@ export function navOnPopstate() {
   if (entry && entry.path.split("?")[0] === pathname) {
     // A query-only change (a filter, a settings tab) belongs to the page already on screen.
     entry.path = here;
-    entry.kind = navKindForPath(here);
     persist();
     notify();
     return;
@@ -391,25 +365,13 @@ export function navOnPopstate() {
   for (const idx of [...positions.keys()]) if (idx > cursor) positions.delete(idx);
   const idx = nextIdx++;
   const pos = (positions.get(cursor) ?? 0) + 1;
-  entries.push({ idx, path: here, title: "", kind: navKindForPath(here) });
+  entries.push({ idx, path: here });
   if (entries.length > NAV_STACK_LIMIT) {
     const dropped = entries.splice(0, entries.length - NAV_STACK_LIMIT);
     for (const item of dropped) positions.delete(item.idx);
   }
   cursor = idx;
   positions.set(idx, pos);
-  persist();
-  notify();
-}
-
-/** Updates the title of the page on screen (and so the tooltip of the entry that returns to it). */
-export function setCurrentNavTitle(title: string) {
-  ensureInit();
-  const clean = title.trim();
-  if (!clean) return;
-  const entry = currentEntry();
-  if (!entry || entry.title === clean) return;
-  entry.title = clean;
   persist();
   notify();
 }
@@ -459,14 +421,6 @@ export function goForward(): boolean {
   ensureInit();
   const forward = snapshot.forward;
   return forward ? travelTo(forward) : false;
-}
-
-/** Jumps to any entry in the stack (the history menu); the current entry is not a move. */
-export function jumpToNavEntry(idx: number): boolean {
-  ensureInit();
-  if (idx === cursor) return false;
-  const target = entries.find((entry) => entry.idx === idx);
-  return target ? travelTo(target) : false;
 }
 
 /** Clears the in-memory stack and its saved copy (tests, signing out). */

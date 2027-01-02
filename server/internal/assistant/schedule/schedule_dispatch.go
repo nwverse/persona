@@ -355,7 +355,7 @@ func (s *Component) runScheduledDispatch(ctx context.Context, w DelayedWait, res
 }
 
 func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, restored, wakeEarly bool) (proto.Session, error) {
-	if ctx.Err() != nil || s.host.IsStopping() {
+	if ctx.Err() != nil || s.isStopping() {
 		return proto.Session{}, context.Canceled
 	}
 	token := randomHex(16)

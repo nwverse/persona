@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -355,10 +356,10 @@ func TestHookCardsArePlacedInTheConversationsDirectory(t *testing.T) {
 		{"main, from a skill's folder", mainSession, filepath.Join(assistant, ".claude", "skills", "x"), assistant, "assistant"},
 		{"no process", agentSession, "/work/app/web", "/work/app/web", "web"},
 	} {
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
+		raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
 			Cwd: c.hookCwd, ToolUseID: hookwire.ToolUseID("toolu_" + string(rune('a'+i))), ToolInput: question})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		_, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		cancel()
 		if err != nil {
 			t.Fatal(err)
@@ -417,10 +418,13 @@ func TestHealthChecksCountItsSubfolders(t *testing.T) {
 	home := t.TempDir()
 	health := filepath.Join(home, ".persona", "health")
 	reports := filepath.Join(health, "reports")
-	if !runtimeInSpace(&runtimeConn{}, proto.Interaction{SessionID: "r1", Cwd: reports}) {
+	reg := newRuntimeDir()
+	empty := reg.Add(nil)
+	if !runtimeInSpace(empty, proto.Interaction{SessionID: "r1", Cwd: reports}) {
 		t.Error("a runtime card from the health space's reports")
 	}
-	h := &runtimeConn{sessions: []proto.Session{{SessionID: "r1", Cwd: reports}, {SessionID: "r2", Cwd: filepath.Join(home, ".persona", "assistant", "health")}}}
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "rt"})
+	reg.SetSessions(h, []proto.Session{{SessionID: "r1", Cwd: reports}, {SessionID: "r2", Cwd: filepath.Join(home, ".persona", "assistant", "health")}})
 	if !runtimeInSpace(h, proto.Interaction{SessionID: "r1", Cwd: "/tmp/x"}) {
 		t.Error("a runtime row in the health space's reports")
 	}

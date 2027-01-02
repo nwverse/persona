@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -408,20 +409,18 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 		s.noteConversationSpaces(context.Background(), []db.ConversationSpace{
 			{MachineID: "box", SessionID: "worker-health-noted", Space: SpaceHealth},
 		})
-		s.todos.mu.Lock()
-		s.todos.loaded = true
-		if s.todos.todos == nil {
-			s.todos.todos = map[string]*Todo{}
+		bookForSeed(s)
+		if todoRowsForTest(s) == nil {
+			replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 		}
-		if s.todos.activeBySession == nil {
-			s.todos.activeBySession = map[[2]string]string{}
+		if todoActiveForTest(s) == nil {
+			replaceActiveForTest(s, map[[2]string]string{})
 		}
-		s.todos.todos["todo_health_1"] = &Todo{
+		putTodoAt(s, "todo_health_1", todobook.Todo{
 			ID: "todo_health_1", Title: "Health task", Origin: "agy-health-1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: "worker-health-task"}},
-		}
-		s.todos.activeBySession[[2]string{"box", "worker-health-task"}] = "todo_health_1"
-		s.todos.mu.Unlock()
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker-health-task"}},
+		})
+		bookSetActiveKeyForTest(s, [2]string{"box", "worker-health-task"}, "todo_health_1")
 
 		for _, sid := range []string{"worker-health-task", "worker-health-noted"} {
 			ix := proto.Interaction{

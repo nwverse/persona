@@ -160,7 +160,7 @@ func (s *Service) reopenStaleTodoDoneDependents(ctx context.Context, prerequisit
 	if len(lostDelivery) == 0 {
 		return nil
 	}
-	prerequisite, ok := s.todoNow(prerequisiteID)
+	prerequisite, ok := s.book().Now(prerequisiteID)
 	if !ok || prerequisite.DoneAt != nil {
 		return nil
 	}
@@ -178,7 +178,7 @@ func (s *Service) reopenStaleTodoDoneDependents(ctx context.Context, prerequisit
 	}
 	var candidates []string
 	for _, id := range dependents {
-		candidate, ok := s.todoNow(id)
+		candidate, ok := s.book().Now(id)
 		if !ok || candidate.DoneAt != nil || candidate.Cancelled() || todobook.TodoHasActiveAgent(candidate) {
 			continue
 		}

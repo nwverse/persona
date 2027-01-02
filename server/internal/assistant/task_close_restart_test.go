@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -67,7 +68,7 @@ func TestResumedDoneTaskAgentSurvivesManagerRestart(t *testing.T) {
 		t.Fatalf("stopped a resumed Agent before the manager restart: %v", got)
 	}
 	// An explicit restore replaces the archive entry. The task's stop evidence must still survive.
-	if err := s.noteAgentArchive(ctx, idleAgent(resumedAt), false); err != nil {
+	if err := s.archives().Record(ctx, idleAgent(resumedAt), false); err != nil {
 		t.Fatal(err)
 	}
 	restarted := restartTaskRetirementManager(t, f, database)
@@ -134,7 +135,7 @@ func TestManualCloseTimestampSurvivesRetirementRestart(t *testing.T) {
 
 	resumed := idleAgent(time.Now().Add(-time.Hour))
 	f.setSessions("box", resumed)
-	if err := s.noteAgentArchive(ctx, resumed, false); err != nil {
+	if err := s.archives().Record(ctx, resumed, false); err != nil {
 		t.Fatal(err)
 	}
 	// Restoring the archive removed its close timestamp. Exercise the stop ledger
@@ -196,8 +197,8 @@ func TestCompletedTaskStopEvidenceAcrossManagerRestart(t *testing.T) {
 			running := idleAgent(now.Add(-time.Hour))
 			if tc.legacy {
 				// An older manager restored the Agent from a confirmed archive without the new setting.
-				record := agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(running)), ClosedAt: closedAt.Add(time.Minute), ChangedAt: running.UpdatedAt}
-				if err := database.PutSetting(ctx, agentArchivesKey, map[string]agentArchive{runtimeListID("box", "s1"): record}); err != nil {
+				record := archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(running)), ClosedAt: closedAt.Add(time.Minute), ChangedAt: running.UpdatedAt}
+				if err := database.PutSetting(ctx, agentarchive.SettingKey, map[string]archiveread.Record{archiveread.RuntimeListID("box", "s1"): record}); err != nil {
 					t.Fatal(err)
 				}
 			} else {

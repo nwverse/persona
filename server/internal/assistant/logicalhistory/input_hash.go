@@ -78,6 +78,9 @@ func InputReceiptError(seen string, err error) error {
 	return err
 }
 
+// deviceAssistantAside matches aside.DeviceAssistantAside without coupling logicalhistory to aside.
+const deviceAssistantAside = "assistant.aside"
+
 // CloneLogicalParams returns a shallow copy of p targeted at active's physical session.
 func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
 	out := maps.Clone(p)
@@ -86,4 +89,74 @@ func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any
 	}
 	out["session_id"] = active.SessionID
 	return out
+}
+
+// CloneLogicalMethodParams returns a shallow copy of p targeted at active's physical session.
+// For assistant.aside on a switched segment, it also supplies optional side_of naming the public
+// logical conversation ID so updated nodes persist the logical parent directly (older nodes ignore it).
+func CloneLogicalMethodParams(method string, p map[string]any, logicalID string, active logwire.Segment) map[string]any {
+	out := CloneLogicalParams(p, active)
+	if method == deviceAssistantAside && logicalID != "" && logicalID != active.SessionID {
+		if cur, _ := out["side_of"].(string); cur == "" {
+			out["side_of"] = logicalID
+		}
+	}
+	return out
+}
+
+// PublicBranchOrAsideReply keeps the newly created branch or side chat's session_id intact while
+// keeping assistant.aside parent/source metadata safe across engine switches and rolling upgrades:
+//   - same-machine active segment: updated nodes echo parent=c.SessionID and source=physicalSegmentID;
+//     older nodes ignore side_of (and assistant.aside_link's source_id) and return parent=active.SessionID,
+//     which stays intact so the old node's markSide inherits dispatch_readonly and boundary_constraints
+//     from the active segment while logicalDevices remaps ParentAgentID back to c.SessionID;
+//   - cross-machine active segment: the side chat starts on c.MachineID where active.SessionID does not
+//     exist, so parent rewrites to c.SessionID and source swaps to c's newest local segment (or is omitted).
+func PublicBranchOrAsideReply(method string, raw json.RawMessage, c *db.LogicalConversation, active logwire.Segment, sameMachine func(string, string) bool) json.RawMessage {
+	if method != deviceAssistantAside || c == nil || c.SessionID == "" {
+		return raw
+	}
+	if active.MachineID == c.MachineID || (sameMachine != nil && sameMachine(active.MachineID, c.MachineID)) {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw
+	}
+	if _, ok := obj["parent"]; !ok {
+		return raw
+	}
+	encoded, err := json.Marshal(c.SessionID)
+	if err != nil {
+		return raw
+	}
+	obj["parent"] = encoded
+	if localSource := latestLocalSegmentID(c, sameMachine); localSource != "" {
+		if srcJSON, err := json.Marshal(localSource); err == nil {
+			obj["source"] = srcJSON
+		}
+	} else {
+		delete(obj, "source")
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func latestLocalSegmentID(c *db.LogicalConversation, sameMachine func(string, string) bool) string {
+	bestOrdinal := -1
+	bestID := ""
+	for _, seg := range c.Segments {
+		if seg.SessionID == "" || seg.SessionID == c.SessionID {
+			continue
+		}
+		same := seg.MachineID == c.MachineID || (sameMachine != nil && sameMachine(seg.MachineID, c.MachineID))
+		if same && seg.Ordinal >= bestOrdinal {
+			bestOrdinal = seg.Ordinal
+			bestID = seg.SessionID
+		}
+	}
+	return bestID
 }

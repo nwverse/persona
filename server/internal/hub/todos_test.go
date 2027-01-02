@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,7 +51,7 @@ func todoRequest(method, target string, body io.Reader) *http.Request {
 }
 
 // Todo is a todo as the apps get it (the assistant's).
-type Todo = assistant.Todo
+type Todo = todobook.Todo
 
 // hubCall is one of the apps' requests with the hub's token, through all of the hub's routes.
 func hubCall(h *Hub, method, path, body string) *httptest.ResponseRecorder {

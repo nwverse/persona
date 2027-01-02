@@ -249,7 +249,7 @@ func TestExternalPRParkRejectsOlderReceiptAndKeepsPollInterval(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, externalPRParkArgs(externalPRSource)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		v.Reviews[len(v.Reviews)-1].At = time.Now().Add(-time.Minute)
 		return true
 	}); err != nil {
@@ -354,7 +354,7 @@ func TestExternalPRParkReceiptAndReviewRecoverTogether(t *testing.T) {
 	hub.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	if _, _, err := third.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := third.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "conv2"
 		return true
 	}); err != nil {
@@ -420,7 +420,7 @@ func TestQueuedExternalPRWakeStaysWithMainForLegacySideSupervisor(t *testing.T) 
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = "conv2", ""
 		return true
 	}); err != nil {

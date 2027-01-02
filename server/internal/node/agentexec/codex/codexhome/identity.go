@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -64,4 +65,46 @@ func SourceID(home, raw, legacy string) string {
 	}
 	h := sha256.Sum256([]byte(compat.CodexHashPrefix() + home + "\x00" + raw))
 	return "c0de-" + hex.EncodeToString(h[:16])
+}
+
+// IsOpaqueSourceID reports whether id has the c0de-<32 lowercase hex> shape emitted by SourceID.
+func IsOpaqueSourceID(id string) bool {
+	rest, ok := strings.CutPrefix(id, "c0de-")
+	if !ok || len(rest) != 32 {
+		return false
+	}
+	for i := range len(rest) {
+		c := rest[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// OpaqueThreadMatcher reports whether a raw thread or public ID matches opaque id in any of homes.
+func OpaqueThreadMatcher(id, legacy string, homes ...[]string) func(string) bool {
+	return func(raw string) bool {
+		if raw == id {
+			return true
+		}
+		for _, group := range homes {
+			for _, home := range group {
+				if SourceID(home, raw, legacy) == id {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+// ThreadOrOpaqueMatcher returns (matchThread, matchTranscript) predicates for either a
+// plain native thread (legacy == "") or an opaque c0de- ID across one or more home lists.
+func ThreadOrOpaqueMatcher(id, thread, legacy string, homes ...[]string) (func(string) bool, func(string) bool) {
+	if legacy != "" {
+		m := OpaqueThreadMatcher(id, legacy, homes...)
+		return m, m
+	}
+	return func(raw string) bool { return raw == thread }, func(raw string) bool { return raw == id || raw == thread }
 }

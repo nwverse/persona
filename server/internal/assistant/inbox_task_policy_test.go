@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -18,9 +19,7 @@ func TestInboxTaskBulkNotificationsSkipBothRouters(t *testing.T) {
 		t.Run(title, func(t *testing.T) {
 			h, todo, it := taskRecheckHub(t)
 			const pr = "https://github.com/example/project/pull/123"
-			h.Service.todos.mu.Lock()
-			h.Service.todos.todos[todo.ID].PRURL = pr
-			h.Service.todos.mu.Unlock()
+			bookEditFull(h.Service, todo.ID, func(t *todobook.Todo) { t.PRURL = pr })
 			it.Kind, it.Title, it.Context, it.Connector = KindBot, title, pr, taskNotification("cli_example")
 			model, calls := captureModel(t, `{"task_id":"`+todo.ID+`"}`)
 			h.in.setModel(model)
@@ -90,7 +89,7 @@ func TestInboxTaskRecheckClearsBulkLinkOnly(t *testing.T) {
 	if !it.Open() || it.Handling.State != record.HandlingDone || it.Suggestion.Version != 3 || len(calls()) != 0 || len(h.f.notices()) != 0 {
 		t.Fatal("correction changed handling, called the model or notified a conversation")
 	}
-	if got, ok := h.Service.todoNow(todo.ID); !ok || got.DoneAt != nil {
+	if got, ok := h.Service.book().Now(todo.ID); !ok || got.DoneAt != nil {
 		t.Fatal("correction closed the task")
 	}
 	// Read through the API after persistence and ensure a deterministic pass cannot restore the association.

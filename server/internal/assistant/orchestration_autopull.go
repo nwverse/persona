@@ -40,7 +40,7 @@ const (
 )
 
 type autopullDirectionTodos struct {
-	ready               []Todo
+	ready               []todobook.Todo
 	openCount           int
 	restOrExternalCount int
 	quotaBlockedCount   int
@@ -138,7 +138,7 @@ func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID,
 	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, dirID, todoID)
 }
 
-func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
+func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t todobook.Todo, now time.Time) {
 	var supervisor string
 	var supUpdated time.Time
 	if t.Supervision != nil {
@@ -199,7 +199,7 @@ func autopullDirIDs(dirs []autopullDirection) []string {
 	return out
 }
 
-func autopullTodoPreviews(ready []Todo, boostOn bool) []autopull.TodoPreview {
+func autopullTodoPreviews(ready []todobook.Todo, boostOn bool) []autopull.TodoPreview {
 	out := make([]autopull.TodoPreview, 0, len(ready))
 	for _, td := range ready {
 		out = append(out, autopull.NewTodoPreview(td.ID, td.Title, td.Priority).
@@ -237,7 +237,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		if s.ensureTodosLoaded(ctx) != nil {
 			return "", ""
 		}
-		t, ok := s.todoNow(r.Task())
+		t, ok := s.book().Now(r.Task())
 		v := t.Supervision
 		if !ok || v == nil || t.DoneAt != nil || t.Cancelled() || t.CancelledAt != nil || t.StartError != "" || t.MergedInto != "" ||
 			t.CoveredBy != "" || t.IsConcern() || t.PlanPending || t.Responsible != nil || t.ExternalRun != nil ||
@@ -347,8 +347,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 		if !cfg.autopullIdleDirectionsActive() {
 			return 0
 		}
-		ledger, _ := s.store().(autopull.UsageLedger)
-		idle = s.autopull.BeginIdle(ctx, now, ledger, s.models().UsageAccounts, s.logf)
+		idle = s.autopull.BeginIdle(ctx, now, autopull.UsageLedgerOf(s.store()), s.models().UsageAccounts, s.logf)
 		defer idle.Finish()
 		if !idle.NearZero() {
 			return 0
@@ -689,7 +688,7 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 	if m.Empty() {
 		return 0
 	}
-	open := s.todos.activeGroupAgents()
+	open := s.book().ActiveGroupAgents()
 
 	// As in groupCountLocked, a pool group leaves out work another pool started (pool_owners.go).
 	var tasks [][]autopull.LinkedAgent
@@ -717,25 +716,8 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 }
 
 func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool) int {
-	var entries autopull.DirectionEntries
 	leaders, _ := s.directionLeadIDs(ctx)
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Cancelled() || !todoMatchesSupervisorDirection(*t, dirID, dirID, leaders) {
-			continue
-		}
-		if !t.PlanPending && directionIdle(t) {
-			continue
-		}
-		var agents []autopull.LinkedAgent
-		for _, a := range t.Agents {
-			if a.Active() {
-				agents = append(agents, autopull.Link(a.MachineID, a.SessionID))
-			}
-		}
-		entries.Add(t.ID, t.PlanPending, agents)
-	}
-	s.todos.mu.RUnlock()
+	entries := s.book().DirectionActiveRows(dirID, leaders)
 
 	live, countedTodos := entries.Active(sessionsByMachine, sessionReadOK, s.canonical, s.seenWorking)
 
@@ -764,7 +746,7 @@ func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, ses
 			}
 			belongs := p.Conversation == dirID || strings.TrimSpace(pt.Supervisor) == dirID
 			if !belongs && pt.TodoID != "" {
-				t, ok := s.todoNow(pt.TodoID)
+				t, ok := s.book().Now(pt.TodoID)
 				belongs = ok && todoMatchesSupervisorDirection(t, dirID, dirID, leaders)
 			}
 			if !belongs {
@@ -810,7 +792,7 @@ func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.P
 	return snap
 }
 
-func autopullPendingHasTodoCard(p autopull.PendingSnapshot, t Todo) bool {
+func autopullPendingHasTodoCard(p autopull.PendingSnapshot, t todobook.Todo) bool {
 	if p.HasTodoCard(t.ID, t.PlanID) {
 		return true
 	}
@@ -880,7 +862,7 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 		return out
 	}
 
-	candidates, notReady, resting, pendingDecision := s.todos.pullCandidates(dir.id, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
+	candidates, notReady, resting, pendingDecision := s.book().PullCandidates(dir.id, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
 	out.openCount, out.restOrExternalCount, out.hasPendingDecision = len(candidates)+len(notReady), resting, pendingDecision
 
 	if out.openCount == 0 {
@@ -907,7 +889,7 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 	}
 	if len(out.ready) > 1 {
 		boostOn := prioritizeOwnerRequestsOf(cfg)
-		slices.SortFunc(out.ready, func(a, b Todo) int {
+		slices.SortFunc(out.ready, func(a, b todobook.Todo) int {
 			return autonomy.CompareBacklogPriority(boostOn, a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, a.CreatedAt, a.ID,
 				b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, b.CreatedAt, b.ID)
 		})
@@ -916,40 +898,10 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 }
 
 func (s *Service) directionHasOwnerBoostedReady(dirID string, cfg Settings, now time.Time) bool {
-	return s.todos.hasBoostedReady(dirID, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
+	return s.book().HasBoostedReady(dirID, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
 }
 
-func (b *todoBook) hasBoostedReady(dirID string, leaders []string, policy string, now time.Time) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.HasBoostedReady(b.todos, dirID, leaders, policy, now)
-}
-
-func (b *todoBook) pullCandidates(dirID string, leaders []string, policy string, now time.Time) (ready, notReady []Todo, resting int, pendingDecision bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PullCandidates(b.todos, dirID, leaders, policy, now)
-}
-
-func (b *todoBook) activeGroupAgents() map[string][]TodoAgent {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.ActiveGroupAgents(b.todos)
-}
-
-func (b *todoBook) repoTaskIDs(dirID string, leaders []string) []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.RepoTaskIDs(b.todos, dirID, leaders)
-}
-
-func (b *todoBook) qualityRecords(dirID string, leaders []string, now time.Time) []autopull.QualityRecord {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.QualityRecords(b.todos, dirID, leaders, now)
-}
-
-func (s *Service) autopullTodoPolicyOrSpacesBlocked(ctx context.Context, machine string, todo Todo) bool {
+func (s *Service) autopullTodoPolicyOrSpacesBlocked(ctx context.Context, machine string, todo todobook.Todo) bool {
 	if s.todoPolicyBlocked(ctx, machine, todo) || driftTrackPolicyBlocked(s.todoPolicy(ctx, todo)) {
 		return true
 	}
@@ -970,7 +922,7 @@ func (s *Service) autopullTodoPolicyOrSpacesBlocked(ctx context.Context, machine
 	return false
 }
 
-func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, todo Todo, pending autopull.PendingSnapshot, now time.Time) bool {
+func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, todo todobook.Todo, pending autopull.PendingSnapshot, now time.Time) bool {
 	parentID := strings.TrimSpace(todo.PartOf)
 	if parentID == "" {
 		return false
@@ -984,7 +936,7 @@ func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, 
 			return true
 		}
 		visited[parentID] = true
-		anc, ok := s.todoNow(parentID)
+		anc, ok := s.book().Now(parentID)
 		if !ok || anc.DoneAt != nil || anc.Cancelled() || strings.TrimSpace(anc.MergedInto) != "" ||
 			(anc.SomedayUntil != nil && anc.SomedayUntil.After(now)) ||
 			(anc.Phase != "" && anc.Phase != assistantwire.TaskPhaseWorking) ||
@@ -1001,7 +953,7 @@ func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, 
 	return false
 }
 
-func (s *Service) autopullTodoEligible(ctx context.Context, cfg Settings, admCfg AdmissionSettings, dir autopullDirection, dirActive int, dirPick models.ModelPick, todo Todo, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool, headroomByMachine map[string]bool, pending autopull.PendingSnapshot, qSnap *autopull.QuotaSnapshot, now time.Time) (bool, *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
+func (s *Service) autopullTodoEligible(ctx context.Context, cfg Settings, admCfg AdmissionSettings, dir autopullDirection, dirActive int, dirPick models.ModelPick, todo todobook.Todo, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool, headroomByMachine map[string]bool, pending autopull.PendingSnapshot, qSnap *autopull.QuotaSnapshot, now time.Time) (bool, *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
 	if s.tasks.workspaces.Dispatching(todo.ID) || autopullPendingHasTodoCard(pending, todo) || s.autopullAncestorsBlocked(ctx, dir.machine, todo, pending, now) || s.autopullTodoPolicyOrSpacesBlocked(ctx, dir.machine, todo) {
 		return false, nil
 	}
@@ -1055,7 +1007,7 @@ func (s *Service) autopullTodoEligible(ctx context.Context, cfg Settings, admCfg
 	return true, nil
 }
 
-func (s *Service) autopullPrerequisites(ctx context.Context, todo Todo, task PlanTask) bool {
+func (s *Service) autopullPrerequisites(ctx context.Context, todo todobook.Todo, task PlanTask) bool {
 	readiness, err := s.readTodoReadiness(ctx, todo, task, false)
 	if err != nil || !readiness.ready() {
 		return false
@@ -1084,7 +1036,7 @@ func (s *Service) autopullDirectionBoundRepos(ctx context.Context, dir autopullD
 	}
 
 	leaders := s.settings(ctx).Leaders
-	todoIDs := s.todos.repoTaskIDs(dir.id, leaders)
+	todoIDs := s.book().RepoTaskIDs(dir.id, leaders)
 
 	batch, _ := s.store().(todoRepositoryBatchStore)
 	single, _ := s.store().(todoRepositoryStore)
@@ -1139,7 +1091,7 @@ func (s *Service) autopullReplenishQuality(ctx context.Context, dirID string, no
 	}
 	s.autopull.EnsureReplenishLoaded(ctx, s.store(), s.logf)
 	leaders := s.settings(ctx).Leaders
-	records := s.todos.qualityRecords(dirID, leaders, now)
+	records := s.book().QualityRecords(dirID, leaders, now)
 	return s.autopull.ComputeQuality(dirID, records, now)
 }
 

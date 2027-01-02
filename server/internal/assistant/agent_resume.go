@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -23,7 +24,7 @@ import (
 )
 
 // resumePrecheck checks stop cause, resume_why, reachability, and compactability without requiring an open to-do yet.
-func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c proto.Session, why string, review resumeReview) error {
+func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c proto.Session, why string, review todobook.ResumeReview) error {
 	cause := proto.StopUnknown
 	if c.Capabilities != nil {
 		cause = c.Capabilities.StopCause
@@ -40,8 +41,8 @@ func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c 
 		}
 		cause = info.StopCause
 	}
-	if review.reviewer != "" {
-		s.todos.noteResumeCheck(self, review, am.ID, c, (c.Capabilities == nil && !c.Archived) || c.Archived && !cause.AllowsSupervisorResume() || !cause.SupervisorMayResume())
+	if review.Reviewer() != "" {
+		s.book().RecordResumeCheck(self, todobook.NewResumeReview(todobook.WithResumeReviewReviewer(review.Reviewer()), todobook.WithResumeReviewListedAt(review.ListedAt())), am.ID, c, (c.Capabilities == nil && !c.Archived) || c.Archived && !cause.AllowsSupervisorResume() || !cause.SupervisorMayResume())
 	}
 	_, lookupErr := s.taskDevice(ctx, am.ID)
 	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, lookupErr == nil, lookupErr, codexAppSpace, stoppedAgent(c))
@@ -59,7 +60,7 @@ func inboxAgentResumeAuthorized(ctx context.Context) bool {
 
 // resumeAllowed checks a resume before anything is asked or started: stop cause, reason, reachability, compactability,
 // and a task of self's it will be on (one it is on, or task, which the send's checks go on with).
-func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c proto.Session, why string, task *sendTask, review resumeReview) error {
+func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c proto.Session, why string, task *sendTask, review todobook.ResumeReview) error {
 	if err := s.resumePrecheck(ctx, self, am, c, why, review); err != nil {
 		return err
 	}
@@ -69,10 +70,10 @@ func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c p
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID})
+	t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 	if !ok {
 		closedID := ""
-		if closed, has := s.closedTodoOfAgent(am.ID, c.SessionID); has && (closed.Origin == self || supervisorOf(closed) == self) {
+		if closed, has := s.closedTodoOfAgent(am.ID, c.SessionID); has && (closed.Origin == self || todobook.SupervisorOf(closed) == self) {
 			if picked, found, otherActive := taskapp.PickResumeTodoAgent(true, resumeTodoCandidates(closed)); found && !otherActive && picked.MachineID() == am.ID && picked.SessionID() == c.SessionID {
 				closedID = closed.ID
 			}
@@ -82,12 +83,12 @@ func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c p
 		}
 		return taskapp.NoOpenTaskResumeRefusal(agentLabel(c), s.supervises(ctx, self), closedID)
 	}
-	if err := othersTask(c, t, self); err != nil {
+	if err := todobook.OthersTask(c, t, self); err != nil {
 		return fmt.Errorf("%w; it is not yours to resume. Nothing was started or sent", err)
 	}
 	return nil
 }
-func resumeTodoCandidates(t Todo) []taskapp.ResumeTodoCandidate {
+func resumeTodoCandidates(t todobook.Todo) []taskapp.ResumeTodoCandidate {
 	out := make([]taskapp.ResumeTodoCandidate, 0, len(t.Agents))
 	for _, a := range t.Agents {
 		if a.DismissedAt != nil {
@@ -101,50 +102,50 @@ func resumeTodoCandidates(t Todo) []taskapp.ResumeTodoCandidate {
 type resumeTodoUndo struct {
 	todoID, machineID, sessionID string
 	relinked                     bool
-	reopened                     *Todo
+	reopened                     *todobook.Todo
 }
 
 // checkResumeTodo validates a same-session resume onto open or closed to-do id without mutating state.
-func (s *Service) checkResumeTodo(ctx context.Context, self string, am Device, c proto.Session, id string) (Todo, taskapp.ResumeTodoCandidate, bool, error) {
+func (s *Service) checkResumeTodo(ctx context.Context, self string, am Device, c proto.Session, id string) (todobook.Todo, taskapp.ResumeTodoCandidate, bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return Todo{}, taskapp.ResumeTodoCandidate{}, false, errors.New("todo_id is empty")
+		return todobook.Todo{}, taskapp.ResumeTodoCandidate{}, false, errors.New("todo_id is empty")
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, taskapp.ResumeTodoCandidate{}, false, err
+		return todobook.Todo{}, taskapp.ResumeTodoCandidate{}, false, err
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
-		return Todo{}, taskapp.ResumeTodoCandidate{}, false, fmt.Errorf("todo_id %s: there is no such to-do", id)
+		return todobook.Todo{}, taskapp.ResumeTodoCandidate{}, false, fmt.Errorf("todo_id %s: there is no such to-do", id)
 	}
 	otherID := ""
-	if other, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+	if other, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
 		otherID = other.ID
 	}
 	picked, needsReopen, err := taskapp.CheckResumeTodoAgent(
-		t.ID, self, t.Origin, supervisorOf(t), t.DoneAt != nil, c.Archived, c.ArchiveSource(), agentLabel(c), am.ID, c.SessionID,
+		t.ID, self, t.Origin, todobook.SupervisorOf(t), t.DoneAt != nil, c.Archived, c.ArchiveSource(), agentLabel(c), am.ID, c.SessionID,
 		c.State == proto.StateNeedsYou || c.PendingInteractions > 0,
 		otherID, resumeTodoCandidates(t),
 	)
 	if err != nil {
-		return Todo{}, taskapp.ResumeTodoCandidate{}, false, err
+		return todobook.Todo{}, taskapp.ResumeTodoCandidate{}, false, err
 	}
 	return t, picked, needsReopen, nil
 }
 
 // activateResumeTodo atomically reopens a closed to-do (if needed) via editTodoWithCloseActivity and re-links
 // stopped agent c onto it, returning a rollback handle for any later failure before the node confirms a start.
-func (s *Service) activateResumeTodo(ctx context.Context, self string, am Device, c proto.Session, id string) (Todo, resumeTodoUndo, error) {
+func (s *Service) activateResumeTodo(ctx context.Context, self string, am Device, c proto.Session, id string) (todobook.Todo, resumeTodoUndo, error) {
 	t, picked, needsReopen, err := s.checkResumeTodo(ctx, self, am, c, id)
 	if err != nil {
-		return Todo{}, resumeTodoUndo{}, err
+		return todobook.Todo{}, resumeTodoUndo{}, err
 	}
 	undo := resumeTodoUndo{todoID: t.ID, machineID: am.ID, sessionID: c.SessionID}
 	if needsReopen {
 		prev := t
 		open := false
 		if _, err := s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &open}, false); err != nil {
-			return Todo{}, resumeTodoUndo{}, fmt.Errorf("reopen todo_id %s: %w", t.ID, err)
+			return todobook.Todo{}, resumeTodoUndo{}, fmt.Errorf("reopen todo_id %s: %w", t.ID, err)
 		}
 		undo.reopened = &prev
 	}
@@ -157,10 +158,10 @@ func (s *Service) activateResumeTodo(ctx context.Context, self string, am Device
 		if undo.reopened != nil {
 			s.rollbackReopenTodo(context.WithoutCancel(ctx), *undo.reopened)
 		}
-		return Todo{}, resumeTodoUndo{}, fmt.Errorf("resume it on its to-do: %w", err)
+		return todobook.Todo{}, resumeTodoUndo{}, fmt.Errorf("resume it on its to-do: %w", err)
 	}
 	undo.relinked = !picked.Active()
-	relinked, _ := s.todoNow(t.ID)
+	relinked, _ := s.book().Now(t.ID)
 	s.logf("resume todo %s: re-linked agent %s/%s (reopened=%v)", t.ID, am.ID, short(c.SessionID), needsReopen)
 	return formatTodo(relinked), undo, nil
 }
@@ -175,36 +176,21 @@ func (s *Service) rollbackResumeState(ctx context.Context, undo resumeTodoUndo) 
 		s.rollbackReopenTodo(ctx, *undo.reopened)
 	}
 }
-func (s *Service) rollbackReopenTodo(ctx context.Context, prev Todo) {
+func (s *Service) rollbackReopenTodo(ctx context.Context, prev todobook.Todo) {
 	now := time.Now().UTC()
 	doneAt := *cmp.Or(prev.DoneAt, &now)
-	s.todos.writing.Lock()
-	var doneKeys [][2]string
-	if st := s.todoDB(); st != nil {
-		var row *db.TodoRow
-		var err error
-		if prev.StartError != "" {
-			cur, _ := s.todoNow(prev.ID)
-			row, err = s.todos.marks.PutBack(ctx, st, s.logf, cur.SomedayUntil, prev.SomedayUntil)(st.FailTodo(ctx, prev.ID, prev.StartError, doneAt))
-		} else {
-			done, reason := true, prev.DoneReason
-			row, err = st.EditTodo(ctx, prev.ID, db.TodoEdit{Done: &done, DoneReason: &reason}, doneAt)
-		}
-		if err != nil {
-			s.logf("resume todo %s: rollback reopen: %v", prev.ID, err)
-		} else if row != nil {
-			_, doneKeys, _ = s.setTodoRow(prev.ID, *row, nil)
-		}
-	} else {
-		_, doneKeys, _ = s.setTodoRow(prev.ID, todoRowOf(prev), nil)
+	st := s.todoDB()
+	effects := s.book().RollbackReopen(ctx, prev, doneAt, st)
+	if effects.Changed() {
+		effects.SetOut(formatOwnedTodo(effects.Out()))
+		s.runTodoRowEffects(effects)
 	}
-	s.todos.writing.Unlock()
-	if len(doneKeys) > 0 || s.todoDB() == nil {
-		s.todoRowSet(ctx, doneKeys)
+	if len(effects.DoneKeys()) > 0 || st == nil {
+		s.todoRowSet(ctx, effects.DoneKeys())
 	}
 	s.logf("resume todo %s: rolled back reopen", prev.ID)
 }
-func (s *Service) confirmReopenForResume(ctx context.Context, machine, self string, t Todo, am Device, c proto.Session, why, text string, approvalInput json.RawMessage) (string, error) {
+func (s *Service) confirmReopenForResume(ctx context.Context, machine, self string, t todobook.Todo, am Device, c proto.Session, why, text string, approvalInput json.RawMessage) (string, error) {
 	reopenLine := i18n.T(s.lang(ctx), "assistant-todos.reopen_card", i18n.Args{"title": clip(t.Title, 80)})
 	summary := taskapp.BuildReopenResumeCardSummary(reopenLine, s.resumeNote(ctx, c, am, why), text)
 	return s.confirmTodoCard(ctx, machine, self, "todo_reopen", summary, approvalInput, t.ID, false)
@@ -216,11 +202,11 @@ func (s *Service) reopenAndResumeTodo(ctx context.Context, machine, self string,
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	t, ok := s.todoNow(req.ID())
+	t, ok := s.book().Now(req.ID())
 	if !ok {
 		return "", fmt.Errorf("todo_id %s: there is no such to-do", req.ID())
 	}
-	picked, err := taskapp.CheckReopenResumeTarget(t.ID, self, t.Origin, supervisorOf(t), t.DoneAt != nil, req, resumeTodoCandidates(t))
+	picked, err := taskapp.CheckReopenResumeTarget(t.ID, self, t.Origin, todobook.SupervisorOf(t), t.DoneAt != nil, req, resumeTodoCandidates(t))
 	if err != nil {
 		return "", err
 	}
@@ -237,40 +223,13 @@ func (s *Service) reopenAndResumeTodo(ctx context.Context, machine, self string,
 
 // rollbackResumeTodo undoes a controlled re-link when the send did not happen; when linkedAt is given, only that generation is released.
 func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid string, linkedAt ...time.Time) error {
-	now := time.Now().UTC()
-	s.todos.writing.Lock()
-	if len(linkedAt) > 0 {
-		s.todos.mu.RLock()
-		t := s.todos.todos[todoID]
-		matched := t != nil && agentdelivery.HasLinkGeneration(t.Agents, linkedAt[0], func(a TodoAgent) (time.Time, bool) {
-			return a.LinkedAt, a.MachineID == mid && a.SessionID == sid && a.Active()
-		})
-		s.todos.mu.RUnlock()
-		if !matched {
-			s.todos.writing.Unlock()
-			return nil
-		}
+	changed, err := s.book().RollbackResume(ctx, todoID, mid, sid, linkedAt, s.todoDB())
+	if err != nil {
+		return err
 	}
-	if st, ok := s.todoDB().(todoAgentReleaser); ok {
-		if err := st.ReleaseTodoAgent(ctx, todoID, mid, sid, now); err != nil {
-			s.todos.writing.Unlock()
-			s.logf("resume todo %s: rollback release: %v", todoID, err)
-			return err
-		}
+	if !changed {
+		return nil
 	}
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[todoID]; ok {
-		for i := range t.Agents {
-			if t.Agents[i].MachineID == mid && t.Agents[i].SessionID == sid && t.Agents[i].ReleasedAt == nil {
-				t.Agents[i].ReleasedAt, t.UpdatedAt = &now, now
-			}
-		}
-	}
-	if key := [2]string{mid, sid}; s.todos.activeBySession[key] == todoID {
-		delete(s.todos.activeBySession, key)
-	}
-	s.todos.unlockMutated(todoID)
-	s.todos.writing.Unlock()
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	s.logf("resume todo %s: rolled back the re-link of %s/%s", todoID, mid, short(sid))
@@ -316,7 +275,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	full := contextFull(c) // resumeAllowed let only a compactable one through
 	goalBeforeText := c.Agent == "codex" && c.Goal != nil
 	if c.Agent == "codex" {
-		if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+		if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
 			wake, wakeErr := s.goalWakeBeforeText(sctx, t, am.ID, c.SessionID, c.Goal != nil && c.Goal.Status == proto.GoalPaused)
 			if wakeErr != nil {
 				return "", task.sendFailed(sctx, s, wakeErr)
@@ -348,7 +307,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		if len(task.todo.ToolEnv) > 0 {
 			startParams["tool_env"] = maps.Clone(task.todo.ToolEnv)
 		}
-	} else if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+	} else if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
 		resumeTodoID = t.ID
 		if len(t.ToolEnv) > 0 {
 			startParams["tool_env"] = maps.Clone(t.ToolEnv)
@@ -428,7 +387,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		if err := s.clearTimedOut(sctx, task.todo.ID); err != nil {
 			s.logf("task %s: clear timed_out on resume: %v", task.todo.ID, err)
 		}
-	} else if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+	} else if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
 		s.ensureSupervisor(sctx, t.ID) // its task goes on with a supervisor, as a successor's does (tasks_successor.go)
 		s.releaseHold(sctx, t.ID)      // its supervisor sent it on: follow-ups go again (decision.go)
 		if t.Supervision != nil && t.Supervision.StateOf(t) == reviewTimedOut {

@@ -2,11 +2,12 @@ package briefingadapt
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCardLinksBriefProjection(t *testing.T) {

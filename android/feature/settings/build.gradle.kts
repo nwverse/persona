@@ -1,3 +1,4 @@
+import persona.buildlogic.FileContentProperty
 import persona.buildlogic.registerDebugUnitTestShotsShards
 
 plugins {
@@ -82,7 +83,15 @@ dependencies {
     implementation(project(":platform:notify"))
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#52100):
-//   - testDebugUnitTestShots: include("**/*Shots*.class") (~92 classes / ~342 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~242 classes / ~1,741 tests)
-registerDebugUnitTestShotsShards()
+// Compare the real feature reader in its own module, without a dependency from Core to an Android feature.
+providers.gradleProperty("personaGraphTrace").orNull?.let { trace ->
+    tasks.withType<Test>().configureEach {
+        jvmArgumentProviders.add(FileContentProperty("persona.graph.trace", files(trace)))
+    }
+}
+
+// Complementary, build-cacheable debug unit-test shards for CI (#52100, #52374):
+//   - testDebugUnitTestShotsA: include("**/[D..L]*Shots*.class") (~54 classes / ~186 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~38 classes / ~156 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~242 classes / ~1,741 tests)
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'L').toList())

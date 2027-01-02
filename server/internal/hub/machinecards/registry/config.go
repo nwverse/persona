@@ -3,10 +3,32 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"net/url"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+type nodePackagesConfig struct {
+	URL     string `json:"url,omitempty"`
+	Proxy   string `json:"proxy,omitempty"`
+	PullURL string `json:"pull_url,omitempty"`
+}
+
+type NodePackagesConfig = nodePackagesConfig
+
+func (config nodePackagesConfig) DirectPullURL() *string {
+	base := strings.TrimSpace(config.PullURL)
+	if base == "" {
+		return nil
+	}
+	parsed, err := url.Parse(base)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(base, "?#") {
+		return new(string)
+	}
+	return &base
+}
 
 // ConfigHost supplies communication/update/mesh details that remain in hub.
 type ConfigHost interface {

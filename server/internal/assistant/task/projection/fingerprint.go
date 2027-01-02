@@ -231,6 +231,10 @@ func HistoryFingerprint(views [][32]byte) [32]byte {
 
 // ClassifyViews keeps active clocks and push classifications by ID. Stable
 // history contributes one class and one task fingerprint to full snapshots.
+// On partial snapshots (whole == false), historical rows are skipped because
+// their immutable class and fingerprint already live inside the full snapshot's
+// folded cold digest (listed[""]); emitting them by ID would duplicate them in
+// revision.View.listed alongside listed[""] and flip the task revision.
 func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSummary, whole bool,
 	task func(int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte), historical func(int) bool,
 	makeRow func(todoview.Class, [32]byte, time.Time) T) (map[string]T, map[string]time.Time) {
@@ -239,6 +243,9 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 	var cold todoview.RevisionViews
 	var fingerprints [][32]byte
 	for i, f := range facts {
+		if !whole && historical(i) {
+			continue
+		}
 		summary, include, deadline, cache := task(i)
 		var fp [32]byte
 		if include {
@@ -268,6 +275,22 @@ func ClassifyViews[T any](facts []todoview.Facts, views []assistantwire.TodoSumm
 		listed[""] = makeRow(historyClass(cold), HistoryFingerprint(fingerprints), time.Time{})
 	}
 	return listed, next
+}
+
+// SkippedHistorical returns the IDs in facts that ClassifyViews skips on a partial snapshot
+// because historical(i) holds, allowing revision.View to distinguish immutable historical rows
+// from deleted rows during partial merges.
+func SkippedHistorical(facts []todoview.Facts, historical func(int) bool) map[string]bool {
+	var skipped map[string]bool
+	for i, f := range facts {
+		if historical(i) && f.ID != "" {
+			if skipped == nil {
+				skipped = map[string]bool{}
+			}
+			skipped[f.ID] = true
+		}
+	}
+	return skipped
 }
 
 func historyClass(views todoview.RevisionViews) todoview.Class {

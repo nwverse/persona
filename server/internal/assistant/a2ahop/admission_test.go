@@ -782,7 +782,8 @@ func TestAdmissionRevalidatesPolicyAfterPrepareLaunchRace(t *testing.T) {
 			task, err = eng.A2AStart(ctx, st, cfg, caller, to, "reval-perm-1", "", "Apply patch", true,
 				&Launch{CWD: "/code/app", PermissionMode: "bypassPermissions", Pending: true},
 				SendOpts{
-					PrepareLaunch: func(Device, *Launch) error {
+					PrepareLaunch: func(_ Device, launch *Launch) error {
+						launch.Resolved = &assistantwire.ResolvedLaunchWire{LegacyMode: launch.PermissionMode}
 						close(entered)
 						<-resume
 						return nil

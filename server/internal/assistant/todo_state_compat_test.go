@@ -5,6 +5,8 @@ package assistant
 import (
 	"encoding/json"
 	"testing"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestTodoStartFailureSurvivesTodosV2Rollback(t *testing.T) {
@@ -27,7 +29,7 @@ func TestTodoStartFailureSurvivesTodosV2Rollback(t *testing.T) {
 		path := "/api/v1/todos/" + task.ID
 		assertLegacy := func() {
 			t.Helper()
-			var result struct{ Todo Todo }
+			var result struct{ Todo todobook.Todo }
 			err := json.Unmarshal(e.must("GET", path, "").Body.Bytes(), &result)
 			if err != nil || result.Todo.DoneAt == nil || failed.Legacy.DoneAt == nil ||
 				!result.Todo.DoneAt.Equal(*failed.Legacy.DoneAt) || result.Todo.StartError != "Could not start the agent" {

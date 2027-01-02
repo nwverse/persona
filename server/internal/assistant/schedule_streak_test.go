@@ -167,7 +167,7 @@ func TestScheduleStreakOwnerBriefingFallbackStillPushes(t *testing.T) {
 func TestAFailureInAMutedConversationIsStillPushed(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour // the retry: not within this test (nothing here would end its turn; its watcher would poll on)
+	h.schedule().SchedState().RunRetry = time.Hour // the retry: not within this test (nothing here would end its turn; its watcher would poll on)
 	h.schedule().SetTurnPoll(20 * time.Millisecond)
 	h.fleet.mutes = &Pins{Spaces: []string{}, Sessions: []string{"server/s1"}}
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}

@@ -16,7 +16,7 @@ import (
 func TestReviewShareTools(t *testing.T) {
 	manager := integration.Manager(t)
 	bind := func(appCall func(context.Context, string, string, any, any) error) *webpublishadapt.Port {
-		p := webpublishadapt.Bind(newFakeHost(newFakeHubClient()), func() any { return manager }, appCall)
+		p := bindTestPort(newFakeHost(newFakeHubClient()), func() any { return manager }, appCall)
 		p.SetExternalReviews(func(context.Context) bool { return true })
 		return p
 	}

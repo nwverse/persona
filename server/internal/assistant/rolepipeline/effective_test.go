@@ -13,11 +13,11 @@ import (
 func progressToReview(t *testing.T, p *assistantwire.RolePipeline, now time.Time) string {
 	t.Helper()
 	head := strings.Repeat("a", 40)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
 		ArtifactRef: "findings.md", Summary: "found it"}, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Summary: "fixed it"}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func progressToReview(t *testing.T, p *assistantwire.RolePipeline, now time.Time
 func TestEffectiveStateNeverFabricatesAPass(t *testing.T) {
 	now := time.Now()
 	p := testPipeline(t, 2)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked,
 		Summary: "the checkout is gone"}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestEffectiveStateNeverFabricatesAPass(t *testing.T) {
 	// A normal accepted pass still marks the current final stage done.
 	p = testPipeline(t, 2)
 	head := progressToReview(t, p, now)
-	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil || !dec.WaitReview {
 		t.Fatalf("review pass: %+v %v", dec, err)
 	}
@@ -113,7 +113,7 @@ func TestEffectiveStateFusesTasksAndBoundSessions(t *testing.T) {
 	}
 	completed := testPipeline(t, 2)
 	head := progressToReview(t, completed, time.Now())
-	if _, err := Decide(completed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(completed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestCloseForTaskAndTaskReviewSettleActivePipelines(t *testing.T) {
 	// A pipeline that already passed its final review keeps its passed stage records after acceptance closes it.
 	passed := testPipeline(t, 2)
 	head = progressToReview(t, passed, now)
-	if _, err := Decide(passed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(passed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -226,17 +226,17 @@ func TestSyncTaskReviewReroutesActiveReviewStageToWritableProducer(t *testing.T)
 		t.Fatalf("rerouted summary = %+v", sum.Stages)
 	}
 	second := strings.Repeat("b", 40)
-	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: second}, now); err != nil || !dec.Accepted || p.Current != 2 {
+	if dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: second}, now); err != nil || !dec.Accepted || p.Current != 2 {
 		t.Fatalf("writable rework did not advance: %+v %v", dec, err)
 	}
-	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: second, Verdict: assistantwire.RoleVerdictPass}, now); err != nil || !dec.WaitReview {
 		t.Fatalf("review after reroute did not pass: %+v %v", dec, err)
 	}
 
 	// A writable active stage keeps the ordinary task rework path.
 	writable := testPipeline(t, 2)
-	if _, err := Decide(writable, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(writable, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone,
 		ArtifactRef: "findings.md", Summary: "found it"}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestSyncTaskReviewReroutesActiveReviewStageToWritableProducer(t *testing.T)
 	// Pending review keeps the existing supervisor path and is not marked as an active-stage reroute.
 	pending := testPipeline(t, 2)
 	head = progressToReview(t, pending, now)
-	if _, err := Decide(pending, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(pending, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
 		t.Fatal(err)
 	}

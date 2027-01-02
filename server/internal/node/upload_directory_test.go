@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -256,7 +257,7 @@ func TestReadonlyReportsToolSetAndScratchWritable(t *testing.T) {
 		}
 	}
 
-	args := strings.Join(readonlyReportArgs("/example/personad"), " ")
+	args := strings.Join(readonlyreport.Args("/example/personad"), " ")
 	for _, tool := range []string{
 		"report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions",
 		"expand_event", "todo_decisions", "todo_repositories_get",

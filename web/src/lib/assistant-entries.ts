@@ -139,8 +139,8 @@ export function unmetPrerequisiteIds(todo: Todo, byId: ReadonlyMap<string, Todo>
   if (isClosedTodo(todo)) return [];
   const ids: string[] = [];
   const seen = new Set<string>();
-  const strict = todo.prerequisite_blockers !== undefined;
-  const rawIds = todo.prerequisite_blockers ?? todo.after ?? [];
+  const strict = todo.prerequisite_blockers !== undefined || todo.waits_for !== undefined;
+  const rawIds = todo.prerequisite_blockers ?? todo.after ?? todo.waits_for?.map((p) => p.id) ?? [];
   for (const raw of rawIds) {
     const id = raw.trim();
     if (!id || seen.has(id)) continue;

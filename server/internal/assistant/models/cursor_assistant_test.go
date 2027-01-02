@@ -20,8 +20,8 @@ type cursorAssistantTestHost struct {
 	launchers []proto.Launcher
 }
 
-func (h *cursorAssistantTestHost) GatewayPool(context.Context, string) (GatewayQuotaPool, bool) {
-	return GatewayQuotaPool{}, false
+func (h *cursorAssistantTestHost) AdmissionLauncherGroups(context.Context) ([]LauncherGroup, bool) {
+	return nil, false
 }
 
 func (h *cursorAssistantTestHost) Call(ctx context.Context, device, method string, params, out any) error {

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,12 +55,8 @@ func diskEntry(t *testing.T, h *Hub, id string) map[string]any {
 }
 
 func listedName(h *Hub, id string) string {
-	for _, m := range h.reg().MachineList() {
-		if m.ID == id {
-			return m.Name
-		}
-	}
-	return ""
+	m, _ := listed(h, id)
+	return m.Name
 }
 
 // The admin page renames a computer: hub.json's entry keeps its other keys, the running hub takes the name at once
@@ -144,26 +139,12 @@ func TestLinkRenamesItsComputer(t *testing.T) {
 	if _, err := busRename(h, "ren-a", strings.Repeat("x", 41)); !errors.As(err, &re) || re.Code != devicewire.RenameCodeInvalidName {
 		t.Fatalf("too long: %v", err)
 	}
-	h.setPendingLocal("ren-b", time.Now(), true)
+	pendingFixture(h, "ren-b")
 	if _, err := busRename(h, "ren-b", "Mine now"); !errors.As(err, &re) || re.Code != devicewire.RenameCodePending {
 		t.Fatalf("a pending computer renamed itself: %v", err)
 	}
 	if diskEntry(t, h, "ren-b")["name"] != nil {
 		t.Fatal("hub.json changed")
-	}
-}
-
-// A computer that pairs with no name of its own is named after its system, once; a name it was given is kept.
-func TestPairedComputerNamedAfterItsSystem(t *testing.T) {
-	h := renameHub(t)
-	h.nameAfterSystem(context.Background(), "ren-b", " 87K-itx ")
-	h.nameAfterSystem(context.Background(), "ren-a", "Other")
-	if listedName(h, "ren-b") != "87K-itx" || listedName(h, "ren-a") != "A" {
-		t.Fatalf("ren-b %q ren-a %q", listedName(h, "ren-b"), listedName(h, "ren-a"))
-	}
-	h.nameAfterSystem(context.Background(), "ren-b", "Later")
-	if listedName(h, "ren-b") != "87K-itx" {
-		t.Fatal("named after its system again")
 	}
 }
 

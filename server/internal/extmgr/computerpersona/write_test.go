@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -66,11 +67,13 @@ func TestPlanStepsTranslatesSupportedSteps(t *testing.T) {
 	}
 	fill2, fillAct2 := batch.Steps[3], batch.Steps[4]
 	if fill2.Kind != proto.ControlBatchKindFind || fill2.Role != "textfield" || fill2.Title != "Name" ||
-		fillAct2.Action == nil || fillAct2.Action.Op != "fill" || fillAct2.Action.Text != " hello " || fillAct2.Action.Ref != "$s3_find" {
+		fillAct2.Action == nil || fillAct2.Action.Op != "fill" || fillAct2.Action.FillMode != proto.ControlFillModeTypeText ||
+		fillAct2.Action.Text != " hello " || fillAct2.Action.Ref != "$s3_find" {
 		t.Fatalf("fill = %+v / %+v", fill2, fillAct2.Action)
 	}
 	set3 := batch.Steps[5]
-	if set3.Action == nil || set3.Action.Op != "fill" || set3.Action.Ref != "e:7" || set3.Action.Text != "value" {
+	if set3.Action == nil || set3.Action.Op != "fill" || set3.Action.FillMode != proto.ControlFillModeSetValue ||
+		set3.Action.Ref != "e:7" || set3.Action.Text != "value" {
 		t.Fatalf("set_value = %+v", set3.Action)
 	}
 	press4 := batch.Steps[6]
@@ -173,7 +176,11 @@ func TestRunWriteLeaseTreeBatchRelease(t *testing.T) {
 			if args["app"] != "Example App" {
 				t.Fatalf("tree args = %+v", args)
 			}
-			return rawResult(t, proto.PersonaControlResult{OK: true, Op: "tree", Tree: &proto.PersonaControlTree{Revision: 11}}), nil
+			rev := int64(11)
+			if len(tools) > 3 { // the observe follow-up read after batch
+				rev = 12
+			}
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: "tree", Tree: &proto.PersonaControlTree{Revision: rev}}), nil
 		case "batch":
 			batchSeen, _ = args["batch"].(proto.ControlBatch)
 			batchArgs = args
@@ -190,21 +197,25 @@ func TestRunWriteLeaseTreeBatchRelease(t *testing.T) {
 			return nil, nil
 		}
 	}
-	res, err := RunWrite(call, plan, json.RawMessage(`{"mode":"screenshot"}`))
+	res, err := RunWrite(call, plan, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("RunWrite: %v", err)
 	}
 	if Failure(res) != nil {
 		t.Fatalf("success reported failure: %+v", res)
 	}
-	if strings.Join(tools, ",") != "open_lease,tree,batch,release" {
+	if strings.Join(tools, ",") != "open_lease,tree,batch,tree,release" {
 		t.Fatalf("call order = %v", tools)
 	}
 	if batchSeen.ApprovalRevision != 4 || batchSeen.LeaseEpoch != 7 || batchSeen.TreeRevision != 11 || len(batchSeen.Steps) != 2 {
 		t.Fatalf("bound batch = %+v", batchSeen)
 	}
-	if _, ok := batchArgs["observe"]; !ok {
-		t.Fatalf("observe not forwarded: %+v", batchArgs)
+	if _, ok := batchArgs["observe"]; ok {
+		t.Fatalf("observe must not be sent to batch: %+v", batchArgs)
+	}
+	out, err := decodeControl(res)
+	if err != nil || out.Observation == nil || out.Observation.Revision != 12 {
+		t.Fatalf("observe follow-up tree missing: %+v err=%v", out, err)
 	}
 }
 
@@ -356,7 +367,7 @@ func TestResolveBatchCapabilitiesAndRefusalTexts(t *testing.T) {
 	all := func(string) bool { return true }
 	none := func(string) bool { return false }
 	detectedNone := func() *proto.Computer { return nil }
-	for _, missing := range []string{nodeproto.PersonaControlV1, nodeproto.PersonaHIDArbiterV1, nodeproto.PersonaBatchV1} {
+	for _, missing := range []string{nodeproto.PersonaControlV1, nodeproto.PersonaHIDArbiterV1, nodeproto.PersonaBatchV1, nodeproto.PersonaNativeWriteV2} {
 		capable := func(want string) bool { return want != missing }
 		d := Resolve(nodeproto.PersonaControlBackend, "batch", capable, detectedNone)
 		if !d.FailClosed || d.Backend != nodeproto.PersonaControlBackend || d.Reason == "" {
@@ -377,5 +388,372 @@ func TestResolveBatchCapabilitiesAndRefusalTexts(t *testing.T) {
 	}
 	if !strings.Contains(RunScriptRefusal(), "persona_native") || !strings.Contains(SecretRefusal(), "Nothing was filled") {
 		t.Fatal("refusal text missing actionable context")
+	}
+}
+
+func cpWin(pid, id int, app, title string, w, h, z int, current bool) string {
+	return fmt.Sprintf(`{"window_id": %d, "pid": %d, "app_name": %q, "title": %q, "bounds": {"x": 0, "y": 0, "width": %d, "height": %d},
+		"layer": 0, "z_index": %d, "is_on_screen": %v, "on_current_space": %v}`, id, pid, app, title, w, h, z, current, current)
+}
+
+func cpWindowsJSON(ws ...string) string { return `{"windows": [` + strings.Join(ws, ", ") + `]}` }
+
+func cpParseWindows(t *testing.T, raw string) []CuaWindow {
+	t.Helper()
+	ws, ok := CuaWindows(json.RawMessage(raw))
+	if !ok {
+		t.Fatalf("not a list: %s", raw)
+	}
+	return ws
+}
+
+// Two processes of one app (#7591): another copy with its own profile, whose small untitled window and a titled one
+// are stacked over the user's own. Stacking does not choose between them; a titled window, the current Space and
+// the app active now do; what is left goes back as candidates.
+func TestPickWindowBetweenProcesses(t *testing.T) {
+	const edge = "Example Browser"
+	other := []string{cpWin(2, 21, edge, "", 500, 336, 131, true), cpWin(2, 22, edge, "Other profile", 1200, 916, 128, true)}
+	mine := cpWin(1, 11, edge, "Home", 1920, 960, 34, true)
+	none := func(int) bool { return false }
+
+	pick := PickWindow(cpParseWindows(t, cpWindowsJSON(append(other, mine)...)), edge, none)
+	if pick.Processes != 2 || len(pick.Candidates) != 2 || pick.PID != 0 {
+		t.Fatalf("both have titled windows on this Space, neither app is active: the model chooses: %+v", pick)
+	}
+	if c := pick.Candidates; c[0].PID != 1 || c[0].WindowID != 11 || c[0].Title != "Home" || c[0].Width != 1920 ||
+		c[1].PID != 2 || c[1].WindowID != 22 {
+		t.Fatalf("each process's best window, its titled one: %+v", c)
+	}
+	if pick := PickWindow(cpParseWindows(t, cpWindowsJSON(append(other, mine)...)), edge, func(pid int) bool { return pid == 1 }); pick.PID != 1 || pick.WindowID != 11 {
+		t.Fatalf("the app active now: %+v", pick)
+	}
+	// As first reported: the other copy had only its small untitled window.
+	if pick := PickWindow(cpParseWindows(t, cpWindowsJSON(other[0], mine)), edge, none); pick.PID != 1 || pick.WindowID != 11 || pick.Processes != 2 {
+		t.Fatalf("a titled window over an untitled one: %+v", pick)
+	}
+	elsewhere := cpWin(1, 11, edge, "Home", 1920, 960, 34, false)
+	if pick := PickWindow(cpParseWindows(t, cpWindowsJSON(other[1], elsewhere)), edge, none); pick.PID != 2 {
+		t.Fatalf("the current Space over another: %+v", pick)
+	}
+}
+
+func TestPickWindowWithinOneProcess(t *testing.T) {
+	ws := cpParseWindows(t, cpWindowsJSON(
+		cpWin(7, 1, "Notes", "", 300, 200, 90, true),
+		cpWin(7, 2, "Notes", "Shopping", 800, 600, 50, true),
+		cpWin(7, 3, "Notes", "Older", 800, 600, 40, true),
+		`{"window_id": 4, "pid": 7, "app_name": "Notes", "title": "Menu", "layer": 101, "z_index": 99, "is_on_screen": true, "on_current_space": true}`,
+		cpWin(8, 5, "Notes Helper Pro", "Elsewhere", 800, 600, 95, true), // matches "Notes" only as part of its name
+	))
+	pick := PickWindow(ws, "notes", nil)
+	if pick.Processes != 1 || pick.PID != 7 || pick.WindowID != 2 {
+		t.Fatalf("its titled window in front, not a menu's layer, not another app containing the name: %+v", pick)
+	}
+	// Named by bundle id: list_windows gives that app's windows only, and no name equals the id.
+	byBundle := cpParseWindows(t, cpWindowsJSON(cpWin(8, 5, "Notes Helper Pro", "Elsewhere", 800, 600, 95, true)))
+	if pick := PickWindow(byBundle, "com.example.notes-helper", nil); pick.Processes != 1 || pick.PID != 8 || pick.WindowID != 5 {
+		t.Fatalf("no window names the app whole: what list_windows gave: %+v", pick)
+	}
+	if pick := PickWindow(nil, "Notes", nil); pick.Processes != 0 || pick.WindowID != 0 {
+		t.Fatalf("no window: %+v", pick)
+	}
+}
+
+func TestPlanStepsFillModesAndEmptySetValue(t *testing.T) {
+	plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(`[
+		{"type_text": {"ref": "e:1", "text": "hello"}},
+		{"set_value": {"ref": "e:2", "value": ""}}
+	]`))
+	if err != nil {
+		t.Fatalf("PlanSteps: %v", err)
+	}
+	if len(plan.batch.Steps) != 2 {
+		t.Fatalf("steps = %+v", plan.batch.Steps)
+	}
+	text := plan.batch.Steps[0].Action
+	if text == nil || text.Op != "fill" || text.FillMode != proto.ControlFillModeTypeText || text.Text != "hello" {
+		t.Fatalf("type_text action = %+v", text)
+	}
+	set := plan.batch.Steps[1].Action
+	if set == nil || set.Op != "fill" || set.FillMode != proto.ControlFillModeSetValue || set.Text != "" || set.Ref != "e:2" {
+		t.Fatalf("set_value empty action = %+v", set)
+	}
+}
+
+func TestRunWriteTranslatesWindowLocalCoordinates(t *testing.T) {
+	cases := []struct {
+		name   string
+		window *proto.PersonaControlWindow
+		steps  string
+		wantX  []int
+		wantY  []int
+	}{
+		{"non-zero origin scale 1", &proto.PersonaControlWindow{X: 100, Y: 200, Width: 800, Height: 600, Scale: 1},
+			`[{"click":{"x":30,"y":40}},{"focus":{"x":10,"y":20}}]`, []int{130, 110}, []int{240, 220}},
+		{"retina scale 2", &proto.PersonaControlWindow{X: 100, Y: 50, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":10,"y":20}},{"double_click":{"x":30,"y":40}}]`, []int{105, 115}, []int{60, 70}},
+		{"fractional scale 1.5", &proto.PersonaControlWindow{X: 20, Y: 30, Width: 800, Height: 600, Scale: 1.5},
+			`[{"click":{"x":30,"y":15}}]`, []int{40}, []int{40}},
+		{"negative display origin scale 2", &proto.PersonaControlWindow{X: -100, Y: -50, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":20,"y":10}}]`, []int{-90}, []int{-45}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(tc.steps))
+			if err != nil {
+				t.Fatalf("PlanSteps: %v", err)
+			}
+			var got proto.ControlBatch
+			var sawBatch bool
+			_, err = RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+				switch tool {
+				case "open_lease":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+				case "tree":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{Revision: 7, Window: tc.window}}), nil
+				case "batch":
+					got, _ = args["batch"].(proto.ControlBatch)
+					sawBatch = true
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Batch: &proto.ControlBatchReceipt{OK: true}}), nil
+				default:
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+				}
+			}, plan, nil)
+			if err != nil {
+				t.Fatalf("RunWrite: %v", err)
+			}
+			if !sawBatch || len(got.Steps) != len(tc.wantX) {
+				t.Fatalf("batch steps = %+v", got.Steps)
+			}
+			for i := range got.Steps {
+				a := got.Steps[i].Action
+				if a == nil || a.X != tc.wantX[i] || a.Y != tc.wantY[i] {
+					t.Fatalf("step %d action = %+v, want (%d,%d)", i, a, tc.wantX[i], tc.wantY[i])
+				}
+			}
+		})
+	}
+}
+
+func TestRunWriteRejectsPartialLocalCoordinatesBeforeBinding(t *testing.T) {
+	plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(`[{"click":{"x":10,"y":20}}]`))
+	if err != nil {
+		t.Fatalf("PlanSteps: %v", err)
+	}
+	// Simulate a malformed window-local action missing its y coordinate: pre-translation validation must reject it
+	// instead of letting rebinding turn y=0 into a valid-looking global coordinate.
+	plan.batch.Steps[0].Action.Y = 0
+	var tools []string
+	res, err := RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+		tools = append(tools, tool)
+		switch tool {
+		case "open_lease":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+		case "tree":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{
+				Revision: 7, Window: &proto.PersonaControlWindow{X: -100, Y: -100, Width: 800, Height: 600, Scale: 2}}}), nil
+		default:
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+		}
+	}, plan, nil)
+	if err == nil || !strings.Contains(err.Error(), "requires ref or x and y") || res != nil {
+		t.Fatalf("partial local coordinates result=%+v err=%v", res, err)
+	}
+	if strings.Join(tools, ",") != "open_lease,tree,release" {
+		t.Fatalf("calls = %v, want no batch", tools)
+	}
+}
+
+func TestRunWritePreservesZeroGlobalCoordinatesFromNegativeOrigin(t *testing.T) {
+	cases := []struct {
+		name     string
+		window   *proto.PersonaControlWindow
+		steps    string
+		wantX    int
+		wantY    int
+		wantJSON []string
+	}{
+		{"negative origin maps x to exact zero", &proto.PersonaControlWindow{X: -100, Y: 50, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":200,"y":40}}]`, 0, 70, []string{`"x":0`, `"y":70`}},
+		{"negative origin maps y to exact zero", &proto.PersonaControlWindow{X: 50, Y: -100, Width: 800, Height: 600, Scale: 2},
+			`[{"click":{"x":20,"y":200}}]`, 60, 0, []string{`"x":60`, `"y":0`}},
+		{"negative origin maps both axes to exact zero", &proto.PersonaControlWindow{X: -100, Y: -100, Width: 800, Height: 600, Scale: 2},
+			`[{"focus":{"x":200,"y":200}}]`, 0, 0, []string{`"x":0`, `"y":0`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(tc.steps))
+			if err != nil {
+				t.Fatalf("PlanSteps: %v", err)
+			}
+			var got proto.ControlBatch
+			var sawBatch bool
+			_, err = RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+				switch tool {
+				case "open_lease":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+				case "tree":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{Revision: 7, Window: tc.window}}), nil
+				case "batch":
+					got, _ = args["batch"].(proto.ControlBatch)
+					sawBatch = true
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Batch: &proto.ControlBatchReceipt{OK: true}}), nil
+				default:
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+				}
+			}, plan, nil)
+			if err != nil {
+				t.Fatalf("RunWrite: %v", err)
+			}
+			if !sawBatch || len(got.Steps) != 1 || got.Steps[0].Action == nil {
+				t.Fatalf("bound batch = %+v", got.Steps)
+			}
+			a := got.Steps[0].Action
+			if a.X != tc.wantX || a.Y != tc.wantY || !a.HasCoordinates() {
+				t.Fatalf("bound action = %+v, want (%d,%d) with preserved presence", a, tc.wantX, tc.wantY)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal bound batch: %v", err)
+			}
+			for _, want := range tc.wantJSON {
+				if !strings.Contains(string(raw), want) {
+					t.Fatalf("bound batch JSON %s does not contain %s", raw, want)
+				}
+			}
+			var wire proto.ControlBatch
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatalf("unmarshal bound batch: %v", err)
+			}
+			if err := wire.Validate(); err != nil {
+				t.Fatalf("node rejected wire batch: %v (%s)", err, raw)
+			}
+			wa := wire.Steps[0].Action
+			if wa == nil || wa.X != tc.wantX || wa.Y != tc.wantY || !wa.HasCoordinates() {
+				t.Fatalf("wire action = %+v, want (%d,%d) with preserved presence", wa, tc.wantX, tc.wantY)
+			}
+			reencoded, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatalf("re-encode wire batch: %v", err)
+			}
+			for _, want := range tc.wantJSON {
+				if !strings.Contains(string(reencoded), want) {
+					t.Fatalf("re-encoded batch JSON %s does not contain %s", reencoded, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRunWriteCoordinateFailClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		window *proto.PersonaControlWindow
+		steps  string
+	}{
+		{"missing window metadata", nil, `[{"click":{"x":10,"y":20}}]`},
+		{"zero scale", &proto.PersonaControlWindow{X: 0, Y: 0, Width: 800, Height: 600, Scale: 0}, `[{"click":{"x":10,"y":20}}]`},
+		{"zero width", &proto.PersonaControlWindow{X: 0, Y: 0, Width: 0, Height: 600, Scale: 2}, `[{"click":{"x":10,"y":20}}]`},
+		{"outside window image", &proto.PersonaControlWindow{X: 0, Y: 0, Width: 100, Height: 100, Scale: 2}, `[{"click":{"x":300,"y":20}}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(tc.steps))
+			if err != nil {
+				t.Fatalf("PlanSteps: %v", err)
+			}
+			var tools []string
+			res, err := RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+				tools = append(tools, tool)
+				switch tool {
+				case "open_lease":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 3, ApprovalRevision: 1}), nil
+				case "tree":
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{Revision: 7, Window: tc.window}}), nil
+				default:
+					return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+				}
+			}, plan, nil)
+			if err != nil {
+				t.Fatalf("RunWrite: %v", err)
+			}
+			f := Failure(res)
+			if f == nil || !strings.Contains(f.Content[0].Text, "coordinate_unmapped") {
+				t.Fatalf("failure = %+v", f)
+			}
+			if strings.Join(tools, ",") != "open_lease,tree,release" {
+				t.Fatalf("calls = %v, want no batch", tools)
+			}
+		})
+	}
+}
+
+func TestRunWriteObserveValidationAndFollowUpFailure(t *testing.T) {
+	plan, err := PlanSteps("Example Mac", "Example App", 0, 0, json.RawMessage(`[{"press_key":{"key":"return"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err = RunWrite(func(string, map[string]any) (*proto.ComputerResult, error) {
+		calls++
+		return nil, nil
+	}, plan, json.RawMessage(`{"screenshot":true}`))
+	if err == nil || !strings.Contains(err.Error(), "unsupported observe options: screenshot") || calls != 0 {
+		t.Fatalf("unsupported observe = %v calls=%d", err, calls)
+	}
+	if _, err := RunWrite(func(string, map[string]any) (*proto.ComputerResult, error) { return nil, nil }, plan, json.RawMessage(`"x"`)); err == nil || !strings.Contains(err.Error(), "JSON object") {
+		t.Fatalf("non-object observe = %v", err)
+	}
+	treeCalls := 0
+	res, err := RunWrite(func(tool string, args map[string]any) (*proto.ComputerResult, error) {
+		switch tool {
+		case "open_lease":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, LeaseEpoch: 2, ApprovalRevision: 1}), nil
+		case "tree":
+			treeCalls++
+			if treeCalls > 1 {
+				return rawResult(t, proto.PersonaControlResult{OK: false, Op: tool, Code: "unavailable", Reason: "node busy"}), nil
+			}
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Tree: &proto.PersonaControlTree{Revision: 5}}), nil
+		case "batch":
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool, Batch: &proto.ControlBatchReceipt{OK: true}}), nil
+		default:
+			return rawResult(t, proto.PersonaControlResult{OK: true, Op: tool}), nil
+		}
+	}, plan, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("RunWrite: %v", err)
+	}
+	out, err := decodeControl(res)
+	if err != nil || out.Observation != nil || !strings.Contains(out.ObservationFailure, "observe read refused (unavailable)") {
+		t.Fatalf("observe failure = %+v err=%v", out, err)
+	}
+}
+
+func TestNativeScreenCheckBlocksProtectedUI(t *testing.T) {
+	raw := json.RawMessage(`{"app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`)
+	benign := []proto.PersonaControlScreenApp{{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true, Active: true}}
+	res := rawResult(t, proto.PersonaControlResult{OK: true, Screen: &proto.PersonaControlScreen{Apps: benign, Windows: []proto.PersonaControlScreenWindow{}}})
+	if v, apps := NativeScreenCheck("Example Mac", res, "run_steps", raw); v.Why != "" || len(apps) != 1 || apps[0].BundleID != "com.example.app" {
+		t.Fatalf("benign screen refused = %+v apps=%+v", v, apps)
+	}
+	front := []proto.PersonaControlScreenApp{
+		{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true},
+		{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+	}
+	res2 := rawResult(t, proto.PersonaControlResult{OK: true, Screen: &proto.PersonaControlScreen{Apps: front, Windows: []proto.PersonaControlScreenWindow{}}})
+	if v, _ := NativeScreenCheck("Example Mac", res2, "run_steps", raw); v.Why == "" || !strings.Contains(v.Why, "System Settings") {
+		t.Fatalf("frontmost protected app not refused = %+v", v)
+	}
+	z := 1
+	promptWindow := proto.PersonaControlScreenWindow{WindowID: 9, PID: 99, AppName: "UserNotificationCenter", OnScreen: true,
+		Bounds: &proto.PersonaControlScreenRect{X: 0, Y: 0, Width: 300, Height: 200}, Layer: 0, ZIndex: &z}
+	res3 := rawResult(t, proto.PersonaControlResult{OK: true, Screen: &proto.PersonaControlScreen{Apps: benign, Windows: []proto.PersonaControlScreenWindow{promptWindow}}})
+	if v, _ := NativeScreenCheck("Example Mac", res3, "run_steps", raw); v.Rule != "prompt" {
+		t.Fatalf("prompt window not refused = %+v", v)
+	}
+	res4 := rawResult(t, proto.PersonaControlResult{OK: true})
+	if v, _ := NativeScreenCheck("Example Mac", res4, "run_steps", raw); v.Rule != "unchecked" || v.Why == "" {
+		t.Fatalf("missing screen not unchecked = %+v", v)
 	}
 }

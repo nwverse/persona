@@ -6,19 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/convswitch"
-	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
-	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/conversationlog/logread"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +17,22 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Test helpers of the conversation tests that tests in other files also use. A testkit_*_test.go file
@@ -40,19 +43,19 @@ import (
 type replyLedger struct {
 	*memStore
 	mu   sync.Mutex
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
-func (l *replyLedger) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (l *replyLedger) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range l.rows {
 		if r.Connector == connector && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
 		}
 	}
-	slices.SortStableFunc(out, func(a, b db.SentAsUser) int { return a.At.Compare(b.At) })
+	slices.SortStableFunc(out, func(a, b connectorwire.SentAsUser) int { return a.At.Compare(b.At) })
 	return out, nil
 }
 
@@ -154,7 +157,7 @@ func (st *durableDeletionCountingStore) PutConversationDeletion(ctx context.Cont
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
 	rows := st.ledgerLocked(ctx)
-	rows[runtimeListID(machine, session)] = row
+	rows[archiveread.RuntimeListID(machine, session)] = row
 	return st.memStore.PutSetting(ctx, deletedConversationsKey, rows)
 }
 
@@ -171,7 +174,7 @@ func (st *durableDeletionCountingStore) ConversationDeletion(ctx context.Context
 	}
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
-	raw, ok := st.ledgerLocked(ctx)[runtimeListID(machine, session)]
+	raw, ok := st.ledgerLocked(ctx)[archiveread.RuntimeListID(machine, session)]
 	return raw, ok, nil
 }
 

@@ -490,10 +490,7 @@ func TestTaskRepositoryOwnershipRechecksAgentAfterNodeRead(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	todo := artifactTask(t, s, f)
 	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-		now := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Agents[0].ReleasedAt = &now
-		s.todos.mu.Unlock()
+		bookReleaseFirstAgent(s, todo.ID)
 		return map[string]any{"branch": "fix/parser", "viewer": "contributor", "head_oid": "abc",
 			"pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "fix/parser", "head_oid": "abc"}}, nil
 	})

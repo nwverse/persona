@@ -5,11 +5,12 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"

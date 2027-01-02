@@ -8,35 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestConnectorApprovalDecisionClass(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  proto.DecisionClass
-	}{
-		// Explicit local maintenance must stay untagged so it routes to the supervisor.
-		{"enkeep_rerun", `{"force":true}`, ""},
-		// Outward connector writes act as the owner (category 3).
-		{"mail_send", `{"to":"user@example.com"}`, proto.DecisionOutward},
-		{"github_comment", `{"body":"LGTM"}`, proto.DecisionOutward},
-		{"lark_reply", `{"text":"ok"}`, proto.DecisionOutward},
-		// Destructive/mutating connector writes are irreversible (category 5).
-		{"mail_move", `{"folder":"Archive"}`, proto.DecisionIrreversible},
-		{"mail_delete", `{"id":"m1"}`, proto.DecisionIrreversible},
-		{"calendar_remove_event", `{"id":"e1"}`, proto.DecisionIrreversible},
-		// Spending connector writes are money (category 4).
-		{"store_purchase", `{"sku":"pro"}`, proto.DecisionMoney},
-		// Other external connector writes still act under the owner's account (category 3).
-		{"github_create_issue", `{"title":"bug"}`, proto.DecisionOutward},
-	}
-	for _, tc := range cases {
-		got := connectorApprovalDecisionClass(tc.name, json.RawMessage(tc.input))
-		if got != tc.want {
-			t.Errorf("connectorApprovalDecisionClass(%q) = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
 func TestApproveCardWithClassStampsInteraction(t *testing.T) {
 	var seen proto.Interaction
 	h := &Manager{opts: Options{Ask: func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {

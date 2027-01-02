@@ -193,6 +193,7 @@ pub(super) fn project(input: &Input, rows: &[Row<'_>], dock: &[String]) -> Tray 
         &parents,
         running.iter().chain(&shelved).map(|r| &r.slot.todo.id).collect(),
     );
+    tray.running.rows.reserve_exact(running.len() + dock.len());
     for row in running {
         let mut item = rooted(row, &open_roots);
         item.uncounted = row.slot.uncounted(row.work.status, &todos);

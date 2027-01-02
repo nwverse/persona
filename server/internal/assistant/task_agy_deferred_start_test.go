@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -46,7 +47,7 @@ func planAgyLeader(t *testing.T, s *Service) {
 	startOrAssertAuditedPlan(t, s, res)
 }
 
-func startAgyLeader(t *testing.T, s *Service, f *fakeHub) Todo {
+func startAgyLeader(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	planAgyLeader(t, s)
 	waitFor(t, "the Companion leader's link", func() bool { return len(onlyTodo(s).Agents) == 1 })

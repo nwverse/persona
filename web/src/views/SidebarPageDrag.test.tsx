@@ -5,7 +5,7 @@
 // Move down), and resets the arrangement once there is one.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   // a precise pointer (a mouse): the rows drag
@@ -17,6 +17,7 @@ import { getSidebarPrefs, resetSidebarPrefs, setPageShown } from "../lib/sidebar
 import { setPageOrder } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -48,6 +49,8 @@ async function render() {
   act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
 }
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   localStorage.clear();

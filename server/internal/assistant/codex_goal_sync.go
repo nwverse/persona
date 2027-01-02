@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/codexwake"
 	"github.com/nwverse/persona/server/internal/db"
@@ -69,14 +70,7 @@ func (s *Service) syncCodexGoalsSoon(ctx context.Context) {
 		if err := s.ensureTodosLoaded(runCtx); err != nil {
 			return
 		}
-		s.todos.mu.RLock()
-		tasks := make([]Todo, 0, len(s.todos.todos))
-		for _, t := range s.todos.todos {
-			if t.DoneAt == nil {
-				tasks = append(tasks, copyTodoLocked(t))
-			}
-		}
-		s.todos.mu.RUnlock()
+		tasks := s.book().OpenTodos()
 		for _, t := range tasks {
 			s.syncCodexGoalsForTask(runCtx, t)
 		}
@@ -85,39 +79,15 @@ func (s *Service) syncCodexGoalsSoon(ctx context.Context) {
 
 var goalResumeRetryDelay = time.Minute
 
-// taskGoalWait adapts the root Todo to codexgoal's wait-generation identity (legacy query and push sync).
-func taskGoalWait(t Todo) (bool, string) {
-	var parkAt time.Time
-	parked := false
-	if p := t.Supervision.Parking(); p != nil {
-		parked, parkAt = true, p.At
-	}
-	return codexgoal.WaitGeneration(t.DoneAt != nil, parked, parkAt,
-		t.Phase == assistantwire.TaskPhaseWaiting, t.WaitState)
-}
-
 // sessionGoalWait is the one pause decision of a session: t as given and every other open task with a live link to
 // it, as stored (codexgoal.SessionWaits, #33849). A done task has no say.
-func (s *Service) sessionGoalWait(t Todo, machine, session string) (bool, string) {
-	var waits codexgoal.SessionWaits
-	if t.DoneAt == nil {
-		waits.Add(taskGoalWait(t))
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, o := range s.todos.todos {
-		if o.ID != t.ID && o.DoneAt == nil && slices.ContainsFunc(o.Agents, func(a TodoAgent) bool {
-			return a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil && s.canonical(a.MachineID) == machine
-		}) {
-			waits.Add(taskGoalWait(*o))
-		}
-	}
-	return waits.Wait()
+func (s *Service) sessionGoalWait(t todobook.Todo, machine, session string) (bool, string) {
+	return s.book().GoalWait(t, machine, session, s.canonical)
 }
 
 // syncCodexGoalsForTask is called after task and supervision writes. It sends only changed generations;
 // a failed generation is marked and is not retried by subsequent unrelated task updates.
-func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect ...bool) {
+func (s *Service) syncCodexGoalsForTask(ctx context.Context, t todobook.Todo, reconnect ...bool) {
 	reconcile := len(reconnect) > 0 && reconnect[0]
 	if s.devs == nil || t.DoneAt != nil {
 		return
@@ -194,7 +164,7 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 	}
 }
 
-func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error, row proto.Session) {
+func (s *Service) goalSyncResult(ctx context.Context, t todobook.Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error, row proto.Session) {
 	failed := callErr != nil || reply.Action == assistantwire.GoalSyncFailed
 	s.goalSync.sessions.Record(ref, generation, waiting, failed)
 	if !failed {
@@ -238,12 +208,12 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 // resumeCodexGoalForWake is the synchronous barrier before an Agent receives a wake. The durable episode survives a
 // manager restart; unsupported old nodes retain their previous send behavior. It returns the goal's live status after
 // the barrier (codexgoal.GoalAfterWake). A status still paused is the owner's own pause, which no wake resumes.
-func (s *Service) resumeCodexGoalForWake(ctx context.Context, t Todo, ref SessionRef, params assistantwire.GoalSyncParams) (goal assistantwire.GoalSyncStatus, err error) {
+func (s *Service) resumeCodexGoalForWake(ctx context.Context, t todobook.Todo, ref SessionRef, params assistantwire.GoalSyncParams) (goal assistantwire.GoalSyncStatus, err error) {
 	var failureCode assistantwire.GoalSyncErrorCode
 	fresh := params.Live || !s.goalSync.wake.Resumed(wakeKey(ref), params.Generation) // else the record may answer
 	result, err := s.goalSync.wake.RecoverLive(ctx, s.wakeStore(), wakeKey(ref), params.Generation, goalResumeRetryDelay, fresh,
 		func(callCtx context.Context, attempt int) error {
-			if cur, ok := s.todoNow(t.ID); attempt > 1 && ok && (cur.DoneAt != nil || !slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool {
+			if cur, ok := s.book().Now(t.ID); attempt > 1 && ok && (cur.DoneAt != nil || !slices.ContainsFunc(cur.Agents, func(a todobook.TodoAgent) bool {
 				return a.Active() && a.SessionID == ref.SessionID && s.canonical(a.MachineID) == ref.MachineID
 			})) {
 				return codexwake.ErrUnsupported // The task closed or released this session since the first attempt.
@@ -325,11 +295,11 @@ func (s *Service) goalWakeBeforeSend(ctx context.Context, device, method string,
 			return nil
 		}
 	}
-	t, ok := s.todos.activeTodo([2]string{machine, sid})
+	t, ok := s.book().ActiveTodo([2]string{machine, sid})
 	if !ok {
 		return nil
 	}
-	waiting, _ := taskGoalWait(t)
+	waiting, _ := todobook.GoalWaitGeneration(t)
 	goalPaused := row.Goal != nil && row.Goal.Status == proto.GoalPaused
 	ref := SessionRef{MachineID: machine, SessionID: sid}
 	knownPark, knownErr := s.goalSync.wake.Known(ctx, s.wakeStore(), wakeKey(ref))
@@ -372,17 +342,7 @@ func (s *Service) reconcileCodexGoalsForMachine(ctx context.Context, machine str
 		return
 	}
 	machine = s.canonical(machine)
-	s.todos.mu.RLock()
-	var tasks []Todo
-	for _, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			if s.canonical(a.MachineID) == machine && a.ReleasedAt == nil && a.DismissedAt == nil {
-				tasks = append(tasks, copyTodoLocked(t))
-				break
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
+	tasks := s.book().GoalTasks(machine, s.canonical)
 	for _, t := range tasks {
 		s.syncCodexGoalsForTask(ctx, t, true)
 	}
@@ -390,8 +350,8 @@ func (s *Service) reconcileCodexGoalsForMachine(ctx context.Context, machine str
 
 // goalWakeBeforeText decides whether a Codex resume must wake its goal before the first text is sent. The Known
 // ledger is always read: a read failure fails the send, and a parked wake is OR-ed with the wait/goal-pause signal.
-func (s *Service) goalWakeBeforeText(ctx context.Context, t Todo, machine, session string, paused bool) (bool, error) {
-	waiting, _ := taskGoalWait(t)
+func (s *Service) goalWakeBeforeText(ctx context.Context, t todobook.Todo, machine, session string, paused bool) (bool, error) {
+	waiting, _ := todobook.GoalWaitGeneration(t)
 	knownPark, err := s.goalSync.wake.Known(ctx, s.wakeStore(), codexwake.Key{
 		Machine: wireids.MachineID(machine), Session: wireids.SessionID(session),
 	})
@@ -403,7 +363,7 @@ func (s *Service) goalWakeBeforeText(ctx context.Context, t Todo, machine, sessi
 
 // ResetGoalsForNewTurn lifts terminal goal-sync suppression for every non-empty session on the task, including
 // agents already released, so the next wait sync probes the restored session instead of staying muted.
-func (s *Service) ResetGoalsForNewTurn(ctx context.Context, agents []TodoAgent) {
+func (s *Service) ResetGoalsForNewTurn(ctx context.Context, agents []todobook.TodoAgent) {
 	for _, agent := range agents {
 		if agent.SessionID != "" {
 			s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(agent.MachineID), agent.SessionID))

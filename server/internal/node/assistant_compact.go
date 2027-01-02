@@ -12,6 +12,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -41,7 +42,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	p.KeepLaunch(&n.policy)
+	p.KeepLaunch(n.commands.Policy())
 	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
@@ -61,7 +62,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	}
 	if saved, ok := n.state.Get(id); ok && proto.IsExternalLauncher(saved.Launcher()) {
 		var finish func()
-		ctx, finish = n.beginExternalStartup(ctx, id)
+		ctx, finish = n.processes.BeginExternalStart(ctx, id)
 		defer finish()
 	}
 	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
@@ -114,11 +115,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 				// runs (the same rule as the task-bearing and busy guards).
 				held, claimed := n.takeWarmOverflowHeal(id, p)
 				if claimed {
-					stopAndWait([]*nodeassistant.Process{held})
+					nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 					n.clearTasks(id)
-					n.mu.Lock()
-					delete(n.ctxSent, id) // a fresh process takes the whole snapshot
-					n.mu.Unlock()
+					n.processes.ForgetTurnContext(id) // a fresh process takes the whole snapshot
 					p = nil
 					warmOverflowHealed = true
 				} else {
@@ -169,9 +168,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if err != nil {
 				return err
 			}
-			n.cancelAssistantRecovery(id)
-			if held := n.takeAssistant(id); held != nil {
-				stopAndWait([]*nodeassistant.Process{held})
+			n.seat().CancelRecovery(id)
+			if held := n.seat().Take(id); held != nil {
+				nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 			}
 		}
 		var err error
@@ -206,9 +205,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if err != nil {
 				return err
 			}
-			n.cancelAssistantRecovery(id)
-			if held := n.takeAssistant(id); held != nil {
-				stopAndWait([]*nodeassistant.Process{held})
+			n.seat().CancelRecovery(id)
+			if held := n.seat().Take(id); held != nil {
+				nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 			}
 		} else {
 			if execution.PersistedModel && execution.Model != "" {
@@ -237,8 +236,8 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// If the very first turn overflowed there is no clean history to summarize: settle the compaction as done
 			// through the normal completion path and start no process that would only fail with "conversation too short"
 			// (#24951). The .overflow.bak backup stays on disk.
-			n.contextCompacted(id)
-			n.compactions().HealedOverflow(id, origin, &n.assistantState.settledCompactions)
+			n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
+			n.compactions().HealedOverflow(id, origin, n.processes.SettledCompactions())
 			return nil
 		}
 		if p, err = n.spawnAssistant(id, cwd, launcher, cli.goesOn(id), false, execution); err != nil {
@@ -308,7 +307,7 @@ func (c codexCLI) compactDir(id, _ string, st record.View, _, _ bool) (string, e
 func (codexCLI) goesOn(string) bool { return true } // its app-server finds the thread, or refuses
 
 func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
-	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.policy.HasLaunch(id))
+	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.commands.Policy().HasLaunch(id))
 	if forget {
 		n.writes().Forget(id, n.policyRecords())
 	}
@@ -316,7 +315,7 @@ func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answ
 }
 
 func (n *Node) compactions() nodeassistant.Compactions {
-	return nodeassistant.NewCompactions(n.state, n.cacheWarmPool(), n, switchConnection{n}, n.logger)
+	return nodeassistant.NewCompactions(n.state, n.processes.WarmPool(), n, switchConnection{n}, n.logger)
 }
 
 // Resolve local transcript paths through their respective scope and runtime owners.
@@ -326,7 +325,7 @@ func (n *Node) handoffReference(id string) (string, string) {
 	var path string
 	if conv := n.agyHandoffConversation(id); conv != "" {
 		native = conv
-		if localAgyCompactionRuntime(n.runtimes.ownerOf(id)) {
+		if localAgyCompactionRuntime(n.runtimes.OwnerOf(id)) {
 			if file := n.agyTranscriptFilePath(conv); n.scopedTranscriptAllows(file) {
 				path = file
 			}
@@ -336,12 +335,12 @@ func (n *Node) handoffReference(id string) (string, string) {
 			native = source.Thread()
 		} else if alias := n.runtimes.TranscriptOf(id); alias != "" {
 			native = alias
-		} else if runtimeSessionID(id) {
+		} else if runtimeowner.SessionID(id) {
 			if thread := n.RuntimeThread(id); thread != "" {
 				native, id = thread, thread
 			}
 		}
-		if nodeclient.ValidSessionID(native) || runtimeSessionID(id) {
+		if nodeclient.ValidSessionID(native) || runtimeowner.SessionID(id) {
 			path = n.TranscriptPath(id)
 		}
 	}
@@ -364,7 +363,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground, 
 	if host == nil {
 		return assistant.Handoff{}, sessionexec.Refusal("gone", "The runtime conversation history is unavailable.", nil)
 	}
-	items, err := nodeassistant.ReadHandoffItems(ctx, host.peer, id, summaryOnly)
+	items, err := nodeassistant.ReadHandoffItems(ctx, host.Peer(), id, summaryOnly)
 	if err != nil {
 		return assistant.Handoff{}, err
 	}

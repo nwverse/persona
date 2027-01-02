@@ -208,9 +208,9 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		RevokeOtherLink: func(ctx context.Context, machine, keepID string) {
 			h.devtok.devices.RevokeOtherLinkTokens(ctx, h.revocationDeps(), machine, keepID)
 		},
-		MachineAudit:     h.machineAudit,
-		NameAfterSystem:  h.nameAfterSystem,
-		MachinePending:   h.machinePending,
+		MachineAudit:     h.machineTrust().Audit,
+		NameAfterSystem:  h.naming().NameAfterSystem,
+		MachinePending:   h.trust.Pending,
 		NotifyJoining:    h.notifyComputerJoining,
 		NotifyPairing:    h.notifyPairing,
 		RecoverySelfList: func(r *http.Request) bool { return compat.RecoverySelfList(r.Context()) },

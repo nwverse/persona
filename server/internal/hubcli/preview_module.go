@@ -1,5 +1,3 @@
-//go:build !persona_without_screen_share && !persona_core_only
-
 package hubcli
 
 import (
@@ -9,8 +7,9 @@ import (
 )
 
 // previewScreenShareModule is the built-in module whose node media service serves preview_webrtc_v1. The hub
-// composition root names it so the hub core stays independent of optional modules; a build without the module
-// registers nothing.
+// composition root names it so the hub core stays independent of optional modules. Registration is unconditional,
+// like module.engines-extra, so a core-only hub relaying to a separate full-module manager and node still withdraws
+// preview_webrtc_v1 and pushes node.configure when the module switches off at run time.
 const previewScreenShareModule = "screen-share"
 
 func init() {

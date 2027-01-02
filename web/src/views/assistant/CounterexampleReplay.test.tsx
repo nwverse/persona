@@ -134,8 +134,7 @@ describe("spec/fixtures/counterexamples replayed through the Web plan card", () 
       expect(startPlan.mock.calls[0]![0]).toBe(plan);
       expect(startPlan.mock.calls[0]![1]).toBe(false);
       expect(startPlan.mock.calls[0]![2]).toBeUndefined();
-      expect(startPlan.mock.calls[0]![3]).toBe(false);
-      expect(startPlan.mock.calls[0]![4]).toEqual({
+      expect(startPlan.mock.calls[0]![3]).toEqual({
         permissions: initialPreview.permissions,
         startReadyOnly: false,
         confirmUnverified: [confirmStep.index],
@@ -237,7 +236,7 @@ describe("spec/fixtures/counterexamples replayed through the Web plan card", () 
       firstPrimary!.click();
     });
     await vi.waitFor(() => expect(startPlan).toHaveBeenCalledTimes(1));
-    expect(startPlan.mock.calls[0]![4]).toEqual({
+    expect(startPlan.mock.calls[0]![3]).toEqual({
       permissions: initialPreview.permissions,
       startReadyOnly: false,
       confirmUnverified: [1],
@@ -257,11 +256,11 @@ describe("spec/fixtures/counterexamples replayed through the Web plan card", () 
       secondPrimary!.click();
     });
     await vi.waitFor(() => expect(startPlan).toHaveBeenCalledTimes(2));
-    expect(startPlan.mock.calls[1]![4]).toEqual({
+    expect(startPlan.mock.calls[1]![3]).toEqual({
       permissions: refreshedPreview.permissions,
       startReadyOnly: true,
     });
-    expect(startPlan.mock.calls[1]![4]).not.toHaveProperty("confirmUnverified");
+    expect(startPlan.mock.calls[1]![3]).not.toHaveProperty("confirmUnverified");
     expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
   });
 });

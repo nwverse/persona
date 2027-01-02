@@ -100,6 +100,12 @@ impl Projection {
         }
     }
 
+    fn add_owned(&mut self, group: Group, text: String) {
+        if !text.trim().is_empty() {
+            self.fields.push((group, text));
+        }
+    }
+
     fn keep(&mut self, text: String) {
         if !text.trim().is_empty() {
             self.index = Some(text);
@@ -108,12 +114,17 @@ impl Projection {
 }
 
 fn lines(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .copied()
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut parts = parts.iter().copied().filter(|s| !s.trim().is_empty());
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(first.len() + parts.clone().map(|s| s.len() + 1).sum::<usize>());
+    out.push_str(first);
+    for part in parts {
+        out.push('\n');
+        out.push_str(part);
+    }
+    out
 }
 
 /// Search chat matches the ordered fields, including disclosures. Only the owner's words and
@@ -131,9 +142,9 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
     match item.kind.as_str() {
         "text" if item.role == "user" => {
             if let Some(injected) = &item.injected {
-                out.add(
+                out.add_owned(
                     Group::Event,
-                    &lines(&[&injected.line, injected.detail.as_deref().unwrap_or_default()]),
+                    lines(&[&injected.line, injected.detail.as_deref().unwrap_or_default()]),
                 );
             } else {
                 user::project(item, text, &mut out);
@@ -162,9 +173,9 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
         _ => return Ok(out),
     }
     if let Some(task) = &item.task {
-        out.add(
+        out.add_owned(
             Group::Event,
-            &lines(&[
+            lines(&[
                 &task.title,
                 task.detail.as_deref().unwrap_or_default(),
                 task.status.as_deref().unwrap_or_default(),

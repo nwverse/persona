@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -363,7 +364,7 @@ func TestInvestigationRepairDisposition(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var savedReviews []assistant.TaskReview
+		var savedReviews []todobook.TaskReview
 		for _, sup := range sups {
 			if sup.TodoID == "todo_inv" {
 				if err := json.Unmarshal(sup.Reviews, &savedReviews); err != nil {

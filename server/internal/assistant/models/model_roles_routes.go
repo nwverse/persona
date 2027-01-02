@@ -64,7 +64,7 @@ func (c *Component) modelRoleRoutes() {
 		return true
 	}
 	writeCatalog := func(w http.ResponseWriter, r *http.Request) {
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := WithRequestDeviceMemo(r.Context())
 		roles, err := c.modelRolesView(ctx)
 		if err != nil {
 			apierr.Write(w, modelProfileStatus(err), err)

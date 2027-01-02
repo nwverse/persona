@@ -23,10 +23,6 @@ type parkReplyBook struct {
 	asked   map[string]time.Time
 }
 
-func parkReplyBinding(e *ParkEvidence) bool {
-	return e != nil && e.Kind == "person_reply" && e.Contact != nil && schedule.LarkReplyBinding(e.Contact.URL, e.Reply)
-}
-
 func parkReplyID(id string) bool { return schedule.LarkReplyID(id) }
 
 // The existing minute source pass owns these reads; no user request/snapshot waits for them and no new
@@ -41,10 +37,7 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 		if s.ensureTodosLoaded(ctx) != nil {
 			return
 		}
-		tasks := s.todosWhere(ctx, "*", func(t *Todo) bool {
-			p := t.Supervision.Parking()
-			return t.DoneAt == nil && p != nil && p.WaitingOn == todobook.ParkSomeoneElse && !p.At.IsZero() && parkReplyBinding(p.Evidence)
-		})
+		tasks := s.book().ParkReplyTasks(ctx)
 		if b.asked == nil {
 			b.asked = map[string]time.Time{}
 		}
@@ -57,7 +50,7 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 				delete(b.asked, id)
 			}
 		}
-		slices.SortFunc(tasks, func(a, c Todo) int {
+		slices.SortFunc(tasks, func(a, c todobook.Todo) int {
 			return cmp.Or(b.asked[a.ID].Compare(b.asked[c.ID]), strings.Compare(a.ID, c.ID))
 		})
 		for _, t := range tasks[:min(4, len(tasks))] {
@@ -83,38 +76,23 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 	})
 }
 
-func parkReplyMatches(p *TaskReview, o connectorwire.LarkReplyObservation) bool {
-	if p == nil || p.WaitingOn != todobook.ParkSomeoneElse || p.Evidence == nil || p.Evidence.Kind != "person_reply" || p.Evidence.Contact == nil {
-		return false
-	}
-	c := p.Evidence.Contact
-	return schedule.LarkReplyMatches(p.At, c.URL, c.Status, c.SentAt, p.Evidence.Reply, p.Reply != nil, o, time.Now())
-}
-
-func (s *Service) applyParkReply(ctx context.Context, t Todo, o connectorwire.LarkReplyObservation) error {
+func (s *Service) applyParkReply(ctx context.Context, t todobook.Todo, o connectorwire.LarkReplyObservation) error {
 	held := t.Supervision.Parking()
-	if !parkReplyMatches(held, o) {
+	if !todobook.ParkReplyMatches(held, o) {
 		return nil
 	}
 	// Completion/deletion and the ledger transition must not pass each other between the recheck and commit.
 	// This is the same todo-write -> supervision-write order used by task updates.
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		p := v.Parking()
-		cur, ok := s.todoNow(t.ID)
-		if !ok || cur.DoneAt != nil || p == nil || !p.At.Equal(held.At) || !parkReplyMatches(p, o) {
-			return false
-		}
-		receipt := o
-		p.Reply = &receipt
-		v.State = todobook.ReviewPending
-		return true
-	})
+	out, changed, err := s.book().ObserveParkReply(ctx, t.ID, held.At, o, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		return err
 	}
 	if changed {
+		v := out.Ledger()
 		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true,
 			Detail: fmt.Sprintf("The named person replied in the bound Lark topic: %s (message %s). This is a source reply, not an owner decision or Agent delivery.",
 				held.Evidence.Contact.URL, o.Reply.ID)})
@@ -126,11 +104,7 @@ func (s *Service) listParkWakeOns(ctx context.Context, emit func(string, time.Ti
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
-		p := t.Supervision.Parking()
-		return t.DoneAt == nil && p != nil && p.WaitingOn == todobook.ParkSomeoneElse && !p.At.IsZero() &&
-			p.Evidence != nil && p.Evidence.WakeOn != nil && p.Evidence.WakeOn.Woke == nil
-	}) {
+	for _, t := range s.book().ParkWakeTasks(ctx) {
 		p := t.Supervision.Parking()
 		emit(t.ID, p.At, p.Evidence.WakeOn)
 	}
@@ -140,28 +114,19 @@ func (s *Service) applyParkWakeOn(ctx context.Context, todoID string, parkedAt t
 	if woke == nil || len(woke.IDs) == 0 {
 		return
 	}
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
 	var detail string
-	v, changed, err := s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
-		p := v.Parking()
-		cur, ok := s.todoNow(todoID)
-		if !ok || cur.DoneAt != nil || p == nil || p.WaitingOn != todobook.ParkSomeoneElse || !p.At.Equal(parkedAt) ||
-			p.Evidence == nil || !p.Evidence.WakeOn.SameWait(read) {
-			return false
-		}
-		w := p.Evidence.WakeOn.Clone()
-		w.RecordWoke(woke)
-		p.Evidence.WakeOn = w
-		v.State = todobook.ReviewPending
-		detail = schedule.ParkWakeDetail(w)
-		return true
-	})
+	out, changed, wakeDetail, err := s.book().WakeParkReply(ctx, todoID, parkedAt, read, woke, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		detail = wakeDetail
+		s.ledgerCommitEffects(ctx, todoID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.logf("task %s: save wake_on reply: %v", todoID, err)
 		return
 	}
 	if changed {
+		v := out.Ledger()
 		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
 	}
 }

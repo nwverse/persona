@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,8 +42,20 @@ func trustHub(t *testing.T, machines ...MachineConfig) (*Hub, *db.DB) {
 	if err := os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.loadMachineTrust(ctx)
+	h.machineTrust().Load(ctx)
 	return h, database
+}
+
+// pendingFixture models a fresh read for tests without a trust store.
+func pendingFixture(h *Hub, ids ...string) {
+	_, _ = h.trust.Load(context.Background(), func(context.Context) ([]db.PendingMachine, error) {
+		rows := make([]db.PendingMachine, len(ids))
+		for i, id := range ids {
+			rows[i] = db.PendingMachine{ID: id, CreatedAt: time.Now()}
+		}
+		return rows, nil
+	})
+	h.devicesConfigChanged()
 }
 
 func trustIDs(t *testing.T, h *Hub) []string {
@@ -99,7 +112,7 @@ func TestNoTrustRowChangesNothing(t *testing.T) {
 func TestPendingComputer(t *testing.T) {
 	h, database := trustHub(t, MachineConfig{ID: "trust-new", Name: "New", Kind: kindLink}, MachineConfig{ID: "trust-own", Name: "Own", Kind: kindLink})
 	ctx := context.Background()
-	if err := h.markMachinePending(ctx, "trust-new", "dev-1"); err != nil {
+	if err := h.machineTrust().Register(ctx, "trust-new", "dev-1"); err != nil {
 		t.Fatal(err)
 	}
 	requireThat(t, h.defaultAssistantMachine() == "trust-own", "assistant machine: not the pending first one")
@@ -148,11 +161,11 @@ func TestPendingComputer(t *testing.T) {
 	_ = os.WriteFile(hubJSON, []byte("{"), 0o600)
 	w := post("/api/v1/machines/trust-new/reject", device)
 	_ = os.WriteFile(hubJSON, good, 0o600)
-	requireThat(t, w.Code != 200 && h.machinePending("trust-new") && !h.machineLeaving("trust-new"), "reject without hub.json: %d", w.Code)
+	requireThat(t, w.Code != 200 && h.trust.Pending("trust-new") && !h.trust.Leaving("trust-new"), "reject without hub.json: %d", w.Code)
 	if w := post("/api/v1/machines/trust-new/confirm", device); w.Code != 200 {
 		t.Fatalf("confirm: %d %s", w.Code, w.Body.String())
 	}
-	if h.machineUntrusted("trust-new") || !slices.Contains(trustIDs(t, h), "trust-new") || !slices.Contains(h.machineIDs(), "trust-new") {
+	if h.trust.Untrusted("trust-new") || !slices.Contains(trustIDs(t, h), "trust-new") || !slices.Contains(h.machineIDs(), "trust-new") {
 		t.Fatal("confirmed but still left out")
 	}
 	if m, _ := listed(h, "trust-new"); m.Trust != "" || strings.Contains(m.Error, "确认") {
@@ -163,7 +176,7 @@ func TestPendingComputer(t *testing.T) {
 	}
 
 	// Pending again, with a Persona Link credential: rejected.
-	if err := h.markMachinePending(ctx, "trust-new", "dev-1"); err != nil {
+	if err := h.machineTrust().Register(ctx, "trust-new", "dev-1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.CreateDeviceToken(ctx, db.DeviceToken{ID: "trust-new-link", Name: "New", Kind: "link", Role: roleLink,
@@ -179,7 +192,7 @@ func TestPendingComputer(t *testing.T) {
 	if strings.Contains(string(b), "trust-new") || !strings.Contains(string(b), "trust-own") {
 		t.Fatalf("hub.json: %s", b)
 	}
-	requireThat(t, !h.machinePending("trust-new"), "still pending")
+	requireThat(t, !h.trust.Pending("trust-new"), "still pending")
 	// It has no row now (a confirmed one's state) but the manager has not let it go: it stays out of everything, so
 	// the next hello does not list it as one just confirmed (the assistant would give it the keys).
 	if slices.Contains(h.machineIDs(), "trust-new") || slices.Contains(trustIDs(t, h), "trust-new") ||
@@ -193,8 +206,8 @@ func TestPendingComputer(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("start on a rejected one: %d %s", rec.Code, rec.Body.String())
 	}
-	h.fleetLeft(func(id string) bool { return id == "trust-own" }) // the manager let it go
-	requireThat(t, !h.machineLeaving("trust-new") && !h.machineUntrusted("trust-new"), "still kept out after it left")
+	h.trust.FleetLeft(func(id string) bool { return id == "trust-own" }) // the manager let it go
+	requireThat(t, !h.trust.Leaving("trust-new") && !h.trust.Untrusted("trust-new"), "still kept out after it left")
 	audit, err := database.MachineAudits(ctx, "trust-new")
 	if err != nil {
 		t.Fatal(err)
@@ -213,20 +226,24 @@ func TestPendingComputerExpires(t *testing.T) {
 	h, database := trustHub(t, MachineConfig{ID: "trust-old", Name: "Old", Kind: kindLink}, MachineConfig{ID: "trust-young", Name: "Young", Kind: kindLink})
 	ctx := context.Background()
 	for _, id := range []string{"trust-old", "trust-young"} {
-		if err := h.markMachinePending(ctx, id, "dev-1"); err != nil {
+		if err := h.machineTrust().Register(ctx, id, "dev-1"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	h.setPendingLocal("trust-old", time.Now().Add(-pendingFor-time.Minute), true)
+	now := time.Now()
+	_, err := h.trust.Load(ctx, func(context.Context) ([]db.PendingMachine, error) {
+		return []db.PendingMachine{{ID: "trust-old", CreatedAt: now.Add(-25 * time.Hour)}, {ID: "trust-young", CreatedAt: now}}, nil
+	})
+	requireNoError(t, err)
 	for _, cause := range []string{db.DRQuarantineCausePromote, db.DRQuarantineCauseSelfFenced} { // no writes (#37697)
 		h.admin.dr.SetMemoryState(db.DRQuarantine{Active: true, Cause: cause}, "")
-		h.expirePending(ctx, time.Now())
+		h.machineTrust().Sweep(ctx, time.Now(), h.expiryPermit)
 		b, _ := os.ReadFile(filepath.Join(h.cfg.dir, "hub.json"))
-		requireThat(t, h.machinePending("trust-old") && strings.Contains(string(b), "trust-old"), "expired in DR quarantine (%s)", cause)
+		requireThat(t, h.trust.Pending("trust-old") && strings.Contains(string(b), "trust-old"), "expired in DR quarantine (%s)", cause)
 	}
 	h.admin.dr.SetMemoryState(db.DRQuarantine{}, "")
-	h.expirePending(ctx, time.Now())
-	requireThat(t, !h.machinePending("trust-old") && h.machinePending("trust-young"), "the old one stays or the young one went")
+	h.machineTrust().Sweep(ctx, time.Now(), h.expiryPermit)
+	requireThat(t, !h.trust.Pending("trust-old") && h.trust.Pending("trust-young"), "the old one stays or the young one went")
 	list, err := database.PendingMachines(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -263,16 +280,13 @@ func (f *failingTrust) PendingMachines(ctx context.Context) ([]db.PendingMachine
 func TestPendingComputersUnreadable(t *testing.T) {
 	h, database := trustHub(t, MachineConfig{ID: "trust-a", Name: "A", Kind: kindLink}, MachineConfig{ID: "trust-b", Name: "B", Kind: kindLink})
 	ctx := context.Background()
-	if err := h.markMachinePending(ctx, "trust-a", "dev-1"); err != nil {
+	if err := h.machineTrust().Register(ctx, "trust-a", "dev-1"); err != nil {
 		t.Fatal(err)
 	}
-	h.setPendingLocal("trust-a", time.Now().Add(-pendingFor-time.Minute), true)
 	f := &failingTrust{DB: database, fail: true}
 	h.store = f
-	h.trust.mu.Lock()
-	h.trust.pending = nil // a hub that just started
-	h.trust.mu.Unlock()
-	if h.loadMachineTrust(ctx) {
+	pendingFixture(h)
+	if h.machineTrust().Load(ctx) {
 		t.Fatal("a failed read reported as read")
 	}
 	if got := h.defaultAssistantMachine(); got != "" {
@@ -292,9 +306,11 @@ func TestPendingComputersUnreadable(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("start while unknown: %d", rec.Code)
 	}
-	h.expirePending(ctx, time.Now().Add(48*time.Hour)) // nothing to go on: nothing removed
+	_, execErr := extterminal.MachinesExec(ctx, "fixture", json.RawMessage(`{"machine_id":"trust-b","command":"id"}`), h.devicesOwner(), h.execMachines())
+	requireThat(t, rpcCodeOf(execErr) == "machine_pending", "extension call while unknown: %v", execErr)
+	h.machineTrust().Sweep(ctx, time.Now().Add(48*time.Hour), h.expiryPermit) // nothing to go on: nothing removed
 	f.fail = false
-	if !h.loadMachineTrust(ctx) {
+	if !h.machineTrust().Load(ctx) {
 		t.Fatal("read again")
 	}
 	if got := h.machineIDs(); !slices.Equal(got, []string{"trust-b"}) {
@@ -303,7 +319,7 @@ func TestPendingComputersUnreadable(t *testing.T) {
 	if c := h.devicesConfig(); c.PendingUnknown || !slices.Equal(c.Pending, []string{"trust-a"}) {
 		t.Fatalf("handover once read: pending %v, unknown %v", c.Pending, c.PendingUnknown)
 	}
-	if !h.machinePending("trust-a") {
+	if !h.trust.Pending("trust-a") {
 		t.Fatal("the pending one was lost")
 	}
 	_ = database.ForgetMachineTrust(ctx, "trust-a")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -26,40 +27,11 @@ import (
 
 // namesTranscript: a row of session id names Claude session t as its transcript.
 func namesTranscript(id, t string) bool {
-	return t != "" && validID(t) && runtimeIDRe.MatchString(id)
-}
-
-// setEarlier replaces the earlier sessions this runtime's rows name.
-func (h *runtimeConn) setEarlier(m map[string][]string) {
-	h.mu.Lock()
-	h.earlier = m
-	h.mu.Unlock()
-}
-
-// setBackgroundHeld replaces the background tasks this runtime still holds for its sessions with transcripts.
-func (h *runtimeConn) setBackgroundHeld(m map[string][]string) {
-	h.mu.Lock()
-	h.held = m
-	h.mu.Unlock()
+	return t != "" && validID(t) && runtimeowner.ValidID(id)
 }
 
 // backgroundHeldOf is the background tasks the runtime answering for session id still holds for it, as its last list
 // said (background_held); ok is false when that row said nothing, and for a session no runtime answers for now.
-func (b *runtimeRegistry) backgroundHeldOf(id string) (held []string, ok bool) {
-	if b == nil || id == "" {
-		return nil, false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	h := b.owner[id]
-	if h == nil {
-		return nil, false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	held, ok = h.held[id]
-	return held, ok
-}
 
 const backgroundHeldMost = runtimeextras.BackgroundHeldMost
 
@@ -75,20 +47,6 @@ func endUnheldBackground(s *proto.Session, held []string, at time.Time) {
 
 // earlierOf is the Claude sessions the conversation of session id ran in before its transcript, newest first, as the
 // runtime answering for it lists it, or as a runtime that left listed it last (runtimeaway.go); nil for any other.
-func (b *runtimeRegistry) earlierOf(id string) []string {
-	if b == nil || id == "" {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	h := b.owner[id]
-	if h == nil {
-		return runtimereg.AwayEarlier(b.away, id, time.Now(), runtimereg.UnlistedKeep)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.earlier[id]
-}
 
 // foundTranscripts keeps the transcripts this machine has. One not written yet (a session's first turn just started,
 // or a config directory the node does not know) leaves the session's content with the runtime until it is there; the
@@ -102,85 +60,15 @@ func (n *Node) foundTranscripts(m map[string]string) map[string]string {
 	return m
 }
 
-// setTranscripts replaces the transcripts this runtime's sessions are in and returns the sessions whose transcript
-// changed (a new one, another one, or none any more).
-func (h *runtimeConn) setTranscripts(m map[string]string) (changed []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for id, t := range m {
-		if h.transcripts[id] != t {
-			changed = append(changed, id)
-		}
-	}
-	for id := range h.transcripts {
-		if _, ok := m[id]; !ok {
-			changed = append(changed, id)
-		}
-	}
-	h.transcripts = m
-	return changed
-}
+// setTranscriptsLocked replaces the transcripts this runtime's sessions are in and returns the sessions whose
+// transcript changed (a new one, another one, or none any more). Callers hold h.mu.
 
 // transcriptOf is the Claude session holding the conversation of session id, as the runtime answering for it lists it,
 // or as a runtime that left listed it last (runtimeaway.go); "" for any other session. A subagent of such a session
 // ("<session>@<agent>") is not one: callers split it.
-func (b *runtimeRegistry) TranscriptOf(id string) string {
-	if b == nil || id == "" {
-		return ""
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	h := b.owner[id]
-	if h == nil {
-		return runtimereg.AwayTranscript(b.away, id, time.Now(), runtimereg.UnlistedKeep)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.transcripts[id]
-}
 
 // runsTranscript is h's session whose conversation is Claude session t, as h lists it: ok is false when none of its
 // rows names t. Of two that do, the one used last.
-func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
-	if t == "" {
-		return proto.Session{}, false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for id, named := range h.transcripts {
-		if named != t {
-			continue
-		}
-		if row, listed := h.rowLocked(id); listed && (!ok || row.UpdatedAt.After(s.UpdatedAt)) {
-			s, ok = row, true
-		}
-	}
-	return s, ok
-}
-
-func (n *Node) t3codeRowMatching(match func(h *runtimeConn, id string) bool) (string, bool) {
-	if n.runtimes == nil {
-		return "", false
-	}
-	var row string
-	count := 0
-	n.runtimes.mu.Lock()
-	for id, h := range n.runtimes.owner {
-		if h == nil || h.superseded {
-			continue
-		}
-		h.mu.Lock()
-		if h.pid == 0 && h.daemon == "" && h.hello.Runtime == t3code.RuntimeID && match(h, id) {
-			row, count = id, count+1
-		}
-		h.mu.Unlock()
-	}
-	n.runtimes.mu.Unlock()
-	if count == 1 {
-		return row, true
-	}
-	return "", count > 1
-}
 
 // t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
 // Claude session as its transcript, when the running T3 server started c directly or through its launcher.
@@ -189,7 +77,7 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 	if c.SessionID == "" {
 		return ""
 	}
-	row, _ := n.t3codeRowMatching(func(h *runtimeConn, id string) bool { return h.transcripts[id] == c.SessionID })
+	row, _ := n.runtimes.T3CodeRowOf(c.SessionID, "")
 	if row == "" {
 		return ""
 	}
@@ -220,7 +108,7 @@ var transcriptCalls = map[string]bool{"session.items": true, "session.item": tru
 
 // runtimeTranscriptCall serves the watch and the session info of a session of h whose conversation is a transcript
 // here (runtimeTranscript); handled is false for the calls the runtime answers as for any of its sessions.
-func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method string, p runtimeCallParams,
+func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeowner.Conn, method string, p runtimeCallParams,
 	call func(m string, params any) (json.RawMessage, error)) (res any, err error, handled bool) {
 	parent, _, sub := strings.Cut(p.SessionID, subagentSep)
 	switch {
@@ -231,12 +119,12 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 			return nil, err, true
 		}
 		if !sub {
-			attempt, ok := n.hubWatches().Watch(h.serial, p.SessionID, 0, "", connCtx)
+			attempt, ok := n.hubWatches().Watch(h.Serial(), p.SessionID, 0, "", connCtx)
 			if !ok {
 				return nil, sessionexec.ErrStaleGeneration, true
 			}
 			if _, err := call("session.watch", map[string]any{"session_id": p.SessionID, "since_seq": 0, "transcript": true}); err != nil {
-				n.logf("runtime %s: watch %s: %v", h.id(), p.SessionID, err)
+				n.logf("runtime %s: watch %s: %v", h.ID(), p.SessionID, err)
 				attempt.Failed()
 			}
 		}
@@ -258,7 +146,7 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 			return info, err, true
 		}
 		// What the runtime runs the session with now: a change from the phone shows before the next prompt.
-		if s, ok := h.row(parent); ok {
+		if s, ok := h.Row(parent); ok {
 			for k, v := range map[string]string{"model": s.Model, "permission_mode": s.PermissionMode, "effort": s.Effort} {
 				if v != "" {
 					info[k] = v
@@ -277,7 +165,7 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 //
 // attempt is the request h is due for the same list anyway (takeSessionList). It says where the content is now, so h is
 // asked once; without one h is asked here, unless the watch's hub connection is gone.
-func (n *Node) transcriptMoved(h *runtimeConn, id string, attempt runtimereg.Attempt) {
+func (n *Node) transcriptMoved(h *runtimeowner.Conn, id string, attempt runtimereg.Attempt) {
 	n.forgetFile(id)
 	book := n.hubWatches()
 	parent, watched := book.Watched(id)
@@ -287,11 +175,11 @@ func (n *Node) transcriptMoved(h *runtimeConn, id string, attempt runtimereg.Att
 	n.unwatch(id)
 	if parent != nil && n.runtimeTranscript(id) != "" {
 		if err := n.watchFor(parent, id, 0); err != nil {
-			n.logf("runtime %s: watch %s's transcript: %v", h.id(), id, err)
+			n.logf("runtime %s: watch %s's transcript: %v", h.ID(), id, err)
 		}
 	}
 	if attempt == (runtimereg.Attempt{}) {
-		attempt, _ = book.Moved(h.serial, id)
+		attempt, _ = book.Moved(h.Serial(), id)
 	}
 	go n.runtimeWatch(h, id, attempt)
 }
@@ -349,7 +237,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	runtimeextras.TranscriptQueue(s, m.queue, m.queueInternal)
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
-	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)
+	if held, ok := n.runtimes.BackgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)
 		endUnheldBackground(s, held, s.UpdatedAt)
 	}
 	// Paseo's native inventory can name the same Claude task as the transcript. Keep the transcript's richer

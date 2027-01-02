@@ -101,7 +101,7 @@ func (s *Service) directorySessionSupervised(machine, sid string) bool {
 	if loaded {
 		s.logicalHistory().InOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
 	}
-	supervised, _ := s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
+	supervised, _ := s.book().SupervisionStatus([2]string{s.canonical(machine), sid})
 	return supervised
 }
 

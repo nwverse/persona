@@ -621,7 +621,7 @@ func (h *Hub) peerCLIRoutes(open *http.ServeMux) {
 // indexPeerMachines records this hub's current machines for the federation peer-count projection.
 func (h *Hub) indexPeerMachines(idx *peercount.Index) {
 	for _, m := range h.reg().MachinesNow() {
-		if !h.machineLeaving(m.cfg.ID) {
+		if !h.trust.Leaving(m.cfg.ID) {
 			m.mu.Lock()
 			idx.Record(m.derived, m.paths)
 			m.mu.Unlock()

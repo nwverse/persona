@@ -8,9 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/directionwake"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -199,29 +196,24 @@ func (o *directionOverview) Deliveries(ctx context.Context,
 	return nil
 }
 
-func (o *directionOverview) Result(ctx context.Context, sc *schedule.Component, loc *time.Location, private func(string) bool) (string, error) {
-	tasks, runs, _, err := sc.PeekSchedule(ctx)
-	if err != nil {
-		return "", err
+// DirectionRoutineRow is one routine summary appended to a direction overview.
+type DirectionRoutineRow = directionRoutine
+
+// AddRoutine appends a routine summary up to the overview cap, setting MoreRoutines once full.
+func (o *directionOverview) AddRoutine(name, state, rule string, nextRun time.Time) bool {
+	if len(o.Routines) == maxDirectionRoutines {
+		o.MoreRoutines = true
+		return false
 	}
-	origins, now := schedule.OriginSessions(runs), time.Now()
-	for _, t := range tasks {
-		if !directionwake.FollowupFromLeader(t.SessionID, origins[t.ID], o.ID) || t.Done() || private(t.Space) || private(identity.SpaceAt(t.Cwd)) {
-			continue
+	o.Routines = append(o.Routines, directionRoutine{Name: name, State: state, Schedule: rule, NextRun: nextRun})
+	return true
+}
+
+func (o *directionOverview) Result(ctx context.Context, listRoutines func(context.Context, string, func(name, state, rule string, nextRun time.Time) bool) error) (string, error) {
+	if listRoutines != nil {
+		if err := listRoutines(ctx, o.ID, o.AddRoutine); err != nil {
+			return "", err
 		}
-		if t.Enabled && !t.NextRunActive(now, loc, false) {
-			continue
-		}
-		if len(o.Routines) == maxDirectionRoutines {
-			o.MoreRoutines = true
-			break
-		}
-		row := directionRoutine{Name: textfmt.Clip(cmp.Or(t.Title, t.ID), 160), State: "paused", Schedule: schedule.RuleText(t, loc)}
-		if t.Enabled {
-			row.State = "active"
-			row.NextRun = schedulebackoff.ClampNext(true, t.Next(now, loc), t.FailureBackoffUntil, now)
-		}
-		o.Routines = append(o.Routines, row)
 	}
 	raw, err := json.Marshal(o)
 	return string(raw), err

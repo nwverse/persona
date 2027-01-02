@@ -8,6 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -15,13 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"net/http/httptest"
 	"pgregory.net/rapid"
-	"strconv"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
@@ -34,11 +35,9 @@ func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
 			s.tpush.SetAfter(clock.After)
 			s.viewBook.SetClockForTest(nil, clock.After)
 			pendingAt := now.Add(-15 * time.Hour)
-			s.todos.mu.Lock()
-			s.todos.todos["todo_pending"] = &Todo{ID: "todo_pending", Title: "Ready for review",
+			putTodoAt(s, "todo_pending", todobook.Todo{ID: "todo_pending", Title: "Ready for review",
 				CreatedAt: pendingAt.Add(-time.Hour), UpdatedAt: pendingAt, Origin: "conv_main",
-				Supervision: &Supervision{State: todobook.ReviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt}}
-			s.todos.mu.Unlock()
+				Supervision: &todobook.Supervision{State: todobook.ReviewPending, PendingSince: &pendingAt, UpdatedAt: pendingAt}})
 			setSettings(t, s, func(v *Settings) { v.TodosV2PendingReviewSLAHours = new(hours) })
 			s.viewBook.SetClockForTest(func() time.Time { return now }, clock.After)
 			before := serve(s, "GET", "/api/v1/todos", "")
@@ -97,9 +96,7 @@ func readTodosRevision(s *Service, tag string) *httptest.ResponseRecorder {
 // list does, including marks that deliberately leave updated_at alone.
 func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 	s := manyTodos(40)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_bench000003"].DoneAt = nil // Someday accepts only an open to-do.
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo_bench000003", func(t *todobook.Todo) { t.DoneAt = nil }) // Someday accepts only an open to-do.
 	full := httptest.NewRecorder()
 	s.ServeHTTP(full, httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil))
 	tag := full.Header().Get("X-Persona-Todos-Revision")
@@ -314,9 +311,7 @@ func TestTodosRevisionUnchangedDoesNotReadTheStore(t *testing.T) {
 	if tag == "" {
 		t.Fatal("full list has no revision")
 	}
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 
 	w := readTodosRevision(s, tag)
 	if w.Code != http.StatusNotModified {
@@ -469,7 +464,7 @@ func checkLinkRevision(t *testing.T, s *Service, rows interface {
 }, id string, want int64) {
 	t.Helper()
 	row, err := rows.GetTodo(t.Context(), id)
-	current, ok := s.todoNow(id)
+	current, ok := s.book().Now(id)
 	if err != nil || row == nil || !ok || row.StateRevision != want || current.StateRevision != want {
 		t.Fatalf("%s: stored=%+v err=%v found=%t memory=%d, want revision %d", id, row, err, ok, current.StateRevision, want)
 	}
@@ -493,11 +488,9 @@ func checkLinkEdit(t rapid.TB, ctx context.Context, s *Service, id string, rev i
 func TestWriteDelayedDoneCreationSyncsStateRevision(t *testing.T) {
 	s, rows := linkFixture(t, true)
 	session := proto.Session{SessionID: "s1", MachineID: "box", Title: "Worker", Cwd: "/code", Agent: "claude"}
-	s.todos.writing.Lock()
-	linked, err := s.writeDelayedDoneCreation(t.Context(), "todoB", "box", session, "", time.Now().UTC().Add(time.Second), nil)
-	s.todos.writing.Unlock()
-	if err != nil || !linked {
-		t.Fatalf("delayed link = %t, %v", linked, err)
+	bookDeleteActiveSession(s, "box", "s1") // the store alone still has it working for another task
+	if handled, linked := s.linkDelayedDoneCreation("box", session, "todoB", "", nil); !handled || !linked {
+		t.Fatalf("delayed link = %t, %t", handled, linked)
 	}
 	checkLinkRevision(t, s, rows, "todoA", 2)
 	checkLinkEdit(t, t.Context(), s, "todoA", 2)
@@ -548,7 +541,7 @@ func TestTodoLinkRevisionConcurrentReaders(t *testing.T) {
 	ctx := t.Context()
 	read := func(id string) int64 { return todoNow(s, id).StateRevision }
 	snapshot := func() {
-		s.todosOf(ctx, "")
+		s.book().ConversationHistory(ctx, "")
 		s.snapshot(ctx)
 	}
 	link := func(id string) error { return s.linkTodoAgent(ctx, id, "box", "s1", "Worker", "/code", "claude") }
@@ -584,16 +577,16 @@ func TestTodoStorelessLinkRevisionRapidProperty(t *testing.T) {
 			}
 			state := rapid.SampledFrom(states).Draw(rt, "sup_"+id)
 			someday := rapid.Bool().Draw(rt, "someday_"+id)
-			s.todos.mu.Lock()
-			task := s.todos.todos[id]
-			if state != "" {
-				task.Supervision = &Supervision{State: state, Supervisor: "conv1"}
-			}
-			if someday {
-				task.SomedayUntil = ptr(time.Now().UTC().Add(24 * time.Hour))
-			}
+			bookEditFull(s, id, func(task *todobook.Todo) {
+				if state != "" {
+					task.Supervision = &todobook.Supervision{State: state, Supervisor: "conv1"}
+				}
+				if someday {
+					task.SomedayUntil = ptr(time.Now().UTC().Add(24 * time.Hour))
+				}
+			})
+			task, _ := s.book().Resident(id)
 			model.Add(id, task.StateRevision, someday, state == "" || state == todobook.ReviewRework)
-			s.todos.mu.Unlock()
 		}
 		for step := range rapid.IntRange(5, 25).Draw(rt, "steps") {
 			op := rapid.IntRange(0, 2).Draw(rt, "op")
@@ -605,7 +598,7 @@ func TestTodoStorelessLinkRevisionRapidProperty(t *testing.T) {
 				if rapid.IntRange(0, 4).Draw(rt, "errRoll") == 0 {
 					failure = "launch failed"
 				}
-				mode := todoAgentLinkMode{handedOver: func(Todo) bool { return handover }}
+				mode := todoAgentLinkMode{handedOver: func(todobook.Todo) bool { return handover }}
 				if err := s.linkTodoAgentMembership(t.Context(), target, "box", sid, "Worker", "/code", "claude", failure, "manual", "", mode); err != nil {
 					rt.Fatalf("step %d: %v", step, err)
 				}
@@ -615,7 +608,7 @@ func TestTodoStorelessLinkRevisionRapidProperty(t *testing.T) {
 				model[target].Revision++
 			}
 			for _, id := range ids {
-				task, ok := s.todoNow(id)
+				task, ok := s.book().Now(id)
 				if !ok || task.StateRevision != model[id].Revision {
 					rt.Fatalf("step %d %s found=%t revision=%d want %d", step, id, ok, task.StateRevision, model[id].Revision)
 				}

@@ -30,7 +30,7 @@ func newParkOwnerStore() *parkOwnerStore {
 	return &parkOwnerStore{fleetMem: newFleetMem(), rows: map[string]db.TodoSupervisionRow{}}
 }
 
-func newParkOwnerService(t *testing.T) (*Service, *fakeHub, Todo, *parkOwnerStore) {
+func newParkOwnerService(t *testing.T) (*Service, *fakeHub, todobook.Todo, *parkOwnerStore) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
 	store := newParkOwnerStore()
@@ -87,7 +87,7 @@ func parkExternalInteractionArgs(kind, interactionID string) map[string]any {
 
 func releaseParkWorker(t *testing.T, s *Service, id string) {
 	t.Helper()
-	if err := s.releaseStoppedAgents(context.Background(), id, []TodoAgent{{MachineID: "box", SessionID: "s1"}}); err != nil {
+	if err := s.releaseStoppedAgents(context.Background(), id, []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -185,7 +185,7 @@ func TestParkEvidenceRecordsTheVerifiedInteractionWithoutSendingAnotherPrompt(t 
 func TestParkLinksSupervisorOwnerCardWithoutExternalEvidence(t *testing.T) {
 	s, _, todo, _ := newParkOwnerService(t)
 	ix := parkOwnerPrompt()
-	ix.MachineID, ix.SessionID = "server", supervisorOf(todo)
+	ix.MachineID, ix.SessionID = "server", todobook.SupervisorOf(todo)
 	pendCard(s, cardbooktest.Card{Ix: ix}) // not told: still on its way to the owner
 	args := map[string]any{"verdict": "parked", "waiting_on": "external_event", "reason": "Waiting for your approval",
 		"evidence": map[string]any{"kind": "external_event", "interaction_id": ix.ID, "next_actor": "owner"}}

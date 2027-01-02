@@ -169,11 +169,9 @@ func TestOrcaResumesAnOfflineSession(t *testing.T) {
 	}
 
 	if n.runtimes == nil {
-		n.runtimes = newRuntimeRegistry()
+		n.runtimes = newRuntimeDir()
 	}
-	n.runtimes.mu.Lock()
-	n.runtimes.known[id] = knownSession{runtime: "orca", label: "Orca", at: time.Now()}
-	n.runtimes.mu.Unlock()
+	rememberRuntimeSession(t, n.runtimes, "orca", "Orca", id)
 	_, err = request(t, n, "session.start", map[string]any{"session_id": id, "resume_session_id": id, "cwd": projDir})
 	if !isRefusal(err, "runtime_session") {
 		t.Errorf("resume of a native chat's session: %v", err)
@@ -568,7 +566,7 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 	n, _, o, c, root := keptOrcaStart(t, true)
 	var bound atomic.Bool
 	o.Handle("worktree.ps", func(map[string]any) any {
-		n.bindPaneSeen(c.Pane.String(), sidA, time.Now)
+		n.BindPaneSeen(c.Pane.String(), sidA, time.Now)
 		bound.Store(true)
 		return map[string]any{"worktrees": []any{orcarttest.Worktree("wt-proj", root, "refs/heads/main")}, "totalCount": 1, "truncated": false}
 	})

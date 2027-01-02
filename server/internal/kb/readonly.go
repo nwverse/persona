@@ -17,9 +17,20 @@ var ErrReadOnly = kbwire.ErrReadOnly
 // OpenReadOnly reads an archive in place. A missing archive is empty; existing
 // files must be readable. Opening never creates directories or repairs files.
 func OpenReadOnly(dir string) (*Store, error) {
+	return OpenReadOnlyWithOptions(dir)
+}
+
+// OpenReadOnlyWithOptions opens a read-only Store with opts (such as WithBlobCodec)
+// applied before archive metadata validation runs.
+func OpenReadOnlyWithOptions(dir string, opts ...StoreOption) (*Store, error) {
+	s := &Store{Dir: dir, readOnly: true}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	info, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		s := &Store{Dir: dir, readOnly: true}
 		s.missingAtOpen.Store(true)
 		s.configureCacheLimits()
 		return s, nil
@@ -56,19 +67,18 @@ func OpenReadOnly(dir string) (*Store, error) {
 		if entry.Name() == ingestJournal {
 			return errors.New("knowledge archive requires writable ingestion recovery")
 		}
-		return validateArchiveMetadata(dir, path)
+		return s.validateArchiveMetadata(dir, path)
 	})
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Dir: dir, readOnly: true}
 	s.configureCacheLimits()
 	return s, nil
 }
 
 func (s *Store) ReadOnly() bool { return s.readOnly }
 
-func validateArchiveMetadata(dir, path string) error {
+func (s *Store) validateArchiveMetadata(dir, path string) error {
 	rel, err := filepath.Rel(dir, path)
 	if err != nil {
 		return err
@@ -97,7 +107,7 @@ func validateArchiveMetadata(dir, path string) error {
 	if entity == nil {
 		return nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := s.readFileOpened(path)
 	if err != nil {
 		return err
 	}

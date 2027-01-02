@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -94,9 +95,7 @@ func TestSnapshotParentTodoRollsUpRunningAndWaitingSubtask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[child.ID].PartOf = parent.ID
-	s.todos.mu.Unlock()
+	bookEditRow(s, child.ID, func(t *todobook.Todo) { t.PartOf = parent.ID })
 	mustDo(t, s.linkTodoAgent(t.Context(), child.ID, "box", "worker-1", "subtask agent", "/code/app", "claude"))
 	f.setSessions("box", proto.Session{
 		SessionID: "worker-1",
@@ -324,9 +323,7 @@ func TestPlanOverlapConfirmedActiveWorkingAndCrossRepoSuspected(t *testing.T) {
 		}
 		mustDo(t, s.linkTodoAgent(ctx, doneTodo.ID, "box", "sess-done", "Audit parser errors", "/code/app", "claude"))
 		doneAt := time.Now().Add(-2 * time.Minute)
-		s.todos.mu.Lock()
-		s.todos.todos[doneTodo.ID].DoneAt = &doneAt
-		s.todos.mu.Unlock()
+		bookEditRow(s, doneTodo.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 		f.setSessions("box", proto.Session{
 			SessionID: "sess-done",
 			MachineID: "box",
@@ -351,21 +348,18 @@ func TestPlanOverlapConfirmedActiveWorkingAndCrossRepoSuspected(t *testing.T) {
 		}
 		mustDo(t, s.linkTodoAgent(ctx, cancelledTodo.ID, "box", "sess-cancel", "Cancelled task", "/code/app", "claude"))
 		cancelledAt := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[cancelledTodo.ID].DoneAt = &cancelledAt
-		s.todos.todos[cancelledTodo.ID].CancelledAt = &cancelledAt
-		s.todos.todos[cancelledTodo.ID].DoneBy = db.DoneByCancelled
-		s.todos.mu.Unlock()
+		bookEditRow(s, cancelledTodo.ID, func(t *todobook.Todo) {
+			t.DoneAt = &cancelledAt
+			t.CancelledAt = &cancelledAt
+			t.DoneBy = db.DoneByCancelled
+		})
 
 		failedTodo, err := s.createTodo(ctx, "Failed start task", "", "conv1", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		failedAt := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[failedTodo.ID].DoneAt = &failedAt
-		s.todos.todos[failedTodo.ID].StartError = "dial failed"
-		s.todos.mu.Unlock()
+		bookEditRow(s, failedTodo.ID, func(t *todobook.Todo) { t.DoneAt = &failedAt; t.StartError = "dial failed" })
 
 		cleanPlan := &TaskPlan{
 			ID:           "plan_clean_ignored",
@@ -392,10 +386,7 @@ func TestPlanOverlapConfirmedActiveWorkingAndCrossRepoSuspected(t *testing.T) {
 			t.Fatal(err)
 		}
 		closedAt := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[closedReuse.ID].DoneAt = &closedAt
-		s.todos.todos[closedReuse.ID].DoneBy = db.DoneByReview
-		s.todos.mu.Unlock()
+		bookEditRow(s, closedReuse.ID, func(t *todobook.Todo) { t.DoneAt = &closedAt; t.DoneBy = db.DoneByReview })
 
 		p := &TaskPlan{
 			ID:           "plan_reuse",
@@ -591,9 +582,7 @@ func TestHTTPPlanStartAutoCoveredRaceReturns200(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.writing.Lock()
-	_ = s.writeTodoAgentLink(ctx, covering.ID, "box", "sess-race", "Fix race condition", "/home/me/.persona/scratch/"+covering.ID, "claude", "", "test", "", false)
-	s.todos.writing.Unlock()
+	_ = s.writeTodoAgentMembership(ctx, covering.ID, "box", "sess-race", "Fix race condition", "/home/me/.persona/scratch/"+covering.ID, "claude", "", "test", "", todoAgentLinkMode{})
 	f.setSessions("box", proto.Session{SessionID: "sess-race", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/task-plans/"+p.ID+"/start", strings.NewReader(`{}`))
@@ -631,9 +620,7 @@ func TestPlanStartRewritesIntraPlanAfterAndPartOfForSkippedTasks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[covAfter.ID].PartOf = covPart.ID
-		s.todos.mu.Unlock()
+		bookEditRow(s, covAfter.ID, func(t *todobook.Todo) { t.PartOf = covPart.ID })
 		f.setSessions("box",
 			proto.Session{SessionID: "sess-cov-after", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking},
 			proto.Session{SessionID: "sess-cov-part", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking},
@@ -666,10 +653,7 @@ func TestPlanStartRewritesIntraPlanAfterAndPartOfForSkippedTasks(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Plan == nil {
 			t.Fatal(err)
 		}
-		created, ok := s.todoNow(out.Plan.Tasks[2].TodoID)
-		if !ok {
-			t.Fatalf("missing created todo %q (err=%q)", out.Plan.Tasks[2].TodoID, out.Plan.Tasks[2].Error)
-		}
+		created := mustNow(t, s, out.Plan.Tasks[2].TodoID)
 		if !slices.Equal(created.After, []string{covAfter.ID}) || created.PartOf != covPart.ID {
 			t.Fatalf("created After=%v PartOf=%q, want After=[%s] PartOf=%s", created.After, created.PartOf, covAfter.ID, covPart.ID)
 		}
@@ -701,10 +685,7 @@ func TestPlanStartRewritesIntraPlanAfterAndPartOfForSkippedTasks(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Plan == nil {
 			t.Fatal(err)
 		}
-		created, ok := s.todoNow(out.Plan.Tasks[1].TodoID)
-		if !ok {
-			t.Fatalf("missing created todo %q", out.Plan.Tasks[1].TodoID)
-		}
+		created := mustNow(t, s, out.Plan.Tasks[1].TodoID)
 		if len(created.After) != 0 || created.PartOf != "" {
 			t.Fatalf("dropped dependency leaked: After=%v PartOf=%q", created.After, created.PartOf)
 		}
@@ -714,7 +695,7 @@ func TestPlanStartRewritesIntraPlanAfterAndPartOfForSkippedTasks(t *testing.T) {
 func TestStaleContinuationAllowOverlapRequiresOwner(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	done := time.Now().UTC().Add(-time.Minute)
-	putTodo(e.s, Todo{ID: "todo_stale_owner", Title: "Closed continuation target", Origin: "m1", DoneAt: &done})
+	putTodo(e.s, todobook.Todo{ID: "todo_stale_owner", Title: "Closed continuation target", Origin: "m1", DoneAt: &done})
 	p := &TaskPlan{ID: "plan_stale_owner", Conversation: "m1", State: planOpen,
 		CreatedAt: done.Add(-time.Hour), UpdatedAt: time.Now().UTC(),
 		Tasks: []PlanTask{{Title: "Continue", Continues: "todo_stale_owner", ReuseTodo: "todo_stale_owner"}}}

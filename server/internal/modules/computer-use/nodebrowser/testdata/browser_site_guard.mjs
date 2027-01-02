@@ -58,6 +58,10 @@ class FakePage {
     if (method === "Page.getFrameTree") {
       return { frameTree: { frame: { id: "main" } } };
     }
+    if (method === "Page.getNavigationHistory") {
+      if (!this.visited) throw new Error("no history");
+      return { currentIndex: this.visited - 1, entries: Array.from({ length: this.visited }, (_, id) => ({ id, url: this.current })) };
+    }
     if (method === "Page.navigate") {
       const wire = nativeJSONStringify(params);
       this.current = nativeJSONParse(wire).url;
@@ -133,6 +137,11 @@ const task = {
 globalThis.taskSpace = async (name) => {
   openedSpaces[openedSpaces.length] = nativeString(name ?? "");
   if (scenario === "current-disallowed") first.current = "https://evil.example/";
+  // A task space's first tab: where it is, and how many pages it has been to.
+  if (process.env.PERSONA_BROWSER_SITE_START) {
+    first.current = process.env.PERSONA_BROWSER_SITE_START;
+    first.visited = Number(process.env.PERSONA_BROWSER_SITE_VISITED);
+  }
   return task;
 };
 globalThis.claimTaskSpace = globalThis.taskSpace;

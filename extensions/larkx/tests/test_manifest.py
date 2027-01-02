@@ -15,7 +15,7 @@ class ManifestTest(unittest.TestCase):
         cls.manifest = json.loads(path.read_text(encoding="utf-8"))
 
     def test_release_version(self):
-        self.assertEqual(self.manifest["version"], "0.35.0")
+        self.assertEqual(self.manifest["version"], "0.35.1")
 
     def test_persona_floor_supports_configuration_sections(self):
         requirement = self.manifest["engines"].get("persona", "")
@@ -71,6 +71,8 @@ class ManifestTest(unittest.TestCase):
             "agent_prefix": "channel",
             "agent_command_threads": "channel",
             "inbox_triage_chats": "inbox",
+            "inbox_triage_feed_groups": "inbox",
+            "inbox_triage_feed_groups_refresh_seconds": "inbox",
             "inbox_exclude_chats": "inbox",
             "inbox_exclude_direct_chats": "inbox",
             "auto_react_enabled": "inbox",

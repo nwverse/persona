@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
@@ -23,7 +24,7 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 	wake := make(chan struct{}, 1)
 	lastErr := make(map[string]string)
 	check := func(path string, hook bool) {
-		before := o.binding(path)
+		before := o.Binding(path)
 		reason, err := o.checkReason(ctx, path, hook, 0)
 		switch {
 		case err != nil && ctx.Err() == nil:
@@ -33,7 +34,7 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 			}
 		case err == nil:
 			delete(lastErr, path)
-			if o.binding(path) != before {
+			if o.Binding(path) != before {
 				if reason != "" {
 					logf("socket %s %s, re-creating", path, reason)
 				}
@@ -48,7 +49,7 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 	check(config.RuntimePath, false)
 	rh.start(ctx, wake)
 	hooks := &hookDispatch{offline: offline, started: make(chan struct{}), refresh: func(ctx context.Context, n *Node) {
-		refreshReadonlySocket(ctx, n, o, config.HookPath)
+		readonlyreport.RefreshSocket(ctx, o, config.HookPath, n.hookSource(), n.codexPool, n.logger)
 	}}
 	var workers sync.WaitGroup
 	workers.Go(func() {

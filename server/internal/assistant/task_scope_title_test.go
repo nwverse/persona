@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,7 +29,7 @@ func countTodosBroadcasts(f *fakeHub) int {
 	return n
 }
 
-func supervisionTurnItem(todo Todo, at time.Time) proto.Item {
+func supervisionTurnItem(todo todobook.Todo, at time.Time) proto.Item {
 	return proto.Item{
 		ID: "m2", Seq: 2, TS: at, Role: "user", Kind: proto.KindText,
 		Text: prompts.RenderSupervise(prompts.Supervise{
@@ -336,21 +337,21 @@ func TestTaskScopeTitleValidationAndGuardsRefuse(t *testing.T) {
 		}); isErr {
 			t.Fatalf("wording-only scope refusal removed; got %s", got)
 		}
-		if cur, _ := s.todoNow(todo.ID); cur.Title != "Send release announcement to customers" {
+		if cur, _ := s.book().Now(todo.ID); cur.Title != "Send release announcement to customers" {
 			t.Fatalf("title not applied: %q", cur.Title)
 		}
 
 		f.setItems(supervision)
 
 		// User's own to-do (Origin == "") cannot be renamed via task_scope.
-		own := Todo{ID: "todo_own_1", Title: "Personal errand", CreatedAt: asked, UpdatedAt: asked}
+		own := todobook.Todo{ID: "todo_own_1", Title: "Personal errand", CreatedAt: asked, UpdatedAt: asked}
 		putTodo(s, own)
 		if got, isErr := tool(t, s, "task_scope", map[string]any{
 			"todo_id": own.ID, "title": "Renamed errand", "change": "Rename personal todo", "why": "Should be refused",
 		}); !isErr || !strings.Contains(got, "user's own to-do") {
 			t.Fatalf("expected user-owned refusal, got isErr=%v msg=%q", isErr, got)
 		}
-		if cur, _ := s.todoNow(own.ID); cur.Title != "Personal errand" {
+		if cur, _ := s.book().Now(own.ID); cur.Title != "Personal errand" {
 			t.Fatalf("personal todo title mutated: %q", cur.Title)
 		}
 
@@ -361,15 +362,13 @@ func TestTaskScopeTitleValidationAndGuardsRefuse(t *testing.T) {
 		}); isErr {
 			t.Fatalf("200-rune title unexpectedly refused: %s", got)
 		}
-		if cur, _ := s.todoNow(todo.ID); cur.Title != exactMax {
+		if cur, _ := s.book().Now(todo.ID); cur.Title != exactMax {
 			t.Fatalf("boundary title not applied")
 		}
 
 		// Completed task cannot be renamed via task_scope.
 		doneAt := time.Now().UTC()
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].DoneAt = &doneAt
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 		if got, isErr := tool(t, s, "task_scope", map[string]any{
 			"todo_id": todo.ID, "title": "After completion", "change": "Try renaming closed task", "why": "Should be refused",
 		}); !isErr || !strings.Contains(got, "is done already") {
@@ -399,11 +398,7 @@ func TestTaskScopeTitleRollbackOnTodoEditFailure(t *testing.T) {
 			return
 		}
 		doneAt := time.Now().UTC()
-		s.todos.mu.Lock()
-		if cur, ok := s.todos.todos[id]; ok {
-			cur.DoneAt = &doneAt
-		}
-		s.todos.mu.Unlock()
+		setDoneAtForTest(s, id, doneAt)
 	}
 
 	got, isErr := tool(t, s, "task_scope", map[string]any{
@@ -421,7 +416,7 @@ func TestTaskScopeTitleRollbackOnTodoEditFailure(t *testing.T) {
 	if !afterBrief.ScopeRevision().Equal(beforeRev) {
 		t.Fatalf("scope_revision not rolled back: %v -> %v", beforeRev, afterBrief.ScopeRevision())
 	}
-	if cur, _ := s.todoNow(todo.ID); cur.Title != origTitle {
+	if cur, _ := s.book().Now(todo.ID); cur.Title != origTitle {
 		t.Fatalf("todo title mutated despite failure: %q", cur.Title)
 	}
 }

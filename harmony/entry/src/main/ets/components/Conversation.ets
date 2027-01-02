@@ -396,6 +396,8 @@ export struct Conversation {
     this.voiceHost?.reset();
     this.messages.documents.clear();
     this.messages.openProcesses = position?.openProcesses || [];
+    this.messages.openBackgroundGroups = [];
+    this.messages.clearBackgroundGroupHeaders?.();
     this.messages.expanded = position?.expandedTools || [];
     this.messages.closedSoloGroups = position?.closedSoloGroups || [];
     this.messages.hiddenProcessAnchors.clear();
@@ -925,7 +927,7 @@ export struct Conversation {
       }
     }, draftText);
   }
-  @Monitor('feed.items', 'feed.plans', 'feed.hasLoaded', 'feed.feedUnavailable', 'feed.error', 'feed.views', 'feed.viewBlocks', 'feed.todos') feedChanged(): void { this.syncTimeline(); this.reading.timelinePositionChanged(); }
+  @Monitor('feed.items', 'feed.timelineEntries', 'feed.plans', 'feed.hasLoaded', 'feed.feedUnavailable', 'feed.error', 'feed.views', 'feed.viewBlocks', 'feed.todos') feedChanged(): void { this.syncTimeline(); this.reading.timelinePositionChanged(); }
   @Monitor('active', 'model', 'model.profile', 'model.selected', 'model.connected') feedContextChanged(): void {
     this.turnReviewOpen = false;
     this.turnReviewChanges = undefined;

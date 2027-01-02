@@ -96,13 +96,15 @@ type loadedListParams struct {
 	Cursor string `json:"cursor,omitempty"`
 }
 
+const loadedThreadPageBudget = 1000
+
 // ListLoadedThreads paginates thread/loaded/list through call and returns all
-// loaded thread IDs, rejecting repeated cursors.
+// loaded thread IDs, rejecting repeated cursors and unbounded pagination.
 func ListLoadedThreads(ctx context.Context, call func(ctx context.Context, method string, params, reply any) error) ([]string, error) {
 	var ids []string
 	cursor := ""
 	seen := map[string]bool{}
-	for {
+	for range loadedThreadPageBudget {
 		var page struct {
 			Data       json.RawMessage `json:"data"`
 			NextCursor *string         `json:"nextCursor"`
@@ -129,4 +131,5 @@ func ListLoadedThreads(ctx context.Context, call func(ctx context.Context, metho
 		}
 		seen[cursor] = true
 	}
+	return nil, errors.New("app-server thread/loaded/list page budget exceeded")
 }

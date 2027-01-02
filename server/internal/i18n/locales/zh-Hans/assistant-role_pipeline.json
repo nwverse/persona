@@ -1,6 +1,8 @@
 {
   "reason_ready": "流水线已就绪，可以开始。",
   "reason_running": "阶段 {stage}（{role}）正在处理任务。",
+  "reason_running_instructions": "阶段 {stage}（{role}）正在处理任务。这台电脑不能对它强制只读，只靠说明要求它不写入。",
+  "reason_pass_withheld": "阶段 {stage}（{role}）给了通过，但这次不算数：工作目录不在要评审的提交上、评审期间代码有改动，或者无法核对。没有重置或清理任何文件。",
   "reason_running_instead": "阶段 {stage}（{role}）正在由 {used} 处理：{instead_of} 在这台电脑上不能强制只读。",
   "reason_rework": "阶段 {stage}（{role}）正在按评审意见返工。",
   "reason_receipt_missing": "阶段 {stage}（{role}）已停止但还没有提交结果。Persona 正在请它重新上报（第 {count}/{max} 次）。",

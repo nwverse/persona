@@ -71,7 +71,7 @@ func TestWriteCategoriesFileCleansTempOnRenameFailure(t *testing.T) {
 
 func TestWindowCatalogCloneBackwardClockAndZeroValue(t *testing.T) {
 	// Zero-value catalog must not panic, and nil load must fail cleanly.
-	var zero w122WindowCatalog
+	var zero windowCatalog
 	if _, err := zero.Windows("k", time.Now(), time.Minute, nil); err == nil {
 		t.Fatal("Windows(nil load) = nil error, want error")
 	}

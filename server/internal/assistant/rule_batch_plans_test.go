@@ -47,10 +47,7 @@ func TestRulePlansForDecisionsReadsInOneBatch(t *testing.T) {
 	// ruleTodoScope over the pre-warmed map never falls back to a single read, including the missing plan.
 	st.reset()
 	for _, todoID := range []string{"todo_piece000000", "todo_piece000002", missingID} {
-		todo, ok := s.todoNow(todoID)
-		if !ok {
-			t.Fatalf("to-do %s disappeared", todoID)
-		}
+		todo := mustNow(t, s, todoID)
 		s.ruleTodoScope(withBatchPlanCount(context.Background()), todo, seen)
 	}
 	if one, batch, _ := st.snapshot(); one != 0 || batch != 0 {

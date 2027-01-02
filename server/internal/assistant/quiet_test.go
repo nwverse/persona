@@ -63,7 +63,7 @@ func TestAgentStartStopsWhenSupervisionCannotBeStored(t *testing.T) {
 	if len(f.starts) != 0 {
 		t.Fatalf("session.start ran without a supervision ledger: %+v", f.starts)
 	}
-	todos := s.todosOf(context.Background(), "*")
+	todos := s.book().ConversationHistory(context.Background(), "*")
 	if len(todos) != 1 || todos[0].DoneAt == nil || todos[0].Supervision != nil || len(todos[0].Agents) != 0 {
 		t.Fatalf("failed preparation left an unsupervised task: %+v", todos)
 	}
@@ -74,7 +74,7 @@ func TestDirectionTodoStopsWhenSupervisionCannotBeStored(t *testing.T) {
 	if _, err := s.createDirectionTodo(context.Background(), "conv1", "direction piece", "", db.TodoEdit{}); err == nil {
 		t.Fatal("createDirectionTodo succeeded without its supervision ledger")
 	}
-	if got := s.todosOf(context.Background(), "*"); len(got) != 0 {
+	if got := s.book().ConversationHistory(context.Background(), "*"); len(got) != 0 {
 		t.Fatalf("failed supervision left a direction card behind: %+v", got)
 	}
 }
@@ -96,7 +96,7 @@ func TestTaskPlanSupervisionFailureSurvivesCallerCancellation(t *testing.T) {
 	if len(f.starts) != 0 {
 		t.Fatalf("session.start ran after caller cancellation and a supervision failure: %+v", f.starts)
 	}
-	todos := s.todosOf(context.Background(), "*")
+	todos := s.book().ConversationHistory(context.Background(), "*")
 	if len(todos) != 1 || todos[0].DoneAt == nil || !strings.Contains(todos[0].StartError, "injected supervision write failure") ||
 		len(todos[0].Agents) != 0 {
 		t.Fatalf("caller cancellation lost the failed prepared card: %+v", todos)
@@ -328,12 +328,12 @@ func TestGoldenTaskNotice(t *testing.T) {
 		n         quietNotice
 		retryWith string
 	}{
-		{"done", quietNotice{todo: Todo{Title: "修登录崩溃"}, machine: "box", state: "done", text: "修好了，PR：https://github.com/o/r/pull/1"}, ""},
-		{"needs", quietNotice{todo: Todo{Title: "修登录崩溃"}, machine: "box", state: "needs", ask: "- 用哪个分支？（选项：main / dev）"}, ""},
-		{"interrupted_after_needs", quietNotice{todo: Todo{Title: "整理材料"}, state: "interrupted", earlier: []string{"等过用户"}, text: "API Error: 529 overloaded"}, ""},
-		{"failed", quietNotice{todo: Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 现在离线"}, ""},
+		{"done", quietNotice{todo: todobook.Todo{Title: "修登录崩溃"}, machine: "box", state: "done", text: "修好了，PR：https://github.com/o/r/pull/1"}, ""},
+		{"needs", quietNotice{todo: todobook.Todo{Title: "修登录崩溃"}, machine: "box", state: "needs", ask: "- 用哪个分支？（选项：main / dev）"}, ""},
+		{"interrupted_after_needs", quietNotice{todo: todobook.Todo{Title: "整理材料"}, state: "interrupted", earlier: []string{"等过用户"}, text: "API Error: 529 overloaded"}, ""},
+		{"failed", quietNotice{todo: todobook.Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 现在离线"}, ""},
 		// its launcher could not start there (#10365): the card's other launcher is named
-		{"failed_retry_with", quietNotice{todo: Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 上新开的终端运行不了「work」"}, "claude"},
+		{"failed_retry_with", quietNotice{todo: todobook.Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 上新开的终端运行不了「work」"}, "claude"},
 	} {
 		golden(t, "task_notice."+c.name, renderNotice(&c.n, false, c.retryWith))
 	}
@@ -413,8 +413,8 @@ func TestStartWithReportTasks(t *testing.T) {
 }
 
 func TestGoldenTaskNoticeReporting(t *testing.T) {
-	golden(t, "task_notice.reporting_done", renderNotice(&quietNotice{todo: Todo{Title: "提 MR"}, machine: "box", state: "done", text: "MR：https://example.com/mr/7"}, true, ""))
-	golden(t, "task_notice.reporting_needs", renderNotice(&quietNotice{todo: Todo{Title: "提 MR"}, machine: "box", state: "needs", ask: "- 合到哪个分支？"}, true, ""))
+	golden(t, "task_notice.reporting_done", renderNotice(&quietNotice{todo: todobook.Todo{Title: "提 MR"}, machine: "box", state: "done", text: "MR：https://example.com/mr/7"}, true, ""))
+	golden(t, "task_notice.reporting_needs", renderNotice(&quietNotice{todo: todobook.Todo{Title: "提 MR"}, machine: "box", state: "needs", ask: "- 合到哪个分支？"}, true, ""))
 }
 
 // A needs notice already queued behind its conversation's turn is dropped when the user deals with the card
@@ -598,7 +598,7 @@ func TestQueuedDoneNoticeSurvivesAnsweredCard(t *testing.T) {
 func TestTaskNeedsRecheckReachability(t *testing.T) {
 	ctx := context.Background()
 	// Not registered with the service, so no background loop asks box.
-	waitingTodo := Todo{ID: "needs", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	waitingTodo := todobook.Todo{ID: "needs", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}}
 
 	t.Run("unreachable is unknown, retried and bounded", func(t *testing.T) {
 		s, f := newQuietService(t)
@@ -643,7 +643,7 @@ func TestTaskNeedsRecheckReachability(t *testing.T) {
 		f.setSessions("box",
 			proto.Session{SessionID: "s1", MachineID: "box"},
 			proto.Session{SessionID: "s2", MachineID: "box"})
-		todo := Todo{ID: "two-agents", Agents: []TodoAgent{
+		todo := todobook.Todo{ID: "two-agents", Agents: []todobook.TodoAgent{
 			{MachineID: "box", SessionID: "s1"}, {MachineID: "box", SessionID: "s2"}}}
 		before := f.sessionsListCalls("box")
 		agents, reached := s.taskAgentsReached(ctx, todo)
@@ -741,7 +741,7 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
-	todo := Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
+	todo := todobook.Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
 	b := &s.quiet
 	b.mu.Lock()
 	b.pending = map[string]*quietNotice{todo.ID: {todo: todo, machine: "box", state: "done", text: "修好了"}}
@@ -784,7 +784,7 @@ func TestQuietNoticeUnqueuedFoldsIntoANewerOne(t *testing.T) {
 	st := &memStore{}
 	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, _ := newQuietServiceOn(t, st)
-	todo := Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
+	todo := todobook.Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
 	newer := &quietNotice{todo: todo, state: "done"}
 	b := &s.quiet
 	b.mu.Lock()

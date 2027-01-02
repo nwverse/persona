@@ -89,7 +89,7 @@ func streamHelperStagedName() string {
 }
 
 // InstallHelper answers screen.helper_install.
-func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (any, error) {
+func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (*screenport.HelperInstallResult, error) {
 	if !streamHelperSupported() {
 		return nil, &rpc.Error{Code: "video_unavailable", Message: "this computer has no live-screen video helper"}
 	}
@@ -109,7 +109,7 @@ func (s *Service) InstallHelper(ctx context.Context, params json.RawMessage) (an
 	}
 	streamPreflights.reset()
 	streamHelperIdentities.reset()
-	return map[string]any{"version": state.Version, "sha256": state.SHA256}, nil
+	return screenport.NewHelperInstallResult(state.Version, state.SHA256), nil
 }
 
 // streamHelperInstall downloads, verifies and installs the helper described by src. A malformed request is refused on

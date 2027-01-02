@@ -16,25 +16,19 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// browserHost adapts the Node path-guard kernel and its filesystem primitives to
-// the machineops/local BrowserHost port. The browser engine owns the
-// orchestration; the embedded paths.Guard supplies all local path checks.
-type browserHost struct {
-	pathgate.Guard
-	n *Node
+// browserShortcuts adapts the Node workspace and recent-directory lookups to
+// BrowserShortcuts; pathgate.Guard satisfies BrowserGuard directly.
+type browserShortcuts struct{ n *Node }
+
+var (
+	_ filelocal.BrowserGuard     = pathgate.Guard{}
+	_ filelocal.BrowserShortcuts = browserShortcuts{}
+)
+
+func (s browserShortcuts) ListWorkspaces(ctx context.Context) (proto.WorkspacesResponse, error) {
+	return s.n.listWorkspaces(ctx)
 }
-
-var _ filelocal.BrowserHost = browserHost{}
-
-func (h browserHost) ListWorkspaces(ctx context.Context) (proto.WorkspacesResponse, error) {
-	return h.n.listWorkspaces(ctx)
-}
-
-func (h browserHost) RecentDirs() []proto.RecentDir { return h.n.recentDirs() }
-
-func (h browserHost) PreviewAfterRead() func() { return h.n.machineFilePreviewAfterRead }
-
-func (h browserHost) WriteBeforeVerify() func() { return h.n.machineFileWriteBeforeVerify }
+func (s browserShortcuts) RecentDirs() []proto.RecentDir { return s.n.recentDirs() }
 
 // These registrations bind methods whose state and engines live in the
 // machineops/local owner. The root keeps decoding, the shared admission chain
@@ -68,7 +62,9 @@ func init() {
 		proto.MethodMachineFilesUploadEnd, proto.MethodMachineFilesUploadAbort,
 	} {
 		nodeRequest(name, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
-			return filelocal.HandleMachineFiles(ctx, browserHost{Guard: n.pathGuard(), n: n}, &n.mfUploads, 0, name, raw)
+			return filelocal.HandleMachineFiles(ctx, n.pathGuard(), browserShortcuts{n: n}, &n.mfUploads, 0, name, raw,
+				filelocal.WithBrowserPreviewAfterRead(n.machineFilePreviewAfterRead),
+				filelocal.WithBrowserWriteBeforeVerify(n.machineFileWriteBeforeVerify))
 		})
 	}
 	nodeRequest(methodFileRead, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
@@ -205,7 +201,7 @@ func (h filesHost) Logf(format string, args ...any) {
 func (h filesHost) ResolvePath(path, cwd string) string { return h.n.resolvePath(path, cwd) }
 
 func (h filesHost) BoundaryCheck(sessionID string, requested *proto.BoundaryConstraints, reqCwd string) (func(string) error, bool) {
-	bc := proto.MergeBoundaryConstraints(h.n.sessionBoundaryConstraints(sessionID), requested)
+	bc := proto.MergeBoundaryConstraints(h.n.SessionBoundaryConstraints(sessionID), requested)
 	if !bc.Active() {
 		return nil, false
 	}

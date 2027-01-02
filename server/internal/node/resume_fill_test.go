@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -95,7 +96,7 @@ func TestResumeLauncherFromTheTranscriptsProfile(t *testing.T) {
 	if launcher, ran := n.resumeLauncher(record.View{}, inProfile, inputwire.SendOptions{}); launcher != "claude" || !ran.launcherGuessed {
 		t.Errorf("no Claude launcher on the profile = %q guessed=%t, want plain claude marked as a guess", launcher, ran.launcherGuessed)
 	}
-	if got := n.launcherConfig().ClaudeNames(n.cachedLaunchers(), shellLauncherNames()); !slices.Equal(got, []string{"claude-other"}) {
+	if got := n.launcherConfig().ClaudeNames(n.cachedLaunchers(), runtimeowner.ShellLauncherNames()); !slices.Equal(got, []string{"claude-other"}) {
 		t.Errorf("Claude launchers here = %q, want only claude-other", got)
 	}
 }

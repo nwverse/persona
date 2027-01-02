@@ -68,7 +68,7 @@ func TestCodexStartPassesTheNodesHosts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "start.json")
 			source := modelhttp.Source{Role: "task_agent", Todo: "todo_1"}
-			b, _ := json.Marshal(codexStartFile{Source: source, SourceHosts: tc.hosts, Argv: []string{envBin}})
+			b, _ := json.Marshal(codexstart.StartFile{Source: source, SourceHosts: tc.hosts, Argv: []string{envBin}})
 			if err := os.WriteFile(file, b, 0o600); err != nil {
 				t.Fatal(err)
 			}

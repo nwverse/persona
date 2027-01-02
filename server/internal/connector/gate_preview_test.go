@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -430,19 +431,32 @@ func TestOutboundPreviewGateDecisionSpaceProperty(t *testing.T) {
 			previewFlagged = false
 		}
 
-		// Compute independent expected decision from gate invariants.
+		// Compute independent expected decision from gate invariants. The generated Describe result declares no
+		// outbound review state: a canonical preview resolves it to message, while a nil preview stays unknown
+		// (absent legacy declaration) and fails closed on persisted user rules and guarded auto-confirm.
+		resolvedState := proto.OutboundReviewStateUnknown
+		previewComplete := false
+		if targetPreview != nil {
+			resolvedState = proto.OutboundReviewStateMessage
+			previewComplete = !targetPreview.Truncated && strings.TrimSpace(targetPreview.Body) != ""
+		}
+		userRuleAllows := resolvedState == proto.OutboundReviewStateMessage && previewComplete
+		autoConfirmAllows := resolvedState == proto.OutboundReviewStateMessage && previewComplete && !hasAttachment
 		wantImmediate := false
 		switch ruleKind {
-		case ruleAllow, ruleLimitedAllow:
+		case ruleAllow:
 			blockedByPreview := previewCheck != checkNone && (hasAttachment || previewFlagged)
 			wantImmediate = !confirmsEach && !rawFlagged && !blockedByPreview
+		case ruleLimitedAllow:
+			blockedByPreview := previewCheck != checkNone && (hasAttachment || previewFlagged)
+			wantImmediate = userRuleAllows && !confirmsEach && !rawFlagged && !blockedByPreview
 		case ruleConfirm:
 			wantImmediate = false
 		case ruleNone:
 			batchBlocked := confirmsEach || rawFlagged || (previewCheck != checkNone && (hasAttachment || previewFlagged))
 			if liveBatch && !batchBlocked {
 				wantImmediate = true
-			} else if !confirmsEach && autoConfirm == acValidGrant && !hasAttachment && !rawFlagged && !previewFlagged {
+			} else if !confirmsEach && autoConfirm == acValidGrant && autoConfirmAllows && !rawFlagged && !previewFlagged {
 				// AutoConfirm always sees act.Preview from DescribeWithApproval, so attachments always clamp it.
 				wantImmediate = true
 			}

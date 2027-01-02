@@ -54,7 +54,7 @@ func (s *Service) conversationModelSource(ctx context.Context, machine, id strin
 		if todo == "" {
 			return "", ""
 		}
-		if task, ok := s.todoNow(todo); ok && task.PlanID != "" {
+		if task, ok := s.book().Now(todo); ok && task.PlanID != "" {
 			if plan, index, err := s.currentPlanAssignment(ctx, task); err == nil {
 				return todo, plan.Tasks[index].Schedule
 			}
@@ -67,5 +67,5 @@ func (s *Service) modelSourceTodo(ctx context.Context, machine, id string) strin
 	if s.ensureTodosLoaded(ctx) != nil {
 		return ""
 	}
-	return s.todos.workOwnerID([2]string{machine, id})
+	return s.book().WorkOwnerID([2]string{machine, id})
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,7 +45,7 @@ func linkedHomeTaskService(t *testing.T) (*Service, *fakeHub) {
 
 // physicalWriter is an open to-do whose Agent was started in /data/home/me/code/app before the node spelled it
 // through the home.
-func physicalWriter(t *testing.T, s *Service) Todo {
+func physicalWriter(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	owner, err := s.createTodo(ctx, "Earlier writer", "", "other-chat", "")
