@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-type Project = fn(&str) -> Result<String, &'static str>;
+pub(super) type Project = fn(&str) -> Result<String, &'static str>;
 
 fn project(name: &str) -> Project {
     match name {
@@ -26,12 +26,23 @@ fn project(name: &str) -> Project {
 }
 
 pub(super) fn measure<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(Project, &str) -> T) {
+    measure_suite(prefix, "hotpath_readers.py", project, call);
+}
+
+pub(super) fn measure_suite<T: AsRef<[u8]>>(
+    prefix: &str,
+    script: &str,
+    project: fn(&str) -> Project,
+    call: impl Fn(Project, &str) -> T,
+) {
     assert!(!black_box(cfg!(debug_assertions)), "use --release");
     let output = Command::new("python3")
-        .args([
-            "-I",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/hotpath_readers.py"),
-        ])
+        .arg("-I")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests")
+                .join(script),
+        )
         .stderr(Stdio::inherit())
         .output()
         .unwrap();

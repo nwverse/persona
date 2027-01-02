@@ -977,9 +977,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // The #24004 opt-in detaches routine background rounds into the Background activity drawer; while detached the
   // inline fold request stays off and the drawer projects the rounds itself.
   const detachBackground = isMain && sid === assistantInfo?.main && assistantInfo.main_background_to_notifications === true;
+  const isAssistantChat = Boolean(assistant || rawSession?.assistant);
   const backgroundPlacementFolded = useBackgroundActivityFolded();
-  const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false);
-  const foldSurface = Boolean((isMain || (assistant && assistantInfo?.leaders?.includes(sid))) && !fullLog && !detachBackground);
+  const foldPolicyOn = Boolean(isAssistantChat && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : Boolean(sid) && backgroundPlacementFolded !== false));
+  const foldSurface = Boolean(isAssistantChat && !fullLog && !detachBackground);
   const timelineCapability = hubFeatures.includes("assistant_timeline_v1");
   // Only an adopted timeline replaces the legacy background-fold preference. The server keeps sending the
   // recommended effective_timeline before adoption; using it here would re-fold rounds a user explicitly unfolded.
@@ -1003,10 +1004,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const timelinePolicy: TimelineReadPolicy | undefined = timelineEffective && timelineReadPolicyCache
     ? timelineReadPolicyCache(timelineEffective, phoneViewport ? "compact" : "regular", publicPlacements?.layout.owner, publicPlacements?.effective !== undefined)
     : undefined;
-  const adoptedPolicy = (foldSurface || (assistant && !fullLog && !detachBackground)) ? timelinePolicy : undefined;
+  const adoptedPolicy = foldSurface ? timelinePolicy : undefined;
   // When an adopted timeline is active (including while the lazy policy chunk loads), client-side round folding is
   // limited strictly to its configured inside classes rather than the legacy global fold switch.
-  const adoptedFoldClasses = timelineEffective && assistant && !fullLog && !detachBackground
+  const adoptedFoldClasses = timelineEffective && isAssistantChat && !fullLog && !detachBackground
     ? (adoptedPolicy?.insideClasses ?? EMPTY_FOLD_CLASSES)
     : undefined;
   // Adoption ends the legacy fold_background path, including the first load while the lazy chunk is pending; an
@@ -1017,9 +1018,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const scroller = useRef<HTMLDivElement>(null);
   const live = useTranscript(mid, sid, {
     starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
-    cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
+    cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant: isAssistantChat,
     foldBackground: requestFoldBackground,
-    timeline: timelineCapability && assistant ? {
+    timeline: timelineCapability && isAssistantChat ? {
       meta: true,
       ...(adoptedPolicy ? { foldClasses: adoptedPolicy.foldClasses, cacheKey: adoptedPolicy.key } : {}),
     } : undefined,
@@ -1593,7 +1594,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const composerBox = useRef<HTMLDivElement>(null);
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
-  const isAssistantChat = Boolean(assistant || rawSession?.assistant);
   const workspaceCheckpointFork = assistantInfo?.workspace_checkpoint_rewind === true;
   const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
     [publicPlacements, phoneViewport, isAssistantChat]);
@@ -3968,7 +3968,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // (lib/stable-lines.ts); the task index likewise, or every row reading the context would render again
   const lastLines = useRef<ChatLine[] | undefined>(undefined);
   const pushGrading = useStore((s) => s.pushGrading);
-  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog);
+  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: isAssistantChat }, fullLog);
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
   const foldLogToggle = useMemo(() => (foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined), [foldPolicyOn, fullLog, toggleFullLog]);
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));
@@ -4662,7 +4662,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     setSessionFoldChoice(foldKey ? { key: foldKey, mode: "collapsed" } : undefined);
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
-    if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
+    if (!isAssistantChat || holdUnanchoredFeed) return NO_DISPLAY_LINES;
     // include_before_clear=1 reads the historical segment above the clear boundary, and a jump to an older message can
     // open a window onto it (#42548): project its items and anchored cards without clipping them against the active
     // default clear_floor_seq or after-clear feed fence. A window onto the part after the clear stays clipped.
@@ -4682,13 +4682,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     return section
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
-  }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
+  }, [isAssistantChat, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
     sid, live.clearFloorSeq, beforeClearOpen, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
     turnFailureActive, tr.hasMore, activeFeedRewind, reCtl?.items]);
   // Place failures against the rendered timeline lines so a collapsed manual fresh-session section cannot hide a
   // selected anchor and orphan its failed bubble (docs/SUPER_RULES.md Rule 5).
   const { placed, placedUndelivered, failedAnchorIds } = useMemo(() => {
-    const visibleLines = assistant ? assistantLines.flatMap((d) => (d.kind === "chat" ? [d.line] : [])) : lines;
+    const visibleLines = isAssistantChat ? assistantLines.flatMap((d) => (d.kind === "chat" ? [d.line] : [])) : lines;
     const sentAt = (id: string) => ownSend(`${mid}/${sid}`, id)?.at;
     const nextPlaced = placeFailed(visibleLines, unanchored ? outboxWhileLoading(renderedOutbox) : renderedOutbox, historyFrom, sentAt);
     const nextUndelivered = placeUndelivered(visibleLines, detached || viewingHistory ? [] : unanchored ? keptUndelivered.filter((m) => m.state !== "failed") : keptUndelivered, historyFrom, sentAt);
@@ -4699,7 +4699,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         ? undefined
         : new Set([...nextPlaced.before.keys(), ...nextUndelivered.before.keys()]),
     };
-  }, [assistant, assistantLines, lines, unanchored, renderedOutbox, detached, viewingHistory, keptUndelivered, historyFrom, mid, sid]);
+  }, [isAssistantChat, assistantLines, lines, unanchored, renderedOutbox, detached, viewingHistory, keptUndelivered, historyFrom, mid, sid]);
   // A card pushed live has no class or lock yet. Ask once for each; until the answer it stays on the timeline.
   const askedFeedMeta = useRef(new WeakSet<FeedItem>());
   useEffect(() => {
@@ -4715,7 +4715,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     if (oldest !== undefined) void loadFeed(sid, { main: isMain, beforeAt: new Date(oldest - 1).toISOString() });
   }, [adoptedPolicy, displayFeed, sid, isMain]);
   const groupedAssistantLines = useMemo(
-    () => (assistant
+    () => (isAssistantChat
       ? groupAssistantLines(assistantLines, {
         internalReviews: inlineBackgroundFold && (!adoptedFoldClasses || adoptedFoldClasses.has("settled_dispatch")),
         coalesceBackground: inlineBackgroundFold,
@@ -4729,12 +4729,12 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         blockedReviewIds,
       })
       : NO_DISPLAY_LINES),
-    [assistant, assistantLines, inlineBackgroundFold, adoptedFoldClasses, insideFeedIds, timelineVerdictIds, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
+    [isAssistantChat, assistantLines, inlineBackgroundFold, adoptedFoldClasses, insideFeedIds, timelineVerdictIds, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
   );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
   // must not lock older-page paging in that case (#25188).
-  const timelineHasVisibleRows = assistant ? groupedAssistantLines.length > 0 : chatRows.length > 0;
+  const timelineHasVisibleRows = isAssistantChat ? groupedAssistantLines.length > 0 : chatRows.length > 0;
   // where each card answer sits against its card (plan B, CardReplyNote): a day divider does not come between them
   const cardPlaces = useMemo(() => cardReplyPlaces(groupedAssistantLines.flatMap((d) => (d.kind === "day" ? [] : [d.kind === "chat" ? d.line : null]))), [groupedAssistantLines]);
 
@@ -6762,7 +6762,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
                   viewsRowKey.current.clear();
-                  if (assistant) groupedAssistantLines.forEach((d) => {
+                  if (isAssistantChat) groupedAssistantLines.forEach((d) => {
                     if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {
                       for (const l of d.lines) {
@@ -6816,7 +6816,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                           limit={d.line.kind === "apiError" && d.line.id === limitOn ? limitLine : undefined}
                           exhausted={d.line.kind === "apiError" && d.line.id === tailErrorLine?.id ? exhausted : undefined}
                           emptyExplained={d.line.id === lastLine?.id && emptyExplained || undefined}
-                          assistant={assistant}
+                          assistant={isAssistantChat}
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                           busy={!viewingHistory && d.line.id === busySegment || undefined}

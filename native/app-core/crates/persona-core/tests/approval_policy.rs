@@ -72,6 +72,25 @@ fn lock_changes_only_availability_and_never_grants_unknown_authentication() {
 }
 
 #[test]
+fn escaped_routes_and_reordered_fields_keep_the_same_ordered_actions() {
+    for profile in ["ios_current", "unified"] {
+        for entry in ["conversation", "notification", "lock_screen", "watch", "siri_shortcut"] {
+            for kind in ["plan", "permission", "question", "screen"] {
+                for locked in [false, true] {
+                    let cell = json!({"profile":profile,"entry":entry,"kind":kind,"locked":locked});
+                    let expected = project_json(&cell.to_string()).unwrap();
+                    let raw =
+                        format!(r#"{{"locked":{locked},"kind":"{kind}","entry":"{entry}","profile":"{profile}"}}"#);
+                    assert_eq!(project_json(&raw.replace('_', r"\u005f")).unwrap(), expected);
+                    let injected = raw.replacen('{', r#"{"\u006bind":"permission","#, 1);
+                    assert!(project_json(&injected).is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn no_defaulting_or_injected_decisions() {
     let valid = json!({"profile":"ios_current","entry":"watch","kind":"permission","locked":true});
     for key in ["profile", "entry", "kind", "locked"] {

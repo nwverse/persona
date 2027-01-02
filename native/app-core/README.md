@@ -2320,7 +2320,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs eighteen ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs 21 ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -2521,6 +2521,74 @@ checks all 262 expanded fixture answers, then the measured batches, 4,096 genera
 (seed 53046) and mutations including duplicate keys and every single-byte scroll substitution. Keep all inputs
 synthetic. Do not capture or print real provider links.
 
+### Projection batches and interleaved comparisons (#53223)
+
+For native maintainers. `batch_hotpaths` reuses the reader meter above. The [36 batches](tests/hotpath_projections.py)
+exercise nine JSON entry points, with identical request bytes for direct Rust, the FFI byte codec, the OHOS string
+codec and the independent C11 call plus free. The frame readers decode and encode actual length-prefixed binary
+messages inside the JSON boundary; the numbers include hex and JSON, not just the binary operations. No JNI, NAPI,
+network, map fetch, rendering or device timing. A sample includes every call in a batch and drops all outputs.
+
+- Approval matrix, 256 commands and locked routes; both directions of every link and video fixture, 256 data and
+  report messages in each direction, all 255 channels, and 64 KiB payloads with full-width offsets or timestamps.
+- To-do outcome and error classification, 256 replies and a 1,024-event settlement with contradictory final events.
+  Read and write 256 mixed comments, including reversed source positions and truncation. Preserve input order rather
+  than sorting. Clip notes at the 4,000 UTF-16 unit boundary, including a pair spanning the cut.
+- Map descriptors and zoom limits, inclusion edges and 512 point transformations. The caller prepares four 16-by-8
+  grids of tile centers at zoom 5, 10, 15 and 20 outside the timer. There is no batch or viewport API in the core.
+- Display ladders across 256 caps and biases, 512 refinement bursts, 480 frames with decode and presentation
+  events and 61 receiver snapshots, and two 512-step policy timelines (mixed evidence vs repeated rebuilds).
+
+On a trusted Linux/glibc host, use the Cargo procedure below with `out=$CARGO_TARGET_DIR` (an empty, absolute
+output directory per revision). Also follow the **Native reader replays** build commands above for each revision,
+including the original C clients and `readers.tsv`. Then, from `native/app-core` in each tree:
+
+```sh
+lib="$CARGO_TARGET_DIR/release"
+python3 -I tests/hotpath_projections.py > "$lib/projections.tsv"
+for mode in time count; do
+    flag=
+    if [ "$mode" = count ]; then flag=-DCOUNT_ALLOC; fi
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pedantic $flag -DPROJECTION_BATCHES \
+        -Icrates/persona-core-ffi/include tests/hotpath_readers.c -L"$lib" -Wl,-rpath,'$ORIGIN' \
+        -lpersona_core -o "$lib/projections-$mode" || exit 1
+done
+python3 -I tests/hotpath_projection_diff.py "$lib"  # single-build preflight only
+```
+
+Set `a` and `b` to the two target directories, `logs` to an empty directory and `cpu` to one idle logical CPU.
+Use the same compiler, machine, features, lockfile and test sources, and no concurrent builds. From `native/app-core`
+in the candidate tree, using Bash and Python 3.10+:
+
+```sh
+set -e
+for suite in readers projections; do cmp "$a/release/$suite.tsv" "$b/release/$suite.tsv"; done
+python3 -I tests/hotpath_projection_diff.py "$a/release" "$b/release"
+for i in 1 2 3 4 5 6; do
+    order='A B'
+    if (( i % 2 == 0 )); then order='B A'; fi
+    for side in $order; do
+        target=$a
+        if [ "$side" = B ]; then target=$b; fi
+        python3 -I tests/hotpath_pairs.py run "$target" "$cpu" > "$logs/$i$side"
+    done
+done
+python3 -I tests/hotpath_pairs.py summary "$logs"/{1..6}{A,B} > "$logs/results.csv"
+```
+
+The runner checks C linkage and uses fresh integration processes for first-use timings and counts. It includes
+all prior controls, including the previous C11 workloads. Keep all 430 warm and 72 first-use rows separate. Pool
+raw nanoseconds by case and build for nearest-rank p50/p95. For first uses, p95 is the maximum of six observations.
+Use `alloc` totals (not rounded summaries) divided by the corresponding iteration count. Wins and ties use the two
+within-pair percentiles. Above, `summary` takes **pair** order, not chronological order. Keep exploratory profiles
+and diagnostic reruns out of the six pairs.
+
+The [differential](tests/hotpath_projection_diff.py) compares both Rust host replies and both C buffers **before**
+JSON parsing, including Rust error text and empty C refusals. It checks all 234 independent cases and 37 reverse
+frames, the 2,645 timed requests, 4,096 generated inputs per entry point (seed 53223), and separate mutations of
+records, headers, frame bodies, duplicate fields, precision and window boundaries. Only the fixture oracle uses
+its original coordinate and display tolerances. Invalid outer JSON may be refused by the Rust host before dispatch.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -2542,7 +2610,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all eighteen tests and 259 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all 21 tests and 367 Rust rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 

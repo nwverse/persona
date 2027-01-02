@@ -2387,6 +2387,17 @@ nonisolated enum RowMemo {
         }
         return Array(out.prefix(limit))
     }
+
+    /// The inline formulas of the finished replies in `items`, the newest reply's first, from what `prewarm` kept.
+    static func formulas(_ items: [Item], scope: String, limit: Int) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        for it in items.reversed() where it.kind == .text && it.role == "assistant" && !it.isWithdrawn {
+            if Task.isCancelled || out.count >= limit { break }
+            guard let text = it.text, InlineFormula.mayBeIn(text) else { continue }
+            for tex in assistant(renderKey(scope, it), { _ in AssistantRowText(text) }).formulas where seen.insert(tex).inserted { out.append(tex) }
+        }
+        return Array(out.prefix(limit))
+    }
 }
 
 extension EnvironmentValues {
@@ -2408,6 +2419,8 @@ nonisolated struct AssistantRowText {
     let pressesLinks: Bool
     /// It has an inline formula: its blocks are drawn with formulas on the baseline (#36057, `formulaBaselines`).
     let drawsFormulas: Bool
+    /// Its inline formulas, to have their pictures ready before its row shows (`MarkdownRenderer.warm`).
+    let formulas: [String]
     /// Candidate person identifiers outside fenced/indented code blocks (`people_lookup`, #51808).
     let peopleCandidates: [String]
     init(_ text: String) {
@@ -2416,6 +2429,7 @@ nonisolated struct AssistantRowText {
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
         drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
+        formulas = drawsFormulas ? InlineFormula.sources(in: source) : []
         markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
