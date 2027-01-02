@@ -472,6 +472,10 @@
         <item quantity="one">%1$d more meeting</item>
         <item quantity="other">%1$d more meetings</item>
     </plurals>
+    <plurals name="chat_today_failed_many">
+        <item quantity="one">%1$d item not through</item>
+        <item quantity="other">%1$d items not through</item>
+    </plurals>
     <string name="chat_tasks_message_replied">Replied as you</string>
     <string name="chat_tasks_message_drafted">Reply drafted from the task\'s progress</string>
     <string name="chat_tasks_message_blank">The draft still has “%1$s” to fill in. Change or delete it before sending.</string>

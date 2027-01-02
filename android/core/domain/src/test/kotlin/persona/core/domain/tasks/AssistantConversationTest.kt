@@ -84,6 +84,81 @@ class AssistantConversationTest {
         assertTrue(projection.background.isNotEmpty())
     }
 
+    @Test fun injectedSystemRefusedStaysVisibleOnceWhileOtherSystemHintsStayHidden() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val items = listOf(
+            user(1, "Run the cleanup script"),
+            user(2, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            reply(3, "Understood, I stopped and did not run it."),
+            user(4, "Internal restart notification", injected = Injected("system", "lost_tasks", line = "Background tasks stopped")),
+            user(5, "Inbox update", injected = Injected("system", "inbox", line = "Inbox updated")),
+            user(6, "Restart continued", injected = Injected("system", "restart_continued", line = "Continued after restart")),
+            Item("mr7", 7, role = "system", kind = "notice", text = "Model refused request",
+                modelRefusal = ModelRefusal("model_refusal_fallback", "primary", "fallback", text = "Model refused request")),
+            user(8, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(9, "Checking background tasks quietly."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+
+        val defaultProjection = AssistantConversation.project(lines, items)
+        assertEquals("refused injected system message must appear exactly once in foreground",
+            1, defaultProjection.foreground.count { it.id == "u2" })
+        assertTrue("refused injected system message must not move to background",
+            defaultProjection.background.none { it.id == "u2" })
+        assertTrue("lost_tasks and other non-supervise system hints stay hidden",
+            defaultProjection.foreground.none { it.id in setOf("u4", "u5", "u6") })
+        assertTrue("model refusal notice remains visible",
+            defaultProjection.foreground.any { it.id == "mr7" })
+        assertTrue("later quiet supervision round stays hidden (owner exchange stayed intact)",
+            defaultProjection.foreground.none { it.id == "u8" || it.id == "a9" })
+        assertTrue(defaultProjection.background.any { it.id == "a9" })
+
+        val foldedProjection = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals("refused injected system message stays visible once when background rounds fold",
+            1, foldedProjection.foreground.count { it.id == "u2" })
+        assertTrue(foldedProjection.background.none { it.id == "u2" })
+        assertTrue(foldedProjection.foreground.none { it.id in setOf("u4", "u5", "u6") })
+        assertTrue(foldedProjection.foreground.any { it.id == "mr7" })
+        assertTrue("later quiet supervision round still folds",
+            foldedProjection.foreground.any { (it as? ChatLine.Extra)?.payload is BackgroundRound })
+        assertTrue(foldedProjection.foreground.none { it.id == "a9" })
+    }
+
+    @Test fun injectedSystemRefusedInsideQuietOrFoldedSupervisionRoundStaysVisibleOnce() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val items = listOf(
+            user(1, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(2, "Inspecting delegated work."),
+            user(3, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            reply(4, "Stopped as instructed."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+
+        val defaultProjection = AssistantConversation.project(lines, items)
+        assertEquals(1, defaultProjection.foreground.count { it.id == "u3" })
+        assertTrue(defaultProjection.background.none { it.id == "u3" })
+        assertTrue(defaultProjection.foreground.any { it.id == "a4" })
+
+        val foldedProjection = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, foldedProjection.foreground.count { it.id == "u3" })
+        assertTrue(foldedProjection.background.none { it.id == "u3" })
+        assertTrue(foldedProjection.foreground.any { it.id == "a4" })
+    }
+
     @Test fun stableTaskIdentityMergesPlanExecutionReceiptAndLiveReopen() {
         val plan = TaskPlan("p", "main", listOf(PlanTask("First", todoId = "t"), PlanTask("Second", todoId = "s")),
             "started", "2026-11-10T10:00:00Z")

@@ -1203,10 +1203,40 @@ private fun JsonObject.str(name: String): String? = (this[name] as? JsonPrimitiv
 private fun TodayCard(item: FeedItem, host: AssistantTaskHost, todos: List<Todo>) {
     val body = item.body as? JsonObject ?: return
     data class TodayRow(val icon: PhIcon, val status: Status?, val title: String, val detail: String?, val action: String?,
-        val detailLines: Int = 2, val run: (() -> Unit)?)
+        val detailLines: Int = 2, val testTag: String? = null, val run: (() -> Unit)?)
     val locale = currentLocale
     val separator = stringResource(R.string.chat_tasks_list_separator)
     val rows = buildList {
+        val failed = parseTodayFailed(body)
+        if (!failed.isEmpty) {
+            val metaSeparator = stringResource(persona.core.designsystem.R.string.designsystem_separator)
+            failed.shown.forEachIndexed { index, entry ->
+                val label = stringResource(when (entry.failureKind) {
+                    TodayFailureKind.Skipped -> R.string.chat_brief_skipped
+                    TodayFailureKind.Routine -> R.string.chat_brief_failed_routine
+                    TodayFailureKind.Task -> R.string.chat_brief_failed_task
+                })
+                val time = AssistantLines.time(entry.at)?.let { LocalizedFormats.format(it, LocalizedFormats.TIME, locale) }
+                val title = entry.title.ifBlank { label }
+                val detailParts = if (entry.title.isBlank()) listOfNotNull(time, entry.why) else listOfNotNull(label, time, entry.why)
+                val detail = detailParts.takeIf { it.isNotEmpty() }?.joinToString(metaSeparator)
+                val action = if (entry.isTask) stringResource(R.string.chat_brief_open) else null
+                val run: (() -> Unit)? = if (entry.isTask) {
+                    { todos.firstOrNull { it.id == entry.id }?.let { openTask(host, it) } ?: openTask(host, entry.id) }
+                } else null
+                add(TodayRow(PhIcons.WarningCircle, Status.Error, title, detail, action,
+                    testTag = "today-failed-${entry.id.ifBlank { index.toString() }}", run = run))
+            }
+            if (failed.more > 0) {
+                val overflowTitle = if (failed.shown.isNotEmpty()) {
+                    stringResource(R.string.chat_brief_more, failed.more)
+                } else {
+                    pluralStringResource(R.plurals.chat_today_failed_many, failed.total, failed.total)
+                }
+                add(TodayRow(PhIcons.WarningCircle, Status.Error, overflowTitle, null, null,
+                    testTag = "today-failed-more", run = null))
+            }
+        }
         val done = body.list("done")
         if (done.isNotEmpty()) add(TodayRow(PhIcons.CheckCircle, Status.Unread,
             if (done.size == 1) stringResource(R.string.chat_today_done_one, done[0].str("title").orEmpty())
@@ -1268,7 +1298,7 @@ private fun TodayCard(item: FeedItem, host: AssistantTaskHost, todos: List<Todo>
                 stringResource(R.string.chat_today_review)) { host.say(prompt) })
         }
     }
-    JCard {
+    JCard(Modifier.testTag("today-card")) {
         Text(stringResource(R.string.chat_today_title), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         if (rows.isEmpty()) {
             val empty = if (body.str("calendar") == "ready") R.string.chat_today_empty else R.string.chat_today_no_items
@@ -1276,7 +1306,7 @@ private fun TodayCard(item: FeedItem, host: AssistantTaskHost, todos: List<Todo>
         }
         rows.forEachIndexed { n, r ->
             if (n > 0) HorizontalDivider(color = PersonaTheme.palette.line)
-            Row(Modifier.padding(vertical = Tokens.Space.s), verticalAlignment = Alignment.CenterVertically,
+            Row(Modifier.then(r.testTag?.let { Modifier.testTag(it) } ?: Modifier).padding(vertical = Tokens.Space.s), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                 JIcon(r.icon, decorative = true, tint = r.status?.let { PersonaTheme.palette.status(it).text } ?: PersonaTheme.palette.accent)
                 Column(Modifier.weight(1f)) {

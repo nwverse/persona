@@ -441,6 +441,9 @@
     <plurals name="chat_today_more_meetings">
         <item quantity="other">还有 %1$d 场会议</item>
     </plurals>
+    <plurals name="chat_today_failed_many">
+        <item quantity="other">%1$d 项未成功</item>
+    </plurals>
     <string name="chat_tasks_message_replied">已以你的名义回复</string>
     <string name="chat_tasks_message_drafted">根据任务进度起草的回复</string>
     <string name="chat_tasks_message_blank">草稿里还有没填的「%1$s」，改掉或删掉再发送</string>

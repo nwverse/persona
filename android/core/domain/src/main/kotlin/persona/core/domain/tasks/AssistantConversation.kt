@@ -100,9 +100,15 @@ data class AssistantConversation(
                         collaborationRoles -> sourceOf(item)?.takeIf { it.kind == BackgroundFolding.supervision.kind }
                         else -> null
                     }
-                    val systemHint = injected?.kind == "system" && injected.state != "supervise"
+                    val refusedSystemNotice = injected?.kind == "system" && injected.state == "refused"
+                    val systemHint = injected?.kind == "system" && injected.state != "supervise" && !refusedSystemNotice
                     if (systemHint) hints += item.id
-                    else {
+                    else if (refusedSystemNotice) {
+                        // Keep Persona action refusals visible once in the main conversation (matching Web and
+                        // Android Agent chat) without breaking the surrounding owner exchange.
+                        round = null
+                        quietRound = null
+                    } else {
                         if (!ownInput) {
                             if (ownerReplyCandidate) ownerAwaitingReply = false
                             ownerReplyCandidate = false
