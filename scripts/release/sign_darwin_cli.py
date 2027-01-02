@@ -150,14 +150,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--identity", required=True, help="certificate name or SHA-1, supplied via the environment")
+    parser.add_argument("--require-team", action="store_true",
+                        help="require both CLI architectures and verify the Developer ID team on every binary")
     parser.add_argument("--notarize", action="store_true", help="submit signed binaries in a temporary zip to Apple notarytool")
     parser.add_argument("--api-key-path", type=Path, help="optional path to App Store Connect .p8 key when APPLE_API_KEY is unset")
     args = parser.parse_args()
     if not args.directory.is_dir() or args.directory.is_symlink():
         raise RuntimeError("release binary directory must be a real directory")
+    if args.require_team:
+        team = re.fullmatch(r"Developer ID Application: .+ \(([A-Z0-9]{10})\)", args.identity)
+        if not team:
+            raise RuntimeError("expected a Developer ID Application identity with a team identifier")
+        for program in PROGRAMS:
+            for arch in ("arm64", "amd64"):
+                name = f"{program}-darwin-{arch}"
+                if not (args.directory / name).is_file():
+                    raise RuntimeError(f"missing Darwin CLI binary: {name}")
     files = []
     for path in sorted(args.directory.iterdir()):
-        if not NAME.fullmatch(path.name):
+        if not NAME.fullmatch(path.name) and not (
+                args.require_team and re.fullmatch(r"persona-iphone-bridge-darwin-(amd64|arm64)", path.name)):
             continue
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f"{path.name}: release binary must be a regular non-symlink file")
@@ -166,6 +178,10 @@ def main():
         raise RuntimeError("no darwin command-line binaries to sign")
     for path in files:
         sign_one(path, args.identity)
+        if args.require_team:
+            details = run(["codesign", "-dv", "--verbose=4", str(path)], secret=True)
+            if f"TeamIdentifier={team[1]}" not in details.splitlines():
+                raise RuntimeError(f"{path.name}: unexpected or missing TeamIdentifier")
     if args.notarize:
         notarize_files(
             files,

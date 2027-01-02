@@ -987,6 +987,155 @@ else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), version)
 
+    def link_host_tools(self, directory, *commands):
+        # A restricted PATH must use Git Bash on Windows, never the WSL launcher.
+        bash = host_bash.bash_path()
+        self.assertIsNotNone(bash, "missing host bash")
+        (directory / "bash").symlink_to(bash)
+        for command in commands:
+            found = shutil.which(command)
+            self.assertIsNotNone(found, f"missing host command {command}")
+            (directory / command).symlink_to(found)
+
+    def test_cli_web_trusts_dispatch_main_and_exact_main_backports_for_signing(self):
+        steps = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]["steps"]
+        gate = next(step for step in steps if step.get("name") == "Restrict signed builds to trusted source")
+        checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        setup = next(step for step in steps if step.get("id") == "darwin")
+        self.assertLess(steps.index(checkout), steps.index(gate))
+        self.assertLess(steps.index(gate), steps.index(setup))
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        self.assertEqual(gate["env"]["HAS_CERTIFICATE"], "${{ secrets.MAC_CSC_LINK != '' }}")
+        self.assertNotIn("if", gate)
+        self.assertNotIn("continue-on-error", gate)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=tmp, env=env, text=True).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+
+            def commit(message, **files):
+                for name, content in files.items():
+                    (Path(tmp) / name).write_text(content)
+                    git("add", name)
+                git("commit", "--allow-empty", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            base = commit("base", code="old\n" + "context\n" * 10 + "old\n")
+            dispatch = commit("main", code="main\n" + "context\n" * 10 + "old\n")
+            first = commit("first fix", other="fixed\n")
+            main = commit("second fix", code="main\n" + "context\n" * 10 + "fixed\n")
+            git("checkout", "-q", "--detach", base)
+            side = commit("side")
+            git("checkout", "-q", "--detach", base)
+            git("cherry-pick", first)
+            one = git("rev-parse", "HEAD")
+            git("cherry-pick", "-x", main)
+            two = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", one)
+            forged = commit(f"second fix\n\n(cherry picked from commit {main})",
+                            code="old\n" + "context\n" * 10 + " fixed\n")
+            repaired = commit("second fix", code="old\n" + "context\n" * 10 + "fixed\n")
+            self.assertEqual(git("rev-parse", repaired + "^{tree}"), git("rev-parse", two + "^{tree}"))
+            git("checkout", "-q", "--detach", one)
+            git("merge", "-q", "--no-ff", "-s", "ours", side, "-m", "merge")
+            merged = git("rev-parse", "HEAD")
+            release = Path(tmp) / "scripts/release"
+            release.mkdir(parents=True)
+            for case, head, dispatch, certificate, allowed in (
+                ("exact dispatch outside main", side, side, "true", True),
+                ("ancestor of main", base, main, "true", True),
+                ("divergent source", side, main, "true", False),
+                ("one clean backport", one, main, "true", True),
+                ("two backports with different file context", two, main, "true", True),
+                ("forged provenance and extra whitespace", forged, main, "true", False),
+                ("unreviewed intermediate with clean final tree", repaired, main, "true", False),
+                ("merge into a clean backport", merged, main, "true", False),
+                ("not on main at dispatch", one, dispatch, "true", False),
+                ("off-main dispatch", one, side, "true", False),
+                ("unsigned build", side, main, "false", True),
+                ("missing origin/main", base, main, "true", False),
+                ("old packaging", base, main, "true", False),
+                ("old packaging without certificate", base, main, "false", True),
+                ("old signer", base, main, "true", False),
+            ):
+                with self.subTest(case=case):
+                    git("checkout", "-q", "--detach", head)
+                    if case != "missing origin/main":
+                        git("update-ref", "refs/remotes/origin/main", main)
+                    else:
+                        git("update-ref", "-d", "refs/remotes/origin/main")
+                    for script in ("publish.sh", "sign_darwin_cli.py"):
+                        shutil.copyfile(ROOT / "scripts/release" / script, release / script)
+                    if case.startswith("old packaging"):
+                        (release / "publish.sh").write_text('adhoc_identifiers "$OUT/bin"\n')
+                    if case == "old signer":
+                        (release / "sign_darwin_cli.py").write_text('parser.add_argument("--identity")\n')
+                    result = subprocess.run([host_bash.bash(), "-c", gate["run"]], cwd=tmp, text=True,
+                                            env={**env, "GITHUB_SHA": dispatch, "HAS_CERTIFICATE": certificate},
+                                            capture_output=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
+    def test_cli_web_signs_before_packaging(self):
+        job = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)["jobs"]["cli-web-build"]
+        self.assertEqual(job.get("environment"), "persona-desktop-release")
+        steps = job["steps"]
+        setup = next(s for s in steps if s.get("id") == "darwin")
+        publish = next(s for s in steps if s.get("run") == "scripts/release/publish.sh")
+        self.assertLess(steps.index(setup), steps.index(publish))
+        for key in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD"):
+            self.assertEqual(setup["env"][key], "${{ secrets." + key + " }}")
+            self.assertNotIn(key, str(publish))
+        self.assertEqual(publish["env"]["DARWIN_SIGN_ENABLED"], "${{ steps.darwin.outputs.keychain != '' }}")
+        self.assertEqual(publish["env"]["PERSONA_SIGNING_KEYCHAIN"], "${{ steps.darwin.outputs.keychain }}")
+        source = (ROOT / "scripts/release/publish.sh").read_text()
+        hook = source.index("python3 scripts/release/sign_darwin_cli.py")
+        self.assertLess(hook, source.index('gzip -n -9 -c "$bin"'))
+        self.assertLess(hook, source.index('shasum -a 256 *.gz > SHA256SUMS'))
+        self.assertIn("--require-team", source[hook:source.index('gzip -n -9 -c "$bin"')])
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(RUNNER_TEMP=tmp, GITHUB_OUTPUT=tmp + "/outputs", GITHUB_STEP_SUMMARY=tmp + "/summary",
+                       PERSONA_SIGNING_KEYCHAIN=tmp + "/persona-cli-release.keychain", MAC_CSC_LINK="", MAC_CSC_KEY_PASSWORD="")
+            # Never invoke the host keychain, even if the gate regresses.
+            env["PATH"] = tmp
+            self.link_host_tools(Path(tmp), "tee", "mktemp", "rm", "awk", "base64", "cat")
+            security = Path(tmp) / "security"
+            security.write_text("""#!/bin/bash
+if [[ $1 == find-identity ]]; then echo '"Developer ID Application: Test (TEST123456)"'; fi
+""")
+            security.chmod(0o700)
+
+            def run(**values):
+                return subprocess.run([host_bash.bash(), "-c", setup["run"]], env={**env, **values},
+                                      text=True, capture_output=True)
+            unsigned = run()
+            self.assertEqual(unsigned.returncode, 0, unsigned.stderr)
+            self.assertIn("unsigned", unsigned.stdout)
+            self.assertIn("unsigned", Path(env["GITHUB_STEP_SUMMARY"]).read_text())
+            self.assertNotEqual(run(MAC_CSC_LINK="YQ==").returncode, 0)
+            self.assertNotEqual(run(MAC_CSC_KEY_PASSWORD="test").returncode, 0)
+            signed = run(MAC_CSC_LINK="YQ==", MAC_CSC_KEY_PASSWORD="test")
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            self.assertIn("keychain=" + tmp + "/", Path(env["GITHUB_OUTPUT"]).read_text())
+
+            # Execute the actual hook: a signer failure must not fall through to ad-hoc signing.
+            fragment = source[source.index("# Before anything hashes or packs them."):source.index("\ncleanup\n", hook)]
+            mock = 'set -eu\nOUT=out\nadhoc_identifiers() { echo adhoc; }\npython3() { echo "$*"; return 42; }\n'
+            local = {"PATH": tmp, "PERSONA_SIGNING_KEYCHAIN": "local.keychain"}
+            for settings, status, expected in (
+                (local, 0, "adhoc"),
+                ({**env, "DARWIN_SIGN_ENABLED": "false", "PERSONA_SIGNING_KEYCHAIN": ""}, 0, "adhoc"),
+                ({**env, "DARWIN_SIGN_ENABLED": "true"}, 42, "sign_darwin_cli.py out/bin --require-team"),
+            ):
+                result = subprocess.run([host_bash.bash(), "-c", mock + fragment], text=True, capture_output=True,
+                                        env=settings)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(expected, result.stdout)
+
     def test_cli_web_release_dispatches_a_plan_and_passes_it_to_publish(self):
         workflow = yaml.load(CLI_WEB_RELEASE.read_text(), Loader=yaml.BaseLoader)
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]

@@ -16,6 +16,26 @@ import file_modes  # noqa: E402
 
 
 class DarwinSigningTests(unittest.TestCase):
+    def test_required_team_covers_both_architectures_and_optional_bridge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = [root / f"{name}-darwin-{arch}" for name in (*sign_darwin_cli.PROGRAMS, "persona-iphone-bridge")
+                     for arch in ("arm64", "amd64")]
+            for path in files:
+                path.touch()
+            argv = ["sign_darwin_cli.py", directory, "--require-team", "--identity", "Developer ID Application: Test (TEST123456)"]
+            with patch.object(sys, "argv", argv), patch.object(sign_darwin_cli, "sign_one") as sign, \
+                    patch.object(sign_darwin_cli, "run", return_value="TeamIdentifier=TEST123456\n") as details:
+                sign_darwin_cli.main()
+                self.assertCountEqual([call.args[0] for call in sign.call_args_list], files)
+                self.assertCountEqual([call.args[0][-1] for call in details.call_args_list], list(map(str, files)))
+                for details.return_value in ("", "TeamIdentifier=OTHER12345", "TeamIdentifier=TEST1234567"):
+                    with self.assertRaisesRegex(RuntimeError, "TeamIdentifier"):
+                        sign_darwin_cli.main()
+                files[0].unlink()
+                with self.assertRaisesRegex(RuntimeError, "missing Darwin CLI"):
+                    sign_darwin_cli.main()
+
     def test_fixed_identifier_secure_timestamp_and_no_adhoc(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
