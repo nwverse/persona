@@ -216,6 +216,46 @@ func TestConnectorTransportHTTPConnectProxyAndPinning(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("multi_space_and_clipped_password_redacted_before_normalize", func(t *testing.T) {
+			const encodedPass = "s3cret%20%20pass-long-tail"
+			const decodedPass = "s3cret  pass-long-tail"
+			for _, tc := range []struct {
+				name   string
+				status string
+			}{
+				{
+					name:   "double_space_password",
+					status: "407 Proxy Auth Required " + decodedPass,
+				},
+				{
+					name:   "password_spanning_clip_boundary",
+					status: "403 " + strings.Repeat("x", 70) + " " + decodedPass,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					p := startTestConnectProxy(t, func(c net.Conn, _ *http.Request) {
+						_, _ = fmt.Fprintf(c, "HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n", tc.status)
+					})
+					tr, err := connectorTransport(fp, fmt.Sprintf("http://%s:%s@%s", user, encodedPass, p.ln.Addr().String()))
+					if err != nil {
+						t.Fatalf("connectorTransport: %v", err)
+					}
+					defer tr.CloseIdleConnections()
+					resp, err := connectorClient(tr).Get(srv.URL + link.ConnectorInfoPath)
+					if err == nil {
+						_ = resp.Body.Close()
+						t.Fatal("expected refusal error")
+					}
+					msg := err.Error()
+					for _, leak := range []string{"s3cret", "pass-long-tail"} {
+						if strings.Contains(msg, leak) {
+							t.Fatalf("error leaked credential fragment %q: %q", leak, msg)
+						}
+					}
+				})
+			}
+		})
 	})
 }
 
@@ -323,6 +363,9 @@ func TestHTTPConnectPreservesBufferedServerHelloForTLS(t *testing.T) {
 			return
 		}
 		alpnCh <- tc.ConnectionState().NegotiatedProtocol
+		if _, err := http.ReadRequest(bufio.NewReader(tc)); err != nil {
+			return
+		}
 		_, _ = io.WriteString(tc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 	}()
 

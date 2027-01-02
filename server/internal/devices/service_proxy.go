@@ -120,7 +120,7 @@ func dialHTTPConnectProxy(ctx context.Context, base *net.Dialer, proxyAddr, auth
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		status := sanitizeProxyText(clip(textfmt.OneLine(resp.Status), 80), secrets)
+		status := clip(textfmt.OneLine(sanitizeProxyText(resp.Status, secrets)), 80)
 		return nil, fmt.Errorf("http proxy refused CONNECT: %s", status)
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
