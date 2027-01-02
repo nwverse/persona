@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
@@ -1219,35 +1220,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewReadiness", func(t *testing.T) {
 		full := ReadinessPorts{
-			HistoryTimeout:          func() time.Duration { return time.Second },
-			LatestTurnError:         func(proto.Session) (string, string) { return "", "" },
 			MainChat:                func(context.Context) (string, string, bool) { return "", "", false },
-			MainLauncherNow:         func(context.Context) string { return "" },
 			MainSession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			Models:                  func() *models.Component { return nil },
-			NodeAnnounced:           func(string, string) bool { return false },
 			PendingAssistantMachine: func(context.Context) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
 			SendModel:               func(context.Context, string, string, map[string]any, i18n.Lang) error { return nil },
-			SessionTurnErrorCode:    func(proto.Session) string { return "" },
-			TurnErrorCode:           func(string) string { return "" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewReadiness(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewReadiness(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ReadinessPorts]{
-			{"HistoryTimeout", func(p *ReadinessPorts) { p.HistoryTimeout = nil }},
-			{"LatestTurnError", func(p *ReadinessPorts) { p.LatestTurnError = nil }},
 			{"MainChat", func(p *ReadinessPorts) { p.MainChat = nil }},
-			{"MainLauncherNow", func(p *ReadinessPorts) { p.MainLauncherNow = nil }},
 			{"MainSession", func(p *ReadinessPorts) { p.MainSession = nil }},
-			{"Models", func(p *ReadinessPorts) { p.Models = nil }},
-			{"NodeAnnounced", func(p *ReadinessPorts) { p.NodeAnnounced = nil }},
 			{"PendingAssistantMachine", func(p *ReadinessPorts) { p.PendingAssistantMachine = nil }},
 			{"SendModel", func(p *ReadinessPorts) { p.SendModel = nil }},
-			{"SessionTurnErrorCode", func(p *ReadinessPorts) { p.SessionTurnErrorCode = nil }},
-			{"TurnErrorCode", func(p *ReadinessPorts) { p.TurnErrorCode = nil }},
 		}, func(p ReadinessPorts) { NewReadiness(nonNilBase, nonNilRoutes, p) })
 		if NewReadiness(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewReadiness returned nil")
+		}
+		if NewReadiness(nonNilBase, nonNilRoutes, full, readiness.WithCollaborators(nil, nil, nil)) == nil {
+			t.Fatal("NewReadiness with collaborators returned nil")
 		}
 	})
 
