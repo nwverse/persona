@@ -449,16 +449,6 @@ func (s *Service) supervisedWorking(ctx context.Context, t todobook.Todo) {
 	}
 	forgetPendingLocked(s, keys...)
 	b.mu.Unlock()
-	if t.Supervision != nil && t.Supervision.Investigation != nil {
-		out, changed, err := s.book().MarkInvestigationStale(ctx, t.ID, s.supervisionDB(), s.todoDB() != nil)
-		if err == nil && changed {
-			s.ledgerCommitEffects(ctx, t.ID, out)
-			s.notifyLedgerProgress(out.Progress())
-		}
-		if err != nil {
-			s.logf("task %s: invalidate investigation review: %v", t.ID, err)
-		}
-	}
 	if t.Supervision == nil || !taskapp.ShouldMarkSupervisionResumed(t.Supervision.State, len(t.Supervision.Reviews), t.Supervision.Waits != nil) {
 		s.tasks.turns.MarkRoundStarted(ctx, t.ID, t.Supervision != nil) // a first round gets no resumed mark: the turn ledger keeps its start instead
 		return

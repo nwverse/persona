@@ -474,14 +474,11 @@ type OwnerAsk struct {
 
 // TodoCloseGuardCode: server guard blocking completion of an open to-do. Open: a newer hub may send other values.
 const (
-	TodoCloseGuardCodeOutsideDecisionPending      = "outside_decision_pending"
-	TodoCloseGuardCodeInvestigationReviewRequired = "investigation_review_required"
-	TodoCloseGuardCodeInvestigationFindingsOpen   = "investigation_findings_open"
-	TodoCloseGuardCodeInvestigationHandoffOpen    = "investigation_handoff_open"
+	TodoCloseGuardCodeOutsideDecisionPending = "outside_decision_pending"
 )
 
 // TodoCloseGuardCodes are the values of TodoCloseGuardCode, in order.
-var TodoCloseGuardCodes = []string{"outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"}
+var TodoCloseGuardCodes = []string{"outside_decision_pending"}
 
 // TodoCloseGuard: A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
 type TodoCloseGuard struct {

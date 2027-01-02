@@ -1580,6 +1580,7 @@ extension ChatView {
         }
         .environment(\.chatLayout, layout)
         .modifier(ReplyUsageLoader(
+            store: store,
             items: store.items,
             lines: currentLines(),
             persona: style == .assistant,
@@ -2159,6 +2160,9 @@ extension ChatView {
     }
 
     @inline(never) func buildChatScroll(lines: [ChatLine]) -> AnyView {
+        #if DEBUG
+        ChatScratch.debugScrollHandler?(shownKey) { handleScrollPhaseChange(from: $0, to: $1) }
+        #endif
         let store = store
         let pending = shownPending
         #if os(iOS)
@@ -2439,7 +2443,8 @@ extension ChatView {
                                 text: drawsLive && liveShown ? store.liveText : "",
                                 minimalReplyProgress: showsMinimalReplyProgress,
                                 pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed),
-                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed))
+                                undeliveredAt: ChatLines.failedUndeliveredLines(undeliveredFailed),
+                                models: replyModelsNow, modes: modeStampsNow)
             }
         }
         // Split the long dot-continuation tail into staged expressions (#21353, same split as #2971): a single
@@ -2612,6 +2617,8 @@ extension ChatView {
         if phase != .idle { scratch.lastActivity = .now }
         SDKOperations.chatScroll(dragging: phase == .interacting, idle: phase == .idle, lines: scratch.lines.count,
                                  streaming: liveShown) // the person's drag, to its end (#40918)
+        // No formula or diagram is drawn in the frames of the user's scrolling (#53195).
+        MarkdownRenderer.shared.setScrolling(phase == .tracking || phase == .interacting || phase == .decelerating)
         #if DEBUG
         scratch.phase = "\(old)>\(phase)"
         #endif

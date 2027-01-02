@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/mailwire"
 )
 
 func stopShellOwnerManifest(t *testing.T, id, version string) []byte {
@@ -46,14 +45,14 @@ func newStopShellOwnerRegistry(t *testing.T, d *DB, root, id string, raw []byte,
 	return reg
 }
 
-func stopShellMailRow(id, email, secret string) MailAccountRow {
+func stopShellMailRow(id, email, secret string) testMailAccountRow {
 	data, _ := json.Marshal(map[string]any{"id": id, "email": email, "provider": "imap", "name": id})
-	return MailAccountRow{ID: id, Email: email, Data: data, PasswordEnc: secret}
+	return testMailAccountRow{ID: id, Email: email, Data: data, PasswordEnc: secret}
 }
 
 func requireGlobalMailCount(t *testing.T, d *DB, want int) {
 	t.Helper()
-	rows, err := d.MailAccounts(t.Context())
+	rows, err := testMailAccounts(t.Context(), d)
 	if err != nil || len(rows) != want {
 		t.Fatalf("global mail rows = %d, want %d: %v", len(rows), want, err)
 	}
@@ -90,7 +89,7 @@ func TestStopShellReinstallKeepsMailScopedOwnership(t *testing.T) {
 			}
 			reg = newStopShellOwnerRegistry(t, d, root, id, raw, true)
 			firstScope := ExtensionInstallationScope(id, installed.InstalledAt)
-			if err := d.ReplaceMailAccountsScoped(ctx, firstScope, []MailAccountRow{
+			if err := testReplaceMailAccountsScoped(ctx, d, firstScope, []testMailAccountRow{
 				stopShellMailRow("old-login", "same@example.com", "old-secret"),
 			}); err != nil {
 				t.Fatal(err)
@@ -125,20 +124,16 @@ func TestStopShellReinstallKeepsMailScopedOwnership(t *testing.T) {
 				t.Fatal("reinstall reused the old installation scope")
 			}
 
-			store, err := d.ForInstallation(secondScope)
-			if err != nil {
-				t.Fatal(err)
-			}
 			current := stopShellMailRow("new-login", "same@example.com", "new-secret")
-			if err := store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{current}); err != nil {
+			if err := testReplaceMailAccountsScoped(ctx, d, secondScope, []testMailAccountRow{current}); err != nil {
 				t.Fatal(err)
 			}
-			rows, err := store.MailAccounts(ctx)
+			rows, err := testMailAccountsScoped(ctx, d, secondScope)
 			if err != nil || len(rows) != 1 || rows[0].ID != current.ID || rows[0].PasswordEnc != current.PasswordEnc {
 				t.Fatalf("new scoped login was not read back: %+v %v", rows, err)
 			}
 			requireGlobalMailCount(t, d, 0)
-			oldRows, err := d.MailAccountsScoped(ctx, firstScope)
+			oldRows, err := testMailAccountsScoped(ctx, d, firstScope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -173,7 +168,7 @@ func TestStopShellMailNameRecoveryThroughRegistryAndPostgres(t *testing.T) {
 	first := reg.SnapshotExact(id).Record
 	firstScope := ExtensionInstallationScope(id, first.InstalledAt)
 	oldAccount := mailNameTestRow(t, "old-login", "same@example.com", "imap", "Old Display Name", "old-secret")
-	if err := d.ReplaceMailAccountsScoped(ctx, firstScope, []MailAccountRow{oldAccount}); err != nil {
+	if err := testReplaceMailAccountsScoped(ctx, d, firstScope, []testMailAccountRow{oldAccount}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Uninstall(ctx, id, true, "test"); err != nil {
@@ -198,7 +193,7 @@ func TestStopShellMailNameRecoveryThroughRegistryAndPostgres(t *testing.T) {
 		t.Fatal("reinstall reused the old installation scope")
 	}
 	current := mailNameTestRow(t, "new-login", "same@example.com", "imap", "Current Name", "new-secret")
-	if err := d.ReplaceMailAccountsScoped(ctx, secondScope, []MailAccountRow{current}); err != nil {
+	if err := testReplaceMailAccountsScoped(ctx, d, secondScope, []testMailAccountRow{current}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -212,7 +207,7 @@ func TestStopShellMailNameRecoveryThroughRegistryAndPostgres(t *testing.T) {
 	}
 	requireMailNameUnchangedExceptName(t, d, secondScope, current.ID, current, "Old Display Name")
 	requireMailNameSnapshotCount(t, d, 0)
-	oldRows, err := d.MailAccountsScoped(ctx, firstScope)
+	oldRows, err := testMailAccountsScoped(ctx, d, firstScope)
 	if err != nil || len(oldRows) != 1 || oldRows[0].PasswordEnc != oldAccount.PasswordEnc {
 		t.Fatalf("restore consumed or changed the old account row: %+v %v", oldRows, err)
 	}
@@ -341,7 +336,7 @@ func TestAlreadyAffectedStopShellRowsStayOnVisibleGlobalStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			scope := ExtensionInstallationScope(id, reg.SnapshotExact(id).Record.InstalledAt)
-			if err := d.ReplaceMailAccountsScoped(ctx, scope, []MailAccountRow{
+			if err := testReplaceMailAccountsScoped(ctx, d, scope, []testMailAccountRow{
 				stopShellMailRow("old-scoped", "same@example.com", "scoped-secret"),
 			}); err != nil {
 				t.Fatal(err)
@@ -357,7 +352,7 @@ func TestAlreadyAffectedStopShellRowsStayOnVisibleGlobalStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			if reloggedIn {
-				if err := d.ReplaceMailAccounts(ctx, []MailAccountRow{
+				if err := testReplaceMailAccounts(ctx, d, []testMailAccountRow{
 					stopShellMailRow("new-global", "same@example.com", "global-secret"),
 				}); err != nil {
 					t.Fatal(err)
@@ -378,7 +373,7 @@ func TestAlreadyAffectedStopShellRowsStayOnVisibleGlobalStore(t *testing.T) {
 				t.Fatalf("upgrade guessed a correction and changed global-store ownership: %+v", got)
 			}
 			if !reloggedIn {
-				if err := d.ReplaceMailAccounts(ctx, []MailAccountRow{
+				if err := testReplaceMailAccounts(ctx, d, []testMailAccountRow{
 					stopShellMailRow("post-fix-login", "same@example.com", "global-secret"),
 				}); err != nil {
 					t.Fatal(err)
@@ -390,7 +385,7 @@ func TestAlreadyAffectedStopShellRowsStayOnVisibleGlobalStore(t *testing.T) {
 			if !got.LegacyDataOwner || !got.VerifiedLegacyDataOwner() {
 				t.Fatalf("restart changed global-store ownership: %+v", got)
 			}
-			rows, err := d.MailAccounts(ctx)
+			rows, err := testMailAccounts(ctx, d)
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("global account became unavailable: %+v %v", rows, err)
 			}
@@ -401,7 +396,7 @@ func TestAlreadyAffectedStopShellRowsStayOnVisibleGlobalStore(t *testing.T) {
 			if rows[0].ID != wantID || rows[0].PasswordEnc != wantSecret {
 				t.Fatalf("global account changed: %+v", rows)
 			}
-			scoped, err := d.MailAccountsScoped(ctx, scope)
+			scoped, err := testMailAccountsScoped(ctx, d, scope)
 			if err != nil || len(scoped) != 1 || scoped[0].PasswordEnc != "scoped-secret" {
 				t.Fatalf("old scoped data was moved or deleted: %+v %v", scoped, err)
 			}

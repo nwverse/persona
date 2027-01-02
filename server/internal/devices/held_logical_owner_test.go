@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 )
 
 type heldLogicalMem struct {
@@ -53,7 +54,7 @@ func TestHeldOwnerActionFindsARetiredSegmentSession(t *testing.T) {
 	d.opts.Store = st
 	d.opts.MachineAliases = map[string]string{"old-server": "server"}
 	d.held.rows = map[string][]*heldRow{
-		"mobile": {newHeldRow(db.HeldOperation{MachineID: "mobile", SessionID: "mobile-chat", OpID: "failed-old", State: db.HeldFailed})},
+		"mobile": {newHeldRow(heldstore.HeldOperation{MachineID: "mobile", SessionID: "mobile-chat", OpID: "failed-old", State: heldstore.HeldFailed})},
 	}
 
 	r, err := d.heldFindForOwner(t.Context(), "old-server", "side-chat", "failed-old", true)
@@ -103,15 +104,15 @@ func (s *heldRootsMem) LogicalConversations(context.Context) ([]db.LogicalConver
 	return out, nil
 }
 
-func seedLogicalHeld(t *testing.T, st *heldMem, machine, session, id string) db.HeldOperation {
+func seedLogicalHeld(t *testing.T, st *heldMem, machine, session, id string) heldstore.HeldOperation {
 	t.Helper()
 	call, _ := json.Marshal(map[string]any{
 		"machine_id": machine,
 		"method":     "session.send",
 		"params":     map[string]any{"session_id": session, "client_msg_id": id, "text": "held " + id},
 	})
-	op, _, err := st.HoldOperation(t.Context(), db.HeldOperation{
-		Kind: db.HeldKindMessage, MachineID: machine, SessionID: session, OpID: id, Lang: "en", Call: call,
+	op, _, err := st.HoldOperation(t.Context(), heldstore.HeldOperation{
+		Kind: heldstore.HeldKindMessage, MachineID: machine, SessionID: session, OpID: id, Lang: "en", Call: call,
 	})
 	if err != nil {
 		t.Fatalf("hold %s/%s: %v", machine, session, err)
@@ -122,7 +123,7 @@ func seedLogicalHeld(t *testing.T, st *heldMem, machine, session, id string) db.
 func TestHeldTargetWithoutLogicalConversationKeepsStoredRoute(t *testing.T) {
 	d := newTestDevices(t)
 	d.opts.Store = &heldRootsMem{heldMem: newHeldMem()}
-	row := &heldRow{HeldOperation: db.HeldOperation{MachineID: "mobile", SessionID: "agent-chat"}}
+	row := &heldRow{HeldOperation: heldstore.HeldOperation{MachineID: "mobile", SessionID: "agent-chat"}}
 	target, ok := d.heldTargetForRow(t.Context(), row)
 	if !ok || target.MachineID != "mobile" || target.SessionID != "agent-chat" {
 		t.Fatalf("target = %+v, %v; want the ordinary stored route", target, ok)
@@ -133,7 +134,7 @@ func TestHeldTargetWithoutLogicalConversationKeepsStoredRoute(t *testing.T) {
 		MachineID: "server", SessionID: "side-chat",
 		Segments: []logwire.Segment{{MachineID: "linux", SessionID: "linux-chat", State: "active"}},
 	}}}
-	row = &heldRow{HeldOperation: db.HeldOperation{MachineID: "laptop", SessionID: "side-chat"}}
+	row = &heldRow{HeldOperation: heldstore.HeldOperation{MachineID: "laptop", SessionID: "side-chat"}}
 	target, ok = d.heldTargetForRow(t.Context(), row)
 	if !ok || target.MachineID != "laptop" || target.SessionID != "side-chat" {
 		t.Fatalf("unrelated public-id target = %+v, %v; want laptop/side-chat", target, ok)
@@ -192,7 +193,7 @@ func TestHeldDeletedRootStopsRetryButAllowsDelete(t *testing.T) {
 	if !d.heldLoad(t.Context()) {
 		t.Fatal("held row could not be loaded")
 	}
-	row := &heldRow{HeldOperation: db.HeldOperation{MachineID: "mobile", SessionID: "mobile-chat"}}
+	row := &heldRow{HeldOperation: heldstore.HeldOperation{MachineID: "mobile", SessionID: "mobile-chat"}}
 	if target, ok := d.heldTargetForRow(t.Context(), row); ok {
 		t.Fatalf("deleted root produced delivery target %+v", target)
 	}
@@ -227,7 +228,7 @@ func TestHeldRetryClaimsAndDeliversOnTheActiveSegment(t *testing.T) {
 		d.opts.Store = st
 	})
 	op := seedLogicalHeld(t, base, "mobile", "mobile-chat", "cross-segment")
-	if ok, err := base.SettleHeldOperation(t.Context(), op.Seq, db.HeldWaiting, db.HeldFailed, db.HeldRefused, "retired computer"); err != nil || !ok {
+	if ok, err := base.SettleHeldOperation(t.Context(), op.Seq, heldstore.HeldWaiting, heldstore.HeldFailed, heldstore.HeldRefused, "retired computer"); err != nil || !ok {
 		t.Fatalf("fail the original try: ok=%v err=%v", ok, err)
 	}
 	d.held.mu.Lock()
@@ -314,10 +315,10 @@ func TestHeldLookupCollisionFailsClosedForRetryAndDelete(t *testing.T) {
 	if !found || err != nil {
 		t.Fatalf("scoped Delete = %v, %v", found, err)
 	}
-	if _, ok, err := base.HeldOperationOf(t.Context(), db.HeldKindMessage, "mobile", "mobile-chat", "same-op"); err != nil || ok {
+	if _, ok, err := base.HeldOperationOf(t.Context(), heldstore.HeldKindMessage, "mobile", "mobile-chat", "same-op"); err != nil || ok {
 		t.Fatalf("A row still present: found=%v err=%v", ok, err)
 	}
-	if got, ok, err := base.HeldOperationOf(t.Context(), db.HeldKindMessage, "other", "side-chat", "same-op"); err != nil || !ok || got.Seq != opB.Seq {
+	if got, ok, err := base.HeldOperationOf(t.Context(), heldstore.HeldKindMessage, "other", "side-chat", "same-op"); err != nil || !ok || got.Seq != opB.Seq {
 		t.Fatalf("B row was touched: %+v found=%v err=%v (A seq %d)", got, ok, err, opA.Seq)
 	}
 }

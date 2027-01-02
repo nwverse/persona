@@ -22,8 +22,8 @@ func (s *Service) agentSwitch() *agentswitch.Component {
 	)
 }
 
-// switchStopped: nothing runs agent c now (it stopped, or its terminal went). investigation_findings.go,
-// start_auto_retry.go, supervise_duplicates.go, task_workspace_queue.go and tasks_start.go read it too.
+// switchStopped: nothing runs agent c now (it stopped, or its terminal went). start_auto_retry.go,
+// supervise_duplicates.go, task_workspace_queue.go and tasks_start.go read it too.
 func switchStopped(c proto.Session) bool {
 	return stoppedAgent(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted
 }

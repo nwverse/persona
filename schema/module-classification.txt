@@ -204,7 +204,6 @@ go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkpointfork core
 go server/internal/assistant/coalesce core
-go server/internal/assistant/closeoutgate core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexgoal/codexgoaltest core
@@ -677,6 +676,8 @@ go server/internal/assistant/todo/closeguard core
 go server/internal/assistant/todo/closeguard/closeguardadapt core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
+go server/internal/assistant/todo/events core
+go server/internal/assistant/todo/events/integration core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/journey/integration core
@@ -753,6 +754,7 @@ go server/internal/botcard core
 go server/internal/botcard/diagramimage core
 go server/internal/botcard/overviewcard core
 go server/internal/botport core
+go server/internal/botport/syncstore core
 go server/internal/breakerreg core
 go server/internal/browsercookies core
 go server/internal/browsercookieswire core
@@ -792,6 +794,7 @@ go server/internal/compatprobe core
 go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
+go server/internal/connector/accountstore core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
@@ -815,6 +818,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
@@ -961,6 +965,7 @@ go server/internal/hub/publicshare core
 go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/headsetalert core
+go server/internal/hub/push/lockteststore core
 go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core

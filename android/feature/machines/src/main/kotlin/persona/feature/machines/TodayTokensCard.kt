@@ -29,12 +29,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.contracts.MachineUsageCard
 import persona.core.contracts.UsageTokens
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.JCard
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import kotlin.math.roundToInt
 
-internal fun formatTokenCount(n: Long): String = persona.core.contracts.TokenFormat.count(n)
+internal fun formatTokenCount(n: Long): String {
+    val label = persona.core.contracts.TokenFormat.count(n)
+    if (ProjectionAdapters.enabled) ProjectionAdapters.tokenCount(n, label)
+    return label
+}
 
 /**
  * Computes segment widths so small shares keep [minimum] while larger shares absorb the difference, keeping the total

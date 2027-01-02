@@ -14,7 +14,7 @@ export interface CoreProjectionHooks {
   coreProjectNeedsYou?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
-  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  /** Reuse verified related keys only. Never overrides the manager's To-do list or counts. */
   coreProjectTriage?: (input: string) => string;
   /** Background ordering of scoped Recent candidates. Never a synchronous replacement for sidebar state. */
   coreProjectSidebarChats?: (input: string) => string;
@@ -22,7 +22,7 @@ export interface CoreProjectionHooks {
   coreProjectFoldChanges?: (input: string) => string;
   /** Optional replay only. An empty string is failure, never a summary with no matches. */
   coreProjectFoldSources?: (input: string) => string;
-  /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
+  /** Fold eligibility for a settled raw round only, never range planning or server tallies. */
   coreProjectBackgroundFold?: (input: string) => string;
   /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
@@ -34,7 +34,7 @@ export interface CoreProjectionHooks {
   coreProjectDeepLinks?: (input: string) => string;
   /** Optional background reuse of validated side placements, paged states and card destinations. */
   coreProjectSideFold?: (input: string) => string;
-  /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
+  /** Validated secondary actions only; native never selects an answer or grants permission. */
   coreProjectCardActions?: (input: string) => string;
   /** Replay only. Failure is '', distinct from JSON "invalid". */
   coreProjectLinkRouting?: (input: string) => string;
@@ -97,6 +97,10 @@ export interface CoreProjectionHooks {
   coreProjectMeetingEcho?: (input: string) => string;
   coreProjectMeetingTranscriptionProblems?: (input: string) => string;
   coreProjectCapabilityMatrix?: (input: string) => string;
+  /** Optional snapshot checks only. Never deliver or authorize from a replay. */
+  coreProjectSpeakersAlign?: (input: string) => string;
+  coreProjectAgentHighlights?: (input: string) => string;
+  coreProjectTodoPush?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -186,6 +190,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
     next.coreProjectMeetingTranscriptionProblems = source.coreProjectMeetingTranscriptionProblems;
   }
   if (source.coreProjectCapabilityMatrix) next.coreProjectCapabilityMatrix = source.coreProjectCapabilityMatrix;
+  if (source.coreProjectSpeakersAlign) next.coreProjectSpeakersAlign = source.coreProjectSpeakersAlign;
+  if (source.coreProjectAgentHighlights) next.coreProjectAgentHighlights = source.coreProjectAgentHighlights;
+  if (source.coreProjectTodoPush) next.coreProjectTodoPush = source.coreProjectTodoPush;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -296,6 +303,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (echo) merged.coreProjectMeetingEcho = echo;
   if (problems) merged.coreProjectMeetingTranscriptionProblems = problems;
   if (capabilities) merged.coreProjectCapabilityMatrix = capabilities;
+  const speakers = optionalReplay(() => hooks.coreProjectSpeakersAlign);
+  const highlights = optionalReplay(() => hooks.coreProjectAgentHighlights);
+  const todoPush = optionalReplay(() => hooks.coreProjectTodoPush);
+  if (speakers) merged.coreProjectSpeakersAlign = speakers;
+  if (highlights) merged.coreProjectAgentHighlights = highlights;
+  if (todoPush) merged.coreProjectTodoPush = todoPush;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -503,6 +516,18 @@ export function projectMeetingTranscriptionProblemsOrFallback<T>(input: string, 
 export function projectCapabilityMatrixOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectCapabilityMatrix, input, decode, pureTS);
+}
+
+export function projectSpeakersAlignOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSpeakersAlign, input, decode, pureTS);
+}
+
+export function projectAgentHighlightsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentHighlights, input, decode, pureTS);
+}
+
+export function projectTodoPushOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoPush, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

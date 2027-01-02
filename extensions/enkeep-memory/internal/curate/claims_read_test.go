@@ -924,8 +924,11 @@ func TestAuditClaimsStateHandWrittenDiffIDs(t *testing.T) {
 	if sum.CiteDiffCount != 1 || !reflect.DeepEqual(sum.CiteDiffIDs, []string{"synth-hd-cite"}) {
 		t.Fatalf("CiteDiff = (%d, %v), want (1, [synth-hd-cite])", sum.CiteDiffCount, sum.CiteDiffIDs)
 	}
-	if sum.MemberExclusionFoldDiffCount != 1 || !reflect.DeepEqual(sum.MemberExclusionFoldDiffIDs, []string{"synth-hd-cls"}) {
-		t.Fatalf("MemberExclusionFoldDiff = (%d, %v), want (1, [synth-hd-cls])", sum.MemberExclusionFoldDiffCount, sum.MemberExclusionFoldDiffIDs)
+	// Restricted member m1 is stripped once in ReadClaimsMembers, so audit
+	// MatchClaims and wire FoldForWire both evaluate only surviving owner m2
+	// (project-greenhouse) and agree across all sessions (0 fold diffs).
+	if sum.MemberExclusionFoldDiffCount != 0 || len(sum.MemberExclusionFoldDiffIDs) != 0 {
+		t.Fatalf("MemberExclusionFoldDiff = (%d, %v), want (0, []) after single-place stripping", sum.MemberExclusionFoldDiffCount, sum.MemberExclusionFoldDiffIDs)
 	}
 }
 

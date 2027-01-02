@@ -86,9 +86,6 @@ type previewTokenStore struct {
 
 func (s *previewTokenStore) StopDeviceSessions(context.Context, time.Time) error  { return nil }
 func (s *previewTokenStore) PruneDeviceSessions(context.Context, time.Time) error { return nil }
-func (s *previewTokenStore) PruneLockTests(context.Context, time.Time) error      { return nil }
-func (s *previewTokenStore) RecoverLockTests(context.Context, time.Time) error    { return nil }
-func (s *previewTokenStore) NextLockTestDue(context.Context) (*time.Time, error)  { return nil, nil }
 
 func newPreviewOriginTestHub(t *testing.T, dir string, store *previewTokenStore) *Hub {
 	t.Helper()

@@ -347,14 +347,7 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 		}
 		counts = &c
 	}
-	switch {
-	case withSpaceOrder:
-		writeJSON(w, spaceOrderedPage{Page: page, Counts: counts, SpaceOrder: h.spaceOrder(opts, own, limited)})
-	case counts != nil:
-		writeJSON(w, sessionlist.PageWithCounts{Page: page, Counts: *counts})
-	default:
-		writeJSON(w, page)
-	}
+	sessioncache.WritePage(w, r, opts, page, counts, withSpaceOrder, func() []sessioncache.SpaceRef { return h.spaceOrder(opts, own, limited) })
 }
 
 // extensionMachines are the machines of the manager whose extension's token r carries, and whether that limits what

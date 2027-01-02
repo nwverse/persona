@@ -14,6 +14,8 @@ struct TodosView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var store = TodoStore.shared
+    /// The DEBUG To-dos triage shadow: an empty stub outside Debug iOS, so production never waits for it.
+    @State private var triageShadow = TriageShadowObserver()
     /// The knowledge-base projects Group By › Project names its sections after.
     @State private var projects = TodoProjects.shared
     @State private var query = ""
@@ -70,12 +72,24 @@ struct TodosView: View {
         return false
     }
 
+    /// Submits the complete To-dos snapshot to the DEBUG shadow; the stub returns immediately on every other build.
+    @discardableResult
+    private func triageShadowSubmit(all: [TodoItem]) -> Int {
+        guard triageShadow.enabled else { return 0 }
+        triageShadow.submit(now: clock, sessions: AppModel.shared.allSessions(inFront: inFront),
+                            todos: all, restored: restored, views: store.views,
+                            calendar: TodoCalendar.userCalendar, includeQuiet: true,
+                            todosRevision: store.todosRevision, viewsRevision: store.viewsRevision)
+        return 0
+    }
+
     var body: some View {
         // a batch's deletes wait out their Undo on this device: their rows are gone from the page meanwhile (#23288)
         let held = bulk.holding
         let all = held.isEmpty ? store.scopedTodos : store.scopedTodos.filter { !held.contains($0.id) }
         let scoped = viewMode == .list && scope != .all ? all.filter(scope.matches) : all
         let searched = viewMode == .list ? scoped.filter(matchesQuery) : []
+        let _ = triageShadowSubmit(all: all)
         let state = viewMode == .list ? listState(all: all, searched: searched) : nil
         // selecting: what the bar acts on, worked out once a draw
         let chosen = picked.flatMap { p in state.map { selection(p, in: $0.result) } }
@@ -128,6 +142,7 @@ struct TodosView: View {
             }
         }
         .devScreen("todos")
+        .onAppear { triageShadow.enable() }
         // selecting: the bar at the bottom is the selection's, not the tabs', as in the Inbox (#2059)
         .toolbar(picked == nil ? .automatic : .hidden, for: .tabBar)
         .sheet(isPresented: $showCreate) {
