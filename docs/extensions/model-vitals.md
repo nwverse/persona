@@ -7,7 +7,7 @@ Model Vitals compares local model speed, reasoning behavior, and tool usage acro
 Metrics are separated by `(model, runtime, effort)` and kept on a rolling 30-day window:
 
 - **Speed**: turn TTFT (time to first token) when explicit first-token timing exists, and step-level estimated TPS (`est`, output tokens divided by total step elapsed time including queueing and setup). The supported transcripts do not record decode-only streaming timing, so no measured decode TPS is reported.
-- **Reasoning**: reasoning-token trigger rate, conditional mean over active reasoning steps, and long reasoning step counts (`>=4k` and `>=8k` tokens). When a runtime or gateway omits reasoning token counts or reports placeholder zeros alongside thinking blocks, a visible-thinking proxy rate is reported separately and never mixed with token-counted metrics.
+- **Reasoning**: reasoning-token trigger rate, conditional mean over active reasoning steps, and long reasoning step counts (`>=4k` and `>=8k` tokens). When a runtime or gateway omits reasoning token counts or reports placeholder zeros alongside thinking blocks, visible-thinking proxy telemetry (visible ratio, deterministic text-estimated token mean, and explicit thinking duration when logged) is reported separately and never mixed with token-counted metrics.
 - **Tool use**: tool-using step ratio, tools per tool step, multi-tool step rate (`>=2` tools in one step), and measurable parallel overlap rate (reported only when every tool call in a multi-tool step carries independent trusted start and completion timestamps whose intervals strictly overlap).
 
 ## Privacy and security boundary

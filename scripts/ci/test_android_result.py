@@ -48,7 +48,7 @@ class AndroidResultTests(unittest.TestCase):
         self.assertEqual(imported, {"argparse", "json", "Path", "sys"})
 
     def test_success_receipt_is_run_and_source_bound(self):
-        receipt = result.bind_receipt(COMMIT, "test-app-debug-core", "success", "success", "success", RUN_ID, RUN_ATTEMPT)
+        receipt = result.bind_receipt(COMMIT, "test-app-debug-core-1", "success", "success", "success", RUN_ID, RUN_ATTEMPT)
         self.assertTrue(receipt["verified"])
         self.assertEqual(receipt["outcome"], "success")
         self.assertEqual((receipt["commit"], receipt["run_id"], receipt["run_attempt"]),
@@ -108,16 +108,16 @@ class AndroidResultTests(unittest.TestCase):
 
     def test_one_missing_lane_keeps_the_other_results_visible_as_incomplete(self):
         for lane in result.LANES[1:]:
-            if lane == "test-app-debug-core":
+            if lane == "test-app-debug-core-1":
                 self.write(lane, checks="failure", job="failure")
             else:
                 self.write(lane)
         published = self.verify()
         self.assertEqual(published["status"], "incomplete")
         self.assertEqual(published["lanes"][result.LANES[0]]["status"], "unavailable")
-        self.assertEqual(published["lanes"]["test-app-debug-core"]["status"], "failed")
+        self.assertEqual(published["lanes"]["test-app-debug-core-1"]["status"], "failed")
         for lane in result.LANES[1:]:
-            if lane != "test-app-debug-core":
+            if lane != "test-app-debug-core-1":
                 self.assertEqual(published["lanes"][lane]["status"], "verified")
 
     def test_completed_lane_failures_remain_failures(self):
@@ -133,8 +133,8 @@ class AndroidResultTests(unittest.TestCase):
         self.assertEqual(result.verify("b" * 40, self.root, RUN_ID, RUN_ATTEMPT)["status"], "invalid")
         self.assertEqual(result.verify(COMMIT, self.root, "999", RUN_ATTEMPT)["status"], "invalid")
         self.assertEqual(result.verify(COMMIT, self.root, RUN_ID, "1")["status"], "invalid")
-        self.write("test-app-debug-core")
-        path = self.root / "receipt-test-app-debug-core.json"
+        self.write("test-app-debug-core-1")
+        path = self.root / "receipt-test-app-debug-core-1.json"
         receipt = json.loads(path.read_text())
         receipt["lane"] = "lint-feature-chat"
         path.write_text(json.dumps(receipt))
@@ -143,14 +143,14 @@ class AndroidResultTests(unittest.TestCase):
     def test_malformed_and_disagreeing_receipts_fail_closed(self):
         (self.root / "receipt-lint-core-module.json").write_text("not json")
         for lane in result.LANES[1:]:
-            if lane == "test-app-debug-core":
+            if lane == "test-app-debug-core-1":
                 self.write(lane, outcome="success", verified=False)
             else:
                 self.write(lane)
         published = self.verify()
         self.assertEqual(published["status"], "invalid")
         self.assertEqual(published["lanes"]["lint-core-module"]["status"], "invalid")
-        self.assertEqual(published["lanes"]["test-app-debug-core"]["status"], "invalid")
+        self.assertEqual(published["lanes"]["test-app-debug-core-1"]["status"], "invalid")
 
     def test_duplicate_receipts_are_invalid(self):
         self.write("lint-core-module")

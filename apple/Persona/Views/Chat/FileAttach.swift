@@ -492,9 +492,10 @@ final class FileAttachments {
     }
 }
 
-/// The files above the input box (#8361): a card each in a row that scrolls sideways, as the photos' strip does.
+/// The files above or embedded inside the input box (#8361): a card each in a row that scrolls sideways, as the photos' strip does.
 struct FileAttachmentsBar: View {
     var files: FileAttachments
+    var embedded = false
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -502,7 +503,9 @@ struct FileAttachmentsBar: View {
                 ForEach(files.items) { item in FileAttachmentCard(item: item, files: files) }
             }
             .padding(.top, Theme.Space.sm) // room for the ✕ above each card, as over a photo
-            .padding(.trailing, Theme.Space.xs)
+            .padding(.leading, embedded ? Theme.Space.m : Theme.Space.flush)
+            .padding(.trailing, embedded ? Theme.Space.m : Theme.Space.xs)
+            .padding(.bottom, embedded ? Theme.Space.xxs : Theme.Space.flush)
         }
         .accessibilityIdentifier("file-attachments")
     }

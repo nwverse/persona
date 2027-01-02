@@ -203,6 +203,55 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInboxSources(input: String): String
 
+    /** Host/debug only. Consume the hub's decorated session in the app, not this node replay. */
+    @JvmStatic external fun projectBotSessions(input: String): String
+
+    @JvmStatic external fun projectPassedUpCards(input: String): String
+
+    @JvmStatic external fun projectChatExport(input: String): String
+
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
+    /** Offline host/debug replays only. Do not authorize actions or open a session from these results. */
+    @JvmStatic external fun projectApprovalPolicy(input: String): String
+
+    @JvmStatic external fun projectScreenLink(input: String): String
+
+    @JvmStatic external fun projectScreenVideo(input: String): String
+
+    /** Offline quality projections only; Android Release has none of these symbols. */
+    @JvmStatic external fun projectScreenTierLadder(input: String): String
+
+    @JvmStatic external fun projectScreenTierSignals(input: String): String
+
+    @JvmStatic external fun projectScreenTierPolicy(input: String): String
+
+    /** Off-thread host/debug only. JSON null is a result; an empty string is a failed call. */
+    @JvmStatic external fun projectTodoWrites(input: String): String
+
+    @JvmStatic external fun projectComments(input: String): String
+
+    @JvmStatic external fun projectMapTiles(input: String): String
+
+    /** Offline snapshots only. Host/debug libraries return an empty string on refusal. */
+    @JvmStatic external fun projectSpeakersAlign(input: String): String
+
+    @JvmStatic external fun projectAgentHighlights(input: String): String
+
+    @JvmStatic external fun projectTodoPush(input: String): String
+
+    /** Offline host/debug checks only. No navigation, task updates or live counts. */
+    @JvmStatic external fun projectPreviewHandoff(input: String): String
+
+    @JvmStatic external fun projectPlanContinuation(input: String): String
+
+    @JvmStatic external fun projectPersonaCards(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

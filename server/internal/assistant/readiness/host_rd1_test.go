@@ -24,13 +24,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -438,25 +435,9 @@ func (h *hostRD1) profileChanged(context.Context) {
 
 // The readiness's Host, as the assembly readiness Host answers it.
 
-// HistoryTimeout is the root's historyTimeout (fleet_ix.go), which no moved test shortens.
-func (h *hostRD1) HistoryTimeout() time.Duration { return 5 * time.Second }
-
-func (h *hostRD1) LatestTurnError(sess proto.Session) (text, kind string) {
-	return latestTurnErrorRD1(sess)
-}
-
 func (h *hostRD1) MainChat(ctx context.Context) (machine, conversation string, replaced bool) {
 	v := h.settingsNow(ctx)
 	return v.MachineID, v.Main, len(v.Former) > 0
-}
-
-// MainLauncherNow is the root's mainLauncherNow (profile.go).
-func (h *hostRD1) MainLauncherNow(ctx context.Context) string {
-	binding, err := h.models.ResolveModel(ctx, models.PurposeMain)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimPrefix(binding.Provider, "launcher.")
 }
 
 // MainSession is the root's readinessMain (fleet_machines.go) for a Service with no fleet: the main conversation as
@@ -472,20 +453,12 @@ func (h *hostRD1) MainSession(ctx context.Context, machine, main string) (proto.
 			if text, kind := turnErrorRD1(sess); text != "" && sess.TurnError == "" {
 				sess.TurnError, sess.TurnErrorKind = text, kind
 			}
-			sess.TurnErrorCode = sessionTurnErrorCodeRD1(sess)
+			sess.TurnErrorCode = models.SessionTurnErrorCode(sess)
 			return sess, true
 		}
 	}
 	return proto.Session{}, false
 }
-
-func (h *hostRD1) Models() *models.Component { return h.models }
-
-func (h *hostRD1) SessionTurnErrorCode(sess proto.Session) string {
-	return sessionTurnErrorCodeRD1(sess)
-}
-
-func (h *hostRD1) TurnErrorCode(text string) string { return turnErrorCodeRD1(text) }
 
 // modelsHostRD1 is the models' Host of one Service (kernel/assembly/models.go's modelsHost), sharing its settings.
 type modelsHostRD1 struct {
@@ -562,7 +535,11 @@ func newServiceOnRD1(t testing.TB, f *hubRD1, st platform.Store) *Component {
 	h := &hostRD1{hubRD1: f, prefs: &settingsBookRD1{}, mux: http.NewServeMux()}
 	h.models = models.New(&modelsHostRD1{hostRD1: h})
 	h.models.SetModelsSecret(secretkey.NewWithFallback(""))
-	c := New(h)
+	c := New(h, WithCollaborators(
+		func() *models.Component { return h.models },
+		func() time.Duration { return 5 * time.Second },
+		nil,
+	))
 	c.Routes()
 	f.fakeModel(t)
 	h.models.AllowAllDiscovered(true) // the root's withSettings: the fake hub's synthetic launchers start everywhere
@@ -608,7 +585,7 @@ func setSettingsRD1(t testing.TB, s *Component, fn func(*settingsRD1)) {
 // setModelRD1 is the root's setModel: purpose set to b in the model configuration of s's Service.
 func setModelRD1(t *testing.T, s *Component, purpose string, b assistantwire.ModelBinding) {
 	t.Helper()
-	m := s.host.Models()
+	m := s.modelsComp()
 	r, err := m.ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
@@ -736,139 +713,10 @@ func authAsksInFlightRD1(s *Component) int {
 // limitTextRD1 is the root's limitText (testkit_fleet_test.go): Claude Code's words for a session limit.
 const limitTextRD1 = "You've hit your session limit · resets 4:20pm (UTC)"
 
-// The root's turn errors (fleet.go, turn_error_desync.go), copied as they are: what the root's Host answers the
-// readiness with, and what readinessMain decorates the main conversation with.
-
 // turnErrorRD1 is fleet.go's turnError.
 func turnErrorRD1(sess proto.Session) (text, kind string) {
 	if sess.State != proto.StateUnread && sess.State != proto.StateIdle {
 		return "", ""
 	}
-	return latestTurnErrorRD1(sess)
-}
-
-// latestTurnErrorRD1 is fleet.go's latestTurnError.
-func latestTurnErrorRD1(sess proto.Session) (text, kind string) {
-	kind = strings.TrimSpace(sess.TurnErrorKind)
-	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, kind
-	}
-	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, kind
-	}
-	if kind != "" {
-		return "", kind
-	}
-	return "", ""
-}
-
-// rateLimitedRD1 is fleet.go's rateLimited.
-var rateLimitedRD1 = lazyre.New(`(?i)\b429\b|rate[ _-]?limit|too many requests|usage limit`)
-
-// turnErrorCodeRD1 is fleet.go's turnErrorCode.
-func turnErrorCodeRD1(text string) string {
-	if code := proto.UnrecoverableTurnErrorCode(text); code != "" {
-		return code
-	}
-	t := strings.TrimSpace(text)
-	switch {
-	case strings.HasPrefix(strings.ToLower(t), "not logged in"):
-		return proto.TurnErrorNotLoggedIn
-	case strings.Contains(t, "There's an issue with the selected model"):
-		return proto.TurnErrorModelRoute
-	case assistantwire.ToolSearchRefused(t):
-		// Before the classes below: a gateway's words for it may say "not supported" next to "model". The node resent
-		// the turn once with every tool loaded and starts the conversation that way from now on (#10365).
-		return proto.TurnErrorToolSearchUnsupported
-	case assistantwire.ImageLimitErrorText(t):
-		// Accumulated pictures pushed the request past the model API's size or multi-image limit (#13045).
-		return proto.TurnErrorImagesTooLarge
-	case assistantwire.ContextTooLongErrorText(t):
-		// The conversation's input exceeded the context/gateway length ceiling, including the numeric
-		// "prompt length <N> exceeds max length <M>" forms (#24951). After the image class (an image overflow can
-		// also phrase a size limit) and before account-exhausted/launcher classes, preserving the shared chain's
-		// precedence ToolSearchRefused -> Image -> ContextTooLong -> AccountExhausted -> ClassifyLauncherError.
-		return proto.TurnErrorContextTooLong
-	case modelretry.AccountExhausted(t):
-		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
-		return proto.TurnErrorUpstreamUnavailable
-	case modelretry.CapacityUnavailable(t):
-		// Transient upstream model-capacity shortage (#26409): ahead of model_route in case the message also names the model.
-		return proto.TurnErrorCapacityUnavailable
-	}
-	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
-	case models.ErrKindUsageLimit:
-		return proto.TurnErrorRateLimited
-	case models.ErrKindUpstream:
-		return proto.TurnErrorUpstreamUnavailable
-	case models.ErrKindAuth:
-		return proto.TurnErrorAuthFailed
-	case models.ErrKindModelRoute:
-		return proto.TurnErrorModelRoute
-	}
-	if rateLimitedRD1.MatchString(t) {
-		return proto.TurnErrorRateLimited
-	}
-	return ""
-}
-
-// fallbackModelMissingRD1 is fleet.go's fallbackModelMissing.
-var fallbackModelMissingRD1 = lazyre.New(`(?i)\b404\b|\bmodel_not_found\b`)
-
-// sessionTurnErrorCodeRD1 is fleet.go's sessionTurnErrorCode.
-func sessionTurnErrorCodeRD1(c proto.Session) string {
-	if c.TurnError == "" && c.TurnErrorCode != proto.TurnErrorRateLimited {
-		return ""
-	}
-	code := turnErrorCodeRD1(c.TurnError)
-	if proto.UnrecoverableTurnErrorCode(c.TurnError) != "" {
-		return code
-	}
-	if c.TurnErrorKind == proto.TurnErrorUsageLimit || code == "" && c.TurnErrorCode == proto.TurnErrorRateLimited {
-		return proto.TurnErrorRateLimited
-	}
-	if f := c.ModelFallback; f != nil && f.Subtype == "model_refusal_fallback" && f.FallbackModel != "" {
-		if c.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable ||
-			c.TurnErrorKind != proto.TurnErrorTransient && fallbackModelMissingRD1.MatchString(c.TurnError) &&
-				(code == proto.TurnErrorModelRoute || strings.Contains(strings.ToLower(c.TurnError), "model_not_found")) {
-			return proto.TurnErrorModelFallbackUnavailable
-		}
-	}
-	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
-	if code == "" && runtimeStepDesyncRD1(c) {
-		return proto.TurnErrorRuntimeStepDesync
-	}
-	// Preserve the runtime's own foreground_unconfirmed (#39600): an unknown outcome is not a model failure.
-	if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
-		return proto.TurnErrorForegroundUnconfirmed
-	}
-	// turn_error_desync.go's upstreamInvalidArgument: the runtime's bare 400 keeps its code over a 400's words.
-	if c.TurnErrorCode == proto.TurnErrorUpstreamInvalidArgument && c.TurnErrorKind == proto.TurnErrorTransient &&
-		turnrecovery.InvalidArgumentWords(c.TurnError) {
-		return proto.TurnErrorUpstreamInvalidArgument
-	}
-	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
-	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
-	if c.TurnErrorCode == proto.TurnErrorCapacityUnavailable &&
-		(code == "" || code == proto.TurnErrorCapacityUnavailable ||
-			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
-		return proto.TurnErrorCapacityUnavailable
-	}
-	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
-	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
-	if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable &&
-		(code == "" || code == proto.TurnErrorUpstreamUnavailable ||
-			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
-		return proto.TurnErrorUpstreamUnavailable
-	}
-	return code
-}
-
-// desyncErrorRD1 is turn_error_desync.go's desyncError.
-var desyncErrorRD1 = lazyre.New(`^agent executor error: expected (?:pending )?tool step at index \d+, got (?:status CORTEX_STEP_STATUS_[A-Z_]+|CORTEX_STEP_TYPE_[A-Z_]+)\b`)
-
-// runtimeStepDesyncRD1 is turn_error_desync.go's runtimeStepDesync.
-func runtimeStepDesyncRD1(c proto.Session) bool {
-	return c.TurnErrorCode == proto.TurnErrorRuntimeStepDesync && c.TurnErrorKind == proto.TurnErrorTransient &&
-		desyncErrorRD1.MatchString(strings.TrimSpace(c.TurnError))
+	return models.LatestTurnError(sess)
 }

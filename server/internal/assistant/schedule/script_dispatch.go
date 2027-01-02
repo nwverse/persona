@@ -502,6 +502,6 @@ func (c *Component) recordDispatchRun(r ScheduleRun) {
 		c.host.Logf("save schedule script run: %v", err)
 	}
 	sc.Mu.Unlock()
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 }

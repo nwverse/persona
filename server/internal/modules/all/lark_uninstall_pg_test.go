@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
+	botsyncstore "github.com/nwverse/persona/server/internal/botport/syncstore"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -165,10 +166,11 @@ func TestTheExtensionStaysWhileItHasTheSync(t *testing.T) {
 	}
 	var tablesHold syncstore.Digest
 	var last int64
-	if err := d.ReadLarkSync(ctx, hubSaved{&tablesHold, &last}); err != nil || tablesHold.String() != had {
+	ss := botsyncstore.NewFromDB(d)
+	if err := ss.ReadLarkSync(ctx, hubSaved{&tablesHold, &last}); err != nil || tablesHold.String() != had {
 		t.Fatalf("back are %s, the extension had %s: %v", tablesHold.String(), had, err)
 	}
-	if held, err := d.LarkSyncTenure(ctx); err != nil || held.Owner != capabilitywire.OwnerBuiltin {
+	if held, err := ss.LarkSyncTenure(ctx); err != nil || held.Owner != capabilitywire.OwnerBuiltin {
 		t.Fatalf("%+v %v", held, err)
 	}
 	if code, out := uninstall(successor, "drop"); code != http.StatusOK {

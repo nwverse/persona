@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -17,10 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -29,13 +31,13 @@ import (
 // (and a hook's), so an assistant conversation that `cd`s into a skill's folder had its latest cwd there, and the
 // hub took it for an agent. An assistant or health conversation is where it started; an agent is where it is now.
 
-func quickMetaOf(t *testing.T, path string) quickMeta {
+func quickMetaOf(t *testing.T, path string) metadata.Meta {
 	t.Helper()
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return readQuickMeta(path, st)
+	return metadata.Read(path, st)
 }
 
 // The exact drift: a transcript whose first lines have the assistant (or health) directory as cwd and whose later
@@ -64,8 +66,8 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 	} {
 		p := writeDrift(t, home, "aaaaaaaa-0000-0000-0000-00000000000"+string(rune('1'+i)), c.start, c.later)
 		m := quickMetaOf(t, p)
-		if m.cwd != c.want || m.start != c.start {
-			t.Errorf("%s: cwd %q start %q, want cwd %q start %q", c.name, m.cwd, m.start, c.want, c.start)
+		if m.Tail().Cwd != c.want || m.Tail().Start != c.start {
+			t.Errorf("%s: cwd %q start %q, want cwd %q start %q", c.name, m.Tail().Cwd, m.Tail().Start, c.want, c.start)
 		}
 	}
 	// A Codex rollout says its directory once, in session_meta: a later turn's directory does not move it.
@@ -75,8 +77,8 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if m := quickMetaOf(t, rollout); m.cwd != "/work/app" {
-		t.Errorf("a Codex rollout's cwd: %q", m.cwd)
+	if m := quickMetaOf(t, rollout); m.Tail().Cwd != "/work/app" {
+		t.Errorf("a Codex rollout's cwd: %q", m.Tail().Cwd)
 	}
 }
 
@@ -102,32 +104,32 @@ func TestMetaWithoutAHeadGoesByTheAssistantProject(t *testing.T) {
 		}
 		return p
 	}
-	meta := func(p string) quickMeta {
+	meta := func(p string) metadata.Meta {
 		st, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return n.meta(p, st)
+		return n.metadata().Read(p, st)
 	}
 	assistant, health := identity.AssistantDir(n.home), identity.HealthDir(n.home)
-	own := n.assistantProject()
+	own := sessionexec.AssistantProjectName(n.home)
 	p := write(own, "cccccccc-0000-0000-0000-000000000001", assistant, filepath.Join(assistant, ".claude", "skills", "x"))
-	if m := meta(p); m.start != "" || m.cwd != assistant {
-		t.Errorf("the assistant's project: start %q cwd %q, want no start and %q", m.start, m.cwd, assistant)
+	if m := meta(p); m.Tail().Start != "" || m.Tail().Cwd != assistant {
+		t.Errorf("the assistant's project: start %q cwd %q, want no start and %q", m.Tail().Start, m.Tail().Cwd, assistant)
 	}
 	p = write(strings.TrimSuffix(own, "-assistant")+"-health", "cccccccc-0000-0000-0000-000000000002", health, filepath.Join(health, "reports"))
-	if m := meta(p); m.cwd != health {
-		t.Errorf("the health project: cwd %q, want %q", m.cwd, health)
+	if m := meta(p); m.Tail().Cwd != health {
+		t.Errorf("the health project: cwd %q, want %q", m.Tail().Cwd, health)
 	}
 	p = write("-src-app", "cccccccc-0000-0000-0000-000000000003", "/src/app", "/src/app/web")
-	if m := meta(p); m.cwd != "/src/app/web" {
-		t.Errorf("an agent's project: cwd %q", m.cwd)
+	if m := meta(p); m.Tail().Cwd != "/src/app/web" {
+		t.Errorf("an agent's project: cwd %q", m.Tail().Cwd)
 	}
 	// The names a symlinked home or the former state directory give the project are not mapped back: lossy.
-	if d := n.assistantDirOfProject("-data-home-me--persona-assistant"); d != "" {
+	if d := sessionexec.AssistantProjectOf(n.home, "-data-home-me--persona-assistant"); d != "" {
 		t.Errorf("another home's assistant project mapped to %q", d)
 	}
-	if d := n.assistantDirOfProject(own + "-bin"); d != "" {
+	if d := sessionexec.AssistantProjectOf(n.home, own+"-bin"); d != "" {
 		t.Errorf("a project next to the assistant's mapped to %q", d)
 	}
 }
@@ -163,11 +165,11 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 	}
 	rows := func() map[string]proto.Session {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
 		out := map[string]proto.Session{}
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			out[s.SessionID] = s
 		}
 		return out
@@ -295,10 +297,10 @@ func TestStoppedAssistantConversationStaysPut(t *testing.T) {
 	n.mu.Unlock()
 	row := func() proto.Session {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
-		for _, s := range n.sessionList(context.Background(), false) {
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == sidA {
 				return s
 			}

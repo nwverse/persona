@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -48,10 +49,10 @@ func TestReadsOfAnUnknownSessionAreNotFound(t *testing.T) {
 		t.Errorf("user_inputs: want not_found (unknown_session), got code %q: %v", runtimeextras.RPCCode(err), err)
 	}
 	// A subagent of a session with no transcript is not there either, for its session's reason.
-	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+subagentSep+`a1"}`)); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+	if _, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+unknown+stream.SubagentSep+`a1"}`)); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
 		t.Errorf("subagent: want not_found (unknown_session), got code %q: %v", runtimeextras.RPCCode(err), err)
 	}
-	if _, err := n.file(unknown); err == nil || runtimeextras.RPCCode(err) != "" || err.Error() != words {
+	if _, err := n.files().Open(unknown); err == nil || runtimeextras.RPCCode(err) != "" || err.Error() != words {
 		t.Errorf("file: want the plain error %q, got code %q: %v", words, runtimeextras.RPCCode(err), err)
 	}
 
@@ -86,7 +87,7 @@ func TestReadsOfAGoneTranscriptAreNotFound(t *testing.T) {
 			{"session.item", `{"session_id":"` + id + `","item_id":"x"}`},
 			{"session.image", `{"session_id":"` + id + `","item_id":"x"}`},
 			{"session.visualization", `{"session_id":"` + id + `","item_id":"x"}`},
-			{"session.items", `{"session_id":"` + id + subagentSep + `a1","turns":2}`}, // its subagent: its reason
+			{"session.items", `{"session_id":"` + id + stream.SubagentSep + `a1","turns":2}`}, // its subagent: its reason
 		} {
 			res, err := n.handle(context.Background(), call.method, json.RawMessage(call.params))
 			var re *rpc.Error
@@ -96,7 +97,7 @@ func TestReadsOfAGoneTranscriptAreNotFound(t *testing.T) {
 		}
 	}
 	// Its watch still waits for the transcript, as for a session that has just started (pending_watch_test.go).
-	if err := n.watch(agent, 0); err != nil {
+	if err := n.WatchFor(context.Background(), agent, 0); err != nil {
 		t.Errorf("watch: %v", err)
 	}
 	n.unwatch(agent)
@@ -130,7 +131,7 @@ func TestReadsGiveNoReasonTheyCannotKnow(t *testing.T) {
 	if err := read(runtime); runtimeextras.RPCCode(err) != codeNotFound || err.Error() != fmt.Sprintf(words, runtime) || notFoundReason(err) != "" {
 		t.Errorf("a runtime's conversation while it is away: want not_found without a reason, got %q %v", notFoundReason(err), err)
 	}
-	if err := read(runtime + subagentSep + "a1"); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" {
+	if err := read(runtime + stream.SubagentSep + "a1"); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" {
 		t.Errorf("a runtime's subagent: want not_found without a reason, got %q %v", notFoundReason(err), err)
 	}
 
@@ -156,7 +157,7 @@ func TestAnOlderPageOfAGoneTranscriptEndsPaging(t *testing.T) {
 		return n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`",`+params+`}`))
 	}
 	for _, params := range []string{`"before_seq":40,"turns":2`, `"before_seq":40,"limit":80`} {
-		for _, id := range []string{known, known + subagentSep + "a1"} { // the session's chat and its subagent's
+		for _, id := range []string{known, known + stream.SubagentSep + "a1"} { // the session's chat and its subagent's
 			res, err := page(id, params)
 			if b, _ := json.Marshal(res); err != nil || string(b) != `{"has_more":false,"items":[]}` {
 				t.Errorf("%s of %s: want an empty last page, got %s %v", params, id, b, err)

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 		defer nowMu.Unlock()
 		return now
 	}))
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	for i, id := range []string{archived, helper, running} {
 		writeClaudeRun(t, dir, id, time.Duration(i+1)*time.Minute, "sdk-cli", "sdk-cli")
@@ -89,7 +90,7 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 	waitFor(t, "listed again", func() bool { return listed(t, n)[archived].Status == proto.StatusOffline })
 	host.conn.Close()
 	waitFor(t, "the runtime left", func() bool { return listed(t, n)[running].Status == proto.StatusOffline })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	if listed(t, n)[archived].Status != proto.StatusOffline {
 		t.Fatal("the archived session went with the runtime at once")
 	}
@@ -103,7 +104,7 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 	if got := n.runtimes.UnlistedTranscripts(); got != nil {
 		t.Fatalf("still named after it stayed away: %v", got)
 	}
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	if got := listed(t, n); got[archived].SessionID != "" || got[running].SessionID != "" {
 		t.Fatalf("sessions of a runtime that stayed away are still listed: %q %q", got[archived].Status, got[running].Status)
 	}
@@ -124,7 +125,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 		defer nowMu.Unlock()
 		return now
 	}))
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeClaudeRun(t, filepath.Join(n.home, ".claude", "projects", "-src-app"), transcript, time.Minute, "sdk-cli", "sdk-cli")
 	host := dialRuntime(t, n, paseoHello())
 	row := map[string]any{"session_id": "paseo-a1", "transcript": transcript, "agent": "claude", "title": "Fix the build",
@@ -134,7 +135,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	}
 	push()
 	waitFor(t, "listed under its own id", func() bool { return listed(t, n)["paseo-a1"].Status == proto.StatusOffline })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	if s := got["paseo-a1"]; s.SourceKind != proto.SourceRuntime || s.Title != "Fix the build" || s.LastText != "done" {
 		t.Fatalf("listed as %+v", s)
@@ -158,7 +159,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	// A list that names the transcript as well: the row that names it is the conversation.
 	push(transcript)
 	waitFor(t, "named", func() bool { return n.runtimes.UnlistedTranscripts()[transcript] })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	if got := listed(t, n); got["paseo-a1"].Status != proto.StatusOffline || got[transcript].SessionID != "" {
 		t.Fatalf("listed %q and %q", got["paseo-a1"].Status, got[transcript].Status)
 	}
@@ -169,7 +170,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	waitFor(t, "named no more", func() bool { return n.runtimes.UnlistedTranscripts() == nil })
 	host.conn.Close()
 	waitFor(t, "the runtime left", func() bool { return runtimeGone(n, "paseo") })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got = listed(t, n)
 	if s := got["paseo-a1"]; s.Status != proto.StatusOffline || s.SourceKind != proto.SourceRuntime || s.LastText != "done" {
 		t.Fatalf("listed while away as %+v", s)

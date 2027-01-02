@@ -21,9 +21,6 @@ type allFeedHost struct {
 }
 
 func (h allFeedHost) Store() platform.Store { return h.store }
-func (h allFeedHost) RawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
-	return feedwindow.AllFeedItems(ctx, h.store, conversation, since)
-}
 
 func TestBranchArchiveCollectsMoreThanFiveHundredFeedRows(t *testing.T) {
 	database := openRewindDB(t)
@@ -47,7 +44,13 @@ func TestBranchArchiveCollectsMoreThanFiveHundredFeedRows(t *testing.T) {
 		}
 	}
 
-	c := New(allFeedHost{fakeHost{platformtest.NewBase(t)}, database})
+	c := New(allFeedHost{fakeHost{platformtest.NewBase(t)}, database}, WithBranchFeed(
+		nil,
+		func(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+			return feedwindow.AllFeedItems(ctx, database, conversation, since)
+		},
+		nil,
+	))
 	cutoff := base.Add(519*time.Second + 500*time.Millisecond)
 	target := proto.Item{ID: "u2#0", Seq: 520, TS: cutoff, Role: "user", Kind: proto.KindText, Text: "rewind here"}
 	b := &rewoundBranch{machine: "server", sid: conversation, history: "h1", assistant: true, target: target,

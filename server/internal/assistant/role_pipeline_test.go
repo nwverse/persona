@@ -17,10 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1245,28 +1243,6 @@ func TestRolePipelineReportToolDoesNotInterceptWhileOff(t *testing.T) {
 	}
 }
 
-// Rejected investigation findings on a non-multi-issue RolePipeline task must fail atomically before
-// mutating RolePipeline state into needs_user/blocked without delivering a supervision signal.
-func TestRolePipelineReportToolRejectsDisallowedFindingsBeforePipelineMutation(t *testing.T) {
-	s, f, todo := newSupervisedServiceOn(t, nil)
-	enablePipelineOffline(t, s)
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{
-		{Role: "@codeinsight", Prompt: "investigate the change"},
-		{Role: "@review", Prompt: "review the change"},
-	})
-	s.bindTestRoleStage(t.Context(), todo.ID, 0, "box", "s1", "claude", "", "/code/app", false, false, time.Now())
-
-	before := mustRolePipeline(t, s, todo.ID)
-	raw := json.RawMessage(`{"kind":"blocked","text":"Blocked on environment setup.","findings":[{"id":"f1","summary":"env broken","next":"fix env","source":"test"}]}`)
-	if _, err := s.reportToSupervisor(t.Context(), "box", "s1", raw, time.Now()); err == nil || !strings.Contains(err.Error(), "multi_issue_report") {
-		t.Fatalf("expected multi_issue_report refusal, got err=%v", err)
-	}
-	after := mustRolePipeline(t, s, todo.ID)
-	if after.Revision != before.Revision || after.State != assistantwire.RolePipelineRunning || len(after.Attempts) != 0 {
-		t.Fatalf("disallowed findings half-mutated pipeline: before=%+v after=%+v", before, after)
-	}
-}
 func TestOwnerUserCheckPassCompletesThePipelineAndCompletedCannotBeCancelled(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)
 	enablePipelineOffline(t, s)
@@ -1956,14 +1932,15 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
 }
 
-func TestInboxReviewsKeepTheHardGuard(t *testing.T) {
-	s, _ := newQuietService(t)
-	require(t, s.trustsReviews(t.Context(), "conv1", "", true) && !s.trustsReviews(t.Context(), "conv1", "ib_1", false) &&
-		!s.trustsReviews(t.Context(), conversationhistory.OriginInbox, "", false) && !s.trustsReviews(requestrole.WithVisitor(t.Context(), "guest"), "conv1", "", false), "who is trusted")
-	for _, todo := range []todobook.Todo{{ID: "t_own", Origin: "conv1"}, {ID: "t_inbox", Origin: "conv1", InboxItem: "ib_1"}, {ID: "t_outside", Origin: conversationhistory.OriginInbox}} {
-		putTodo(s, todo)
-	} // the check before a start asks about the same to-do as the start
-	for task, want := range map[*PlanTask]bool{{TodoID: "t_own"}: true, {Supervisor: "conv1"}: true, {TodoID: "t_inbox"}: false, {ReuseTodo: "t_inbox", Supervisor: "conv1"}: false, {TodoID: "t_outside", Supervisor: "conv1"}: false, {InboxItem: "ib_2", Supervisor: "conv1"}: false} {
-		require(t, s.trustsTaskReviews(t.Context(), task) == want, "%s%s is trusted: %t", task.TodoID, task.ReuseTodo, !want)
+// A turn an external watch opened is over when a later stage starts, and only a plan remembers it.
+func TestAWokenTurnReadsOnlyThroughAPlan(t *testing.T) {
+	for _, woken := range []bool{false, true} {
+		s, f, _ := newDispatchService(t, true)
+		if woken {
+			s.noteExternalWatchWake("server", "conv1", "w_1", time.Now(), time.Now())
+		}
+		out, err := s.runTool(t.Context(), "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Read the code.","capability":"readonly"}`))
+		require(t, (err != nil && strings.Contains(err.Error(), "use task_plan")) == woken && (len(f.starts) == 0) == woken, "woken %t: %d started: %s %v", woken, len(f.starts), out, err)
+		require(t, s.startsInPlan(t.Context(), "conv1", PlanTask{Readonly: true}) == woken, "woken %t: the plan does not remember it", woken)
 	}
 }

@@ -8,15 +8,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    prompt_cache: Record<PromptCacheEstimateInput>,
+struct Request<'a> {
+    #[serde(borrow)]
+    prompt_cache: Record<PromptCacheEstimateInput<'a>>,
     now: Time,
     price: Option<Record<Rates>>,
 }
 
 #[derive(Deserialize)]
-struct PromptCacheEstimateInput {
-    expires_at: String,
+struct PromptCacheEstimateInput<'a> {
+    #[serde(borrow)]
+    expires_at: std::borrow::Cow<'a, str>,
     #[serde(deserialize_with = "word")]
     ttl: PromptCacheLifetime,
     rewrite_tokens: u64,
@@ -45,7 +47,7 @@ struct Estimate {
     extra_usd: Option<f64>,
 }
 
-impl PromptCacheEstimateInput {
+impl PromptCacheEstimateInput<'_> {
     fn extra_usd(&self, price: &Rates) -> Option<f64> {
         if self.rewrite_tokens == 0 {
             return None;

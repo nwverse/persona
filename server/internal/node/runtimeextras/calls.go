@@ -113,31 +113,6 @@ func PreserveRuntimeDispatchCtx(ctx context.Context, d RuntimeDispatchCtx, expec
 	return context.WithValue(ctx, runtimeDispatchCtxKey{}, d)
 }
 
-// ParseRouteParamStrict extracts an optional manager-supplied `route` from RPC params, distinguishing an absent or
-// null route from an explicitly supplied malformed route.
-func ParseRouteParamStrict(params json.RawMessage) (route proto.SessionRouteRef, present, valid bool) {
-	if !bytes.Contains(params, []byte(`"route"`)) {
-		return proto.SessionRouteRef{}, false, false
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(params, &fields) != nil {
-		return proto.SessionRouteRef{}, false, false
-	}
-	raw, ok := fields["route"]
-	if !ok {
-		return proto.SessionRouteRef{}, false, false
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return proto.SessionRouteRef{}, false, false
-	}
-	var r proto.SessionRouteRef
-	if json.Unmarshal(trimmed, &r) != nil || !r.Valid() {
-		return r, true, false
-	}
-	return r, true, true
-}
-
 // TrackerScopeKey builds a generation-scoped tracker key when serial > 0, preserving sessionID for non-runtime sessions.
 func TrackerScopeKey(sessionID string, serial int, gen uint64) string {
 	if sessionID == "" || serial <= 0 {
@@ -216,15 +191,6 @@ func MergeRetireGuardResult(closed bool, token string) map[string]any {
 	out := map[string]any{"closed": closed, "guard_verified": true}
 	if token != "" {
 		out["retirement_token"] = token
-	}
-	return out
-}
-
-// ArchiveCallParams builds the companion session.archive / session.unarchive RPC parameters.
-func ArchiveCallParams(sessionID, retirementToken string) map[string]any {
-	out := map[string]any{"session_id": sessionID}
-	if retirementToken = strings.TrimSpace(retirementToken); retirementToken != "" {
-		out["retirement_token"] = retirementToken
 	}
 	return out
 }

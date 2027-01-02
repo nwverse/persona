@@ -297,6 +297,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relay.M
 		if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.HoldsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
 			return superviseRoundReply{}, false, err
 		}
+		ctx = models.WithRelayedSend(ctx)
 	}
 	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
 	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && agentdelivery.RelayWords(text) == "" {

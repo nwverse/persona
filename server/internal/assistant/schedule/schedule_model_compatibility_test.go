@@ -75,7 +75,7 @@ func TestRoutinePartialUpdateChecksTheMergedModel(t *testing.T) {
 			old := Task{ID: "job", Title: "Daily", Prompt: "Old prompt", Repeat: RepeatDaily, Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "main"}
 			c, _, st := newModelCompatibilityFixture(t, old)
 			setModel(t, c, "task.job", tc.saved)
-			before, err := c.host.Models().ModelRecord(t.Context(), "task.job")
+			before, err := c.modelsComp().ModelRecord(t.Context(), "task.job")
 			if err != nil || before.Binding != tc.saved {
 				t.Fatalf("fixture binding = %+v, %v; want %+v", before.Binding, err, tc.saved)
 			}
@@ -84,7 +84,7 @@ func TestRoutinePartialUpdateChecksTheMergedModel(t *testing.T) {
 			if st.taskPuts != 0 {
 				t.Fatalf("task writes = %d, want validation before the edit", st.taskPuts)
 			}
-			got, err := c.host.Models().ModelRecord(t.Context(), "task.job")
+			got, err := c.modelsComp().ModelRecord(t.Context(), "task.job")
 			if err != nil || got.Binding != tc.saved {
 				t.Fatalf("saved binding = %+v, %v; want %+v", got.Binding, err, tc.saved)
 			}
@@ -99,7 +99,7 @@ func TestRoutineLauncherSwitchUsesTheNewDefault(t *testing.T) {
 	if _, err := c.ToolScheduleRoutine(t.Context(), "server", "main", json.RawMessage(`{"id":"job","launcher":"agy"}`)); err != nil {
 		t.Fatalf("launcher switch with its default model refused: %v", err)
 	}
-	got, err := c.host.Models().ModelRecord(t.Context(), "task.job")
+	got, err := c.modelsComp().ModelRecord(t.Context(), "task.job")
 	if err != nil || got.Binding.Provider != "launcher.agy" || got.Binding.Model != "" {
 		t.Fatalf("binding after launcher switch = %+v, %v", got.Binding, err)
 	}
@@ -219,7 +219,7 @@ func TestLegacyMismatchCanBePausedDeletedOrRepaired(t *testing.T) {
 		if _, err := c.ToolScheduleRoutine(t.Context(), "server", "main", json.RawMessage(`{"id":"job","model":"gemini-test-pro"}`)); err != nil {
 			t.Fatalf("repair refused: %v", err)
 		}
-		got, err := c.host.Models().ModelRecord(t.Context(), "task.job")
+		got, err := c.modelsComp().ModelRecord(t.Context(), "task.job")
 		if err != nil || got.Binding.Provider != "launcher.agy" || got.Binding.Model != "gemini-test-pro" {
 			t.Fatalf("repaired binding = %+v, %v", got.Binding, err)
 		}

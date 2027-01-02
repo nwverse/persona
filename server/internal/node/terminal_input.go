@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
@@ -33,7 +35,7 @@ func (n *Node) terminalRoutes() termflow.Routes {
 func (n *Node) sender() termflow.Sender {
 	routes := n.terminalRoutes()
 	resume := termflow.NewResume(n.hosts, &n.panes, n, n)
-	return termflow.NewSender(routes, resume, n.terminalEdits(), n.stops(), &n.checkpoints, &n.starts, n.books().Switches(), n, n, n, n)
+	return termflow.NewSender(routes, resume, n.terminalEdits(), n.stops(), &n.checkpoints, &n.sessionLaunch, n.books().Switches(), n, n, n, n)
 }
 
 func (n *Node) startShell(launch host.Launcher) startfile.Shell {
@@ -44,11 +46,11 @@ func (n *Node) startShell(launch host.Launcher) startfile.Shell {
 }
 
 func (n *Node) starter(ctx context.Context, launch host.Launcher) termflow.Starter {
-	var backend termflow.WorkspaceLaunch
+	var workspace sessionexec.WorkspaceLaunch
 	if b := localws.LaunchFrom(ctx); b != nil {
-		backend = b
+		workspace = b
 	}
-	return termflow.NewStarter(launch, n, n.startShell(launch), backend, adoptedPane(ctx) != nil)
+	return termflow.NewStarter(launch, n, n.startShell(launch), workspace, adoptedPane(ctx) != nil)
 }
 
 func (*Node) StartScope(anchor string, shells ...string) string {

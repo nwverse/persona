@@ -746,6 +746,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "which launcher (model) new Persona conversations start with by default",
 			Value: "a launcher name from this setting's get",
 		},
+		MachineIDKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_machine_id"),
+			About: "which computer new Persona conversations and defaults inheriting the assistant placement run on by default; " +
+				"changing it moves future conversations immediately while existing conversations (including the main conversation) " +
+				"keep running where they are. Every change requires owner confirmation",
+			Value: "a registered computer ID from this setting's get",
+		},
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
@@ -842,11 +849,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.memory_applicability": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
 			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
-				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"where/who/when blocks. On: an entry with a block is checked against the current " +
 				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
 				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
-				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
-				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"and per-turn deduplication rules are unchanged. Delivery journaling is independent of this switch: the manager records " +
+				"the extension-local entry ids actually delivered, the rendered byte total for each row, the conversation, role, " +
+				"space/project, scene and time for 30 days; entry text is never recorded and the " +
 				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
 				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
 			Value: "true or false (default false)",
@@ -1030,6 +1038,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
+	MachineIDKey:                                    "title_machine_id",
 	LaunchersHiddenKey:                              "title_launcher",
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",

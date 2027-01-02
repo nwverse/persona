@@ -66,7 +66,7 @@ func TestSessionsSearchFindsAnOpenSessionAgainOnEverySearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, when := range []string{"open session", "the same search again"} {
-		reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "quokkaretry42"})
+		reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "quokkaretry42"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +104,7 @@ func TestSessionsSearchSecondCodexHomeAnswersListedSessionIDs(t *testing.T) {
 	for _, thread := range []string{appChat, rolloutThread} {
 		listed[thread] = listCodexUntil(t, n, thread)
 	}
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestSessionsSearchReportsAnUnregisteredCodexAppChatUncovered(t *testing.T) 
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "marmowave not registered yet")}}})
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestSessionsSearchAppChatWithARolloutIsOneSession(t *testing.T) {
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, rollout, project, "App chat", written, 0))
 	listCodexUntil(t, n, appChat)
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "zorbleword"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "zorbleword"})
 	if err != nil {
 		t.Fatal(err)
 	}

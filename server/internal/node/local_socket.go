@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -174,7 +175,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "preflight": // personad node doctor's path-access check, read with this node's permissions (preflight.go)
 			resp = n.preflightIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default))
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
-			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
+			resp = map[string]any{"sessions": n.routes().DoctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
 			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), n.hookSource()); ok {
 				resp = check
@@ -235,7 +236,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			resp = n.secretEnvFor(req)
 		case "mcp.tools":
-			if webBundleSessionReserved(req.SessionID) {
+			if startflow.Reserved(req.SessionID) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
@@ -386,8 +387,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 			resp = n.toolCLI().Call(ctx, c, req)
 		case "mcp.call":
-			if webBundleSessionReserved(req.SessionID) {
-				resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			if startflow.Reserved(req.SessionID) {
+				resp = proto.TextResult(startflow.ErrReserved.Error(), true)
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
@@ -630,7 +631,7 @@ func (n *Node) ScriptPane(pane string) (id, title string) {
 	if id != "" {
 		if path := n.TranscriptPath(id); path != "" {
 			if st, err := os.Stat(path); err == nil {
-				title = n.meta(path, st).title
+				title = n.metadata().Read(path, st).Tail().Title
 			}
 		}
 	}

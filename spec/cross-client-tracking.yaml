@@ -1791,7 +1791,7 @@ items:
     clients:
       server:
         status: shipped
-        note: "`server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`)."
+        note: "`server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/transcriptindex/stream/language.go`)."
       web:
         status: shipped
         note: "`offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/shell/chat/MessageActions.tsx`)."
@@ -1809,7 +1809,7 @@ items:
       issues: [21695, 21713]
       paths:
         - server/internal/textlang/textlang.go
-        - server/internal/node/text_lang.go
+        - server/internal/node/transcriptindex/stream/language.go
         - web/src/lib/reply-translation.ts
         - apple/Persona/Views/Chat/ReplyUsage.swift
         - android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt
@@ -2370,6 +2370,39 @@ items:
         - server/internal/node/secgate/op_guard.go
         - server/internal/hub/httpauth/self_settings_opguard.go
         - docs/extensions/secret-providers.md
+  - id: machine-model-run-slots
+    title: Per-machine number of background model requests at once
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show the number per computer under its advanced settings from `GET /api/v1/machines/{mid}/model-run-slots` and change it with `PUT {"slots"}`, 1 to 16 and 2 by default.
+      - Hide it when the hub answers 404 (a hub older than the route).
+    impact: An owner of a large workstation can let more background model requests run there at once, so bursts stop timing out while they wait.
+    rollout: Additive route and node.configure field; a hub or node that never says keeps two at once, and the assistant can already change it through `persona_settings` with a phone card.
+    clients:
+      server:
+        status: shipped
+        note: "`devices/model_run_slots.go` keeps the number and sends `node.configure model_run_slots`; `node/modelrun.go` admits waiting and later calls by it; `hub/httpauth/self_settings_modelrun.go` adds `agents.model_run_slots`."
+      web:
+        status: gap
+        note: No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+      ios:
+        status: gap
+        note: No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+      android:
+        status: gap
+        note: No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+      harmony:
+        status: gap
+        note: No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+    exit_bar: Every client with machine settings shows the number for each computer, reads and writes the route, and hides it on a hub without the route.
+    evidence:
+      issues: [52264]
+      paths:
+        - server/internal/devices/model_run_slots.go
+        - server/internal/node/modelrun.go
+        - server/internal/hub/httpauth/self_settings_modelrun.go
+        - docs/assistant/model-config.md
   - id: model-names-and-reply-model
     title: Friendly model names, the answering model on each reply, and switches that are no message
     priority: P2

@@ -2,14 +2,14 @@ package artifactrules
 
 import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // WireStateItem projects one stored state item onto the assistant bus wire shape. When includeValue is false,
 // or the value is empty, the value field is omitted. Larger values are replaced by a UTF-8-safe preview and the
 // Truncated/OriginalBytes markers so an agent never pulls an oversized payload through the bus.
-func WireStateItem(it db.ArtifactStateItem, includeValue bool) assistantwire.ArtifactStateItem {
+func WireStateItem(it statestore.ArtifactStateItem, includeValue bool) assistantwire.ArtifactStateItem {
 	out := assistantwire.ArtifactStateItem{
 		Key:       it.Key,
 		Scope:     assistantwire.ArtifactStateScope(it.Scope),

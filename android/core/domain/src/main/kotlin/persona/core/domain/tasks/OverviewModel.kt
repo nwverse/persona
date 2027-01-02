@@ -124,7 +124,7 @@ private fun epochMs(iso: String?): Long = parseTime(iso)?.toEpochMilli() ?: 0L
 fun requiresDecisionDetailReview(todo: Todo): Boolean {
     val ask = todo.openAsk ?: return true
     val openRisk = todo.view?.asks?.any { it.risk == "open" } == true
-    return openRisk || ask.hasFindingDrop ||
+    return openRisk ||
         ask.whyOwner == "irreversible" ||
         ask.whyOwner == "visible_to_others"
 }

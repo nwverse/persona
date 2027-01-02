@@ -418,7 +418,7 @@ The host-side `Successor` is wired behind the module port: it starts and stops t
 runtime and `specOf` sandbox, binds its storage to a process or host run, and moves the connector `larksync` between the
 two. The extension candidate itself is still not registered in a production build (`TestLarkCandidateIsNotRegistered`
 and `test_lark_candidate_unpublished.py` stay as they are), so until registration ships `SyncSuccessor` returns "no
-verified extension can take it over". The owner transaction and the source/connector rule live in `db/lark_sync_switch.go`,
+verified extension can take it over". The owner transaction and the source/connector rule live in `botport/syncstore/switch.go`,
 `internal/extension` and `internal/extmgr/syncsucc`; the later inbox and bot handovers reuse the same owner and verified-
 source rule rather than a second implementation.
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
@@ -31,9 +32,7 @@ const (
 	modelRunMax     = 10 * time.Minute
 )
 
-// modelRunSlots: at most this many runs at a time on this computer; the others wait within their own time.
-// ponytail: a fixed two, a setting if someone's computer takes more.
-var modelRunSlots = make(chan struct{}, 2)
+var modelRunSlots = modelpool.NewRunSlots(proto.DefaultModelRunSlots) // the process's: runs of the last connection's Node may still be ending
 
 // An API purpose's request answered by a launcher here; the handler zeroes the params it is handed.
 func init() { nodeRPC(proto.MethodModelRun, (*Node).modelRun) }
@@ -62,12 +61,10 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timedOut := &rpc.Error{Code: proto.CodeModelRunTimeout, Message: fmt.Sprintf("model.run: no answer in %s", timeout.Round(time.Second))}
-	select {
-	case modelRunSlots <- struct{}{}:
-		defer func() { <-modelRunSlots }()
-	case <-ctx.Done():
+	if !modelRunSlots.Acquire(ctx) {
 		return nil, timedOut
 	}
+	defer modelRunSlots.Release()
 	// Resolve the read-only agent decision through the unified Rules engine at
 	// the model-invocation purpose; the resulting family drives the strict
 	// closed-set parse and the registered headless invoker.

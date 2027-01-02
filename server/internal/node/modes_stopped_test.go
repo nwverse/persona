@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -377,7 +378,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		n.mu.Lock()
 		resetSettingsBook(n)
 		n.mu.Unlock()
-		forgetOfflineScan()
+		sessionlist.ForgetOfflineScan()
 
 		r := n.fillResume(sidA, resumed{})
 		if r.mode != proto.ModeBypass || r.effort != "high" || r.execution.Model != "claude-opus-4-6" {

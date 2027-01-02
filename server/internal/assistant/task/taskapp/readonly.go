@@ -2,7 +2,6 @@ package taskapp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -388,75 +387,6 @@ func HasPriorNonReviewWorker(n int, at func(int) (sessionID string, dismissed, s
 	return false
 }
 
-// ValidateSupervisorFindingsSupplement validates a controlled supervisor-verified
-// findings supplement on task_review(verdict="findings") when a read-only worker
-// finished without a working report_to_supervisor channel (#39513). Version 0 or 1
-// (without dispositions) is accepted so callers conform to task_review's pinned
-// findings_review JSON schema (minimum: 1). It returns supplement=false when neither
-// supplement field is set so normal disposition review runs unchanged.
-func ValidateSupervisorFindingsSupplement(reason string, hasFindings bool, version uint64, hasDispositions bool, closed, readonly, hasSupervision, hasPriorWorker, hasExistingReport bool) (supplement bool, cleanReason string, err error) {
-	cleanReason = textfmt.Clip(textfmt.OneLine(reason), 500)
-	if cleanReason == "" && !hasFindings {
-		return false, "", nil
-	}
-	if version > 1 || hasDispositions {
-		return true, "", errors.New("supplementing findings for an unavailable report channel cannot be combined with dispositions or version > 1; record findings first, then review them if non-empty")
-	}
-	if cleanReason == "" {
-		return true, "", errors.New("report_channel_unavailable_reason is required when recording supervisor-verified findings")
-	}
-	if !hasFindings {
-		return true, "", errors.New("findings is required when recording supervisor-verified findings (use findings: [] for a clean report)")
-	}
-	if closed {
-		return true, "", errors.New("cannot record findings on a closed task")
-	}
-	if !readonly {
-		return true, "", errors.New("supervisor findings supplement is allowed only for read-only tasks")
-	}
-	if !hasSupervision {
-		return true, "", errors.New("task has no supervision ledger")
-	}
-	if hasExistingReport {
-		return true, "", errors.New("this task already has a findings report; review its current version instead")
-	}
-	if !hasPriorWorker {
-		return true, "", errors.New("cannot supplement findings before a worker has run on this task")
-	}
-	return true, cleanReason, nil
-}
-
-// EnsureWorkersNotExecuting checks that no active non-review, non-failed worker is
-// currently executing or has queued input before supervisor findings supplementation.
-// Fails closed when live session inspection fails.
-func EnsureWorkersNotExecuting(n int, at func(int) (isReview, startFailed bool, machine, session string),
-	queued func(session string) int,
-	sessions func(machine string) ([]proto.Session, error),
-	reportedDone func(machine string, c proto.Session) (time.Time, bool),
-	shortID func(string) string,
-) error {
-	for i := range n {
-		isReview, startFailed, machine, session := at(i)
-		if isReview || startFailed || session == "" {
-			continue
-		}
-		if queued(session) > 0 {
-			return fmt.Errorf("cannot supplement findings while worker %s has queued input; wait for it to finish", shortID(session))
-		}
-		list, err := sessions(machine)
-		if err != nil {
-			return fmt.Errorf("cannot supplement findings: unable to confirm worker %s is not executing (%v)", shortID(session), err)
-		}
-		_, executing := ParkPresence(list, session, func(c proto.Session) (time.Time, bool) {
-			return reportedDone(machine, c)
-		})
-		if executing {
-			return fmt.Errorf("cannot supplement findings while worker %s on %s is still executing; wait for it to stop", shortID(session), machine)
-		}
-	}
-	return nil
-}
-
 // SharedChildLeader resolves a unique non-ambiguous direction leader across children.
 func SharedChildLeader(n int, at func(int) (supLeader, originLeader string)) string {
 	var shared string
@@ -542,119 +472,6 @@ func DeleteKeysCopy[V any](existing map[string]V, keys []string) (map[string]V, 
 		delete(next, k)
 	}
 	return next, next != nil
-}
-
-// StaleReportFloor computes the minimum ReportedAt timestamp when re-confirming a stale
-// investigation report across a reopen and any active linked agents.
-func StaleReportFloor(reportedAt time.Time, reopenedAt *time.Time, n int, activeAt func(int) (active bool, linkedAt time.Time)) time.Time {
-	if reopenedAt != nil && reportedAt.Before(*reopenedAt) {
-		reportedAt = *reopenedAt
-	}
-	for i := range n {
-		if active, linkedAt := activeAt(i); active && linkedAt.After(reportedAt) {
-			reportedAt = linkedAt
-		}
-	}
-	return reportedAt
-}
-
-// InvestigationReportCurrentGeneration reports whether a recorded investigation report
-// matches the current supervision round, reopen timestamp, and active agents.
-func InvestigationReportCurrentGeneration(version uint64, reportRound, supRound int, reportedAt, restartAt time.Time, reopenedAt *time.Time, workerMachine, workerSession string, n int, agentAt func(int) (active bool, linkedAt time.Time, machine, session string)) bool {
-	if version == 0 || reportRound != supRound {
-		return false
-	}
-	if reopenedAt != nil && reportedAt.Before(*reopenedAt) && !reopenedAt.Equal(restartAt) && !reopenedAt.Equal(restartAt.Truncate(time.Microsecond)) {
-		return false
-	}
-	for i := range n {
-		active, linkedAt, machine, session := agentAt(i)
-		if active && linkedAt.After(reportedAt) && (machine != workerMachine || session != workerSession) {
-			return false
-		}
-	}
-	return true
-}
-
-// HasLaterWorkerAgent reports whether any agent record (including released or dismissed
-// replacement workers) was linked after reportedAt by a different session.
-func HasLaterWorkerAgent(reportedAt time.Time, workerMachine, workerSession string, n int, agentAt func(int) (linkedAt time.Time, machine, session string)) bool {
-	for i := range n {
-		linkedAt, machine, session := agentAt(i)
-		if linkedAt.After(reportedAt) && (machine != workerMachine || session != workerSession) {
-			return true
-		}
-	}
-	return false
-}
-
-// ReviewFindingDispositions validates and cleans submitted finding dispositions against
-// the recorded finding IDs, returning the wait-bound IDs and any undisposed finding IDs.
-func ReviewFindingDispositions(itemIDs []string, nDisp int,
-	dispAt func(int) (id, followUp string, followUps []string, waitTarget, done, drop, needsUser string),
-	storeAt func(itemIdx int, followUp string, followUps []string, waitTarget, done, drop, needsUser string),
-) (waitIDs, missing []string, err error) {
-	seen := make(map[string]bool, nDisp)
-	explicitDisposed := make(map[string]bool, nDisp)
-	waitByItem := make([]string, len(itemIDs))
-	for i := range nDisp {
-		id, followUp, followUps, waitTarget, done, drop, needsUser := dispAt(i)
-		idx := slices.Index(itemIDs, id)
-		if idx < 0 || seen[id] {
-			return nil, nil, fmt.Errorf("unknown or repeated investigation finding %q", id)
-		}
-		seen[id] = true
-		var explicit bool
-		followUp, followUps, waitTarget, done, drop, needsUser, explicit, err = CleanFindingDisposition(
-			id, followUp, followUps, waitTarget, done, drop, needsUser,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-		if explicit {
-			explicitDisposed[id] = true
-		}
-		waitByItem[idx] = waitTarget
-		storeAt(idx, followUp, followUps, waitTarget, done, drop, needsUser)
-	}
-	for i, id := range itemIDs {
-		if waitByItem[i] != "" {
-			waitIDs = append(waitIDs, id)
-		}
-		if !explicitDisposed[id] {
-			missing = append(missing, id)
-		}
-	}
-	return waitIDs, missing, nil
-}
-
-// CollectUndisposedFindings returns undisposed finding labels and whether a single external park target covered one.
-func CollectUndisposedFindings(n int, hasExternalPark bool, parkTarget string,
-	at func(int) (id, summary, waitTarget string, covered bool),
-) (missing []string, parkCoversOne bool) {
-	waitUsed := false
-	for i := range n {
-		id, summary, waitTarget, covered := at(i)
-		if covered {
-			continue
-		}
-		if waitTarget != "" && hasExternalPark && !waitUsed && waitTarget == parkTarget {
-			waitUsed, parkCoversOne = true, true
-			continue
-		}
-		missing = append(missing, id+" ("+summary+")")
-	}
-	return missing, parkCoversOne
-}
-
-// SupervisorFindingsSupplementReply formats the supervisor confirmation message after
-// recording supervisor-verified findings for a read-only task whose worker lacked a
-// working report channel.
-func SupervisorFindingsSupplementReply(version uint64, count int) string {
-	if count == 0 {
-		return fmt.Sprintf("Recorded and confirmed supervisor-verified clean findings (version %d) after an unavailable worker report channel. You may now proceed with task_review(verdict=\"accepted\").", version)
-	}
-	return fmt.Sprintf("Recorded %d supervisor-verified finding(s) as version %d after an unavailable worker report channel. Review and dispose of every finding with task_review(verdict=\"findings\", findings_review={version: %d, dispositions: [...]}) before closing.", count, version, version)
 }
 
 // ParentCloseoutKey builds the canonical idempotency key for a parent's terminal child set,

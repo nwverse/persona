@@ -299,16 +299,6 @@ func (logicalHistoryHostTP1) HistoryAnswer(context.Context, string, string, json
 	return nil, false, nil
 }
 
-// MissingTranscript is the root's isMissingTranscriptErr (logical_devices.go): the node's "not_found". The root also
-// reads the code of its relay's own error type (codedError), which no read here can return.
-func (logicalHistoryHostTP1) MissingTranscript(err error) bool {
-	if err == nil {
-		return false
-	}
-	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == "not_found"
-}
-
 func (l logicalHistoryHostTP1) ReadPhysical(ctx context.Context, machine, method string, params any) (json.RawMessage, error) {
 	var raw json.RawMessage
 	if err := l.Call(ctx, machine, method, params, &raw); err != nil {

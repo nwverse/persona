@@ -85,16 +85,15 @@ func TestWriterFenceAllSixTablesObserveAndEnforce(t *testing.T) {
 		{
 			name: "prepared_approvals",
 			run: func(prefix string) error {
-				return d1.ReservePreparedApprovalComposing(ctx, PreparedApprovalLifecycle{
-					InteractionID:    prefix + "-pa",
-					CreatedAt:        now,
-					ExpiresAt:        now.Add(time.Hour),
-					Family:           "assistant.message_send",
-					ToolName:         "send",
-					MachineID:        "m1",
-					SessionID:        "s1",
-					IdempotencyToken: prefix + "-tok",
-					Envelope:         []byte(`{"x":1}`),
+				return FencedWriteTx(ctx, NewExecutor(d1), "prepared_approvals", func(txCtx context.Context, tx pgx.Tx) error {
+					_, err := tx.Exec(txCtx, `
+						INSERT INTO prepared_approvals (
+							interaction_id, created_at, expires_at, family, tool_name,
+							machine_id, session_id, idempotency_token, state, envelope
+						) VALUES ($1, $2, $3, 'assistant.message_send', 'send', 'm1', 's1', $4, 'composing', '{"x":1}'::jsonb)`,
+						prefix+"-pa", now, now.Add(time.Hour), prefix+"-tok",
+					)
+					return err
 				})
 			},
 		},

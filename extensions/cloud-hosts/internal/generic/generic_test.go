@@ -263,7 +263,7 @@ func TestInstanceIsReadNow(t *testing.T) {
 	}
 	l.Close()
 	in, err = ad.Instance(context.Background(), ref("vps"))
-	if err != nil || in.State != wire.CloudInstanceStateStopped {
+	if err != nil || in.State != wire.CloudInstanceStateUnknown {
 		t.Fatalf("after the listener closed: %s %v (a cached answer?)", in.State, err)
 	}
 	if _, err := ad.Instance(context.Background(), ref("other")); coretest.Code(err) != wire.CloudErrorCodeNotFound {
@@ -280,7 +280,7 @@ func TestProbeTimeoutAndHTTP(t *testing.T) {
 	}
 	ad := mustNew(t, Config{Hosts: []string{"name=slow; address=203.0.113.10; probe=tcp:22"}, Dial: timeoutDial})
 	in, _ := ad.Instance(context.Background(), ref("slow"))
-	if in.State != wire.CloudInstanceStateStopped || in.StateDetail != "It did not answer the probe in time." {
+	if in.State != wire.CloudInstanceStateUnknown || in.StateDetail != "It did not answer the probe in time." {
 		t.Fatalf("timeout: %s %q", in.State, in.StateDetail)
 	}
 
@@ -347,7 +347,7 @@ func TestProbeTLSFailureIsRunning(t *testing.T) {
 	}
 	// A port nothing listens on is still stopped.
 	ad = mustNew(t, Config{Hosts: []string{"name=off; address=127.0.0.1; probe=https:" + closedPort(t) + "/"}})
-	if in, _ := ad.Instance(context.Background(), ref("off")); in.State != wire.CloudInstanceStateStopped {
+	if in, _ := ad.Instance(context.Background(), ref("off")); in.State != wire.CloudInstanceStateUnknown {
 		t.Fatalf("closed https port: %s %q", in.State, in.StateDetail)
 	}
 }
@@ -418,7 +418,7 @@ func TestProbeThroughProxy(t *testing.T) {
 	if states["up"].State != wire.CloudInstanceStateRunning || states["web"].State != wire.CloudInstanceStateRunning {
 		t.Fatalf("through the proxy: up %s web %s", states["up"].State, states["web"].State)
 	}
-	if states["down"].State != wire.CloudInstanceStateStopped {
+	if states["down"].State != wire.CloudInstanceStateUnknown {
 		t.Fatalf("a refused tunnel: %s", states["down"].State)
 	}
 	b := states["blocked"]
@@ -464,9 +464,9 @@ func TestProbeThroughProxy(t *testing.T) {
 	for code, want := range map[int]wire.CloudInstanceState{
 		http.StatusProxyAuthRequired:  wire.CloudInstanceStateUnknown,
 		http.StatusBadRequest:         wire.CloudInstanceStateUnknown,
-		http.StatusBadGateway:         wire.CloudInstanceStateStopped,
-		http.StatusServiceUnavailable: wire.CloudInstanceStateStopped,
-		http.StatusGatewayTimeout:     wire.CloudInstanceStateStopped,
+		http.StatusBadGateway:         wire.CloudInstanceStateUnknown,
+		http.StatusServiceUnavailable: wire.CloudInstanceStateUnknown,
+		http.StatusGatewayTimeout:     wire.CloudInstanceStateUnknown,
 	} {
 		px := connectProxy(t, func(string) int { return code }, &auth)
 		pu, _ := url.Parse(px.URL)
@@ -1113,7 +1113,7 @@ func TestKeepaliveAndLifecycle(t *testing.T) {
 	cfg.Hosts = []string{"name=free; address=127.0.0.1; probe=tcp:" + closedPort(t) + "; keepalive_days=5"}
 	ad = mustNew(t, Config{DataDir: dir, Hosts: cfg.Hosts, Now: func() time.Time { return fixedNow.Add(48 * time.Hour) }})
 	in, _ = ad.Instance(context.Background(), ref("free"))
-	if in.State != wire.CloudInstanceStateStopped || in.Lifecycle == nil || !in.Lifecycle.KeepaliveAt.Equal(fixedNow.AddDate(0, 0, 5)) {
+	if in.State != wire.CloudInstanceStateUnknown || in.Lifecycle == nil || !in.Lifecycle.KeepaliveAt.Equal(fixedNow.AddDate(0, 0, 5)) {
 		t.Fatalf("after restart: %s %+v", in.State, in.Lifecycle)
 	}
 }
@@ -1133,7 +1133,7 @@ func TestProbeAction(t *testing.T) {
 		t.Fatalf("up: %+v %v", res, err)
 	}
 	res, err = probe("down", "zh")
-	if err != nil || res.Message != "无法连通：连接被拒绝。" || res.Instance.State != wire.CloudInstanceStateStopped {
+	if err != nil || res.Message != "无法连通：连接被拒绝。" || res.Instance.State != wire.CloudInstanceStateUnknown {
 		t.Fatalf("down: %+v %v", res, err)
 	}
 	if _, err := probe("none", "en"); coretest.Code(err) != wire.CloudErrorCodeUnsupported {
@@ -1172,7 +1172,7 @@ func TestThroughProvider(t *testing.T) {
 	if len(list.Instances) != 3 || list.Partial {
 		t.Fatalf("list %s", raw)
 	}
-	if v6 := list.Instances[2]; !reflect.DeepEqual(v6.PublicIps, []string{"2001:db8::10"}) || v6.State != wire.CloudInstanceStateStopped {
+	if v6 := list.Instances[2]; !reflect.DeepEqual(v6.PublicIps, []string{"2001:db8::10"}) || v6.State != wire.CloudInstanceStateUnknown {
 		t.Fatalf("v6 %+v", v6)
 	}
 

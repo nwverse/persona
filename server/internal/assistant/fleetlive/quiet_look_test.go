@@ -14,7 +14,7 @@ import (
 // bufHost records, for each round's read of machine "mac", the array the round was handed and the array it wrote
 // into, so a test can tell a round that copied over a kept list from one that took a new array.
 type bufHost struct {
-	*liveTestHost
+	*fakeHost
 	mu    sync.Mutex
 	reads []bufRead
 }
@@ -62,11 +62,11 @@ func newBufHost(t *testing.T, n int) *bufHost {
 	for i := range sessions {
 		sessions[i] = proto.Session{MachineID: "mac", SessionID: "s-" + string(rune('a'+i)), State: proto.StateWorking}
 	}
-	return &bufHost{liveTestHost: &liveTestHost{
-		fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), sessions: sessions},
-		hub:      &stubHub{},
-		devs:     stubDevices{},
-	}}
+	return &bufHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), sessions: sessions}}
+}
+
+func newBufComponent(h *bufHost) *Component {
+	return New(h, liveOpts(&stubHub{}, stubDevices{}))
 }
 
 // advance moves the bubble's clock on by d through a timer the bubble tracks, then waits for the loop to settle.
@@ -95,7 +95,7 @@ func runLoop(c *Component) (stop func()) {
 func TestQuietLooksCopyOverTheKeptArrays(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newBufHost(t, 4)
-		stop := runLoop(New(h))
+		stop := runLoop(newBufComponent(h))
 		for range 5 {
 			advance(15 * time.Second)
 		}
@@ -119,7 +119,7 @@ func TestQuietLooksCopyOverTheKeptArrays(t *testing.T) {
 func TestSignalRoundsAndLooksShareTheKeptArrays(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newBufHost(t, 3)
-		c := New(h)
+		c := newBufComponent(h)
 		stop := runLoop(c)
 		c.LiveChanged(false)
 		advance(200 * time.Millisecond)
@@ -144,7 +144,7 @@ func TestSignalRoundsAndLooksShareTheKeptArrays(t *testing.T) {
 func TestKeptArrayFollowsTheFleetSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newBufHost(t, 24)
-		stop := runLoop(New(h))
+		stop := runLoop(newBufComponent(h))
 		advance(15 * time.Second) // look 1: 24 rows into a new array
 		h.shrinkTo(2)
 		advance(15 * time.Second) // look 2: 2 rows over the 24-row array, which is then given back

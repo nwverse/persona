@@ -19,12 +19,12 @@ func TestCodexResolveRolloutPathStripsWinExtended(t *testing.T) {
 	const plain = `C:\Users\dev\.codex\sessions\rollout-01961234-5678-7000-8000-000000000002.jsonl`
 	for _, want := range []string{plain, plain + ".zst"} {
 		pass := newListRound()
-		pass.fs.statPath = func(p string) (os.FileInfo, error) {
+		pass.fs.UseStatPath(func(p string) (os.FileInfo, error) {
 			if p == want {
 				return os.Stat(".")
 			}
 			return nil, os.ErrNotExist
-		}
+		})
 		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass.files()); err != nil || got != want {
 			t.Fatalf("got %q, %v, want %q", got, err, want)
 		}
@@ -38,15 +38,15 @@ func TestCodexSessionScopeAndRealPathStripWinExtended(t *testing.T) {
 	)
 
 	pass := newListRound()
-	pass.fs.evalPath = func(p string) (string, error) {
+	pass.fs.UseEvalPath(func(p string) (string, error) {
 		if p == plain || p == verbatim {
 			// Simulate Windows EvalSymlinks preserving or returning a \\?\ prefix.
 			return verbatim, nil
 		}
 		return "", os.ErrNotExist
-	}
+	})
 
-	if got := nodeassistant.ScopePathIn(verbatim, pass.files().evalSymlinks); got != plain {
+	if got := nodeassistant.ScopePathIn(verbatim, pass.files().EvalSymlinks); got != plain {
 		t.Fatalf("ScopePathIn(%q) = %q, want %q", verbatim, got, plain)
 	}
 	if got := realPathIn(verbatim, pass.files()); got != plain {
@@ -123,12 +123,12 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	pass := newListRound()
-	pass.fs.statPath = func(p string) (os.FileInfo, error) {
+	pass.fs.UseStatPath(func(p string) (os.FileInfo, error) {
 		if p == plain {
 			return info, nil
 		}
 		return nil, os.ErrNotExist
-	}
+	})
 
 	n.registerCodexAppThreads(home, pass.files())
 

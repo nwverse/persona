@@ -47,7 +47,8 @@ nonisolated enum ChatCache {
     // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
     // v28: folds carry optional scope/rounds/categories for server background placeholders (Phase 4A).
     // v29: the HTML pages a reply shows are items of their own kind (#41217); older copies kept them as unknown ones.
-    static let folder = "chats-v29"
+    // v30: discard pre-#53154 caches that persisted hasMore=false on truncated tails; forward catch-ups omit has_more.
+    static let folder = "chats-v30"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {

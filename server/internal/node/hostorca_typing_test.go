@@ -234,10 +234,10 @@ func TestOrcaStartContinueAnswersInTheKeptTab(t *testing.T) {
 	waitFor(t, "the new terminal", func() bool { return o.Count("terminal.create") == 1 })
 	handle := "term_fake_1"
 	o.SetScreen(handle, "Last login: today\n"+question+" ")
-	if err := n.starts.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
-	_, s := n.starts.failed(startID)
+	s, _ := n.sessionLaunch.Session(startID)
 	if s.StartErrorCode != proto.CodeShellWaiting || s.StartErrorArgs["line"] != question || s.StartErrorArgs["choices"] != "y,n,enter" {
 		t.Fatalf("listed %+v", s)
 	}
@@ -267,7 +267,7 @@ func TestOrcaStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Fatalf("no answer typed: %v", o.Trace())
 	}
 	waitFor(t, "the start line in the kept tab", func() bool { return len(o.Params("terminal.send")) > 1 })
-	_ = n.starts.Wait(t.Context(), startID) // claude never comes up in the fake: the start ends, the answer stays typed
+	_ = n.sessionLaunch.Wait(t.Context(), startID) // claude never comes up in the fake: the start ends, the answer stays typed
 	sends := o.Params("terminal.send")
 	if len(sends) < 2 || sends[0]["text"] != "n" {
 		t.Fatalf("sends %v", sends)

@@ -6,15 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -191,7 +191,7 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.file("start.json") != "" || f.file("external-argv") != "" {
 		t.Fatal("unsupported SDK selection started a bridge or silently fell back to CLI")
 	}
-	_, err = f.n.startAsync(id, f.n.home, launcher, "hello", "", "default", "", "")
+	_, err = f.n.startAsyncIn("", id, f.n.home, launcher, "hello", "", "default", "", "", modelswitch.Execution{}, nil, nil)
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
 	_, err = f.n.start(context.Background(), f.n.home, launcher, "hello", "", "", "default", "", "", "", "")
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
@@ -415,20 +415,6 @@ func TestExternalAdapterConfiguredProgram(t *testing.T) {
 		t.Fatal("configured adapter did not deliver the message to the fake native CLI")
 	}
 	f.n.stopAssistant(id)
-}
-
-func TestExternalAdapterStderrIsSanitized(t *testing.T) {
-	p := testProc(agentexec.ProcessStart{ID: "11111111-2222-4333-8444-555555555555", Launcher: proto.ExternalLauncherName("example", "target"), Born: time.Now()}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
-	buf := &syncBuffer{}
-	f := cliTest(t)
-	f.n.logger.SetOutput(buf)
-	p.WatchStderr(f.n.logf, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
-	if strings.Contains(buf.String(), "synthetic-private-credential") || strings.Contains(strings.Join(p.LastState().Stderr, " "), "synthetic-private-credential") {
-		t.Fatal("adapter stderr leaked a credential to logs or session state")
-	}
-	if len(p.LastState().Stderr) != 2 || p.LastState().Stderr[1] != "adapter_revision_mismatch" {
-		t.Fatalf("safe failure code was not retained: %v", p.LastState().Stderr)
-	}
 }
 
 const externalTestAdapter = `#!/bin/sh

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -240,7 +241,10 @@ func TestRuntimeWatchTakenOverFailureRetriesOnNextList(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	host.mu.Unlock()
-	waitFor(t, "listed offline", func() bool { freshOffline(); return listed(t, n)[sdkSession].Status == proto.StatusOffline })
+	waitFor(t, "listed offline", func() bool {
+		sessionlist.ClearOfflineRows()
+		return listed(t, n)[sdkSession].Status == proto.StatusOffline
+	})
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": sdkSession, "since_seq": 0})
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sdkSession, "text": "carry on"}); err != nil {
 		t.Fatal(err)

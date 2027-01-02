@@ -33,6 +33,8 @@ type markServices struct {
 	heard []string
 }
 
+func (*markServices) DeviceLayer() ports.Devices { return nil }
+
 func (*markServices) HistorySignal(string, string, json.RawMessage) {}
 
 func (*markServices) PhysicalSameMachine(a, b string) bool { return a == b }
@@ -40,21 +42,6 @@ func (*markServices) PhysicalSameMachine(a, b string) bool { return a == b }
 func (w *markServices) NodeEvent(_, _ string, raw json.RawMessage) bool {
 	w.heard = append(w.heard, string(raw))
 	return true
-}
-
-type markHost struct {
-	fakeHost
-	hub        *toldHub
-	conv       *db.LogicalConversation
-	supervises bool
-}
-
-func (h markHost) Hub() ports.Hub { return h.hub }
-
-func (h markHost) Supervises(context.Context, string) bool { return h.supervises }
-
-func (h markHost) LogicalConversation(context.Context, ports.LogicalConversationStore, string, string) (*db.LogicalConversation, error) {
-	return h.conv, nil
 }
 
 type markLab struct {
@@ -75,9 +62,11 @@ func newMarkLab(t *testing.T, supervises bool) *markLab {
 	base.SetStore(struct {
 		*platformtest.MemStore
 		ports.LogicalConversationStore
-	}{base.MemStore(), nil})
-	lab.c = New(markHost{fakeHost{base}, lab.hub, conv, supervises},
+	}{base.MemStore(), inputStore{conv: conv}})
+	lab.c = New(fakeHost{base},
 		WithDeviceServices(lab.w), WithHistoryFeedServices(lab.w),
+		WithCollaborators(nil, func() ports.Hub { return lab.hub }),
+		WithConversationRoles(nil, func(context.Context, string) bool { return supervises }),
 		WithReplyMarks(
 			func(context.Context) bool { return lab.folds }, func(context.Context) bool { return lab.detaches }))
 	return lab

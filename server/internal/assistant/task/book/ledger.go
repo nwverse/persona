@@ -1219,126 +1219,6 @@ func (b *Book) ClearTimedOut(ctx context.Context, id string, store roundbind.Sup
 	return tx.commitResult()
 }
 
-// FollowUpAbandonmentHost supplies root-owned scope and permission checks at the locked write point.
-type FollowUpAbandonmentHost interface {
-	CheckFollowUpAbandonment(parent Todo, child Todo, self, takeoverSupervisor string, decision db.TodoDecisionRow, now time.Time) (bool, error)
-}
-
-// RecordFollowUpAbandonment records one owner cancellation decision on the matching investigation finding.
-func (b *Book) RecordFollowUpAbandonment(ctx context.Context, id string, decision db.TodoDecisionRow, finding ReceivedFinding, self string, child Todo, takeoverSupervisor string, host FollowUpAbandonmentHost, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, bool, error) {
-	tx, err := b.beginLedger(ctx, id, time.Now().UTC(), db.TodoSupervisionGuard{}, store, persisted, true)
-	if err != nil {
-		return LedgerResult{}, false, false, err
-	}
-	currentChild, ok := b.Now(child.ID)
-	if !ok {
-		tx.abort()
-		return LedgerResult{}, false, false, nil
-	}
-	allowed, err := host.CheckFollowUpAbandonment(tx.t, currentChild, self, takeoverSupervisor, decision, tx.at)
-	if err != nil {
-		tx.abort()
-		return LedgerResult{}, false, false, err
-	}
-	if !allowed {
-		out := LedgerResult{ledger: *tx.v}
-		tx.abort()
-		return out, false, false, nil
-	}
-	v := tx.v
-	if v.Investigation == nil {
-		tx.abort()
-		return LedgerResult{}, false, false, nil
-	}
-	changed := false
-	for i := range v.Investigation.Items {
-		f := &v.Investigation.Items[i]
-		r := finding.Finding()
-		if f.ID == r.ID && f.ReportedAt.Equal(r.ReportedAt) && f.BindingVersion == r.BindingVersion &&
-			f.InvestigationFinding == r.InvestigationFinding && slices.Equal(f.Disposition.FollowUpIDs(), r.Disposition.FollowUpIDs()) {
-			if f.OwnerAbandonments == nil {
-				f.OwnerAbandonments = map[string]db.TodoDecisionRow{}
-			}
-			f.OwnerAbandonments[child.ID] = decision
-			delete(f.DeletedAbandonments, child.ID)
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		out := LedgerResult{ledger: *v}
-		tx.abort()
-		return out, false, false, nil
-	}
-	out, err := tx.commitChanged()
-	return out, true, true, err
-}
-
-// DeletedAbandonmentHost supplies the root facts a removal needs to archive the owner's abandonment of a follow-up in
-// the ledgers of its source parents. It only reads: it is asked while the removal holds both writers.
-type DeletedAbandonmentHost interface {
-	DeletedAbandonmentParents(childID string) []string
-	DeletedAbandonmentDecisions(ctx context.Context, childID string) ([]db.TodoDecisionRow, error)
-	DeletedAbandonmentAllowed(parent, child Todo, finding RecordedFinding) bool
-}
-
-// ParentLedger is one parent ledger a removal wrote. Its effects run once the book's locks are free.
-type ParentLedger struct {
-	id     string
-	result LedgerResult
-}
-
-// TodoID is the parent.
-func (p ParentLedger) TodoID() string { return p.id }
-
-// Result is what the write changed.
-func (p ParentLedger) Result() LedgerResult { return p.result }
-
-// archiveAbandonmentsLocked marks or clears the abandonment of child in every parent, in order, while the removal holds
-// both writers. It returns the ledgers it wrote, also when a later one fails.
-func (b *Book) archiveAbandonmentsLocked(ctx context.Context, req RemoveRequest, child Todo, mark bool, parents []string) ([]ParentLedger, error) {
-	parents = slices.Compact(slices.Sorted(slices.Values(parents)))
-	now := time.Now().UTC()
-	var out []ParentLedger
-	for _, id := range parents {
-		result, err := b.archiveAbandonmentLocked(ctx, req, child, mark, id, now)
-		if err != nil {
-			return out, err
-		}
-		if result.Applied() {
-			out = append(out, ParentLedger{id: id, result: result})
-		}
-	}
-	return out, nil
-}
-
-func (b *Book) archiveAbandonmentLocked(ctx context.Context, req RemoveRequest, child Todo, mark bool, parentID string, now time.Time) (LedgerResult, error) {
-	tx, err := b.beginLedgerHeld(ctx, parentID, now, db.TodoSupervisionGuard{}, req.ledgerStore, req.persisted)
-	if err != nil || tx.v.Investigation == nil {
-		return LedgerResult{}, err
-	}
-	changed := false
-	for i := range tx.v.Investigation.Items {
-		f := &tx.v.Investigation.Items[i]
-		if !slices.Contains(f.Disposition.FollowUpIDs(), child.ID) {
-			continue
-		}
-		did, err := taskapp.UpdateDeletedOwnerAbandonment(&f.DeletedAbandonments, child.ID, mark,
-			f.OwnerAbandonments[child.ID], f.ReportedAt, child.ReopenedAt, req.abandonments.DeletedAbandonmentAllowed(tx.t, child, *f),
-			func() ([]db.TodoDecisionRow, error) {
-				return req.abandonments.DeletedAbandonmentDecisions(ctx, child.ID)
-			})
-		if err != nil {
-			return LedgerResult{}, err
-		}
-		changed = changed || did
-	}
-	if !changed {
-		return LedgerResult{}, nil
-	}
-	return tx.commitChanged()
-}
-
 // WatchRecordInput carries the durable row and the decision made outside the lock.
 type WatchRecordInput struct {
 	row         db.ParkWatchRow
@@ -1606,51 +1486,6 @@ func (d *OwnerResultDelivery) SetAfter(v time.Time)                             
 func (d *OwnerResultDelivery) SetReply(id, text string)                              { d.replyID, d.replyText = id, text }
 func (d *OwnerResultDelivery) SetNotice(v *assistantwire.FeedItem)                   { d.notice = v }
 
-// OwnerCancelPublishResult contains detached row facts after the owner-cancel transaction.
-type OwnerCancelPublishResult struct {
-	gone    *Todo
-	row     RowEffects
-	applied bool
-}
-
-// applyOwnerCancelPublishLocked applies source ledgers and the final row while the caller holds W/reviewWriting.
-func (b *Book) applyOwnerCancelPublishLocked(id string, sources []db.TodoSupervisionRow, row *db.TodoRow, remove bool) (OwnerCancelPublishResult, error) {
-	mutatedIDs := make([]string, 0, len(sources))
-	b.mu.Lock()
-	for _, srcRow := range sources {
-		parent := b.rows[srcRow.TodoID]
-		if parent == nil {
-			continue
-		}
-		next := SupervisionFromRow(srcRow)
-		if prior := parent.Supervision; prior != nil && prior.Supervisor == next.Supervisor && prior.SupervisorSource == next.SupervisorSource {
-			next.TransferID = prior.TransferID
-		}
-		if b.history.Cold(srcRow.TodoID) {
-			b.history.SetHandoff(srcRow.TodoID, next.HandoffOnly())
-		} else {
-			if parent.Supervision != nil {
-				next.Progress = OwnCopy(parent.Supervision.Progress)
-			}
-			parent.Supervision = next
-			parent.ResetReopenedUserCheck(time.Time{})
-		}
-		mutatedIDs = append(mutatedIDs, srcRow.TodoID)
-	}
-	var gone *Todo
-	if remove {
-		gone = b.evictDeletedLocked(id)
-		b.unlockMutated(mutatedIDs...)
-		return OwnerCancelPublishResult{gone: gone}, nil
-	}
-	var result OwnerCancelPublishResult
-	if row != nil {
-		result.row, result.applied = b.applyRowLocked(RowUpdateRequest{id: id, row: *row})
-	}
-	b.unlockMutated(mutatedIDs...)
-	return result, nil
-}
-
 // AutoReviewUpdate is the detached field set written by an auto-review lifecycle transition.
 type AutoReviewUpdate struct {
 	selection      bool
@@ -1891,15 +1726,6 @@ func NewAutoReviewUpdate(opts ...func(*AutoReviewUpdate)) AutoReviewUpdate {
 	}
 	return v
 }
-
-// Applied returns Applied without exposing request storage.
-func (v OwnerCancelPublishResult) Applied() bool { return v.applied }
-
-// Row is what the cancelled row's publication changed.
-func (v OwnerCancelPublishResult) Row() RowEffects { return v.row }
-
-// Gone returns Gone without exposing request storage.
-func (v OwnerCancelPublishResult) Gone() *Todo { return v.gone }
 
 // Applied returns Applied without exposing request storage.
 func (v LedgerResult) Applied() bool { return v.applied }

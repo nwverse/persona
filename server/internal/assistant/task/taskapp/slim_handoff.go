@@ -106,7 +106,7 @@ func anyMatches(re *lazyre.Regexp, groups ...[]string) bool {
 }
 
 // BuildSlimTaskHandoff assembles prompts.SlimTaskHandoff with on-demand AllowSpawnHint and HasRepoLinks gates.
-func BuildSlimTaskHandoff(entry prompts.TaskHandoff, workMode assistantwire.WorkMode, continues string, hasTodo, underLeader, investigation, planFirst, readonly, spawnedChild, rolePipeline bool, preparedRepos, boundRepos int, bc *proto.BoundaryConstraints, texts, doneWhen []string) prompts.SlimTaskHandoff {
+func BuildSlimTaskHandoff(entry prompts.TaskHandoff, workMode assistantwire.WorkMode, continues string, hasTodo, underLeader, planFirst, readonly, spawnedChild, rolePipeline bool, preparedRepos, boundRepos int, bc *proto.BoundaryConstraints, texts, doneWhen []string) prompts.SlimTaskHandoff {
 	var denied []string
 	if bc != nil {
 		denied = bc.DeniedTools
@@ -116,7 +116,6 @@ func BuildSlimTaskHandoff(entry prompts.TaskHandoff, workMode assistantwire.Work
 		HasTodo:        hasTodo,
 		UnderLeader:    underLeader,
 		Continues:      continues,
-		Investigation:  investigation,
 		PlanFirst:      planFirst,
 		DeliveryPRHint: !readonly && prompts.DeliveryPRHintAllowed(string(workMode)),
 		AllowSpawnHint: SlimAllowSpawnHint(readonly, underLeader, spawnedChild, rolePipeline, workMode, denied, texts, doneWhen),

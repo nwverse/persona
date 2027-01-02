@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -127,7 +128,7 @@ func (p *Pending) StageSet(now time.Time, maxPending int, issuer, ownerSubject, 
 		artifactID:    art.ArtifactID,
 		artifactTitle: art.Title,
 		op:            assistantwire.ArtifactStateOpSet,
-		scope:         db.ArtifactStatePublicRead,
+		scope:         statestore.ArtifactStatePublicRead,
 		key:           key,
 		value:         append(json.RawMessage(nil), value...),
 		ifMatch:       cloneIfMatch(ifMatch),
@@ -151,7 +152,7 @@ func (p *Pending) StageDelete(now time.Time, maxPending int, issuer, ownerSubjec
 		artifactID:    art.ArtifactID,
 		artifactTitle: art.Title,
 		op:            assistantwire.ArtifactStateOpDelete,
-		scope:         db.ArtifactStatePublicRead,
+		scope:         statestore.ArtifactStatePublicRead,
 		key:           key,
 		ifMatch:       cloneIfMatch(ifMatch),
 		createdAt:     now,
@@ -175,7 +176,7 @@ func (p *Pending) StageGuestAppend(now time.Time, maxPending int, issuer, ownerS
 		artifactID:    art.ArtifactID,
 		artifactTitle: art.Title,
 		op:            assistantwire.ArtifactStateOpEnableGuestAppend,
-		scope:         db.ArtifactStateGuestAppend,
+		scope:         statestore.ArtifactStateGuestAppend,
 		createdAt:     now,
 		expiresAt:     now.Add(confirmTTL),
 	}

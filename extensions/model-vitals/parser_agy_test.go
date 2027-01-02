@@ -34,6 +34,7 @@ func TestAntigravityCompletedStepProxyToolsAndEstimate(t *testing.T) {
 	}
 	c := row.Counters
 	if c.Steps != 1 || c.OutN != 1 || c.Out != 123 || c.VisibleN != 1 || c.Visible != 1 ||
+		c.ReasonEstN != 1 || c.ReasonEst != 3 ||
 		c.ToolN != 1 || c.Tools != 2 || c.ToolSteps != 1 || c.Multi != 1 || c.Peak != 2 ||
 		c.EstimateN != 1 || c.EstimateTokens != 123 || c.EstimateMs != 5000 ||
 		c.ReasonN != 0 {
@@ -174,4 +175,43 @@ func TestAntigravityCortexEnumPrefixesAndFinishedStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAntigravityThinkingTokenEstimation(t *testing.T) {
+	t.Run("mixed CJK and Latin thinking estimates tokens without polluting ReasonN", func(t *testing.T) {
+		st := map[string]any{"file": "file-hash"}
+		sink := newUpsertSink()
+		// 3 CJK runes (3/1.5 = 2.0) + 4 ASCII runes (4/4 = 1.0) => ceil(3.0) = 3.
+		ParseAntigravity(map[string]any{
+			"type":          "PLANNER_RESPONSE",
+			"status":        "DONE",
+			"step_index":    10,
+			"created_at":    isoSec(0, 0),
+			"model":         "sample-model-high",
+			"output_tokens": 50,
+			"thinking":      "思考中abcd",
+		}, st, sink.emit)
+		c := sink.orderedRows()[0].Counters
+		if c.VisibleN != 1 || c.Visible != 1 || c.ReasonEstN != 1 || c.ReasonEst != 3 || c.ReasonN != 0 {
+			t.Fatalf("unexpected mixed estimation counters: %+v", c)
+		}
+	})
+
+	t.Run("whitespace-only thinking yields zero visible and zero estimate", func(t *testing.T) {
+		st := map[string]any{"file": "file-hash"}
+		sink := newUpsertSink()
+		ParseAntigravity(map[string]any{
+			"type":          "PLANNER_RESPONSE",
+			"status":        "DONE",
+			"step_index":    11,
+			"created_at":    isoSec(1, 0),
+			"model":         "sample-model-low",
+			"output_tokens": 10,
+			"thinking":      "   \n\t  ",
+		}, st, sink.emit)
+		c := sink.orderedRows()[0].Counters
+		if c.VisibleN != 1 || c.Visible != 0 || c.ReasonEstN != 0 || c.ReasonEst != 0 || c.ReasonN != 0 {
+			t.Fatalf("unexpected whitespace counters: %+v", c)
+		}
+	})
 }

@@ -137,7 +137,7 @@ func boolRank(b bool) int {
 func (n *Node) renameSession(ctx context.Context, id string, tab, title *string) error {
 	if tab != nil {
 		if name := strings.TrimSpace(*tab); name != "" {
-			if done, tabID := n.starts.nameTab(id, name); done {
+			if done, tabID := n.sessionLaunch.NameTab(id, name); done {
 				tab = nil
 			} else if tabID != "" { // a tab start() made: in the host sessions start in
 				org, err := hostCap[host.Organizer](n)
@@ -174,7 +174,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 	}
 	// Recognize the title source once: a registered Codex thread, else the selected CLI source, else the
 	// Claude transcript fallback.
-	if home, thread, known := n.codexThread(id); known {
+	if home, thread, known := n.CodexThread(id); known {
 		handled, err := codexCLI{plainCLI{n}}.renameThread(ctx, id, home, thread, t, live)
 		if err != nil {
 			return err

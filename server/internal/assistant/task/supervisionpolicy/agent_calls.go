@@ -54,17 +54,6 @@ func NewAgentCallTarget(machineID, sessionID string, task AgentTask, main, backg
 	}
 }
 
-// AgentCallHost is the live task-ledger and authority seam for agent_read/agent_send calls. The root implements it
-// over its to-do book and the existing supervision predicates; the component keeps the decision order and messages.
-type AgentCallHost interface {
-	// AgentCallTarget resolves the call's target aliases (applying the same custody filter the tool handler uses),
-	// loads the task ledger, and finds its open or latest closed task, snapshotting the authority chain. found is
-	// false with a nil error when the target cannot be resolved or the agent never carried an assistant task, in
-	// which case the tool's own validation answers. A non-nil error means the ledger could not be read: the caller
-	// must fail closed instead of treating the unknown binding as absent (#41737).
-	AgentCallTarget(ctx context.Context, callerMachine, callerSession, machine, session string) (AgentCallTarget, bool, error)
-}
-
 // CallParams is the subset of a decoded mcp.call request the live gate reads.
 type CallParams interface {
 	SessionID() string
@@ -76,21 +65,16 @@ type CallParams interface {
 
 // RefusalForCall builds the neutral call from a decoded request and judges it against host. It is the single entry
 // for the mcp.call site, so the fold route's rewritten name/args are what get judged and the via marker is ignored.
-func RefusalForCall(ctx context.Context, host AgentCallHost, machine string, p CallParams) string {
+func RefusalForCall(ctx context.Context, host Host, machine string, p CallParams) string {
 	return AgentCallRefusal(ctx, host, AgentCall{
 		machine: machine, session: p.SessionID(), name: p.Name(), args: p.Args(),
 		assistant: p.Assistant(), guest: p.Guest(),
 	})
 }
 
-// CallRefusal is the Component entry the assistant root calls; its Host also implements AgentCallHost. A host without
-// the seam answers "", leaving the tool's own validation to decide.
+// CallRefusal is the Component entry the assistant root calls against its Host.
 func (s *Component) CallRefusal(ctx context.Context, machine string, p CallParams) string {
-	host, ok := s.host.(AgentCallHost)
-	if !ok {
-		return ""
-	}
-	return RefusalForCall(ctx, host, machine, p)
+	return RefusalForCall(ctx, s.host, machine, p)
 }
 
 // agentCallNames are the agent-bound tools whose target is the agent of a supervised task. The task-mutating tools and
@@ -136,7 +120,7 @@ func agentCallTargetArgs(call AgentCall) (machine, sessionID string, known bool)
 // the fold route has already rewritten the call's name and args by the time mcp.call runs, and the via marker never
 // participates in authorization. It returns "" when the call may proceed or when the tool's own validation should
 // answer (missing target, unresolvable agent, no task binding).
-func AgentCallRefusal(ctx context.Context, host AgentCallHost, call AgentCall) string {
+func AgentCallRefusal(ctx context.Context, host Host, call AgentCall) string {
 	if !call.assistant || call.guest || call.session == "" {
 		return ""
 	}
@@ -146,6 +130,9 @@ func AgentCallRefusal(ctx context.Context, host AgentCallHost, call AgentCall) s
 	machine, sessionID, known := agentCallTargetArgs(call)
 	if !known {
 		return ""
+	}
+	if host == nil {
+		return ledgerUnavailableRefusal
 	}
 	target, found, err := host.AgentCallTarget(ctx, call.machine, call.session, machine, sessionID)
 	if err != nil {

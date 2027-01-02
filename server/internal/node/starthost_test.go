@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,7 +82,7 @@ func TestCheckStartHost(t *testing.T) {
 // that was asked.
 func TestStartOpensInTheNamedHost(t *testing.T) {
 	n, hh, oh := startNode(t)
-	_, err := n.start(withStartHost(context.Background(), "orca"), t.TempDir(), "", "hi", "", "", "", "", "", "", "")
+	_, err := n.start(startflow.WithHost(context.Background(), "orca"), t.TempDir(), "", "hi", "", "", "", "", "", "", "")
 	if oh.asked() != 1 || hh.asked() != 0 {
 		t.Fatalf("orca asked %d, herdr asked %d (%v)", oh.asked(), hh.asked(), err)
 	}
@@ -96,10 +97,10 @@ func TestStartOpensInTheNamedHost(t *testing.T) {
 	// nor herdr; a Claude resume of a session this computer has a record of still opens in the named Orca host.
 	const id = "0d000000-0000-4000-8000-0000000000ee"
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: t.TempDir()})
-	if _, err := n.start(withStartHost(context.Background(), "orca"), t.TempDir(), traexAgent, "", id, "", "", "", "", "", ""); err == nil || !strings.Contains(err.Error(), `unsupported agent type "traex"`) || oh.asked() != 1 || hh.asked() != 1 {
+	if _, err := n.start(startflow.WithHost(context.Background(), "orca"), t.TempDir(), traexAgent, "", id, "", "", "", "", "", ""); err == nil || !strings.Contains(err.Error(), `unsupported agent type "traex"`) || oh.asked() != 1 || hh.asked() != 1 {
 		t.Errorf("retired TRAE resume into Orca: orca asked %d, herdr asked %d (%v)", oh.asked(), hh.asked(), err)
 	}
-	_, err = n.start(withStartHost(context.Background(), "orca"), t.TempDir(), "", "", id, "", "", "", "", "", "")
+	_, err = n.start(startflow.WithHost(context.Background(), "orca"), t.TempDir(), "", "", id, "", "", "", "", "", "")
 	if oh.asked() != 2 || hh.asked() != 1 {
 		t.Errorf("Claude resume into Orca: orca asked %d, herdr asked %d", oh.asked(), hh.asked())
 	}
@@ -165,7 +166,7 @@ func TestResumeHostSelection(t *testing.T) {
 		{"unknown session", sidB, "", proto.EnginePaseo},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := n.WithResumeHost(withStartHost(context.Background(), tc.explicit), tc.id)
+			ctx := n.WithResumeHost(startflow.WithHost(context.Background(), tc.explicit), tc.id)
 			if got := n.StartKind(ctx); got != tc.want {
 				t.Fatalf("host = %q, want %q", got, tc.want)
 			}

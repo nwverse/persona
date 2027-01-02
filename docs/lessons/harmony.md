@@ -1,5 +1,36 @@
 # HarmonyOS client lessons
 
+## Equal JSON objects need not produce equal video bytes (#53314)
+
+Start writes `display` in a different position on the two hosts. Compare every byte, including the
+length and type, and keep advancing frames off the replay queue. For tiers, a single missing point
+axis triggers different sizing rules. For archived sessions, reuse the identity decision only: a list
+row is not an unlisted history grant, a list failure is not an `/info` miss, and `/items` retry policy
+has no original lookup target. Return the current row and never widen a lookup from a replay.
+
+## Check what the replay can actually decide (#53184)
+
+`triage` relates to-dos, not session switches or Inbox counts. Keep plan IDs out of the open-replacement join,
+and check the exact key order: `word#42` and combining marks can produce different keys. `background_fold` answers
+for one raw round, never a server range. Keep owner and live checks outside the cache and count the current
+placeholders. For `card_actions`, a local refusal and a persisted blocked round can look alike. Only the latter
+has the delivery fact; keep the chosen words and all device and direction checks local.
+
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
 ## A text prefix is not a text file (#52927)
 
 The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it

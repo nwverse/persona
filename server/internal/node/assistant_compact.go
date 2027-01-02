@@ -230,7 +230,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// file by that starts under the id rather than resuming nothing.
 		emptied, nothingLeft := cli.mendForCompact(id)
 		if emptied {
-			drop = n.startsBegun.begin(id, n.startWait()) // started again right below: an empty chat meanwhile
+			drop = n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait()) // started again right below: an empty chat meanwhile
 		}
 		if nothingLeft {
 			// If the very first turn overflowed there is no clean history to summarize: settle the compaction as done
@@ -320,10 +320,10 @@ func (n *Node) compactions() nodeassistant.Compactions {
 
 // Resolve local transcript paths through their respective scope and runtime owners.
 func (n *Node) handoffReference(id string) (string, string) {
-	id = n.resolveSessionAlias("assistant.handoff", id)
+	id = n.ResolveSessionAlias("assistant.handoff", id)
 	native := id
 	var path string
-	if conv := n.agyHandoffConversation(id); conv != "" {
+	if conv := n.AgyHandoffConversation(id); conv != "" {
 		native = conv
 		if localAgyCompactionRuntime(n.runtimes.OwnerOf(id)) {
 			if file := n.agyTranscriptFilePath(conv); n.scopedTranscriptAllows(file) {

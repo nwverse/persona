@@ -1,6 +1,24 @@
 package assistantwire
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
+
+// A2ARow stores a task's bounded event history and delivery state as one atomic revision.
+type A2ARow struct {
+	ID, Owner, Request, Context  string
+	TargetMachine, TargetSession string
+	SourceMachine, SourceSession string
+	State                        string
+	Revision                     int64
+	Body                         json.RawMessage
+	Created                      time.Time
+}
+
+// A2AParticipant preserves the owner and target halves of the participant
+// filter used by A2AList. No message body crosses this lookup.
+type A2AParticipant struct{ Owner, Machine, Session string }
 
 // A2AEndpoint is one A2A task participant. An empty source has no session identity.
 type A2AEndpoint = struct {

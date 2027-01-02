@@ -1,4 +1,5 @@
-// Package sessionlist owns list policy, keep sets and row suggestions.
+// Package sessionlist resolves pane claims, merges one connection’s session sources
+// and publishes the resulting inventory.
 //
 //persona:layer application
 package sessionlist
@@ -15,6 +16,9 @@ import (
 // Book owns list policy and next-message suggestions attached to published rows.
 // Its zero value is ready to use.
 type Book struct {
+	dialogs     paneDialogs
+	missing     missingTranscripts
+	familySeen  map[string]familySeenPane // guarded by the connection lock
 	mu          sync.RWMutex
 	filters     []proto.AgentFilter
 	suggestions assistant.NativeSuggestionBook

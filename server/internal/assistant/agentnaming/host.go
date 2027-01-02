@@ -11,7 +11,6 @@ package agentnaming
 import (
 	"context"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,8 +25,6 @@ type Host interface {
 	platform.Routes
 	platform.SessionLookup
 
-	// ArchivedRow is Service.archivedRow: machine's archived session sid as the archive keeps it (1 uses).
-	ArchivedRow(ctx context.Context, machine string, sid string) (proto.Session, bool, error)
 	// Ask is Service.ask: the card ix, answered (1 uses).
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
 	// FindAgent is Service.findAgent (1 uses).
@@ -36,24 +33,13 @@ type Host interface {
 	// and whether a session is one of this manager's assistant's conversations on it; false when there is none
 	// (5 uses).
 	FleetMachine(id string) (canonical string, isAssistant func(proto.Session) bool, found bool)
-	// FleetOn is Service.fleetOn (5 uses).
-	FleetOn() bool
-	// InteractionPages is Service.fleetStore: the cards' history by time; nil when the store keeps none, and an
-	// error from a store that does not keep it after all (1 uses).
-	InteractionPages() InteractionPager
 	// IsMain is Service.isMain (4 uses).
 	IsMain(ctx context.Context, id string) bool
-	// Models is Service.models (1 uses).
-	Models() *models.Component
 	// NamingPrefs is Service.savedSettings: what the user set for the naming; false when the settings could not be
 	// read (4 uses).
 	NamingPrefs(ctx context.Context) (Prefs, bool)
 	// PublishSessions is Service.publishSessions (4 uses).
 	PublishSessions(machine string)
-	// UseHerdrTabName is Service.useHerdrTabName (2 uses).
-	UseHerdrTabName(ctx context.Context) bool
-	// UserSpoke says err is Service.ask's for a card withdrawn because the user wrote in the conversation (1 uses).
-	UserSpoke(err error) bool
 }
 
 // InteractionPager pages the cards' history by time (db.DB).
@@ -78,12 +64,21 @@ func NewPrefs(on bool, limit, interval int) Prefs {
 // Service gets it at its first use; kernel/assembly constructs its Host.
 type Component struct {
 	host Host
+	deps collaborators
 
 	agentNames agentNamingBook // agent_naming.go: the ledger, the names shown and the passes under way
 }
 
 // New is the naming on h, its book empty as the Service's was.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
 
 // Go runs f as one of the naming's background jobs, unless the assistant has stopped: a start's tab naming
 // (the root's agent_tab_start.go) is counted with the passes, which a test waits for before its store closes.

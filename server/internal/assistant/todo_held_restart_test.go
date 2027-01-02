@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,11 +13,22 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type heldChangedRecord struct {
+	ID   string         `json:"id"`
+	Gone *todobook.Todo `json:"gone,omitempty"`
+}
+
+type heldNoticeRecord struct {
+	Event  string          `json:"event"`
+	Params json.RawMessage `json:"params"`
+}
 
 // Item 14 of #12216: held todo.changed events (created, updated, deleted) survive a manager restart,
 // are delivered once their verdict becomes todoShown, are dropped once todoHidden, and do not replay
@@ -53,8 +65,8 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 			if got := e.settle(); len(got) != 0 {
 				t.Fatalf("told while untold = %+v, want none", got)
 			}
-			var persisted []savedTodoChanged
-			if ok, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
+			var persisted []heldChangedRecord
+			if ok, err := st.Setting(context.Background(), todoevents.ChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
 				t.Fatalf("persisted todo.changed = (%v, %v, %d), want 3", ok, err, len(persisted))
 			}
 
@@ -64,7 +76,7 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 			restarted.s.recoverHeldTodoWork(context.Background())
 
 			// Still unlisted: advancing the retry delay must not emit or drop anything.
-			restarted.clock.advance(todoRetryAfter)
+			restarted.clock.advance(todoevents.RetryAfter)
 			if got := restarted.told(); len(got) != 0 {
 				t.Fatalf("after restart while still untold = %+v, want none", got)
 			}
@@ -79,7 +91,7 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 				scopeSession("u_update", "Update run", cwd),
 				scopeSession("u_delete", "Delete run", cwd),
 			)...)
-			restarted.clock.advance(todoRetryDelay(1))
+			restarted.clock.advance(todoevents.RetryDelay(1))
 			got := restarted.told()
 
 			if healthSpace {
@@ -108,7 +120,7 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 
 			// Persisted list must be cleared once resolved, and a second restart must not replay anything.
 			persisted = nil
-			if _, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || len(persisted) != 0 {
+			if _, err := st.Setting(context.Background(), todoevents.ChangedHeldKey, &persisted); err != nil || len(persisted) != 0 {
 				t.Fatalf("persisted todo.changed after resolve = (%v, %+v), want empty", err, persisted)
 			}
 			again := newTodoEventEnv(t, st)
@@ -118,7 +130,7 @@ func TestHeldTodoChangedSurvivesManagerRestart(t *testing.T) {
 				scopeSession("u_delete", "Delete run", cwd),
 			)...)
 			again.s.recoverHeldTodoWork(context.Background())
-			again.clock.advance(todoRetryAfter)
+			again.clock.advance(todoevents.RetryAfter)
 			if replay := again.told(); len(replay) != 0 {
 				t.Fatalf("second restart replayed events = %+v, want none", replay)
 			}
@@ -153,26 +165,23 @@ func TestHeldTodoDecisionAndLeaderReportSurviveManagerRestart(t *testing.T) {
 			if w1.Code != http.StatusOK || w2.Code != http.StatusOK {
 				t.Fatalf("decisions failed: %d / %d", w1.Code, w2.Code)
 			}
-			e.s.todoQueue(todoNotice{
-				event: assistantwire.EventLeaderReport,
-				params: assistantwire.LeaderReportEvent{
-					Leader: "conv1",
-					Todo:   td.ID,
-					Kind:   assistantwire.LeaderReached,
-					Text:   "Schedule confirmed",
-				},
+			e.s.tevents.Queue(assistantwire.EventLeaderReport, assistantwire.LeaderReportEvent{
+				Leader: "conv1",
+				Todo:   td.ID,
+				Kind:   assistantwire.LeaderReached,
+				Text:   "Schedule confirmed",
 			})
 			if got := e.told(); len(got) != 0 {
 				t.Fatalf("notices while untold = %+v, want none", got)
 			}
-			var persisted []savedTodoNotice
-			if ok, err := st.Setting(context.Background(), todoNoticesHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
+			var persisted []heldNoticeRecord
+			if ok, err := st.Setting(context.Background(), todoevents.NoticesHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
 				t.Fatalf("persisted notices = (%v, %v, %d), want 3", ok, err, len(persisted))
 			}
 
 			// Restart without calling ensureTodosLoaded first, and clear held todo.changed so
 			// recoverHeldTodoWork exercises loading todos on demand inside todoDecisionVerdict.
-			if err := st.PutSetting(context.Background(), todoChangedHeldKey, []savedTodoChanged{}); err != nil {
+			if err := st.PutSetting(context.Background(), todoevents.ChangedHeldKey, []heldChangedRecord{}); err != nil {
 				t.Fatal(err)
 			}
 			restarted := newTodoEventEnv(t, st)
@@ -180,12 +189,12 @@ func TestHeldTodoDecisionAndLeaderReportSurviveManagerRestart(t *testing.T) {
 			restarted.s.recoverHeldTodoWork(context.Background())
 
 			// Still unlisted: must stay held (not dropped as missing todo!).
-			restarted.clock.advance(todoRetryAfter)
+			restarted.clock.advance(todoevents.RetryAfter)
 			if got := restarted.told(); len(got) != 0 {
 				t.Fatalf("after restart while still untold = %+v, want none", got)
 			}
 			persisted = nil
-			if ok, err := st.Setting(context.Background(), todoNoticesHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
+			if ok, err := st.Setting(context.Background(), todoevents.NoticesHeldKey, &persisted); err != nil || !ok || len(persisted) != 3 {
 				t.Fatalf("persisted notices still untold = (%v, %v, %d), want 3", ok, err, len(persisted))
 			}
 
@@ -195,7 +204,7 @@ func TestHeldTodoDecisionAndLeaderReportSurviveManagerRestart(t *testing.T) {
 				cwd = health
 			}
 			restarted.sessions("server", append(scopeListed(), scopeSession("u_dec", "Schedule", cwd))...)
-			restarted.clock.advance(todoRetryDelay(1))
+			restarted.clock.advance(todoevents.RetryDelay(1))
 			got := restarted.told()
 
 			if healthSpace {
@@ -221,13 +230,13 @@ func TestHeldTodoDecisionAndLeaderReportSurviveManagerRestart(t *testing.T) {
 
 			// Storage cleared; a second restart must not replay anything.
 			persisted = nil
-			if _, err := st.Setting(context.Background(), todoNoticesHeldKey, &persisted); err != nil || len(persisted) != 0 {
+			if _, err := st.Setting(context.Background(), todoevents.NoticesHeldKey, &persisted); err != nil || len(persisted) != 0 {
 				t.Fatalf("persisted notices after resolve = (%v, %+v), want empty", err, persisted)
 			}
 			again := newTodoEventEnv(t, st)
 			again.sessions("server", append(scopeListed(), scopeSession("u_dec", "Schedule", cwd))...)
 			again.s.recoverHeldTodoWork(context.Background())
-			again.clock.advance(todoRetryAfter)
+			again.clock.advance(todoevents.RetryAfter)
 			if replay := again.told(); len(replay) != 0 {
 				t.Fatalf("second restart replayed notices = %+v, want none", replay)
 			}
@@ -352,7 +361,7 @@ func TestHeldOutcomeLineSurvivesManagerRestart(t *testing.T) {
 func TestRecoveredHeldTodoWorkIgnoresCorruptEntries(t *testing.T) {
 	st := newHeldRestartStore()
 	ctx := context.Background()
-	if err := st.PutSetting(ctx, todoNoticesHeldKey, []savedTodoNotice{
+	if err := st.PutSetting(ctx, todoevents.NoticesHeldKey, []heldNoticeRecord{
 		{Event: "unknown.event", Params: json.RawMessage(`{"id":"x"}`)},
 		{Event: assistantwire.EventTodoDecision, Params: json.RawMessage(`123`)},
 		{Event: assistantwire.EventTodoDecision, Params: json.RawMessage(`{"id":""}`)},
@@ -368,7 +377,7 @@ func TestRecoveredHeldTodoWorkIgnoresCorruptEntries(t *testing.T) {
 	e := newTodoEventEnv(t, st)
 	timers := fakeOutcomeTimers(e.s)
 	e.s.recoverHeldTodoWork(ctx)
-	e.clock.advance(todoRetryAfter)
+	e.clock.advance(todoevents.RetryAfter)
 	if got := e.told(); len(got) != 0 {
 		t.Fatalf("corrupt notices emitted = %+v, want none", got)
 	}
@@ -407,7 +416,7 @@ func TestNewHoldBeforeRecoveryPreservesPersistedEntries(t *testing.T) {
 	e2.s.recoverHeldTodoWork(ctx)
 
 	e2.sessions("server", append(scopeListed(), scopeSession("u_early", "Work", "/home/owner/work"))...)
-	e2.clock.advance(todoRetryAfter)
+	e2.clock.advance(todoevents.RetryAfter)
 	var decisions []assistantwire.TodoDecisionEvent
 	sawCreated := false
 	for _, ev := range e2.told() {
@@ -461,8 +470,8 @@ func TestHeldTodoDeletedBetweenFlushesSurvivesManagerRestart(t *testing.T) {
 
 			// Delete the to-do and restart BEFORE the next settle flush runs.
 			e.must("DELETE", "/api/v1/todos/"+td.ID, "")
-			var persisted []savedTodoChanged
-			if ok, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
+			var persisted []heldChangedRecord
+			if ok, err := st.Setting(context.Background(), todoevents.ChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
 				t.Fatalf("persisted after delete before flush = (%v, %v, %+v), want 1 entry with Gone snapshot", ok, err, persisted)
 			}
 
@@ -471,12 +480,12 @@ func TestHeldTodoDeletedBetweenFlushesSurvivesManagerRestart(t *testing.T) {
 			restarted.s.recoverHeldTodoWork(context.Background())
 
 			// Still unlisted: must stay held, not be misjudged hidden and dropped.
-			restarted.clock.advance(todoRetryAfter)
+			restarted.clock.advance(todoevents.RetryAfter)
 			if got := restarted.told(); len(got) != 0 {
 				t.Fatalf("after restart while still untold = %+v, want none", got)
 			}
 			persisted = nil
-			if ok, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
+			if ok, err := st.Setting(context.Background(), todoevents.ChangedHeldKey, &persisted); err != nil || !ok || len(persisted) != 1 || persisted[0].Gone == nil {
 				t.Fatalf("persisted still untold after restart = (%v, %v, %+v), want 1 entry with Gone snapshot", ok, err, persisted)
 			}
 
@@ -486,7 +495,7 @@ func TestHeldTodoDeletedBetweenFlushesSurvivesManagerRestart(t *testing.T) {
 				cwd = health
 			}
 			restarted.sessions("server", append(scopeListed(), scopeSession("u_between", "Between run", cwd))...)
-			restarted.clock.advance(todoRetryDelay(1))
+			restarted.clock.advance(todoevents.RetryDelay(1))
 			got := restarted.told()
 			if healthSpace {
 				if len(got) != 0 {
@@ -504,9 +513,39 @@ func TestHeldTodoDeletedBetweenFlushesSurvivesManagerRestart(t *testing.T) {
 
 			// Persisted list must be cleared once resolved.
 			persisted = nil
-			if _, err := st.Setting(context.Background(), todoChangedHeldKey, &persisted); err != nil || len(persisted) != 0 {
+			if _, err := st.Setting(context.Background(), todoevents.ChangedHeldKey, &persisted); err != nil || len(persisted) != 0 {
 				t.Fatalf("persisted after resolve = (%v, %+v), want empty", err, persisted)
 			}
 		})
+	}
+}
+
+func TestEventOutboxBindsStoreInstalledAfterNew(t *testing.T) {
+	e := newTodoEventEnv(t, nil)
+	td := e.create("Recovered decision")
+	e.told()
+	st := newHeldRestartStore()
+	raw := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"t","decision":{"id":"dec_1","question":"q","choice":"a"}}`, td.ID))
+	if err := st.PutSetting(context.Background(), todoevents.NoticesHeldKey, []heldNoticeRecord{{
+		Event:  assistantwire.EventTodoDecision,
+		Params: raw,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.setStore(func() Store { return st })
+	e.s.recoverHeldTodoWork(context.Background())
+	e.clock.advance(todoevents.RetryAfter)
+	if err := e.s.tevents.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := e.told()
+	decisions := 0
+	for _, ev := range got {
+		if ev.name == assistantwire.EventTodoDecision {
+			decisions++
+		}
+	}
+	if decisions != 1 {
+		t.Fatalf("decision events = %d in %+v", decisions, got)
 	}
 }

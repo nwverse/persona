@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -128,7 +128,7 @@ func TestCodexDaemonHealingChecksHooksAndRollouts(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					n.transcriptMetaCache.Metas().Put(path, quickMeta{size: st.Size(), mtime: st.ModTime(), readAt: time.Now(), turnOpen: true})
+					n.transcriptMetaCache.Metas().Put(path, metadata.FromTail(transcripttail.QuickMeta{Size: st.Size(), Mtime: st.ModTime(), TurnOpen: true}).WithReadAt(time.Now()))
 					if status := codexdesktop.TurnStatus(path); status != proto.StatusDone {
 						t.Fatalf("rollout status = %s, want done so only the open metadata blocks restart", status)
 					}

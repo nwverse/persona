@@ -15,7 +15,7 @@
   "err_invalid_id": "IDs use lowercase letters, digits and - _ . and start with a letter or digit",
   "err_invalid_ssh_host": "Invalid SSH host alias",
   "err_invalid_name": "Names are up to 40 characters on one line",
-  "err_invalid_proxy": "Write the proxy as socks5://host:port",
+  "err_invalid_proxy": "Write the proxy as http://host:port or socks5://host:port",
   "err_invalid_kind": "This version of the Persona server doesn't support this connection type. Update the Persona server first.",
   "err_ssh_unsupported": "Tailcat computers cannot be added here. Choose “Computer connects” or “Server connects” to use Persona Link.",
   "err_not_service": "This computer isn't connected with \"Server connects\"",

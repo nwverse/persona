@@ -22,18 +22,11 @@ import (
 )
 
 // Host is what the tracks API takes from the rest of the assistant (docs/server/architecture.md "The assistant root
-// package"): the routes, the platform.Base methods it uses (Store, Logf, Location), named here rather than embedding
-// the whole base, the registry's tracks and kinds as it reads them, and the supervisors. The root's tracks_api.go
-// implements it.
+// package"): the platform base and routes, and the registry's tracks and kinds as it reads them. The root's
+// tracks_api.go implements it.
 type Host interface {
-	// Handle binds an HTTP route on the assistant's mux.
-	Handle(pattern string, fn http.HandlerFunc)
-	// Store is the assistant's durable state; nil when it runs without a database (platform.Base's).
-	Store() platform.Store
-	// Logf writes to the assistant's log (platform.Base's).
-	Logf(format string, args ...any)
-	// Location is the user's time zone (platform.Base's).
-	Location(ctx context.Context) *time.Location
+	platform.Base
+	platform.Routes
 
 	// Tracks are the registered tracks, archived ones included, the built-in ones first.
 	Tracks(ctx context.Context) []Track
@@ -47,9 +40,6 @@ type Host interface {
 	TracksChanged(slug, kind string)
 	// PrepareTrackSoon prepares track slug's directory on the assistant's computer, in the background.
 	PrepareTrackSoon(slug string)
-
-	// Supervisors are the supervisors' directory a space's supervisor is set in.
-	Supervisors(ctx context.Context) supervisionstore.Directory
 }
 
 // Track is a registered track as the tracks API reads it: each field as the registry has it, nil slices left nil.
@@ -114,6 +104,11 @@ func WithSchedule(fn func() *schedule.Component) Option {
 	return func(c *Component) { c.schedule = fn }
 }
 
+// WithSupervisors wires the supervision directory collaborator used to set or clear a space's supervisor.
+func WithSupervisors(fn func(context.Context) supervisionstore.Directory) Option {
+	return func(c *Component) { c.supervisors = fn }
+}
+
 // WithManagerID sets the assistant manager ID used to compute new tracks' default relative directories.
 func WithManagerID(id string) Option {
 	return func(c *Component) { c.managerID = id }
@@ -121,10 +116,11 @@ func WithManagerID(id string) Option {
 
 // Component is the tracks API on a Host. It keeps no mutable state of its own: the root makes one when it binds the routes.
 type Component struct {
-	host      Host
-	messages  MessageHost
-	schedule  func() *schedule.Component
-	managerID string
+	host        Host
+	messages    MessageHost
+	schedule    func() *schedule.Component
+	supervisors func(context.Context) supervisionstore.Directory
+	managerID   string
 }
 
 // New is the tracks API on h with any explicit collaborator options.

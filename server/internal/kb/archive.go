@@ -67,6 +67,8 @@ type Engine struct {
 	AliasExpand bool
 	// Index mirrors an entity into the hub's Postgres index (optional).
 	Index func(kind, id, name string, t Tagging, oneLine string, updated time.Time)
+	// IndexContext carries cancellation for maintenance publication; Index is the legacy fallback.
+	IndexContext func(context.Context, string, string, string, Tagging, string, time.Time)
 	// Unindex removes index rows (recordings deleted or past their retention; optional).
 	Unindex func(kind string, ids []string)
 	// Align says whether a message Ingest is handed is one the knowledge base already has from another source (the
@@ -141,6 +143,10 @@ type Engine struct {
 	// failed: attachment downloads that failed this run (logged once per chat); atomic, as a history import
 	// (WriteHistory) may download while the archive runs.
 	failed atomic.Int32
+
+	compressionScan candidateCursor
+	projectScan     candidateCursor
+	finishScan      candidateCursor
 
 	find findCache // what Find read last time, kept while the files are unchanged (find_cache.go)
 

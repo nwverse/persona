@@ -72,7 +72,7 @@ func (s *Service) reportConcern(ctx context.Context, id, report, machine, sessio
 	effects.SetOut(out)
 	s.runTodoRowEffects(effects)
 	s.todoRowSet(ctx, effects.DoneKeys())
-	s.todoDecisionEvent(row)
+	s.tevents.Decision(row)
 	if !closed && postable(row) {
 		// A close already posts the report as its done line (setTodoRow): only a report on a closed one is posted here.
 		s.postThreadEvent(ctx, id, machine, session, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})

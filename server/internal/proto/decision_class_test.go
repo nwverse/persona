@@ -60,6 +60,7 @@ func TestSettingDecisionClass(t *testing.T) {
 		{"extension.sample-ext.skip_write_approval", "set", false, DecisionInPerson},
 		{"EXTENSION.SAMPLE-EXT.SKIP_WRITE_APPROVAL", "set", false, DecisionInPerson},
 		{"extension..skip_write_approval", "set", false, DecisionOwnerKnows},
+		{"agents.model_run_slots", "set", false, DecisionOwnerKnows},
 		{"assistant.outbound_identity", "set", false, DecisionOutward},
 		{"assistant.outbound_user_confirm", "set", false, DecisionOutward},
 		{"assistant.outbound_voice_gate", "set", false, DecisionOutward},
@@ -87,6 +88,7 @@ func TestSettingDecisionClass(t *testing.T) {
 		{"extension.demo", "set", false, DecisionOwnerKnows},
 		{"assistant.delivery_gate", "set", false, DecisionInPerson},
 		{"assistant.done_needs_delivery", "set", false, DecisionInPerson},
+		{"assistant.machine_id", "set", false, DecisionInPerson},
 		{"direction.d1.prompt", "set", false, DecisionDirection},
 		{"tasks.trust", "add", false, DecisionDirection},
 	}

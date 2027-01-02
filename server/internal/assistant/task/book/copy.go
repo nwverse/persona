@@ -78,6 +78,24 @@ func CopyTodo(t *Todo) Todo {
 	return out
 }
 
+// CopyHeader returns a lightweight header-only copy for cold or historical rows, cloning only the slices and
+// supervision header fields mutated during list projection.
+func CopyHeader(t *Todo, cold bool) Todo {
+	row := *t
+	if cold {
+		row.HistoryHeader = true
+	}
+	row.After, row.Spaces, row.Agents = slices.Clone(row.After), slices.Clone(row.Spaces), slices.Clone(row.Agents)
+	if row.Supervision != nil {
+		sv := *row.Supervision
+		if len(sv.Criteria) > 0 {
+			sv.Criteria = slices.Clone(sv.Criteria)
+		}
+		row.Supervision = &sv
+	}
+	return row
+}
+
 // CopyAgents returns agents with their own times; never nil, since an app reads [] for no agents.
 func CopyAgents(agents []TodoAgent) []TodoAgent {
 	out := make([]TodoAgent, len(agents))
@@ -139,7 +157,6 @@ func (r TaskReview) clone() TaskReview {
 	r.Options = slices.Clone(r.Options)
 	for i := range r.Options {
 		o := &r.Options[i]
-		o.DropsFindings = slices.Clone(o.DropsFindings)
 		if o.ExecutionPermission = OwnCopy(o.ExecutionPermission); o.ExecutionPermission != nil {
 			o.ExecutionPermission.AllowedModes = slices.Clone(o.ExecutionPermission.AllowedModes)
 		}
@@ -176,15 +193,4 @@ func (d *ReviewDelivery) clone() *ReviewDelivery {
 		out.OwnerAttestation = a
 	}
 	return &out
-}
-
-func (f RecordedFinding) clone() RecordedFinding {
-	f.Disposition.FollowUps = slices.Clone(f.Disposition.FollowUps)
-	f.OwnerAbandonments = maps.Clone(f.OwnerAbandonments)
-	for id, decision := range f.OwnerAbandonments {
-		decision.DropsFindings = slices.Clone(decision.DropsFindings)
-		f.OwnerAbandonments[id] = decision
-	}
-	f.DeletedAbandonments = maps.Clone(f.DeletedAbandonments)
-	return f
 }

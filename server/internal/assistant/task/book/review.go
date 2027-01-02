@@ -37,7 +37,6 @@ type ReviewStopCheck interface {
 
 // ReviewHost supplies root-owned facts and side effects that remain outside the book's row and ledger state.
 type ReviewHost interface {
-	ValidateFindingDropOptions(Todo, []DecisionOption, time.Time) error
 	CriteriaChangedError() error
 	OwnerDeliveryCurrent(Todo, *OwnerResultDelivery) bool
 	CompleteGapCriteriaError([]string, []ReviewCheck, string, string, acceptgap.Disposition) error
@@ -45,13 +44,8 @@ type ReviewHost interface {
 	IsLeaderRef(string) bool
 	CanReviewLedger(context.Context, Todo, string, *Supervision) bool
 	VerifiedOwnerAutoReviewDecision(context.Context, Todo, string, time.Time) string
-	RequireMatterReport(context.Context, Todo) error
 	DeliveryHoldAcceptError(Todo, string, bool, bool, bool, string, string) error
 	AcceptMatterStep(context.Context, Todo, acceptgap.Disposition, bool, bool) error
-	InvestigationTransitionError(context.Context, Todo, *Supervision, *ParkEvidence, []TodoAgent, bool) error
-	InvestigationCancelAllowed(t Todo, checked []TodoAgent, gone, leader bool) bool
-	ReceivedFindingsCloseError(Todo, []ReviewCheck) error
-	ReceivedFindingsCancelError(context.Context, Todo) error
 	ValidateFollowUpDisposition(context.Context, Todo, string, string) (Todo, error)
 	ValidateCoveredByTarget(string, string) (Todo, error)
 	TaskWorkCurrent(string, time.Time) bool
@@ -65,9 +59,7 @@ type ReviewHost interface {
 	ParkDecision(context.Context, string, string, string, time.Time, time.Time) (bool, error)
 	VerifyParkTarget(Todo, ParkTarget) error
 	DeliveryRecheckKey(time.Time, *ReviewDelivery) string
-	ChainCancelHandoffGuard(db.TodoReviewGuard, Todo) db.TodoReviewGuard
 	ScheduledReviewBy(context.Context) string
-	HasReceivedFindings(string) bool
 	PrepareReviewNotice(ReviewClose, time.Time, bool, bool) (*db.FeedRow, error)
 	ValidateReviewClose(context.Context, Todo, ReviewClose) error
 }
@@ -84,10 +76,9 @@ type ReviewFacts struct {
 	reason  string
 	checks  []ReviewCheck
 
-	userCheck   bool
-	outcome     string
-	withdraw    bool
-	findingDrop bool
+	userCheck bool
+	outcome   string
+	withdraw  bool
 	// givenChecks and givenNote are the review as it was written; checks and note are what the record keeps of it.
 	givenChecks []ReviewCheck
 	givenNote   string
@@ -130,15 +121,9 @@ type ReviewFacts struct {
 	selectorsResolved bool
 	doneWhen          []string
 	restartUserCheck  bool
-	structuredDrop    bool
 	terminating       bool
 	terminationAt     time.Time
 	reviewer          string
-
-	cancelChecked []TodoAgent
-	cancelGone    bool
-	staleChecked  []TodoAgent
-	staleGone     bool
 
 	reviewEvidence        *assistantwire.DeliveryVerification
 	deliveryReviewKey     string
@@ -215,7 +200,7 @@ type ReviewOutcome struct {
 
 	curOpen            bool
 	carryFindings      bool
-	findingErr         error
+	refusedErr         error
 	criteriaErr        error
 	followUpErr        error
 	coverTargetErr     error
@@ -639,8 +624,8 @@ func (v ReviewOutcome) CriteriaErr() error { return v.criteriaErr }
 // Expected returns Expected without exposing request storage.
 func (v ReviewOutcome) Expected() db.TodoReviewGuard { return v.expected }
 
-// FindingErr returns FindingErr without exposing request storage.
-func (v ReviewOutcome) FindingErr() error { return v.findingErr }
+// RefusedErr is why the review was not recorded.
+func (v ReviewOutcome) RefusedErr() error { return v.refusedErr }
 
 // FollowUpErr returns FollowUpErr without exposing request storage.
 func (v ReviewOutcome) FollowUpErr() error { return v.followUpErr }
@@ -836,16 +821,6 @@ func WithReviewFactsBefore(v Todo) func(*ReviewFacts) {
 	return func(o *ReviewFacts) { o.before = v }
 }
 
-// WithCancelChecked sets CancelChecked on a new ReviewFacts.
-func WithReviewFactsCancelChecked(v []TodoAgent) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.cancelChecked = v }
-}
-
-// WithCancelGone sets CancelGone on a new ReviewFacts.
-func WithReviewFactsCancelGone(v bool) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.cancelGone = v }
-}
-
 // WithChecks sets Checks on a new ReviewFacts.
 func WithReviewFactsChecks(v []ReviewCheck) func(*ReviewFacts) {
 	return func(o *ReviewFacts) { o.checks = v }
@@ -904,11 +879,6 @@ func WithReviewFactsGiven(checks []ReviewCheck, note string) func(*ReviewFacts) 
 // WithReviewFactsOwnerClaimID sets the owner decision the reviewer named.
 func WithReviewFactsOwnerClaimID(v string) func(*ReviewFacts) {
 	return func(o *ReviewFacts) { o.ownerClaimID = v }
-}
-
-// WithFindingDrop sets FindingDrop on a new ReviewFacts.
-func WithReviewFactsFindingDrop(v bool) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.findingDrop = v }
 }
 
 // WithFollowUpID sets FollowUpID on a new ReviewFacts.
@@ -1076,24 +1046,9 @@ func WithReviewFactsSelf(v string) func(*ReviewFacts) {
 	return func(o *ReviewFacts) { o.self = v }
 }
 
-// WithStaleChecked sets StaleChecked on a new ReviewFacts.
-func WithReviewFactsStaleChecked(v []TodoAgent) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.staleChecked = v }
-}
-
-// WithStaleGone sets StaleGone on a new ReviewFacts.
-func WithReviewFactsStaleGone(v bool) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.staleGone = v }
-}
-
 // WithStopCheck sets StopCheck on a new ReviewFacts.
 func WithReviewFactsStopCheck(v ReviewStopCheck) func(*ReviewFacts) {
 	return func(o *ReviewFacts) { o.stopCheck = v }
-}
-
-// WithStructuredDrop sets StructuredDrop on a new ReviewFacts.
-func WithReviewFactsStructuredDrop(v bool) func(*ReviewFacts) {
-	return func(o *ReviewFacts) { o.structuredDrop = v }
 }
 
 // WithTerminating sets Terminating on a new ReviewFacts.

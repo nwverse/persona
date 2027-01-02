@@ -768,7 +768,7 @@ class AssistantDrawerShotsTest {
         rule.onNodeWithText("最近").assertExists()
         assertTrue("方向 › 最近 › 全部对话", top("方向") < top("最近") && top("最近") < top("整理收件箱") && top("周末去哪儿") < top("全部对话"))
         rule.onNodeWithText("收件箱分身").assertExists()
-        rule.onNodeWithContentDescription("收件箱", useUnmergedTree = true).assertExists()
+        rule.onNodeWithContentDescription("收件箱", useUnmergedTree = true).assertDoesNotExist() // its source is off by default (#50400)
         for (s in AppStyle.entries) for (d in listOf(false, true)) {
             style = s; dark = d
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
@@ -796,11 +796,16 @@ class AssistantDrawerShotsTest {
         }
         val own = Session(machineId = "hub", sessionId = "own", title = "Own chat", origin = "user", channels = listOf("feishu"))
         val lead = sources[1].copy(sessionId = "lead", title = "Leader chat")
+        // Off by default (SidebarRowTrailingTest, #50400); the user's own choice brings the marks back.
+        val placements = shownOriginMarks()
         var query by mutableStateOf("")
         var groups by mutableStateOf(ConversationGroups(main = main, directions = listOf(lead), others = sources + own,
             recent = sources + own, names = mapOf("lead" to "Leader chat")))
         rule.setContent {
-            CompositionLocalProvider(LocalChannels provides listOf(persona.core.contracts.api.HubChannel(id = "feishu", name = "Feishu channel"))) {
+            CompositionLocalProvider(
+                LocalChannels provides listOf(persona.core.contracts.api.HubChannel(id = "feishu", name = "Feishu channel")),
+                persona.core.moduleapi.LocalUIPlacementState provides placements,
+            ) {
                 PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
                     Box(Modifier.testTag("shot").width(400.dp).height(1700.dp).background(PersonaTheme.palette.background)) {
                         AssistantDrawer(query, { query = it }, groups, active = null, hasMain = true, onEnd = null,
@@ -892,11 +897,14 @@ class AssistantDrawerShotsTest {
         val snapshot = persona.core.contracts.api.AssistantSnapshot(main.key, listOf(main, background) + recent,
             backgroundSupervisor = "bg", recentTaskChats = true, conversationPinsSupported = true)
         val groups = conversationGroups(snapshot, "", ConversationWords("新对话", "接力", "接力：%s", "后台督办"))
+        val placements = shownOriginMarks()
         rule.setContent {
-            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
-                Box(Modifier.testTag("shot").width(400.dp).height(900.dp).background(PersonaTheme.palette.background)) {
-                    AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = {}, onMain = {}, onOpen = {},
-                        onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onPin = {}, onRename = {}, onEditTags = {})
+            CompositionLocalProvider(persona.core.moduleapi.LocalUIPlacementState provides placements) {
+                PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                    Box(Modifier.testTag("shot").width(400.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                        AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = {}, onMain = {}, onOpen = {},
+                            onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onPin = {}, onRename = {}, onEditTags = {})
+                    }
                 }
             }
         }

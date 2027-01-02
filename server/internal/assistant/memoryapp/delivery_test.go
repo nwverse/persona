@@ -57,7 +57,7 @@ func TestRecordDeliveriesStoresOnlyIDsAndMetadata(t *testing.T) {
 		{ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + "qa-no-source"), Text: secret},
 		{ID: "qa-ledger-entry", Text: secret, MemoryExtension: "qa-memory"},
 	}
-	if err := RecordDeliveries(context.Background(), st, row, entries); err != nil {
+	if err := RecordDeliveries(context.Background(), st, row, entries, map[string]int{ExtensionEntryIDPrefix + "qa-a": 11, ExtensionEntryIDPrefix + "qa-b": 22}); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.inserts) != 1 {
@@ -68,7 +68,7 @@ func TestRecordDeliveriesStoresOnlyIDsAndMetadata(t *testing.T) {
 		t.Fatalf("insert = %q %v", in.extension, in.ids)
 	}
 	if in.row.ConversationID != "qa-conversation" || in.row.Actor != "main" || in.row.Space != "qa-space" ||
-		in.row.Project != "qa-project" || in.row.Scene != "standing" || !in.row.DeliveredAt.Equal(at) {
+		in.row.Project != "qa-project" || in.row.Scene != "standing" || !in.row.DeliveredAt.Equal(at) || in.row.TotalBytes != 33 {
 		t.Fatalf("row metadata = %+v", in.row)
 	}
 	encoded, _ := json.Marshal(in.row)
@@ -95,29 +95,41 @@ func TestConfiguredMemoryEntryIdentityAndDeliveryIDs(t *testing.T) {
 	}
 	st := &qaDeliveryStore{}
 	delivery := proto.AssistantMemoryDelivery{DeliveredAt: time.Now()}
-	if err := RecordDeliveries(t.Context(), st, delivery, []proto.AssistantEntry{merged[0].Assistant("en"), merged[1].Assistant("en")}); err != nil {
+	deliveryEntries := []proto.AssistantEntry{merged[0].Assistant("en"), merged[1].Assistant("en")}
+	counts := map[string]int{string(deliveryEntries[0].ID): 11, string(deliveryEntries[1].ID): 22}
+	if err := RecordDeliveries(t.Context(), st, delivery, deliveryEntries, counts); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.inserts) != 2 || st.inserts[0].extension != "overlay" || st.inserts[1].extension != "primary" ||
-		strings.Join(st.inserts[0].ids, ",") != "shared" || strings.Join(st.inserts[1].ids, ",") != "shared" {
-		t.Fatalf("delivery lost the extensions' local IDs: %+v", st.inserts)
+		strings.Join(st.inserts[0].ids, ",") != "shared" || strings.Join(st.inserts[1].ids, ",") != "shared" ||
+		st.inserts[0].row.TotalBytes != 11 || st.inserts[1].row.TotalBytes != 22 {
+		t.Fatalf("delivery lost the extensions' local IDs or bytes: %+v", st.inserts)
 	}
 }
 
 func TestRecordDeliveriesChunksLargeRounds(t *testing.T) {
 	st := &qaDeliveryStore{}
 	entries := make([]proto.AssistantEntry, 0, deliveryInsertChunk+1)
+	counts := map[string]int{}
 	for i := range deliveryInsertChunk + 1 {
-		entries = append(entries, proto.AssistantEntry{
-			ID:              proto.AssistantEntryID(ExtensionEntryIDPrefix + "qa-" + strconv.Itoa(i)),
-			MemoryExtension: "qa-memory",
-		})
+		id := ExtensionEntryIDPrefix + "qa-" + strconv.Itoa(i)
+		entries = append(entries, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: "qa-memory"})
+		counts[id] = i + 1
 	}
-	if err := RecordDeliveries(context.Background(), st, proto.AssistantMemoryDelivery{DeliveredAt: qaNow}, entries); err != nil {
+	if err := RecordDeliveries(context.Background(), st, proto.AssistantMemoryDelivery{DeliveredAt: qaNow}, entries, counts); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.inserts) != 2 || len(st.inserts[0].ids) != deliveryInsertChunk || len(st.inserts[1].ids) != 1 {
 		t.Fatalf("chunks = %d (%d, %d)", len(st.inserts), len(st.inserts[0].ids), len(st.inserts[1].ids))
+	}
+	for _, in := range st.inserts {
+		want := 0
+		for _, id := range in.ids {
+			want += counts[ExtensionEntryIDPrefix+id]
+		}
+		if in.row.TotalBytes != want {
+			t.Fatalf("chunk bytes for %d ids = %d, want %d", len(in.ids), in.row.TotalBytes, want)
+		}
 	}
 }
 
@@ -187,7 +199,7 @@ func TestRecordDeliveriesReturnsStoreError(t *testing.T) {
 	st := &qaDeliveryStore{insertErr: want}
 	err := RecordDeliveries(context.Background(), st, proto.AssistantMemoryDelivery{DeliveredAt: qaNow}, []proto.AssistantEntry{
 		{ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + "qa-a"), MemoryExtension: "qa-memory"},
-	})
+	}, nil)
 	if !errors.Is(err, want) {
 		t.Fatalf("err = %v, want %v", err, want)
 	}

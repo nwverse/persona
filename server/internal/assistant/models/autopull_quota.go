@@ -688,7 +688,7 @@ func (c *Component) observeSessionQuotaRecovery(ctx context.Context, machine str
 	// Fast check: only mutate health state when there is an active quota limit or live 429 session
 	// for this launcher/model that is older than successAt and not yet marked recovered.
 	liveLimits := c.liveQuotaLimits(ctx, machine, now)
-	rawLimited, _ := c.host.NodeSessionsWhere(machine, func(other *proto.Session) bool {
+	rawLimited := c.nodeSessionsWhere(machine, func(other *proto.Session) bool {
 		if other.Archived || other.IsDeleted() || other.Agent == "agy" || proto.IsAgyAccountLauncher(other.Launcher) ||
 			other.TurnErrorKind != proto.TurnErrorUsageLimit || other.TurnError == "" ||
 			other.TurnErrorResetsAt == nil || !other.TurnErrorResetsAt.After(now) || other.TurnErrorResetsAt.Sub(now) > HealthLimitMax {

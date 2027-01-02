@@ -30,6 +30,24 @@ extension View {
     }
 }
 
+/// The vertical bar edge (`HorizontalEdge?`), known on the view's first drawing (unlike `readsVerticalBarEdge`,
+/// which populates `@State` after initial `body` evaluation). Always `nil` before iOS 27.1 or on non-Duo screens.
+struct WithVerticalBarEdge<Content: View>: View {
+    @ViewBuilder var content: (HorizontalEdge?) -> Content
+
+    var body: some View {
+        #if compiler(>=6.4) && os(iOS) // `toolbarVerticalEdge` is in the iOS 27.1 SDK; Xcode 26 (Swift <= 6.3) has no such key path
+        if #available(iOS 27.1, *) {
+            VerticalBarEdgeEnvironment(content: content)
+        } else {
+            content(nil)
+        }
+        #else
+        content(nil)
+        #endif
+    }
+}
+
 /// Whether bars are down the side, known on the page's first drawing (`readsVerticalBars` learns it a moment later): a
 /// page whose system Back or searchable placement depends on it reads the state from the start (#9971, #12777).
 struct WithVerticalBars<Content: View>: View {
@@ -89,6 +107,16 @@ private struct VerticalBarsReader: ViewModifier {
 }
 
 #if compiler(>=6.4) && os(iOS)
+@available(iOS 27.1, *)
+private struct VerticalBarEdgeEnvironment<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var edge
+    var content: (HorizontalEdge?) -> Content
+
+    var body: some View {
+        content(edge)
+    }
+}
+
 @available(iOS 27.1, *)
 private struct SystemVerticalBarEdge: ViewModifier {
     @Environment(\.toolbarVerticalEdge) private var system

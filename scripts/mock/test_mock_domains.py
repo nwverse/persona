@@ -16,6 +16,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -29,12 +30,62 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request as HTTPRequest, build_opener
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 import mock_domains  # noqa: E402
 import mock_process  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
-OPENER = build_opener(ProxyHandler({}))  # loopback, never through a proxy in the shell's environment
+# Loopback only, never through a proxy the shell names (docs/lessons/testing.md).
+OPENER = build_opener(ProxyHandler({}))
+# Contended CI runners can stall the mock hub process well past 5-10 s (#53406).
+STARTUP_TIMEOUT_SECONDS = 30
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+REQUEST_TIMEOUT_SECONDS = 30
+STOP_TIMEOUT_SECONDS = 15
+_LISTEN_RE = re.compile(r"^mock hub on 127\.0\.0\.1:(\d+)$", re.M)
+
+
+def _read_log(log_path, tail=None):
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-tail:] if tail is not None else text
+
+
+def _parse_listen_port(output):
+    found = _LISTEN_RE.search(output)
+    return int(found.group(1)) if found else None
+
+
+def _wait_for_ready(process, log_path, *, timeout=STARTUP_TIMEOUT_SECONDS, opener=OPENER,
+                    monotonic=time.monotonic, sleep=time.sleep):
+    deadline = monotonic() + timeout
+    port = None
+    while True:
+        rc = process.poll()
+        if rc is not None:
+            raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+        if port is None:
+            port = _parse_listen_port(_read_log(log_path))
+        if port is not None:
+            base = f"http://{LOOPBACK}:{port}"
+            probe_timeout = min(HEALTH_PROBE_TIMEOUT_SECONDS, max(0.1, deadline - monotonic()))
+            try:
+                with opener.open(HTTPRequest(base + "/api/v1/health"), timeout=probe_timeout):
+                    return base, port
+            except HTTPError as err:
+                err.close()
+            except (URLError, TimeoutError, OSError):
+                pass
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            rc = process.poll()
+            if rc is not None:
+                raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+            raise RuntimeError(f"mock hub startup timed out after {timeout} s: {_read_log(log_path, tail=2000)}")
+        sleep(min(0.1, remaining))
 
 
 class FakeHandler:
@@ -871,17 +922,67 @@ class MovedBlocksTests(unittest.TestCase):
 
 PROBE = textwrap.dedent('''
     """A domain that records what reaches it, for test_mock_domains.py."""
-    SEEN = {"closed": 0, "resets": 0, "machines": 0}
+    SEEN = {"closed": 0, "resets": 0, "machines": 0, "fault_checks": {}, "delay_sleeps": {}}
     HUB = None
 
 
     def register(d):
         global HUB
         HUB = d.hub
+        lock = d.hub.threading.Lock()
+        current = d.hub.threading.local()
+        orig_handle_one = d.hub.H.handle_one_request
+        orig_bad_network = d.hub.H.bad_network
+        orig_sleep = d.hub.time.sleep
+
+        def tracked_handle_one(self):
+            prev = getattr(current, "handler", None)
+            current.handler = self
+            try:
+                return orig_handle_one(self)
+            finally:
+                current.handler = prev
+
+        def tracked_sleep(seconds):
+            handler = getattr(current, "handler", None)
+            headers = getattr(handler, "headers", None) if handler is not None else None
+            probe_id = headers.get("X-Probe-Id") if headers is not None else None
+            if probe_id and getattr(handler, "path", None):
+                key = "%s %s" % (getattr(handler, "command", ""), d.hub.urlparse(handler.path).path)
+                with lock:
+                    SEEN["delay_sleeps"].setdefault(probe_id, []).append([key, seconds])
+            return orig_sleep(seconds)
+
+        def tracked_bad_network(self):
+            headers = getattr(self, "headers", None)
+            probe_id = headers.get("X-Probe-Id") if headers is not None else None
+            if probe_id:
+                key = "%s %s" % (self.command, d.hub.urlparse(self.path).path)
+                applied = not getattr(self, "network_checked", False)
+                with lock:
+                    SEEN["fault_checks"].setdefault(probe_id, []).append([key, applied])
+            return orig_bad_network(self)
+
+        d.hub.H.handle_one_request = tracked_handle_one
+        d.hub.H.bad_network = tracked_bad_network
+        d.hub.time.sleep = tracked_sleep
+
+        def probe_snapshot(h, req):
+            with lock:
+                body = {
+                    "closed": SEEN["closed"],
+                    "resets": SEEN["resets"],
+                    "machines": SEEN["machines"],
+                    "fault_checks": {k: list(v) for k, v in SEEN["fault_checks"].items()},
+                    "delay_sleeps": {k: list(v) for k, v in SEEN["delay_sleeps"].items()},
+                    "sessions": len(d.hub.SESSIONS),
+                }
+            return h.send_json(body)
+
         d.help("MOCK_PROBE=1  the test's probe domain")
         d.feature("probe_feature")
         d.drop_feature("machine_rename")
-        d.route("GET", "/mock/probe", lambda h, req: h.send_json(dict(SEEN, sessions=len(d.hub.SESSIONS))))
+        d.route("GET", "/mock/probe", probe_snapshot)
         d.route("GET", "/mock/hello", lambda h, req: h.send_json({"probe": "first"}))  # a built-in path
         d.route("GET", "/api/v1/machines", count_machines)
         d.route(["POST", "PUT", "PATCH", "DELETE"], r"/api/v1/probe/(?P<id>[^/]+)",
@@ -922,71 +1023,79 @@ LAUNCH = textwrap.dedent('''
 ''')
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((LOOPBACK, 0))
-        return sock.getsockname()[1]
-
-
-def listening(port):
-    try:
-        with socket.create_connection((LOOPBACK, port), timeout=0.5):
-            return True
-    except OSError:
-        return False
-
-
 class EndToEndTests(unittest.TestCase):
     """mock_hub.py with the probe domain appended to DOMAINS."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        Path(cls.tmp.name, "probe_domain.py").write_text(PROBE, encoding="utf-8")
-        cls.launch = Path(cls.tmp.name, "launch.py")
-        cls.launch.write_text(LAUNCH, encoding="utf-8")
-        cls.port = free_port()
-        cls.base = "http://%s:%d" % (LOOPBACK, cls.port)
-        cls.log = tempfile.TemporaryFile()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
-        cls.process = subprocess.Popen(cls.command(), env=dict(env, PORT=str(cls.port)), stdout=cls.log, stderr=cls.log)
-        deadline = time.monotonic() + 60
-        while True:
-            if cls.process.poll() is not None:
-                cls.log.seek(0)
-                raise RuntimeError("mock hub exited: " + cls.log.read().decode(errors="replace")[-2000:])
-            try:
-                cls.get("/api/v1/health")
-                break
-            except (URLError, OSError):
-                if time.monotonic() > deadline:
-                    cls.tearDownClass()
-                    raise RuntimeError("mock hub did not answer in 60 s")
-                time.sleep(0.1)
+        cls.tmp = None
+        cls.launch = None
+        cls.log = None
+        cls.log_path = None
+        cls.process = None
+        cls.port = None
+        cls.base = None
+        try:
+            cls.tmp = tempfile.TemporaryDirectory()
+            Path(cls.tmp.name, "probe_domain.py").write_text(PROBE, encoding="utf-8")
+            cls.launch = Path(cls.tmp.name, "launch.py")
+            cls.launch.write_text(LAUNCH, encoding="utf-8")
+            # PORT=0 lets mock_hub.py bind a free loopback port directly instead of pre-binding here and racing
+            # sibling CI shard suites. delete=False lets _wait_for_ready read the log cross-platform (#32412).
+            cls.log = tempfile.NamedTemporaryFile(prefix="mock-domains-", suffix=".log", delete=False)
+            cls.log_path = cls.log.name
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
+            env["PORT"] = "0"
+            cls.process = subprocess.Popen(cls.command(), env=env, stdout=cls.log, stderr=cls.log)
+            cls.base, cls.port = _wait_for_ready(cls.process, cls.log_path)
+        except BaseException:
+            cls.tearDownClass()
+            raise
 
     @classmethod
     def command(cls, *args):
-        return [sys.executable, "-I", str(cls.launch), str(HERE), cls.tmp.name, *args]
+        # -u: -I implies -E (ignoring PYTHONUNBUFFERED), so unbuffered stdio ensures the listen line flushes promptly.
+        return [sys.executable, "-I", "-u", str(cls.launch), str(HERE), cls.tmp.name, *args]
 
     @classmethod
     def tearDownClass(cls):
-        mock_process.stop(cls.process)
-        cls.log.close()
-        cls.tmp.cleanup()
-        deadline = time.monotonic() + 5
-        while listening(cls.port) and time.monotonic() < deadline:
-            time.sleep(0.1)
+        process, cls.process = cls.process, None
+        log, cls.log = cls.log, None
+        log_path, cls.log_path = cls.log_path, None
+        tmp, cls.tmp = cls.tmp, None
+        try:
+            if process is not None:
+                mock_process.stop(process, timeout=STOP_TIMEOUT_SECONDS)
+        finally:
+            try:
+                if log is not None:
+                    log.close()
+            finally:
+                try:
+                    if log_path is not None:
+                        mock_process.remove_log(log_path)
+                finally:
+                    if tmp is not None:
+                        tmp.cleanup()
 
     @classmethod
-    def get(cls, path):
-        with OPENER.open(cls.base + path, timeout=30) as response:
-            return json.load(response)
-
-    def call(self, method, path, body):
-        request = HTTPRequest(self.base + path, method=method, data=json.dumps(body).encode(),
-                              headers={"Content-Type": "application/json"})
+    def get(cls, path, headers=None):
+        request = HTTPRequest(cls.base + path, headers=headers or {})
         try:
-            with OPENER.open(request, timeout=30) as response:
+            with OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                return json.load(response)
+        except HTTPError as err:
+            err.close()
+            raise
+
+    def call(self, method, path, body=None, headers=None):
+        data = None if body is None else json.dumps(body).encode()
+        req_headers = dict(headers or {})
+        if data is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        request = HTTPRequest(self.base + path, method=method, data=data, headers=req_headers)
+        try:
+            with OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
                 return response.status, json.load(response)
         except HTTPError as e:
             with e:
@@ -1019,62 +1128,95 @@ class EndToEndTests(unittest.TestCase):
         finally:
             self.get("/mock/ln?on=0")
 
-    def timed(self, *request):
+    def timed(self, *request, headers=None):
         start = time.monotonic()
-        answer = self.call(*request) if len(request) == 3 else self.get(*request)
+        if len(request) == 3:
+            answer = self.call(*request, headers=headers)
+        else:
+            answer = self.get(*request, headers=headers)
         return time.monotonic() - start, answer
 
     def test_simulated_faults_reach_the_domain_routes(self):
-        # /mock/delay and /mock/down apply to a domain's /api route as to the built-in ones, once a request even when
-        # the domain hands it on to mock_hub.py; its /mock/ routes, like the built-in ones, never see them (#11250).
-        delay = 1.5
+        # /mock/delay and /mock/down apply to a domain's /api route as to the built-in ones, once per request even
+        # when the domain hands it on to mock_hub.py; its /mock/ routes, like the built-in ones, never see them
+        # (#11250, #53406). Prove single-application and /mock/ exemption deterministically via per-request hub
+        # observations (X-Probe-Id) rather than racing wall-clock upper bounds against CI scheduler stalls.
+        delay = 0.25
         try:
             self.get("/mock/delay?s=%s" % delay)
-            took, answer = self.timed("POST", "/api/v1/probe/p1", {"n": 1})
+
+            # Domain-handled /api route: bad_network runs and sleeps once end-to-end.
+            took, answer = self.timed("POST", "/api/v1/probe/p1", {"n": 1}, headers={"X-Probe-Id": "delay-probe"})
             self.assertEqual(answer[0], 201)
-            self.assertGreaterEqual(took, delay)
-            took, machines = self.timed("/api/v1/machines")  # the probe hands it on to the built-in route
+            self.assertGreaterEqual(took, delay * 0.9)
+
+            # Domain /api route that falls through to mock_hub.py's built-in route: both layers reach bad_network,
+            # but only the first check applies the fault and time.sleep runs exactly once.
+            took, machines = self.timed("/api/v1/machines", headers={"X-Probe-Id": "delay-machines"})
             self.assertTrue(machines["machines"])
-            self.assertGreaterEqual(took, delay)
-            self.assertLess(took, 2 * delay - 0.3)  # waited once, not again in the built-in route
-            took, _ = self.timed("/mock/probe")
-            self.assertLess(took, delay)
+            self.assertGreaterEqual(took, delay * 0.9)
+
+            # Domain /mock/ route under active /mock/delay: neither bad_network nor delay_sleeps runs.
+            self.assertIn("resets", self.get("/mock/probe", headers={"X-Probe-Id": "delay-mock"}))
+            observed = self.get("/mock/probe")
+            self.assertEqual(observed["fault_checks"].get("delay-probe"), [["POST /api/v1/probe/p1", True]])
+            self.assertEqual(observed["delay_sleeps"].get("delay-probe"), [["POST /api/v1/probe/p1", delay]])
+            self.assertEqual(
+                observed["fault_checks"].get("delay-machines"),
+                [["GET /api/v1/machines", True], ["GET /api/v1/machines", False]],
+            )
+            self.assertEqual(observed["delay_sleeps"].get("delay-machines"), [["GET /api/v1/machines", delay]])
+            self.assertEqual(observed["fault_checks"].get("delay-mock", []), [])
+            self.assertEqual(observed["delay_sleeps"].get("delay-mock", []), [])
+
+            # /mock/down closes domain /api routes unanswered while /mock/ routes keep answering.
             self.get("/mock/delay?s=0")
             self.get("/mock/down?s=30")
             with self.assertRaises((URLError, OSError, http.client.HTTPException)):
-                self.call("POST", "/api/v1/probe/p1", {"n": 1})
-            self.assertIn("resets", self.get("/mock/probe"))
+                self.call("POST", "/api/v1/probe/p1", {"n": 1}, headers={"X-Probe-Id": "down-probe"})
+            with self.assertRaises((URLError, OSError, http.client.HTTPException)):
+                self.get("/api/v1/machines", headers={"X-Probe-Id": "down-machines"})
+            self.assertIn("resets", self.get("/mock/probe", headers={"X-Probe-Id": "down-mock"}))
+            after_down = self.get("/mock/probe")
+            self.assertEqual(after_down["fault_checks"].get("down-probe"), [["POST /api/v1/probe/p1", True]])
+            self.assertEqual(after_down["fault_checks"].get("down-machines"), [["GET /api/v1/machines", True]])
+            self.assertEqual(after_down["fault_checks"].get("down-mock", []), [])
+            self.assertEqual(after_down["delay_sleeps"].get("down-probe", []), [])
+            self.assertEqual(after_down["delay_sleeps"].get("down-machines", []), [])
+            self.assertEqual(after_down["delay_sleeps"].get("down-mock", []), [])
         finally:
             self.get("/mock/delay?s=0")
             self.get("/mock/down?s=0")
-        self.assertEqual(self.call("POST", "/api/v1/probe/p1", {"n": 1})[0], 201)
+        self.assertEqual(
+            self.call("POST", "/api/v1/probe/p1", {"n": 1}, headers={"X-Probe-Id": "recover-probe"})[0],
+            201,
+        )
+        recovered = self.get("/mock/probe")
+        self.assertEqual(recovered["fault_checks"].get("recover-probe"), [["POST /api/v1/probe/p1", True]])
+        self.assertEqual(recovered["delay_sleeps"].get("recover-probe", []), [])
 
     def test_websocket_messages_and_close(self):
         before = self.get("/mock/probe")["closed"]
-        sock = socket.create_connection((LOOPBACK, self.port), timeout=30)
-        stream = sock.makefile("rb")
-        try:
-            key = base64.b64encode(os.urandom(16)).decode()
-            sock.sendall(("GET /api/v1/ws HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                          "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (LOOPBACK, self.port, key)).encode())
-            self.assertIn(b" 101 ", stream.readline())
-            while stream.readline() not in (b"\r\n", b""):
-                pass
-            hello = json.loads(frame(stream))
-            self.assertIn("probe_feature", hello["features"])
-            send(sock, {"type": "probe", "n": 7})
-            send(sock, {"type": "ping", "id": "p-1"})
-            wanted, deadline = {"probe_ack", "pong"}, time.monotonic() + 10
-            got = {}
-            while wanted - set(got) and time.monotonic() < deadline:
-                obj = json.loads(frame(stream))
-                got[obj["type"]] = obj
-            self.assertEqual(got["probe_ack"], {"type": "probe_ack", "n": 7, "role": "full"})
-            self.assertEqual(got["pong"], {"type": "pong", "id": "p-1"})
-        finally:
-            stream.close()  # the socket closes only once its file does too
-            sock.close()
-        deadline = time.monotonic() + 5
+        with socket.create_connection((LOOPBACK, self.port), timeout=REQUEST_TIMEOUT_SECONDS) as sock:
+            with sock.makefile("rb") as stream:  # the socket closes only once its file does too
+                key = base64.b64encode(os.urandom(16)).decode()
+                sock.sendall(("GET /api/v1/ws HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (LOOPBACK, self.port, key)).encode())
+                self.assertIn(b" 101 ", stream.readline())
+                while stream.readline() not in (b"\r\n", b""):
+                    pass
+                hello = json.loads(frame(stream))
+                self.assertIn("probe_feature", hello["features"])
+                send(sock, {"type": "probe", "n": 7})
+                send(sock, {"type": "ping", "id": "p-1"})
+                wanted, deadline = {"probe_ack", "pong"}, time.monotonic() + REQUEST_TIMEOUT_SECONDS
+                got = {}
+                while wanted - set(got) and time.monotonic() < deadline:
+                    obj = json.loads(frame(stream))
+                    got[obj["type"]] = obj
+                self.assertEqual(got["probe_ack"], {"type": "probe_ack", "n": 7, "role": "full"})
+                self.assertEqual(got["pong"], {"type": "pong", "id": "p-1"})
+        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
         while self.get("/mock/probe")["closed"] == before and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(self.get("/mock/probe")["closed"], before + 1)
@@ -1095,10 +1237,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(sorted(self.get("/mock/mail")), ["accounts_added", "deleted", "flags", "sent", "tested"])
         self.assertEqual([a["id"] for a in self.get("/api/v1/mail/accounts")["accounts"]], ["acc1"])
         # Without MOCK_HUB_UPDATE a hub from before the update page: no state, its history all the same.
-        with self.assertRaises(HTTPError) as gone:
-            self.get("/api/v1/hub/update")
-        with gone.exception:
-            self.assertEqual(gone.exception.code, 404)
+        self.assertEqual(self.call("GET", "/api/v1/hub/update")[0], 404)
         self.assertEqual([x["result"] for x in self.get("/api/v1/hub/update/history")["history"]], ["updated", "rolled_back"])
         self.assertEqual(self.get("/mock/hub_update?mode=held"), {"ok": True})
         try:
@@ -1115,10 +1254,186 @@ class EndToEndTests(unittest.TestCase):
         # Saved prompts: none without MOCK_SAVED_PROMPTS; a request naming a manager the hub would not reach is
         # mock_hub.py's still (404 no_manager).
         self.assertEqual(self.get("/api/v1/assistant/saved-prompts"), {"prompts": []})
-        with self.assertRaises(HTTPError) as unknown:
-            self.get("/api/v1/assistant/saved-prompts?manager=m-nope")
-        with unknown.exception:
-            self.assertEqual((unknown.exception.code, json.load(unknown.exception)["code"]), (404, "no_manager"))
+        status, body = self.call("GET", "/api/v1/assistant/saved-prompts?manager=m-nope")
+        self.assertEqual((status, body["code"]), (404, "no_manager"))
+
+
+class HarnessTests(unittest.TestCase):
+    """Deterministic unit tests for the loopback startup harness (no real startup or sub-second timeout races)."""
+
+    def test_parse_listen_port_and_read_log_guard(self):
+        self.assertEqual(_parse_listen_port("booting\nmock hub on 127.0.0.1:43210\nready\n"), 43210)
+        self.assertIsNone(_parse_listen_port("mock hub on 127.0.0.1:abc\n"))
+        self.assertIsNone(_parse_listen_port(""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.log"
+            self.assertEqual(_read_log(missing, tail=2000), "")
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("0123456789", encoding="utf-8")
+            self.assertEqual(_read_log(log_path, tail=4), "6789")
+
+    def test_wait_for_ready_reports_early_exit_timeout_and_probes_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("mock hub startup failed: bind error\n", encoding="utf-8")
+
+            class ExitedProcess:
+                def poll(self):
+                    return 2
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(ExitedProcess(), log_path, timeout=5, sleep=lambda _: None)
+            self.assertIn("code 2", str(err.exception))
+            self.assertIn("bind error", str(err.exception))
+
+            log_path.write_text("still initializing\n", encoding="utf-8")
+            now = [100.0]
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            def advance(seconds):
+                now[0] += seconds
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(RunningProcess(), log_path, timeout=2, monotonic=lambda: now[0], sleep=advance)
+            self.assertIn("timed out after 2 s", str(err.exception))
+            self.assertIn("still initializing", str(err.exception))
+
+            log_path.write_text("", encoding="utf-8")
+            now[0] = 0.0
+            seen = []
+            err_body = io.BytesIO(b"starting")
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    seen.append((request.full_url, timeout))
+                    if len(seen) == 1:
+                        raise URLError("not listening yet")
+                    if len(seen) == 2:
+                        raise HTTPError(request.full_url, 503, "Service Unavailable", {}, err_body)
+                    return FakeResponse()
+
+            def write_listen_and_advance(seconds):
+                now[0] += seconds
+                if not log_path.read_text(encoding="utf-8"):
+                    log_path.write_text("mock hub on 127.0.0.1:24681\n", encoding="utf-8")
+
+            base, port = _wait_for_ready(
+                RunningProcess(),
+                log_path,
+                timeout=STARTUP_TIMEOUT_SECONDS,
+                opener=FakeOpener(),
+                monotonic=lambda: now[0],
+                sleep=write_listen_and_advance,
+            )
+            self.assertEqual((base, port), (f"http://{LOOPBACK}:24681", 24681))
+            self.assertTrue(err_body.closed)
+            self.assertEqual([url for url, _ in seen], [f"http://{LOOPBACK}:24681/api/v1/health"] * 3)
+
+    def test_setup_uses_ephemeral_port_unbuffered_stdio_cleans_up_and_opener_bypasses_proxy(self):
+        class ProbeSuite(EndToEndTests):
+            pass
+
+        captured = {}
+        stopped = []
+        fake_process = object()
+
+        def fake_popen(cmd, env=None, stdout=None, stderr=None):
+            captured["cmd"] = cmd
+            captured["env"] = dict(env)
+            captured["log_path"] = stdout.name
+            captured["tmp_dir"] = cmd[5]
+            return fake_process
+
+        with patch.dict(os.environ, {"MOCK_STRAY": "1"}, clear=False), \
+             patch.object(subprocess, "Popen", side_effect=fake_popen), \
+             patch.object(sys.modules[__name__], "_wait_for_ready", side_effect=RuntimeError("boom")), \
+             patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append((proc, timeout))):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                ProbeSuite.setUpClass()
+
+        self.assertEqual(captured["cmd"][:3], [sys.executable, "-I", "-u"])
+        self.assertEqual(captured["env"].get("PORT"), "0")
+        self.assertNotIn("MOCK_STRAY", captured["env"])
+        self.assertEqual(stopped, [(fake_process, STOP_TIMEOUT_SECONDS)])
+        self.assertFalse(Path(captured["log_path"]).exists())
+        self.assertFalse(Path(captured["tmp_dir"]).exists())
+
+        created_logs = []
+        stopped.clear()
+        real_named_temp = tempfile.NamedTemporaryFile
+
+        def record_temp(*args, **kwargs):
+            handle = real_named_temp(*args, **kwargs)
+            created_logs.append(handle)
+            return handle
+
+        with patch.object(tempfile, "NamedTemporaryFile", side_effect=record_temp), \
+             patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")), \
+             patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append(proc)):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                ProbeSuite.setUpClass()
+
+        self.assertEqual(len(created_logs), 1)
+        self.assertTrue(created_logs[0].closed)
+        self.assertFalse(Path(created_logs[0].name).exists())
+        self.assertEqual(stopped, [])
+
+        with patch.dict(
+            os.environ,
+            {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"},
+            clear=False,
+        ):
+            fresh_opener = build_opener(ProxyHandler({}))
+
+        for candidate in (OPENER, fresh_opener):
+            for handler in candidate.handlers:
+                if isinstance(handler, ProxyHandler):
+                    self.assertFalse(handler.proxies)
+            self.assertFalse(any(getattr(h, "proxies", None) for h in candidate.handlers))
+
+        get_body = io.BytesIO(b'{"error": "missing"}')
+        get_err = HTTPError(f"http://{LOOPBACK}:1/api/v1/missing", 404, "Not Found", {}, get_body)
+        seen_get = []
+
+        def fake_get_open(request, timeout=None):
+            seen_get.append((request.get_method(), request.full_url, timeout))
+            raise get_err
+
+        ProbeSuite.base = f"http://{LOOPBACK}:1"
+        with patch.object(OPENER, "open", side_effect=fake_get_open):
+            with self.assertRaises(HTTPError):
+                ProbeSuite.get("/api/v1/missing")
+        self.assertTrue(get_body.closed)
+        self.assertEqual(seen_get, [("GET", f"http://{LOOPBACK}:1/api/v1/missing", REQUEST_TIMEOUT_SECONDS)])
+
+        call_body = io.BytesIO(b'{"code": "no_manager"}')
+        call_err = HTTPError(f"http://{LOOPBACK}:1/api/v1/assistant/saved-prompts", 404, "Not Found", {}, call_body)
+        seen_call = []
+
+        def fake_call_open(request, timeout=None):
+            seen_call.append((request.get_method(), request.full_url, timeout))
+            raise call_err
+
+        suite = ProbeSuite()
+        with patch.object(OPENER, "open", side_effect=fake_call_open):
+            status, payload = suite.call("GET", "/api/v1/assistant/saved-prompts")
+        self.assertTrue(call_body.closed)
+        self.assertEqual((status, payload), (404, {"code": "no_manager"}))
+        self.assertEqual(
+            seen_call,
+            [("GET", f"http://{LOOPBACK}:1/api/v1/assistant/saved-prompts", REQUEST_TIMEOUT_SECONDS)],
+        )
 
 
 def frame(stream):

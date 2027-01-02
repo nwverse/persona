@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
@@ -529,7 +530,7 @@ type savedOutcomeLine struct {
 }
 
 // outcomeLines are the outcome lines that wait for their to-do's verdict (holdOutcomeLine), in order; armed: a judgement
-// again is scheduled, tries how many in a row found one still untold (todoRetryDelay). Persisted under
+// again is scheduled, tries how many in a row found one still untold (todoevents.RetryDelay). Persisted under
 // outcomeLinesHeldKey so a manager restart does not lose what waits (#12216).
 type outcomeLines struct {
 	mu       sync.Mutex
@@ -542,8 +543,8 @@ type outcomeLines struct {
 	saveMu   sync.Mutex                      // serializes PutSetting writes to outcomeLinesHeldKey
 }
 
-// holdOutcomeLine keeps l, whose to-do's verdict could not be told, to be judged again after todoRetryDelay, as a held
-// todo.decision is (todoHold): written once its verdict is told shown, dropped once hidden. Past todoEventLimit the
+// holdOutcomeLine keeps l, whose to-do's verdict could not be told, to be judged again after todoevents.RetryDelay, as a held
+// todo.decision is (todoHold): written once its verdict is told shown, dropped once hidden. Past todoevents.Limit the
 // oldest held is dropped.
 func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
@@ -551,14 +552,14 @@ func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
 	cancel()
 	h := &s.outcomeLines
 	h.mu.Lock()
-	if len(h.held) >= todoEventLimit {
+	if len(h.held) >= todoevents.Limit {
 		h.held = h.held[1:]
-		s.logf("task %s: %d outcome lines wait for their to-do's verdict: the oldest is dropped", l.t.ID, todoEventLimit)
+		s.logf("task %s: %d outcome lines wait for their to-do's verdict: the oldest is dropped", l.t.ID, todoevents.Limit)
 	}
 	h.held = append(h.held, l)
 	arm := !h.armed
 	h.armed = true
-	delay := todoRetryDelay(h.tries)
+	delay := todoevents.RetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
 	s.saveHeldOutcomeLines()
@@ -584,8 +585,8 @@ func (s *Service) saveHeldOutcomeLines() {
 	combined = append(combined, h.inFlight...)
 	combined = append(combined, h.held...)
 	h.mu.Unlock()
-	if len(combined) > todoEventLimit {
-		combined = combined[len(combined)-todoEventLimit:]
+	if len(combined) > todoevents.Limit {
+		combined = combined[len(combined)-todoevents.Limit:]
 	}
 	snap := make([]savedOutcomeLine, len(combined))
 	for i, l := range combined {
@@ -640,8 +641,8 @@ func (s *Service) loadHeldOutcomeLines(ctx context.Context) bool {
 	h.loaded = true
 	if len(restored) > 0 {
 		combined := append(restored, h.held...)
-		if len(combined) > todoEventLimit {
-			combined = combined[len(combined)-todoEventLimit:]
+		if len(combined) > todoevents.Limit {
+			combined = combined[len(combined)-todoevents.Limit:]
 		}
 		h.held = combined
 	}
@@ -660,7 +661,7 @@ func (s *Service) recoverHeldOutcomeLines(ctx context.Context) {
 	if arm {
 		h.armed = true
 	}
-	delay := todoRetryDelay(h.tries)
+	delay := todoevents.RetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
 	if !arm {
@@ -729,14 +730,14 @@ func (s *Service) retryOutcomeLines() {
 		h.tries++
 	}
 	combined := append(again, h.held...)
-	if len(combined) > todoEventLimit {
-		combined = combined[len(combined)-todoEventLimit:]
+	if len(combined) > todoevents.Limit {
+		combined = combined[len(combined)-todoevents.Limit:]
 	}
 	h.held = combined
 	h.inFlight = nil
 	arm := len(h.held) > 0 && !h.armed
 	h.armed = h.armed || arm
-	delay := todoRetryDelay(h.tries)
+	delay := todoevents.RetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
 	s.saveHeldOutcomeLines()

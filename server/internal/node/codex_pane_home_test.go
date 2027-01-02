@@ -12,11 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -140,7 +139,7 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	}()
 	n.IndexCodexHome(slow, time.Time{})
 	done := make(chan []proto.Session, 1)
-	go func() { done <- n.sessionList(context.Background(), false) }()
+	go func() { done <- n.listing().List(context.Background(), false) }()
 	select {
 	case rows := <-done:
 		if !slices.ContainsFunc(rows, func(s proto.Session) bool {
@@ -153,7 +152,10 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 		<-done
 		t.Fatal("list between host refreshes waited for the blocked rollout")
 	}
-	go func() { n.setAgentsAt([]host.Agent{a, b}, 0, nil); done <- n.sessionList(context.Background(), false) }()
+	go func() {
+		n.setAgentsAt([]host.Agent{a, b}, 0, nil)
+		done <- n.listing().List(context.Background(), false)
+	}()
 	select {
 	case ss := <-done:
 		for _, id := range []string{fastID, "runtime-healthy"} {
@@ -189,7 +191,7 @@ func TestVerifiedHerdrPaneDoesNotNeedAHistoryScanSlot(t *testing.T) {
 	defer fillHomeScanSlotsForTest()()
 	n.setAgentsAt([]host.Agent{a}, 0, nil)
 	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	for _, row := range n.sessionList(context.Background(), false) {
+	for _, row := range n.listing().List(context.Background(), false) {
 		if row.SessionID == id && row.PaneID == a.PaneID && row.Status != proto.StatusUnknown {
 			return
 		}
@@ -236,7 +238,7 @@ func TestCodexPaneStillBoundToAClaudeSessionIsNotItsThread(t *testing.T) {
 		n.localTranscripts.Paths().Replace(map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}, nil)
 		n.mu.Unlock()
 		n.setAgentsAt([]host.Agent{{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle}}, 0, nil)
-		if _, listed := n.agent(claudeID); listed || n.codexBlocked(claudeID) {
+		if _, listed := n.agent(claudeID); listed || n.CodexBlocked(claudeID) {
 			t.Fatalf("pane %s: the Claude session it is still bound to became its Codex thread (listed %v) and a blocked id", pane, listed)
 		}
 		if _, known := n.codexPool.Source(claudeID); known {

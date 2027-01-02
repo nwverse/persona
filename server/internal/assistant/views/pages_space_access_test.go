@@ -10,7 +10,6 @@ import (
 
 type pageSpaceHost struct{ *pagesHost }
 
-func (pageSpaceHost) SameMachine(a, b string) bool { return a == b }
 func (pageSpaceHost) PageOwnerSpaceHidden(_ context.Context, callerSpace, ownerRef string) bool {
 	var sp string
 	var known bool

@@ -27,7 +27,11 @@ func (c *Component) ExecuteSwitches(ctx context.Context, a ConversationsSwitchAr
 
 // RunSwitchItem moves item of batch one step on, as a pass of the book does.
 func (c *Component) RunSwitchItem(ctx context.Context, state *ConversationSwitchState, batch *ConversationSwitchBatch, item *ConversationSwitchItem) bool {
-	return c.runConversationSwitchItem(ctx, c.host.ConversationSwitch(), state, batch, item)
+	switches := c.conversationSwitch()
+	if switches == nil {
+		return false
+	}
+	return c.runConversationSwitchItem(ctx, switches, state, batch, item)
 }
 
 // BookIdle says whether the book settled idle: no item under way and no continuation to hand over.

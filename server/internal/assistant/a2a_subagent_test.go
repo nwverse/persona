@@ -366,7 +366,7 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	s, _, st, _, _ := memA2AFixture(t)
 	// Seed one known A2A subagent on mac.
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-warm-1", Owner: "mac/lead", Request: "req-warm-1", Context: "ctx-warm-1",
 		SourceMachine: "mac", SourceSession: "lead", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -604,7 +604,7 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		tb.Fatal(err)
 	}
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-arch-cache-1", Owner: "mac/live-000", Request: "req-arch-cache-1", Context: "ctx-arch-cache-1",
 		SourceMachine: "mac", SourceSession: "live-000", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -777,7 +777,7 @@ func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
 	task := &a2ahop.Task{
-		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
+		A2ARow:   assistantwire.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
 		TaskBody: a2ahop.Body{Wake: true, Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true, Pending: false}},
 	}
 	task.Append(a2ahop.Event{ID: "m1", Kind: "message", Text: "do the work", State: "submitted", Delivery: relaypriority.A2ADelivered})

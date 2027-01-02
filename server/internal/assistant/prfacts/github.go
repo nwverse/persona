@@ -280,6 +280,7 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 				currentHeadReviewed = true
 			}
 			if r.ID > 0 && reviewer != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
+				qualifiesSubmittedReview(r, reviewer, prAuthor) &&
 				(r.SubmittedAt.After(out.submittedReview.submittedAt) ||
 					r.SubmittedAt.Equal(out.submittedReview.submittedAt) && r.ID > out.submittedReview.id) {
 				out.submittedReview = SubmittedReview{id: r.ID, state: r.State, submittedAt: r.SubmittedAt.UTC()}
@@ -369,6 +370,19 @@ type githubCheckRun struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
 	} `json:"output"`
+}
+
+func qualifiesSubmittedReview(r githubReviewRow, reviewer, prAuthor string) bool {
+	if r.State != "COMMENTED" {
+		return true
+	}
+	if prAuthor != "" && strings.EqualFold(reviewer, prAuthor) {
+		return false
+	}
+	if BotReviewAuthor(reviewer, r.User.Type) && strings.TrimSpace(r.Body) == "" {
+		return false
+	}
+	return true
 }
 
 func reviewActorKey(reviewer string, id int64) string {

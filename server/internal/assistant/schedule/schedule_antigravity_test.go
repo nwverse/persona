@@ -96,7 +96,7 @@ func TestTaskOtherIncompatibleLauncherKeepsRefusal(t *testing.T) {
 	if !known || err == nil {
 		t.Fatalf("unsupported launcher admitted: %v %v", known, err)
 	}
-	if got, want := err.Error(), s.host.Models().MainChatRefusal(context.Background(), "server", "other", "").Error(); got != want {
+	if got, want := err.Error(), s.modelsComp().MainChatRefusal(context.Background(), "server", "other", "").Error(); got != want {
 		t.Fatalf("refusal changed: %s != %s", got, want)
 	}
 }
@@ -109,7 +109,7 @@ func TestTaskUnboundAntigravityKeepsRefusal(t *testing.T) {
 	if !known || err == nil {
 		t.Fatalf("unsupported launcher admitted: %v %v", known, err)
 	}
-	if got, want := err.Error(), s.host.Models().MainChatRefusal(context.Background(), "server", "agy", "").Error(); got != want {
+	if got, want := err.Error(), s.modelsComp().MainChatRefusal(context.Background(), "server", "agy", "").Error(); got != want {
 		t.Fatalf("unbound refusal changed: %s != %s", got, want)
 	}
 }

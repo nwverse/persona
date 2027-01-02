@@ -126,7 +126,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	if err := hub.Call(callCtx, "ping", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	n.sessionConfigReceived() // as node.configure does: the manager took the connection as its own
+	n.publisher().Configured() // as node.configure does: the manager took the connection as its own
 
 	quiet := func(why string) {
 		t.Helper()

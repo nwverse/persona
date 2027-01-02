@@ -136,13 +136,15 @@ class ShadowProjectionAdaptersTest {
         }
     }
 
-    @Test fun realSnapshotsExposeBothFrozenAndroidDifferencesWithoutChangingTheOracle() {
+    @Test fun realSnapshotsMatchAllNeedsYouCasesWithoutChangingTheOracle() {
         val events = mutableListOf<ProjectionDiagnostic>()
         val cases = FixtureReader.read("needs-you")
         assertEquals(18, cases.size)
         ShadowProjectionWorker { events.add(it) }.use { worker ->
             val observer = ShadowNeedsYouAdapter(worker)
             for (case in cases) {
+                val name = case.value.getValue("name").jsonPrimitive.content
+                assertTrue(name, case.value["known_differences"]?.jsonObject?.containsKey("android") != true)
                 val input = case.value.getValue("input").jsonObject
                 val quiet = input.getValue("quiet").jsonArray.map { it.jsonPrimitive.content }.toSet()
                 val sessions = JsonCodec.decodeFromJsonElement<List<Session>>(input.getValue("sessions"))
@@ -154,12 +156,10 @@ class ShadowProjectionAdaptersTest {
                 }
                 observer.observe(sessions, cards, muted, viewed)
                 worker.awaitIdle()
-                val differs = case.value["known_differences"]?.jsonObject?.containsKey("android") == true
-                assertEquals(case.value.getValue("name").jsonPrimitive.content,
-                    if (differs) ProjectionRule.Rows else ProjectionRule.Match, events.last().rule)
+                assertEquals(name, ProjectionRule.Match, events.last().rule)
             }
             assertEquals(18, events.last().compared)
-            assertEquals(2, events.last().mismatches)
+            assertEquals(0, events.last().mismatches)
         }
     }
 

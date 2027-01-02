@@ -147,3 +147,120 @@ func TestTakeLeavesTextWithoutBlockImages(t *testing.T) {
 		t.Fatalf("got %q %v %v", text, blobs, asked)
 	}
 }
+
+func TestTakeCapsCountAndReplacesFailedSends(t *testing.T) {
+	var lines []string
+	for i := range channel.ImagesMost + 2 {
+		lines = append(lines, "![img "+string(rune('0'+i))+"](https://pics.example/"+string(rune('0'+i))+".png)")
+	}
+	in := strings.Join(lines, "\n\n")
+	var asked []string
+	out, blobs := Take(in, func(alt, address string) (channel.Blob, bool) {
+		asked = append(asked, address)
+		if strings.HasSuffix(address, "/1.png") {
+			return channel.Blob{}, false
+		}
+		return channel.Blob{MIME: "image/png", Data: []byte(alt)}, true
+	}, func(alt, address string) string {
+		return "[" + alt + " " + address + "]"
+	})
+	if len(blobs) != channel.ImagesMost {
+		t.Fatalf("got %d blobs, want %d", len(blobs), channel.ImagesMost)
+	}
+	// Failed send (1.png) does not count toward ImagesMost, so one more picture is attempted.
+	if len(asked) != channel.ImagesMost+1 {
+		t.Fatalf("asked %d pictures (%v), want %d", len(asked), asked, channel.ImagesMost+1)
+	}
+	wantFailed := "[img 1 https://pics.example/1.png]"
+	wantOverflow := "[img " + string(rune('0'+channel.ImagesMost+1)) + " https://pics.example/" + string(rune('0'+channel.ImagesMost+1)) + ".png]"
+	for _, want := range []string{wantFailed, wantOverflow} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestTakeFencesThematicBreaksAndBlankCollapse(t *testing.T) {
+	in := strings.Join([]string{
+		"![lead](https://pics.example/lead.png)",
+		"",
+		"~~~md",
+		"```",
+		"![in-tilde](https://pics.example/in-tilde.png)",
+		"~~",
+		"![still-in-tilde](https://pics.example/still-in-tilde.png)",
+		"~~~",
+		"",
+		"- - -",
+		"",
+		"    ![after-hr](https://pics.example/after-hr.png)",
+		"",
+		"Before.",
+		"",
+		"![mid](https://pics.example/mid.png)",
+		"",
+		"After.",
+	}, "\n")
+	out, blobs, asked := takeAll(in)
+	if len(blobs) != 2 || len(asked) != 2 ||
+		asked[0] != "https://pics.example/lead.png" ||
+		asked[1] != "https://pics.example/mid.png" {
+		t.Fatalf("blobs=%d asked=%v", len(blobs), asked)
+	}
+	for _, keep := range []string{
+		"![in-tilde](https://pics.example/in-tilde.png)",
+		"![still-in-tilde](https://pics.example/still-in-tilde.png)",
+		"    ![after-hr](https://pics.example/after-hr.png)",
+	} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("output lost %q:\n%s", keep, out)
+		}
+	}
+	if strings.HasPrefix(out, "\n") || strings.Contains(out, "Before.\n\n\nAfter.") {
+		t.Errorf("blank lines were not collapsed:\n%q", out)
+	}
+}
+
+func benchmarkFixtures(token func(i int) string) map[string]string {
+	var plain, sparse, many []string
+	for i := range 40 {
+		plain = append(plain, "Paragraph line explaining a normal reply without any standalone attachment.")
+		if i%10 == 0 {
+			plain = append(plain, "", "```go", "func example() {}", "```", "")
+		}
+	}
+	for i := range 40 {
+		if i == 10 || i == 30 {
+			sparse = append(sparse, "", token(i), "")
+		} else {
+			sparse = append(sparse, "Paragraph line with ordinary prose and context for the reply.")
+		}
+	}
+	for i := range 12 {
+		many = append(many, token(i), "")
+	}
+	return map[string]string{
+		"plain":  strings.Join(plain, "\n"),
+		"sparse": strings.Join(sparse, "\n"),
+		"many":   strings.Join(many, "\n"),
+	}
+}
+
+func BenchmarkTake(b *testing.B) {
+	cases := benchmarkFixtures(func(i int) string {
+		return "![pic](https://pics.example/" + string(rune('a'+i%26)) + ".png)"
+	})
+	for _, name := range []string{"plain", "sparse", "many"} {
+		in := cases[name]
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				Take(in, func(_, address string) (channel.Blob, bool) {
+					return channel.Blob{MIME: "image/png", Data: []byte(address)}, true
+				}, func(alt, address string) string {
+					return "[" + alt + " " + address + "]"
+				})
+			}
+		})
+	}
+}

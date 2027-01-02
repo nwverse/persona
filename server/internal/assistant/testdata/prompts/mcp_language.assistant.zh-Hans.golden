@@ -4120,9 +4120,6 @@
                   "teamwork"
                 ]
               },
-              "multi_issue_report": {
-                "type": "boolean"
-              },
               "readonly": {
                 "type": "boolean"
               },
@@ -4374,62 +4371,11 @@
             "needs_user",
             "parked",
             "cancelled",
-            "findings",
             "stage"
           ]
         },
-        "owner_cancel_decision_id": {
-          "type": "string"
-        },
         "owner_delivery_decision_id": {
           "type": "string"
-        },
-        "findings_review": {
-          "type": "object",
-          "required": [
-            "version"
-          ],
-          "properties": {
-            "version": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "dispositions": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "id"
-                ],
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "follow_up_todo_id": {
-                    "type": "string"
-                  },
-                  "follow_up_todo_ids": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "needs_user_todo_id": {
-                    "type": "string"
-                  },
-                  "wait_target": {
-                    "type": "string"
-                  },
-                  "done_evidence": {
-                    "type": "string"
-                  },
-                  "owner_drop_decision_id": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
         },
         "stage": {
           "type": "object"
@@ -4617,12 +4563,6 @@
               },
               "grants_execute": {
                 "type": "boolean"
-              },
-              "drops_findings": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
               },
               "attests_delivery": {
                 "type": "boolean"

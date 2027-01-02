@@ -36,7 +36,7 @@ func TestVerifiedOwnerSurvivesAnotherStopShellUninstall(t *testing.T) {
 		if !reg.SnapshotExact(id).Record.VerifiedLegacyDataOwner() {
 			t.Fatal("initial genuine built-in handoff did not retain ownership")
 		}
-		if err := d.ReplaceMailAccounts(ctx, []MailAccountRow{
+		if err := testReplaceMailAccounts(ctx, d, []testMailAccountRow{
 			stopShellMailRow("global-login", "same@example.com", "global-secret"),
 		}); err != nil {
 			t.Fatal(err)
@@ -66,7 +66,7 @@ func TestVerifiedOwnerSurvivesAnotherStopShellUninstall(t *testing.T) {
 		if !got.VerifiedLegacyDataOwner() {
 			t.Fatalf("second stop-shell handoff lost verified ownership: %+v", got)
 		}
-		rows, err := d.MailAccounts(ctx)
+		rows, err := testMailAccounts(ctx, d)
 		if err != nil || len(rows) != 1 || rows[0].ID != "global-login" {
 			t.Fatalf("global account became unavailable after repeated reinstall: %+v %v", rows, err)
 		}
@@ -158,7 +158,7 @@ func TestChangedStopShellFailsClosedAndKeepsGlobalMailVisible(t *testing.T) {
 	if err := reg.SetEnabled(ctx, id, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.ReplaceMailAccounts(ctx, []MailAccountRow{
+	if err := testReplaceMailAccounts(ctx, d, []testMailAccountRow{
 		stopShellMailRow("builtin-relogin", "same@example.com", "global-secret"),
 	}); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestChangedStopShellFailsClosedAndKeepsGlobalMailVisible(t *testing.T) {
 	if _, err := reg.Upgrade(ctx, id, pv.ID, pv.Digest, "test"); !errors.Is(err, extension.ErrIdentity) {
 		t.Fatalf("enabled changed stop-shell handoff error = %v, want ErrIdentity", err)
 	}
-	rows, err := d.MailAccounts(ctx)
+	rows, err := testMailAccounts(ctx, d)
 	if err != nil || len(rows) != 1 || rows[0].ID != "builtin-relogin" {
 		t.Fatalf("global account became unavailable: %+v %v", rows, err)
 	}

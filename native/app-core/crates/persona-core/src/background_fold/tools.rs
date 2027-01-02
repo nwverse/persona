@@ -15,7 +15,7 @@ pub(super) struct Call<'a> {
     incomplete: bool,
 }
 
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     // PersonaToolName accepts both generations, but not an identically named tool on another server.
     let namespaces = crate::compat::message_namespaces();
     if let Some((server, tool)) = name

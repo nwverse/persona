@@ -14,9 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentref/agentrefadapt"
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,14 +26,14 @@ import (
 type memStore struct {
 	platform.Store // the rest of the assistant's store: not used
 	mu             sync.Mutex
-	rows           []db.OutlineNodeRow
-	prompts        map[string]db.OutlinePromptConfigRow
+	rows           []outlinestore.OutlineNodeRow
+	prompts        map[string]outlinestore.OutlinePromptConfigRow
 }
 
-func (m *memStore) ListOutlineNodes(_ context.Context, direction *string) ([]db.OutlineNodeRow, error) {
+func (m *memStore) ListOutlineNodes(_ context.Context, direction *string) ([]outlinestore.OutlineNodeRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []db.OutlineNodeRow
+	var out []outlinestore.OutlineNodeRow
 	for _, r := range m.rows {
 		if direction == nil || r.DirectionID == *direction {
 			out = append(out, r)
@@ -42,7 +42,7 @@ func (m *memStore) ListOutlineNodes(_ context.Context, direction *string) ([]db.
 	return out, nil
 }
 
-func (m *memStore) GetOutlineNode(_ context.Context, id string) (db.OutlineNodeRow, error) {
+func (m *memStore) GetOutlineNode(_ context.Context, id string) (outlinestore.OutlineNodeRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.rows {
@@ -50,37 +50,37 @@ func (m *memStore) GetOutlineNode(_ context.Context, id string) (db.OutlineNodeR
 			return r, nil
 		}
 	}
-	return db.OutlineNodeRow{}, db.ErrOutlineNodeNotFound
+	return outlinestore.OutlineNodeRow{}, outlinestore.ErrOutlineNodeNotFound
 }
 
-func (m *memStore) GetOutlineNodeBySourceKey(context.Context, string, string) (db.OutlineNodeRow, bool, error) {
-	return db.OutlineNodeRow{}, false, errors.New("not used")
+func (m *memStore) GetOutlineNodeBySourceKey(context.Context, string, string) (outlinestore.OutlineNodeRow, bool, error) {
+	return outlinestore.OutlineNodeRow{}, false, errors.New("not used")
 }
 
-func (m *memStore) InsertOutlineNode(_ context.Context, r db.OutlineNodeRow) error {
+func (m *memStore) InsertOutlineNode(_ context.Context, r outlinestore.OutlineNodeRow) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rows = append(m.rows, r)
 	return nil
 }
 
-func (m *memStore) EditOutlineNode(context.Context, string, func(*db.OutlineNodeRow) error) (db.OutlineNodeRow, error) {
-	return db.OutlineNodeRow{}, errors.New("not used")
+func (m *memStore) EditOutlineNode(context.Context, string, func(*outlinestore.OutlineNodeRow) error) (outlinestore.OutlineNodeRow, error) {
+	return outlinestore.OutlineNodeRow{}, errors.New("not used")
 }
 
-func (m *memStore) UpdateOutlineNodeAuto(_ context.Context, r db.OutlineNodeRow) error {
+func (m *memStore) UpdateOutlineNodeAuto(_ context.Context, r outlinestore.OutlineNodeRow) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i, cur := range m.rows {
 		if cur.ID == r.ID {
 			if cur.UserAdded || cur.UserLocked {
-				return db.ErrOutlineNodeProtected
+				return outlinestore.ErrOutlineNodeProtected
 			}
 			m.rows[i] = r
 			return nil
 		}
 	}
-	return db.ErrOutlineNodeNotFound
+	return outlinestore.ErrOutlineNodeNotFound
 }
 
 func (m *memStore) SetOutlineSubtreeCleared(context.Context, string, *time.Time, time.Time) (int64, error) {
@@ -91,14 +91,14 @@ func (m *memStore) ClearReadOutlineNodes(context.Context, *string, time.Time) (i
 	return 0, errors.New("not used")
 }
 
-func (m *memStore) GetOutlinePromptConfig(_ context.Context, scope string) (db.OutlinePromptConfigRow, bool, error) {
+func (m *memStore) GetOutlinePromptConfig(_ context.Context, scope string) (outlinestore.OutlinePromptConfigRow, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.prompts[scope]
 	return r, ok, nil
 }
 
-func (m *memStore) PutOutlinePromptConfig(context.Context, db.OutlinePromptConfigRow) error {
+func (m *memStore) PutOutlinePromptConfig(context.Context, outlinestore.OutlinePromptConfigRow) error {
 	return errors.New("not used")
 }
 
@@ -106,7 +106,7 @@ func (m *memStore) DeleteOutlinePromptConfig(context.Context, string) error {
 	return errors.New("not used")
 }
 
-func (m *memStore) byKey(key string) (db.OutlineNodeRow, bool) {
+func (m *memStore) byKey(key string) (outlinestore.OutlineNodeRow, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.rows {
@@ -114,7 +114,7 @@ func (m *memStore) byKey(key string) (db.OutlineNodeRow, bool) {
 			return r, true
 		}
 	}
-	return db.OutlineNodeRow{}, false
+	return outlinestore.OutlineNodeRow{}, false
 }
 
 // fakeBase is the platform the trigger reads: its store, its log and the time zone.
@@ -184,7 +184,7 @@ type rig struct {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	r := &rig{t: t, base: &fakeBase{st: &memStore{prompts: map[string]db.OutlinePromptConfigRow{}}}, model: &fakeModel{},
+	r := &rig{t: t, base: &fakeBase{st: &memStore{prompts: map[string]outlinestore.OutlinePromptConfigRow{}}}, model: &fakeModel{},
 		turns: map[string][2]string{}}
 	now := time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)
 	r.trig = newTrigger(r.base, func() time.Time { return now }, func(context.Context) string { return "en" },
@@ -303,9 +303,9 @@ func TestTriggerCoalescesThrottlesAndSkipsTheSameTurn(t *testing.T) {
 func TestTriggerPromptMergesGlobalAndDirectionRules(t *testing.T) {
 	r := newRig(t)
 	at := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	r.base.st.prompts["global"] = db.OutlinePromptConfigRow{Scope: "global", CustomInstructions: "Name the service first.", RequireExplicitSubject: true, UpdatedAt: at}
-	r.base.st.prompts["dir-a"] = db.OutlinePromptConfigRow{Scope: "dir-a", CustomInstructions: "Group by release.", RequireExplicitSubject: true, UpdatedAt: at}
-	r.base.st.rows = []db.OutlineNodeRow{
+	r.base.st.prompts["global"] = outlinestore.OutlinePromptConfigRow{Scope: "global", CustomInstructions: "Name the service first.", RequireExplicitSubject: true, UpdatedAt: at}
+	r.base.st.prompts["dir-a"] = outlinestore.OutlinePromptConfigRow{Scope: "dir-a", CustomInstructions: "Group by release.", RequireExplicitSubject: true, UpdatedAt: at}
+	r.base.st.rows = []outlinestore.OutlineNodeRow{
 		{ID: "g1", DirectionID: "dir-a", Kind: "group", SourceKind: "chat", Title: "Release 3", Status: "in_progress", SourceKey: "group:release 3", Revision: 1},
 		{ID: "n1", DirectionID: "dir-a", ParentID: "g1", Kind: "question", SourceKind: "chat", Title: "Release 3: notes drafted", Status: "in_progress", SourceKey: "item:notes", Revision: 1},
 		{ID: "n2", DirectionID: "dir-a", ParentID: "g1", Kind: "question", SourceKind: "chat", Title: "Owner's own line", Status: "concluded", Revision: 1, UserAdded: true, UserLocked: true},
@@ -353,7 +353,7 @@ func TestTriggerPromptMergesGlobalAndDirectionRules(t *testing.T) {
 // is dropped, invalid candidates are dropped, and nothing is ever deleted.
 func TestTriggerNeverTouchesOwnerNodes(t *testing.T) {
 	r := newRig(t)
-	owner := []db.OutlineNodeRow{
+	owner := []outlinestore.OutlineNodeRow{
 		{ID: "own-added", DirectionID: "dir-a", Kind: "question", SourceKind: "chat", Title: "Added by hand", Status: "concluded", Revision: 1, UserAdded: true, UserLocked: true},
 		{ID: "own-edited", DirectionID: "dir-a", Kind: "question", SourceKind: "chat", Title: "Owner's wording", Status: "in_progress", SourceKey: "item:edited", Revision: 1, UserLocked: true},
 		{ID: "own-group", DirectionID: "dir-a", Kind: "group", SourceKind: "chat", Title: "Owner's group", Status: "in_progress", SourceKey: "group:topic", Revision: 1, UserLocked: true},
@@ -439,7 +439,7 @@ func TestTriggerDegradesSafely(t *testing.T) {
 // under the renamed nodes, whose keys still carry the old titles, and no duplicate group appears.
 func TestTriggerFilesUnderGroupsRenamedByTheOwner(t *testing.T) {
 	r := newRig(t)
-	r.base.st.rows = []db.OutlineNodeRow{
+	r.base.st.rows = []outlinestore.OutlineNodeRow{
 		{ID: "grp", DirectionID: "dir-a", Kind: "group", SourceKind: "chat", Title: "Sign-in delays", Status: "in_progress", SourceKey: "group:login timeout", Revision: 1, UserLocked: true},
 		{ID: "sub", DirectionID: "dir-a", ParentID: "grp", Kind: "subgroup", SourceKind: "chat", Title: "Network checks", Status: "in_progress", SourceKey: "subgroup:login timeout/cross-check", Revision: 1, UserLocked: true},
 		{ID: "q1", DirectionID: "dir-a", ParentID: "sub", Kind: "question", SourceKind: "chat", Title: "Login timeout: proxy ruled out", Status: "concluded", SourceKey: "item:q1", Revision: 1},

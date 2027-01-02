@@ -92,13 +92,13 @@ func TestOrcaStartNeedsEvidenceBeyondOrcasWord(t *testing.T) {
 			}
 			line := startfile.StartLine(file, startID, "/bin/zsh")
 			o.SetScreen(orcaFirstTab, tc.screen(line, file))
-			probe := &startProbe{anchor: startID, program: "claude", launcher: "claude", paneShell: "zsh"}
-			probe.typedLine(file, line)
+			probe := testShellProbe(startID, "claude", "claude", "zsh", nil)
+			probe.TypedLine(file, line)
 			began := time.Now()
 			a, err := n.waitReady(context.Background(), created.Pane.String(), probe)
 			took := time.Since(began)
 			var stalled *claude.Stalled
-			var rejected *startLineRejected
+			var rejected *claude.LineRejected
 			switch tc.want {
 			case "notDelivered":
 				if runtimeextras.RPCCode(err) != proto.CodeTerminalNotReady || !strings.Contains(err.Error(), "never showed in the new tab") || took < start {
@@ -140,8 +140,8 @@ func TestOrcaStartTrustDialogStillCounts(t *testing.T) {
 	if err := os.WriteFile(file, []byte("true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	probe := &startProbe{anchor: startID, program: "claude", launcher: "claude", paneShell: "zsh"}
-	probe.typedLine(file, startfile.StartLine(file, startID, "/bin/zsh"))
+	probe := testShellProbe(startID, "claude", "claude", "zsh", nil)
+	probe.TypedLine(file, startfile.StartLine(file, startID, "/bin/zsh"))
 	began := time.Now()
 	_, err := n.waitReady(context.Background(), created.Pane.String(), probe)
 	var stalled *claude.Stalled

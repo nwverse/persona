@@ -8,18 +8,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 type reviewCommentCreateResponse struct {
-	Comment db.ReviewComment `json:"comment"`
+	Comment reviewstore.ReviewComment `json:"comment"`
 }
 
 type reviewCommentUpdateResponse struct {
-	Comment db.ReviewComment      `json:"comment"`
-	Event   db.ReviewCommentEvent `json:"event"`
+	Comment reviewstore.ReviewComment      `json:"comment"`
+	Event   reviewstore.ReviewCommentEvent `json:"event"`
 }
 
 type createOwnerReviewCommentRequest struct {
@@ -33,7 +33,7 @@ type createOwnerReviewCommentRequest struct {
 func (owner Owner) Comment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	snap, _, existingComments, err := owner.store.ReviewSnapshotByID(r.Context(), id)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -80,7 +80,7 @@ func (owner Owner) Comment(w http.ResponseWriter, r *http.Request) {
 	var parentID *string
 	if req.ParentID != nil && strings.TrimSpace(*req.ParentID) != "" {
 		pid := strings.TrimSpace(*req.ParentID)
-		var parent *db.ReviewComment
+		var parent *reviewstore.ReviewComment
 		for i := range existingComments {
 			if existingComments[i].ID == pid {
 				parent = &existingComments[i]
@@ -120,7 +120,7 @@ func (owner Owner) Comment(w http.ResponseWriter, r *http.Request) {
 	if parentID != nil {
 		evID, _ = publicshare.NewID()
 	}
-	created, err := owner.store.CreateReviewComment(r.Context(), db.ReviewComment{
+	created, err := owner.store.CreateReviewComment(r.Context(), reviewstore.ReviewComment{
 		ID:           cid,
 		SnapshotID:   snap.ID,
 		ParentID:     parentID,
@@ -132,7 +132,7 @@ func (owner Owner) Comment(w http.ResponseWriter, r *http.Request) {
 		Body:         body,
 		EventID:      evID,
 	})
-	if errors.Is(err, db.ErrReviewCommentParent) {
+	if errors.Is(err, reviewstore.ErrReviewCommentParent) {
 		apierr.WriteCode(w, http.StatusBadRequest, "invalid_parent", errors.New("parent comment not found"))
 		return
 	}
@@ -161,7 +161,7 @@ func (owner Owner) Resolve(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusBadRequest, "invalid_request", err)
 		return
 	}
-	var upd db.ReviewCommentResolutionUpdate
+	var upd reviewstore.ReviewCommentResolutionUpdate
 	if req.ResolutionStatus != nil {
 		st := strings.TrimSpace(*req.ResolutionStatus)
 		switch st {
@@ -183,7 +183,7 @@ func (owner Owner) Resolve(w http.ResponseWriter, r *http.Request) {
 	if req.ResolvedInSnapshotID != nil {
 		ref := strings.TrimSpace(*req.ResolvedInSnapshotID)
 		if ref != "" {
-			if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), ref); errors.Is(err, db.ErrReviewNotFound) {
+			if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), ref); errors.Is(err, reviewstore.ErrReviewNotFound) {
 				apierr.WriteCode(w, http.StatusBadRequest, "invalid_ref_snapshot", errors.New("resolved_in_snapshot_id not found"))
 				return
 			} else if err != nil {
@@ -220,7 +220,7 @@ func (owner Owner) Resolve(w http.ResponseWriter, r *http.Request) {
 	upd.Now = time.Now().UTC()
 
 	comment, ev, err := owner.store.UpdateReviewCommentResolution(r.Context(), snapshotID, commentID, upd)
-	if errors.Is(err, db.ErrReviewCommentNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewCommentNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review comment not found"))
 		return
 	}

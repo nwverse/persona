@@ -243,11 +243,35 @@ func (m *manager) UndoSwitch(ctx context.Context, bin string) string {
 var errManagerExternal = errors.New("assistant.external")
 
 // managerLog is where the built-in manager's service logs, for the lines setup prints.
-func (m *manager) managerLog() string {
+func (m *manager) managerLog(ctx context.Context) string {
+	expectedLog := managerconf.BuiltinLogPath(m.Root)
 	if m.GOOS == "darwin" {
-		return i18n.T(m.Lang, "hub-setup.manager_log_file", i18n.Args{"path": filepath.Join(managerconf.DefaultDir(m.Root), "manager.log")})
+		return i18n.T(m.Lang, "hub-setup.manager_log_file", i18n.Args{"path": expectedLog})
+	}
+	if m.builtinSystemdUsesLogFile(ctx, expectedLog) {
+		return i18n.T(m.Lang, "hub-setup.manager_log_file", i18n.Args{"path": expectedLog})
 	}
 	return i18n.T(m.Lang, "hub-setup.manager_log_journal", i18n.Args{"service": managerconf.BuiltinService})
+}
+
+func (m *manager) builtinSystemdUsesLogFile(ctx context.Context, expectedLog string) bool {
+	if expectedLog == "" || m.Run == nil {
+		return false
+	}
+	run := func(cctx context.Context, maxBytes int, args ...string) ([]byte, bool, error) {
+		out, err := m.Run(cctx, nil, "systemctl", args...)
+		if len(out) > maxBytes {
+			return out[:maxBytes], true, err
+		}
+		return out, false, err
+	}
+	for _, unit := range managerconf.BuiltinSystemdUnits() {
+		usesFile, loaded := managerconf.BuiltinSystemdUnitUsesLogFile(ctx, unit, expectedLog, run)
+		if loaded {
+			return usesFile
+		}
+	}
+	return false
 }
 
 // builtinManager is setup's manager step.
@@ -321,7 +345,7 @@ func (m *manager) RunBuiltinManager(ctx context.Context, cfg ManagerConfig) erro
 		if activeName, printOut, active := m.builtinActiveService(ctx); active {
 			restarted, rerr := m.RestartStaleBuiltinManager(ctx, cfg, activeName, printOut, programAfter)
 			if rerr != nil {
-				return m.Fail("manager", i18n.T(m.Lang, "hub-setup.manager_restart_failed", i18n.Args{"unit": unit, "error": rerr.Error()}), m.managerLog())
+				return m.Fail("manager", i18n.T(m.Lang, "hub-setup.manager_restart_failed", i18n.Args{"unit": unit, "error": rerr.Error()}), m.managerLog(ctx))
 			}
 			restartedForBinary = restarted
 		}
@@ -353,7 +377,7 @@ func (m *manager) RunBuiltinManager(ctx context.Context, cfg ManagerConfig) erro
 	}
 	// The hub runs and the phone can pair: say what is wrong and go on (its service keeps trying).
 	// (said every time: a switch an earlier run made is not known here)
-	next := m.managerLog() + m.Sep() + i18n.T(m.Lang, "hub-setup.manager_back_to_child")
+	next := m.managerLog(ctx) + m.Sep() + i18n.T(m.Lang, "hub-setup.manager_back_to_child")
 	m.Report("manager", false, i18n.T(m.Lang, "hub-setup.manager_offline", i18n.Args{"unit": unit, "count": int(wait.Seconds())})+note, next)
 	return nil
 }

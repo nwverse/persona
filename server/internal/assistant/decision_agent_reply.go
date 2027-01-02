@@ -101,9 +101,6 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t todobook.Todo, l
 	if !ok || a.Stale(taskFacts(t)) {
 		return false
 	}
-	if a.IsFindingDrop() {
-		return false
-	}
 	reply := acceptance.TranscriptReply(items, a.AskedAt)
 	if reply == nil || exactDecisionOption(reply.Text, a.Options) != "" {
 		return false

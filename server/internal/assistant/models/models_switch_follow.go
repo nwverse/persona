@@ -55,13 +55,13 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 				Provider: LauncherProvider(pick.Launcher), ProviderName: name(LauncherProvider(pick.Launcher)), Model: pick.Model, Effort: pick.Effort,
 			},
 		}
-		execMachine := c.host.LogicalExecutionMachine(ctx, pick.MachineID, sid)
+		execMachine := c.logicalExecutionMachine(ctx, pick.MachineID, sid)
 		if binding, err := e.resolve(purpose, nil); err == nil {
 			launcher, isLauncher := strings.CutPrefix(binding.Provider, "launcher.")
 			targetKind := AssistantKind(c.LauncherAgent(ctx, execMachine, launcher))
 			currentKind := AssistantKind(c.LauncherAgent(ctx, execMachine, pick.Launcher))
 			if currentKind == "" && pick.Source == assistantwire.ModelPickSourceSwitch {
-				if lc, err := c.host.LogicalPickConversation(ctx, pick.MachineID, sid); err == nil && lc != nil {
+				if lc, err := c.logicalPickConversation(ctx, pick.MachineID, sid); err == nil && lc != nil {
 					if a, ok := lc.Active(); ok {
 						currentKind = AssistantKind(proto.AssistantEngineKind(a.Engine))
 					}

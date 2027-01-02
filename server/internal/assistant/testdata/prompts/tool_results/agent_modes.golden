@@ -1,0 +1,104 @@
+## updated model and effort
+Updated app on mac: model=opus, effort=high.
+
+## already matched
+app on mac already matched (model=sonnet): nothing changed.
+
+## effort queued
+Updated app on mac: effort=max (effort max queued for the end of the current turn).
+
+## model queued
+Updated app on mac: model=opus (model change queued for the end of the current turn).
+
+## codex model queued
+Updated app on mac: model=gpt-5 (model or effort queued for the next message, not yet effective).
+
+## saved for next start
+Updated app on mac: model=opus, effort=high (saved to take effect on next start).
+
+## already in permission_mode
+app on mac is already in permission_mode plan: nothing changed.
+
+## no mode field [error]
+at least one of model, effort, or permission_mode is required
+
+## invalid effort [error]
+invalid effort "turbo"
+
+## invalid permission_mode [error]
+invalid permission_mode "root"
+
+## unknown field [error]
+arguments: json: unknown field "extra"
+
+## model control character [error]
+model cannot contain control characters
+
+## assistant conversation [error]
+that is an assistant conversation, not a coding agent: change its model or settings in Model settings or conversations_switch
+
+## stopped non-claude session [error]
+app on mac has stopped or is offline: session.modes only adjusts running Agents or stopped Claude Code terminal sessions. Nothing changed
+
+## external runtime session [error]
+app on mac is an external runtime session (source_kind=runtime) that was not started by Persona and is not assigned to an open task of this conversation. Use agent_read instead
+
+## unresolved approval [error]
+app has an unresolved approval or question waiting for the owner: resolve it directly first; changing permission_mode never grants or dismisses approvals. Nothing changed
+
+## read-only task [error]
+app is running a read-only task: its permission_mode cannot be changed through agent_modes. For write access, continue the same task with task_plan: continues, continues_why and readonly: false. Nothing changed
+
+## permission_mode unsupported by capability set [error]
+app on mac does not support permission_mode "plan" (supported: default, bypassPermissions). Nothing changed
+
+## permission_mode disabled [error]
+app on mac does not support changing permission_mode via session.modes (desktop app). Nothing changed
+
+## model disabled [error]
+app on mac does not support changing model via session.modes (desktop app). Nothing changed
+
+## effort unsupported by list [error]
+app on mac does not support effort "xhigh" (supported: low, high). Nothing changed
+
+## effort disabled [error]
+app on mac does not support changing effort via session.modes (desktop app). Nothing changed
+
+## privacy space isolation [error]
+no agent h1abcdef01 (use agents_list)
+
+## privacy space isolation, health to default [error]
+no agent d1abcdef01 (use agents_list)
+
+## node rpc error [error]
+app on mac: change modes on the computer
+
+## permission restart approved
+Updated app on mac: effort=high, permission_mode=default→bypassPermissions (permission_mode restart queued for the end of the current turn).
+
+## permission queued approved
+Updated app on mac: permission_mode=default→acceptEdits (permission_mode queued, not yet effective).
+
+## permission declined
+The user declined on the phone: nothing changed.
+
+## permission card answered by assistant
+Nobody answered the confirmation card on the phone (someone else answered it, not the user): nothing changed. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## permission card expired
+Nobody answered the confirmation card on the phone (it expired unanswered): nothing changed. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## permission card closed without choice
+Nobody answered the confirmation card on the phone (it was closed without a choice): nothing changed. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## health space model declined
+The user declined on the phone: nothing changed.
+
+## permission already matched after confirmation
+app on mac is already in permission_mode acceptEdits: nothing changed.
+
+## target stopped during confirmation [error]
+app on mac has stopped or is offline: session.modes only adjusts running Agents or stopped Claude Code terminal sessions. Nothing changed
+
+## target disappeared during confirmation [error]
+the Agent is no longer available in this space after confirmation: no agent s1abcdef01 (use agents_list). Nothing changed

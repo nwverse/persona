@@ -9,20 +9,23 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // BusStore is the page-state persistence used by manager commands and owner confirmation commits.
 type BusStore interface {
-	GetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope, key string) (db.ArtifactStateItem, bool, error)
-	ListArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, opts db.ArtifactStateListOptions) (db.ArtifactStateListPage, error)
-	SetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in db.ArtifactStateWrite) (db.ArtifactStateItem, error)
-	DeleteArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in db.ArtifactStateDelete) (bool, error)
+	GetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope, key string) (statestore.ArtifactStateItem, bool, error)
+	ListArtifactState(ctx context.Context, issuer, ownerSubject, artifactID, scope string, opts statestore.ArtifactStateListOptions) (statestore.ArtifactStateListPage, error)
+	SetArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in statestore.ArtifactStateWrite) (statestore.ArtifactStateItem, error)
+	DeleteArtifactState(ctx context.Context, issuer, ownerSubject, artifactID string, in statestore.ArtifactStateDelete) (bool, error)
 	SetArtifactGuestAppend(ctx context.Context, issuer, ownerSubject, artifactID string, enabled bool, now time.Time) (db.PublishedArtifact, error)
 }
 
-// App is the artifact stateful command service. The Hub composes it with the concrete DB and the one pending index.
+var _ BusStore = (*statestore.Store)(nil)
+
+// App is the artifact stateful command service. The Hub composes it with the state store and the one pending index.
 type App struct {
 	store   BusStore
 	pending *Pending
@@ -39,17 +42,17 @@ func invalidRequest(message string) error {
 func stateError(err error) error { return artifactrules.StateBusError(err) }
 
 func (a *App) ListState(ctx context.Context, issuer, ownerSubject string, art db.PublishedArtifact, p assistantwire.ArtifactStateListParams) (assistantwire.ArtifactStateListResult, error) {
-	if !db.ValidArtifactStateScope(string(p.Scope)) {
-		return assistantwire.ArtifactStateListResult{}, stateError(db.ErrArtifactStateInvalidScope)
+	if !statestore.ValidArtifactStateScope(string(p.Scope)) {
+		return assistantwire.ArtifactStateListResult{}, stateError(statestore.ErrArtifactStateInvalidScope)
 	}
 	if p.Limit < 0 {
 		return assistantwire.ArtifactStateListResult{}, invalidRequest("limit must be non-negative")
 	}
 	limit := artifactrules.ClampAgentListLimit(p.Limit)
-	if !db.ValidArtifactStatePrefix(p.Prefix) || (p.Cursor != "" && !db.ValidArtifactStateKey(p.Cursor)) {
-		return assistantwire.ArtifactStateListResult{}, stateError(db.ErrArtifactStateInvalidKey)
+	if !statestore.ValidArtifactStatePrefix(p.Prefix) || (p.Cursor != "" && !statestore.ValidArtifactStateKey(p.Cursor)) {
+		return assistantwire.ArtifactStateListResult{}, stateError(statestore.ErrArtifactStateInvalidKey)
 	}
-	page, err := a.store.ListArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, string(p.Scope), db.ArtifactStateListOptions{
+	page, err := a.store.ListArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, string(p.Scope), statestore.ArtifactStateListOptions{
 		Prefix:        p.Prefix,
 		Limit:         limit,
 		Cursor:        p.Cursor,
@@ -72,11 +75,11 @@ func (a *App) ListState(ctx context.Context, issuer, ownerSubject string, art db
 }
 
 func (a *App) GetState(ctx context.Context, issuer, ownerSubject string, art db.PublishedArtifact, p assistantwire.ArtifactStateGetParams) (assistantwire.ArtifactStateGetResult, error) {
-	if !db.ValidArtifactStateScope(string(p.Scope)) {
-		return assistantwire.ArtifactStateGetResult{}, stateError(db.ErrArtifactStateInvalidScope)
+	if !statestore.ValidArtifactStateScope(string(p.Scope)) {
+		return assistantwire.ArtifactStateGetResult{}, stateError(statestore.ErrArtifactStateInvalidScope)
 	}
-	if !db.ValidArtifactStateKey(p.Key) {
-		return assistantwire.ArtifactStateGetResult{}, stateError(db.ErrArtifactStateInvalidKey)
+	if !statestore.ValidArtifactStateKey(p.Key) {
+		return assistantwire.ArtifactStateGetResult{}, stateError(statestore.ErrArtifactStateInvalidKey)
 	}
 	it, ok, err := a.store.GetArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, string(p.Scope), p.Key)
 	if err != nil {
@@ -107,43 +110,43 @@ func (a *App) preflightIfMatch(ctx context.Context, issuer, ownerSubject, artifa
 		return nil
 	}
 	if !exists {
-		return stateError(&db.ArtifactStateConflictError{})
+		return stateError(&statestore.ArtifactStateConflictError{})
 	}
 	c := cur
-	return stateError(&db.ArtifactStateConflictError{Current: &c})
+	return stateError(&statestore.ArtifactStateConflictError{Current: &c})
 }
 
 func (a *App) SetState(ctx context.Context, now time.Time, maxPending int, issuer, ownerSubject, storedManager string,
-	art db.PublishedArtifact, p assistantwire.ArtifactStateSetParams, limits db.ArtifactStateLimits,
+	art db.PublishedArtifact, p assistantwire.ArtifactStateSetParams, limits statestore.ArtifactStateLimits,
 ) (assistantwire.ArtifactStateSetResult, error) {
-	if !db.ValidArtifactStateScope(string(p.Scope)) {
-		return assistantwire.ArtifactStateSetResult{}, stateError(db.ErrArtifactStateInvalidScope)
+	if !statestore.ValidArtifactStateScope(string(p.Scope)) {
+		return assistantwire.ArtifactStateSetResult{}, stateError(statestore.ErrArtifactStateInvalidScope)
 	}
 	if p.Scope == assistantwire.ArtifactStateScopeGuestAppend {
 		return assistantwire.ArtifactStateSetResult{}, artifactrules.GuestAppendWriteError()
 	}
-	if !db.ValidArtifactStateKey(p.Key) {
-		return assistantwire.ArtifactStateSetResult{}, stateError(db.ErrArtifactStateInvalidKey)
+	if !statestore.ValidArtifactStateKey(p.Key) {
+		return assistantwire.ArtifactStateSetResult{}, stateError(statestore.ErrArtifactStateInvalidKey)
 	}
 	if p.IfMatch != nil && *p.IfMatch < 0 {
 		return assistantwire.ArtifactStateSetResult{}, invalidRequest("if_match must be non-negative")
 	}
-	normVal, err := db.NormalizeArtifactStateValue(json.RawMessage(p.Value))
+	normVal, err := statestore.NormalizeArtifactStateValue(json.RawMessage(p.Value))
 	if err != nil {
 		return assistantwire.ArtifactStateSetResult{}, stateError(err)
 	}
 	if limits.MaxValueBytes > 0 && len(normVal) > limits.MaxValueBytes {
-		return assistantwire.ArtifactStateSetResult{}, stateError(db.ErrArtifactStateValueTooLarge)
+		return assistantwire.ArtifactStateSetResult{}, stateError(statestore.ErrArtifactStateValueTooLarge)
 	}
 
 	// Writes to "mine" apply immediately and record the assistant as their writer.
 	if p.Scope == assistantwire.ArtifactStateScopeMine {
-		item, err := a.store.SetArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, db.ArtifactStateWrite{
-			Scope:   db.ArtifactStateMine,
+		item, err := a.store.SetArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, statestore.ArtifactStateWrite{
+			Scope:   statestore.ArtifactStateMine,
 			Key:     p.Key,
 			Value:   normVal,
 			IfMatch: p.IfMatch,
-			By:      db.ArtifactStateByAssistant,
+			By:      statestore.ArtifactStateByAssistant,
 			Limits:  limits,
 			Now:     now,
 		})
@@ -161,10 +164,10 @@ func (a *App) SetState(ctx context.Context, now time.Time, maxPending int, issue
 
 	// Writes to "public-read" never mutate state until the owner confirms them interactively.
 	if art.OwnerStateLocked {
-		return assistantwire.ArtifactStateSetResult{}, stateError(db.ErrArtifactStateLocked)
+		return assistantwire.ArtifactStateSetResult{}, stateError(statestore.ErrArtifactStateLocked)
 	}
 	if p.IfMatch != nil {
-		if err := a.preflightIfMatch(ctx, issuer, ownerSubject, art.ArtifactID, db.ArtifactStatePublicRead, p.Key, p.IfMatch); err != nil {
+		if err := a.preflightIfMatch(ctx, issuer, ownerSubject, art.ArtifactID, statestore.ArtifactStatePublicRead, p.Key, p.IfMatch); err != nil {
 			return assistantwire.ArtifactStateSetResult{}, err
 		}
 	}
@@ -188,11 +191,11 @@ func (a *App) SetState(ctx context.Context, now time.Time, maxPending int, issue
 func (a *App) DeleteState(ctx context.Context, now time.Time, maxPending int, issuer, ownerSubject, storedManager string,
 	art db.PublishedArtifact, p assistantwire.ArtifactStateDeleteParams,
 ) (assistantwire.ArtifactStateDeleteResult, error) {
-	if !db.ValidArtifactStateScope(string(p.Scope)) {
-		return assistantwire.ArtifactStateDeleteResult{}, stateError(db.ErrArtifactStateInvalidScope)
+	if !statestore.ValidArtifactStateScope(string(p.Scope)) {
+		return assistantwire.ArtifactStateDeleteResult{}, stateError(statestore.ErrArtifactStateInvalidScope)
 	}
-	if !db.ValidArtifactStateKey(p.Key) {
-		return assistantwire.ArtifactStateDeleteResult{}, stateError(db.ErrArtifactStateInvalidKey)
+	if !statestore.ValidArtifactStateKey(p.Key) {
+		return assistantwire.ArtifactStateDeleteResult{}, stateError(statestore.ErrArtifactStateInvalidKey)
 	}
 	if p.IfMatch != nil && *p.IfMatch < 0 {
 		return assistantwire.ArtifactStateDeleteResult{}, invalidRequest("if_match must be non-negative")
@@ -200,11 +203,11 @@ func (a *App) DeleteState(ctx context.Context, now time.Time, maxPending int, is
 
 	// Deletes in "mine" and of guest entries apply immediately: removing an entry only narrows what is public.
 	if p.Scope == assistantwire.ArtifactStateScopeMine || p.Scope == assistantwire.ArtifactStateScopeGuestAppend {
-		deleted, err := a.store.DeleteArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, db.ArtifactStateDelete{
+		deleted, err := a.store.DeleteArtifactState(ctx, issuer, ownerSubject, art.ArtifactID, statestore.ArtifactStateDelete{
 			Scope:   string(p.Scope),
 			Key:     p.Key,
 			IfMatch: p.IfMatch,
-			By:      db.ArtifactStateByAssistant,
+			By:      statestore.ArtifactStateByAssistant,
 			Now:     now,
 		})
 		if err != nil {
@@ -219,10 +222,10 @@ func (a *App) DeleteState(ctx context.Context, now time.Time, maxPending int, is
 	}
 
 	if art.OwnerStateLocked {
-		return assistantwire.ArtifactStateDeleteResult{}, stateError(db.ErrArtifactStateLocked)
+		return assistantwire.ArtifactStateDeleteResult{}, stateError(statestore.ErrArtifactStateLocked)
 	}
 	if p.IfMatch != nil {
-		if err := a.preflightIfMatch(ctx, issuer, ownerSubject, art.ArtifactID, db.ArtifactStatePublicRead, p.Key, p.IfMatch); err != nil {
+		if err := a.preflightIfMatch(ctx, issuer, ownerSubject, art.ArtifactID, statestore.ArtifactStatePublicRead, p.Key, p.IfMatch); err != nil {
 			return assistantwire.ArtifactStateDeleteResult{}, err
 		}
 	}
@@ -243,17 +246,17 @@ func (a *App) DeleteState(ctx context.Context, now time.Time, maxPending int, is
 
 // Apply commits a consumed owner-confirmed operation. The returned event carries the same failure code the manager
 // receives, and the original DB error is returned for the Hub's HTTP status mapping.
-func (a *App) Apply(ctx context.Context, now time.Time, issuer, ownerSubject string, limits db.ArtifactStateLimits, op *Operation) (assistantwire.ArtifactStateSettledEvent, error) {
+func (a *App) Apply(ctx context.Context, now time.Time, issuer, ownerSubject string, limits statestore.ArtifactStateLimits, op *Operation) (assistantwire.ArtifactStateSettledEvent, error) {
 	ev := op.Event()
 	var applyErr error
 	switch op.op {
 	case assistantwire.ArtifactStateOpSet:
-		item, err := a.store.SetArtifactState(ctx, issuer, ownerSubject, op.artifactID, db.ArtifactStateWrite{
+		item, err := a.store.SetArtifactState(ctx, issuer, ownerSubject, op.artifactID, statestore.ArtifactStateWrite{
 			Scope:   op.scope,
 			Key:     op.key,
 			Value:   op.value,
 			IfMatch: op.ifMatch,
-			By:      db.ArtifactStateByAssistant,
+			By:      statestore.ArtifactStateByAssistant,
 			Limits:  limits,
 			Now:     now,
 		})
@@ -263,11 +266,11 @@ func (a *App) Apply(ctx context.Context, now time.Time, issuer, ownerSubject str
 			ev.Item = &wireItem
 		}
 	case assistantwire.ArtifactStateOpDelete:
-		deleted, err := a.store.DeleteArtifactState(ctx, issuer, ownerSubject, op.artifactID, db.ArtifactStateDelete{
+		deleted, err := a.store.DeleteArtifactState(ctx, issuer, ownerSubject, op.artifactID, statestore.ArtifactStateDelete{
 			Scope:   op.scope,
 			Key:     op.key,
 			IfMatch: op.ifMatch,
-			By:      db.ArtifactStateByAssistant,
+			By:      statestore.ArtifactStateByAssistant,
 			Now:     now,
 		})
 		applyErr = err

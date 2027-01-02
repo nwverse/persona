@@ -299,6 +299,141 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_bot_sessions(input: String) -> Result<String> {
+        persona_core::bot_sessions::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_passed_up_cards(input: String) -> Result<String> {
+        persona_core::passed_up_cards::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_chat_export(input: String) -> Result<String> {
+        persona_core::chat_export::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_due_groups(input: String) -> Result<String> {
+        persona_core::due_groups::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_attention_decay(input: String) -> Result<String> {
+        persona_core::attention_decay::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_input(input: String) -> Result<String> {
+        persona_core::screen_input::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_approval_policy(input: String) -> Result<String> {
+        persona_core::approval_policy::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_link(input: String) -> Result<String> {
+        persona_core::screen_link::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_video(input: String) -> Result<String> {
+        persona_core::screen_video::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_ladder(input: String) -> Result<String> {
+        persona_core::screen_tiers::ladder::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_signals(input: String) -> Result<String> {
+        persona_core::screen_tiers::signals::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_policy(input: String) -> Result<String> {
+        persona_core::screen_tiers::policy::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_writes(input: String) -> Result<String> {
+        persona_core::todo_writes::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_comments(input: String) -> Result<String> {
+        persona_core::comments::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_map_tiles(input: String) -> Result<String> {
+        persona_core::map_tiles::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_meeting_echo(input: String) -> Result<String> {
+        persona_core::meeting_echo::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_meeting_transcription_problems(input: String) -> Result<String> {
+        persona_core::meeting_transcription_problems::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_capability_matrix(input: String) -> Result<String> {
+        persona_core::capability_matrix::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_speakers_align(input: String) -> Result<String> {
+        persona_core::speakers_align::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_highlights(input: String) -> Result<String> {
+        persona_core::agent_highlights::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_push(input: String) -> Result<String> {
+        persona_core::todo_push::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_people_lookup_bounds(input: String) -> Result<String> {
+        persona_core::people_lookup_bounds::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_main_chat_background(input: String) -> Result<String> {
+        persona_core::main_chat_background::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_onboard_presets(input: String) -> Result<String> {
+        persona_core::onboard_presets::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_preview_handoff(input: String) -> Result<String> {
+        persona_core::preview_handoff::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_plan_continuation(input: String) -> Result<String> {
+        persona_core::plan_continuation::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_persona_cards(input: String) -> Result<String> {
+        persona_core::persona_cards::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { api, enc, isAbort } from "../../lib/api";
+import { api, ApiError, enc, isAbort } from "../../lib/api";
 import { plainErrorText } from "./plain-error";
 import { conversationPage } from "../../lib/conversation-page";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
@@ -24,6 +24,17 @@ export function projectDesks(text: string, project: string): Desk[] {
     typeof d.folder === "string" && /^[a-z0-9_-]+\/directions\/[a-z0-9_-]+$/.test(d.folder));
 }
 
+// A missing file on an online computer returns 404 not_found with the node's lookup message in `detail`
+// (node workspace.ReadMissing -> hub apierr.CallStatusBodyFor). The hub's own 404s (unknown machine in
+// withMachine or a missing route) omit `detail` and must still surface as unavailable.
+function isMissingWorkspaceIndex(err: unknown): boolean {
+  return err instanceof ApiError
+    && err.status === 404
+    && err.code === "not_found"
+    && typeof err.body.detail === "string"
+    && err.body.detail.trim().length > 0;
+}
+
 export function useProjectDesks(project: string, auth: Scope["auth"], current: Scope["current"]) {
   const assistant = useStore((s) => s.assistant);
   const mid = assistant?.machine_id;
@@ -44,7 +55,7 @@ export function useProjectDesks(project: string, auth: Scope["auth"], current: S
     void api<{ text: string }>(path, { ...auth, signal: controller.signal }).then(({ text }) => {
       if (valid()) setResult({ key: reqKey, desks: projectDesks(text, project) });
     }).catch((err) => {
-      if (valid() && !isAbort(err)) setResult({ key: reqKey });
+      if (valid() && !isAbort(err)) setResult({ key: reqKey, ...(isMissingWorkspaceIndex(err) ? { desks: [] } : {}) });
     });
     return () => {
       controller.abort();

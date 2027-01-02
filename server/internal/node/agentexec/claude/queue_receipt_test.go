@@ -2,6 +2,8 @@ package claude_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -160,4 +162,94 @@ func TestVerifyTerminalEnqueueLivePlaceholderProperty(t *testing.T) {
 			t.Fatalf("owned=%d observed=%d receipt=%v, want %v", owned, observed, got, want)
 		}
 	})
+}
+
+func TestQueuedMessageAbsorbed(t *testing.T) {
+	write := func(t *testing.T, content string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "transcript.jsonl")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	receipt := func(text string) string {
+		return fmt.Sprintf(`{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":%q}`, text)
+	}
+	oversized := `{"type":"tool_result","content":"` + strings.Repeat("x", (1<<20)+200*1024) + `"}`
+	mediumText := strings.Repeat("m", 128*1024)
+	oversizedText := strings.Repeat("z", (1<<20)+1024)
+	prefix := receipt("earlier") + "\n"
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		offset  int64
+		text    string
+		want    bool
+	}{
+		{
+			name:    "oversized line followed by matching receipt",
+			content: oversized + "\n" + receipt("needle") + "\n",
+			text:    "needle",
+			want:    true,
+		},
+		{
+			name:    "oversized matching receipt is skipped",
+			content: receipt(oversizedText) + "\n",
+			text:    oversizedText,
+			want:    false,
+		},
+		{
+			name:    "oversized line at EOF without newline",
+			content: oversized,
+			text:    "needle",
+			want:    false,
+		},
+		{
+			name:    "multi-chunk line under 1 MiB matches",
+			content: receipt(mediumText) + "\n",
+			text:    mediumText,
+			want:    true,
+		},
+		{
+			name:    "final line without trailing newline matches",
+			content: receipt("needle"),
+			text:    "needle",
+			want:    true,
+		},
+		{
+			name:    "multi-chunk final line without trailing newline matches",
+			content: receipt(mediumText),
+			text:    mediumText,
+			want:    true,
+		},
+		{
+			name:    "receipt before offset is ignored",
+			content: prefix + `{"type":"assistant","content":"ok"}` + "\n",
+			offset:  int64(len(prefix)),
+			text:    "earlier",
+			want:    false,
+		},
+		{
+			name:    "offset then oversized line then matching receipt",
+			content: prefix + oversized + "\n" + receipt("after") + "\n",
+			offset:  int64(len(prefix)),
+			text:    "after",
+			want:    true,
+		},
+		{
+			name:    "non-matching reason is rejected",
+			content: `{"type":"queue-operation","operation":"remove","reason":"other","content":"needle"}` + "\n",
+			text:    "needle",
+			want:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := write(t, tc.content)
+			if got := claude.QueuedMessageAbsorbed(p, tc.offset, tc.text); got != tc.want {
+				t.Fatalf("QueuedMessageAbsorbed = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
