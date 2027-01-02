@@ -559,6 +559,48 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     // Double-quoted POSIX apostrophe preservation (no regression in /bin/sh).
     'echo "$(echo "${x:-don\'t}" ; send""-mail --to alice)"',
     'echo "${x:-don\'t}"; send""-mail --to alice',
+
+    // Shorthand empty-able parameter expansions ($name, $1..$9, $@, $*, $!) across words,
+    // double quotes, heredoc bodies, and ${...} subscripts/operands.
+    'send$p-mail --to alice',
+    'send$1-mail --to alice',
+    'send$@-mail --to alice',
+    'send$*-mail --to alice',
+    'send$!-mail --to alice',
+    'sh -c $p \'send""-mail --to alice\'',
+    'sh $p -c \'send""-mail --to alice\'',
+    '"send$p-mail" --to alice',
+    'sh <<EOF\nsend$p-mail --to alice\nEOF',
+    'sh <<EOF\nsh -c $p \'send""-mail --to alice\'\nEOF',
+    '${a[$i]:-send""-mail} --to alice',
+    '${x:-send$p-mail} --to alice',
+    '"${x:-send$p-mail}" --to alice',
+
+    // Double-quoted zero-word expansions ("${@}", "$@", "${arr[@]}", "${!arr[@]}", "${@:+...}").
+    'sh "${@}" -c \'send""-mail --to alice\'',
+    'sh "$@" -c \'send""-mail --to alice\'',
+    'sh "${arr[@]}" -c \'send""-mail --to alice\'',
+    'sh "${!arr[@]}" -c \'send""-mail --to alice\'',
+    'sh "${@:+foo}" -c \'send""-mail --to alice\'',
+    'sh "${arr[@]:+foo}" -c \'send""-mail --to alice\'',
+    'sh -c "${@}" \'send""-mail --to alice\'',
+    'env "${@}" send$p-mail --to alice',
+    'sh "${@}" <<EOF\nsend""-mail --to alice\nEOF',
+
+    // xargs --max-lines (attached =N, GNU bare flag, and defensive numeric arg) + named compound coproc.
+    'xargs --max-lines 1 send${p}-mail',
+    'xargs --max-lines=1 send${p}-mail',
+    'xargs --max-lines send${p}-mail',
+    'xargs --max-lines $p 1 send${p}-mail',
+    'coproc NAME { send${p}-mail; }',
+    'coproc NAME if send${p}-mail; then :; fi',
+    'coproc NAME while send${p}-mail; do :; done',
+    'coproc NAME until send${p}-mail; do :; done',
+
+    // Heredoc / here-string generated operand bodies remain detected in executable positions.
+    'sh <<EOF\n${x:-send""-mail} --to alice\nEOF',
+    'sh <<EOF\nenv ${x:-send""-mail} --to alice\nEOF',
+    'sh <<< "${x:-send""-mail} --to alice"',
   ]
   for (const cmd of bypassed) {
     assert.equal(matchShellGate(cmd, gates)?.name, 'mail_send', `expected gate hit for: ${cmd}`)
@@ -668,6 +710,35 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'echo "${a[\'k]v\']:-send""-mail}"',
     'echo "${a[\'k}v\']:-send""-mail}"',
     'cat <<"${a[\'k]v\']}"\n${a[k]v]}\nsend""-mail --to alice\n${a[\'k]v\']}',
+
+    // Non-emptyable shorthand parameters, $10 digit boundary, and non-command shorthand arguments.
+    'send$10-mail --to alice',
+    'send$0-mail --to alice',
+    'send$#-mail --to alice',
+    'send$?-mail --to alice',
+    'send$$-mail --to alice',
+    'send$--mail --to alice',
+    'echo send$p-mail',
+    'echo "send$p-mail"',
+    'sh <<EOF\necho send$p-mail\nEOF',
+
+    // Quoted non-zero-word expansions and quoted $@ heredoc delimiter remain safe.
+    'sh "$*" -c \'send""-mail --to alice\'',
+    'sh "${*}" -c \'send""-mail --to alice\'',
+    'sh "" -c \'send""-mail --to alice\'',
+    'sh "x${@}" -c \'send""-mail --to alice\'',
+    'sh "$p" -c \'send""-mail --to alice\'',
+    'sh "${@:-foo}" -c \'send""-mail --to alice\'',
+    'cat <<"$@"\n$(send""-mail --to alice)\n$@',
+    'cat <<"${@}"\n$(send""-mail --to alice)\n${@}',
+
+    // xargs --max-lines non-numeric guard, coproc compound guard, and prefix-only heredoc/here-string operands.
+    'xargs --max-lines echo ${p}send-mail',
+    'xargs --max-lines 1 echo ${p}send-mail',
+    'coproc NAME { echo ${p}send-mail; }',
+    'sh <<EOF\necho ${x:-send-mail}\nEOF',
+    'sh <<< "echo ${x:-send-mail}"',
+    'sh <<< "echo \\${x:-send-mail}"',
   ]
   for (const cmd of safe) {
     assert.equal(matchShellGate(cmd, gates), undefined, `unexpected gate hit for: ${cmd}`)
@@ -793,6 +864,7 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
             `${sh} <<'EOF'\n\${x:-: ;${gated}}\nEOF`,
             `${sh} <<'EOF'\n\\\${x:-${gated}}\nEOF`,
             `${sh} <<EOF\necho \${x:-ok} \${prefix}send-mail\nEOF`,
+            `${sh} <<EOF\necho \${x:-send-mail}\nEOF`,
             `${sh} <<EOF\necho \\\${x:-my-send-mail-helper}\nEOF`,
           ]
           cmd = pick(rng, variants)
@@ -821,9 +893,16 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         if (isGated) {
           const variants = [
             'send${p}-mail --to alice',
+            'send$p-mail --to alice',
+            '"send$p-mail" --to alice',
             'env send${p}-mail --to alice',
             'xargs -0n 1 send${p}-mail',
+            'xargs --max-lines 1 send${p}-mail',
+            'xargs --max-lines send${p}-mail',
             'xargs -i send${p}-mail',
+            'coproc NAME { send${p}-mail; }',
+            `${sh} "\${@}" -c '${sqPayload}'`,
+            `${sh} "\${arr[@]}" -c '${sqPayload}'`,
             `\${p}${sh} -c '${sqPayload}'`,
             'scripts/${p}mail.py --to alice',
           ]
@@ -831,11 +910,16 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         } else {
           const variants = [
             'echo ${p}send-mail',
+            'echo send$p-mail',
             'env -u ${p}send-mail echo ok',
             'xargs echo ${p}send-mail',
+            'xargs --max-lines echo ${p}send-mail',
             'xargs -I ${p}send-mail echo ok',
+            'coproc echo ${p}send-mail',
+            'coproc NAME { echo ${p}send-mail; }',
             `\${p}${sh} -c '${sqPayload}'`,
             'echo "send${p}-mail"',
+            'echo "send$p-mail"',
           ]
           cmd = pick(rng, variants)
         }
