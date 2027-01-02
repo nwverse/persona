@@ -906,3 +906,79 @@ func TestUnattributedRouteFailureSparesExplicitSiblingInFallbackGates(t *testing
 		}
 	})
 }
+
+func TestGatewayRuntimeCandidateDoesNotAdmitNativeAccount(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	ctx := t.Context()
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"})
+	target := s.ResolveHealthTarget(ctx, "l4", "codex")
+	profiles := ModelProfiles{Revision: 1, Profiles: []ModelProfile{{
+		ID: "p1", Name: "P1",
+		Tiers: map[string]ModelTier{"dev": {Candidates: []TierCandidate{{Runtime: "codex", Channel: "team-gw"}}}},
+	}}}
+	if err := s.PutSetting(ctx, ModelProfilesKey, profiles); err != nil {
+		t.Fatal(err)
+	}
+	refs, _ := s.healthReferences(ctx)
+	if len(refs["codex"]) != 0 {
+		t.Fatalf("gateway runtime candidate added native codex reference: %v", refs["codex"])
+	}
+	if s.nativeAccountProbeAdmitted(ctx, "l4", "codex", target, proto.Launcher{Name: "codex"}) {
+		t.Fatal("gateway runtime candidate admitted native account")
+	}
+	profiles.Profiles[0].Tiers["dev"] = ModelTier{Candidates: []TierCandidate{{Launcher: "codex"}}}
+	if err := s.PutSetting(ctx, ModelProfilesKey, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if !s.nativeAccountProbeAdmitted(ctx, "l4", "codex", target, proto.Launcher{Name: "codex"}) {
+		t.Fatal("direct native launcher reference did not admit account")
+	}
+}
+
+func TestSpecificOptInDenialOverridesBroadEnable(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	ctx := t.Context()
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"})
+	target := s.ResolveHealthTarget(ctx, "l4", "codex")
+	entry := func(machine string, enabled bool) discoveredOptInEntry {
+		return discoveredOptInEntry{
+			Key:     discoveredEntryKey(proto.DiscoveredSourceShellPath, "zshrc", "codex"),
+			Machine: machine, Source: "zshrc", Launcher: "codex", Enabled: enabled,
+		}
+	}
+	if err := s.PutSetting(ctx, discoveredOptInKey, discoveredOptInStore{
+		Version: discoveredOptInVersion, Initialized: true,
+		Enabled: []discoveredOptInEntry{entry("*", true), entry("l4", false)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.nativeAccountProbeAdmitted(ctx, "l4", "codex", target, proto.Launcher{Name: "codex"}) {
+		t.Fatal("specific disabled opt-in was overridden by broad enable")
+	}
+	if !s.nativeAccountProbeAdmitted(ctx, "box", "codex", target, proto.Launcher{Name: "codex"}) {
+		t.Fatal("broad enable did not admit other machine")
+	}
+}
+
+func TestOrderedTierKeepsDeclaredOrderOverSameChannelPreference(t *testing.T) {
+	s, _, _ := policyService(t)
+	ctx := t.Context()
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{
+		"ordered": {CandidatePolicy: CandidatePolicyOrdered, Candidates: []TierCandidate{
+			{Launcher: "claude", Model: "m0"},
+			{Launcher: "codex", Model: "m1"},
+			{Launcher: "claude", Model: "m2"},
+		}},
+	}, nil)
+	s.RecordHealth(ctx, "server", "claude", HealthResult{
+		Agent: "claude", Model: "m0", Kind: ErrKindModelRoute,
+		Err: "Unknown model ID: m0", Source: HealthSourceCheck,
+	})
+	pick, err := s.PickTierCandidate(ctx, "ordered", TierFacts{Machine: "server"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pick.Candidate != 1 || pick.Checks[0].Available || !pick.Checks[1].Available || !pick.Checks[2].Available {
+		t.Fatalf("ordered pick = candidate %d checks %+v, want earlier cross-channel candidate 1", pick.Candidate, pick.Checks)
+	}
+}

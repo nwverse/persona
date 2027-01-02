@@ -563,9 +563,6 @@ func addTierCandidateRefs(c assistantwire.TierCandidate, ref string, addRef func
 			addRef(rt, ref)
 		}
 	}
-	if rt := strings.TrimSpace(c.Runtime); rt != "" {
-		addRef(rt, ref)
-	}
 }
 
 func addModelProfileRefs(p ModelProfile, addRef func(launcher, ref string), addBinding func(assistantwire.ModelBinding, string)) {
@@ -707,6 +704,10 @@ func decodeRawStringField(raw json.RawMessage, name string) string {
 }
 
 func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg discoveredOptInStore) (discoveredOptInEntry, bool) {
+	return matchDiscoveredEntryWith(machine, l, cfg, c.samePhysicalMachine)
+}
+
+func matchDiscoveredEntryWith(machine string, l proto.Launcher, cfg discoveredOptInStore, samePhysical func(a, b string) bool) (discoveredOptInEntry, bool) {
 	src, _ := discoveredSourceAndKind(l)
 	machine = strings.TrimSpace(machine)
 	var best discoveredOptInEntry
@@ -721,7 +722,7 @@ func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg d
 		}
 		machineRank := 0
 		switch {
-		case machine != "" && (em == machine || c.samePhysicalMachine(em, machine)):
+		case machine != "" && (em == machine || samePhysical != nil && samePhysical(em, machine)):
 			machineRank = 2
 		case em == "*":
 			machineRank = 1

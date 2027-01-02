@@ -516,7 +516,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		}
 	}
 	preferred := -1
-	if usable >= 0 {
+	if usable >= 0 && pick.Policy != CandidatePolicyOrdered {
 		preferred = preferSameChannelFallback(list, pick.Checks)
 		if preferred >= 0 {
 			usable = preferred

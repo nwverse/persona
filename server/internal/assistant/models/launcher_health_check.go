@@ -1848,30 +1848,8 @@ func nativeAccountReferenced(refs map[string][]string, names ...string) bool {
 }
 
 func discoveredOptInAdmits(optIn discoveredOptInStore, machine string, l proto.Launcher) bool {
-	src, _ := discoveredSourceAndKind(l)
-	machine = strings.TrimSpace(machine)
-	for _, e := range optIn.Enabled {
-		if !e.Enabled || strings.TrimSpace(e.Machine) == "" {
-			continue
-		}
-		em := strings.TrimSpace(e.Machine)
-		if em != "*" && em != machine {
-			continue
-		}
-		es := compat.Source(strings.TrimSpace(e.Source))
-		el := strings.TrimSpace(e.Launcher)
-		if es == "" && el == "" {
-			continue
-		}
-		if es != "" && es != src {
-			continue
-		}
-		if el != "" && el != strings.TrimSpace(l.Name) {
-			continue
-		}
-		return true
-	}
-	return false
+	entry, found := matchDiscoveredEntryWith(machine, l, optIn, nil)
+	return found && entry.Enabled
 }
 
 func nativeAccountAdmittedWith(machine, name string, target healthTarget, l proto.Launcher,
