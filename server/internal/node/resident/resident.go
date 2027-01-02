@@ -26,6 +26,7 @@
 package resident
 
 import (
+	"log"
 	"path/filepath"
 	"sync/atomic"
 
@@ -85,10 +86,12 @@ type Resident struct {
 // for an in-memory-only ledger (tests and standalone Nodes that do not exec).
 func New(permOccurrencesPath string) *Resident {
 	var managerEpochsPath, modelRelayPath string
+	var modelRelayLogf func(string, ...any)
 	if permOccurrencesPath != "" {
 		runDir := filepath.Dir(permOccurrencesPath)
 		managerEpochsPath = filepath.Join(runDir, "manager-epochs.json")
 		modelRelayPath = filepath.Join(runDir, netdiag.ModelRelayStateFile)
+		modelRelayLogf = log.Printf
 	}
 	directory := sessionexec.NewDirectory()
 	return &Resident{
@@ -98,7 +101,7 @@ func New(permOccurrencesPath string) *Resident {
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
 		handoverHold:  NewHandoverHold(),
-		modelRelay:    netdiag.NewModelRelayProxyWithState(modelRelayPath, nil),
+		modelRelay:    netdiag.NewModelRelayProxyWithState(modelRelayPath, modelRelayLogf),
 	}
 }
 
