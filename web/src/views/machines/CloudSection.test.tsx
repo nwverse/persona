@@ -140,6 +140,7 @@ describe("unbound", () => {
 
   it("with nothing set up says what to do first, and leads to the settings", async () => {
     const unset = (provider: string, name: string) => ({ extension: "example-cloud", provider, provider_name: name, code: "not_configured", error: `${name} is not set up yet.` });
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [{ ...PROVIDER, id: "x" }, { ...PROVIDER, id: "y" }] });
     routes["GET /api/v1/extensions/-/cloud/instances"] = () => json({ hosts: [], problems: [unset("x", "One Cloud"), unset("y", "Two Cloud")] });
     await render();
     await click($("[data-testid=cloud-link-open]"));
@@ -148,6 +149,22 @@ describe("unbound", () => {
     await click($("[data-testid=cloud-settings]"));
     expect(location.pathname + location.search).toBe(integrationHref({ kind: "extension", id: "example-cloud" }));
     history.replaceState(null, "", "/");
+  });
+
+  it("is not first use when a provider is set up and has no server left to link", async () => {
+    const unset = { extension: "example-cloud", provider: "y", provider_name: "Two Cloud", code: "not_configured", error: "Two Cloud is not set up yet." };
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [PROVIDER, { ...PROVIDER, id: "y" }] });
+    for (const answer of [{ hosts: [], problems: [unset] }, { hosts: [hostOf()], problems: [unset] }, { hosts: [], problems: [unset], partial: true }]) {
+      routes["GET /api/v1/extensions/-/cloud/instances"] = () => json(answer);
+      await render();
+      await click($("[data-testid=cloud-link-open]"));
+      expect($("[data-testid=cloud-first-run]")).toBeNull();
+      expect($("[data-testid=cloud-host-list-empty]")?.textContent).toBe(t("machines-cloud.link_empty"));
+      expect($("[data-testid=cloud-problems]")?.textContent ?? "").toBe(answer.partial ? t("machines-cloud.partial") : "");
+      act(() => root.unmount());
+      root = createRoot(host);
+      resetCloudStore();
+    }
   });
 
   it("names the providers that failed with their reason, and only counts the ones nobody set up", async () => {

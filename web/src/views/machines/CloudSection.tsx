@@ -27,6 +27,7 @@ import {
   hasAction,
   hostKey,
   hostName,
+  nothingSetUp,
   outcomeText,
   patchBinding,
   problemText,
@@ -103,6 +104,7 @@ function Unbound({ mid, machineName, heading }: { mid: string; machineName: stri
 }
 
 function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: string; onClose: () => void }) {
+  const { providers } = useCloudStore(false);
   const [hosts, setHosts] = useState<CloudHosts | null>(null);
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [busy, setBusy] = useState("");
@@ -150,6 +152,7 @@ function LinkDialog({ mid, machineName, onClose }: { mid: string; machineName: s
         loading={!hosts && !failure}
         failure={failure}
         empty={t("machines-cloud.link_empty")}
+        firstRun={!!hosts && nothingSetUp(hosts, providers)}
         action={(h) => (
           <Button tone="secondary" busy={busy === hostKey(h)} disabled={!!busy} onClick={() => void link(h)} testId="cloud-link">{t("machines-cloud.link")}</Button>
         )}

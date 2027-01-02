@@ -461,6 +461,13 @@ export function splitProblems(problems: readonly CloudProviderProblem[]): { unse
   return { unset: problems.filter((p) => p.code === "not_configured"), failed: problems.filter((p) => p.code !== "not_configured") };
 }
 
+/** Whether nobody set any provider up yet: every enabled one says so. No server left to link is not that: the others may
+ *  all be linked, or a provider that is set up may have none. */
+export function nothingSetUp(answer: CloudHosts, providers: readonly CloudProvider[] | null): boolean {
+  const unset = splitProblems(answer.problems).unset;
+  return !!providers?.length && !answer.hosts.length && !answer.partial && providers.every((p) => unset.some((u) => u.extension === p.extension && u.provider === p.id));
+}
+
 /** A failure in the hub's words, with the provider's name in front unless they say it already. */
 export function problemText(p: Pick<CloudProviderProblem, "provider_name" | "error">): string {
   return !p.provider_name || p.error.includes(p.provider_name) ? p.error : t("machines-cloud.problem_line", { provider: p.provider_name, error: p.error });

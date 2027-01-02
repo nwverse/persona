@@ -23,6 +23,18 @@ func TestCredentialsFromOneLineFields(t *testing.T) {
 			}
 		}
 	}
+	// A setting after a comment mark may have been commented out: nothing is guessed, and the provider says it is not set up.
+	for _, folded := range []string{
+		"[DEFAULT] user=" + user1 + " # user=" + user2 + " fingerprint=" + fp1 + " tenancy=" + tenancy1 + " region=us-sanjose-1",
+		"[DEFAULT]user=" + user1 + ";region=us-ashburn-1fingerprint=" + fp1 + "tenancy=" + tenancy1 + "region=us-sanjose-1",
+	} {
+		if got := unfoldConfig(folded); got != folded {
+			t.Errorf("a comment was split: %q", got)
+		}
+		if _, err := New(Config{ConfigFile: folded, PrivateKey: pemPKCS1(k1)}); err == nil {
+			t.Errorf("signed in with a guessed configuration: %q", folded)
+		}
+	}
 	// Several profiles on one line are not guessed apart.
 	two := "[DEFAULT]user=a region=b [OTHER]user=c region=d"
 	if unfoldConfig(two) != two {

@@ -149,18 +149,20 @@ const SHOWN_UNSET = 4;
 
 /** The instances to choose from; under them the providers that failed, each with its reason, and in one line the ones
  *  nobody set up. With nothing set up at all, what to do first. */
-export function HostList({ hosts, problems, partial, loading, failure, empty, action }: {
+export function HostList({ hosts, problems, partial, loading, failure, empty, firstRun, action }: {
   hosts: readonly CloudHost[];
   problems: readonly CloudProviderProblem[];
   partial?: boolean;
   loading: boolean;
   failure: CloudFailure | null;
   empty: string;
+  /** Nobody set a provider up yet (nothingSetUp). */
+  firstRun: boolean;
   action: (host: CloudHost) => React.ReactNode;
 }) {
   if (loading && !hosts.length) return <div className="flex items-center gap-2 py-3 text-meta text-ink-3"><Spinner /><span>{t("machines-cloud.list_loading")}</span></div>;
   const { unset, failed } = splitProblems(problems);
-  if (!failure && !hosts.length && !failed.length && unset.length > 0) {
+  if (firstRun && !failure && unset.length > 0) {
     return (
       <div className="rounded-card bg-field px-4 py-4" data-testid="cloud-first-run">
         <p className="text-meta font-medium text-ink">{t("machines-cloud.first_title")}</p>

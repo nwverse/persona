@@ -109,10 +109,15 @@ func unfoldPEM(text string) string {
 var foldedKey = regexp.MustCompile(`(user|fingerprint|tenancy|region|key_file|pass_phrase|passphrase|key_content|security_token_file)[ \t]*=`)
 
 // unfoldConfig gives a configuration file on one line its line breaks back. It applies to one profile only, which is
-// what Oracle's console offers to copy; several on one line cannot be told apart safely and stay as they are.
+// what Oracle's console offers to copy; several on one line cannot be told apart safely and stay as they are. So does a
+// file with a setting after a comment mark: with its line breaks gone, nobody can say where the comment ended, and a
+// setting that was commented out must not come back to life.
 func unfoldConfig(text string) string {
 	t := strings.TrimSpace(text)
 	if strings.ContainsAny(t, "\r\n") || strings.Count(t, "[") > 1 || len(foldedKey.FindAllString(t, 2)) < 2 {
+		return text
+	}
+	if i := strings.IndexAny(t, "#;"); i >= 0 && foldedKey.MatchString(t[i:]) {
 		return text
 	}
 	return foldedKey.ReplaceAllString(t, "\n$0")
