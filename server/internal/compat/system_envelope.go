@@ -30,11 +30,18 @@ func stripSystemEnvelope(raw string, preserveOwner bool) string {
 	if protected, delivered, body, marked := leadingMessageSource(s); delivered {
 		return ""
 	} else if protected {
-		// The owner marker only decides provenance; it must not let generated quote/context/
-		// attachment blocks that follow it survive into the query. Strip ordinary blocks and
-		// legacy channel suffixes from the owner body, but never classify the body as A2A here:
-		// an owner may have pasted an A2A-shaped question.
-		cleaned := strings.TrimSpace(stripLegacyChannelSuffix(StripContextBlocks(body, "\n", true)))
+		// The owner marker only decides provenance; it must not let generated quote/context
+		// blocks that follow it survive into the query. In the forwarding variant keep
+		// workspace mention shells so the hub can still bind the KB project; the body and all
+		// other scaffolding are dropped. Never classify the body as A2A here: an owner may have
+		// pasted an A2A-shaped question.
+		var cleaned string
+		if preserveOwner {
+			cleaned = stripBlocksForForwarding(body, true)
+		} else {
+			cleaned = StripContextBlocks(body, "\n", true)
+		}
+		cleaned = strings.TrimSpace(stripLegacyChannelSuffix(strings.TrimSpace(cleaned)))
 		if preserveOwner {
 			if blocks, _ := FindLeadingContextBlocks(marked); len(blocks) > 0 {
 				marker := strings.TrimSpace(marked[blocks[0].Start():blocks[0].End()])

@@ -223,9 +223,10 @@ func TestStripSystemEnvelopeProtectedBodyStillStripsFollowingBlocks(t *testing.T
 	}
 	preserving := StripSystemEnvelopePreservingOwner(raw)
 	if !strings.HasPrefix(preserving, `<persona-context kind="message-source"`) ||
-		strings.Contains(preserving, "quoted ") || strings.Contains(preserving, "workspace ") ||
+		strings.Contains(preserving, "quoted ") || strings.Contains(preserving, "workspace workspace") ||
+		!strings.Contains(preserving, `kind="workspace"`) || !strings.Contains(preserving, `cwd="/work/project"`) ||
 		!strings.Contains(preserving, "alpha-gateway") {
-		t.Fatalf("preserving cleaner must keep only the owner marker and body: %q", preserving)
+		t.Fatalf("preserving cleaner must keep marker, workspace shell and body: %q", preserving)
 	}
 	if len(preserving) > 4096 {
 		t.Fatalf("preserving query %d bytes exceeds the node clip budget", len(preserving))
