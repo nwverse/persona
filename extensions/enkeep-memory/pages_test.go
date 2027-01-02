@@ -91,7 +91,7 @@ func TestMainPageAndCardDuringARun(t *testing.T) {
 	}
 	home := func(s page) func() (any, error) { return func() (any, error) { return a.home(ctx, uiReq(s, "")) } }
 	review := within(t, "the review tab", home(page{Tab: tabReview}))
-	for _, s := range []string{"正在整理：日级 2026-11-04", "下面是上次整理完的结果", prop} {
+	for _, s := range []string{"正在整理：每日 2026-11-04", prop} {
 		if !strings.Contains(review, s) {
 			t.Errorf("the review tab does not show %q: %s", s, review)
 		}

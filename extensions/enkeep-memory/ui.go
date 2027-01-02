@@ -648,6 +648,14 @@ var browsingActions = map[string]browsingAction{
 		s.Show, s.Pos = state, nil
 		return "", true, nil
 	},
+	"facet:chart": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		mode := chartModeCount
+		if v["chart_mode"] == chartModeShare {
+			mode = chartModeShare
+		}
+		*s = page{Tab: tabFacets, Class: mode}
+		return "", true, nil
+	},
 	"check": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
 		*s = page{Tab: tabCheck, Check: v["check"]}
 		return "", true, nil
