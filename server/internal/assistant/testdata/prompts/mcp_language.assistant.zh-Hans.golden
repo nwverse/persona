@@ -163,7 +163,7 @@
   },
   {
     "name": "ask_user_withdraw",
-    "description": "Withdraw this chat's pending question, watch or approval by ID, including connector and settings cards. Supply a reason for `message_send`. Cannot undo a decision.",
+    "description": "Withdraw this chat's pending question, watch or approval by ID, including connector and settings cards. `message_send` requires a reason.",
     "input_schema": {
       "type": "object",
       "required": [
