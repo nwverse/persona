@@ -203,6 +203,38 @@ func (o *Owner) SavePolicy(ctx context.Context, e Edit, policy assistantwire.Aut
 	})
 }
 
+// SaveInterval keeps minutes as how often e's direction is followed up (nil: as the assistant is), and reports whether
+// that changed it.
+func (o *Owner) SaveInterval(ctx context.Context, e Edit, minutes *int) (bool, error) {
+	return o.edit(ctx, e, func(d *Direction) (bool, error) {
+		if was := d.SupervisionInterval; was == minutes || was != nil && minutes != nil && *was == *minutes {
+			return false, nil
+		}
+		d.SupervisionInterval = dup(minutes)
+		return true, nil
+	})
+}
+
+// Intervals is how often each direction with its own choice is followed up. It is empty while the records cannot be read.
+func (o *Owner) Intervals(ctx context.Context) map[string]time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.load(ctx) {
+		return nil
+	}
+	var own map[string]time.Duration
+	for id, d := range o.m {
+		if d.SupervisionInterval == nil || d.EndedAt != nil {
+			continue
+		}
+		if own == nil {
+			own = map[string]time.Duration{}
+		}
+		own[id] = time.Duration(*d.SupervisionInterval) * time.Minute
+	}
+	return own
+}
+
 // BatchRows are the rows a settings batch read and will write together.
 type BatchRows interface {
 	Snapshot(key string) any
@@ -321,6 +353,7 @@ func (o *Owner) Replace(ctx context.Context, w settings.ProfileEdit, profile any
 			By: cmp.Or(old.By, ByUser), At: at,
 			Name: old.Name, NameBy: old.NameBy, Notes: old.Notes, NotesAt: old.NotesAt,
 			NotesLastAt: old.NotesLastAt, AutoReviewPolicy: old.AutoReviewPolicy, Progress: dup(old.Progress),
+			SupervisionInterval: dup(old.SupervisionInterval),
 		}
 		if made.Name == "" && made.Project == "" {
 			if shown := strings.TrimSpace(convpins.DirectionName("", title, "")); shown != "" {

@@ -164,10 +164,11 @@ func WriteDirectionNotesError(w http.ResponseWriter, err error, notFound func(er
 	apierr.Write(w, http.StatusServiceUnavailable, err)
 }
 
-// DirectionNotesRoutes registers PUT /api/v1/assistant/directions/{id}/auto-review-policy and /notes.
+// DirectionNotesRoutes registers PUT /api/v1/assistant/directions/{id}/auto-review-policy, /supervision-interval and /notes.
 func DirectionNotesRoutes(
 	handle func(string, http.HandlerFunc),
 	setPolicy func(context.Context, string, assistantwire.AutoReviewPolicy) (assistantwire.AutoReviewPolicy, error),
+	setInterval func(context.Context, string, *int) error,
 	setNotes func(context.Context, string, string, bool, *time.Time) (string, *time.Time, error),
 	notFound func(error) bool,
 	changed func(error) (string, *time.Time, bool),
@@ -189,6 +190,30 @@ func DirectionNotesRoutes(
 			return
 		}
 		apierr.WriteJSON(w, assistantwire.DirectionAutoReviewPolicyResponse{AutoReviewPolicy: policy})
+	})
+	handle("PUT /api/v1/assistant/directions/{id}/supervision-interval", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change directions"))
+			return
+		}
+		// The field is required: a body without it must not clear the choice.
+		var in struct {
+			Minutes json.RawMessage `json:"supervision_interval_minutes"`
+		}
+		var minutes *int
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in)
+		if err == nil {
+			err = json.Unmarshal(in.Minutes, &minutes)
+		}
+		if err != nil || !settings.ValidSupervisionInterval(minutes) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("supervision_interval_minutes must be 0 to 1440, or null to follow the assistant's"))
+			return
+		}
+		if err := setInterval(r.Context(), r.PathValue("id"), minutes); err != nil {
+			writeErr(w, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]any{"supervision_interval_minutes": minutes})
 	})
 	handle("PUT /api/v1/assistant/directions/{id}/notes", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {

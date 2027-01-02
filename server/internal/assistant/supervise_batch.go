@@ -82,20 +82,14 @@ func digestWaitWithBatchEnabled(now, last time.Time, pending []supervisequeue.Si
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 // The optional urgency verdict belongs to the enabled digest only; the legacy path uses custody class alone.
 func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, p supervisionDigestPolicy) bool {
-	if p.Interval > 0 {
+	if p = p.For(g.BatchTo); p.Interval() > 0 {
 		return relay.HeldForRound(g, now)
 	}
 	atOnce := relay.SignalClass(g).AtOnce()
-	if p.Enabled {
+	if p.Enabled() {
 		atOnce = relay.DigestAtOnce(g)
 	}
 	return !atOnce && g.BatchUntil.After(now.Add(time.Second))
-}
-
-// Legacy callers share one recipient deadline. Both policies use the
-// same release path, including the per-key checkpoint and retry guards.
-func (s *Service) gateDigestBatches(order []string, groups map[string][]supervisequeue.Signal, now time.Time, interval, cooldown time.Duration) []string {
-	return s.gateDigestBatchesForPolicy(context.Background(), order, groups, now, supervisionDigestPolicy{Batch: interval}, cooldown)
 }
 
 // rescheduleSupervision makes a settings write take effect without waiting for an old timer. Existing nonzero batch

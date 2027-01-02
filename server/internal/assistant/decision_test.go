@@ -1115,7 +1115,7 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 	s.supervise.told = map[string]time.Time{"conv1": g.At}
 	s.supervise.mu.Unlock()
 	groups := map[string][]supervisequeue.Signal{"conv1": {g}}
-	if got := s.gateDigestBatches([]string{"conv1"}, groups, g.At, time.Hour, time.Hour); len(got) != 1 || got[0] != "conv1" {
+	if got := s.gateDigestBatchesForPolicy(t.Context(), []string{"conv1"}, groups, g.At, supervisequeue.NewDigestPolicy(false, time.Hour, 0, 0), time.Hour); len(got) != 1 || got[0] != "conv1" {
 		t.Fatalf("the recipient's digest still waits: %v", got)
 	}
 }

@@ -86,11 +86,10 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	b.routingMu.RLock()
 	defer b.routingMu.RUnlock()
 	digestPolicy := s.supervisionDigestPolicy(ctx)
-	batch := digestPolicy.Batch
 	cooldown := s.superviseTimings().routineCooldown()
-	gating := digestPolicy.Enabled || digestPolicy.Interval > 0 || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
-	if digestPolicy.Interval > 0 || digestPolicy.Enabled {
-		s.refreshPendingDigestPriority(digestPolicy.Interval > 0)
+	gating := digestPolicy.Holds() || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
+	if digestPolicy.Enabled() || digestPolicy.Paced() {
+		s.refreshPendingDigestPriority(digestPolicy)
 	}
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	activeReviews := s.activeAutoReviewDeadlines(time.Now().UTC(), reviewFallback)
@@ -120,7 +119,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	if !settled {
 		s.retryDigestLocked(s.superviseTimings().urgent)
 	}
-	b.syncBatchInterval(batch)
+	b.syncBatchInterval(digestPolicy.Batch())
 	if !b.pendingLoaded {
 		s.retryDigestLocked(s.superviseTimings().urgent)
 		b.mu.Unlock()
@@ -139,7 +138,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	list := supervisequeue.Gather(b.pending, &b.saving, now, func(g supervisequeue.Signal) time.Time { return g.RetrySave }, func(g supervisequeue.Signal) {
 		s.relays.Go(func() { s.saveStop(g) })
 	}, withReviewDeadline)
-	waitForSchedule, scheduled := digestPolicy.wait(now, b.last, list, s.superviseTimings())
+	waitForSchedule, scheduled := supervisionWait(digestPolicy, now, b.last, list, s.superviseTimings())
 	if !scheduled || waitForSchedule > time.Second {
 		s.scheduleDigestLocked(now)
 		b.mu.Unlock()
@@ -348,11 +347,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		}
 	}
 	if gating {
-		if digestPolicy.Enabled || digestPolicy.Interval > 0 {
-			order = s.gateDigestBatchesForPolicy(ctx, order, groups, now, digestPolicy, cooldown)
-		} else {
-			order = s.gateDigestBatches(order, groups, now, batch, cooldown)
-		}
+		order = s.gateDigestBatchesForPolicy(ctx, order, groups, now, digestPolicy, cooldown)
 		b.mu.Lock()
 		s.scheduleDigestLocked(now)
 		b.mu.Unlock()
@@ -372,7 +367,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	digestCtx := s.withDriftDigestBudget(ctx)
 	for _, to := range order {
 		sent := supervisequeue.Dispatch(groups[to], relay.SentAlone, func(batch []supervisequeue.Signal) bool {
-			return s.deliverDigest(digestCtx, here, to, batch, web, now, prev, digestPolicy)
+			return s.deliverDigest(digestCtx, here, to, batch, web, now, prev, digestPolicy.For(to))
 		})
 		if sent {
 			delivered = true
@@ -468,7 +463,7 @@ func (s *Service) dispatcherOf(id string, there func(string) bool) string {
 // Deliver or durably queue the batch, restoring the previous send time on failure.
 func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, list []supervisequeue.Signal, web string, now, prev time.Time,
 	policies ...supervisionDigestPolicy) bool {
-	digestPolicy := s.supervisionDigestPolicy(ctx)
+	digestPolicy := s.supervisionDigestPolicy(ctx).For(to)
 	if len(policies) > 0 {
 		digestPolicy = policies[0]
 	}
@@ -669,7 +664,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
-			if msg.FailedStartWake() || digestPolicy.Interval > 0 { // it may have waited for the interval, which this ends
+			if msg.FailedStartWake() || digestPolicy.Interval() > 0 { // it may have waited for the interval, which this ends
 				s.drainIfIdle(ctx, toMachine, to)
 			}
 			return true
