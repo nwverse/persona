@@ -656,6 +656,35 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertIn("does not enforce required check", res["reason"])
         self.assertEqual(gh.auto_merges, [])
 
+        # Also refuse native auto-merge when require_local_gate=True and branch ruleset lacks persona/local-gate.
+        gh_lg = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="blocked"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
+            ],
+            detailed_statuses=[
+                {
+                    "context": "persona/local-gate",
+                    "state": "success",
+                    "description": "EXIT_CODE=0",
+                    "creator": {"login": "maintainer"},
+                }
+            ],
+            collaborator_permissions={"maintainer": "admin"},
+            branch_required_checks={"CI required", "MA Review"},  # missing persona/local-gate
+        )
+        res_lg = ai_review_merge.run_exact_head_merge(
+            make_merge_config(require_local_gate=True),
+            gh_factory=lambda *a, **kw: gh_lg,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+            core_admission_checker=_pass_core_admission,
+        )
+        self.assertEqual(res_lg["action"], "deferred")
+        self.assertIn("persona/local-gate", res_lg["reason"])
+        self.assertEqual(gh_lg.auto_merges, [])
+
     def test_local_gate_attestation_blocks_missing_or_non_writer_and_allows_verified_writer(self):
         # Missing status -> blocked
         gh_missing = FakeMergeGitHubClient(
@@ -1128,12 +1157,15 @@ class PRMaintenanceTests(unittest.TestCase):
             merge_runner=fake_merge,
         )
         self.assertEqual(summary["sweep"]["dispatched"], [31, 32])
+        self.assertEqual(summary["sweep"]["dispatched_ci"], [31, 32])
         self.assertEqual(summary["sweep"]["skipped_over_budget"], [34])
         self.assertEqual(backfilled, [35])
         self.assertEqual(
             gh.dispatched,
             [
+                ("ci.yml", "feature/branch", {}),
                 ("ai-review.yml", "main", {"pr_number": "31"}),
+                ("ci.yml", "feature/branch", {}),
                 ("ai-review.yml", "main", {"pr_number": "32"}),
             ],
         )

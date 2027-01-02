@@ -32,6 +32,7 @@ DEFAULT_SKIP_LABEL = ai_review.DEFAULT_SKIP_LABEL
 DEFAULT_MAX_DISPATCHES = 5
 DEFAULT_RETRY_COOLDOWN_MINUTES = 60
 DEFAULT_REVIEW_WORKFLOW = "ai-review.yml"
+DEFAULT_CI_WORKFLOW = "ci.yml"
 CHECK_RUN_NAME = ai_review.CHECK_RUN_NAME
 RETRYABLE_REVIEW_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "neutral", "stale"})
 
@@ -51,6 +52,7 @@ class MaintenanceConfig:
     stale_label: str = DEFAULT_STALE_LABEL
     skip_label: str = DEFAULT_SKIP_LABEL
     review_workflow: str = DEFAULT_REVIEW_WORKFLOW
+    ci_workflow: str = DEFAULT_CI_WORKFLOW
     max_dispatches: int = DEFAULT_MAX_DISPATCHES
     retry_cooldown_minutes: int = DEFAULT_RETRY_COOLDOWN_MINUTES
     auto_merge_enabled: bool = False
@@ -285,6 +287,23 @@ def run_stale_cleanup(
     }
 
 
+def is_missing_required_ci_on_same_repo_head(
+    pr: dict[str, Any],
+    check_runs: list[dict[str, Any]],
+    required_checks: tuple[str, ...],
+) -> bool:
+    """Return True if a same-repo open PR head has no check run for any configured required CI check."""
+    if not required_checks or not ai_review_merge.is_same_repo_pr(pr):
+        return False
+    head_sha = str(((pr.get("head") or {}).get("sha")) or "")
+    present_names = {
+        str(cr.get("name") or "")
+        for cr in check_runs
+        if isinstance(cr, dict) and (not cr.get("head_sha") or str(cr.get("head_sha")) == head_sha)
+    }
+    return any(req not in present_names for req in required_checks)
+
+
 def run_missed_review_sweep(
     gh: GitHubMaintenanceClient,
     config: MaintenanceConfig,
@@ -294,8 +313,9 @@ def run_missed_review_sweep(
     closed_pr_numbers: set[int],
     merge_runner: Callable[..., dict[str, Any]] = ai_review_merge.run_exact_head_merge,
 ) -> dict[str, Any]:
-    """Dispatch `ai-review.yml` for PRs missing a current-head review and optionally backfill auto-merge."""
+    """Dispatch `ai-review.yml` / `ci.yml` for PRs missing current-head runs and backfill auto-merge."""
     dispatched: list[int] = []
+    dispatched_ci: list[int] = []
     backfilled_merge: list[dict[str, Any]] = []
     skipped_over_budget: list[int] = []
     errors: list[str] = []
@@ -319,6 +339,22 @@ def run_missed_review_sweep(
                 skip_label=config.skip_label,
                 retry_cooldown_minutes=config.retry_cooldown_minutes,
             )
+            # Recover same-repo PR heads stranded without CI after an async GITHUB_TOKEN update-branch.
+            head_ref = str(((pr.get("head") or {}).get("ref")) or "")
+            if (
+                config.ci_workflow
+                and head_ref
+                and len(dispatched_ci) < config.max_dispatches
+                and is_missing_required_ci_on_same_repo_head(pr, check_runs, config.required_checks)
+            ):
+                log(
+                    f"Dispatching {config.ci_workflow} on '{head_ref}' for PR #{pr_number}: "
+                    f"missing required CI check(s) on {head_sha[:12]} (dry_run={config.dry_run})"
+                )
+                if not config.dry_run:
+                    gh.dispatch_workflow(config.ci_workflow, ref=head_ref, inputs={})
+                dispatched_ci.append(pr_number)
+
             if action == "dispatch_review":
                 if len(dispatched) >= config.max_dispatches:
                     skipped_over_budget.append(pr_number)
@@ -356,6 +392,7 @@ def run_missed_review_sweep(
 
     return {
         "dispatched": dispatched,
+        "dispatched_ci": dispatched_ci,
         "skipped_over_budget": skipped_over_budget,
         "backfilled_merge": backfilled_merge,
         "errors": errors,

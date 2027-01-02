@@ -790,15 +790,24 @@ def run_trusted_public_gates(
         elif repo_kind == "persona":
             failures.append("changed_ratchets script missing in trusted persona checkout")
 
-        wire_script = root / "scripts" / "ci" / "merge_wire_types.py"
-        if wire_script.is_file():
-            # Always invoke merge_wire_types.py when present: it returns 0 immediately when no Go/wire
-            # file changed, and fails closed (exit 1) when Go files changed on a runner lacking Go.
+        # Trusted exact-merge gates matching scripts/hooks/merge-pr.sh (zero PR code execution:
+        # every script runs from the trusted default-branch checkout against fetched immutable objects;
+        # each script exits 0 immediately when no relevant files changed, and fails closed otherwise).
+        merge_gate_scripts = (
+            ("merge_docs_checks", root / "scripts" / "ci" / "merge_docs_checks.py"),
+            ("merge_gofmt", root / "scripts" / "ci" / "merge_gofmt.py"),
+            ("voice_package_record", root / "scripts" / "ci" / "voice_package_record.py"),
+            ("merge_wire_types", root / "scripts" / "ci" / "merge_wire_types.py"),
+            ("merge_assistant_root", root / "scripts" / "ci" / "merge_assistant_root.py"),
+        )
+        for gate_name, gate_script in merge_gate_scripts:
+            if not gate_script.is_file():
+                continue
             proc = run_cmd(
                 [
                     sys.executable,
                     "-B",
-                    str(wire_script),
+                    str(gate_script),
                     "--root",
                     str(root),
                     "--base",
@@ -814,7 +823,7 @@ def run_trusted_public_gates(
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout).strip()[-1000:]
-                failures.append(f"merge_wire_types failed (exit {proc.returncode}): {detail}")
+                failures.append(f"{gate_name} failed (exit {proc.returncode}): {detail}")
 
     return (len(failures) == 0), failures
 
@@ -1362,13 +1371,16 @@ def run_exact_head_merge(
         return {"action": "blocked", "reason": reason, "required_checks": req_details}
 
     def _can_safely_enable_native_auto_merge() -> tuple[bool, str]:
-        """Confirm branch ruleset enforces every configured required check before delegating to native Auto-Merge."""
-        if not config.required_checks:
+        """Confirm branch ruleset enforces every required check (and local-gate when mandatory) before delegating."""
+        required_contexts = list(config.required_checks)
+        if config.require_local_gate and LOCAL_GATE_CONTEXT not in required_contexts:
+            required_contexts.append(LOCAL_GATE_CONTEXT)
+        if not required_contexts:
             return True, "no extra required checks configured"
         enforced = gh.get_branch_required_check_contexts(base_branch)
         if enforced is None:
             return False, f"unable to confirm branch ruleset required checks for '{base_branch}'"
-        missing = [name for name in config.required_checks if name not in enforced]
+        missing = [name for name in required_contexts if name not in enforced]
         if missing:
             return (
                 False,
