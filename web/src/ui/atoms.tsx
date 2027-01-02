@@ -95,7 +95,8 @@ export function useNow(every = 1000, on = true) {
   useEffect(() => {
     if (!on) return;
     let t: ReturnType<typeof setInterval> | undefined;
-    const hidden = () => document.visibilityState === "hidden";
+    const doc = typeof document === "undefined" ? undefined : document;
+    const hidden = () => doc?.visibilityState === "hidden";
     const run = () => {
       clearInterval(t);
       t = undefined;
@@ -107,10 +108,10 @@ export function useNow(every = 1000, on = true) {
       run();
     };
     run();
-    document.addEventListener("visibilitychange", change);
+    doc?.addEventListener("visibilitychange", change);
     return () => {
       clearInterval(t);
-      document.removeEventListener("visibilitychange", change);
+      doc?.removeEventListener("visibilitychange", change);
     };
   }, [every, on]);
   return now;
