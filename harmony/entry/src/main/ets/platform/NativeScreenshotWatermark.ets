@@ -2,7 +2,7 @@ import { LengthMetricsUnit, UIContext, window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { uniformTypeDescriptor } from '@kit.ArkData';
-import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { systemShare } from '@kit.ShareKit';
@@ -22,6 +22,8 @@ export const SCREENSHOT_WATERMARK_CACHE_SUBDIR: string = 'screenshot-watermark';
 const MAX_CACHE_FILES: number = 6;
 const MAX_CAPTURE_EDGE_PX: number = 4096;
 
+export type ScreenshotSaveOutcome = 'saved' | 'cancelled' | 'failed';
+
 export interface WatermarkedScreenshotResult {
   readonly filePath: string;
   readonly widthPx: number;
@@ -40,6 +42,8 @@ export interface ScreenshotCaptureParams {
   readonly isWide: boolean;
   readonly statusBarHidden: boolean;
   readonly dark: boolean;
+  /** Invoked immediately after the raw window snapshot succeeds so callers can reveal a preparing HUD only after capture. */
+  readonly onSnapshotCaptured?: () => void;
 }
 
 function logCleanupFailure(tag: string, err: Object | undefined): void {
@@ -217,6 +221,9 @@ export async function captureWatermarkedScreenshot(
   try {
     captured = await captureRootPixelMap(params.hostWindow, params.uiContext);
     if (!captured) return undefined;
+    if (params.onSnapshotCaptured) {
+      params.onSnapshotCaptured();
+    }
     const info = await captured.getImageInfo();
     const widthPx = info.size.width;
     const heightPx = info.size.height;
@@ -319,18 +326,21 @@ export async function shareWatermarkedScreenshot(
 }
 
 /**
- * Saves the watermarked screenshot PNG into the system photo gallery when authorized, or falls back
- * to a persistent app files copy so saving never crashes on restricted environments.
+ * Exports the watermarked screenshot PNG to a user-visible destination:
+ * 1. Tries authorized Photo Library write (`photoAccessHelper.createAsset`).
+ * 2. When Photo Library write is not authorized, opens HarmonyOS system `DocumentViewPicker.save`
+ *    so the user explicitly chooses a visible Files destination (returning `'cancelled'` if dismissed).
+ * Never silently reports `'saved'` for an inaccessible app-private copy.
  */
 export async function saveWatermarkedScreenshot(
   context: common.UIAbilityContext | undefined,
   filePath: string
-): Promise<boolean> {
-  if (!context || !filePath) return false;
+): Promise<ScreenshotSaveOutcome> {
+  if (!context || !filePath) return 'failed';
   let helper: photoAccessHelper.PhotoAccessHelper | undefined = undefined;
   try {
     const srcStat = await fileIo.stat(filePath);
-    if (srcStat.size <= 0) return false;
+    if (srcStat.size <= 0) return 'failed';
     const buffer = new ArrayBuffer(srcStat.size);
     const src = await fileIo.open(filePath, fileIo.OpenMode.READ_ONLY);
     try {
@@ -347,8 +357,8 @@ export async function saveWatermarkedScreenshot(
       if (assetUri) {
         const dst = await fileIo.open(assetUri, fileIo.OpenMode.READ_WRITE);
         try {
-          await fileIo.write(dst.fd, buffer);
-          return true;
+          const written = await fileIo.write(dst.fd, buffer);
+          if (written === buffer.byteLength) return 'saved';
         } finally {
           try { await fileIo.close(dst); } catch (err) {
             logCleanupFailure('cleanup:screenshot_watermark_gallery_close', err as Object);
@@ -356,34 +366,29 @@ export async function saveWatermarkedScreenshot(
         }
       }
     } catch (err) {
-      // Gallery write requires explicit media authorization or SaveButton grant; fall back to app files dir.
+      // Gallery write requires explicit media authorization; fall back to user-visible DocumentViewPicker.save.
       logCleanupFailure('screenshot_watermark:gallery_fallback', err as Object);
     }
 
-    if (!context.filesDir) return false;
-    const outDir = context.filesDir + '/' + SCREENSHOT_WATERMARK_CACHE_SUBDIR;
-    let exists = false;
-    try { exists = await fileIo.access(outDir); } catch (err) {
-      exists = false;
-      logCleanupFailure('screenshot_watermark:files_access', err as Object);
+    const saveOptions = new picker.DocumentSaveOptions();
+    saveOptions.newFileNames = ['Persona-screenshot.png'];
+    const uris = await new picker.DocumentViewPicker(context).save(saveOptions);
+    if (!uris || uris.length === 0 || !uris[0]) {
+      return 'cancelled';
     }
-    if (!exists) await fileIo.mkdir(outDir, true);
-    const outPath = outDir + '/persona-screenshot-' + util.generateRandomUUID() + '.png';
-    const outFile = await fileIo.open(
-      outPath,
-      fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC | fileIo.OpenMode.NOFOLLOW
-    );
+    const dst = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
     try {
-      const written = await fileIo.write(outFile.fd, buffer);
-      return written === buffer.byteLength;
+      await fileIo.truncate(dst.fd, 0);
+      const written = await fileIo.write(dst.fd, buffer);
+      return written === buffer.byteLength ? 'saved' : 'failed';
     } finally {
-      try { await fileIo.close(outFile); } catch (err) {
-        logCleanupFailure('cleanup:screenshot_watermark_files_close', err as Object);
+      try { await fileIo.close(dst); } catch (err) {
+        logCleanupFailure('cleanup:screenshot_watermark_picker_close', err as Object);
       }
     }
   } catch (err) {
     logCleanupFailure('screenshot_watermark:save', err as Object);
-    return false;
+    return 'failed';
   } finally {
     if (helper) {
       try { await helper.release(); } catch (err) {

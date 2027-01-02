@@ -257,6 +257,13 @@ test('HarmonyOS ArkTS wiring connects DeviceLook, PhoneAppearanceSettings, Setti
   assert.match(hostSrc, /\.id\('screenshot\.watermark\.share'\)/);
   assert.match(hostSrc, /\.id\('screenshot\.watermark\.save'\)/);
   assert.match(hostSrc, /\.id\('screenshot\.watermark\.dismiss'\)/);
+  assert.match(hostSrc, /waitForCleanFrame\(/);
+  assert.match(hostSrc, /onSnapshotCaptured:/);
+  assert.match(hostSrc, /outcome === 'saved'/);
+
+  const platformSrc = readEts('platform/NativeScreenshotWatermark.ets');
+  assert.match(platformSrc, /DocumentViewPicker/);
+  assert.doesNotMatch(platformSrc, /context\.filesDir/);
 
   const toastSrc = readEts('components/FloatingToastOverlay.ets');
   assert.match(toastSrc, /ScreenshotWatermarkHost\(\{/);

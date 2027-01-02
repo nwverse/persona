@@ -1,3 +1,4 @@
+import { FrameCallback, UIContext } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { Colors } from '../../design/Colors';
@@ -13,6 +14,7 @@ import {
   captureWatermarkedScreenshot,
   saveWatermarkedScreenshot,
   shareWatermarkedScreenshot,
+  type ScreenshotSaveOutcome,
   type WatermarkedScreenshotResult
 } from '../../platform/NativeScreenshotWatermark';
 import {
@@ -21,6 +23,17 @@ import {
   SCREENSHOT_WATERMARK_REPOSITORY,
   shouldAcceptScreenshotEvent
 } from '../../core/ScreenshotWatermark';
+
+class ScreenshotCleanFrameCallback extends FrameCallback {
+  private readonly action: () => void;
+  constructor(action: () => void) {
+    super();
+    this.action = action;
+  }
+  onFrame(_time: number): void {
+    this.action();
+  }
+}
 
 /**
  * Leaf settings switch row for `ui.screenshotBanner` (Phone Appearance & classic SettingsPage).
@@ -210,19 +223,43 @@ export struct ScreenshotWatermarkHost {
     this.actionBusy = false;
   }
 
+  private waitForCleanFrame(uiContext: UIContext): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      try {
+        // Wait two vsync frames after hiding the HUD so ArkUI commits and rasterizes the clean page
+        // before `window.snapshot()` runs (prevents recapturing our own Share/Save banner).
+        uiContext.postFrameCallback(new ScreenshotCleanFrameCallback((): void => {
+          try {
+            uiContext.postFrameCallback(new ScreenshotCleanFrameCallback((): void => resolve()));
+          } catch (err) {
+            console.warn('screenshot_watermark:frame2', err instanceof Error ? err.name : 'error');
+            resolve();
+          }
+        }));
+      } catch (err) {
+        console.warn('screenshot_watermark:frame1', err instanceof Error ? err.name : 'error');
+        resolve();
+      }
+    });
+  }
+
   private handleSystemScreenshot(): void {
     if (!this.shouldObserve()) return;
     const now = Date.now();
     if (!shouldAcceptScreenshotEvent(now, this.lastCaptureAtMs, SCREENSHOT_CAPTURE_DEBOUNCE_MS)) return;
     this.lastCaptureAtMs = now;
+    const wasVisible = this.phase !== 'hidden';
     const seq = ++this.captureSeq;
     this.clearAutoDismiss();
-    this.phase = 'preparing';
+    // Keep the HUD hidden until after the raw window snapshot succeeds so repeated screenshots
+    // never bake Persona's own Share/Save banner into the captured page.
+    this.phase = 'hidden';
     this.readyFilePath = '';
-    void this.runCapture(seq);
+    this.actionBusy = false;
+    void this.runCapture(seq, wasVisible);
   }
 
-  private async runCapture(seq: number): Promise<void> {
+  private async runCapture(seq: number, hadVisibleHud: boolean): Promise<void> {
     let result: WatermarkedScreenshotResult | undefined = undefined;
     try {
       const uiContext = this.getUIContext();
@@ -230,6 +267,10 @@ export struct ScreenshotWatermarkHost {
       if (!context) {
         if (this.mounted && this.captureSeq === seq) this.dismiss();
         return;
+      }
+      if (hadVisibleHud) {
+        await this.waitForCleanFrame(uiContext);
+        if (!this.mounted || this.captureSeq !== seq || !this.shouldObserve()) return;
       }
       result = await captureWatermarkedScreenshot({
         context,
@@ -241,7 +282,12 @@ export struct ScreenshotWatermarkHost {
         cutoutRectsVp: this.environment.cutoutRectsVp,
         isWide: this.isWide,
         statusBarHidden: this.environment.statusBarHidden,
-        dark: this.environment.dark
+        dark: this.environment.dark,
+        onSnapshotCaptured: (): void => {
+          if (this.mounted && this.captureSeq === seq && this.shouldObserve()) {
+            this.phase = 'preparing';
+          }
+        }
       });
     } catch (_) {
       result = undefined;
@@ -293,12 +339,12 @@ export struct ScreenshotWatermarkHost {
     this.clearAutoDismiss();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      const ok = await saveWatermarkedScreenshot(context, path);
+      const outcome: ScreenshotSaveOutcome = await saveWatermarkedScreenshot(context, path);
       if (!this.mounted || this.captureSeq !== seq) return;
-      if (ok) {
+      if (outcome === 'saved') {
         Haptics.success();
         toastCenter.success(tr('screenshot_watermark_saved'));
-      } else {
+      } else if (outcome === 'failed') {
         toastCenter.error(tr('screenshot_watermark_save_failed'));
       }
     } catch (_) {
