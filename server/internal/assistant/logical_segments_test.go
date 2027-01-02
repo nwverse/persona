@@ -1345,7 +1345,7 @@ func TestLogicalInputIdentityDoesNotIncludeAutomaticRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := marshalLogicalInput(t.Context(), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role"})
+	second, err := marshalLogicalInput(models.WithRelayedSend(t.Context()), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role"})
 	if err != nil {
 		t.Fatal(err)
 	}

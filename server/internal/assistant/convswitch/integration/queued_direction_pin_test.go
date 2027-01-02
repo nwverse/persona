@@ -1,8 +1,11 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,58 +45,8 @@ func TestQueuedMessageRunsOnTheDirectionPin(t *testing.T) {
 		"the message names another launcher too": {launcher: "claude-work", engine: "claude", pin: assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude"}, asked: "claude-work", want: "claude-work"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, st := t.Context(), newSwitchHealthMemStore()
-			pins := map[string]assistantwire.ModelDirectionPin{}
-			if tc.pin.Provider != "" {
-				pins["chat"] = tc.pin
-			}
-			opted := []proto.DiscoveredOptInEntry{{Machine: "server", Source: "zshrc", Launcher: "claude-work", Enabled: true}, {Machine: "server", Source: "zshrc", Launcher: "codex-work", Enabled: true}}
-			for key, v := range map[string]any{
-				settings.ProfileKey:                map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat"}},
-				"launchers.removed":                []map[string]any{{"name": "gw", "at": time.Now()}},
-				models.DiscoveredOptInKey:          map[string]any{"version": 1, "initialized": true, "enabled": opted},
-				models.LaunchersManagedKey:         []models.StoredLauncher{},
-				models.ModelRecordKey("assistant"): models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.claude"}},
-				models.DirectionPinsKey:            pins,
-			} {
-				must(t, st.PutSetting(ctx, key, v))
-			}
-			conv := switchedAliasRoot("server")
-			conv.Segments[1].Launcher, conv.Segments[1].Engine, conv.Segments[1].Model, conv.Segments[1].PermissionMode = tc.launcher, tc.engine, tc.model, "acceptEdits"
-			if tc.first {
-				conv.Switch = &db.ConversationSwitch{OperationID: "change", ExpectedEpoch: 1, SourceSegment: "first", TargetSegment: "second", Phase: "active", Request: json.RawMessage(`{}`)}
-				st.handoffs["change"] = json.RawMessage(`{}`)
-			}
-			st.putConv(conv)
-
-			hub := newHandoffTestHub()
-			hub.launchers = hub.launchers[:0]
-			for launcher, agent := range map[string]string{"claude": "claude", "claude-work": "claude", "codex": "codex", "codex-work": "codex"} {
-				if tc.unlisted && launcher == "claude-work" {
-					continue
-				}
-				source := "builtin"
-				if launcher != agent {
-					source = "zshrc"
-				}
-				hub.launchers = append(hub.launchers, proto.Launcher{Name: launcher, Source: source, Agent: agent, Assistant: true, SupervisionPolicy: true})
-				hub.engines[launcher] = agent
-			}
-			var mu sync.Mutex
-			got := map[string]map[string]any{} // what the computer was sent, by message
-			r := &relayRig{store: st, hub: &relaySendHub{handoffTestHub: hub, drops: func(c assistant.DeviceCall) error {
-				if c.Method == assistant.DeviceAssistantSend {
-					var p map[string]any
-					_ = json.Unmarshal(c.Params, &p)
-					mu.Lock()
-					defer mu.Unlock()
-					id, _ := p["client_msg_id"].(string)
-					got[id] = p
-				}
-				return nil
-			}}, devs: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{}}}
-			r.status(proto.StatusIdle)
-			r.start()
+			ctx := t.Context()
+			r := newQueuedPinRig(t, tc.launcher, tc.engine, tc.model, tc.pin, tc.unlisted, tc.first)
 
 			message := map[string]any{"text": "typed", "client_msg_id": "typed"}
 			if tc.asked != "" {
@@ -109,7 +62,7 @@ func TestQueuedMessageRunsOnTheDirectionPin(t *testing.T) {
 				t.Fatalf("sent directly it goes to %v, want %s", typed["launcher"], direct)
 			}
 			if !tc.first {
-				must(t, st.EnqueueConversationInput(ctx, "server", "chat", "earlier", 2, json.RawMessage(`{"method":"assistant.send","params":{"text":"earlier","client_msg_id":"earlier"}}`)))
+				r.waits(t, "earlier")
 			}
 			typed["session_id"] = "chat"
 			var reply struct{ Queued bool }
@@ -117,14 +70,9 @@ func TestQueuedMessageRunsOnTheDirectionPin(t *testing.T) {
 			if !reply.Queued {
 				t.Fatal("the message did not wait in the queue")
 			}
-			startServiceLoops(t, r)
-			sent := func() map[string]any {
-				mu.Lock()
-				defer mu.Unlock()
-				return got["typed"]
-			}
-			r.settle(t, "the message leaves the queue", func() bool { return sent() != nil })
-			p := sent()
+			startServiceLoops(t, r.relayRig)
+			r.settle(t, "the message leaves the queue", func() bool { return r.sentAs("typed") != nil })
+			p := r.sentAs("typed")
 			if model, _ := p["model"].(string); p["launcher"] != tc.want || model != tc.wantModel {
 				t.Fatalf("it runs on %v with model %q, want %s with %q", p["launcher"], model, tc.want, tc.wantModel)
 			}
@@ -139,4 +87,214 @@ func TestQueuedMessageRunsOnTheDirectionPin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A message relayed to the lead goes to the same launcher whether it waited in the switch queue or not: the segment's, and
+// the pin only once the segment's was deleted (models.Relay).
+func TestQueuedRelayRunsWhereADirectOneDoes(t *testing.T) {
+	pin := assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned", Effort: "high"}
+	codexPin := assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.codex-work", Model: "gpt-pinned"}
+	for name, tc := range map[string]struct {
+		launcher, engine string // the active segment's
+		pin              assistantwire.ModelDirectionPin
+		first            bool // it is the segment's first input, which always waits
+		deleted          bool // the segment's launcher is deleted while the message waits
+		want, wantModel  string
+	}{
+		"the segment's launcher runs":                {launcher: "claude", engine: "claude", pin: pin, want: "claude"},
+		"a Codex segment":                            {launcher: "codex", engine: "codex", pin: codexPin, want: "codex"},
+		"the first input of a switch":                {launcher: "claude", engine: "claude", pin: pin, first: true, want: "claude"},
+		"the segment's launcher was deleted":         {launcher: "gw", engine: "claude", pin: pin, want: "claude-work", wantModel: "claude-pinned"},
+		"the segment's launcher is deleted meantime": {launcher: "gw", engine: "claude", pin: pin, deleted: true, want: "claude-work", wantModel: "claude-pinned"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newQueuedPinRig(t, tc.launcher, tc.engine, "", tc.pin, false, tc.first)
+			if tc.deleted { // not yet
+				must(t, r.mem.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: tc.launcher, Agent: tc.engine}}}))
+			}
+			runsOn := func(how string, p map[string]any) {
+				t.Helper()
+				if model, _ := p["model"].(string); p["launcher"] != tc.want || model != tc.wantModel {
+					t.Fatalf("%s it runs on %v with model %q, want %s with %q", how, p["launcher"], model, tc.want, tc.wantModel)
+				}
+			}
+			if !tc.first {
+				r.waits(t, "earlier")
+			}
+			if res := r.relay(t, "these words waited"); res.IsError || r.sentWith("these words waited") != nil {
+				t.Fatalf("relayed: %+v, sent %v, want it to wait in the queue", res, r.sentWith("these words waited"))
+			}
+			if tc.deleted {
+				must(t, r.mem.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{}))
+				must(t, r.mem.PutSetting(t.Context(), "launchers.removed", []map[string]any{{"name": tc.launcher, "at": time.Now()}}))
+			}
+			r.start() // again: what the queue has not kept is gone
+			startServiceLoops(t, r.relayRig)
+			r.settle(t, "the relayed message leaves the queue", func() bool { return r.sentWith("these words waited") != nil })
+			p := r.sentWith("these words waited")
+			if _, leaked := p["relayed"]; leaked {
+				t.Fatalf("the computer was sent the manager's own mark: %v", p)
+			}
+			runsOn("after the queue", p)
+
+			r = newQueuedPinRig(t, tc.launcher, tc.engine, "", tc.pin, false, false)
+			if res := r.relay(t, "these words went in"); res.IsError || r.sentWith("these words went in") == nil {
+				t.Fatalf("relayed: %+v, want it sent directly", res)
+			}
+			runsOn("sent directly", r.sentWith("these words went in"))
+		})
+	}
+}
+
+// The wake for a reaction takes its launcher as a relayed message does, also from the queue.
+func TestQueuedReactionWakeStaysOnTheSegment(t *testing.T) {
+	r := newQueuedPinRig(t, "claude", "claude", "", assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned"}, false, true)
+	r.store = &reactedStore{switchHealthMemStore: r.mem}
+	r.start()
+	startServiceLoops(t, r.relayRig)
+	r.settle(t, "the wake leaves the queue", func() bool { return r.sentWith("Owner reacted") != nil })
+	if p := r.sentWith("Owner reacted"); p["launcher"] != "claude" || p["model"] != "" {
+		t.Fatalf("it runs on %v with model %v, want the segment's claude", p["launcher"], p["model"])
+	}
+}
+
+// reactedStore has one reaction of the owner's in chat, to wake it for.
+type reactedStore struct {
+	*switchHealthMemStore
+	claimed atomic.Bool
+}
+
+func (s *reactedStore) ClaimReaction(context.Context, string, string, string, bool) (db.ReactionLease, error) {
+	if s.claimed.Swap(true) {
+		return db.ReactionLease{}, nil
+	}
+	return db.ReactionLease{Machine: "server", Session: "chat", History: "h", Item: "m", Key: "ok", Token: "t", Revision: 1}, nil
+}
+
+func (*reactedStore) Reactions(context.Context, string, string, string, []string) (db.ReactionPage, error) {
+	return db.ReactionPage{}, nil
+}
+
+func (*reactedStore) WriteReaction(context.Context, string, string, db.ReactionWrite) (db.ReactionResult, error) {
+	return db.ReactionResult{}, nil
+}
+
+func (*reactedStore) StartReaction(context.Context, db.ReactionLease, string, string, string) error {
+	return nil
+}
+func (*reactedStore) PromoteReaction(context.Context, string, string) error { return nil }
+func (*reactedStore) ConfirmReaction(context.Context, string, string, string, string) error {
+	return nil
+}
+
+func (*reactedStore) ReactionCarry(context.Context, string, string, string) (string, error) {
+	return "", nil
+}
+func (*reactedStore) ExpireReactionReceipts(context.Context) error { return nil }
+func (*reactedStore) ReactionNotSent(context.Context, string, string, string, string) error {
+	return nil
+}
+
+func (*reactedStore) ReactionInvalidations(context.Context) ([]db.ReactionInvalidation, error) {
+	return nil, nil
+}
+
+func (*reactedStore) UnconfirmedReactions(context.Context) ([]db.ReactionTurn, error) {
+	return nil, nil
+}
+
+// queuedPinRig is relayRig with chat alone, in memory: a switched lead with the given active segment and direction pin.
+type queuedPinRig struct {
+	*relayRig
+	mem   *switchHealthMemStore
+	gotMu sync.Mutex
+	got   map[string]map[string]any // what the computer was sent, by message
+}
+
+func newQueuedPinRig(t *testing.T, launcher, engine, model string, pin assistantwire.ModelDirectionPin, unlisted, first bool) *queuedPinRig {
+	t.Helper()
+	ctx, st := t.Context(), newSwitchHealthMemStore()
+	pins := map[string]assistantwire.ModelDirectionPin{}
+	if pin.Provider != "" {
+		pins["chat"] = pin
+	}
+	opted := []proto.DiscoveredOptInEntry{{Machine: "server", Source: "zshrc", Launcher: "claude-work", Enabled: true}, {Machine: "server", Source: "zshrc", Launcher: "codex-work", Enabled: true}}
+	for key, v := range map[string]any{
+		settings.ProfileKey:                map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat"}},
+		"launchers.removed":                []map[string]any{{"name": "gw", "at": time.Now()}},
+		models.DiscoveredOptInKey:          map[string]any{"version": 1, "initialized": true, "enabled": opted},
+		models.LaunchersManagedKey:         []models.StoredLauncher{},
+		models.ModelRecordKey("assistant"): models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.claude"}},
+		models.DirectionPinsKey:            pins,
+	} {
+		must(t, st.PutSetting(ctx, key, v))
+	}
+	conv := switchedAliasRoot("server")
+	conv.Segments[1].Launcher, conv.Segments[1].Engine, conv.Segments[1].Model, conv.Segments[1].PermissionMode = launcher, engine, model, "acceptEdits"
+	if first {
+		conv.Switch = &db.ConversationSwitch{OperationID: "change", ExpectedEpoch: 1, SourceSegment: "first", TargetSegment: "second", Phase: "active", Request: json.RawMessage(`{}`)}
+		st.handoffs["change"] = json.RawMessage(`{}`)
+	}
+	st.putConv(conv)
+
+	hub := newHandoffTestHub()
+	hub.launchers = hub.launchers[:0]
+	for name, agent := range map[string]string{"claude": "claude", "claude-work": "claude", "codex": "codex", "codex-work": "codex"} {
+		if unlisted && name == "claude-work" {
+			continue
+		}
+		source := "builtin"
+		if name != agent {
+			source = "zshrc"
+		}
+		hub.launchers = append(hub.launchers, proto.Launcher{Name: name, Source: source, Agent: agent, Assistant: true, SupervisionPolicy: true})
+		hub.engines[name] = agent
+	}
+	r := &queuedPinRig{mem: st, got: map[string]map[string]any{}}
+	r.relayRig = &relayRig{store: st, hub: &relaySendHub{handoffTestHub: hub, drops: func(c assistant.DeviceCall) error {
+		if c.Method == assistant.DeviceAssistantSend {
+			var p map[string]any
+			_ = json.Unmarshal(c.Params, &p)
+			r.gotMu.Lock()
+			defer r.gotMu.Unlock()
+			id, _ := p["client_msg_id"].(string)
+			r.got[id] = p
+		}
+		return nil
+	}}, devs: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{}}}
+	rows := r.status(proto.StatusIdle) // the devices' own rows
+	for i := range rows {
+		if row := &rows[i]; row.SessionID == "chat" || row.SessionID == "active" {
+			row.Agent, row.Launcher = proto.AssistantEngineKind(engine), launcher
+			hub.sessions[[2]string{"server", row.SessionID}] = *row
+		}
+	}
+	r.start()
+	return r
+}
+
+// waits puts message id in chat's queue.
+func (r *queuedPinRig) waits(t *testing.T, id string) {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]any{"method": assistant.DeviceAssistantSend, "params": map[string]any{"text": id, "client_msg_id": id}})
+	must(t, r.mem.EnqueueConversationInput(t.Context(), "server", "chat", id, 2, payload))
+}
+
+// sentAs is what the computer was sent as message id, nil before that.
+func (r *queuedPinRig) sentAs(id string) map[string]any {
+	r.gotMu.Lock()
+	defer r.gotMu.Unlock()
+	return r.got[id]
+}
+
+// sentWith is what the computer was sent with words, nil before that.
+func (r *queuedPinRig) sentWith(words string) map[string]any {
+	r.gotMu.Lock()
+	defer r.gotMu.Unlock()
+	for _, p := range r.got {
+		if text, _ := p["text"].(string); strings.Contains(text, words) {
+			return p
+		}
+	}
+	return nil
 }

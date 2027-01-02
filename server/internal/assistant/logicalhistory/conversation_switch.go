@@ -1378,7 +1378,10 @@ func (sw *Component) DrainLogicalInput(ctx context.Context, st LogicalSwitchStor
 		// A Codex thread before its first turn lives only in the process the switch prepared: on another launcher the
 		// computer would refuse the message (missing_generation). That one input goes to the segment's launcher.
 		var pin models.ModelPick
-		if unwritten := hasHandoff && proto.AssistantEngineKind(a.Engine) == "codex"; !unwritten && queued.Params[models.NamedModelParam] == nil {
+		unwritten := hasHandoff && proto.AssistantEngineKind(a.Engine) == "codex"
+		// A relayed message stays on the segment like one relayed directly, unless the segment's launcher was deleted.
+		stays := queued.Relayed && !sw.models.Models().RelayedAsTyped(ctx, a.Launcher)
+		if !unwritten && !stays && queued.Params[models.NamedModelParam] == nil {
 			pin, _ = convswitch.LogicalLeadPin(ctx, sw.models.Models(), c.MachineID, c.SessionID, a, sw.models.SegmentEngine)
 		}
 		if sw.models.Models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, pin, a.Engine, a.PermissionMode, follows, queued.Params, sw.models.SegmentEngine(ctx, a.MachineID)) {
@@ -1807,6 +1810,7 @@ type queuedSwitchInput struct {
 	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
 	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
 	Wake      json.RawMessage           `json:"card_wake,omitempty"`
+	Relayed   bool                      `json:"relayed,omitempty"` // models.WithRelayedSend
 }
 
 type LogicalPickStore interface {
