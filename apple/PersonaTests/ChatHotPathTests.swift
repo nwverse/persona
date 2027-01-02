@@ -198,6 +198,35 @@ struct ChatHotPathTests {
               cardReplyPlaces: [:])
     }
 
+    /// The lines from before a hold are good again when it ends with nothing changed, but not lines projected during it: a
+    /// group opened and closed brings the frozen key back with lines that were made without the live model state.
+    @Test func linesProjectedDuringAHoldAreNotTakenForTheOnesBeforeIt() {
+        let model = makeModel("hold")
+        let store = model.chat(SessionKey(machineID: "box", sessionID: "hold-\(UUID().uuidString)"))
+        let drawn = linesKey(store), held = linesKey(store, live: "held")
+        func scratch() -> ChatScratch {
+            let scratch = ChatScratch()
+            scratch.lines = []
+            scratch.linesKey = drawn
+            scratch.holdDrawnLines(under: held)
+            return scratch
+        }
+        let kept = scratch()
+        #expect(kept.linesKey == held)
+        kept.releaseDrawnLines(drawn)
+        #expect(kept.linesKey == drawn)
+
+        let changed = scratch()
+        changed.releaseDrawnLines(linesKey(store, live: "turn"))
+        #expect(changed.linesKey == held, "something changed: the next look projects")
+
+        let projected = scratch()
+        projected.lines = []
+        projected.linesKey = held
+        projected.releaseDrawnLines(drawn)
+        #expect(projected.linesKey == held, "lines made during the hold are not the live chat's")
+    }
+
     @Test func switchCacheGivesBackTheLinesForTheSameStoreAndKey() {
         let model = makeModel("switch-cache")
         let a = SessionKey(machineID: "box", sessionID: "a-\(UUID().uuidString)")

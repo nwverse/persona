@@ -42,7 +42,7 @@ var errTodosUnread = errors.New("todos service unavailable")
 // ServeInteractionHistory is GET /api/v1/interactions/history (above), which the root's fleet_routes.go registers.
 func (s *Component) ServeInteractionHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	st, mid := s.host.InteractionStore(q.Get("machine_id"))
+	st, mid := s.interactionStore(q.Get("machine_id"))
 	if st == nil {
 		apierr.WriteJSON(w, map[string]any{"interactions": []any{}})
 		return
@@ -197,7 +197,7 @@ func (s *Component) withoutTodos(ctx context.Context, recs []db.InteractionRecor
 		return judged && !hide
 	}
 	stays := func(id wireids.TodoID) bool {
-		kept, _ := s.host.Todo(id.String())
+		kept, _ := s.todo(id.String())
 		return kept || shown(id)
 	}
 	for i := range recs {

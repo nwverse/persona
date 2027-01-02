@@ -11,10 +11,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -34,7 +34,7 @@ func (h host) OutlineStore() Store {
 	if h.store == nil {
 		return nil
 	}
-	st, _ := h.store().(Store)
+	st, _ := outlinestore.Resolve[Store](h.store())
 	return st
 }
 func (h host) OutlineNow() time.Time                      { return h.now() }
@@ -358,9 +358,9 @@ func reply(w http.ResponseWriter, v any, err error) {
 	switch {
 	case err == nil:
 		apierr.WriteJSON(w, v)
-	case errors.Is(err, ErrInvalid), errors.Is(err, db.ErrInvalidOutlineNode):
+	case errors.Is(err, ErrInvalid), errors.Is(err, outlinestore.ErrInvalidOutlineNode):
 		apierr.WriteCode(w, http.StatusBadRequest, "overview_outline_invalid", err)
-	case errors.Is(err, db.ErrOutlineNodeNotFound):
+	case errors.Is(err, outlinestore.ErrOutlineNodeNotFound):
 		apierr.WriteCode(w, http.StatusNotFound, "overview_outline_not_found", err)
 	case errors.Is(err, ErrStoreUnavailable):
 		apierr.WriteCode(w, http.StatusServiceUnavailable, "overview_outline_store_unavailable", err)

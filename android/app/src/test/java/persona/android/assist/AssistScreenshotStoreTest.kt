@@ -1,5 +1,6 @@
 package persona.android.assist
 
+import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -18,7 +19,7 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class AssistScreenshotStoreTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
 

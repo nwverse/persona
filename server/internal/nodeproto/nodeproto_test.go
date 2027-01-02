@@ -154,6 +154,18 @@ func TestNodeInstanceIsAnnounced(t *testing.T) {
 	}
 }
 
+func TestBrowserWindowsEgoCapabilityAnnouncedAndOptional(t *testing.T) {
+	if BrowserWindowsEgoV1 != "browser_windows_ego_v1" {
+		t.Fatalf("BrowserWindowsEgoV1 = %q, want browser_windows_ego_v1", BrowserWindowsEgoV1)
+	}
+	if !slices.Contains(Announced, BrowserWindowsEgoV1) {
+		t.Fatalf("Announced lacks %q", BrowserWindowsEgoV1)
+	}
+	if slices.Contains(Required, BrowserWindowsEgoV1) {
+		t.Fatalf("%q is required: older Windows nodes must stay usable without it", BrowserWindowsEgoV1)
+	}
+}
+
 func TestCodexReadOnlyNetworkCapabilityAnnouncedAndOptional(t *testing.T) {
 	if !slices.Contains(Announced, CodexReadOnlyNetwork) {
 		t.Fatalf("Announced lacks %q", CodexReadOnlyNetwork)

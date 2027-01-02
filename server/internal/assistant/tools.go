@@ -1261,7 +1261,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		reviewsMayAsk := rolePipeline != nil && !rolePipeline.HoldReviews && s.trustsReviews(ctx, firstNonEmpty(targetTodo.Origin, self), targetTodo.InboxItem, false) // on instructions alone where nothing holds the Agent
+		reviewsMayAsk := rolePipeline != nil && !rolePipeline.HoldReviews && s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) // on instructions alone where nothing holds the Agent
 		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
@@ -1489,8 +1489,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
-		picked := gated
-		launcher := s.models().StartLauncher(ctx, picked)
+		launcher := s.models().StartLauncher(ctx, gated)
 		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
@@ -1501,7 +1500,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
-		rolepipeline.NameReviewMode(resolved, fit, params)
+		if err := rolepipeline.NameDirectMode(resolved, fit, launcher, params, s.callerRestrictions(ctx, s.canonical(machine), self).waking, func() bool { return targetTodo.ID != "" && s.planOnlyTodo(ctx, targetTodo) }, func() bool { return s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) }); err != nil {
+			return "", err
+		}
 		if !models.StartTakesEffort(fit.Agent) {
 			delete(params, "effort")
 		} else if _, set := params["effort"]; !set {
@@ -1756,7 +1757,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if startResultUnknown(err) {
 				// The node may already have the session and a running agent although the answer never came back:
 				// do not report failure (the model would start it again, duplicating the run).
-				return s.startedWithoutAnswer(autonomy.WithContentTaintContext(ctx, startTaint), decision, am, picked, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
+				return s.startedWithoutAnswer(autonomy.WithContentTaintContext(ctx, startTaint), decision, am, gated, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
 			}
 			if !reusingTodo {
 				if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
@@ -1935,10 +1936,7 @@ func afterNodeWrite(method string, err error) error {
 }
 
 // nodeMayHaveTaken counts only a delivery the node itself marked as possible or confirmed.
-func nodeMayHaveTaken(err error) bool {
-	d := nodeDelivered(err)
-	return d == "unknown" || d == "yes"
-}
+func nodeMayHaveTaken(err error) bool { return callerror.MayHaveTaken(err) }
 
 func nodeDelivered(err error) string { return callerror.Delivered(err) }
 

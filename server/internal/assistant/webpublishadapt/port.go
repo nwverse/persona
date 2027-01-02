@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,28 +48,23 @@ type HubClient interface {
 	ArtifactsGuestAppendSet(ctx context.Context, p assistantwire.ArtifactGuestAppendSetParams) (assistantwire.ArtifactGuestAppendSetResult, error)
 }
 
-// Host provides the narrow core dependencies needed by webpublishadapt.
+// Host provides the narrow core dependencies needed by webpublishadapt beyond platform.Base and direct collaborators.
 type Host interface {
-	CanonicalMachine(machine string) string
-	ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string
-	Session(ctx context.Context, machine, id string) (proto.Session, bool)
+	platform.Base
+
 	SessionOriginTrust(ctx context.Context, machine, session string, assistant, inferAssistant, checkExternalAgent bool) (SessionOriginTrust, error)
 	AssistantActivity(ctx context.Context, machine, session string) (outward, routine, background bool, err error)
 	AgentTodoLinks(ctx context.Context, machine, session, cwd string) ([]TodoOriginInfo, error)
 	AgentParentSession(ctx context.Context, machine, session string) (parentMachine, parentSession, origin string, found bool, err error)
 	ConfirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error
-	ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error)
-	DeviceList(ctx context.Context) []assistantwire.Device
-	MachineTrust(ctx context.Context, id string) error
-	Call(ctx context.Context, device, method string, params, out any) error
 	AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
 	DismissQuestion(ctx context.Context, interactionID string)
-	Lang(ctx context.Context) i18n.Lang
 }
 
 // Port retains admitted confirmation waiters across program and settings changes.
 type Port struct {
 	host            Host
+	deps            collaborators
 	assistantID     func() string
 	hubClient       func() HubClient
 	physicalDevices func() filetransfer.Physical
@@ -212,12 +208,9 @@ func (p *Port) askConfirmation(ctx context.Context, card proto.Interaction) bool
 
 func (p *Port) resolveTargetMachine(ctx context.Context, callerMachine, query string) (string, error) {
 	if query == "" {
-		return p.host.CanonicalMachine(callerMachine), nil
+		return p.canonicalMachine(callerMachine), nil
 	}
-	var phys filetransfer.Physical
-	if p.physicalDevices != nil {
-		phys = p.physicalDevices()
-	}
+	phys := p.resolvePhysicalDevices()
 	if phys == nil {
 		return "", fmt.Errorf("cannot resolve machine %q: physical devices unavailable", query)
 	}
@@ -225,7 +218,7 @@ func (p *Port) resolveTargetMachine(ctx context.Context, callerMachine, query st
 	if !ok {
 		return "", fmt.Errorf("no machine found matching %q", query)
 	}
-	if err := p.host.MachineTrust(ctx, id); err != nil {
+	if err := p.checkMachineTrust(ctx, id); err != nil {
 		return "", fmt.Errorf("%s is not confirmed yet", name)
 	}
 	return id, nil
@@ -390,7 +383,7 @@ func (p *Port) executePublish(
 		if req.FromView.ID == "" || req.FromView.Version < 1 {
 			return assistantwire.WebPublishResult{}, errors.New("web_publish: from_view requires id and positive version")
 		}
-		htmlBody, viewTitle, err := p.host.ReadViewHTML(ctx, string(caller.MachineID), resolved.SessionID, string(req.FromView.ID), req.FromView.Version)
+		htmlBody, viewTitle, err := p.readViewHTML(ctx, string(caller.MachineID), resolved.SessionID, string(req.FromView.ID), req.FromView.Version)
 		if err != nil {
 			return assistantwire.WebPublishResult{}, err
 		}
@@ -403,7 +396,7 @@ func (p *Port) executePublish(
 		}}
 	default:
 		isAssistant := resolved.SourceKind == assistantwire.ArtifactSourceAssistantTool
-		execMachine := p.host.ExecutionMachine(ctx, string(caller.MachineID), resolved.SessionID, isAssistant)
+		execMachine := p.executionMachine(ctx, string(caller.MachineID), resolved.SessionID, isAssistant)
 		reqMachine := strings.TrimSpace(req.Machine)
 		targetMachine, err := p.resolveTargetMachine(ctx, execMachine, reqMachine)
 		if err != nil {

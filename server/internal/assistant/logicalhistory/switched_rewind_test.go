@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -37,7 +36,6 @@ func (d switchedDevices) CallNode(ctx context.Context, machine, method string, r
 	return d.h.CallNode(ctx, machine, method, raw)
 }
 
-func (h switchedHost) PhysicalDevices() ports.Devices { return switchedDevices{h.nodes["first"], h} }
 func (h switchedHost) CallNode(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, error) {
 	if method == assistantwire.DeviceSessionItems && h.away[machine] {
 		return nil, errors.New("not now")
@@ -50,9 +48,6 @@ func (h switchedHost) ReadPhysical(ctx context.Context, machine, method string, 
 		return nil, err
 	}
 	return h.CallNode(ctx, machine, method, raw)
-}
-func (h switchedHost) LogicalConversation(ctx context.Context, _ ports.LogicalConversationStore, machine, sid string) (*db.LogicalConversation, error) {
-	return h.store.LogicalConversation(ctx, machine, sid)
 }
 func (h switchedHost) LogicalRewind(ctx context.Context, _ string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
 	params, err := editObject(call.Params, func(doc map[string]json.RawMessage) {
@@ -121,7 +116,7 @@ func switched(t *testing.T, turns int, refused bool) switchedHost {
 // rewind goes back to the second computer's item target; it returns what the manager kept.
 func (h switchedHost) rewind(t *testing.T, target string) ([]db.ConversationBranch, error) {
 	t.Helper()
-	_, failed := New(h).Rewind(t.Context(), "first", devicewire.NodeCall{MachineID: "first", Method: assistantwire.DeviceSessionRewind,
+	_, failed := New(h, withTestDevices(switchedDevices{h.nodes["first"], h})).Rewind(t.Context(), "first", devicewire.NodeCall{MachineID: "first", Method: assistantwire.DeviceSessionRewind,
 		Params: json.RawMessage(`{"session_id":"chat","target_item_id":"` + proto.SegmentItemID("two", target) + `","restore":"conversation","reason":"rewind"}`)})
 	kept, err := h.store.ListCommittedBranches(t.Context(), "first", "chat")
 	if err != nil {
@@ -133,7 +128,7 @@ func (h switchedHost) rewind(t *testing.T, target string) ([]db.ConversationBran
 // shown is the end of the conversation as a client reads it now, with the branches that are offered there.
 func (h switchedHost) shown(t *testing.T) (items []proto.Item, tails []proto.BranchSummary) {
 	t.Helper()
-	c, params := New(h), json.RawMessage(`{"session_id":"chat","limit":80}`)
+	c, params := New(h, withTestDevices(switchedDevices{h.nodes["first"], h})), json.RawMessage(`{"session_id":"chat","limit":80}`)
 	for try := 0; ; try++ {
 		conv, err := h.store.LogicalConversation(t.Context(), "first", "chat")
 		if err != nil {

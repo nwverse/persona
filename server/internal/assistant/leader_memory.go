@@ -71,8 +71,8 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	if slug == "" {
 		return "", nil
 	}
-	var delivered []proto.AssistantEntry
-	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
+	delivered, rendered := []proto.AssistantEntry(nil), map[string]int(nil)
+	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, rendered, slug) }()
 	f := assembleFor{}
 	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
 	b := s.turnExtensionMemoryBatch(ctx)
@@ -86,7 +86,7 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	}
 	blocks := s.projectExtensionContext(ctx, []string{slug})[slug]
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	entries, delivered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
+	entries, delivered, rendered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
 	return name, entries
 }
 

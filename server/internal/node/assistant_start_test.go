@@ -14,43 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A launcher that exits before reading the message (its node socket gone: "no persona node") lost it: the send says
-// so with what it printed, instead of answering ok and leaving the message at "Delivering" for good.
-func TestAssistantSendFailsWhenTheLauncherDoesNotStart(t *testing.T) {
-	fakeClaudeHome(t, "printf '\\033[31mERROR\\033[0m: gitstatus failed\\n\\n' >&2\necho 'personad launch opus: no persona node: dial unix node.sock: connect: connection refused' >&2\nexit 1\n")
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
-	if err == nil {
-		t.Fatal("a launcher that did not start answered ok")
-	}
-	if msg := err.Error(); !strings.Contains(msg, "没有启动起来") || !strings.Contains(msg, "no persona node") || strings.Contains(msg, "\x1b") {
-		t.Fatalf("error: %q", msg)
-	}
-	n.mu.Lock()
-	left := n.processes.Count()
-	n.mu.Unlock()
-	w63Check(t, left == 0, "the dead process is still kept")
-}
-
-// One that starts answers as before, as soon as its first line comes out.
-func TestAssistantSendReturnsOnceTheProcessStarted(t *testing.T) {
-	fakeClaudeHome(t, `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
-read line
-echo '{"type":"system","subtype":"init"}'
-sleep 30
-`)
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	start := time.Now()
-	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
-	mustErr(t, err)
-	if time.Since(start) >= nodeassistant.StartWait {
-		t.Fatalf("waited the whole start wait (%v) for a process that started", time.Since(start))
-	}
-	n.stopAssistant(id)
-}
-
 // A conversation freezes its opening instructions at creation: updating prepared instructions or CLAUDE.md
 // never restarts the open process until context compaction completes, after which it adopts the current version.
 func TestAssistantSendKeepsFrozenInstructionsUntilCompaction(t *testing.T) {

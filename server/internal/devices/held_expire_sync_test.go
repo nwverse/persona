@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
 func seedHeldMessageForExpireTest(t *testing.T, d *Devices, store *heldMem, machine, sid, opID string, heldAt time.Time) int64 {
 	t.Helper()
-	op, created, err := store.HoldOperation(context.Background(), db.HeldOperation{
-		Kind:      db.HeldKindMessage,
+	op, created, err := store.HoldOperation(context.Background(), heldstore.HeldOperation{
+		Kind:      heldstore.HeldKindMessage,
 		MachineID: machine,
 		SessionID: sid,
 		OpID:      opID,
@@ -71,7 +71,7 @@ func TestHeldStartExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		events := append([]proto.HeldStart(nil), host.events...)
 		host.mu.Unlock()
 		for _, ev := range events {
-			if ev.OpID == opID && ev.Failure == db.HeldUnclear {
+			if ev.OpID == opID && ev.Failure == heldstore.HeldUnclear {
 				t.Fatalf("broadcast fabricated HeldUnclear for deleted row: %+v", ev)
 			}
 		}
@@ -91,8 +91,8 @@ func TestHeldStartExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		}
 		store.mu.Lock()
 		for seq, op := range store.rows {
-			op.State = db.HeldFailed
-			op.Failure = db.HeldSignedOut
+			op.State = heldstore.HeldFailed
+			op.Failure = heldstore.HeldSignedOut
 			store.rows[seq] = op
 		}
 		store.mu.Unlock()
@@ -110,7 +110,7 @@ func TestHeldStartExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		}
 		got := *rows[0]
 		d.heldStarts.mu.Unlock()
-		if got.State != db.HeldFailed || got.Failure != db.HeldSignedOut || got.busy {
+		if got.State != heldstore.HeldFailed || got.Failure != heldstore.HeldSignedOut || got.busy {
 			t.Fatalf("in-memory row = state:%q failure:%q busy:%v, want failed/signed_out/false", got.State, got.Failure, got.busy)
 		}
 	})
@@ -130,7 +130,7 @@ func TestHeldStartExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		triedAt := base.Add(time.Hour)
 		store.mu.Lock()
 		for seq, op := range store.rows {
-			op.State = db.HeldSending
+			op.State = heldstore.HeldSending
 			op.Attempts = 2
 			op.TriedAt = triedAt
 			store.rows[seq] = op
@@ -208,8 +208,8 @@ func TestHeldExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 
 		store.mu.Lock()
 		op := store.rows[seq]
-		op.State = db.HeldFailed
-		op.Failure = db.HeldSignedOut
+		op.State = heldstore.HeldFailed
+		op.Failure = heldstore.HeldSignedOut
 		store.rows[seq] = op
 		store.mu.Unlock()
 
@@ -226,7 +226,7 @@ func TestHeldExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		}
 		got := *rows[0]
 		d.held.mu.Unlock()
-		if got.State != db.HeldFailed || got.Failure != db.HeldSignedOut || got.busy {
+		if got.State != heldstore.HeldFailed || got.Failure != heldstore.HeldSignedOut || got.busy {
 			t.Fatalf("got state:%q failure:%q busy:%v, want failed/signed_out/false", got.State, got.Failure, got.busy)
 		}
 	})
@@ -241,7 +241,7 @@ func TestHeldExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 
 		store.mu.Lock()
 		op := store.rows[seq]
-		op.State = db.HeldSending
+		op.State = heldstore.HeldSending
 		op.Attempts = 3
 		op.TriedAt = triedAt
 		store.rows[seq] = op
@@ -276,8 +276,8 @@ func TestHeldExpireSyncsFromStoreOnCASMiss(t *testing.T) {
 		seq2 := seedHeldMessageForExpireTest(t, d, store, "mac", "sess-1", "op-tail", base)
 
 		d.held.mu.Lock()
-		d.held.rowLocked("mac", seq1).State = db.HeldFailed
-		d.held.rowLocked("mac", seq1).Failure = db.HeldUnclear
+		d.held.rowLocked("mac", seq1).State = heldstore.HeldFailed
+		d.held.rowLocked("mac", seq1).Failure = heldstore.HeldUnclear
 		d.held.mu.Unlock()
 
 		store.mu.Lock()
@@ -355,15 +355,15 @@ func TestRapidHeldExpireCASMissMatchesStoreState(t *testing.T) {
 			delete(store.rows, seq)
 		case 2: // signed out in store
 			op := store.rows[seq]
-			op.State, op.Failure = db.HeldFailed, db.HeldSignedOut
+			op.State, op.Failure = heldstore.HeldFailed, heldstore.HeldSignedOut
 			store.rows[seq] = op
 		case 3: // refused in store
 			op := store.rows[seq]
-			op.State, op.Failure, op.Error = db.HeldFailed, db.HeldRefused, "denied"
+			op.State, op.Failure, op.Error = heldstore.HeldFailed, heldstore.HeldRefused, "denied"
 			store.rows[seq] = op
 		case 4: // sending in store
 			op := store.rows[seq]
-			op.State, op.Attempts, op.TriedAt = db.HeldSending, attempts, triedAt
+			op.State, op.Attempts, op.TriedAt = heldstore.HeldSending, attempts, triedAt
 			store.rows[seq] = op
 		case 5: // store CAS misses (row deleted) AND follow-up lookup fails -> fallback unclear
 			delete(store.rows, seq)
@@ -403,7 +403,7 @@ func TestRapidHeldExpireCASMissMatchesStoreState(t *testing.T) {
 		}
 		switch storeMode {
 		case 0:
-			if !exists || state != db.HeldFailed || failure != db.HeldExpired {
+			if !exists || state != heldstore.HeldFailed || failure != heldstore.HeldExpired {
 				rt.Fatalf("mode 0: exists=%v state=%q failure=%q", exists, state, failure)
 			}
 		case 1:
@@ -411,20 +411,20 @@ func TestRapidHeldExpireCASMissMatchesStoreState(t *testing.T) {
 				rt.Fatalf("mode 1 (deleted): zombie row remained state=%q failure=%q", state, failure)
 			}
 		case 2:
-			if !exists || state != db.HeldFailed || failure != db.HeldSignedOut {
+			if !exists || state != heldstore.HeldFailed || failure != heldstore.HeldSignedOut {
 				rt.Fatalf("mode 2 (signed_out): exists=%v state=%q failure=%q", exists, state, failure)
 			}
 		case 3:
-			if !exists || state != db.HeldFailed || failure != db.HeldRefused {
+			if !exists || state != heldstore.HeldFailed || failure != heldstore.HeldRefused {
 				rt.Fatalf("mode 3 (refused): exists=%v state=%q failure=%q", exists, state, failure)
 			}
 		case 4:
-			if !exists || !stale || state != db.HeldFailed || failure != db.HeldUnclear || gotAttempts != attempts {
+			if !exists || !stale || state != heldstore.HeldFailed || failure != heldstore.HeldUnclear || gotAttempts != attempts {
 				rt.Fatalf("mode 4 (sending): exists=%v stale=%v state=%q failure=%q attempts=%d/%d",
 					exists, stale, state, failure, gotAttempts, attempts)
 			}
 		case 5:
-			if !exists || state != db.HeldFailed || failure != db.HeldUnclear {
+			if !exists || state != heldstore.HeldFailed || failure != heldstore.HeldUnclear {
 				rt.Fatalf("mode 5 (lookup error): exists=%v state=%q failure=%q", exists, state, failure)
 			}
 		}

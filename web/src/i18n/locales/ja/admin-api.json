@@ -15,7 +15,7 @@
   "err_invalid_id": "IDに使えるのは英小文字、数字、- _ . です。先頭は英字か数字にしてください",
   "err_invalid_ssh_host": "SSHホストのエイリアスが正しくありません",
   "err_invalid_name": "名前は40文字以内で、改行は使えません",
-  "err_invalid_proxy": "プロキシはsocks5://ホスト:ポートの形式で入力してください",
+  "err_invalid_proxy": "プロキシはhttp://ホスト:ポートまたはsocks5://ホスト:ポートの形式で入力してください",
   "err_invalid_kind": "このバージョンの Persona サーバーはこの接続方法に対応していません。先に Persona サーバーを更新してください",
   "err_ssh_unsupported": "ここでは Tailcat のコンピューターを追加できません。Persona Link を使うには「コンピューターから接続」か「サーバーから接続」を選んでください。",
   "err_not_service": "このコンピューターは「サーバーから接続」で接続されていません",

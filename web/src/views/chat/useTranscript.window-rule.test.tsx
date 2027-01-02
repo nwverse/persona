@@ -17,10 +17,16 @@ vi.mock("../../lib/store", async (original) => ({
   listenSession: (_mid: string, _sid: string, next: typeof listener) => { listener = next; return () => {}; },
   send: () => {},
 }));
-let loads = 0;
+const rule = vi.hoisted(() => {
+  let settled!: () => void;
+  const loaded = new Promise<void>((resolve) => { settled = resolve; });
+  return { loads: 0, loaded, settle: () => settled() };
+});
 vi.mock("../../lib/transcript-reconcile", async (original) => {
-  loads++;
-  return original();
+  rule.loads++;
+  const mod = await original();
+  rule.settle();
+  return mod;
 });
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,15 +47,16 @@ it("cuts a long followed chat at the next push when the rule for it is still to 
   });
   push([row("second", 2)], 1, 2);
   await act(async () => { await vi.dynamicImportSettled(); });
-  expect(loads).toBe(0); // a short one needs no rule
+  expect(rule.loads).toBe(0); // a short one needs no rule
   push(Array.from({ length: 140 }, (_, at) => row(`long-${at}#${at}`, 3)), 2, 3);
   expect(shown.items).toHaveLength(142);
   await act(async () => {
     await vi.dynamicImportSettled();
     await import("./carry-over"); // loaded beside the rule, which is only used once both are here
+    await rule.loaded; // the mock factory awaits the real module; dynamicImportSettled() does not wait for it
     await vi.dynamicImportSettled();
   });
-  expect(loads).toBe(1);
+  expect(rule.loads).toBe(1);
   push([row("next", 4)], 3, 4);
   expect(shown.items).toHaveLength(128);
   expect(shown.items.at(-1)?.id).toBe("next");

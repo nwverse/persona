@@ -10,6 +10,7 @@ import (
 	"time"
 
 	sdk "github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
@@ -36,7 +37,7 @@ func openScopedPostgres(t *testing.T) *db.DB {
 // manager directory must not be imported, and another installation's worker ciphertext cannot be replayed.
 func TestMailScopedStoreCallIsolationAndReinstall(t *testing.T) {
 	ctx := t.Context()
-	database := openScopedPostgres(t)
+	database := accountstore.NewFromDB(openScopedPostgres(t))
 	dir := t.TempDir()
 	box := secretkey.NewWithFallback(filepath.Join(dir, "secret.key"))
 	installed := time.Date(2026, 12, 23, 2, 3, 4, 0, time.UTC)

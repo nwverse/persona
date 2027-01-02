@@ -1027,12 +1027,7 @@ func (h admissionAPIHost) SaveAdmission(ctx context.Context, expected int64, raw
 // admissionView is GET's answer: the stored document with its revision, the built-in defaults and each computer's
 // effective lines at the scheduler's clock.
 func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assistantwire.AdmissionView {
-	out := assistantwire.AdmissionView{
-		Revision: cfg.Revision,
-		Settings: cfg,
-		Defaults: admissionline.DefaultAdmissionDefaults(),
-		Machines: []assistantwire.AdmissionMachineView{},
-	}
+	out := admissionline.NewAdmissionView(cfg)
 	now, loc := s.placementNow(), s.location(ctx)
 	for _, d := range s.devices(ctx) {
 		osName, nodeTimezone, isHub := s.admissionMachineFacts(ctx, d.ID)
@@ -1040,5 +1035,6 @@ func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assi
 		out.Machines = append(out.Machines, admissionline.MachineView(d.ID, d.Name, osName, isHub, eff,
 			admissionline.DedicatedCapabilitiesFor(cfg, d.ID, s.canonical)))
 	}
+	out.QuotaConcurrency = s.models().QuotaConcurrency(ctx, out, now, s.groupInFlight)
 	return out
 }

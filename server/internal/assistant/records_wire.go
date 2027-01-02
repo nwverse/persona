@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -17,7 +18,13 @@ import (
 // taskRecordsOf is the Service's record tools (internal/assistant/task/records). They hold no state, so each use makes
 // them on the Service, a Service a test builds as a literal too, and the move adds no field; it is no Service method,
 // so the move adds none either.
-func taskRecordsOf(s *Service) *records.Component { return records.New(recordsHost{s, s}) }
+func taskRecordsOf(s *Service) *records.Component {
+	return records.New(
+		recordsHost{s, s},
+		records.WithLinks(taskapp.NewLinks(s)),
+		records.WithOutboundGate(func() records.OutboundConfirmer { return s.outboundGate() }),
+	)
+}
 
 func (s *Service) toolTaskGates(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	return taskRecordsOf(s).GatesTool(ctx, machine, self, args)
@@ -48,16 +55,6 @@ func (h recordsHost) ToolTask(ctx context.Context, id assistantwire.TaskID) (tas
 	return task.ID, task.Title, task.DoneAt != nil || task.Cancelled(), err
 }
 
-func (h recordsHost) ConfirmToolWrite(ctx context.Context, machine, self, tool, title string, args json.RawMessage) (string, bool, error) {
-	if ok, outcome, err := h.s.outboundGate().Confirm(ctx, machine, self, tool, string(args), title, args); err != nil || !ok {
-		refusal, err := todoNotAllowed(outcome, err)
-		return refusal, false, err
-	}
-	return "", true, nil
-}
-
-func (h recordsHost) OutwardCall(ctx context.Context) bool { return isOutwardReader(ctx) }
-
 func (h recordsHost) TaskGates(ctx context.Context, id string) ([]assistantwire.TaskGateRecord, error) {
 	return h.s.readTaskGates(ctx, id)
 }
@@ -75,41 +72,6 @@ func (h recordsHost) AddTaskGate(ctx context.Context, id string, in assistantwir
 
 func (h recordsHost) FinishTaskGate(ctx context.Context, id, blocker string, satisfied bool) error {
 	return h.s.finishTodoBlocker(ctx, id, blocker, satisfied)
-}
-
-func (h recordsHost) TaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {
-	return h.s.listTaskLinks(ctx, id)
-}
-
-func (h recordsHost) SaveTaskLink(ctx context.Context, id string, in assistantwire.TaskLinkInput, create bool) (assistantwire.TaskLinkRecord, error) {
-	return h.s.saveTaskLink(ctx, id, in, create)
-}
-
-func (h recordsHost) DeleteTaskLink(ctx context.Context, taskID, linkID string) error {
-	return h.s.deleteTaskLink(ctx, taskID, linkID)
-}
-
-func (h recordsHost) DecisionStoreMissing() error {
-	if h.s.todoDB() == nil {
-		return errNoDecisionStore
-	}
-	return nil
-}
-
-// TaskDecisions and SaveTaskDecision read the store again (Options.Store is read on every use), so each checks it.
-func (h recordsHost) TaskDecisions(ctx context.Context, id string, all bool) ([]db.TodoDecisionRow, error) {
-	st := h.s.todoDB()
-	if st == nil {
-		return nil, errNoDecisionStore
-	}
-	return st.ListTodoDecisions(ctx, id, all)
-}
-
-func (h recordsHost) NewTaskDecision(id, question, choice, reason, machine, self string) db.TodoDecisionRow {
-	return db.TodoDecisionRow{
-		ID: "dec_" + randomHex(8), TodoID: id, Question: decisionText(question), Choice: decisionText(choice),
-		Reason: decisionText(reason), Source: db.DecisionOutcome, SourceMachine: machine, SourceSession: self, CreatedAt: decisionNow(),
-	}
 }
 
 func (h recordsHost) SaveTaskDecision(ctx context.Context, row db.TodoDecisionRow) (bool, error) {

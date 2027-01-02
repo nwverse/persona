@@ -2,6 +2,20 @@
  * completed result. A miss immediately uses its existing TS path; no callback publishes UI state. */
 export type ProjectionWorker<I = string> = (input: I) => Promise<string>;
 
+// JSON.stringify escapes a lone surrogate, but it is not a valid Rust string.
+export function projectionText(value: unknown, limit: number): value is string {
+  return typeof value === 'string' && value.length <= limit && !/[\uD800-\uDFFF]/u.test(value);
+}
+
+// Keep the original instant, including fractional precision. Date.parse alone normalizes Feb 30.
+export function projectionTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 35 ||
+    !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return false;
+  const day = value.slice(0, 10);
+  const ms = Date.parse(day + 'T00:00:00Z');
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
+
 export class BackgroundProjection<I extends string | Uint8Array = string> {
   private worker: ProjectionWorker<I> | undefined;
   private generation: number = 0;

@@ -58,8 +58,11 @@ struct ReplyPageCard: View, Equatable {
     let item: Item
     /// False when this page belongs to a visible text reply that carries the reply's shortcuts (#41874).
     var showsShortcuts = true
+    /// When true, hosts `ReplyUsageFooter` inline beside pinned shortcuts inside `MessageActionBarHost` (#53284).
+    var showsFooter = false
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.item.id == b.item.id && a.item.visualization == b.item.visualization && a.showsShortcuts == b.showsShortcuts
+        a.item.id == b.item.id && a.item.ts == b.item.ts && a.item.visualization == b.item.visualization
+            && a.showsShortcuts == b.showsShortcuts && a.showsFooter == b.showsFooter
     }
 
     /// Why there is no page to draw. `remedy`: what the reader can do about it, in the hub's words; nil when there is nothing
@@ -118,7 +121,8 @@ struct ReplyPageCard: View, Equatable {
             .contentShape(.rect)
             .messageLongPress(id: item.id) { liftPreview }
             .messageActionBar(id: item.id, text: item.pageLabel, isUser: false, date: item.ts,
-                              starItem: item, showsStar: false, showsShortcuts: showsShortcuts)
+                              starItem: item, showsStar: false, showsShortcuts: showsShortcuts,
+                              footerItem: showsFooter ? item : nil)
             .fullScreenCover(isPresented: $expanded) { fullScreen }
     }
 

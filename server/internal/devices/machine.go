@@ -49,7 +49,7 @@ type MachineConfig struct {
 	// Persona Link dials the hub, which relays it here, link.go) | ssh | tailcat (tailcat only, no ssh).
 	Kind    string `json:"kind"`
 	SSHHost string `json:"ssh_host,omitempty"`
-	// Address is a service computer's connector, host:port; Proxy an optional socks5://host:port to dial it through.
+	// Address is a service computer's connector, host:port; Proxy an optional http:// or socks5:// host:port to dial it through.
 	Address     string `json:"address,omitempty"`
 	Proxy       string `json:"proxy,omitempty"`
 	TailcatAddr string `json:"tailcat_addr,omitempty"`

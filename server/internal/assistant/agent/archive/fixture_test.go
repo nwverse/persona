@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,13 +45,19 @@ type fakeHost struct {
 	pending []proto.Interaction
 }
 
+type fakeDevices struct {
+	ports.Devices
+	f *fixture
+}
+
+func (d fakeDevices) Session(m, id string) (proto.Session, bool) { return d.f.session(m, id) }
+func (d fakeDevices) CallNode(ctx context.Context, m, method string, params json.RawMessage) (json.RawMessage, error) {
+	return d.f.callRaw(ctx, m, method, params)
+}
+
 func (h *fakeHost) Call(ctx context.Context, m, method string, params, out any) error {
 	return h.f.call(ctx, m, method, params, out)
 }
-func (h *fakeHost) NodeCall(ctx context.Context, m, method string, params, out any) error {
-	return h.f.call(ctx, m, method, params, out)
-}
-func (h *fakeHost) PhysicalSession(m, id string) (proto.Session, bool)  { return h.f.session(m, id) }
 func (h *fakeHost) MarkSeen(context.Context, string, string, time.Time) {}
 func (h *fakeHost) Late()                                               {}
 func (h *fakeHost) Machine(m string) (string, bool)                     { return m, m == "mac" }
@@ -67,17 +74,12 @@ func (h *fakeHost) ReadNodeSession(m, id string) (proto.Session, bool, error) {
 }
 func (h *fakeHost) NodeSession(m, id string) (proto.Session, bool)      { return h.f.session(m, id) }
 func (h *fakeHost) DecoratedSession(m, id string) (proto.Session, bool) { return h.f.session(m, id) }
-func (h *fakeHost) Visible(_ string, rows []proto.Session) []proto.Session {
-	return rows
-}
-func (h *fakeHost) PublishList(string) []proto.Session { return nil }
 func (h *fakeHost) PublishListAtArchiveMark(string, ...uint64) ([]proto.Session, bool) {
 	return nil, true
 }
-func (h *fakeHost) RefreshDirectionTree(bool)                       {}
-func (h *fakeHost) MarkRead(context.Context, proto.Session)         {}
-func (h *fakeHost) Reclaim(context.Context, string, string, string) {}
-func (h *fakeHost) EndDepartedCodexQuestions(string)                {}
+func (h *fakeHost) RefreshDirectionTree(bool)               {}
+func (h *fakeHost) MarkRead(context.Context, proto.Session) {}
+func (h *fakeHost) EndDepartedCodexQuestions(string)        {}
 func (h *fakeHost) WithdrawScreenCards(proto.Session, func(proto.Interaction) bool) int {
 	return 0
 }
@@ -86,7 +88,6 @@ func (h *fakeHost) Resolve(string, proto.Resolution) error   { return nil }
 func (h *fakeHost) TodosHidden(context.Context, []string) map[string]bool {
 	return nil
 }
-func (h *fakeHost) Manager() string                             { return "manager" }
 func (h *fakeHost) ExtensionHides(context.Context, string) bool { return false }
 func (h *fakeHost) Restricted(context.Context) bool             { return false }
 
@@ -101,8 +102,15 @@ func newFixture(store platform.Store, rows ...proto.Session) *fixture {
 	h.SetStore(store)
 	h.f = f
 	f.h = h
+	devs := fakeDevices{f: f}
 	o := new(Owner)
-	f.o = o.Connect(h)
+	f.o = o.Connect(h, WithCollaborators(
+		func() string { return "manager" },
+		nil,
+		func() ports.Devices { return devs },
+		func() ports.Devices { return devs },
+		nil,
+	))
 	return f
 }
 func (f *fixture) list(rows []proto.Session) {
@@ -123,12 +131,9 @@ func (f *fixture) session(m, id string) (proto.Session, bool) {
 func (f *fixture) answerNode(method string, answer func(string, json.RawMessage) (any, error)) {
 	f.answers[method] = answer
 }
-func (f *fixture) call(_ context.Context, m, method string, params, out any) error {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return err
-	}
+func (f *fixture) callRaw(_ context.Context, m, method string, raw json.RawMessage) (json.RawMessage, error) {
 	var reply any
+	var err error
 	if answer := f.answers[method]; answer != nil {
 		reply, err = answer(m, raw)
 	} else {
@@ -136,7 +141,7 @@ func (f *fixture) call(_ context.Context, m, method string, params, out any) err
 		case "session.retire", "session.retire_guarded":
 			var obj map[string]any
 			if err := json.Unmarshal(raw, &obj); err != nil {
-				return err
+				return nil, err
 			}
 			obj["method"] = method
 			f.mu.Lock()
@@ -147,14 +152,21 @@ func (f *fixture) call(_ context.Context, m, method string, params, out any) err
 		case nativearchive.SessionArchive, nativearchive.SessionUnarchive:
 			reply = map[string]string{"native": "done", "via": "app_server"}
 		default:
-			return fmt.Errorf("unexpected node call %s", method)
+			return nil, fmt.Errorf("unexpected node call %s", method)
 		}
 	}
-	if err != nil || out == nil {
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(reply)
+}
+func (f *fixture) call(ctx context.Context, m, method string, params, out any) error {
+	raw, err := json.Marshal(params)
+	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(reply)
-	if err != nil {
+	data, err := f.callRaw(ctx, m, method, raw)
+	if err != nil || out == nil || len(data) == 0 {
 		return err
 	}
 	return json.Unmarshal(data, out)

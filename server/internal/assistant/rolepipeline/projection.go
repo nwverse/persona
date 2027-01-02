@@ -977,6 +977,11 @@ func PreviewPlan(spec *assistantwire.RolePipelinePlanSpec, title string, readonl
 	return Normalize("plan", title, in, maxRework, now, roles)
 }
 
+// StartsReading reports whether a task begins with read-only work: reads, for the task itself, or p's first stage.
+func StartsReading(p *assistantwire.RolePipeline, reads bool) bool {
+	return reads || p != nil && len(p.Stages) > 0 && p.Stages[0].ReadOnly
+}
+
 // PureReadOnly reports whether every stage of p is read-only and requires no worktree.
 func PureReadOnly(p *assistantwire.RolePipeline) bool {
 	return p != nil && !slices.ContainsFunc(p.Stages, func(st assistantwire.RolePipelineStage) bool { return !st.ReadOnly || st.Worktree })

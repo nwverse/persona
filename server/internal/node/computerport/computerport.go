@@ -71,6 +71,22 @@ func Browser(s moduleswitch.Set) BrowserBridge {
 	return b
 }
 
+// browserShutdown is the linked browser module's synchronous process shutdown hook; nil in a build without the
+// computer-use module. The node composition root registers it beside ProvideBrowser from init.
+var browserShutdown func()
+
+// ProvideBrowserShutdown registers fn as the browser module's shutdown hook. Called once by the node's composition
+// root from init.
+func ProvideBrowserShutdown(fn func()) { browserShutdown = fn }
+
+// ShutdownBrowser stops browser processes and listeners started through the linked browser module, waiting for
+// cleanup. It is a no-op when no browser module is linked and safe to call repeatedly.
+func ShutdownBrowser() {
+	if browserShutdown != nil {
+		browserShutdown()
+	}
+}
+
 // FillTaker consumes a secret-fill ticket staged by the node core's secret stage (secret.stage with fill) and returns
 // its values, removing the ticket; nil when it is unknown, used, expired or an Agent start's. The node core registers
 // the process secret stage's TakeFill at startup; the computer-use browser module calls it so it never imports the

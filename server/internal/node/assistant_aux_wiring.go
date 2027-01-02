@@ -151,12 +151,11 @@ func (n *Node) forgetCacheWarm(id string) {
 func (n *Node) recycleTrippedCacheWarm(p *nodeassistant.Process) bool {
 	id, subagent := p.ID(), n.subagentUnder(p)
 	n.mu.Lock()
-	if n.processes.Session(id) != p {
-		n.mu.Unlock()
+	current, now, failure, kind := n.processes.CacheWarmExit(id, p, subagent)
+	n.mu.Unlock()
+	if !current {
 		return true
 	}
-	now, failure, kind := p.RecyclesNow(subagent)
-	n.mu.Unlock()
 	if !now {
 		return false
 	}

@@ -270,7 +270,10 @@ func TestHistoricalTopicsRemainListedFilteredAndReadableAcrossRestart(t *testing
 	readOnce := func() (assistantwire.ConversationTopicsRead, []proto.Session, []proto.Session) {
 		t.Helper()
 		h := newPhase3Host(t, store, false)
-		c := New(h)
+		c := New(h,
+			WithBoardPolicy(nil, h.Persistent),
+			WithTodoProjections(nil, nil, h.TodoViews),
+		)
 		read := c.conversationTopicsRead(t.Context(), resolved, snapshot)
 		convs := phase3Conversations()
 		available, err := c.AttachSummaries(t.Context(), "m", "", convs)

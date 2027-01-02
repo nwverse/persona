@@ -76,7 +76,10 @@ func (m *Manifest) validate() error {
 	if len(m.Hub.Schema) == 0 || len(m.Manager.Schema) == 0 {
 		return errors.New("the manifest has no database schema identity")
 	}
-	if !validFingerprint(m.HubKeyFingerprint) || !validFingerprint(m.ManagerKeyFingerprint) {
+	if m.HubKeyAbsent && m.HubKeyFingerprint != "" {
+		return errors.New("the manifest records no hub secret.key but has its fingerprint")
+	}
+	if (!m.HubKeyAbsent && !validFingerprint(m.HubKeyFingerprint)) || !validFingerprint(m.ManagerKeyFingerprint) {
 		return errors.New("the manifest has an invalid encryption-key fingerprint")
 	}
 	if m.Manager.SealingKey != "" && m.Manager.SealingKey != m.ManagerKeyFingerprint {
@@ -96,6 +99,9 @@ func (m *Manifest) validate() error {
 		if !m.KnowledgeBase.Present && strings.HasPrefix(entry.Path, "kb/") {
 			return fmt.Errorf("the manifest records no knowledge base but lists the knowledge-base file %q", entry.Path)
 		}
+		if m.HubKeyAbsent && (entry.Path == hubKeyPath || entry.Path == secretkey.PrevPath(hubKeyPath) || strings.HasPrefix(entry.Path, secretkey.NextPath(hubKeyPath, ""))) {
+			return fmt.Errorf("the manifest records no hub secret.key but lists the key file %q", entry.Path)
+		}
 		if !validMemberName(entry.Path) || entry.Path == manifestPath || seen[entry.Path] || !validPayloadPath(entry.Path) {
 			return fmt.Errorf("invalid or duplicate payload path %q", entry.Path)
 		}
@@ -107,7 +113,11 @@ func (m *Manifest) validate() error {
 	if name := overlappingPayload(seen); name != "" {
 		return fmt.Errorf("payload path %q is both a file and a parent directory", name)
 	}
-	for _, required := range []string{hubDumpPath, managerDumpPath, "runtime/hub.json", hubKeyPath, managerKeyPath, "runtime/managers/assistant/manager.json"} {
+	members := []string{hubDumpPath, managerDumpPath, "runtime/hub.json", managerKeyPath, "runtime/managers/assistant/manager.json"}
+	if !m.HubKeyAbsent {
+		members = append(members, hubKeyPath)
+	}
+	for _, required := range members {
 		if !seen[required] {
 			return fmt.Errorf("the bundle lacks required member %s", required)
 		}

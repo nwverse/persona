@@ -71,7 +71,7 @@ func TestClassifyAndSanitizeTurnMemoryInjections(t *testing.T) {
 	}
 	secret = secret.AtSource("archive", true, true)
 
-	section, sent, injected := MainFactsWithInjections([]Entry{local, proj, ext}, "en", memrecall.NewTurnDedup(), strings.ToLower)
+	section, sent, injected, _ := MainFactsWithInjections([]Entry{local, proj, ext}, "en", memrecall.NewTurnDedup(), strings.ToLower)
 	if section == "" || len(sent) != 3 {
 		t.Fatalf("MainFactsWithInjections section=%q sent=%d", section, len(sent))
 	}
@@ -87,7 +87,7 @@ func TestClassifyAndSanitizeTurnMemoryInjections(t *testing.T) {
 	if injected[2].Source != proto.MemoryInjectionSourceExtension || injected[2].Summary != "" {
 		t.Fatalf("injected[2] leaked summary or wrong source = %+v", injected[2])
 	}
-	_, _, secretInjected := MainFactsWithInjections([]Entry{secret}, "en", memrecall.NewTurnDedup(), strings.ToLower)
+	_, _, secretInjected, _ := MainFactsWithInjections([]Entry{secret}, "en", memrecall.NewTurnDedup(), strings.ToLower)
 	if len(secretInjected) != 0 {
 		t.Fatalf("secret entry leaked into injected UI summaries: %+v", secretInjected)
 	}
@@ -724,7 +724,7 @@ func TestTurnMemoryRecordAndLiveProjectionRapid(t *testing.T) {
 			entries = append(entries, e)
 		}
 
-		_, sent, injected := MainFactsWithInjections(entries, "en", memrecall.NewTurnDedup(), strings.ToLower)
+		_, sent, injected, _ := MainFactsWithInjections(entries, "en", memrecall.NewTurnDedup(), strings.ToLower)
 		if len(injected) != len(sent) {
 			rt.Fatalf("injected count %d != sent count %d", len(injected), len(sent))
 		}

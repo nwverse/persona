@@ -859,12 +859,49 @@ lose every other unknown body. Vary the opaque bytes and supply them separately 
 For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
 Read the original token before that step and compare the result through the other client's real decoder.
 
+## Test overlapping measurement windows and unread samples (#53105)
+
+The shared tier fixtures cover a single keyframe's wake. Add two keyframes with a shorter second wake and a
+frame one microsecond beyond it: only the Web reader includes that frame in the 95th percentile. Accumulate
+257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
+Keep those distinctions separate from agreement on the original fixtures.
+
+## Exercise the generated Node-API callbacks without changing device registration (#53152)
+
+A host helper checks computation but not the addon's argument conversion. In a Linux link of the OHOS binding,
+the constructor passes a registration descriptor and name that live only until it returns. Node can use them
+later, crashing before it reaches any projection. In the isolated Linux test link, retain both until exit and
+forward the original descriptor's callback to Node's registration API. Never ship the host wrapper or count
+this pass as a device run. See `native/app-core/tests/snapshot_napi.sh`.
+
 ## Keep map source settings distinct from client hints (#52982)
 
 `max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
 Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
 predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
 For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
+
+## Compare Unicode versions on both sides of normalization (#53189)
+
+The locked NFKC table uses Unicode 18, the category table uses 16 and the Go reader uses 17. Updating only the
+letter and digit filter misses a newer compatibility character that NFKC already turned into a familiar letter.
+Check both standalone scalars and a base followed by a newer mark and an accent: an unassigned scalar must
+still break composition. Include the 30-nonstarter boundary when comparing with Go's stream-safe normalizer.
+
+Check stripped library sizes as well as exports. Two host readers without new dependencies still grew the
+Android Release exception table. Excluding the readers themselves at compile time, not just the C and JNI
+wrappers, kept the shipped libraries unchanged.
+
+## Separate three different kinds of negative answers (#53266)
+
+A rejected person link returns JSON `null`, a visible round returns a JSON empty string, and an unchanged
+preset returns an empty list of changes. None is a binding failure. Assert the raw result is present before
+decoding and make a fallback fail the test on these inputs. Also compare previews as typed values: Go omits
+the payload of `false` while the fixture spells it out. A missing stored setting has no `before` at all.
+
+Keep receipt tokens raw until the field's required type is known. With the raw-value feature, decoding a
+nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
+object into `true`. An internal-action flag must be a literal boolean, never that object.
 
 ## Stream a large projection batch into Node (#52648)
 
