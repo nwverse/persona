@@ -98,8 +98,8 @@ wait_seconds observes ≤50s after dispatch; inline observation JSON has known i
     },
     "agy_mode": {
       "type": "string",
-      "enum": ["boost", "goal", "teamwork"],
-      "description": "agy only; empty: none"
+      "enum": ["boost", "goal", "teamwork", "swarm"],
+      "description": "agy: swarm=shared board, teamwork=interview; empty:none"
     },
     "worktree": {
       "type": "object",

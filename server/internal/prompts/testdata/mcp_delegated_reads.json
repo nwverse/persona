@@ -506,9 +506,10 @@
           "enum": [
             "boost",
             "goal",
-            "teamwork"
+            "teamwork",
+            "swarm"
           ],
-          "description": "agy only; empty: none"
+          "description": "agy: swarm=shared board, teamwork=interview; empty:none"
         },
         "worktree": {
           "type": "object",
@@ -704,9 +705,10 @@
           "enum": [
             "boost",
             "goal",
-            "teamwork"
+            "teamwork",
+            "swarm"
           ],
-          "description": "agy only; empty: none"
+          "description": "agy: swarm=shared board, teamwork=interview; empty:none"
         },
         "worktree": {
           "type": "object",
@@ -902,9 +904,10 @@
           "enum": [
             "boost",
             "goal",
-            "teamwork"
+            "teamwork",
+            "swarm"
           ],
-          "description": "agy only; empty: none"
+          "description": "agy: swarm=shared board, teamwork=interview; empty:none"
         },
         "worktree": {
           "type": "object",
@@ -1924,7 +1927,8 @@
                 "enum": [
                   "boost",
                   "goal",
-                  "teamwork"
+                  "teamwork",
+                  "swarm"
                 ]
               },
               "readonly": {
@@ -2482,7 +2486,8 @@
                 "enum": [
                   "boost",
                   "goal",
-                  "teamwork"
+                  "teamwork",
+                  "swarm"
                 ]
               },
               "readonly": {
@@ -3040,7 +3045,8 @@
                 "enum": [
                   "boost",
                   "goal",
-                  "teamwork"
+                  "teamwork",
+                  "swarm"
                 ]
               },
               "readonly": {

@@ -70,6 +70,9 @@ func (c *Component) PreviewStartDefaults(ctx context.Context, policy startdefaul
 	if err != nil {
 		return nil, PreviewErrorStatus(err), err
 	}
+	if !facts.Readonly && strings.EqualFold(strings.TrimSpace(resolved.Capability), "readonly") {
+		facts.Readonly = true
+	}
 	if facts.Permission == "" && !facts.Readonly {
 		if resolved.EffectiveLegacyMode() == "plan" && fit.SupportsPermissionMode("plan") {
 			facts.Permission = "plan"

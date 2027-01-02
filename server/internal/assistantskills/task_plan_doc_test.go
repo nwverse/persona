@@ -77,7 +77,7 @@ func TestTaskPlanSchemaMatchesItsDoc(t *testing.T) {
 		{"capability", props["capability"].Enum, []string{"readonly", "plan", "workspace", "full"},
 			func(v string) bool { return launch.ParseCapability(v).IsOk() }},
 		{"permission", props["permission"].Enum, proto.PermissionModes, nil},
-		{"agy_mode", props["agy_mode"].Enum, []string{agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork},
+		{"agy_mode", props["agy_mode"].Enum, agentprompt.AgyModes,
 			agentprompt.ValidAgyMode},
 		{"work_mode", props["work_mode"].Enum, []string{string(assistantwire.WorkModeExecute), string(assistantwire.WorkModeResearch),
 			string(assistantwire.WorkModeCoordinate)}, func(v string) bool { return assistantwire.WorkMode(v).Valid() }},

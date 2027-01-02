@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -440,4 +441,20 @@ func TestRuntimeDeliveryRapid(t *testing.T) {
 			rt.Fatalf("%v: works on a message that was %s", l.says, last)
 		}
 	})
+}
+
+func TestRuntimeInputTextSwarmPromotionAndRestriction(t *testing.T) {
+	const raw = " \t/swarm split work across workers\nkeep body"
+	if got, cmd := RuntimeInputText(agentprompt.Antigravity, raw, 0, false, false); got != "/swarm split work across workers\nkeep body" || cmd {
+		t.Fatalf("ordinary agy swarm: got=%q cmd=%v", got, cmd)
+	}
+	if got, cmd := RuntimeInputText(agentprompt.Antigravity, raw, 0, false, true); got != raw || cmd {
+		t.Fatalf("restricted agy swarm promoted or dropped context: got=%q cmd=%v", got, cmd)
+	}
+	if got, cmd := RuntimeInputText(agentprompt.Antigravity, "/swarm single line", 0, false, true); got != "/swarm single line" || cmd {
+		t.Fatalf("restricted agy single-line swarm dropped context: got=%q cmd=%v", got, cmd)
+	}
+	if got, cmd := RuntimeInputText("claude", raw, 0, false, false); got != raw || cmd {
+		t.Fatalf("non-agy swarm unexpectedly mutated: got=%q cmd=%v", got, cmd)
+	}
 }

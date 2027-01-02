@@ -306,14 +306,16 @@ func TestResolveInitialPromptFallbackAndDistinctOpeningTurn(t *testing.T) {
 
 	t.Run("runtime_trailer_and_agy_mode_prefix_deduplicate_without_dropping_user_text", func(t *testing.T) {
 		notes := "Fix the race condition in auth refresh."
-		withTrailer := "/boost " + notes + "\n\n" + prompts.RenderWorkspaceRepositories("[]", "English")
-		turns := []prompts.TodoContextTurn{
-			{Speaker: "user", Text: withTrailer},
-			{Speaker: "assistant", Text: "Checking auth.go."},
-		}
-		initial, _, remaining, preserveOpening := ResolveInitialPrompt(notes, "todo_4", "box", "sess_4", turns, false)
-		if initial != notes || preserveOpening || len(remaining) != 1 {
-			t.Fatalf("expected runtime-trailer turn deduplicated, got initial=%q preserve=%v remaining=%+v", initial, preserveOpening, remaining)
+		for _, mode := range []string{"boost", "swarm"} {
+			withTrailer := "/" + mode + " " + notes + "\n\n" + prompts.RenderWorkspaceRepositories("[]", "English")
+			turns := []prompts.TodoContextTurn{
+				{Speaker: "user", Text: withTrailer},
+				{Speaker: "assistant", Text: "Checking auth.go."},
+			}
+			initial, _, remaining, preserveOpening := ResolveInitialPrompt(notes, "todo_4", "box", "sess_4", turns, false)
+			if initial != notes || preserveOpening || len(remaining) != 1 {
+				t.Fatalf("mode %s: expected runtime-trailer turn deduplicated, got initial=%q preserve=%v remaining=%+v", mode, initial, preserveOpening, remaining)
+			}
 		}
 
 		// Extra user instructions after notes must NOT be silently dropped.

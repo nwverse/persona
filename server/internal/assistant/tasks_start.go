@@ -254,7 +254,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if p.Tasks[i].AgyMode != nil {
 			v := strings.TrimSpace(*p.Tasks[i].AgyMode)
 			if !agentprompt.ValidAgyMode(v) {
-				return nil, planInvalid{fmt.Errorf("agy_mode %q must be empty, %q, %q or %q", *p.Tasks[i].AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)}
+				return nil, planInvalid{fmt.Errorf("agy_mode %q must be empty, %q, %q, %q or %q", *p.Tasks[i].AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork, agentprompt.AgyModeSwarm)}
 			}
 			if v != "" {
 				if origin, guest := s.taskOriginAndGuestFor(ctx, &p.Tasks[i], p.Conversation); guest || origin == conversationhistory.OriginInbox {

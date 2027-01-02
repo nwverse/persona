@@ -130,7 +130,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           },
           "agy_mode": {
             "type": "string",
-            "enum": ["boost", "goal", "teamwork"]
+            "enum": ["boost", "goal", "teamwork", "swarm"]
           },
           "readonly": {
             "type": "boolean"
