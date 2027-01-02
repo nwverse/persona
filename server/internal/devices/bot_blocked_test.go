@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -238,14 +238,14 @@ func TestHeldMessagesForABlockedBot(t *testing.T) {
 // The evidence of a message that may have arrived is not lost to a rule: nobody says that it did not.
 func TestAnUnclearMessageForABlockedBotStaysUnclear(t *testing.T) {
 	st := newHeldMem()
-	putHeld(t, st, "home", "a", db.HeldWaiting, db.HeldUnclear, time.Now())
-	putHeld(t, st, "home", "b", db.HeldFailed, db.HeldUnclear, time.Now())
+	putHeld(t, st, "home", "a", heldstore.HeldWaiting, heldstore.HeldUnclear, time.Now())
+	putHeld(t, st, "home", "b", heldstore.HeldFailed, heldstore.HeldUnclear, time.Now())
 	d, _ := heldDevices(t, st, time.Hour)
 	m := offlineMachine(d, "mac", "Studio Mac")
 	m.takeRows(botNode().sessions())
 	block(t, m, "/bots")
 	for _, op := range st.all() {
-		if op.State != db.HeldFailed || op.Failure != db.HeldUnclear || op.Error != "" {
+		if op.State != heldstore.HeldFailed || op.Failure != heldstore.HeldUnclear || op.Error != "" {
 			t.Errorf("%s: %s %s %q", op.OpID, op.State, op.Failure, op.Error)
 		}
 	}

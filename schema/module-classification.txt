@@ -204,7 +204,6 @@ go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkpointfork core
 go server/internal/assistant/coalesce core
-go server/internal/assistant/closeoutgate core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexgoal/codexgoaltest core
@@ -819,6 +818,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
@@ -965,6 +965,7 @@ go server/internal/hub/publicshare core
 go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/headsetalert core
+go server/internal/hub/push/lockteststore core
 go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core

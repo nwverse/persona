@@ -59,7 +59,6 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.api.TodoHistoryCursor
 import persona.core.contracts.generated.TodoDecisionOption
-import persona.core.domain.tasks.structuredQuestion
 import persona.spacepro.R
 import persona.spacepro.state.dueOnOverviewDay
 import persona.spacepro.state.GlanceDue
@@ -341,9 +340,7 @@ internal fun SpatialTodosWorkbench(
                         )
 
                         val summary = todo.ask?.let { ask ->
-                            ask.question?.takeIf(String::isNotBlank)?.let {
-                                if (expanded && !todo.isDone) ask.structuredQuestion else it
-                            }
+                            ask.question?.takeIf(String::isNotBlank)
                         }
                             ?: todo.wait?.reason?.takeIf(String::isNotBlank)
                             ?: todo.notes.takeIf(String::isNotBlank)
@@ -693,42 +690,24 @@ internal fun SpatialTodosWorkbench(
 @Composable
 internal fun SpatialTodoOption(option: TodoDecisionOption, armed: Boolean, busy: Boolean, onClick: () -> Unit) {
     val palette = LocalSpatialPalette.current
-    val ids = option.dropsFindings.orEmpty()
-    val scoped = ids.isNotEmpty()
-    Column(
-        modifier = if (scoped) Modifier.fillMaxWidth() else Modifier,
-        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+    Button(
+        onClick = onClick,
+        enabled = !busy,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialCompactHitTarget(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = palette.accent,
+            contentColor = palette.onAccent,
+        ),
     ) {
-        if (scoped) {
-            Text(option.label, style = spatialSubtitleStyle(), color = palette.primaryInk)
-            Text(
-                stringResource(R.string.spacepro_todos_findings_to_drop),
-                style = spatialBodyStyle(),
-                color = palette.primaryInk,
-            )
-            Text(ids.joinToString("\n"), style = spatialBodyStyle(), color = palette.primaryInk)
-        }
-        Button(
-            onClick = onClick,
-            enabled = !busy,
-            size = ButtonDefaults.Regular,
-            modifier = Modifier.spatialCompactHitTarget(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (armed || scoped) palette.dangerAccent else palette.accent,
-                contentColor = if (armed || scoped) palette.onDangerAccent else palette.onAccent,
-            ),
-        ) {
-            Text(
-                text = when {
-                    scoped && armed -> stringResource(R.string.spacepro_todos_confirm_drop)
-                    scoped -> stringResource(R.string.spacepro_todos_drop_findings)
-                    armed -> stringResource(R.string.spacepro_todos_confirm_option, option.label)
-                    else -> option.label
-                },
-                style = spatialMetaStyle(),
-                maxLines = 1,
-            )
-        }
+        Text(
+            text = when {
+                armed -> stringResource(R.string.spacepro_todos_confirm_option, option.label)
+                else -> option.label
+            },
+            style = spatialMetaStyle(),
+            maxLines = 1,
+        )
     }
 }
 

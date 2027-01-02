@@ -94,21 +94,6 @@ For a genuinely output-free stretch (long build/test/migration), set `quiet_unti
         "check": { "type": "string" }
       }
     },
-    "findings": {
-      "type":"array",
-      "description":"Read-only/multi-issue tasks only. Use stable IDs on done or blocked without handoff ([] if none). Never send non-empty findings on progress or question.",
-      "maxItems":30,
-      "items":{
-        "type":"object",
-        "required":["id","summary","next","source"],
-        "properties":{
-          "id":{"type":"string","maxLength":48},
-          "summary":{"type":"string","maxLength":200},
-          "next":{"type":"string","maxLength":200},
-          "source":{"type":"string","maxLength":600}
-        }
-      }
-    },
     "criteria": {
       "type": "array",
       "maxItems": 6,

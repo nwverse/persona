@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::ids_wire::TodoID;
 use crate::projection_input::{Record, optional_word, record, replay_request, word};
@@ -80,24 +81,36 @@ enum Retention {
 
 #[derive(Deserialize, Serialize)]
 #[serde(transparent)]
-struct OperationId(String);
+struct OperationId<'a>(#[serde(borrow)] Cow<'a, str>);
 
-impl OperationId {
+impl OperationId<'_> {
     // The header (not an ID from the POST body) uses clientop.IsUUID's exact spelling.
-    fn canonical(&self) -> Result<Self, &'static str> {
+    fn canonical(&self) -> Result<OperationId<'_>, &'static str> {
+        let mut upper = false;
         let uuid = self.0.len() == 36
             && self.0.bytes().enumerate().all(|(i, b)| match i {
                 8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_hexdigit(),
+                _ => {
+                    upper |= b.is_ascii_uppercase();
+                    b.is_ascii_hexdigit()
+                }
             });
-        uuid.then(|| Self(self.0.to_ascii_lowercase())).ok_or(INVALID)
+        if !uuid {
+            return Err(INVALID);
+        }
+        Ok(OperationId(if upper {
+            Cow::Owned(self.0.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(&self.0)
+        }))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Write {
-    op_id: OperationId,
+struct Write<'a> {
+    #[serde(borrow)]
+    op_id: OperationId<'a>,
     #[serde(deserialize_with = "word")]
     route: Route,
     status: u16,
@@ -110,7 +123,7 @@ struct Write {
     _recorded: Option<bool>,
 }
 
-impl Write {
+impl Write<'_> {
     fn pending(&self) -> bool {
         (200..300).contains(&self.status) && self.delivered == Some(Delivery::Pending)
     }
@@ -147,7 +160,7 @@ impl Write {
         }
     }
 
-    fn project(&self, settlement: Option<&Settlement>) -> Result<Option<Outcome>, &'static str> {
+    fn project(&self, settlement: Option<&Settlement<'_>>) -> Result<Option<Outcome<'_>>, &'static str> {
         if self.status != 0 && !(100..=599).contains(&self.status) {
             return Err(INVALID);
         }
@@ -176,8 +189,8 @@ impl Write {
 }
 
 #[derive(Serialize)]
-struct Outcome {
-    op_id: OperationId,
+struct Outcome<'a> {
+    op_id: OperationId<'a>,
     state: SendState,
     receipt: Receipt,
     retention: Retention,
@@ -187,11 +200,11 @@ struct Outcome {
 
 #[derive(Deserialize, PartialEq)]
 #[serde(transparent)]
-struct ManagerId(String);
+struct ManagerId<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize, PartialEq)]
 #[serde(transparent)]
-struct DeliveryRef(String);
+struct DeliveryRef<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -203,12 +216,13 @@ enum Role {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Notification {
+struct Notification<'a> {
     #[serde(deserialize_with = "word")]
     role: Role,
-    manager: ManagerId,
-    #[serde(rename = "ref")]
-    reference: DeliveryRef,
+    #[serde(borrow)]
+    manager: ManagerId<'a>,
+    #[serde(borrow, rename = "ref")]
+    reference: DeliveryRef<'a>,
     #[serde(deserialize_with = "word")]
     delivered: Delivery,
     #[serde(default)]
@@ -217,15 +231,19 @@ struct Notification {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settlement {
-    write: Record<Write>,
+struct Settlement<'a> {
+    #[serde(borrow)]
+    write: Record<Write<'a>>,
     todo_id: TodoID,
-    manager: ManagerId,
-    delivery_ref: DeliveryRef,
-    events: Vec<Record<Notification>>,
+    #[serde(borrow)]
+    manager: ManagerId<'a>,
+    #[serde(borrow)]
+    delivery_ref: DeliveryRef<'a>,
+    #[serde(borrow)]
+    events: Vec<Record<Notification<'a>>>,
 }
 
-impl Settlement {
+impl Settlement<'_> {
     fn first_terminal(&self) -> Option<(usize, SendState)> {
         if self.todo_id.as_str().is_empty() || self.manager.0.is_empty() || self.delivery_ref.0.is_empty() {
             return None;
@@ -250,12 +268,12 @@ impl Settlement {
 /// Classify a manager reply or replay its subsequent delivery notifications in order.
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     let (operation, raw) = replay_request(json).ok_or(INVALID)?;
-    let result = match operation {
-        Operation::Outcome => record::<Write>(raw).ok_or(INVALID)?.project(None)?,
+    match operation {
+        Operation::Outcome => serde_json::to_string(&record::<Write>(raw).ok_or(INVALID)?.project(None)?),
         Operation::Settle => {
             let settlement = record::<Settlement>(raw).ok_or(INVALID)?;
-            settlement.write.project(Some(&settlement))?
+            serde_json::to_string(&settlement.write.project(Some(&settlement))?)
         }
-    };
-    serde_json::to_string(&result).map_err(|_| INVALID)
+    }
+    .map_err(|_| INVALID)
 }

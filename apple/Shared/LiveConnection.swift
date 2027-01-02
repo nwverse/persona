@@ -760,6 +760,9 @@ final class LiveConnection {
     static let slowPingEvery: Duration = .seconds(5)
     /// Fast silent-socket timeout used after a network path change or brief background return.
     static let probeReplaceAfter: Duration = .milliseconds(2500)
+    // Supersede all earlier timers, including foreground probes, when a new
+    // network path takes responsibility for recovering the underlying transport.
+    @ObservationIgnored private var transportProbe = 0
     @ObservationIgnored private var lastPong = Date.distantPast
     /// The app is in the background: nothing opens the socket (a reconnect after a failure, the network coming back, a
     /// refresh finishing) but `wake()`, for a silent push. iOS suspends an app with its socket open, and the hub takes
@@ -911,9 +914,10 @@ final class LiveConnection {
     /// The network path changed (Wi-Fi to cellular) or the app returned from a brief background pause: a socket on an
     /// old interface can go quiet without failing. Ping now; when `replaceAfter` is set, replace the socket promptly if
     /// neither a pong nor any server frame arrives in time.
-    func probe(replaceAfter: Duration? = nil) {
+    func probe(replaceAfter: Duration? = nil, recoverTransport: (@MainActor () -> Bool)? = nil) {
         guard let task, state == .connected else { return }
-        ping(task, generation, replaceAfter: replaceAfter)
+        if recoverTransport != nil { transportProbe += 1 }
+        ping(task, generation, replaceAfter: replaceAfter, recoverTransport: recoverTransport)
     }
 
     /// The config selected by an attempt already in progress, or the current config when routing has finished.
@@ -1191,7 +1195,8 @@ final class LiveConnection {
     /// One ping: its pong refreshes `lastHeard` and the round trip, and decides `stalled`. A transport error on
     /// `sendPing` closes the dead socket immediately instead of waiting out `deadAfter`. When `replaceAfter` is set,
     /// silence past that bound replaces the socket right away.
-    private func ping(_ t: URLSessionWebSocketTask, _ gen: Int, replaceAfter: Duration? = nil) {
+    private func ping(_ t: URLSessionWebSocketTask, _ gen: Int, replaceAfter: Duration? = nil,
+                      recoverTransport: (@MainActor () -> Bool)? = nil) {
         let sent = Date.now
         t.sendPing { [weak self, weak t] error in
             Task { @MainActor in
@@ -1210,10 +1215,11 @@ final class LiveConnection {
             }
         }
         if let replaceAfter {
-            Task { @MainActor [weak self, weak t] in
+            Task { @MainActor [weak self, weak t, transportProbe] in
                 try? await Task.sleep(for: replaceAfter)
                 guard let self, let t, gen == self.generation, self.state == .connected,
-                      self.task === t, self.lastHeard < sent else { return }
+                      self.task === t, self.lastHeard < sent, !self.suspended,
+                      self.transportProbe == transportProbe, recoverTransport?() != false else { return }
                 self.open(replacing: .stalled)
             }
         } else {

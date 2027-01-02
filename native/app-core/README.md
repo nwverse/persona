@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video` / `screen_tiers`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video` / `screen_tiers`, `todo_writes` / `comments` / `map_tiles`, `speakers_align` / `agent_highlights` / `todo_push`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -154,6 +154,7 @@ emulator results never fill the physical-device column.
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
 | `screen_tiers` | [13 ladders, 14 receiver timelines and 29 policy timelines](../../spec/fixtures/screen-tiers/README.md), threshold and refusal tests | All 56 under CheckJNI, host/debug only | All 56, independent C11 client | | All 56 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53105) | No device run |
+| `speakers_align` / `agent_highlights` / `todo_push` | [23 timelines](../../spec/fixtures/speakers-align/cases.json), [four inventories](../../spec/fixtures/agent-highlights/ranking.json), [eight decisions](../../spec/fixtures/todo-push/todo_decide_push.json), bounded matrices and refusals | All 35 under CheckJNI, host/debug only | All 35, independent C11 client | | All 35 through the helper and optional hooks | All 35 via the Linux Node-API host, not the device loader | Offline replay only (#53152) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1288,6 +1289,50 @@ cargo build --locked -p persona-core-ohos --example host_replay
 PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/meeting_capabilities_differential.mjs
 ```
 
+## Speaker alignment, agent highlights and to-do pushes (#53152)
+
+For native maintainers comparing snapshots off the UI thread. The default `snapshot-replay` feature adds three
+JSON projections to C, host/debug JNI and HarmonyOS. Android Release builds without this feature and exports
+none of the six replay symbols. Each request is at most 512 KiB of UTF-8. Refusals return empty bytes in C,
+a non-null empty string in JNI or an error in NAPI. An absent, throwing or rejected hook invokes the caller's
+TypeScript fallback once. The [manifest](tests/alignment_highlights_push_manifest.json) stores ordered names
+only. No case name or expected object is a projection input.
+
+- `speakers_align` takes `{operation, input}` with the [original kind and input](../../spec/fixtures/speakers-align/README.md).
+  Omitted or null lists are empty, as in Go. Other types and malformed elements are refused. Without coverage a
+  line falls in a hole; with coverage but no turns it has no overlap.
+  Merge overlapping or touching intervals per original ID before pairing or attributing a line. Pair on rounded
+  nanosecond ticks below 2²² seconds, then numeric ID, first speech and cluster name. Resolve line ties by numeric
+  ID within the reference epsilon (1 ns). Count lines before merging; use the roster to combine seconds and decide
+  certainty. A canonical person with under 20 combined seconds can be minor; a merged-away ID cannot. Check coverage
+  within the supplied duration and use the shared Unicode Han table. Reject invalid timelines, work above 8,388,608
+  interval comparisons (upper bound) or more than 131,072 candidate pairs or returned overlap cells.
+- `agent_highlights` takes `{now, records}`. Filter before deduplicating. Compare windows at nanosecond precision,
+  decay on whole elapsed seconds, and sort Focused by owner or pin priority, then half-point buckets of the rounded
+  score. Cap Focused at 25 and Recently viewed at 15; do not cap Needs you. `seen_at` is a discounted fallback,
+  never a real open. The compact summary omits unset `seen_at` and `state_since`, as in the shared cases. The
+  differential restores those two zero timestamps before comparing with Go's compatibility encoder.
+- `todo_push` takes `{owner, todo}`. Only `answer` can offer distinct, whole options. Promote the recommendation
+  if present before limiting to four. An unknown rule opens the app without actions. Preserve the legacy payload
+  when the rule is absent. Only an accepted HTTP(S) link is forwarded. Compare the projected envelope byte for byte,
+  including escaping, key order and UTC nanoseconds. Alert fitting, transport, authorization and delivery stay outside.
+
+Run the [offline Go differential](tests/alignment_highlights_push_differential.py) from `native/app-core` with
+Python 3.10+ and the server's Go toolchain. Temporary `go test -overlay` files call the real domain methods,
+`agenthighlightsadapt.Project` and `pushburst.DecidePayloadIn`. Inputs include the 35 cases, seeded fleets,
+threshold neighbors, ties, sparse subrecords, future values and refusals. No server checkout changes are needed.
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" python3 -I tests/alignment_highlights_push_differential.py
+```
+
+For an additional Linux Node-API pass, run `bash tests/snapshot_napi.sh` with Node 24, its headers
+(`NODE_INCLUDE_DIR` if not under the Node prefix), a C compiler, a GNU-compatible linker and cached Cargo sources.
+The isolated host link retains the constructor's registration descriptor and name for Node's deferred use. The
+callbacks, argument conversions and return values are the generated binding's. This is not an OHOS device or HAP
+run. The regular core lane uses `host_replay`, checks the OHOS target and verifies the NAPI declarations.
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1867,6 +1912,8 @@ timelines and `persona_core_project_screen_tier_policy` for 29 decision timeline
 14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
 `persona_core_project_meeting_echo` for 25 lines, `persona_core_project_meeting_transcription_problems` for
 nine classifications, `persona_core_project_capability_matrix` for six readiness snapshots,
+`persona_core_project_speakers_align` for 23 timelines, `persona_core_project_agent_highlights` for four rankings
+and `persona_core_project_todo_push` for eight decisions,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -2197,6 +2244,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
 `coreProjectScreenTierLadder`, `coreProjectScreenTierSignals`, `coreProjectScreenTierPolicy`,
 `coreProjectMeetingEcho`, `coreProjectMeetingTranscriptionProblems`, `coreProjectCapabilityMatrix`,
+`coreProjectSpeakersAlign`, `coreProjectAgentHighlights`, `coreProjectTodoPush`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
@@ -2231,7 +2279,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs eighteen ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs 21 ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -2432,6 +2480,74 @@ checks all 262 expanded fixture answers, then the measured batches, 4,096 genera
 (seed 53046) and mutations including duplicate keys and every single-byte scroll substitution. Keep all inputs
 synthetic. Do not capture or print real provider links.
 
+### Projection batches and interleaved comparisons (#53223)
+
+For native maintainers. `batch_hotpaths` reuses the reader meter above. The [36 batches](tests/hotpath_projections.py)
+exercise nine JSON entry points, with identical request bytes for direct Rust, the FFI byte codec, the OHOS string
+codec and the independent C11 call plus free. The frame readers decode and encode actual length-prefixed binary
+messages inside the JSON boundary; the numbers include hex and JSON, not just the binary operations. No JNI, NAPI,
+network, map fetch, rendering or device timing. A sample includes every call in a batch and drops all outputs.
+
+- Approval matrix, 256 commands and locked routes; both directions of every link and video fixture, 256 data and
+  report messages in each direction, all 255 channels, and 64 KiB payloads with full-width offsets or timestamps.
+- To-do outcome and error classification, 256 replies and a 1,024-event settlement with contradictory final events.
+  Read and write 256 mixed comments, including reversed source positions and truncation. Preserve input order rather
+  than sorting. Clip notes at the 4,000 UTF-16 unit boundary, including a pair spanning the cut.
+- Map descriptors and zoom limits, inclusion edges and 512 point transformations. The caller prepares four 16-by-8
+  grids of tile centers at zoom 5, 10, 15 and 20 outside the timer. There is no batch or viewport API in the core.
+- Display ladders across 256 caps and biases, 512 refinement bursts, 480 frames with decode and presentation
+  events and 61 receiver snapshots, and two 512-step policy timelines (mixed evidence vs repeated rebuilds).
+
+On a trusted Linux/glibc host, use the Cargo procedure below with `out=$CARGO_TARGET_DIR` (an empty, absolute
+output directory per revision). Also follow the **Native reader replays** build commands above for each revision,
+including the original C clients and `readers.tsv`. Then, from `native/app-core` in each tree:
+
+```sh
+lib="$CARGO_TARGET_DIR/release"
+python3 -I tests/hotpath_projections.py > "$lib/projections.tsv"
+for mode in time count; do
+    flag=
+    if [ "$mode" = count ]; then flag=-DCOUNT_ALLOC; fi
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pedantic $flag -DPROJECTION_BATCHES \
+        -Icrates/persona-core-ffi/include tests/hotpath_readers.c -L"$lib" -Wl,-rpath,'$ORIGIN' \
+        -lpersona_core -o "$lib/projections-$mode" || exit 1
+done
+python3 -I tests/hotpath_projection_diff.py "$lib"  # single-build preflight only
+```
+
+Set `a` and `b` to the two target directories, `logs` to an empty directory and `cpu` to one idle logical CPU.
+Use the same compiler, machine, features, lockfile and test sources, and no concurrent builds. From `native/app-core`
+in the candidate tree, using Bash and Python 3.10+:
+
+```sh
+set -e
+for suite in readers projections; do cmp "$a/release/$suite.tsv" "$b/release/$suite.tsv"; done
+python3 -I tests/hotpath_projection_diff.py "$a/release" "$b/release"
+for i in 1 2 3 4 5 6; do
+    order='A B'
+    if (( i % 2 == 0 )); then order='B A'; fi
+    for side in $order; do
+        target=$a
+        if [ "$side" = B ]; then target=$b; fi
+        python3 -I tests/hotpath_pairs.py run "$target" "$cpu" > "$logs/$i$side"
+    done
+done
+python3 -I tests/hotpath_pairs.py summary "$logs"/{1..6}{A,B} > "$logs/results.csv"
+```
+
+The runner checks C linkage and uses fresh integration processes for first-use timings and counts. It includes
+all prior controls, including the previous C11 workloads. Keep all 430 warm and 72 first-use rows separate. Pool
+raw nanoseconds by case and build for nearest-rank p50/p95. For first uses, p95 is the maximum of six observations.
+Use `alloc` totals (not rounded summaries) divided by the corresponding iteration count. Wins and ties use the two
+within-pair percentiles. Above, `summary` takes **pair** order, not chronological order. Keep exploratory profiles
+and diagnostic reruns out of the six pairs.
+
+The [differential](tests/hotpath_projection_diff.py) compares both Rust host replies and both C buffers **before**
+JSON parsing, including Rust error text and empty C refusals. It checks all 234 independent cases and 37 reverse
+frames, the 2,645 timed requests, 4,096 generated inputs per entry point (seed 53223), and separate mutations of
+records, headers, frame bodies, duplicate fields, precision and window boundaries. Only the fixture oracle uses
+its original coordinate and display tolerances. Invalid outer JSON may be refused by the Rust host before dispatch.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -2453,7 +2569,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all eighteen tests and 259 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all 21 tests and 367 Rust rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 

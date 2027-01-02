@@ -40,10 +40,10 @@ type Reservation struct {
 
 // Release gives the request back unless Use made it permanent. It is safe to call again.
 func (r *Reservation) Release() {
-	if r == nil || r.token == "" {
+	if r == nil || r.token == "" || r.c == nil || r.c.quotes == nil {
 		return
 	}
-	q := r.c.host.Quotes()
+	q := r.c.quotes
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.held[r.token] == r {
@@ -53,16 +53,19 @@ func (r *Reservation) Release() {
 
 // Use records that the notice went out, for good and past a restart, also when the call it was made in is cancelled.
 func (r *Reservation) Use(ctx context.Context) {
-	if r == nil || r.token == "" {
+	if r == nil || r.token == "" || r.c == nil {
 		return
 	}
 	r.c.useQuote(context.WithoutCancel(ctx), r.token, time.Now())
 }
 
 // takeQuote holds the request token for this decision when it reserves, and otherwise only looks; false when it
-// already rang or another notice holds it.
+// already rang, another notice holds it, or the quotes book is unavailable (fail closed).
 func (c *Component) takeQuote(ctx context.Context, token string, now time.Time) bool {
-	q := c.host.Quotes()
+	if c == nil || c.quotes == nil {
+		return false
+	}
+	q := c.quotes
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	c.loadQuotesLocked(ctx, q)
@@ -82,7 +85,10 @@ func (c *Component) takeQuote(ctx context.Context, token string, now time.Time) 
 }
 
 func (c *Component) useQuote(ctx context.Context, token string, now time.Time) {
-	q := c.host.Quotes()
+	if c == nil || c.quotes == nil {
+		return
+	}
+	q := c.quotes
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	c.loadQuotesLocked(ctx, q)

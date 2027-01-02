@@ -50,6 +50,11 @@ it.
 - `replays`: for each fixture that clients replay with the report switch, the `lanes` that report on it and, per
   surface, the keys of a case's `expected` that hold its number (`value`; a list counts its rows) and its rows (`keys`).
 
+For the explicit cross-client mapping between `spec/fixtures/attention/` (web badge and Persona Link summary) and
+`spec/fixtures/needs-you/` (iOS, Android, and HarmonyOS `AgentsNeedsYou` badge and header), including muted agents,
+`delegating` and supervisor-held cards, quiet task agents, cards without a `needs_you` row, and `hidden_by_directory`,
+see [Cross-client mapping to spec/fixtures/needs-you](../attention/README.md#cross-client-mapping-to-specfixturesneeds-you).
+
 ## The guard
 
 `scripts/test/test_counts_surfaces.py` holds the table to the code and to the plan:

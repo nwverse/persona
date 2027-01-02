@@ -4,20 +4,17 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -1165,262 +1162,6 @@ func SpawnedCaller(t Todo, machine, session string) bool {
 	return false
 }
 
-// InvestigationWriteHost supplies root session, permission and gap facts inside the locked finding write.
-type InvestigationWriteHost interface {
-	ActiveSessionTodoID(machine, session string) string
-	AllowedFindingReview(cur Todo) bool
-	ValidateFindingsSupplement(cur Todo) error
-	ReviewFindingGaps(ctx context.Context, cur Todo, v *Supervision, submitted []RecordedFinding, checks []ReviewCheck) error
-	InvestigationTransitionError(ctx context.Context, cur Todo, v *Supervision) error
-}
-
-// RecordInvestigationFindings stores one worker report and returns the new version and any blocking error.
-func (b *Book) RecordInvestigationFindings(ctx context.Context, id string, now time.Time, worker SessionRef, in []InvestigationFinding, readonly bool, host InvestigationWriteHost, store roundbind.SupervisionStore, persisted bool) (LedgerResult, uint64, error, error) {
-	var blocked error
-	tx, ok, err := b.beginLedgerIf(ctx, id, now, db.TodoSupervisionGuard{}, func(cur Todo) bool {
-		if cur.ClosedForGood() || host.ActiveSessionTodoID(worker.MachineID, worker.SessionID) != cur.ID {
-			blocked = errFindingOwner
-			return false
-		}
-		return true
-	}, true, store, persisted)
-	if err != nil {
-		return LedgerResult{}, 0, nil, err
-	}
-	if !ok {
-		return rejectLedger(tx), 0, blocked, nil
-	}
-	v := tx.v
-	if v.Investigation == nil && readonly {
-		v.Investigation = &InvestigationFindings{Required: true, Items: []RecordedFinding{}}
-	}
-	if v.Investigation == nil {
-		if len(in) == 0 {
-			return rejectLedger(tx), 0, nil, nil
-		}
-		blocked = supervisequeue.ErrFindingsRequireOptIn
-		return rejectLedger(tx), 0, blocked, nil
-	}
-	r := v.Investigation
-	current := tx.t
-	if !r.ReportedAt.IsZero() && now.Before(r.ReportedAt) {
-		blocked = errNewerReport
-		return rejectLedger(tx), 0, blocked, nil
-	}
-	version := r.Version
-	changed := !r.Current(current, v) || r.Worker != worker
-	for _, f := range in {
-		i := slices.IndexFunc(r.Items, func(item RecordedFinding) bool { return item.ID == f.ID })
-		if i >= 0 && r.Items[i].InvestigationFinding == f {
-			continue
-		}
-		next := RecordedFinding{InvestigationFinding: f, ReportedAt: now.UTC()}
-		if i >= 0 {
-			next.BindingVersion = r.Items[i].BindingVersion + 1
-			r.Items[i] = next
-		} else {
-			r.Items = append(r.Items, next)
-		}
-		changed = true
-	}
-	if len(r.Items) > MaxInvestigationFindings {
-		blocked = fmt.Errorf("this report already holds %d investigation findings", MaxInvestigationFindings)
-		return rejectLedger(tx), version, blocked, nil
-	}
-	if !changed {
-		return rejectLedger(tx), version, blocked, nil
-	}
-	version++
-	r.RestartAt = time.Time{}
-	r.Version, r.Round, r.ReportedAt, r.Worker, r.Stale = version, v.Round, now.UTC(), worker, false
-	if len(r.Items) == 0 {
-		r.Confirmed = version
-		r.Items = []RecordedFinding{}
-	}
-	v.Investigation = r
-	out, err := tx.commitChanged()
-	if err != nil {
-		return LedgerResult{}, 0, nil, err
-	}
-	return out, version, blocked, nil
-}
-
-// RecordCloseoutRejection appends a closeout rejection record.
-func (b *Book) RecordCloseoutRejection(ctx context.Context, id string, now time.Time, reason string, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error) {
-	tx, err := b.beginLedger(ctx, id, now, db.TodoSupervisionGuard{}, store, persisted, false)
-	if err != nil {
-		return LedgerResult{}, false, err
-	}
-	if tx.v.Investigation == nil {
-		tx.v.Investigation = &InvestigationFindings{Rejections: &closeoutgate.Rejection{}}
-	} else if tx.v.Investigation.Rejections == nil {
-		tx.v.Investigation.Rejections = &closeoutgate.Rejection{}
-	}
-	tx.v.Investigation.Rejections.Record(reason, now)
-	return tx.commitResult()
-}
-
-// SweepCloseoutRejectionReminders marks the current rejection reminder as reminded.
-func (b *Book) SweepCloseoutRejectionReminders(ctx context.Context, id string, lastAt, now time.Time, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error) {
-	tx, err := b.beginLedger(ctx, id, now, db.TodoSupervisionGuard{}, store, persisted, false)
-	if err != nil {
-		return LedgerResult{}, false, err
-	}
-	if tx.v.Investigation == nil || tx.v.Investigation.Rejections == nil {
-		return rejectLedger(tx), false, nil
-	}
-	changed := tx.v.Investigation.Rejections.MarkRemindedIfCurrent(lastAt, now)
-	if !changed {
-		return rejectLedger(tx), false, nil
-	}
-	return tx.commitResult()
-}
-
-// MaxInvestigationFindings is how many findings one report may hold.
-const MaxInvestigationFindings = 30
-
-var (
-	errFindingOwner = errors.New("the task is no longer open for this reporting Agent")
-	errNewerReport  = errors.New("a newer investigation report is already recorded")
-)
-
-// SameActiveAgents says whether two readings of a to-do name the same links.
-func SameActiveAgents(a, b []TodoAgent) bool {
-	return slices.EqualFunc(a, b, func(x, y TodoAgent) bool {
-		return x.MachineID == y.MachineID && x.SessionID == y.SessionID && x.LinkedAt.Equal(y.LinkedAt)
-	})
-}
-
-// SupplementInvestigationFindings replaces the report after revalidating the current supervisor and workers.
-func (b *Book) SupplementInvestigationFindings(ctx context.Context, id string, at time.Time, findings []InvestigationFinding, cleanReason string, checked []TodoAgent, host InvestigationWriteHost, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error, bool) {
-	var problem error
-	tx, ok, err := b.beginLedgerIf(ctx, id, at, db.TodoSupervisionGuard{}, func(cur Todo) bool {
-		if !host.AllowedFindingReview(cur) {
-			problem = errors.New("only the current supervisor may review the findings")
-			return false
-		}
-		if err := host.ValidateFindingsSupplement(cur); err != nil {
-			problem = err
-			return false
-		}
-		if !SameActiveAgents(activeTodoAgentsSup2(cur), checked) {
-			problem = errors.New("task workers changed while supplementing findings; review it again")
-			return false
-		}
-		return true
-	}, true, store, persisted)
-	if err != nil {
-		return LedgerResult{}, false, err, false
-	}
-	if !ok {
-		return rejectLedger(tx), false, problem, false
-	}
-	now := at
-	items := make([]RecordedFinding, 0, len(findings))
-	for _, f := range findings {
-		items = append(items, RecordedFinding{InvestigationFinding: f, ReportedAt: now})
-	}
-	confirmed := uint64(0)
-	if len(items) == 0 {
-		confirmed = 1
-	}
-	var rejections *closeoutgate.Rejection
-	required := tx.v.Investigation != nil && tx.v.Investigation.Required
-	if tx.v.Investigation != nil {
-		rejections = tx.v.Investigation.Rejections
-	}
-	tx.v.Investigation = &InvestigationFindings{Version: 1, Confirmed: confirmed, Round: tx.v.Round, Required: required,
-		SupervisorRecorded: true, ChannelUnavailableReason: cleanReason, ReportedAt: now, Items: items, Rejections: rejections}
-	out, err := tx.commitChanged()
-	if err != nil {
-		return LedgerResult{}, false, err, false
-	}
-	return out, true, nil, true
-}
-
-// investigationReviewResult carries the detached review outcomes root needs after the commit boundary.
-type investigationReviewResult struct {
-	Commit     LedgerResult
-	BoundNotes []string
-	Current    Todo
-	Report     *InvestigationFindings
-	Problem    error
-}
-
-// ReviewInvestigationFindings applies a supervisor disposition review.
-func (b *Book) ReviewInvestigationFindings(ctx context.Context, id string, at time.Time, in *FindingReview, checks []ReviewCheck, allowStale bool, checkedAgents []TodoAgent, reviewer string, host InvestigationWriteHost, store roundbind.SupervisionStore, persisted bool) (investigationReviewResult, error) {
-	tx, err := b.beginLedger(ctx, id, at, db.TodoSupervisionGuard{}, store, persisted, true)
-	if err != nil {
-		return investigationReviewResult{}, err
-	}
-	var problem error
-	current := tx.t
-	if !host.AllowedFindingReview(current) {
-		problem = errors.New("only the current supervisor may review the findings")
-		tx.abort()
-		return investigationReviewResult{Current: current, Problem: problem}, nil
-	}
-	var boundNotes []string
-	var report *InvestigationFindings
-	if in == nil {
-		report = tx.v.Investigation
-		tx.abort()
-		return investigationReviewResult{Commit: LedgerResult{ledger: *tx.v}, Current: current, Report: report}, nil
-	}
-	canReviewStale := current.HasStaleInvestigationReport() ||
-		(allowStale && SameActiveAgents(activeTodoAgentsSup2(current), checkedAgents))
-	if problem = tx.v.Investigation.Review(current, tx.v, *in, canReviewStale); problem != nil {
-		tx.abort()
-		return investigationReviewResult{Commit: LedgerResult{ledger: *tx.v}, Current: current, Problem: problem, Report: tx.v.Investigation}, nil
-	}
-	for i := range tx.v.Investigation.Items {
-		f := &tx.v.Investigation.Items[i]
-		if f.Disposition.Done == "" {
-			continue
-		}
-		contradiction := slices.ContainsFunc(checks, func(c ReviewCheck) bool { return sameCriterionSup2(c.Criterion, f.Next) && !c.Met })
-		plan := closeoutgate.PlanDoneScopeForClosed(taskapp.FindingDoneWhenHas(tx.v.DoneWhen, f.Next), closeoutgate.CapacityAvailable(len(tx.v.DoneWhen)), current.DoneAt != nil, contradiction)
-		if plan.Skip() {
-			continue
-		}
-		if plan.MarkScoped() {
-			f.Disposition.DoneScoped = true
-			continue
-		}
-		if plan.AppendCriterion() {
-			tx.v.DoneWhen = append(tx.v.DoneWhen, f.Next)
-			boundNotes = append(boundNotes, f.Next)
-		}
-		tx.v.ApplyChecks([]ReviewCheck{{Criterion: f.Next, Met: true, Evidence: f.Disposition.Done}}, at, "supervisor:"+reviewer)
-	}
-	submitted := make([]RecordedFinding, 0, len(in.Dispositions))
-	for _, d := range in.Dispositions {
-		if i := slices.IndexFunc(tx.v.Investigation.Items, func(x RecordedFinding) bool { return x.ID == d.ID }); i >= 0 && strings.TrimSpace(d.WaitTarget) == "" {
-			submitted = append(submitted, tx.v.Investigation.Items[i])
-		}
-	}
-	if gaps := host.ReviewFindingGaps(ctx, current, tx.v, submitted, checks); gaps != nil {
-		problem = gaps
-		tx.abort()
-		return investigationReviewResult{Commit: LedgerResult{ledger: *tx.v}, Current: current, Problem: problem, Report: tx.v.Investigation}, nil
-	}
-	if current.DoneAt != nil {
-		if err := host.InvestigationTransitionError(ctx, current, tx.v); err != nil {
-			problem = err
-			tx.abort()
-			return investigationReviewResult{Commit: LedgerResult{ledger: *tx.v}, Current: current, Problem: problem, Report: tx.v.Investigation}, nil
-		}
-	}
-	if tx.v.Investigation.Rejections != nil {
-		tx.v.Investigation.Rejections.NoteAction(at)
-	}
-	out, err := tx.commitChanged()
-	if err != nil {
-		return investigationReviewResult{}, err
-	}
-	return investigationReviewResult{Commit: out, BoundNotes: boundNotes, Current: current, Report: tx.v.Investigation}, nil
-}
-
 func activeTodoAgentsSup2(t Todo) []TodoAgent {
 	var out []TodoAgent
 	for _, a := range t.Agents {
@@ -1537,25 +1278,6 @@ func (b *Book) ClearSupervisionResumedWhen(ctx context.Context, id string, run *
 	if !changed {
 		return rejectLedger(tx), false, nil
 	}
-	return tx.commitResult()
-}
-
-// MarkInvestigationStale flags the current investigation report stale for a worker resume.
-func (b *Book) MarkInvestigationStale(ctx context.Context, id string, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error) {
-	tx, ok, err := b.beginLedgerIf(ctx, id, time.Now().UTC(), db.TodoSupervisionGuard{}, func(cur Todo) bool {
-		return cur.DoneAt == nil
-	}, true, store, persisted)
-	if err != nil || !ok {
-		if err != nil {
-			return LedgerResult{}, false, err
-		}
-		return rejectLedger(tx), false, nil
-	}
-	if tx.v.Investigation == nil || tx.v.Investigation.Stale || tx.v.Investigation.Version == 0 ||
-		tx.v.State == ReviewUserCheck && tx.v.Investigation.Confirmed == tx.v.Investigation.Version {
-		return rejectLedger(tx), false, nil
-	}
-	tx.v.Investigation.Stale = true
 	return tx.commitResult()
 }
 
@@ -2261,7 +1983,7 @@ type PreviousBrief interface {
 }
 
 // SupervisePlanTask aligns a plan task's ledger with its plan or continued brief.
-func (b *Book) SupervisePlanTask(ctx context.Context, id, supervisor string, multiIssue bool, continues string, doneWhen []string, expectMinutes int, leaderSource bool, previous PreviousBrief, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error) {
+func (b *Book) SupervisePlanTask(ctx context.Context, id, supervisor string, continues string, doneWhen []string, expectMinutes int, leaderSource bool, previous PreviousBrief, store roundbind.SupervisionStore, persisted bool) (LedgerResult, bool, error) {
 	tx, err := b.beginLedger(ctx, id, time.Now().UTC(), db.TodoSupervisionGuard{}, store, persisted, false)
 	if err != nil {
 		return LedgerResult{}, false, err
@@ -2270,13 +1992,6 @@ func (b *Book) SupervisePlanTask(ctx context.Context, id, supervisor string, mul
 		supervisor = tx.v.Supervisor
 	} else if leaderSource {
 		tx.v.SupervisorSource = "plan"
-	}
-	if multiIssue {
-		if tx.v.Investigation == nil {
-			tx.v.Investigation = &InvestigationFindings{}
-		}
-		tx.v.Investigation.Required = true
-		tx.v.Investigation.Items = append([]RecordedFinding{}, tx.v.Investigation.Items...)
 	}
 	if continues == "" {
 		tx.v.Supervisor = supervisor

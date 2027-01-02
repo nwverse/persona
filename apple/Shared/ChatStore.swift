@@ -23,7 +23,14 @@ final class ChatStore {
     /// from `items` in its body redrew on every item.
     var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
-    var tasks = TaskIndex()
+    var tasks = TaskIndex() {
+        didSet {
+            if tasks.started != oldValue.started || tasks.notes.keys != oldValue.notes.keys { backgroundCallsRevision &+= 1 }
+        }
+    }
+    /// Moves when a call is first known to run in the background: such a call has a row of its own
+    /// (`ChatView.foldsIntoRun`), also in a chat whose lines are not keyed by `version`.
+    private(set) var backgroundCallsRevision = 0
     /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
     var latestComputerCall: ChatComputerCall?
     /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
@@ -1285,7 +1292,7 @@ final class ChatStore {
 
     func invalidateSettled() {
         settled = nil
-        prefixRevision = rebuildRevision + 1
+        prefixRevision &+= 1 // a count of its own: two edits with no rebuild between them are two revisions (#53195)
     }
 
     @ObservationIgnored var settled: SettledRows?
