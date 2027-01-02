@@ -541,9 +541,10 @@ export default defineConfig({
   // A node_modules that isn't what package-lock.json pins stops the run before any test (scripts/installed-deps.mjs, #4776).
   // The core-only lane (web/core-only.ts, #13932) leaves the modules' own tests out: their code is not in that build.
   // Each test file's worker reuses the code V8 compiled for jsdom, React and Vitest in earlier ones (src/test-compile-cache.ts).
+  // Every test file waits for already-started dynamic imports to settle before teardown (src/test-dynamic-imports.ts).
   test: {
     globalSetup: ["scripts/installed-deps.mjs"],
-    setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
+    setupFiles: ["src/test-dynamic-imports.ts", "src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
     env: testCompileCacheEnv(),
     execArgv: ["--no-experimental-webstorage"],
     // Cold `beforeAll(() => loadPages())` hooks transform ~150 lazy modules on fresh workers; under parallel CI load

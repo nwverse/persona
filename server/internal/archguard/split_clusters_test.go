@@ -541,6 +541,13 @@ var movedClusters = []struct {
 		"MailClientSettingScoped", "PutMailClientSettingScoped",
 		"ForInstallation",
 	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
 	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
 	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
 	// db.VerifyWriterLease helpers.

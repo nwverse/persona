@@ -9,12 +9,14 @@ import plistlib
 import pty
 import re
 import select
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
@@ -23,9 +25,51 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALL = ROOT / 'scripts/deploy/install.sh'
 FORMER_NAME = 'jar' + 'vis'
 FORMER_PREFIX = FORMER_NAME.upper() + '_'
+# Self-hosted CI runners can experience multi-second disk/scheduling stalls on /tmp; 60s leaves
+# headroom past observed ~35-48s stalls while staying well below the shard suite timeout.
+INSTALL_TIMEOUT_SECONDS = 60
+FIXTURE_SERVER_POLL_INTERVAL = 0.02
+PROXY_ENV_KEYS = frozenset({'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'})
 
 
-def run_with_terminal(argv, env, answers, timeout=30):
+class _FixtureHTTPServer(ThreadingHTTPServer):
+    """Loopback fixture server with larger backlog and no reverse-DNS lookup on bind."""
+    request_queue_size = 64
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+def _decode_output(data):
+    if data is None:
+        return ''
+    if isinstance(data, bytes):
+        return data.decode('utf-8', errors='replace')
+    return data
+
+
+class _InstallTimeoutExpired(subprocess.TimeoutExpired):
+    """TimeoutExpired with captured stdout/stderr and fixture HTTP request diagnostics."""
+    def __init__(self, exc, elapsed, requests):
+        super().__init__(exc.cmd, exc.timeout, output=exc.output, stderr=exc.stderr)
+        self.elapsed = elapsed
+        self.requests = tuple(requests)
+
+    def __str__(self):
+        stdout = _decode_output(self.stdout).strip() or '<empty>'
+        stderr = _decode_output(self.stderr).strip() or '<empty>'
+        reqs = ', '.join(self.requests) if self.requests else '<none>'
+        return (
+            f"{super().__str__()} (elapsed={self.elapsed:.2f}s; fixture_http_requests=[{reqs}])\n"
+            f"--- captured stdout ---\n{stdout}\n"
+            f"--- captured stderr ---\n{stderr}"
+        )
+
+
+def run_with_terminal(argv, env, answers, timeout=INSTALL_TIMEOUT_SECONDS):
     """Runs argv with a pseudo-terminal as its controlling terminal (install.sh asks on /dev/tty), answering each
     (prompt, answer) in turn once the prompt shows; returns (exit code, everything it wrote)."""
     pid, fd = pty.fork()
@@ -79,7 +123,7 @@ HUB_PROGRAMS = ('persona-hub', 'persona-manager')
 class PersonaInstallTests(unittest.TestCase):
     def run_install(self, home, initial='fresh', extra=None, corrupt=False, link=None,
                     node=False, answers=None, legacy_artifacts=False, script=INSTALL, system=None, programs=(), release='1', args=(),
-                    github_latest=False, no_python=False, release_tag=None):
+                    github_latest=False, no_python=False, release_tag=None, timeout=INSTALL_TIMEOUT_SECONDS):
         machine = 'aarch64' if system == 'HarmonyOS' else platform.machine()
         target = {'Darwin': 'darwin', 'Linux': 'linux', 'HarmonyOS': 'linux'}[system or platform.system()] + '-' + {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}[machine]
         name = (FORMER_NAME + 'd-' if legacy_artifacts else 'personad-') + target
@@ -108,16 +152,32 @@ class PersonaInstallTests(unittest.TestCase):
             (downloads / 'SHA256SUMS').write_text(sums)
             if github_latest:
                 (downloads / 'latest.json').write_text(json.dumps({'version': release}))
+            requests_lock = threading.Lock()
+            requests_log = []
+
             class Handler(SimpleHTTPRequestHandler):
                 def __init__(self, *args, **kwargs):
                     super().__init__(*args, directory=str(downloads), **kwargs)
+
+                def log_request(self, code='-', size='-'):
+                    with requests_lock:
+                        requests_log.append(f'{self.command} {self.path} -> {code}')
+
                 def log_message(self, *args):
                     pass
-            server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+            server = _FixtureHTTPServer(('127.0.0.1', 0), Handler)
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={'poll_interval': FIXTURE_SERVER_POLL_INTERVAL},
+                daemon=True,
+            )
             thread.start()
             try:
-                env = {key: value for key, value in os.environ.items() if not key.startswith(('PERSONA_', FORMER_PREFIX))}
+                env = {
+                    key: value for key, value in os.environ.items()
+                    if not key.startswith(('PERSONA_', FORMER_PREFIX)) and key.upper() not in PROXY_ENV_KEYS
+                }
                 env.update({'HOME': str(home),
                             'PERSONA_DL': ('https://github.com/example/project/releases/latest/download' if github_latest
                                            else f'http://127.0.0.1:{server.server_port}'),
@@ -163,9 +223,16 @@ exec /usr/bin/curl -fsSL "http://127.0.0.1:{server.server_port}/$path" -o "$4"
                 env.update(extra or {})
                 if answers is not None:  # with a terminal: install.sh asks, and these answer
                     argv = ['sh', str(script), *args]
-                    code, out = run_with_terminal(argv, env, answers)
+                    code, out = run_with_terminal(argv, env, answers, timeout=timeout)
                     return subprocess.CompletedProcess(argv, code, out, out)
-                return subprocess.run(['sh', str(script), *args], env=env, capture_output=True, text=True, timeout=20)
+                started = time.monotonic()
+                try:
+                    return subprocess.run(['sh', str(script), *args], env=env, capture_output=True, text=True, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    elapsed = time.monotonic() - started
+                    with requests_lock:
+                        seen = list(requests_log)
+                    raise _InstallTimeoutExpired(exc, elapsed, seen) from exc
             finally:
                 server.shutdown()
                 server.server_close()
@@ -205,8 +272,12 @@ exec /usr/bin/curl -fsSL "http://127.0.0.1:{server.server_port}/$path" -o "$4"
                     super().__init__(*args, directory=str(home), **kwargs)
                 def log_message(self, *args):
                     pass
-            srv = ThreadingHTTPServer(('127.0.0.1', 0), ClaudeHandler)
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv = _FixtureHTTPServer(('127.0.0.1', 0), ClaudeHandler)
+            th = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={'poll_interval': FIXTURE_SERVER_POLL_INTERVAL},
+                daemon=True,
+            )
             th.start()
             try:
                 # 1. Installs claude into ~/.local/bin when enabled.
@@ -1004,6 +1075,83 @@ printf 'catalog placeholders preserved in all languages\n'
             self.assertIn('restore', result.stderr)
             self.assertEqual(os.readlink(home / '.persona'), 'missing-external')
             self.assertFalse((home / '.persona').exists())
+
+    def test_run_install_strips_proxy_env_for_loopback_downloads(self):
+        proxy = 'http://127.0.0.1:1'
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with patch.dict(os.environ, {'HTTP_PROXY': proxy, 'http_proxy': proxy, 'ALL_PROXY': proxy, 'NO_PROXY': ''}):
+                result = self.run_install(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home / '.persona/bin/personad').is_file())
+
+    def test_run_install_timeout_includes_captured_output_and_http_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            stalled = home / 'stalled-install.sh'
+            stalled.write_text(
+                '#!/bin/sh\n'
+                'curl -fsSL "$PERSONA_DL/SHA256SUMS" -o /dev/null\n'
+                'printf "installer stdout progress\\n"\n'
+                'printf "installer stderr progress\\n" >&2\n'
+                'exec sleep 60\n'
+            )
+
+            def run_and_timeout_after_output(cmd, *, env, capture_output, text, timeout):
+                # Synchronize on the real HTTP request and output lines before starting the short
+                # timeout so runner startup/scheduling stalls cannot race with the assertions.
+                with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    out_fd = proc.stdout.fileno()
+                    err_fd = proc.stderr.fileno()
+                    out_buf = bytearray()
+                    err_buf = bytearray()
+                    open_fds = [out_fd, err_fd]
+                    deadline = time.monotonic() + timeout
+                    while (b'installer stdout progress\n' not in out_buf
+                           or b'installer stderr progress\n' not in err_buf):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            proc.kill()
+                            tail_out, tail_err = proc.communicate()
+                            self.fail(
+                                f'stalled fixture did not emit expected output within {timeout}s: '
+                                f'stdout={bytes(out_buf) + tail_out!r} stderr={bytes(err_buf) + tail_err!r}'
+                            )
+                        if not open_fds:
+                            code = proc.wait(timeout=remaining)
+                            self.fail(
+                                f'stalled fixture exited early ({code}): '
+                                f'stdout={bytes(out_buf)!r} stderr={bytes(err_buf)!r}'
+                            )
+                        ready, _, _ = select.select(open_fds, [], [], min(remaining, 0.2))
+                        for fd in ready:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                open_fds.remove(fd)
+                            elif fd == out_fd:
+                                out_buf.extend(chunk)
+                            else:
+                                err_buf.extend(chunk)
+                    try:
+                        proc.communicate(timeout=0.05)
+                    except subprocess.TimeoutExpired as exc:
+                        proc.kill()
+                        tail_out, tail_err = proc.communicate()
+                        raise subprocess.TimeoutExpired(
+                            cmd,
+                            0.05,
+                            output=bytes(out_buf) + (exc.output or b'') + (tail_out or b''),
+                            stderr=bytes(err_buf) + (exc.stderr or b'') + (tail_err or b''),
+                        ) from None
+                    self.fail('stalled fixture exited instead of timing out')
+
+            with patch.object(subprocess, 'run', side_effect=run_and_timeout_after_output):
+                with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                    self.run_install(home, script=stalled)
+            message = str(ctx.exception)
+            self.assertIn('GET /SHA256SUMS -> 200', message)
+            self.assertIn('installer stdout progress', message)
+            self.assertIn('installer stderr progress', message)
 
 
 if __name__ == '__main__':

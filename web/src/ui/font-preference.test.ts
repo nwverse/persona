@@ -145,6 +145,8 @@ describe("browser-local font preference", () => {
     const loadFaces = vi.fn(async () => undefined);
     const loadSerif = vi.fn(async () => undefined);
     vi.doMock("./font-faces", () => ({ loadFontFaces: loadFaces, loadSerifFontFaces: loadSerif }));
+    // jsdom has no requestIdleCallback; the 150 ms timer used instead can fire after this file's window is gone.
+    vi.stubGlobal("requestIdleCallback", vi.fn());
     try {
       vi.resetModules();
       await import("./font-startup");
@@ -160,6 +162,7 @@ describe("browser-local font preference", () => {
       expect(loadFaces).toHaveBeenCalledTimes(2);
       expect(loadSerif).toHaveBeenCalledTimes(1);
     } finally {
+      vi.unstubAllGlobals();
       vi.doUnmock("./font-faces");
       vi.resetModules();
     }
