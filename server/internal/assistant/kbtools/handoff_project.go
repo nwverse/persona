@@ -38,8 +38,8 @@ func HandoffLeader(origin, project, todoOrigin, todoProject string, found bool, 
 
 // ResolveHandoffProject reports whether authorization depends on the live
 // direction binding. A directory match never serves as proof of that binding.
-func ResolveHandoffProject(ctx context.Context, host Host, explicit, machine, dir string, leader func(context.Context) string) (project string, directionRequired bool) {
-	e, err := host.Knowledge(ctx)
+func (c *Component) ResolveHandoffProject(ctx context.Context, explicit, machine, dir string, leader func(context.Context) string) (project string, directionRequired bool) {
+	e, err := c.knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil {
 		return strings.TrimSpace(explicit), false // an unavailable store must not drop the project the task names
 	}
@@ -53,7 +53,7 @@ func ResolveHandoffProject(ctx context.Context, host Host, explicit, machine, di
 	}
 	matched := memoryapp.UniqueProjectSlug(slugs)
 	var leaderSlug string
-	if strings.TrimSpace(explicit) == "" && matched == "" {
+	if strings.TrimSpace(explicit) == "" && matched == "" && leader != nil {
 		leaderSlug = leader(ctx)
 	}
 	project = memoryapp.ResolveHandoffProject(explicit, matched, leaderSlug, func(slug string) bool {

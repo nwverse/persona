@@ -98,9 +98,27 @@ func (h *fakeHost) ListRank(importance string, relevance int) string {
 	return fmt.Sprintf("<%s|%d>", importance, relevance)
 }
 
+func (h *fakeHost) options(extra ...Option) []Option {
+	opts := make([]Option, 0, 3+len(extra))
+	opts = append(opts,
+		WithKnowledge(h.Knowledge),
+		WithAccessPolicy(h.OutwardReader, h.CheckWrite),
+		WithFormatting(h.MinutesActionLines, h.RecapActionLines, h.ListRank),
+	)
+	return append(opts, extra...)
+}
+
+func (h *fakeHost) component(opts ...Option) *Component {
+	return New(h, h.options(opts...)...)
+}
+
+func (h *fakeHost) componentWithSync(backend any, opts ...Option) *Component {
+	return NewWithSync(h, backend, h.options(opts...)...)
+}
+
 func (h *fakeHost) tool(t *testing.T, ctx context.Context, name, args string) string {
 	t.Helper()
-	out, err := New(h).Tool(ctx, name, json.RawMessage(args))
+	out, err := h.component().Tool(ctx, name, json.RawMessage(args))
 	if err != nil {
 		t.Fatalf("%s %s: %v", name, args, err)
 	}
@@ -244,7 +262,7 @@ func TestKBDocsForAnOutwardReader(t *testing.T) {
 	if got := ids(h.tool(t, ctx, "kb_list", `{"kind":"docs"}`)); !slices.Equal(got, []string{"doc-notes"}) {
 		t.Fatalf("an outward reader's docs: %q", got)
 	}
-	if _, err := New(h).Tool(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"doc-private"}`)); !errors.Is(err, kb.ErrNotFound) {
+	if _, err := h.component().Tool(ctx, "kb_get", json.RawMessage(`{"kind":"docs","id":"doc-private"}`)); !errors.Is(err, kb.ErrNotFound) {
 		t.Fatalf("an outward reader's kb_get of a sensitive document: %v", err)
 	}
 	if got := h.tool(t, ctx, "kb_get", `{"kind":"docs","id":"doc-notes"}`); !strings.Contains(got, "Team notes") {
@@ -284,7 +302,7 @@ func TestKBSearch(t *testing.T) {
 	if got := h.tool(t, ctx, "kb_search", `{"query":"  "}`); searchBody(got) != i18n.T(i18n.Default, "assistant-kb_tools.search_empty_no_query") {
 		t.Fatalf("a search for nothing: %q", got)
 	}
-	if _, err := New(h).Tool(ctx, "kb_search", json.RawMessage(`{"query":"x","kind":"files"}`)); err == nil ||
+	if _, err := h.component().Tool(ctx, "kb_search", json.RawMessage(`{"query":"x","kind":"files"}`)); err == nil ||
 		err.Error() != `kind "files": one of projects, chats, people, docs, meetings, events, recordings, topics` {
 		t.Fatalf("an unknown kind: %v", err)
 	}
@@ -318,7 +336,7 @@ func TestKBGetNamesTheRecordingsAtAnItem(t *testing.T) {
 	putRecording(t, h.e.Store, kb.Recording{ID: "rec-private", Name: "Sync, private", StartedAt: at.Add(time.Hour), Duration: 60, Device: "mac", Kind: kb.RecordingMeeting, Meeting: ref}, `{"private":true}`)
 	putRecording(t, h.e.Store, kb.Recording{ID: "rec-elsewhere", Name: "Other", StartedAt: at, Duration: 60, Device: "mac"}, "")
 
-	c := New(h)
+	c := h.component()
 	want := "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n" +
 		"- rec-private · Sync, private 2026-12-02 11:00 1min mac\n" +
 		"- rec-public · Sync, public 2026-12-02 10:00 30min iphone minutes\n"
@@ -404,7 +422,7 @@ func TestKBUnderARoomScope(t *testing.T) {
 		t.Fatalf("a room's kb_get of a recording marked not private: %q", got)
 	}
 	for _, args := range []string{`{"kind":"recordings","id":"rec-private"}`, `{"kind":"projects","id":"orchard"}`} {
-		if out, err := New(h).Tool(room, "kb_get", json.RawMessage(args)); !errors.Is(err, kb.ErrNotFound) {
+		if out, err := h.component().Tool(room, "kb_get", json.RawMessage(args)); !errors.Is(err, kb.ErrNotFound) {
 			t.Fatalf("a room's kb_get %s: %q %v", args, out, err)
 		}
 	}
@@ -423,22 +441,22 @@ func TestKBUpdate(t *testing.T) {
 	refused := errors.New("this carries sensitive information")
 	h.checkErr = refused
 	blocked := `{"kind":"projects","id":"Health","goal":"HRV 50ms"}`
-	if _, err := New(h).Tool(ctx, "kb_update", json.RawMessage(blocked)); !errors.Is(err, refused) {
+	if _, err := h.component().Tool(ctx, "kb_update", json.RawMessage(blocked)); !errors.Is(err, refused) {
 		t.Fatalf("a refused write: %v", err)
 	}
 	if out := h.tool(t, ctx, "kb_list", `{"kind":"projects"}`); strings.Contains(out, "Health") || !strings.Contains(out, "Garden") {
 		t.Fatalf("projects after a refused write: %q", out)
 	}
 	h.checkErr = nil
-	if _, err := New(h).Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","writer":"fake"}`)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := h.component().Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","writer":"fake"}`)); err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("an update that does not parse: %v", err)
 	}
-	if _, err := New(h).Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","ack_timeline_through":1,"goal":"x"}`)); err == nil ||
+	if _, err := h.component().Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","ack_timeline_through":1,"goal":"x"}`)); err == nil ||
 		!strings.Contains(err.Error(), "standalone project update") {
 		t.Fatalf("an acknowledgement with another field: %v", err)
 	}
 	missing := `{"kind":"topics","id":"Nowhere","note":"x"}`
-	if _, err := New(h).Tool(ctx, "kb_update", json.RawMessage(missing)); !errors.Is(err, kb.ErrNotFound) {
+	if _, err := h.component().Tool(ctx, "kb_update", json.RawMessage(missing)); !errors.Is(err, kb.ErrNotFound) {
 		t.Fatalf("an update of a topic that is not there: %v", err)
 	}
 	if asked := h.Asked(); !slices.Equal(asked, []string{"check " + args, "check " + blocked, "rank  0", "check " + missing}) { // the list after the refused write
@@ -450,7 +468,7 @@ func TestKBUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &fakeHost{FakeBase: h.FakeBase, e: &kb.Engine{Store: ro}}
-	if _, err := New(r).Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","goal":"x"}`)); !errors.Is(err, kb.ErrReadOnly) {
+	if _, err := r.component().Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"Garden","goal":"x"}`)); !errors.Is(err, kb.ErrReadOnly) {
 		t.Fatalf("an update of a read-only knowledge base: %v", err)
 	}
 	if asked := r.Asked(); len(asked) != 0 {
@@ -550,7 +568,7 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 	financeCtx := WithWriteInspect(context.Background(), func(text string) ([]string, error) {
 		return sceneuse.EvaluateKBWrite(tables, sceneuse.InfoUse{Categories: []string{"finance"}, Known: true}, outboundscan.CredentialKinds(text), nil)
 	})
-	out, err := New(h).Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"docs","id":"annual-note","note":"Personal tax reserve note"}`))
+	out, err := h.component().Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"docs","id":"annual-note","note":"Personal tax reserve note"}`))
 	if err != nil {
 		t.Fatalf("sensitive topic kb_update refused unexpectedly: %v", err)
 	}
@@ -562,7 +580,7 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 		t.Fatalf("stored doc metadata = %+v", doc)
 	}
 	h.outward = true
-	if _, err := New(h).Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"docs","id":"annual-note"}`)); !errors.Is(err, kb.ErrNotFound) {
+	if _, err := h.component().Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"docs","id":"annual-note"}`)); !errors.Is(err, kb.ErrNotFound) {
 		t.Fatalf("outward kb_get on newly marked sensitive doc = %v, want ErrNotFound", err)
 	}
 	h.outward = false
@@ -573,19 +591,19 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 	_ = h.e.Store.PutPerson(&kb.Person{ID: "p-rel", Name: "Jordan", Note: "Initial note"})
 	_ = h.e.Store.PutItem(&kb.Item{Kind: kb.KindMeeting, ID: "m-med", Title: "Medical Sync", At: now, Seen: now})
 	_ = h.e.Store.PutItem(&kb.Item{Kind: kb.KindEvent, ID: "e-tax", Title: "Tax Appointment", At: now, Seen: now})
-	if _, err := New(h).Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"proj-fin","log":"OutwardHideTokenProj personal mortgage"}`)); err != nil {
+	if _, err := h.component().Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"proj-fin","log":"OutwardHideTokenProj personal mortgage"}`)); err != nil {
 		t.Fatalf("sensitive project kb_update: %v", err)
 	}
-	if _, err := New(h).Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"proj-fin","tags":["work"]}`)); err != nil {
+	if _, err := h.component().Tool(context.Background(), "kb_update", json.RawMessage(`{"kind":"projects","id":"proj-fin","tags":["work"]}`)); err != nil {
 		t.Fatalf("replace project tags: %v", err)
 	}
-	if _, err := New(h).Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"people","id":"p-rel","note":"OutwardHideTokenPerson private family budget"}`)); err != nil {
+	if _, err := h.component().Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"people","id":"p-rel","note":"OutwardHideTokenPerson private family budget"}`)); err != nil {
 		t.Fatalf("sensitive person kb_update: %v", err)
 	}
-	if _, err := New(h).Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"meetings","id":"m-med","note":"OutwardHideTokenMeeting lab review"}`)); err != nil {
+	if _, err := h.component().Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"meetings","id":"m-med","note":"OutwardHideTokenMeeting lab review"}`)); err != nil {
 		t.Fatalf("sensitive meeting kb_update: %v", err)
 	}
-	if _, err := New(h).Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"events","id":"e-tax","note":"OutwardHideTokenEvent tax filing"}`)); err != nil {
+	if _, err := h.component().Tool(financeCtx, "kb_update", json.RawMessage(`{"kind":"events","id":"e-tax","note":"OutwardHideTokenEvent tax filing"}`)); err != nil {
 		t.Fatalf("sensitive event kb_update: %v", err)
 	}
 	h.outward = true
@@ -595,13 +613,13 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 		{kb.KindMeeting, "m-med", "OutwardHideTokenMeeting"},
 		{kb.KindEvent, "e-tax", "OutwardHideTokenEvent"},
 	} {
-		if _, err := New(h).Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"`+tc.kind+`","id":"`+tc.id+`"}`)); !errors.Is(err, kb.ErrNotFound) {
+		if _, err := h.component().Tool(context.Background(), "kb_get", json.RawMessage(`{"kind":"`+tc.kind+`","id":"`+tc.id+`"}`)); !errors.Is(err, kb.ErrNotFound) {
 			t.Fatalf("outward kb_get %s/%s = %v, want ErrNotFound", tc.kind, tc.id, err)
 		}
-		if out, err := New(h).Tool(context.Background(), "kb_list", json.RawMessage(`{"kind":"`+tc.kind+`"}`)); err != nil || strings.Contains(out, tc.id) {
+		if out, err := h.component().Tool(context.Background(), "kb_list", json.RawMessage(`{"kind":"`+tc.kind+`"}`)); err != nil || strings.Contains(out, tc.id) {
 			t.Fatalf("outward kb_list %s leaked %s: err=%v out=%q", tc.kind, tc.id, err, out)
 		}
-		if out, err := New(h).Tool(context.Background(), "kb_search", json.RawMessage(`{"query":"`+tc.token+`"}`)); err != nil || !strings.Contains(out, `"total_candidates":0`) || strings.Contains(out, tc.id) {
+		if out, err := h.component().Tool(context.Background(), "kb_search", json.RawMessage(`{"query":"`+tc.token+`"}`)); err != nil || !strings.Contains(out, `"total_candidates":0`) || strings.Contains(out, tc.id) {
 			t.Fatalf("outward kb_search %s leaked %s: err=%v out=%q", tc.kind, tc.token, err, out)
 		}
 	}
@@ -611,7 +629,7 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 	credCtx := WithWriteInspect(context.Background(), func(text string) ([]string, error) {
 		return sceneuse.EvaluateKBWrite(tables, sceneuse.InfoUse{Known: true}, outboundscan.CredentialKinds(text), nil)
 	})
-	_, err = New(h).Tool(credCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"secret-leak","log":"api_key=`+"sk-"+`proj-synthetic0123456789abcdef"}`))
+	_, err = h.component().Tool(credCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"secret-leak","log":"api_key=`+"sk-"+`proj-synthetic0123456789abcdef"}`))
 	if err == nil || !strings.Contains(err.Error(), "plaintext credentials") || !strings.Contains(err.Error(), "api_token") || !strings.Contains(err.Error(), "credential_assignment") {
 		t.Fatalf("credential kb_update err = %v, want observable credential refusal", err)
 	}
@@ -632,7 +650,7 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 		}
 		return sceneuse.EvaluateKBWrite(tables, info, outboundscan.CredentialKinds(text), nil)
 	})
-	_, err = New(h).Tool(healthCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"health-leak","log":"Checkup follow-up"}`))
+	_, err = h.component().Tool(healthCtx, "kb_update", json.RawMessage(`{"kind":"projects","id":"health-leak","log":"Checkup follow-up"}`))
 	if err == nil || !strings.Contains(err.Error(), "scene: kb_write") || !strings.Contains(err.Error(), "rule: deny") || !strings.Contains(err.Error(), "categories: health") {
 		t.Fatalf("health-denied kb_update err = %v, want observable scene/rule/categories", err)
 	}
@@ -646,12 +664,12 @@ func TestKBUpdateWriteInspectSensitivityAndCredentials(t *testing.T) {
 func TestKBToolErrors(t *testing.T) {
 	h := newHost(t)
 	ctx := context.Background()
-	if _, err := New(h).Tool(ctx, "kb_nope", json.RawMessage(`{}`)); err == nil || err.Error() != "unknown tool kb_nope" {
+	if _, err := h.component().Tool(ctx, "kb_nope", json.RawMessage(`{}`)); err == nil || err.Error() != "unknown tool kb_nope" {
 		t.Fatalf("an unknown tool: %v", err)
 	}
 	h.kbErr = errors.New("the knowledge base is off")
 	for _, name := range []string{"kb_search", "kb_list", "kb_get", "kb_update", "kb_nope"} {
-		if _, err := New(h).Tool(ctx, name, json.RawMessage(`{}`)); !errors.Is(err, h.kbErr) {
+		if _, err := h.component().Tool(ctx, name, json.RawMessage(`{}`)); !errors.Is(err, h.kbErr) {
 			t.Fatalf("%s with no knowledge base: %v", name, err)
 		}
 	}
@@ -928,7 +946,7 @@ func TestKBListLongFieldsKeepStatus(t *testing.T) {
 }
 
 func TestKBGetArgumentErrors(t *testing.T) {
-	c := New(newHost(t))
+	c := newHost(t).component()
 	for input, want := range map[string]string{
 		`{"identifier":"doc"}`: `unknown field "identifier"`,
 		`{"kind":"docs"}`:      "requires id",

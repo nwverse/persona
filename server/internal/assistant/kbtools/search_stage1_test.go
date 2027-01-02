@@ -16,7 +16,7 @@ func TestSearchToolQueueTimeoutReturnsTheQueueMessage(t *testing.T) {
 	t.Cleanup(func() { kbSearchBudget = oldBudget })
 
 	h := newHost(t)
-	c := New(h)
+	c := h.component()
 	_, err := c.Tool(context.Background(), "kb_search", json.RawMessage(`{"query":"queue-timeout-canary"}`))
 	if err == nil {
 		t.Fatal("an expired search admission unexpectedly succeeded")
@@ -29,7 +29,7 @@ func TestSearchToolQueueTimeoutReturnsTheQueueMessage(t *testing.T) {
 
 func TestSearchToolParentCancellationIsReturned(t *testing.T) {
 	h := newHost(t)
-	c := New(h)
+	c := h.component()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := c.Tool(ctx, "kb_search", json.RawMessage(`{"query":"parent-cancel-canary"}`))

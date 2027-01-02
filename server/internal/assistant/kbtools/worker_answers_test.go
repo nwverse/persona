@@ -54,7 +54,7 @@ func TestWorkerSeesNewAnswerBesideWithdrawnDecision(t *testing.T) {
 	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: p.AllSharedProjects, Entries: entries}}
 	})
-	search := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true })).WorkerSearch(func(context.Context) (string, string) { return "task", "beta" }, t.Logf)
+	search := h.componentWithSync(reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true })).WorkerSearch(func(context.Context) (string, string) { return "task", "beta" }, t.Logf)
 	// Repeated questions of one task have no quota.
 	for range 21 {
 		rows, status, _ := search(t.Context(), "Which PR is the browser gate?")

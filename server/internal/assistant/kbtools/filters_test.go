@@ -108,7 +108,7 @@ func TestKBEntryFilters(t *testing.T) {
 			t.Fatal(out)
 		}
 		for _, bad := range []string{`"since":"7d"`, `"since":"2026-01-02T00:00:00+08:60"`, `"until":"2026-01-02T00:00:00+24:00"`, `"until":"2026-01-01T00:00:00"`, `"source":1`, `"status":"wrong"`, `"body_state":["unknown"]`, `"since":"2026-01-02T00:00:00+08:00","until":"2026-01-01T16:00:00Z"`, `"since":"2026-01-02T00:00:00Z","until":"2026-01-01T17:00:00Z"`} {
-			if _, err := New(h).Tool(t.Context(), tool, json.RawMessage(`{"kind":"docs","query":"needle-id",`+bad+`}`)); err == nil {
+			if _, err := h.component().Tool(t.Context(), tool, json.RawMessage(`{"kind":"docs","query":"needle-id",`+bad+`}`)); err == nil {
 				t.Fatalf("%s accepted %s", tool, bad)
 			}
 		}
@@ -136,7 +136,7 @@ func TestKBStructuredScopeAndValidation(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if _, err := New(h).Tool(t.Context(), "kb_search", json.RawMessage(`{"query":"private-marker","format":"html"}`)); err == nil {
+	if _, err := h.component().Tool(t.Context(), "kb_search", json.RawMessage(`{"query":"private-marker","format":"html"}`)); err == nil {
 		t.Fatal("accepted invalid format")
 	}
 }

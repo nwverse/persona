@@ -34,6 +34,17 @@ type CallerAuthority interface {
 	RetireCallerFacts(ctx context.Context) (CallerFacts, error)
 }
 
+// CallerAuthorityFunc adapts a function to CallerAuthority.
+type CallerAuthorityFunc func(ctx context.Context) (CallerFacts, error)
+
+// RetireCallerFacts calls f(ctx); a nil function fails closed with an empty CallerFacts.
+func (f CallerAuthorityFunc) RetireCallerFacts(ctx context.Context) (CallerFacts, error) {
+	if f == nil {
+		return CallerFacts{}, nil
+	}
+	return f(ctx)
+}
+
 // AuthorizeRetire decides whether the caller may tombstone slug's records and returns the writer tag to store on the
 // tombstone (kb.ProjectMemoryOwner or kb.ProjectMemoryLeader). slug is the canonical stable identifier of the
 // requested target. A leader is allowed only on an exact slug match with its own binding: the binding is the same

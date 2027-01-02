@@ -22,7 +22,7 @@ import (
 // and keeps the engine's order.
 func (c *Component) WorkerSearch(authorize func(context.Context) (string, string), logf func(string, ...any)) knowledge.MemorySearch {
 	return func(ctx context.Context, query string) ([]assistantwire.KBAgentMatch, string, bool) {
-		if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) {
+		if !memoryQueryAllowed(query) || c.outwardReader(ctx) {
 			return nil, "", false
 		}
 		start := time.Now()
@@ -38,7 +38,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 			return nil, "", false
 		}
 		scope.project = project
-		e, err := c.host.Knowledge(ctx)
+		e, err := c.knowledge(ctx)
 		if err != nil || e == nil || e.Store == nil || project != "" && !workerProject(e, project) {
 			return nil, "", false
 		}
@@ -54,7 +54,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 			return nil, "unavailable", false
 		}
 		id, p := authorize(ctx)
-		allowed := id == task && p == project && !c.host.OutwardReader(ctx) && (!scope.all || c.crossProjectSearch(ctx))
+		allowed := id == task && p == project && !c.outwardReader(ctx) && (!scope.all || c.crossProjectSearch(ctx))
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
@@ -65,7 +65,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 		if len(facts) == 0 {
 			return nil, "empty", false
 		}
-		note := i18n.T(c.host.Lang(ctx), "assistant-settings_tool.agent_memory_notice")
+		note := i18n.T(c.lang(ctx), "assistant-settings_tool.agent_memory_notice")
 		rows := make([]assistantwire.KBAgentMatch, 0, len(facts))
 		for _, fact := range facts {
 			text := memoryapp.FactLine(fact.Assistant("").Text)
@@ -187,15 +187,15 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 	trace.outcome = "todo_denied"
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
-	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
+	if !memoryQueryAllowed(query) || c.outwardReader(ctx) || !authorize(ctx) {
 		if !memoryQueryAllowed(query) {
 			trace.outcome = "query_denied"
-		} else if c.host.OutwardReader(ctx) {
+		} else if c.outwardReader(ctx) {
 			trace.outcome = "outward_reader"
 		}
 		return nil, nil
 	}
-	e, err := c.host.Knowledge(ctx)
+	e, err := c.knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil {
 		trace.outcome = "knowledge_unavailable"
 		return nil, nil
@@ -238,7 +238,7 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 	}
 	selectedFacts := slices.DeleteFunc(facts, func(fact memoryapp.Entry) bool { return !selected[fact.Assistant(lang).ID] })
 	return rows, func(send context.Context) bool {
-		if send.Err() != nil || c.host.OutwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
+		if send.Err() != nil || c.outwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
 			return false
 		}
 		visible := scope.visible(send, c.sessionPlaces, e, selectedFacts, &workerRecallCounts{})
