@@ -58,6 +58,9 @@ val secondaryPlacementGroups = listOf(
     SecondaryPlacementGroup(R.string.settings_layout_spaces_actions, listOf(
         SecondaryPlacementRegion.SpacesActions to R.string.settings_layout_spaces_actions,
     )),
+    SecondaryPlacementGroup(R.string.settings_layout_front_lane_receipt, listOf(
+        SecondaryPlacementRegion.FrontLaneReceipt to R.string.settings_layout_front_lane_receipt,
+    )),
 )
 
 /** Drawn at their own place in the page or not at all: there is no menu for More to move them to. */
@@ -175,4 +178,6 @@ val SecondaryAction.layoutLabel: Int get() = when (this) {
     SecondaryAction.SpaceArchive -> R.string.settings_layout_action_space_archive
     SecondaryAction.SidebarSearch -> R.string.settings_layout_action_sidebar_search
     SecondaryAction.MainEditTags -> R.string.settings_layout_action_main_edit_tags
+    SecondaryAction.FrontLaneLeadChat -> R.string.settings_layout_action_front_lane_lead_chat
+    SecondaryAction.FrontLaneTakeBack -> R.string.settings_layout_action_front_lane_take_back
 }

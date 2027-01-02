@@ -64,6 +64,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.draftPlaceholder
+import persona.core.contracts.frontLane
 import persona.core.contracts.parseTime
 import persona.core.designsystem.DayLine
 import persona.core.designsystem.JButton
@@ -154,6 +155,16 @@ internal class AssistantTaskHost(
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
     /** The bound agents that were put away for good, which have no row in [sessions] ([TasksStore.archivedAgents]). */
     val archived: Set<SessionKey> = emptySet(),
+    /**
+     * Sends a message that waits for a direction's lead to this conversation instead (#52083, "Send to Persona
+     * instead"); null where nothing can send for the host, and the receipt then has no such button.
+     */
+    val onFrontLaneBack: (suspend (persona.core.contracts.FrontLaneReceipt) -> Unit)? = null,
+    /**
+     * The take-backs that still show among this conversation's outgoing messages ([frontLaneBacksShown]), read in
+     * composition: each is the one copy of its words, so its receipt leaves them out.
+     */
+    val frontLaneBacks: () -> Set<FrontLaneBack> = { emptySet() },
 ) {
     /** Each session's first card ([firstBySession]). */
     val cards: Map<SessionKey, persona.core.contracts.Interaction> by lazy { pending.ownerPendingCards().firstBySession() }
@@ -324,7 +335,8 @@ private fun FeedLine(item: FeedItem, host: AssistantTaskHost) {
             "message" -> if (item.ref != null && item.id !in later) MessageCard(item, host, todos)
             // A live card: drawn where it was created, as the hub's latest version of it (docs/assistant/assistant-views.md "Live cards").
             "view" -> item.ref?.let { id -> persona.core.designsystem.LocalViewBlocks.current?.live?.invoke(id) }
-            "notice" -> NoticeLine(item)
+            // A message the front lane took beside the busy conversation (#52083) is in no transcript: this line is it.
+            "notice" -> item.frontLane?.let { FrontLaneLine(item, it, host) } ?: NoticeLine(item)
         }
         if (item.kind == "routed" && !item.sentByPersona && !item.field("new_agent").isNullOrBlank())
             NewAgentHandoff(item, title, todos.firstOrNull { it.id == item.ref }, host)

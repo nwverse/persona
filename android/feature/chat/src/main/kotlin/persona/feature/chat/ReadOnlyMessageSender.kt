@@ -33,4 +33,12 @@ internal class ReadOnlyMessageSender(source: MessageSender, private val refusal:
     ) {
         throw IllegalStateException(refusal)
     }
+    override suspend fun sendTypedInMain(
+        session: SessionKey, text: String, clientMessageId: String, launcher: String?, model: String?, steer: Boolean?,
+    ) {
+        throw IllegalStateException(refusal)
+    }
+    override suspend fun takeBackFromLead(session: SessionKey, text: String, clientMessageId: String, back: String, part: Int?): Boolean {
+        throw IllegalStateException(refusal)
+    }
 }

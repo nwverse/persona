@@ -103,6 +103,26 @@ object UIPlacementsReleasedGen {
                 ),
             ),
         ),
+        "core/conversation.front-lane-receipt" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/conversation.front-lane-receipt",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/conversation.front-lane-lead-chat", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.front-lane-take-back", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/conversation.front-lane-receipt",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/conversation.front-lane-lead-chat", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.front-lane-take-back", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+        ),
         "core/message.footer" to mapOf(
             "android:compact" to UIPlacementReleasedRegion(
                 regionId = "core/message.footer",

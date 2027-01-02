@@ -90,6 +90,7 @@ class HttpChatComposerService internal constructor(
             if (message.applySwitch) put("apply_switch", true)
             message.via?.let { put("via", it) }
             message.steer?.let { put("steer", it) }
+            message.frontLaneFields.forEach { (name, value) -> put(name, value) }
             if (message.images.isNotEmpty()) {
                 put("images", buildJsonArray {
                     message.images.forEach { image ->
@@ -124,6 +125,11 @@ class HttpChatComposerService internal constructor(
                             catch (_: Exception) { /* A later session snapshot also carries the queue. */ }
                         }
                         return@use later.result
+                    }
+                    if (answeredBeside(fields)) {
+                        // Taken beside the busy main conversation (#52083): the feed has the message, and no line comes.
+                        refused.remove(message.clientMessageId)
+                        return@use MessageTransportResult.AnsweredBeside
                     }
                     try { transport.onAccepted(message.session, fields) }
                     catch (cancelled: CancellationException) { throw cancelled }
@@ -175,7 +181,8 @@ class HttpChatComposerService internal constructor(
         if (!readyToSend.value) throw ComposerOperationException(CoreText.of(Key.ComposerOffline))
         // The refused id is spent: the hub answers it again from its first try (the 409, or op_id_reused once
         // clear_draft is added), so the retry goes under a new one, as on iOS.
-        val retry = original.copy(clearDraft = clearable, opId = UUID.randomUUID().toString())
+        // A message sent again under a new id follows none (#52083): a later try of this id is built without it.
+        val retry = original.copy(clearDraft = clearable, opId = UUID.randomUUID().toString(), frontLaneFollows = null)
         onRetryStart(clientMessageId, retry.opId)
         onRetryDelivery(clientMessageId, ComposerDelivery(DeliveryState.Sending), retry.opId, null)
         record(original, ComposerDelivery(DeliveryState.Sending))
@@ -187,7 +194,8 @@ class HttpChatComposerService internal constructor(
             throw cancelled
         }
         val outcome = when (result) {
-            MessageTransportResult.Accepted -> ComposerDelivery(DeliveryState.Sent)
+            // AnsweredBeside: the hub has it and the outbox puts its bubble away ([OutboxMessageSender.recordComposerDelivery]).
+            MessageTransportResult.Accepted, MessageTransportResult.AnsweredBeside -> ComposerDelivery(DeliveryState.Sent)
             MessageTransportResult.Kept, MessageTransportResult.Held -> ComposerDelivery(DeliveryState.Held)
             MessageTransportResult.NotSent -> ComposerDelivery(DeliveryState.Refused, refusal)
             is MessageTransportResult.HubError -> when {

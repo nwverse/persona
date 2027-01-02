@@ -214,7 +214,7 @@ class UIPlacementResolvedUnadoptedParityTest {
         }
 
         assertEquals(UIPlacementsReleasedGen.regions.keys, checked)
-        assertEquals(27, checked.size)
+        assertEquals(28, checked.size)
     }
 
     @Test

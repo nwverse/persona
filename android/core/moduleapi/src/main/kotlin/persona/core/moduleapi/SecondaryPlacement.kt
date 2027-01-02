@@ -39,7 +39,8 @@ enum class SecondaryPlacementRegion(private val surface: String) {
     PublishedCard("published.card-actions"),
     Delivery("conversation.delivery-actions"),
     HeaderOverflow("conversation.header-overflow"),
-    SpacesActions("projects.spaces-actions");
+    SpacesActions("projects.spaces-actions"),
+    FrontLaneReceipt("conversation.front-lane-receipt");
 
     val namespace = surface.substringBefore('.')
     val actions by lazy { SecondaryAction.entries.filter { it.surface == this } }
@@ -174,7 +175,13 @@ enum class SecondaryAction(
     Peers(SecondaryPlacementRegion.HeaderOverflow, "peers", Hidden),
     ForkSession(SecondaryPlacementRegion.HeaderOverflow, "fork-session", Hidden),
     SpaceEditReadme(SecondaryPlacementRegion.SpacesActions, "space-edit-readme", Hidden),
-    SpaceArchive(SecondaryPlacementRegion.SpacesActions, "space-archive", Hidden);
+    SpaceArchive(SecondaryPlacementRegion.SpacesActions, "space-archive", Hidden),
+    // The front lane's receipt (#52083). Both are shown, inside the region's parent gate `feature:front_lane`
+    // (spec/ui-governance/parent-gates.json): no receipt is drawn while that switch is off. They are drawn in the
+    // receipt itself, and Android's scopes of this region have no pinned budget, so shown is More, as for
+    // [SidebarSearch]; Settings offers Show and Hide.
+    FrontLaneLeadChat(SecondaryPlacementRegion.FrontLaneReceipt, "front-lane-lead-chat", More),
+    FrontLaneTakeBack(SecondaryPlacementRegion.FrontLaneReceipt, "front-lane-take-back", More);
 
     override val id = UIPlacementID("core/${surface.namespace}.$name")
 

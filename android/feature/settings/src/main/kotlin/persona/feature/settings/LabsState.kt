@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.update
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantManagement
+import persona.core.contracts.api.UiLabChoice
+import persona.core.contracts.api.expectedUiLab
 import persona.core.contracts.api.isAssistantConfigurationConflict
 
 /**
@@ -40,18 +42,44 @@ internal enum class AssistantLabFlag(
         titleRes = R.string.settings_roles_title,
         subtitleRes = R.string.settings_roles_labs_subtitle,
     ),
+    /** Answers the owner's messages beside the busy main conversation (#52083); a Labs choice the manager keeps by name. */
+    FrontLane(
+        wireKey = "front_lane",
+        defaultValue = false,
+        titleRes = R.string.settings_labs_front_lane_title,
+        subtitleRes = R.string.settings_labs_front_lane_subtitle,
+    ),
+    /** Only measures who could take those messages (#52083); does nothing while [FrontLane] is on. */
+    FrontLaneShadow(
+        wireKey = "front_lane_shadow",
+        defaultValue = false,
+        titleRes = R.string.settings_labs_front_lane_shadow_title,
+        subtitleRes = R.string.settings_labs_front_lane_shadow_subtitle,
+    ),
+}
+
+/** The choice of a Labs switch the manager keeps by name, with whether the hub has it; null for the other switches. */
+internal fun AssistantConfig.uiLabChoice(flag: AssistantLabFlag): UiLabChoice? = when (flag) {
+    AssistantLabFlag.FrontLane -> frontLane
+    AssistantLabFlag.FrontLaneShadow -> frontLaneShadow
+    AssistantLabFlag.TimelineHighlights, AssistantLabFlag.AgentsHighlights, AssistantLabFlag.CollaborationRoles -> null
 }
 
 internal fun AssistantConfig.labValue(flag: AssistantLabFlag): Boolean? = when (flag) {
     AssistantLabFlag.TimelineHighlights -> timelineHighlights
     AssistantLabFlag.AgentsHighlights -> agentsHighlights
     AssistantLabFlag.CollaborationRoles -> collaborationRoles
+    // Nobody chose yet on a hub that has it: shown off and can be turned on. A hub before it: null, no switch.
+    AssistantLabFlag.FrontLane -> frontLane.shown
+    AssistantLabFlag.FrontLaneShadow -> frontLaneShadow.shown
 }
 
+/** [stored] is the choice as the hub last said it, null while nobody chose: what a by-name switch compares against. */
 internal fun labConfigUpdate(
     flag: AssistantLabFlag,
     nextValue: Boolean,
     expectedValue: Boolean,
+    stored: Boolean? = expectedValue,
 ): AssistantConfigUpdate = when (flag) {
     AssistantLabFlag.TimelineHighlights -> AssistantConfigUpdate(
         timelineHighlights = nextValue,
@@ -64,6 +92,14 @@ internal fun labConfigUpdate(
     AssistantLabFlag.CollaborationRoles -> AssistantConfigUpdate(
         collaborationRoles = nextValue,
         expectedCollaborationRoles = expectedValue,
+    )
+    AssistantLabFlag.FrontLane -> AssistantConfigUpdate(
+        frontLane = nextValue,
+        expectedUiLabs = expectedUiLab(flag.wireKey, stored),
+    )
+    AssistantLabFlag.FrontLaneShadow -> AssistantConfigUpdate(
+        frontLaneShadow = nextValue,
+        expectedUiLabs = expectedUiLab(flag.wireKey, stored),
     )
 }
 
@@ -169,7 +205,9 @@ internal class LabsController(
         val rolesAtStart = rolesGeneration
         mutableState.update { it.copy(savingFlags = it.savingFlags + flag, notice = null) }
         val confirmed = try {
-            val response = client.updateConfig(labConfigUpdate(flag, nextValue = nextValue, expectedValue = current))
+            val choice = currentConfig.uiLabChoice(flag)
+            val stored = if (choice != null) choice.stored else current
+            val response = client.updateConfig(labConfigUpdate(flag, nextValue = nextValue, expectedValue = current, stored = stored))
             if (writeGen != generation) return
             val updated = response.withLatestRoles(rolesAtStart)
             if (!ownerMatches(updated) || updated.labValue(flag) != nextValue) {

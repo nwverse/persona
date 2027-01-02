@@ -46,12 +46,37 @@ data class OutboxEntry(
     val reason: String? = null,
     /** Explicit follow-up steer choice (`true` = steer, `false` = queue); null when omitted or migrated from older rows. */
     val steer: Boolean? = null,
+    /**
+     * It has the words of the message with this id, which went to a direction's lead: the main conversation takes it
+     * instead (#52083, "Send to Persona instead"). Kept for every retry and after process restoration; null otherwise.
+     */
+    val frontLaneBack: String? = null,
+    /** Which of two requests in that message ([persona.core.contracts.FrontLaneReceipt.part]); null for the whole one. */
+    val frontLaneBackPart: Int? = null,
+    /**
+     * Its sends declare `front_lane` (#52083): the owner typed it in the open main conversation's composer, or it is a
+     * take-back. Kept with the message for every try and after process restoration; false for every other message.
+     */
+    val frontLane: Boolean = false,
+    /**
+     * The message it was typed right after in the main conversation (`front_lane_follows`). It belongs to
+     * [clientMessageId] as an operation id: every try under that id repeats it, and a try under another id has none
+     * ([followsForAttempt]).
+     */
+    val frontLaneFollows: String? = null,
 ) {
     /** Journal-owned delivery evidence stays out of the public data-class and generated copy signatures. */
     internal var agentHandOff: InboxAgentHandOff? = null
         private set
 
     val operationId: String get() = opId ?: clientMessageId
+
+    /**
+     * What the try under [operationId] says it follows. The hub hashes a message's whole body under its operation id and
+     * refuses a retry that differs, so the first id always carries [frontLaneFollows] and a message sent again under a
+     * new id, which is no longer the one typed right after it, carries none.
+     */
+    val followsForAttempt: String? get() = frontLaneFollows?.takeIf { frontLane && operationId == clientMessageId }
 
     /** Attaches evidence to a new entry or a fresh public copy. */
     internal fun withAgentHandOff(handOff: InboxAgentHandOff?): OutboxEntry = apply { agentHandOff = handOff }
