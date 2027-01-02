@@ -307,6 +307,55 @@ fn header() -> [u8; 16] {
 }
 
 #[test]
+fn decode_json_preserves_widened_binary32_spelling_and_rejection_class() {
+    for bits in [0, 1, 0x8000_0000, 0x3dcc_cccd, 0x7f7f_ffff, 0xff7f_ffff] {
+        let value = f32::from_bits(bits);
+        let raw = format!("C801010200ABCDEF{bits:08X}80000000");
+        let expected = json!({"kind":1,"phase":2,"momentum":0,"dy":value,"dx":-0.0,
+            "hex":format!("c801010200000000{bits:08x}80000000")});
+        let request = json!({"operation":"decode","hex":raw}).to_string();
+        assert_eq!(screen_input::project_json(&request).unwrap(), expected.to_string());
+        for i in 0..32 {
+            let mut bad = raw.clone();
+            bad.replace_range(i..i + 1, "+");
+            assert!(screen_input::project_json(&json!({"operation":"decode","hex":bad}).to_string()).is_err());
+        }
+    }
+    for hex in ["f", "xx", "é", "c80101020000000000000000000000é"] {
+        assert!(screen_input::project_json(&json!({"operation":"decode","hex":hex}).to_string()).is_err());
+    }
+    assert_eq!(
+        project("decode", &json!({"operation":"decode","hex":"ff"})),
+        json!({"error":"length"})
+    );
+}
+
+#[test]
+fn history_validates_even_the_last_out_of_window_record() {
+    let now = "2026-02-01T00:00:00Z";
+    let event = json!({"source_key":"assistant","kind":"notify_user","outcome":"timeout","at":now});
+    for at in ["2025-12-01T00:00:00Z", now, "2026-02-02T00:00:00Z"] {
+        let mut events = vec![event.clone(); 128];
+        events[127]["at"] = json!(at);
+        let mut input = json!({"stats":{"config":{"assistant.attention_decay":true},"now":now,"events":events}});
+        let output = project("stats", &input);
+        assert_eq!(output["writes"], 128);
+        assert_eq!(output["pruned"], usize::from(at < now));
+        assert_eq!(output["stats"][0]["timeout"], 127 + usize::from(at == now));
+        input["stats"]["events"][127]["source_key"] = json!("future");
+        assert!(attention_decay::project_json(&input.to_string()).is_err());
+        input["stats"]["config"]["assistant.attention_decay"] = json!(false);
+        assert_eq!(project("stats", &input)["reads"], 0);
+    }
+    let day = r#"{"operation":"groups","reader":"personal","now":"2026-01-02T00:00:00Z","today":"2026-01-02T00:00:00Z","zone":"Local","items":[{"id":"x","open":true,"someday_until":"2026-01-02T00:00:00.000000001+00:00"}]}"#;
+    let escaped = day.replace("+", r"\u002b");
+    assert_eq!(
+        due_groups::project_json(day).unwrap(),
+        due_groups::project_json(&escaped).unwrap()
+    );
+}
+
+#[test]
 fn bounded_header_bytes_and_delta_pairs_round_trip_or_refuse() {
     for size in 0..=32 {
         if size != 16 {

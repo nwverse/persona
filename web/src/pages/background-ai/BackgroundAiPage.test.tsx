@@ -678,4 +678,47 @@ describe("BackgroundAiPage transport", () => {
       container.remove();
     }
   });
+
+  it("omits the removed intro, attribution note, and usage footer while keeping summary stats at the top", async () => {
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (url) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/model-config")) {
+        return reply({
+          purposes: [
+            { id: "inbox.triage", kind: "api", revision: 1, fields: [], usage: { calls: 12, input_tokens: 2000, output_tokens: 1400 } },
+          ],
+          providers: [],
+        });
+      }
+      if (u.endsWith("/api/v1/assistant")) return reply({ inbox_triage_enabled: true });
+      if (u.endsWith("/api/v1/assistant/modules")) return reply({ enabled: [], disabled: [], opt_in: [], loaded: [], restart_required: false });
+      return reply({});
+    }));
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(createElement(BackgroundAiPage)); });
+      await waitForCondition(() => container.textContent?.includes("12 calls across model purposes in the last 7 days") ?? false);
+
+      const pageRoot = container.firstElementChild as HTMLElement;
+      const statsBar = pageRoot.firstElementChild as HTMLElement;
+      expect(statsBar.tagName).toBe("DIV");
+      expect(statsBar.className).not.toContain("mt-5");
+      expect(statsBar.textContent).toContain("Known enabled: 2");
+      expect(statsBar.textContent).toContain("12 calls across model purposes in the last 7 days");
+      expect(container.textContent).not.toContain("View every capability that calls models in the background");
+      expect(container.textContent).not.toContain("model_usage");
+      expect(container.textContent).not.toContain("Request volume is approximate");
+      expect(container.textContent).not.toContain("background-ai.intro");
+      expect(container.textContent).not.toContain("background-ai.usage_attribution_note");
+      expect(container.textContent).not.toContain("background-ai.usage_footer");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

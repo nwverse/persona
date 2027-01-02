@@ -170,7 +170,7 @@ func (p *Port) lookupSession(ctx context.Context, canonMachine, rawMachine, sess
 
 func (p *Port) machineDisplayName(ctx context.Context, canonMachine string) string {
 	for _, dev := range p.host.DeviceList(ctx) {
-		if dev.ID == canonMachine || p.host.CanonicalMachine(dev.ID) == canonMachine {
+		if dev.ID == canonMachine || p.canonicalMachine(dev.ID) == canonMachine {
 			if name := strings.TrimSpace(dev.Name); name != "" {
 				return name
 			}
@@ -191,11 +191,11 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	if extwire.IsWebBundleReviewSession(session) {
 		return resolvedCaller{}, errors.New("web_publish: restricted review sessions cannot draft published web pages")
 	}
-	canonMachine := strings.TrimSpace(p.host.CanonicalMachine(rawMachine))
+	canonMachine := strings.TrimSpace(p.canonicalMachine(rawMachine))
 	if canonMachine == "" {
 		canonMachine = rawMachine
 	}
-	if err := p.host.MachineTrust(ctx, canonMachine); err != nil {
+	if err := p.checkMachineTrust(ctx, canonMachine); err != nil {
 		return resolvedCaller{}, errors.New("web_publish: computer is not trusted for web publishing")
 	}
 
@@ -343,7 +343,7 @@ func (p *Port) checkOriginConversation(ctx context.Context, convID string) (from
 	}
 	convMachine := strings.TrimSpace(trust.originMachine)
 	if convMachine != "" {
-		if cm := strings.TrimSpace(p.host.CanonicalMachine(convMachine)); cm != "" {
+		if cm := strings.TrimSpace(p.canonicalMachine(convMachine)); cm != "" {
 			convMachine = cm
 		}
 	}
@@ -382,7 +382,7 @@ func (p *Port) collectDirectParents(ctx context.Context, canonMachine string, se
 		m = strings.TrimSpace(m)
 		if m == "" {
 			m = canonMachine
-		} else if cm := strings.TrimSpace(p.host.CanonicalMachine(m)); cm != "" {
+		} else if cm := strings.TrimSpace(p.canonicalMachine(m)); cm != "" {
 			m = cm
 		}
 		key := [2]string{m, s}
@@ -513,7 +513,7 @@ func (p *Port) walkAncestors(ctx context.Context, canonMachine string, root prot
 				}
 				if prefFound && prefSess != "" && prefSess != cur.session {
 					pm := cmp.Or(strings.TrimSpace(prefMach), cur.machine)
-					if cm := strings.TrimSpace(p.host.CanonicalMachine(pm)); cm != "" {
+					if cm := strings.TrimSpace(p.canonicalMachine(pm)); cm != "" {
 						pm = cm
 					}
 					nextParents = append(nextParents, ancestorNode{machine: pm, session: prefSess})

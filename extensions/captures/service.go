@@ -168,7 +168,15 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Receipt, error) {
 		Text:              normalized.Text,
 		URL:               normalized.URL,
 		SpaceHint:         normalized.SpaceHint,
+		Project:           normalized.Project,
+		Tags:              normalized.Tags,
+		AutoTag:           normalized.AutoTag,
 		Status:            StatusNew,
+	}
+	// An explicit opt-out is ready to file without a model or a sort notice.
+	// Tagged stays false so even an empty tag list cannot authorize disclosure.
+	if candidate.AutoTag != nil && !*candidate.AutoTag {
+		candidate.Status = StatusSorted
 	}
 	stored, created, err := s.store.Insert(ctx, s.scope, candidate)
 	if err != nil {
@@ -453,13 +461,20 @@ type ActiveList struct {
 // Active reads the newest active rows once and derives every count from that same page. It does not issue a second
 // count query, so the card and list cannot disagree because of concurrent classification between two reads.
 func (s *Service) Active(ctx context.Context) (ActiveList, error) {
+	return s.activeForProject(ctx, "")
+}
+
+func (s *Service) activeForProject(ctx context.Context, project string) (ActiveList, error) {
 	if !s.Available() {
 		return ActiveList{}, ErrStoreUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return ActiveList{}, err
 	}
-	rows, err := s.store.List(ctx, s.scope, Filter{Statuses: ActiveStatuses(), Limit: activeListMost + 1})
+	if err := validateProject(project); err != nil {
+		return ActiveList{}, err
+	}
+	rows, err := s.store.List(ctx, s.scope, Filter{Project: project, Statuses: ActiveStatuses(), Limit: activeListMost + 1})
 	if err != nil {
 		return ActiveList{}, err
 	}
@@ -503,16 +518,24 @@ func (s *Service) Active(ctx context.Context) (ActiveList, error) {
 // History returns one owner-only page across every status, newest first. The cursor is opaque and comes from a
 // previous page; an empty cursor starts at the newest row.
 func (s *Service) History(ctx context.Context, cursor HistoryCursor, limit int) (HistoryPage, error) {
+	return s.HistoryForProject(ctx, cursor, limit, "")
+}
+
+// HistoryForProject filters before pagination. An empty project includes all rows.
+func (s *Service) HistoryForProject(ctx context.Context, cursor HistoryCursor, limit int, project string) (HistoryPage, error) {
 	if !s.Available() {
 		return HistoryPage{}, ErrStoreUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return HistoryPage{}, err
 	}
+	if err := validateProject(project); err != nil {
+		return HistoryPage{}, err
+	}
 	if limit <= 0 {
 		limit = HistoryPageSize
 	}
-	return s.store.HistoryPage(ctx, s.scope, cursor, limit)
+	return s.store.HistoryPage(ctx, s.scope, cursor, limit, project)
 }
 
 // Capture returns one owner-visible capture for the detail page. The extension page is owner-only; the shared

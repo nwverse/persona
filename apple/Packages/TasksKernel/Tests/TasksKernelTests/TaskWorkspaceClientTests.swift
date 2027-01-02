@@ -108,6 +108,49 @@ import Testing
     #expect(clear["direction_id"] as? String == "")
 }
 
+@Test func directionOKRUsesLightweightSnapshotPagesAndOverviewRoutes() async throws {
+    let hub = StubHub([
+        StubResponse(json: #"{"direction_id":"dir-1","notes":{},"points":{},"legacy_changed":false}"#),
+        StubResponse(json: #"{"items":[{"id":"n1","direction_id":"dir-1","kr_id":"kr-1","text":"Note","at":"2026-12-31T10:00:00Z"}]}"#),
+        StubResponse(json: #"{"items":[{"id":"p1","direction_id":"dir-1","metric_id":"m1","value":0}],"next_cursor":"p2"}"#),
+        StubResponse(json: #"{"items":[{"direction_id":"dir-1","direction_name":"Refactor","objective":"Safe","key_results":[],"legacy_changed":true}]}"#)
+    ])
+    let client = TaskWorkspaceClient(transport: hub.transport, manager: secondary)
+    let direction = ConversationID("dir-1")
+
+    let snapshot = try await client.directionOKR(directionID: direction)
+    #expect(snapshot.directionID == "dir-1")
+
+    let notes = try await client.directionOKRNotes(
+        directionID: direction,
+        request: DirectionOKRPageRequest(krID: "kr-1", cursor: "n2", limit: 20)
+    )
+    #expect(notes.items.map(\.id) == ["n1"])
+
+    let points = try await client.directionOKRPoints(
+        directionID: direction,
+        request: DirectionOKRPageRequest(metricID: "m1", cursor: "p2")
+    )
+    #expect(points.items.first?.value == 0)
+    #expect(points.nextCursor == "p2")
+
+    let overview = try await client.directionOKROverview()
+    #expect(overview.map(\.directionName) == ["Refactor"])
+
+    let requests = await hub.requests
+    #expect(requests.map { $0.url?.path } == [
+        "/api/v1/modules/task-workspace/directions/dir-1/okr",
+        "/api/v1/modules/task-workspace/directions/dir-1/okr",
+        "/api/v1/modules/task-workspace/directions/dir-1/okr",
+        "/api/v1/modules/task-workspace/okr/overview"
+    ])
+    #expect(try requestQuery(requests[0]) == [:])
+    #expect(try requestQuery(requests[1]) == ["kr_id": "kr-1", "cursor": "n2", "limit": "20"])
+    #expect(try requestQuery(requests[2]) == ["metric_id": "m1", "cursor": "p2"])
+    #expect(try requestQuery(requests[3]) == [:])
+    #expect(requests[0].value(forHTTPHeaderField: "X-Persona-Manager") == "secondary")
+}
+
 @Test func workspaceClientPreservesHTTPFailuresAndRejectsInvalidReplies() async {
     let hub = StubHub([
         StubResponse(status: 400, json: "Bad Request"),

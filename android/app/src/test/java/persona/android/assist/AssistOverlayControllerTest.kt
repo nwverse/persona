@@ -1,5 +1,6 @@
 package persona.android.assist
 
+import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -35,7 +36,7 @@ import persona.feature.chat.ComposerAttachment
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class AssistOverlayControllerTest {
     private val mainKey = SessionKey("machine-1", "main-1")
     private val fastPick = ModelPick(launcher = "gemini", model = "gemini-2.5-flash")

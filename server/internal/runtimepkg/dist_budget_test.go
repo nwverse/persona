@@ -882,7 +882,11 @@ func TestDistBudget(t *testing.T) {
 	// Cumulative runtime fixes across integrations/ merged on main after #45691 (8e3a3a73f9) through 423740aa2f
 	// (#48699, #48700, #48863, #48875, #48946, #48880, #49182, #49155, #49260)
 	// bring the packed archive to 499,797 B (+1,782 B over 498,015 B, exact measured size, zero extra slack; #49369).
-	const budget = 499_797
+	// Unquoted parameter-expansion and dual-shell heredoc handling in `integrations/runtime-sdk/lib/shell-gates.js`
+	// (#53068, PR #53166 at 267182a64c) adds 3,618 B packed on top of main at 1fa9d0cd89 (498,774 B -> 502,392 B;
+	// +2,595 B over the 499,797 B ceiling, exact measured size, zero extra slack; raised in its own change per
+	// docs/operations/release.md, #53227).
+	const budget = 502_392
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

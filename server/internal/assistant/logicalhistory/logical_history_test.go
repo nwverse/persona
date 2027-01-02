@@ -48,13 +48,6 @@ func (s inputStore) LogicalConversation(context.Context, string, string) (*db.Lo
 
 type conversationReadHost struct{ fakeHost }
 
-func (conversationReadHost) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
-	if machine != "origin" || session != "logical" {
-		return nil, errors.New("unexpected logical conversation")
-	}
-	return st.LogicalConversation(ctx, machine, session)
-}
-
 func TestReadConversationSegments(t *testing.T) {
 	base := platformtest.NewBase(t)
 	s := New(conversationReadHost{fakeHost{base}})
@@ -122,8 +115,6 @@ func (h frozenInputHost) HistoryAnswer(ctx context.Context, _, _ string, raw jso
 
 // goneTranscriptHost answers a retired segment only from its truncated stored rows; the transcript itself is gone.
 type goneTranscriptHost struct{ fakeHost }
-
-func (goneTranscriptHost) MissingTranscript(err error) bool { return IsMissingTranscriptErr(err) }
 
 func (goneTranscriptHost) HistoryAnswer(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, bool, error) {
 	if !db.TruncatedNavigation(ctx) {
@@ -252,10 +243,6 @@ func logicalPageJSON(history string, from, to int, items []proto.Item) string {
 	return string(raw)
 }
 
-func (narrowPageHost) Handoff(_ string, recent []prompts.HandoffTurn, _ bool) (json.RawMessage, error) {
-	return json.Marshal(recent)
-}
-
 func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
 	conv := &db.LogicalConversation{
 		MachineID: "server", SessionID: "main-chat", History: "logical:h1",
@@ -278,11 +265,13 @@ func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
 		t.Helper()
 		host.pages["live"] = logicalPageJSON("h1", 0, items[len(items)-1].Seq, items)
 		raw, err := component.Call(t.Context(), st, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"skip_background":true,"reference_only":true}`))
-		var turns []prompts.HandoffTurn
-		if err != nil || json.Unmarshal(raw, &turns) != nil {
+		var handoff struct {
+			Recent []prompts.HandoffTurn `json:"recent"`
+		}
+		if err != nil || json.Unmarshal(raw, &handoff) != nil {
 			t.Fatalf("handoff: %s (%v)", raw, err)
 		}
-		return turns
+		return handoff.Recent
 	}
 	want := []prompts.HandoffTurn{{Role: "user", Text: "Check @[report.pdf]"}, {Role: "assistant", Text: "Ready"}, {Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue"}}
 	if got := read(items); !slices.Equal(got, want) {
@@ -366,10 +355,13 @@ func checkAgyHandoffUserText(t *testing.T, engine string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var turns []prompts.HandoffTurn
-	if err := json.Unmarshal(got, &turns); err != nil || len(turns) != 3 || turns[0].Text != "Review @[report.pdf]" || turns[1].Text != "Example "+refs || turns[2].Text != "Continue" {
+	var handoff struct {
+		Recent []prompts.HandoffTurn `json:"recent"`
+	}
+	if err := json.Unmarshal(got, &handoff); err != nil || len(handoff.Recent) != 3 || handoff.Recent[0].Text != "Review @[report.pdf]" || handoff.Recent[1].Text != "Example "+refs || handoff.Recent[2].Text != "Continue" {
 		t.Fatalf("unexpected handoff: %s (%v)", got, err)
 	}
+	turns := handoff.Recent
 	page, err := component.HandoffPage(t.Context(), st, conv, durablehistory.Params{Limit: 500, LazyImages: true})
 	if err != nil {
 		t.Fatal(err)

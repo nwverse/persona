@@ -13,14 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
 type cappedZeroTSDevices struct {
-	ports.Devices
+	stubDevices
 	pages int
 }
 
@@ -48,13 +47,6 @@ func (d *cappedZeroTSDevices) CallNode(_ context.Context, _, method string, raw 
 	})
 }
 
-type zeroTSHost struct {
-	fakeHost
-	devs ports.Devices
-}
-
-func (h zeroTSHost) PhysicalDevices() ports.Devices { return h.devs }
-
 type noopLocker struct{}
 
 func (noopLocker) Lock()   {}
@@ -63,7 +55,7 @@ func (noopLocker) Unlock() {}
 func TestGoneMessagesZeroTimestampOnTruncatedReadFailsClosed(t *testing.T) {
 	base := platformtest.NewBase(t)
 	devs := &cappedZeroTSDevices{}
-	c := New(zeroTSHost{fakeHost{base}, devs}, WithRewound(
+	c := New(fakeHost{base}, withTestDevices(devs), WithRewound(
 		noopLocker{},
 		func(context.Context, string, json.RawMessage, time.Time) bool { return true },
 		func(context.Context, string, string, string, time.Time) bool { return true },

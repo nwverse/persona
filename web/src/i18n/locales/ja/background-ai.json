@@ -1,8 +1,6 @@
 {
-  "intro": "バックグラウンドでモデルを呼び出す機能をここで一元的に確認できます。デフォルトではオフで、有効化には明示的な許可が必要です。このページでスイッチとモデルの上書きを変更できますが、設定ファイルや拡張機能が管理する項目は読み取り専用のままです。",
   "stats_enabled": "有効（既知）: {count}",
   "stats_calls_7d": "モデル用途の過去 7 日間の呼び出しは合計 {calls} 回",
-  "usage_attribution_note": "使用量は model_usage に基づき、帰属済みの呼び出しのみを対象とします",
   "loading_model_state": "モデルと設定の状態を読み込み中…",
   "load_error": "読み込みに失敗しました: {error}。Hub が接続されていることを確認して更新してください。",
   "model_unconfirmed": "用途未確認",
@@ -36,7 +34,6 @@
   "settings_save_failed": "設定を保存できませんでした: {error}",
   "recording_load_failed": "録音モジュールを読み込めませんでした: {error}",
   "model_save_failed": "モデルを保存できませんでした（{name}）: {error}",
-  "usage_footer": "リクエスト数は概算です。共有用途は複数の機能カードから参照される場合があり、上部の合計は用途ごとに重複を除いています。CLI Agent、メイン会話、一部の拡張機能からの呼び出しはまだすべて帰属されておらず、費用データもありません。",
   "error_load_failed": "読み込みに失敗しました",
   "error_read_failed": "読み込みに失敗しました",
   "error_save_failed": "保存に失敗しました",

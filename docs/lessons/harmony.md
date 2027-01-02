@@ -1,5 +1,21 @@
 # HarmonyOS client lessons
 
+## Check what the replay can actually decide (#53184)
+
+`triage` relates to-dos, not session switches or Inbox counts. Keep plan IDs out of the open-replacement join,
+and check the exact key order: `word#42` and combining marks can produce different keys. `background_fold` answers
+for one raw round, never a server range. Keep owner and live checks outside the cache and count the current
+placeholders. For `card_actions`, a local refusal and a persisted blocked round can look alike. Only the latter
+has the delivery fact; keep the chosen words and all device and direction checks local.
+
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
 ## A retained counts view is not a decoded view (#52981)
 
 The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons

@@ -39,7 +39,7 @@ func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoD
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {
 	s.dbridge.Decision(ctx, decisionbridge.Created, row)
-	s.todoDecisionEvent(row)
+	s.tevents.Decision(row)
 	if row.Source == db.DecisionManual {
 		s.askTodoDecided(context.WithoutCancel(ctx), row)
 	}

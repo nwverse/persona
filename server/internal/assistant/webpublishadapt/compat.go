@@ -12,9 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,23 +101,6 @@ func (port *Port) OffersNative(ctx context.Context, native string) bool {
 func HideNative(tools []proto.Tool) []proto.Tool {
 	return slices.DeleteFunc(tools, func(tool proto.Tool) bool { return Alias(tool.Name) != "" })
 }
-
-// Option configures construction-time dependencies on a Port.
-type Option func(*Port)
-
-// WithAssistantID configures the manager identity provider (defaults to the built-in assistant).
-func WithAssistantID(fn func() string) Option { return func(p *Port) { p.assistantID = fn } }
-
-// WithHubClient configures the HubClient provider used for artifact bus RPCs.
-func WithHubClient(fn func() HubClient) Option { return func(p *Port) { p.hubClient = fn } }
-
-// WithPhysicalDevices configures the physical device resolver for explicit machine source_path targets.
-func WithPhysicalDevices(fn func() filetransfer.Physical) Option {
-	return func(p *Port) { p.physicalDevices = fn }
-}
-
-// WithClock configures the clock used for config cache TTL and confirmation card expiry.
-func WithClock(now func() time.Time) Option { return func(p *Port) { p.clock = now } }
 
 func (p *Port) resolveHub() HubClient {
 	if p == nil || p.hubClient == nil {
