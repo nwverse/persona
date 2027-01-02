@@ -3,19 +3,30 @@
 // profile's zone (server/internal/assistant/zone.go), so without this a web-only owner on a machine set to UTC sees
 // the Resources curve's "Now" point and the yearly heatmap's today on the hub's UTC day while their browser is on the
 // next local day (UX review G16 date prefix, G22 Resources page). The server keeps a manually picked zone
-// (timezone_picked) and ignores an empty value; this is a device sync, idempotent per page session.
-import { api, getToken, isTemporaryViewSession, onCredentialChange } from "./api";
+// (timezone_picked) and ignores an empty value.
+//
+// Only the owner's own signed-in browser reports (#53178): an automated one may run in any zone, and a token's shape
+// does not say what its session may change, so the hub's device list is asked first. The server applies the same rule
+// to every write; this keeps the page from sending what would be refused.
+import { api, ApiError, credentialOwner, isTemporaryViewSession, getToken, onCredentialChange } from "./api";
 
-// The gate usage reads await: always the newest attempt's settled promise. It is replaced whenever a new
-// credential/zone needs a write — including a credential switch while the previous owner's PUT is still in
-// flight (round 3 finding 1): the new owner gets its own PUT and readers wait for THAT attempt.
-let currentSync: Promise<void> | null = null;
-let attemptSeq = 0;
-let latestAttemptId = 0;
-let latestCred: string | null = null;
-let latestZone: string | null = null;
-let latestSettled: Promise<void> | null = null;
-let latestState: "none" | "in-flight" | "ok" | "failed" = "none";
+/** How long a failed report stands before a read may try again, and how long tabs share one tab's result. */
+export const RETRY_MS = 60_000;
+const WRITE_TIMEOUT_MS = 10_000;
+const SHARED_KEY = "persona.timezoneReport";
+
+/** done: saved. refused: this session may not report. failed: no answer, worth another try. superseded: another
+ *  credential or zone took over before anything was sent. */
+type Outcome = "done" | "refused" | "failed" | "superseded";
+interface Attempt {
+  owner: string;
+  zone: string;
+  settled: Promise<void>;
+  outcome?: Outcome;
+  /** When the outcome was reached, by this tab or the one that shared it. */
+  at: number;
+}
+let latest: Attempt | null = null;
 let started = false;
 
 /** The browser's IANA zone (e.g. "Asia/Shanghai"), falling back to UTC when Intl is unavailable. */
@@ -27,55 +38,98 @@ export function browserTimeZone(): string {
   }
 }
 
-/** The current credential key (token) that owns a profile write; null when signed out or in a
- *  temporary/read-only session (those must not write). */
-function currentCredential(): string | null {
+function mayReport(): boolean {
+  return navigator.webdriver !== true && Boolean(getToken()) && !isTemporaryViewSession();
+}
+
+/** Whether `attempt` is no longer the one to act for: a credential or zone replaced it, here or in another tab. */
+function superseded(attempt: Attempt): boolean {
+  return credentialOwner() !== attempt.owner || latest !== attempt;
+}
+
+/** This browser's credential id when the hub lists it as one of the owner's full devices. Anything else, the hub's own
+ *  token (which names no device) among them, is null. */
+async function ownDevice(): Promise<string | null> {
   try {
-    const token = getToken();
-    if (!token || isTemporaryViewSession()) return null;
-    return token;
-  } catch {
-    try {
-      return getToken() || null;
-    } catch {
-      return null;
-    }
+    const list = await api<{ current?: string; tokens?: { id: string; role?: string; expires_at?: string; revoked_at?: string }[] }>("/auth/tokens");
+    const own = list?.current ? list.tokens?.find((token) => token.id === list.current) : undefined;
+    return own?.role === "full" && !own.expires_at && !own.revoked_at ? own.id : null;
+  } catch (err) {
+    if (refusal(err)) return null;
+    throw err;
   }
 }
 
-/** Start one zone PUT for the given credential/zone and publish its never-rejecting settled promise as
- *  the current gate. Concurrent attempts for different credentials are allowed: each PUT carries the
- *  token active when the request is built, so ownership is correct. Settlement only updates the shared
- *  "latest" state when this attempt is still the newest one. */
-function startAttempt(cred: string, zone: string): Promise<void> {
-  const id = ++attemptSeq;
-  latestAttemptId = id;
-  latestCred = cred;
-  latestZone = zone;
-  latestState = "in-flight";
-  const put = api<unknown>("/assistant", { method: "PUT", json: { timezone: zone } });
-  const settled = put.then(
-    () => {
-      if (latestAttemptId === id) latestState = "ok";
-    },
-    () => {
-      if (latestAttemptId === id) latestState = "failed";
-    },
-  ).then(
-    () => undefined,
-    () => undefined,
-  );
-  latestSettled = settled;
-  currentSync = settled;
-  return settled;
+function refusal(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403);
+}
+
+type Shared = { device: string; zone: string; outcome: "done" | "refused" | "failed"; at: number };
+
+/** What another tab of this browser reached for the same device and zone within RETRY_MS. */
+function sharedReport(device: string, zone: string): Shared | null {
+  try {
+    const kept = JSON.parse(localStorage.getItem(SHARED_KEY) ?? "null") as Shared | null;
+    const age = Date.now() - (kept?.at ?? NaN);
+    return kept?.device === device && kept.zone === zone && age >= 0 && age < RETRY_MS ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One tab at a time. Without Web Locks (a hub opened over plain HTTP) only the kept result joins tabs; two reports
+ *  that cross save once on the server. */
+function oneTabAtATime<T>(run: () => Promise<T>): Promise<T> {
+  const locks = (navigator as { locks?: LockManager }).locks;
+  return locks ? locks.request(SHARED_KEY, { signal: AbortSignal.timeout(2 * WRITE_TIMEOUT_MS) }, run) as Promise<T> : run();
+}
+
+async function report(attempt: Attempt): Promise<{ outcome: Outcome; at: number }> {
+  const device = await ownDevice();
+  if (superseded(attempt)) return { outcome: "superseded", at: Date.now() };
+  if (!device) return { outcome: "refused", at: Date.now() };
+  return oneTabAtATime(async () => {
+    // The verified credential and the one the request carries must be the same: nothing awaits between this and api().
+    if (superseded(attempt)) return { outcome: "superseded", at: Date.now() };
+    const shared = sharedReport(device, attempt.zone);
+    if (shared) return shared;
+    let outcome: Shared["outcome"] = "done";
+    try {
+      await api<unknown>("/assistant", { method: "PUT", json: { timezone: attempt.zone }, timeout: WRITE_TIMEOUT_MS });
+    } catch (err) {
+      outcome = refusal(err) ? "refused" : "failed";
+    }
+    const reached: Shared = { device, zone: attempt.zone, outcome, at: Date.now() };
+    try {
+      localStorage.setItem(SHARED_KEY, JSON.stringify(reached));
+    } catch {
+      // Blocked storage: each tab reports for itself.
+    }
+    return reached;
+  });
+}
+
+function start(owner: string, zone: string): Promise<void> {
+  const attempt: Attempt = { owner, zone, settled: Promise.resolve(), at: 0 };
+  latest = attempt;
+  attempt.settled = report(attempt).catch(() => ({ outcome: "failed" as const, at: Date.now() })).then(({ outcome, at }) => {
+    attempt.outcome = outcome;
+    attempt.at = at;
+    // A read that waited on a replaced credential goes out with the new one: wait for that one's report.
+    return superseded(attempt) ? syncBrowserTimezone() : undefined;
+  });
+  return attempt.settled;
+}
+
+function retryDue(attempt: Attempt): boolean {
+  const age = Date.now() - attempt.at;
+  return attempt.outcome === "failed" && (age >= RETRY_MS || age < 0);
 }
 
 /**
  * Ordering gate for usage history reads: resolves once the sync for the CURRENT credential has settled.
- * Starts the sync on demand when the shell's post-render starter has not run yet — a lazy
- * Resources/Token Calendar chunk can issue its first usage read before `app-after-render` loads — and
- * detects a credential change that happened before the credential listener was registered by comparing
- * the current token with the one the tracked attempt was started for.
+ * Starts the sync on demand when the shell's post-render starter has not run yet: a lazy
+ * Resources/Token Calendar chunk can issue its first usage read before `app-after-render` loads.
  */
 export function ensureBrowserTimezoneSynced(): Promise<void> {
   return syncBrowserTimezone();
@@ -86,27 +140,16 @@ export function timezoneSyncReady(): Promise<void> {
   return ensureBrowserTimezoneSynced();
 }
 
-/** Report this browser's zone for the current credential. Failures are swallowed: the page works with
- *  the hub zone. Joins the latest attempt only when it targets the same credential+zone and is still
- *  in flight or succeeded; a changed credential (owner switch, even mid-PUT), a changed zone, or a
- *  failed attempt starts a fresh one. With no credential it settles the gate so usage reads take their
- *  own auth path. */
+/** Report this browser's zone for the current credential. Never rejects: the page works with the hub zone. Calls for
+ *  the same credential and zone share one attempt; a failed one is tried again no sooner than RETRY_MS later. A changed
+ *  credential (owner switch, even mid-request) or zone starts a fresh one. A session that may not report settles the
+ *  gate at once, so usage reads take their own auth path. */
 export function syncBrowserTimezone(): Promise<void> {
   const zone = browserTimeZone();
-  const cred = currentCredential();
-  if (!zone || !cred) {
-    currentSync = Promise.resolve();
-    return currentSync;
-  }
-  if (
-    latestSettled &&
-    latestCred === cred &&
-    latestZone === zone &&
-    (latestState === "in-flight" || latestState === "ok")
-  ) {
-    return latestSettled;
-  }
-  return startAttempt(cred, zone);
+  if (!zone || !mayReport()) return Promise.resolve();
+  const owner = credentialOwner();
+  if (latest && latest.owner === owner && latest.zone === zone && !retryDue(latest)) return latest.settled;
+  return start(owner, zone);
 }
 
 /** Start the one-time device sync from the post-render shell, and re-sync when the credential/owner changes

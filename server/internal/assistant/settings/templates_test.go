@@ -57,7 +57,7 @@ func (f *fakeTemplateHost) PrepareTemplateSetting(_ context.Context, key, action
 func callTemplateRoute(t *testing.T, h TemplateHost, body, role string) (int, []templateSettingResult) {
 	t.Helper()
 	mux := http.NewServeMux()
-	TemplateRoutes(func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }, h)
+	TemplateRoutes(func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, fn) }, h, TimezoneAuthority{})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/templates/settings", strings.NewReader(body))
 	if role != "" {
 		req.Header.Set(assistantwire.RoleHeader, role)

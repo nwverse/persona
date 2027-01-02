@@ -11,7 +11,12 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => ({
-  api: (...a: unknown[]) => mocks.api(...a),
+  // The sync asks the device list first; each synthetic token is its own full device.
+  api: (path: string, ...a: unknown[]) => path === "/auth/tokens"
+    ? Promise.resolve({ current: mocks.getToken(), tokens: [{ id: mocks.getToken(), role: "full" }] })
+    : mocks.api(path, ...a),
+  ApiError: class extends Error {},
+  credentialOwner: () => mocks.getToken(),
   getToken: () => mocks.getToken(),
   isTemporaryViewSession: () => false,
   onCredentialChange: (...a: unknown[]) => mocks.onCredentialChange(...a),
@@ -28,6 +33,7 @@ async function loadModules() {
 describe("usage reads await the current timezone sync (round 2 race windows)", () => {
   beforeEach(() => {
     vi.resetModules();
+    localStorage.clear();
     mocks.api.mockReset();
     mocks.getToken.mockReset();
     mocks.getToken.mockReturnValue("owner-1-token");

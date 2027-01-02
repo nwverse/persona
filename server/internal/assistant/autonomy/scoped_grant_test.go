@@ -79,7 +79,7 @@ func TestScopedGrant(t *testing.T) {
 	deny(grant)
 	id := issue()
 	mux := http.NewServeMux()
-	RegisterRoutes(func(path string, h http.HandlerFunc) { mux.HandleFunc(path, h) }, e, func() SettingStore { return st }, nil)
+	RegisterRoutes(func(path string, h http.HandlerFunc) { mux.HandleFunc(path, h) }, e, func() SettingStore { return st }, nil, settings.TimezoneAuthority{})
 	for _, role := range []string{"answer", ""} {
 		req := httptest.NewRequest(http.MethodDelete, "/api/v1/assistant/autonomy/grants/"+id, nil)
 		req.Header.Set(assistantwire.RoleHeader, role)

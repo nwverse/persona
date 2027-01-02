@@ -23,7 +23,9 @@ func permissionSettingsRequest(t *testing.T, s *Service, method, path, target, r
 	if target != "" {
 		r.Header.Set(assistantwire.ManagerHeader, target)
 	}
-	if role != "" {
+	if role == roleFull {
+		asOwnerDevice(r)
+	} else if role != "" {
 		r.Header.Set(RoleHeader, role)
 	}
 	w := httptest.NewRecorder()

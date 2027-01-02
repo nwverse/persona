@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -19,6 +20,7 @@ func RegisterRoutes(
 	engine *Engine,
 	storeFn func() SettingStore,
 	hooksFn func() RollbackHooks,
+	zone settings.TimezoneAuthority,
 ) {
 	handle(assistantwire.RouteRevokeScopedGrant, func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.OwnFullDevice(r) {
@@ -32,7 +34,7 @@ func RegisterRoutes(
 		w.WriteHeader(http.StatusNoContent)
 	})
 	handle(assistantwire.RouteAutonomousAuditList, handleAuditList(engine, storeFn))
-	handle(assistantwire.RouteAutonomousAuditRollback, handleAuditRollback(engine, storeFn, hooksFn))
+	handle(assistantwire.RouteAutonomousAuditRollback, handleAuditRollback(engine, storeFn, hooksFn, zone))
 }
 
 func handleAuditList(engine *Engine, storeFn func() SettingStore) http.HandlerFunc {
@@ -89,7 +91,7 @@ func handleAuditList(engine *Engine, storeFn func() SettingStore) http.HandlerFu
 	}
 }
 
-func handleAuditRollback(engine *Engine, storeFn func() SettingStore, hooksFn func() RollbackHooks) http.HandlerFunc {
+func handleAuditRollback(engine *Engine, storeFn func() SettingStore, hooksFn func() RollbackHooks, zone settings.TimezoneAuthority) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot roll back autonomous actions"))
@@ -100,9 +102,12 @@ func handleAuditRollback(engine *Engine, storeFn func() SettingStore, hooksFn fu
 			apierr.Write(w, http.StatusBadRequest, errors.New("audit id is required"))
 			return
 		}
-		resp, err := engine.Rollback(r.Context(), storeFn(), id, hooksFn())
+		hooks := hooksFn().WithTimezoneCheck(func() error { return zone.Check(r) })
+		resp, err := engine.Rollback(r.Context(), storeFn(), id, hooks)
 		if err != nil {
 			switch {
+			case errors.Is(err, settings.ErrTimezoneOwnerDevice), errors.Is(err, settings.ErrTimezoneUnverified):
+				settings.WriteTimezoneRefusal(w, err)
 			case errors.Is(err, ErrAuditNotFound):
 				apierr.Write(w, http.StatusNotFound, err)
 			case errors.Is(err, ErrNotReversible), errors.Is(err, ErrRollbackEscalationForbidden):

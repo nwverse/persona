@@ -188,6 +188,7 @@ function installHubFetch(beforeSave?: () => Promise<Response | undefined>, befor
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     requests.push({ method, path, body });
 
+    if (url.pathname.endsWith("/auth/tokens")) return json({ current: "dev-owner", tokens: [{ id: "dev-owner", role: "full" }] });
     if (url.pathname.endsWith("/assistant") && url.searchParams.get("view") === "main-runtime") {
       return json({
         machine_id: "mac-studio",

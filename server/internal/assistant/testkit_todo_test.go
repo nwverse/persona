@@ -2837,8 +2837,16 @@ func limitTestPool(t testing.TB, database *db.DB) {
 	}
 }
 
+// asOwnerDevice marks a request as the hub relays one from the owner's own signed-in full device.
+func asOwnerDevice(r *http.Request) *http.Request {
+	r.Header.Set(assistantwire.RoleHeader, roleFull)
+	r.Header.Set(assistantwire.PersonHeader, "1")
+	r.Header.Set(assistantwire.DeviceIDHeader, "dev-owner")
+	return r
+}
+
 func putAssistantSettingsReq(s *Service, body string, withTarget bool) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body))
+	r := asOwnerDevice(httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
 	r.Header.Set("Content-Type", "application/json")
 	if withTarget {
 		r.Header.Set(assistantwire.ManagerHeader, s.managerIdentity())

@@ -97,7 +97,7 @@ func (s *Service) autonomyEngine() *autonomy.Engine {
 	return s.prefs.autonomy
 }
 func (s *Service) autonomyRoutes() {
-	autonomy.RegisterRoutes(s.handle, s.autonomyEngine(), func() autonomy.SettingStore { return s.store() }, s.autonomyRollbackHooks)
+	autonomy.RegisterRoutes(s.handle, s.autonomyEngine(), func() autonomy.SettingStore { return s.store() }, s.autonomyRollbackHooks, s.timezoneAuthority())
 }
 
 func (s *Service) autonomousCaller(ctx context.Context, machine, session string, ownerChannel ...bool) autonomy.TrustDecision {

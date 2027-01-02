@@ -119,6 +119,7 @@ func TestSettingsV2ShellRetired(t *testing.T) {
 					Method: http.MethodPut, Path: path,
 					Header: map[string][]string{
 						assistantwire.ManagerHeader: {s.managerIdentity()}, "Accept-Language": {"en"}, RoleHeader: {"full"},
+						assistantwire.PersonHeader: {"1"}, assistantwire.DeviceIDHeader: {"dev-owner"},
 					},
 					Body: []byte(`{"settings_v2":false,"timezone":"America/New_York","labs_seen":["terminal"]}`),
 				}, nil)

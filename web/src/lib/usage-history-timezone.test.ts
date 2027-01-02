@@ -9,7 +9,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => ({
-  api: (...a: unknown[]) => mocks.api(...a),
+  api: (path: string, ...a: unknown[]) => path === "/auth/tokens"
+    ? Promise.resolve({ current: "dev-owner", tokens: [{ id: "dev-owner", role: "full" }] })
+    : mocks.api(path, ...a),
+  ApiError: class extends Error {},
+  credentialOwner: () => mocks.getToken(),
   getToken: () => mocks.getToken(),
   isTemporaryViewSession: () => false,
   onCredentialChange: (...a: unknown[]) => mocks.onCredentialChange(...a),
@@ -39,8 +43,7 @@ describe("usage reads await the timezone sync", () => {
     });
 
     const sync = syncBrowserTimezone();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(mocks.api).toHaveBeenCalledTimes(1));
 
     const usage = fetchUsageHours(7);
     await Promise.resolve();

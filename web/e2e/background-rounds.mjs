@@ -177,11 +177,6 @@ async function run(browser, size, theme) {
     const moreButton = page.locator("header button[aria-label='更多操作']").first(); // i18n-ignore: zh-Hans label under test
     await moreButton.waitFor();
     if (folded) {
-      // Let the one-time device timezone PUT settle so the no-write snapshot isolates the menu action.
-      const writeDeadline = Date.now() + 8_000;
-      while (Date.now() < writeDeadline && !writes.some((w) => "timezone" in w)) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
       const writesBeforeMenu = writes.length;
       await moreButton.click();
       const expandItem = page.getByRole("menuitemcheckbox", { name: "展开完整日志", exact: true }); // i18n-ignore: zh-Hans label under test

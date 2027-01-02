@@ -131,3 +131,26 @@ func TestDeviceTokenLookupConcurrentRevocation(t *testing.T) {
 		})
 	}
 }
+
+type recordedDevices []db.DeviceToken
+
+func (d recordedDevices) DeviceTokens(context.Context) ([]db.DeviceToken, error) { return d, nil }
+
+// A manager that asks about a credential hears from the stored records: one that was signed out or has expired, and an
+// ID with no record (a trusted proxy's assertion has such an ID), do not stand (#53178).
+func TestBusCredentialStatusReadsDeviceRecords(t *testing.T) {
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	records := recordedDevices{
+		{ID: "dev-owner", Role: RoleFull},
+		{ID: "dev-expiring", Role: RoleFull, ExpiresAt: &future},
+		{ID: "dev-expired", Role: RoleFull, ExpiresAt: &past},
+		{ID: "dev-signed-out", Role: RoleFull, RevokedAt: &past},
+	}
+	for id, want := range map[string]bool{
+		"dev-owner": false, "dev-expiring": false, "dev-expired": true, "dev-signed-out": true, "proxy:trusted": true,
+	} {
+		if revoked, err := (&credentials{}).BusCredentialStatus(t.Context(), records, id); err != nil || revoked != want {
+			t.Errorf("%s: revoked %t, %v; want %t", id, revoked, err, want)
+		}
+	}
+}

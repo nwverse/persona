@@ -185,8 +185,9 @@ type TemplateHost interface {
 	PrepareTemplateSetting(ctx context.Context, key, action string, value json.RawMessage, l i18n.Lang) (actionPlan TemplateAction, found bool, invalid bool, err error)
 }
 
-// TemplateRoutes registers POST /api/v1/templates/settings.
-func TemplateRoutes(handle func(string, http.HandlerFunc), h TemplateHost) {
+// TemplateRoutes registers POST /api/v1/templates/settings. A template that carries the time zone needs zone's word
+// before its first item runs.
+func TemplateRoutes(handle func(string, http.HandlerFunc), h TemplateHost, zone TimezoneAuthority) {
 	handle(assistantwire.RouteTemplateSettings, func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only a device with full access may apply a template"))
@@ -199,6 +200,9 @@ func TemplateRoutes(handle func(string, http.HandlerFunc), h TemplateHost) {
 		}
 		if len(body.Settings) > MaxTemplateSettings {
 			apierr.Write(w, http.StatusBadRequest, errors.New("a template carries at most 64 settings"))
+			return
+		}
+		if slices.ContainsFunc(body.Settings, func(item templateSettingItem) bool { return ManagerKey(item.Key) == TimezoneKey }) && !zone.Allow(w, r) {
 			return
 		}
 		ctx := r.Context()

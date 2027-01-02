@@ -108,7 +108,7 @@ func TestPutSettings(t *testing.T) {
 	s := newTestService(t, f)
 	put := func(body string) (int, map[string]any) {
 		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant?manager=assistant", strings.NewReader(body)))
+		s.ServeHTTP(rec, asOwnerDevice(httptest.NewRequest(http.MethodPut, "/api/v1/assistant?manager=assistant", strings.NewReader(body))))
 		out := map[string]any{}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out

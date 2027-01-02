@@ -47,6 +47,17 @@ import (
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
+// timezoneAuthority checks a device against the hub's own records, as a kept message's sender is checked.
+func (s *Service) timezoneAuthority() settings.TimezoneAuthority {
+	return settings.NewTimezoneAuthority(func(ctx context.Context, credential string) (bool, error) {
+		hub := s.currentHub()
+		if hub == nil {
+			return false, errors.New("the hub is not connected")
+		}
+		return hub.CredentialRevoked(ctx, credential)
+	})
+}
+
 // putSettings applies the partial profile update for PUT and PATCH /api/v1/assistant.
 func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if !fullRole(r) {
@@ -110,6 +121,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
+	}
+	if in.Zone.Sent() && !s.timezoneAuthority().Allow(w, r) {
+		return // before the group list, the launcher or any other member of the same body is saved
 	}
 	in.Lists.ReadOnly()
 	in.RoutineRelayPushQuiet = nil
@@ -607,8 +621,19 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		patch.ReclaimOnArchive = assistantwire.LabChoiceOf(in.WorkspaceReclaimOnArchive)
 		save = s.workspacePolicyWriter(patch, in.TodosV2DigestWindowMinutes != nil)
 	}
+	edit := profileEditOptions{save: save, notify: &notify, selectMain: in.Main != ""}
+	var zoneChanged bool
+	zoneOnly := fields.OnlyTimezone() // a repeated report is compared under the write lock: unchanged, it saves nothing
+	if zoneOnly && s.store() != nil {
+		edit.changed = &zoneChanged
+	}
 	saved, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
 		beforeTodoSettings = *v
+		if zoneOnly {
+			if zoneChanged = v.Zone.Takes(in.Zone); !zoneChanged {
+				return nil
+			}
+		}
 		if err := settings.PatchLabs(&v.Features, uiLabs, in.ExpectedUILabs, resets, in.FeatureEdit); err != nil {
 			return err
 		}
@@ -939,9 +964,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		v.DispatchPolicy.Apply(in.DispatchPolicy)
 		v.StartDefaults.Apply(in.StartDefaults) // this route is full credentials only
 		return settings.ApplyEmptyTurnNudge(&v.EmptyTurnNudge, &v.EmptyTurnNudgeMaxAttempts, in.EmptyTurnNudge, in.EmptyTurnNudgeMaxAttempts)
-	}, profileEditOptions{save: save, notify: &notify, selectMain: in.Main != ""})
+	}, edit)
 	if err != nil {
 		writeSettingsSaveError(w, err)
+		return
+	}
+	if zoneOnly && !zoneChanged && !notify {
+		apierr.WriteJSON(w, response())
 		return
 	}
 	s.finishProfileResidents(ctx, residentTransition)

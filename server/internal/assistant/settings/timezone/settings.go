@@ -65,6 +65,18 @@ func (s *Settings) Apply(patch Settings) {
 	settingshape.Take(&s.v.TimezonePicked, patch.v.TimezonePicked)
 }
 
+// Sent says whether a patch names a zone or how it is chosen.
+func (s Settings) Sent() bool { return s != (Settings{}) }
+
+// Takes says whether Apply(patch) would save anything else than is saved now. Picking the saved zone by hand, or
+// following the devices for the first time, is a change even when the zone's name stays.
+func (s Settings) Takes(patch Settings) bool {
+	next := s
+	next.Apply(patch)
+	was, will := s.v.TimezonePicked, next.v.TimezonePicked
+	return next.v.Timezone != s.v.Timezone || (was == nil) != (will == nil) || was != nil && *was != *will
+}
+
 // Pick saves the zone the user chose; "" goes back to following the devices.
 func (s *Settings) Pick(name string) {
 	s.v = stored{Timezone: name}

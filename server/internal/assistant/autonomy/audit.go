@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy/taint"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -253,6 +254,7 @@ type RollbackHooks struct {
 	}
 	restoreExtensionConfig extensionRestorer
 	restoreSettings        func(ctx context.Context, edit ProfileRollback) error
+	checkTimezone          func() error
 	checkTrust             func(ctx context.Context, expectedAfter []string) error
 	restoreTrust           func(ctx context.Context, expectedAfter, restoreBefore []string) error
 	restoreRepoAdd         func(ctx context.Context, repoID, expectedAfterDigest string) error
@@ -264,6 +266,13 @@ type RollbackHooks struct {
 // WithLayout binds the public layout's revision-checked rollback and the trust writer that guards its side row.
 func (h RollbackHooks) WithLayout(layout uiplacementshttp.Setting, trust *settings.TrustWriter) RollbackHooks {
 	h.layout, h.trust = &layout, trust
+	return h
+}
+
+// WithTimezoneCheck binds who asks for the rollback: check must pass before a rollback that restores the time zone or
+// its selection mode has any effect. Hooks without one refuse such a rollback.
+func (h RollbackHooks) WithTimezoneCheck(check func() error) RollbackHooks {
+	h.checkTimezone = check
 	return h
 }
 
@@ -554,6 +563,16 @@ func (e *Engine) Rollback(ctx context.Context, st SettingStore, id assistantwire
 }
 
 func executeRollback(ctx context.Context, p rollbackPayload, h RollbackHooks) (string, error) {
+	if slices.ContainsFunc(p.Fields, func(d settingsFieldDelta) bool {
+		return slices.Contains((*timezone.Settings)(nil).SegmentKeys(), d.Key)
+	}) {
+		if h.checkTimezone == nil {
+			return "", settings.ErrTimezoneOwnerDevice
+		}
+		if err := h.checkTimezone(); err != nil {
+			return "", err
+		}
+	}
 	switch p.TargetKind {
 	case switchRollback:
 		if h.restoreSwitch == nil || p.AfterDigest == "" || p.Action != "true" && p.Action != "false" {

@@ -413,7 +413,7 @@ func TestAutonomyAuditHTTPRoutes(t *testing.T) {
 			cur = next
 			return nil
 		}, nil, nil, nil, nil, nil, nil)
-	})
+	}, settings.TimezoneAuthority{})
 
 	doReq := func(method, path, role string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)

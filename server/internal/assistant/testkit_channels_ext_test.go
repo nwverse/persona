@@ -153,7 +153,9 @@ func channelAPIRequest(t *testing.T, s *Service, method, path, role, body string
 	} else {
 		req = httptest.NewRequest(method, path, nil)
 	}
-	if role != "" {
+	if role == roleFull {
+		asOwnerDevice(req)
+	} else if role != "" {
 		req.Header.Set(RoleHeader, role)
 	}
 	rec := httptest.NewRecorder()
