@@ -3764,7 +3764,7 @@ For everyday Assistant users on the web (#16313), Open on a personal verificatio
 The worker transcript is one secondary action away. Follow up in chat places a removable task quote above the
 existing draft in the originating conversation. Opening or removing the quote leaves the Pass action available.
 
-**When a Needs you row started waiting** (web, #18758): a folded Needs you row has a third line under its summary,
+**When a Needs you row started waiting** (web and Android, #18758): a folded Needs you row has a third line under its summary,
 `text-xs` in `--ink-3`: when it started waiting, then its deadline when it has one. The time is the card's `created_at`,
 an open ask's `asked_at` (for an expired ask_user to-do the question's own time, never when it became a to-do), a
 personal verification's latest review, or a plan's or message card's own time; relative within a day ("12 minutes
@@ -3773,7 +3773,9 @@ ago"), the date and time past it, the exact time on hover; a question or decisio
 "still waiting for you" when the recommendation is never taken by default. A row with no time it can trust has no
 line. Order, kicker and the source label (#18618) are unchanged, and an opened row drops the line with its summary.
 Why a line of its own and not the kicker column: the kicker says what kind of wait it is, and a time of several parts
-would push it off a narrow row. iOS follows; Android after it, as #17115 does.
+would push it off a narrow row. On Android the line uses `PersonaTheme.type.micro` in `palette.ink3` (`palette.cautionText`
+under an hour, `palette.danger.text` past due), wraps up to two lines on narrow phones, and exposes the exact time on
+long-press and accessibility `stateDescription`. iOS follows, as #17115 does.
 
 **Progress is a row, not a card** (#24666, the card audit's P6, the owner 2026-12-06). Nothing that only reports
 progress is a card: a hand-off, a subagent, a child session and a workflow run are each one row — the state's mark,

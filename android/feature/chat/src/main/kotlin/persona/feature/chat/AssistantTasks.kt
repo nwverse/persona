@@ -1292,7 +1292,14 @@ private fun TodayCard(item: FeedItem, host: AssistantTaskHost, todos: List<Todo>
 // ── message cards ──
 
 @Composable
-internal fun MessageCard(item: FeedItem, host: AssistantTaskHost, todos: List<Todo>, enabled: Boolean = true) {
+internal fun MessageCard(
+    item: FeedItem,
+    host: AssistantTaskHost,
+    todos: List<Todo>,
+    enabled: Boolean = true,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
+) {
     if (item.ref == null) return
     val feedback = persona.core.designsystem.LocalAppFeedback.current
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
@@ -1314,7 +1321,7 @@ internal fun MessageCard(item: FeedItem, host: AssistantTaskHost, todos: List<To
         }
     }, enabled = enabled)
     // Every style shares the read-only -> Edit -> Done draft flow so outgoing replies stay protected from accidental edits.
-    GlassMessageCard(item, host, todo, draft, { draft = it }, blank, item.id in busy, send, later, dismiss)
+    GlassMessageCard(item, host, todo, draft, { draft = it }, blank, item.id in busy, send, later, dismiss, time, timeTag)
     // Sending a draft always asks in a full-body confirmation dialog first (U1-V2/V5).
     if (confirming) {
         val destination = listOfNotNull(item.field("chat"), item.field("sender"))
@@ -1355,7 +1362,7 @@ private fun MessageTaskRow(todo: Todo, host: AssistantTaskHost) {
 @Composable
 private fun GlassMessageCard(item: FeedItem, host: AssistantTaskHost, todo: Todo?, draft: String, onDraft: (String) -> Unit,
     blank: String?, busy: Boolean, send: persona.core.designsystem.JAction, later: persona.core.designsystem.JAction,
-    dismiss: persona.core.designsystem.JAction) {
+    dismiss: persona.core.designsystem.JAction, time: NeedsYouTime? = null, timeTag: String? = null) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     var editing by remember(item.id) { mutableStateOf(false) }
@@ -1383,6 +1390,9 @@ private fun GlassMessageCard(item: FeedItem, host: AssistantTaskHost, todo: Todo
                     tint = loop)
                 Text(listOfNotNull(item.field("sender"), item.field("chat")).filter(String::isNotEmpty).joinToString(" \u00B7 "),
                     style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (time != null) {
+                NeedsYouTimeLine(time = time, testTag = timeTag)
             }
             Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min)) {
                 androidx.compose.foundation.layout.Box(Modifier.width(persona.core.designsystem.RichTextTokens.quoteBar).fillMaxHeight()

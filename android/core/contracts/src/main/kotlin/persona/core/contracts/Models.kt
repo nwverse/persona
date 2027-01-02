@@ -2060,6 +2060,8 @@ data class Interaction(
     @SerialName("outbound_review_state")
     @Serializable(with = OutboundReviewStateSerializer::class)
     val outboundReviewState: OutboundReviewState? = null,
+    /** When an ask_user question takes its recommended option by default (when [reversible]) or reminds again (`proto.Interaction.Deadline`, #18758). */
+    @WireTime @SerialName("deadline") val deadline: String? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL

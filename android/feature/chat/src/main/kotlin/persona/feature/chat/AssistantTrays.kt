@@ -4,6 +4,7 @@ import android.content.res.Resources
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
@@ -586,6 +587,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                     when (tray) {
                         AssistantTray.NeedsYou -> needsYouTrayItems(
                             host = host,
+                            isMain = everyTodo,
                             needsCount = needsCount,
                             needsGroups = needsGroups,
                             asking = asking,
@@ -609,6 +611,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                         AssistantTray.Verify -> verifyTrayItems(
                             verify = entries.verify,
                             host = host,
+                            isMain = everyTodo,
                             progressByTodo = progressByTodo,
                             enabled = enabled,
                             acceptVerificationsUi = acceptVerificationsUi,
@@ -880,6 +883,7 @@ private fun rememberAssistantPipelineDockState(
 
 private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
     host: AssistantTaskHost,
+    isMain: Boolean,
     needsCount: Int,
     needsGroups: List<NeedsYouGroup>,
     asking: List<NeedsYouEntry>,
@@ -928,8 +932,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
             val request = asks.first()
             val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
             Box(Modifier.testTag(tag)) {
-                TrayDecisionRow(title, request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
-                    "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
+                TrayDecisionRow(
+                    title,
+                    request.headline.shown,
+                    if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
+                    "assistant-decision-${request.id}",
+                    enabled && !busy,
+                    time = needsYouTime(entry),
+                    timeTag = "needs-you-time-${request.id}",
+                    onOpen = { onReview(request) },
+                ) {
                     if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
                 }
             }
@@ -937,23 +949,39 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
         items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
             val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
             val asker = bySession[GroupKeys.rawKey(request.sessionKey)]
-            TrayDecisionRow(if (withholds(request)) stringResource(R.string.chat_tray_other_conversation)
+            TrayDecisionRow(
+                if (withholds(request)) stringResource(R.string.chat_tray_other_conversation)
                 else request.trayTitle(asker) { request.sessionTitle ?: asker?.displayTitle },
-                request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
-                "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
+                request.headline.shown,
+                if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
+                "assistant-decision-${request.id}",
+                enabled && !busy,
+                time = interactionTime(request),
+                timeTag = "needs-you-time-${request.id}",
+                onOpen = { onReview(request) },
+            ) {
                 if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
             }
         }
         items(plansWaiting.filter(group::has), key = { it.key }) { entry ->
             val plan = entry.plan
-            TrayDecisionRow(plan.tasks.joinToString(stringResource(R.string.chat_tasks_list_separator)) { it.title },
-                stringResource(R.string.chat_tray_plan_review), R.string.chat_tray_review, "assistant-plan-${plan.id}", enabled && plan.id !in taskBusy,
-                onOpen = { onPlan(plan) }) { onPlan(plan) }
+            TrayDecisionRow(
+                plan.tasks.joinToString(stringResource(R.string.chat_tasks_list_separator)) { it.title },
+                stringResource(R.string.chat_tray_plan_review),
+                R.string.chat_tray_review,
+                "assistant-plan-${plan.id}",
+                enabled && plan.id !in taskBusy,
+                time = needsYouTime(entry),
+                timeTag = "needs-you-time-plan-${plan.id}",
+                onOpen = { onPlan(plan) },
+            ) { onPlan(plan) }
         }
         items(deciding.filter(group::has), key = { it.key }) { entry ->
             val todo = entry.todo
             val row = progressByTodo[todo.id]
             val gate = todo.hold?.takeIf { it.unblock == HoldUnblock.User }?.gate
+            val entryTime = needsYouTaskRowTime(entry, host.conversation, isMain)
+            val entryTimeTag = "needs-you-time-todo-${todo.id}"
             when {
                 todo.ask?.outcome == "decide" || todo.isBlockedDecision -> TaskDecisionCard(
                     todo = todo,
@@ -964,9 +992,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
                         if (isExpanded) expandedDecisions[todo.id] = true
                         else expandedDecisions.remove(todo.id)
                     },
+                    time = entryTime,
+                    timeTag = entryTimeTag,
                 )
                 todo.reviewState == "user_check" && todo.ask?.askedAt?.isNotBlank() == true ->
-                    TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
+                    TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) }, time = entryTime, timeTag = entryTimeTag)
                 entry.status == TriageStatus.Failed || entry.status == TriageStatus.Interrupted ->
                     TrayOutcomeRow(entry, host, enabled, taskBusy)
                 else -> {
@@ -988,6 +1018,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
                         "assistant-review-${row?.id ?: "todo:${todo.id}"}",
                         enabled,
                         verdictTone = parsed?.tone,
+                        time = entryTime,
+                        timeTag = entryTimeTag,
                         onOpen = openReview,
                     ) { openReview() }
                 }
@@ -1000,7 +1032,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
         items(groupDrafts, key = { "draft:${if (it is TrayDraft.Feed) it.item.id else it.id}" }) { draft ->
             if (draft is TrayDraft.Feed) {
                 Box(Modifier.testTag("assistant-draft-${draft.id}").padding(horizontal = Tokens.Space.s)) {
-                    MessageCard(draft.item, host, todos, enabled && !busy)
+                    MessageCard(
+                        draft.item,
+                        host,
+                        todos,
+                        enabled && !busy,
+                        time = messageTime(draft.item),
+                        timeTag = "needs-you-time-message-${draft.item.id}",
+                    )
                 }
             } else TrayInboxDraftRow(draft as TrayDraft.Inbox, enabled && !busy && draftPlaceholder(draft.text) == null, "assistant-draft-${draft.id}") { onSend(draft) }
         }
@@ -1010,6 +1049,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
 private fun androidx.compose.foundation.lazy.LazyListScope.verifyTrayItems(
     verify: List<NeedsYouEntry.Task>,
     host: AssistantTaskHost,
+    isMain: Boolean,
     progressByTodo: Map<String, TrayProgress>,
     enabled: Boolean,
     acceptVerificationsUi: AcceptVerificationsUiState,
@@ -1026,8 +1066,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.verifyTrayItems(
     }
     items(verify, key = { "verify:${it.key}" }) { entry ->
         val todo = entry.todo
+        val entryTime = needsYouTaskRowTime(entry, host.conversation, isMain)
+        val entryTimeTag = "needs-you-time-todo-${todo.id}"
         if (todo.ask?.askedAt?.isNotBlank() == true) {
-            TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) })
+            TaskOwnerDecision(todo, host, enabled = enabled, onOpen = { openTask(host, todo) }, time = entryTime, timeTag = entryTimeTag)
         } else {
             val row = progressByTodo[todo.id]
             val readyToVerify = stringResource(R.string.chat_tray_ready_to_verify)
@@ -1044,6 +1086,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.verifyTrayItems(
                 "assistant-review-${row?.id ?: "todo:${todo.id}"}",
                 enabled,
                 verdictTone = parsed?.tone,
+                time = entryTime,
+                timeTag = entryTimeTag,
                 onOpen = { openTask(host, todo) },
             ) { openTask(host, todo) }
         }
@@ -1750,16 +1794,42 @@ private fun TrayDecisionRow(
     tag: String,
     enabled: Boolean,
     verdictTone: VerdictTone? = null,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
     onOpen: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
     val shape = PersonaTheme.shapes.controlShape
+    val feedback = LocalAppFeedback.current
+    val resources = LocalResources.current
+    val locale = currentLocale
+    val clock = LocalNeedsYouClock.current
+    val showExactTimeLabel = stringResource(R.string.chat_tray_needs_time_show_exact)
+    val rowInteraction = if (onOpen != null && enabled) {
+        if (time != null && feedback != null) {
+            Modifier.combinedClickable(
+                role = Role.Button,
+                onClick = onOpen,
+                onLongClickLabel = showExactTimeLabel,
+                onLongClick = {
+                    val summary = needsYouExactTimeSummary(
+                        needsYouTimeParts(time, resources, locale, clock(), ZoneId.systemDefault()),
+                    )
+                    if (summary != null) feedback.notice(summary)
+                },
+            )
+        } else {
+            Modifier.clickable(role = Role.Button, onClick = onOpen)
+        }
+    } else {
+        Modifier
+    }
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = Tokens.MinTouch.android)
             .clip(shape)
-            .then(if (onOpen != null && enabled) Modifier.clickable(role = Role.Button, onClick = onOpen) else Modifier)
+            .then(rowInteraction)
             .stableAlpha(if (enabled) 1f else 0.45f)
             .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s),
         verticalAlignment = Alignment.CenterVertically,
@@ -1789,6 +1859,9 @@ private fun TrayDecisionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (time != null) {
+                NeedsYouTimeLine(time = time, testTag = timeTag)
             }
         }
         JButton(

@@ -469,6 +469,26 @@ class ModelsTest {
         assertFalse(JsonCodec.encodeToString(malformed).contains("no_hand_back"))
     }
 
+    @Test fun interactionDeadlineDecodesAndDropsInvalidWireTimesWithoutDiscardingCard() {
+        val withDeadline = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"ix_ask","kind":"question","created_at":"2026-11-10T08:30:00Z",""" +
+                """"deadline":"2026-11-10T09:20:00Z","reversible":false}""",
+        )
+        assertEquals(java.time.Instant.parse("2026-11-10T09:20:00Z"), parseTime(withDeadline.deadline))
+        assertEquals(false, withDeadline.reversible)
+        assertEquals(withDeadline, JsonCodec.decodeFromString<Interaction>(JsonCodec.encodeToString(withDeadline)))
+
+        val legacy = JsonCodec.decodeFromString<Interaction>("""{"id":"ix_legacy_deadline","kind":"question"}""")
+        assertNull(legacy.deadline)
+
+        val malformed = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"ix_bad_deadline","kind":"question","deadline":"not-a-time","reversible":false}""",
+        )
+        assertEquals("ix_bad_deadline", malformed.id)
+        assertNull(malformed.deadline)
+        assertEquals(false, malformed.reversible)
+    }
+
     @Test fun sessionViewHostUnknownRoundTripsAndToleratesOlderHubs() {
         val unknownView = JsonCodec.decodeFromString<Session>(
             """{"machine_id":"m1","session_id":"s1","status":"idle","state":"idle","view":{"phase":"idle","reason":{"kind":"host_unknown"},"rank":41}}""",
