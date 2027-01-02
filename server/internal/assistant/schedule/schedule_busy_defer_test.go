@@ -71,12 +71,11 @@ func (h *busyModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 func (h *busyModelsHost) Lang(context.Context) i18n.Lang {
 	return i18n.En
 }
-func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return models.SettingsView{} }
+func (h *busyModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("mac", "", "mac", "claude", "", nil, false)
+}
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
-}
-func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 
 func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Session) (*Component, *busyScheduleHost, *platformtest.FakeBase) {

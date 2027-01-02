@@ -3,7 +3,6 @@ package schedule
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -46,29 +45,7 @@ func (s *Component) ResolveTaskTier(ctx context.Context, tier, machine string, r
 // Use the direct task launcher's machine check before ranking. Otherwise the picker can
 // prefer a healthy terminal launcher to an assistant-compatible fallback in the same tier.
 func (s *Component) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []models.TierCandidate, requireCatalog bool) ([]models.TierCandidate, error) {
-	names := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		names = append(names, c.Launcher)
-	}
-	_, fits, known := s.taskLauncherCatalog(ctx, machine, names...)
-	if !known && requireCatalog {
-		return nil, i18n.Err("assistant-schedule.execution_launcher_unverified", i18n.Args{"tier": tier, "machine": machine})
-	}
-	var eligible []models.TierCandidate
-	for _, c := range candidates {
-		// External adapters only serve explicit main-chat picks. An unreadable catalog at
-		// dispatch cannot establish that a previously saved launcher disappeared (#19241).
-		if models.ExternalProvider(models.LauncherProvider(c.Launcher)) {
-			continue
-		}
-		if !known || slices.ContainsFunc(fits, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == c.Launcher }) {
-			eligible = append(eligible, c)
-		}
-	}
-	if len(eligible) == 0 {
-		return nil, i18n.Err("assistant-schedule.tier_no_assistant", i18n.Args{"tier": tier, "machine": machine, "launchers": strings.Join(names, ", ")})
-	}
-	return eligible, nil
+	return s.host.Models().TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
 }
 
 func inheritsTaskRoute(b assistantwire.ModelBinding) bool {

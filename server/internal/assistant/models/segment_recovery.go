@@ -393,7 +393,7 @@ func (c *Component) ranInstead(ctx context.Context, t segmentTurn, substitutes [
 // queue, and then runs on the switch's launcher whatever it names. launcher is the active segment's, "" for a conversation
 // that never switched.
 func (c *Component) conversationMoving(machine, sid string) (switching bool, launcher string) {
-	rows, _, err := c.host.LogicalIndex()
+	rows, _, err := c.host.LogicalIndex(true)
 	if err != nil {
 		return false, ""
 	}

@@ -106,10 +106,6 @@ func (h *serviceHost) GatewayPool(ctx context.Context, launcher string) (Gateway
 	return h.c.ChannelQuotaOf(ctx, launcher)
 }
 
-// LogicalLiveTarget is the root's logicalLiveTarget for these tests' Service: its device layer, when a test gives it
-// one, is a fake and not the logical devices, so no machine is redirected to another.
-func (h *serviceHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-
 // runDevsL3 is the root's viaDevs with run set (testkit_models): a device layer whose machine "server" answers
 // model.run with "answer to <prompt>" (or text), the model "m-run" and usage, or with err, and keeps each run's params.
 type runDevsL3 struct {
@@ -152,6 +148,10 @@ func (d *fleetDevsL3) Summary(string) (devices.Summary, bool) { return devices.S
 func (d *fleetDevsL3) Canonical(id string) string { return id }
 
 func (d *fleetDevsL3) ConnectedAt(string) time.Time { return time.Time{} }
+
+func (d *fleetDevsL3) SessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, bool) {
+	return nil, false
+}
 
 func (d *fleetDevsL3) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
 	return proto.CapacitySnapshot{}
