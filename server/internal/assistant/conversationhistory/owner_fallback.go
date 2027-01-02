@@ -209,6 +209,11 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 	// different segments are not conflated.
 	stemCount := map[string]int{}
 	for _, ob := range b.obs {
+		// Count only eligible text candidates: image/non-text blocks from the same send (e.g. u1#media0) share the
+		// stem but are not separate coalesced text sends and must not suppress the claim.
+		if !ob.candidate {
+			continue
+		}
 		if key := scopedStemKey(ob.it); key != "" {
 			stemCount[key]++
 		}

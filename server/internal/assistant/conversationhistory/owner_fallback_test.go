@@ -1068,3 +1068,36 @@ func TestReadMessagesOrdinarySessionNilLogicalMappingKeepsFallback(t *testing.T)
 		t.Fatalf("claims = %v, want one persisted claim", store.claims)
 	}
 }
+
+// TestReadMessagesTextWithImageSameStemClaims verifies a normal text-plus-image send shares one stem but the image
+// block must not be counted as a second coalesced text send and suppress the valid fallback claim.
+func TestReadMessagesTextWithImageSameStemClaims(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "Text with image.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {rcpt},
+	}}}
+	items := []proto.Item{
+		{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-mi#0", Text: "Text with image."},
+		{Seq: 2, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindImage, ID: "line-mi#media0", Text: "image"},
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = items
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("text+image message = %+v, want human_direct", res.Messages)
+	}
+	if len(store.claims) != 1 || store.claims[0] != "line-mi" {
+		t.Fatalf("claims = %v, want one line-mi binding", store.claims)
+	}
+}
