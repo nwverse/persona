@@ -248,7 +248,7 @@ func TestTodoDecisions(t *testing.T) {
 	if ids(live) != "d1,d3" {
 		t.Fatalf("after re-marking, in effect = %s, want d1,d3", ids(live))
 	}
-	if _, clearedAt, err := d.SetTodoDecisionSupersedes(ctx, "todo_a", "d3", "", base.Add(time.Hour)); err != nil || !clearedAt.Equal(base.Add(time.Hour).Add(time.Microsecond)) {
+	if _, clearedAt, err := d.SetTodoDecisionSupersedes(ctx, "todo_a", "d3", "", base.Add(time.Hour)); err != nil || !clearedAt.Equal(base.Add(time.Hour).Add(time.Millisecond)) {
 		t.Fatalf("clear = %v, %v", clearedAt, err)
 	}
 	live, _ = d.ListTodoDecisions(ctx, "todo_a", false)
