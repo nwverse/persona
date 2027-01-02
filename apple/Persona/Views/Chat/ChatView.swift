@@ -3319,6 +3319,37 @@ struct ChatView: View {
         }
         menu.selectable = { id in Self.pickTargetID(for: id, in: currentLines()) != nil }
         pick.readQuestions = { [model, key] in PickQuestions.map(model.chat(key).blocks) }
+        menu.addComment = { [model, key] comment in
+            withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) {
+                var list = model.composerComments[key] ?? []
+                list.append(comment)
+                model.setComposerComments(list, for: key)
+            }
+        }
+        menu.updateComment = { [model, key] commentID, note in
+            var list = model.composerComments[key] ?? []
+            guard let idx = list.firstIndex(where: { $0.id == commentID }) else { return }
+            list[idx].note = note
+            model.setComposerComments(list, for: key)
+        }
+        menu.removeComment = { [model, key] commentID in
+            withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.state) {
+                var list = model.composerComments[key] ?? []
+                list.removeAll { $0.id == commentID }
+                model.setComposerComments(list, for: key)
+            }
+        }
+        menu.inlineViewportRect = { [pin, scratch, footerRoom] in
+            guard let list = pin.list, let window = list.window else { return nil }
+            let rawWindow = list.convert(list.bounds, to: window).standardized
+            guard !rawWindow.isNull, !rawWindow.isEmpty, rawWindow.width > 0, rawWindow.height > 0 else { return nil }
+            let topClearance = max(0, footerRoom.header)
+            let minY = max(rawWindow.minY + topClearance, window.safeAreaInsets.top)
+            let shownHeight = scratch.listFrame.height > 0 ? min(rawWindow.height, scratch.listFrame.height) : rawWindow.height
+            let maxY = min(rawWindow.maxY, rawWindow.minY + shownHeight)
+            guard maxY > minY + Theme.Size.tapTarget else { return nil }
+            return CGRect(x: rawWindow.minX, y: minY, width: rawWindow.width, height: maxY - minY)
+        }
         #endif
     }
 

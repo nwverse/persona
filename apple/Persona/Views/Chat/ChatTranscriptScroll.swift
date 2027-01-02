@@ -2305,7 +2305,13 @@ extension ChatView {
         }
         .scrollDismissesKeyboard(.interactively)
         .contentShape(.rect)
-        .simultaneousGesture(TapGesture().onEnded { menu.dismiss(); Keyboard.dismiss() })
+        .simultaneousGesture(TapGesture().onEnded {
+            #if os(iOS)
+            if menu.handleListTap() { Keyboard.dismiss() }
+            #else
+            menu.dismiss(); Keyboard.dismiss()
+            #endif
+        })
         // Only the user's own scrolling closes the bar; content streaming in also moves the offset (.animating).
         .onScrollGeometryChange(for: ListScroll.self, of: {
             ListScroll(offset: $0.contentOffset.y, height: $0.containerSize.height - under, x: $0.contentOffset.x,
@@ -2404,6 +2410,9 @@ extension ChatView {
             frozen = nil
             userScrolled = false
             quoteFlash = nil
+            #if os(iOS)
+            menu.endInlineSelection()
+            #endif
             scratch.scrollGesture.reset()
             scratch.visibleLines.removeAll()
             visiblePlanCallID = nil
@@ -2657,12 +2666,21 @@ extension ChatView {
         // a field inside the list ("Other answer…") keeps the keyboard it opens.
         if phase == .interacting || (phase == .tracking && old == .decelerating) {
             invalidateScrollWork()
+            #if os(iOS)
+            if !menu.inlineProtected && !menu.isDraggingTextSelectionHandle {
+                menu.endInlineSelection()
+            }
+            #endif
         }
         if phase == .interacting {
             #if os(iOS)
             if old != .interacting { floatingChrome.state.beginDrag() }
-            #endif
+            if !menu.inlineActive && !menu.inlineProtected {
+                Keyboard.dismiss()
+            }
+            #else
             Keyboard.dismiss()
+            #endif
             // Clear any stale row ID left in SwiftUI's ScrollPosition (from a prior landing, quote jump, or earlier
             // drag) once the user begins dragging so subsequent content/layout changes cannot pull the list back to
             // that old row. Preserves edge-mode positions, active pin holds, and in-flight programmatic jumps.

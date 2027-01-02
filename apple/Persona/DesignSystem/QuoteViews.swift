@@ -581,7 +581,7 @@ struct UserBubbleBody: View {
         BubbleFold(text: text, fold: fold, tint: ink.link) { shown in
             // Folded, only the start is drawn: the paths in it.
             PathText(text: shown, refs: paths.isEmpty || shown == text ? paths : paths.filter { NSMaxRange($0.range) <= (shown as NSString).length },
-                     link: ink.link, webLinks: true)
+                     link: ink.link, ink: ink.words, webLinks: true)
                 .font(Theme.Font.body).lineHeight(.body).foregroundStyle(ink.words)
                 .selectableInLift(text, as: .plain(ink.words)) // #603
         }
@@ -627,11 +627,22 @@ struct QuoteFlashMark: Equatable {
 /// are, and a long press on one shows its address (#26211).
 struct PathText: View {
     @Environment(AppModel.self) private var model: AppModel?
+    @Environment(MessageMenu.self) private var menu: MessageMenu?
     @Environment(\.fileScope) private var scope
     @Environment(\.chatPin) private var pin
+    @Environment(\.liftCopy) private var liftCopy
+    @Environment(\.messageBar) private var bar
+    @Environment(\.inlineQuoteEnabled) private var inlineQuoteEnabled
+    @Environment(\.inlineQuoteComments) private var quoteComments
+    @Environment(\.openURL) private var openURL
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var text: String
     var refs: [PathRef]
     var link: Color
+    /// Optional explicit body ink for single-engine TextKit 2 user bubbles.
+    var ink: Color? = nil
     /// Its web addresses as links (your bubble in a chat).
     var webLinks = false
     /// A path stays as it was written, without an icon: where the system selects the words (`textSelection`), which copies all
@@ -639,7 +650,39 @@ struct PathText: View {
     var asWritten = false
 
     var body: some View {
-        if let linked = Self.linked(text, refs, web: webLinks, link: link, model: model, scope: scope, pin: pin, asWritten: asWritten) {
+        let linked = Self.linked(text, refs, web: webLinks, link: link, model: model, scope: scope, pin: pin, asWritten: asWritten)
+        #if os(iOS)
+        if inlineQuoteEnabled, let ink, menu != nil, !liftCopy, !asWritten, !text.isEmpty {
+            MarkdownTextBlockRepresentable(
+                mode: .plain(
+                    text: text,
+                    ink: ink,
+                    link: link,
+                    linkedWords: linked?.words,
+                    icons: linked?.icons ?? [:]
+                ),
+                itemID: bar?.id ?? "",
+                partIndex: nil,
+                isPending: bar?.pending ?? false,
+                hugsWidth: true,
+                activeComments: quoteComments ?? [],
+                menu: menu,
+                openURL: openURL,
+                displayScale: displayScale,
+                colorScheme: colorScheme,
+                dynamicTypeSize: dynamicTypeSize
+            )
+        } else {
+            swiftUIBody(linked)
+        }
+        #else
+        swiftUIBody(linked)
+        #endif
+    }
+
+    @ViewBuilder
+    private func swiftUIBody(_ linked: (words: AttributedString, icons: [Int: InlineFileIcon], files: Bool)?) -> some View {
+        if let linked {
             Group {
                 if linked.icons.isEmpty {
                     Text(linked.words).tint(link)

@@ -88,7 +88,7 @@ struct SourceMessage: View, Equatable {
     private var row: some View {
         content
             // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
-            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted }
+            .messageLongPress(id: item.id, inlineSelectable: !folds || open, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted }
             .frame(maxWidth: .infinity, alignment: .leading)
             .chatPinned(pinKey)
             .messageActionBar(id: item.id, text: text, isUser: false, date: item.ts, from: source.displayLabel, starItem: item, rest: rest)

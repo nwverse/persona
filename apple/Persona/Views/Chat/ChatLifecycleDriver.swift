@@ -63,6 +63,12 @@ extension ChatView {
             cardSources.open = nil
             menu.fork = nil
             menu.selectable = { _ in false }
+            #if os(iOS)
+            menu.addComment = nil
+            menu.updateComment = nil
+            menu.removeComment = nil
+            menu.inlineViewportRect = nil
+            #endif
         }
     }
 
@@ -73,6 +79,9 @@ extension ChatView {
         base
             .background { DismissReader(holder: dismissChat, release: releaseChatHandlers) }
             .background { SessionReviewMenuObserver(style: style, session: session, reviewModel: sessionReview) }
+            #if os(iOS)
+            .modifier(InlineQuoteScope(key: key, menu: menu))
+            #endif
             .environment(\.rowMemoScope, RowMemo.scope(shownKey))
             // A tap on a word of a message looks it up while a text_lookup extension answers (#10977).
             .textLookupSurface(style == .assistant ? "chat" : "agent")

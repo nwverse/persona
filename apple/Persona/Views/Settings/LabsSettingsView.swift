@@ -610,6 +610,7 @@ struct LabExperimentSettingRows: View {
 struct DeviceLabsSection: View {
     @StoredValue var terminalNativeVT: Bool
     @StoredValue var compactRestingComposer: Bool
+    @StoredValue var inlineQuoteSelection: Bool
     /// What the manager's channel decides for it; nil without channels.
     var decision: FeatureDecision?
     private let defaults: UserDefaults
@@ -617,6 +618,7 @@ struct DeviceLabsSection: View {
     init(decision: FeatureDecision? = nil, defaults: UserDefaults = .standard) {
         _terminalNativeVT = StoredValue(wrappedValue: false, TerminalPrefs.nativeVT, store: defaults)
         _compactRestingComposer = StoredValue(wrappedValue: ComposerCapsulePrefs.enabledByDefault, ComposerCapsulePrefs.enabledKey, store: defaults)
+        _inlineQuoteSelection = StoredValue(wrappedValue: InlineQuotePrefs.enabledByDefault, InlineQuotePrefs.enabledKey, store: defaults)
         self.decision = decision
         self.defaults = defaults
     }
@@ -644,6 +646,7 @@ struct DeviceLabsSection: View {
                 accessibilityID: "settings.labs.terminalNativeVT"
             )
             compactRestingComposerRow
+            inlineQuoteSelectionRow
         } header: {
             SettingsHeading(String(localized: "This Device [Settings Scope]"))
         }
@@ -665,6 +668,26 @@ struct DeviceLabsSection: View {
                 rule: nil,
                 backToDefault: nil,
                 accessibilityID: "settings.labs.composerCompactCapsule"
+            )
+        }
+    }
+
+    private var inlineQuoteSelectionRow: some View {
+        Group {
+            SettingsSwitchRow(
+                title: String(localized: "Quote Selected Text [Settings Labs]"),
+                detail: String(localized: "Off by default. Select text directly in chat messages to add quotes with persistent highlights. [Settings Labs]"),
+                symbol: Theme.Icon.quote,
+                accessibilityID: "settings.labs.inlineQuoteSelection",
+                isOn: $inlineQuoteSelection
+            )
+            LabFeatureDetails(
+                scope: String(localized: "This device only. [Settings Labs]"),
+                activation: String(localized: "Takes effect immediately in Assistant and Agent chats. [Settings Labs]"),
+                rollback: String(localized: "Turn this off anytime to restore the default message renderer. Your staged quotes and drafts are kept. [Settings Labs]"),
+                rule: nil,
+                backToDefault: nil,
+                accessibilityID: "settings.labs.inlineQuoteSelection"
             )
         }
     }

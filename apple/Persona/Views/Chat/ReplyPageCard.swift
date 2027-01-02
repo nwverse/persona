@@ -119,7 +119,7 @@ struct ReplyPageCard: View, Equatable {
         #endif
         card
             .contentShape(.rect)
-            .messageLongPress(id: item.id) { liftPreview }
+            .messageLongPress(id: item.id, inlineSelectable: false) { liftPreview }
             .messageActionBar(id: item.id, text: item.pageLabel, isUser: false, date: item.ts,
                               starItem: item, showsStar: false, showsShortcuts: showsShortcuts,
                               footerItem: showsFooter ? item : nil)

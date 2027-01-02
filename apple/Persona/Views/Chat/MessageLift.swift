@@ -789,6 +789,14 @@ struct MessageLiftLayer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.shell) private var shell
 
+    private var blocksOuterGestures: Bool {
+        #if os(iOS)
+        return menu.raised || menu.inlineActive
+        #else
+        return menu.raised
+        #endif
+    }
+
     var body: some View {
         Group {
             if menu.raised {
@@ -808,13 +816,16 @@ struct MessageLiftLayer: View {
                 .ignoresSafeArea()
                 .transition(reduceMotion ? .opacity.animation(Theme.Motion.tabFade) : .opacity)
             }
+            #if os(iOS)
+            InlineSelectionLayer(menu: menu)
+            #endif
         }
-        .onChange(of: menu.raised, initial: true) { _, raised in
+        .onChange(of: blocksOuterGestures, initial: true) { _, raised in
             shell?.setMessageLiftRaised(raised, for: ObjectIdentifier(menu))
         }
         .onChange(of: ObjectIdentifier(menu)) { old, new in
             shell?.setMessageLiftRaised(false, for: old)
-            shell?.setMessageLiftRaised(menu.raised, for: new)
+            shell?.setMessageLiftRaised(blocksOuterGestures, for: new)
         }
         .onDisappear {
             shell?.setMessageLiftRaised(false, for: ObjectIdentifier(menu))
@@ -844,8 +855,16 @@ struct LiftBackdrop: View {
     static func safeBounds(in space: CGRect) -> CGRect {
         var safe = space
         #if os(iOS)
-        if let w = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first {
-            safe = w.bounds.inset(by: w.safeAreaInsets).intersection(space)
+        let activeWindows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        let keyWindow = activeWindows.first { $0.isKeyWindow && !($0 is TouchOverlayWindow) }
+            ?? UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first
+        if let w = keyWindow {
+            let clipped = w.bounds.inset(by: w.safeAreaInsets).intersection(space)
+            if !clipped.isNull && !clipped.isEmpty {
+                safe = clipped
+            }
         }
         #endif
         return safe.offsetBy(dx: -space.minX, dy: -space.minY)

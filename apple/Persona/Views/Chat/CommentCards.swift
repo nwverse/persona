@@ -18,10 +18,11 @@ nonisolated extension MessageComments {
 }
 
 extension MessageComment {
-    /// 「代码评论 2」: the kind and its number, as the agent reads it in the message.
+    /// Kind and sequence number shown on comment/quote cards.
     func heading(_ number: Int) -> String {
         if element != nil { return String(localized: "Element comment \(number)") }
         if code != nil { return String(localized: "Code comment \(number)") }
+        if anchor != nil { return String(localized: "Quote \(number) [Inline Quote]") }
         return String(localized: "Comment \(number) [Message Comments]")
     }
 
@@ -86,12 +87,20 @@ extension MessageComment {
 struct CommentCardsRow: View {
     @Binding var comments: [MessageComment]
     var embedded = false
+    #if os(iOS)
+    @Environment(\.inlineQuoteEnabled) private var inlineQuoteEnabled
+    #endif
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.s) {
                 ForEach(Array(comments.enumerated()), id: \.element.id) { i, c in
-                    CommentCard(comment: c, number: i + 1, compact: embedded) {
+                    #if os(iOS)
+                    let showsInlineChip = c.code == nil && c.element == nil && (c.anchor != nil || inlineQuoteEnabled)
+                    #else
+                    let showsInlineChip = false
+                    #endif
+                    CommentCard(comment: c, number: i + 1, compact: embedded, inlineQuote: showsInlineChip) {
                         withAnimation(Theme.Motion.state) { comments.removeAll { $0.id == c.id } }
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -107,55 +116,98 @@ struct CommentCardsRow: View {
     }
 }
 
-/// One waiting comment: its kind and number, where it points, a line of its note; ×.
+/// One waiting comment or inline quote chip: its kind and number (or green quote icon + note + excerpt), and ×.
 struct CommentCard: View {
     var comment: MessageComment
     var number: Int
     var compact = false
+    var inlineQuote = false
     var remove: () -> Void
 
     var body: some View {
-        HStack(alignment: compact ? .center : .top, spacing: Theme.Space.xs) {
-            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                HStack(spacing: Theme.Space.xs) {
-                    ThemedIcon(comment.icon)
-                    // The kind and number stay whole; the review's scope gives way first.
-                    Text(comment.heading(number)).lineLimit(1).layoutPriority(1)
-                    if let scope = comment.scope { Text(scope).foregroundStyle(.secondary).lineLimit(1) }
-                    if compact, !comment.location.isEmpty {
-                        Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        HStack(alignment: inlineQuote ? .top : (compact ? .center : .top), spacing: Theme.Space.xs) {
+            if inlineQuote {
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    ThemedIcon(Theme.Icon.quote)
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.positive)
+                        .padding(.top, Theme.Space.xxs)
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(comment.summary)
+                            .font(Theme.Font.captionStrong)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(comment.location)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                .font(Theme.Font.captionStrong)
-                .foregroundStyle(Theme.accent)
-                if !compact {
-                    // The middle goes first: the path's start and the lines are what tell comments apart.
-                    Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("composer.comment")
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    HStack(spacing: Theme.Space.xs) {
+                        ThemedIcon(comment.icon)
+                        // The kind and number stay whole; the review's scope gives way first.
+                        Text(comment.heading(number)).lineLimit(1).layoutPriority(1)
+                        if let scope = comment.scope { Text(scope).foregroundStyle(.secondary).lineLimit(1) }
+                        if compact, !comment.location.isEmpty {
+                            Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(Theme.accent)
+                    if !compact {
+                        // The middle goes first: the path's start and the lines are what tell comments apart.
+                        Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Text(comment.summary).font(compact ? Theme.Font.caption : Theme.Font.secondary)
+                        .foregroundStyle(.primary).lineLimit(1)
                 }
-                Text(comment.summary).font(compact ? Theme.Font.caption : Theme.Font.secondary)
-                    .foregroundStyle(.primary).lineLimit(1)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("composer.comment")
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("composer.comment")
-            Spacer(minLength: 0)
+            Spacer(minLength: inlineQuote ? Theme.Space.xxs : 0)
             Button(action: remove) {
-                ThemedIcon(Theme.Icon.close).font(Theme.Font.captionStrong).foregroundStyle(.secondary)
+                ThemedIcon(Theme.Icon.close)
+                    .font(inlineQuote ? Theme.Font.labelStrong : Theme.Font.captionStrong)
+                    .foregroundStyle(.secondary)
                     .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
                     .tapTargetOutset(.all) // drawn in 28 pt, hit over the card's padding (#6577)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "Remove Comment"))
+            .accessibilityLabel(inlineQuote
+                                ? String(localized: "Remove Quote [Inline Quote]")
+                                : String(localized: "Remove Comment"))
             .accessibilityIdentifier("composer.comment.remove")
         }
         .padding(.horizontal, Theme.Space.m)
-        .padding(.vertical, compact ? Theme.Space.xs : Theme.Space.m)
-        .scaledFrame(width: compact ? Theme.Size.box200 : Theme.Size.box240, alignment: .leading)
+        .padding(.vertical, compact ? Theme.Space.xs : (inlineQuote ? Theme.Space.s : Theme.Space.m))
+        .modifier(CommentCardWidth(compact: compact, inlineQuote: inlineQuote))
         .modifier(CommentCardSurface(compact: compact))
         .accessibilityElement(children: .contain)
     }
 }
 
-private struct CommentCardSurface: ViewModifier {
+private struct CommentCardWidth: ViewModifier {
+    var compact: Bool
+    var inlineQuote: Bool
+
+    func body(content: Content) -> some View {
+        if inlineQuote {
+            content.frame(
+                minWidth: Theme.InlineComment.chipMinWidth,
+                maxWidth: Theme.InlineComment.chipMaxWidth,
+                alignment: .leading
+            )
+        } else {
+            content.scaledFrame(width: compact ? Theme.Size.box200 : Theme.Size.box240, alignment: .leading)
+        }
+    }
+}
+
+struct CommentCardSurface: ViewModifier {
     var compact: Bool
 
     func body(content: Content) -> some View {
