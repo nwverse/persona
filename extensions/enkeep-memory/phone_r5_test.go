@@ -67,6 +67,9 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 	if !strings.Contains(r5JSON(t, v), "Synthetic invalid memory") {
 		t.Fatalf("invalid filter did not show the invalid entry")
 	}
+	if strings.Contains(r5JSON(t, v), "Synthetic replacement memory") {
+		t.Fatalf("invalid filter also listed a live replacement entry")
+	}
 	s, v = r3Do(t, a, s, v, "entry:search", map[string]string{"q": "e-invalid-r5"})
 	if s.Query != "e-invalid-r5" || !strings.Contains(r5JSON(t, v), "Synthetic invalid memory") {
 		t.Fatal("invalid entry is not searchable by its stored ID")
