@@ -2312,10 +2312,17 @@ func (a *app) readRefusedStatus() string {
 	if st.FastSkipped > 0 {
 		parts = append(parts, fmt.Sprintf("fast %s=%d", st.FastDay, st.FastSkipped))
 	}
-	if len(parts) == 0 {
-		return ""
+	out := ""
+	if len(parts) > 0 {
+		out = "Read-refused skips: " + strings.Join(parts, "; ") + "."
 	}
-	return "Read-refused skips: " + strings.Join(parts, "; ") + "."
+	if st.DailyTimeoutNote != "" {
+		if out != "" {
+			out += "\n"
+		}
+		out += "Stage 1 source timeouts: " + st.DailyTimeoutNote
+	}
+	return out
 }
 
 // attempted says whether a daily run of the day already started since this process did: a rerun that failed is

@@ -38,13 +38,10 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// ErrDailyReadRefusedRetry is returned by RunDailyWithPriorRefusals on the first DailyReadRefusalRetries
-// attempts for a scheduled daily day when any unit was refused by the platform, so transient bad_request
-// refusals (such as missing_generation or unavailable) are retried under backoff before skipping them.
-var ErrDailyReadRefusedRetry = errors.New("daily read refused: retrying before accepting skips")
+// ErrDailyReadRefusedRetry asks the scheduler to retry an incomplete Stage-1 read under backoff.
+var ErrDailyReadRefusedRetry = errors.New("daily read incomplete: retrying before accepting skips")
 
-// DailyReadRefusalRetries is how many times a scheduled daily pass fails and retries under backoff
-// (5m, then 15m) when read refusals occur before accepting partial skips on the next attempt (0.7.8).
+// DailyReadRefusalRetries bounds shared read-skip retries (5m, then 15m).
 const DailyReadRefusalRetries = 2
 
 // RunDaily curates one day: every entity with material that day goes through the same triage, the admitted ones
@@ -99,17 +96,9 @@ func admitSmallDay(decisions []triage.Decision, units []Unit, cfg triage.Config)
 }
 
 // RunDailyWithPriorRefusals runs RunDaily with an explicit count of prior read-refusal retry attempts for day.
-// When priorRefusalRetries >= 0 and < DailyReadRefusalRetries (used by the scheduled daily pass for yesterday),
-// any non-zero refusedSkipped returns ErrDailyReadRefusedRetry before acquiring Done/Items sidecars so transient
-// platform refusals can recover under backoff. A negative value disables that retry gate (used by reruns and
-// dry runs) while keeping the proportional refusal guard active.
-//
-// A pass that is not a dry run keeps its progress in the day's own checkpoint (daily_checkpoint.go) and writes
-// state.json once, at the commit: a pass stopped before it resumes from the checkpoint with no repeated model call,
-// and a pass stopped after it only runs the stance pass that is left. A cancel (a shutdown) returns
-// context.Canceled after the checkpoint's last records, never a failure that would count against the day. A pass
-// suspended on host pressure stops the same way, releases its transaction and the run lock, and returns
-// pressure.ErrSuspended: the day is run again once the pressure has come down.
+// Non-zero read skips retry under backoff below the shared bound; a negative count disables the gate.
+// Checkpoints preserve progress across restarts; state and Done records are written only at commit.
+// Cancellation and host-pressure suspension leave the day open and resume from that checkpoint.
 func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry bool, priorRefusalRetries int) (*store.Run, error) {
 	if !dry {
 		c.lockRun()
@@ -402,6 +391,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	var (
 		units                  []Unit
 		refusedSkipped         int
+		timeoutNote            string
 		refusedEntries         []dailyRefusedEntry
 		stage1Pickups          int
 		recResolutions         []recordingDirtyResolution
@@ -417,6 +407,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		units = frozen.admittedUnits()
 		c.importCollectorCheckpoint(frozen.Collector)
 		refusedSkipped = frozen.RefusedSkipped
+		timeoutNote = frozen.TimeoutNote
 		frozenDirtyBase := frozen.DirtyBaseline
 		commitDirtyBaseline = &frozenDirtyBase
 		rawFrozenRes := restoreRecordingResolutions(frozen.RecordingRes)
@@ -648,15 +639,20 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			}
 		}
 	}
-	// Proportional refusal guard: if too many units were refused compared to what was read, leave the day open
-	// and fail before acquiring Done/Items so a widespread refusal never silently drops a day.
+	// Keep widespread refusal failures open before the shared retry budget.
 	if !resumedS1 && refusedSkipped >= 3 && refusedSkipped > len(units) {
 		return nil, fmt.Errorf("daily %s: %d units refused by the platform, only %d read; day left open", day, refusedSkipped, len(units))
 	}
-	// Retry-before-skip guard: platform transient refusals share Code "bad_request" with permanent
-	// segment refusals; retry the first DailyReadRefusalRetries attempts under backoff before accepting skips.
-	if !resumedS1 && !dry && refusedSkipped > 0 && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
-		if cp != nil && len(refusedEntries) > 0 {
+	refreshOptional := func() bool {
+		timeoutNote = stage1TrackerOf(s1Ctx).optionalTimeoutNote()
+		return timeoutNote != ""
+	}
+	hasOptionalTimeout := refreshOptional()
+	if !resumedS1 && !dry && (refusedSkipped > 0 || hasOptionalTimeout) && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries {
+		if hasOptionalTimeout && cp != nil {
+			cp.removeStage1RefusalRetrySnapshot()
+		}
+		if cp != nil && len(refusedEntries) > 0 && !hasOptionalTimeout {
 			frozenUnits := make([]dailyFrozenUnit, len(units))
 			for i := range units {
 				frozenUnits[i] = freezeDailyUnit(units[i])
@@ -689,8 +685,8 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 				c.logf("daily %s stage-1 refusal-retry snapshot skipped (too_large=%t); retry will read the day again", day, errors.Is(serr, errStage1SnapshotTooLarge))
 			}
 		}
-		return nil, fmt.Errorf("%w: daily %s had %d refused unit(s) (retry %d/%d before accepting skips)",
-			ErrDailyReadRefusedRetry, day, refusedSkipped, priorRefusalRetries+1, DailyReadRefusalRetries)
+		return nil, fmt.Errorf("%w: daily %s had %d refused unit(s), optional_source_timeout=%t (retry %d/%d before accepting skips)",
+			ErrDailyReadRefusedRetry, day, refusedSkipped, hasOptionalTimeout, priorRefusalRetries+1, DailyReadRefusalRetries)
 	}
 	if cp != nil && !resumedS1 {
 		cp.removeStage1RefusalRetrySnapshot()
@@ -723,6 +719,10 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if refusedSkipped > 0 {
 		run.Counts["read_refused_skipped"] = refusedSkipped
 		run.Notes = append(run.Notes, fmt.Sprintf("读取阶段跳过 %d 个被平台拒绝访问的会话（这些会话当天的内容不会自动补读；平台分段的内容已包含在所属对话里不丢；其他拒读需要时用 enkeep_rerun 重跑这一天）", refusedSkipped))
+	}
+	if timeoutNote != "" {
+		run.Notes = append(run.Notes, timeoutNote)
+		c.Live.SetReadRefused("daily", day, 0, timeoutNote)
 	}
 	for st, cnt := range bodySkips {
 		run.Counts["body_state_skipped:"+st] += cnt
@@ -856,6 +856,14 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		if err := ctx.Err(); err != nil {
 			return nil, err // stopped during the entity reads; the checkpoint keeps the first read's frame
 		}
+		if !resumedS1 && !dry && priorRefusalRetries >= 0 && priorRefusalRetries < DailyReadRefusalRetries && refreshOptional() {
+			if cp != nil {
+				cp.removeStage1RefusalRetrySnapshot()
+			}
+			return nil, fmt.Errorf("%w: daily %s optional source timeout after entity reads (retry %d/%d)",
+				ErrDailyReadRefusedRetry, day, priorRefusalRetries+1, DailyReadRefusalRetries)
+		}
+		hasOptionalTimeout = refreshOptional()
 		if cp != nil {
 			cp.writeStage1(false, func(s1 *dailyStage1) { s1.KBProjects = c.kbProjectsCacheSnapshot() })
 		}
@@ -1106,6 +1114,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			UnitsTotal:      len(units),
 			AdmittedTotal:   len(admitted),
 			RefusedSkipped:  refusedSkipped,
+			TimeoutNote:     timeoutNote,
 			Units:           make([]dailyFrozenUnit, 0, len(admitted)),
 			Decisions:       append([]triage.Decision(nil), admitted...),
 			Known:           snapshotKnownFrom(known),

@@ -2,6 +2,8 @@ package curate
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,31 +33,33 @@ import (
 )
 
 type pagedKBServer struct {
-	pages         int
-	pageDelay     time.Duration
-	hangPage      int // 1-based page index that blocks until release; 0 = none
-	peopleHang    bool
-	peopleEntries []wire.KBEntry
-	peopleTotal   int
-	recentEntries []wire.KBEntry
-	details       map[string]wire.KBDetail
-	dayMsgs       map[string][]wire.KBDayMessage
-	sentOrigin    string
-	dayCalls      map[string]int
-	convs         []map[string]any
-	convMsgs      map[string][]wire.AssistantMessage
-	convMsgPages  int
-	convMsgDelay  time.Duration
-	convHangPage  int
-	failProjects  atomic.Bool
-	onPeopleList  func()
-	recentCalls   atomic.Int32
-	listPeopleCnt atomic.Int32
-	peopleGetCnt  atomic.Int32
-	convListCalls atomic.Int32
-	convMsgCalls  map[string]int
-	mu            sync.Mutex
-	release       chan struct{}
+	pages             int
+	pageDelay         time.Duration
+	hangPage          int // 1-based page index that blocks until release; 0 = none
+	peopleHang        bool
+	peopleEntries     []wire.KBEntry
+	peopleTotal       int
+	recentEntries     []wire.KBEntry
+	details           map[string]wire.KBDetail
+	dayMsgs           map[string][]wire.KBDayMessage
+	dayRefused        map[string]bool
+	sentOrigin        string
+	dayCalls          map[string]int
+	convs             []map[string]any
+	convMsgs          map[string][]wire.AssistantMessage
+	convMsgPages      int
+	convMsgDelay      time.Duration
+	convHangPage      int
+	failProjects      atomic.Bool
+	convListHangFirst atomic.Bool
+	onPeopleList      func()
+	recentCalls       atomic.Int32
+	listPeopleCnt     atomic.Int32
+	peopleGetCnt      atomic.Int32
+	convListCalls     atomic.Int32
+	convMsgCalls      map[string]int
+	mu                sync.Mutex
+	release           chan struct{}
 }
 
 func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
@@ -238,9 +242,22 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 					srv.dayCalls[p.ID]++
 					ms := srv.dayMsgs[p.ID]
 					sentOrigin := srv.sentOrigin
+					refused := srv.dayRefused[p.ID]
 					srv.mu.Unlock()
-					out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, SentOrigin: sentOrigin, Messages: ms})
+					if refused {
+						out.Error = &ext.Error{Code: "bad_request", Message: "synthetic unavailable"}
+					} else {
+						out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, SentOrigin: sentOrigin, Messages: ms})
+					}
 				case "assistant.conversations":
+					if srv.convListHangFirst.CompareAndSwap(true, false) {
+						select {
+						case <-srv.release:
+							return
+						case <-ctx.Done():
+							return
+						}
+					}
 					srv.convListCalls.Add(1)
 					srv.mu.Lock()
 					items := slices.Clone(srv.convs)
@@ -894,6 +911,103 @@ func TestStage1ConversationDeletionBeforeRetryDoesNotTriggerRefusalRetry(t *test
 
 	if _, err := makeC().RunDaily(context.Background(), day, false); err != nil {
 		t.Fatalf("retry after deleting 3 of 4 conversations must succeed without ErrDailyReadRefusedRetry, got %v", err)
+	}
+}
+
+func TestStage1MixedRefusalAndConversationListTimeoutRetries(t *testing.T) {
+	const day = "2026-12-23"
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	c3, d3 := makeSynthAssistantEntry("persona-c3", "Conv 3", dayStart.Add(3*time.Hour))
+	srv := &pagedKBServer{
+		recentEntries: []wire.KBEntry{c3},
+		details:       map[string]wire.KBDetail{"chats/persona-c3": d3},
+		dayMsgs: map[string][]wire.KBDayMessage{
+			"persona-c3": {{N: 1, Text: "18:00 我: 发版前先核对校验和。"}},
+		},
+		dayRefused: map[string]bool{"persona-c3": true},
+		convs: []map[string]any{
+			{"id": "c1", "title": "Conv 1", "updated": dayStart.Add(time.Hour), "origin": "user"},
+			{"id": "c2", "title": "Conv 2", "updated": dayStart.Add(2 * time.Hour), "origin": "user"},
+			{"id": "persona-c3", "title": "Conv 3", "updated": dayStart.Add(3 * time.Hour), "origin": "user"},
+		},
+		convMsgs: map[string][]wire.AssistantMessage{
+			"c1":         {{Seq: 1, At: dayStart.Add(time.Hour), Role: wire.AssistantRoleUser, Origin: "human_direct", SenderKind: "human", Text: "请记住发版前先核对校验和。"}},
+			"c2":         {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Origin: "human_direct", SenderKind: "human", Text: "请记住日志里不要打印凭证。"}},
+			"persona-c3": {{Seq: 1, At: dayStart.Add(3 * time.Hour), Role: wire.AssistantRoleUser, Origin: "human_direct", SenderKind: "human", Text: "请记住发布后检查错误率。"}},
+		},
+	}
+	srv.convListHangFirst.Store(true)
+	dir := t.TempDir()
+	makeC := func() *Curator {
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hub := startPagedKBHub(t, srv)
+		cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
+		return &Curator{
+			St: st, Src: cs, Model: &aggCaptureModel{}, Cfg: Defaults(), Loc: time.UTC,
+			Now:               func() time.Time { return dayStart.Add(12 * time.Hour) },
+			Stage1ReadTimeout: 150 * time.Millisecond, Stage1OptionalSourceTimeout: 2 * time.Second,
+			HubBuild: "test-build", Logf: func(string, ...any) {},
+		}
+	}
+	if _, err := makeC().RunDailyWithPriorRefusals(context.Background(), day, false, 0); !errors.Is(err, ErrDailyReadRefusedRetry) {
+		t.Fatalf("first mixed read err=%v, want ErrDailyReadRefusedRetry", err)
+	}
+	retryPath := filepath.Join(DailyCheckpointDir(dir, day), dailyStage1RefusalRetryFile)
+	if _, err := os.Stat(retryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("optional list timeout must suppress refusal-only retry snapshot, stat err=%v", err)
+	}
+	srv.mu.Lock()
+	srv.dayRefused["persona-c3"] = false
+	srv.mu.Unlock()
+	c := makeC()
+	var frozenRefs []string
+	c.DailyStageHook = func(stage string) {
+		if stage != DailyStageS1 {
+			return
+		}
+		b, err := os.ReadFile(filepath.Join(DailyCheckpointDir(dir, day), dailyStage1SnapshotFile))
+		if err != nil {
+			t.Errorf("read snapshot: %v", err)
+			return
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Errorf("gzip snapshot: %v", err)
+			return
+		}
+		raw, err := io.ReadAll(zr)
+		if err != nil {
+			t.Errorf("decode snapshot: %v", err)
+			return
+		}
+		var env struct{ Payload json.RawMessage }
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Errorf("snapshot envelope: %v", err)
+			return
+		}
+		var snap struct {
+			Units       []struct{ Ref string } `json:"Units"`
+			DroppedRefs []string               `json:"DroppedRefs"`
+		}
+		if err := json.Unmarshal(env.Payload, &snap); err != nil {
+			t.Errorf("snapshot payload: %v", err)
+			return
+		}
+		for _, u := range snap.Units {
+			frozenRefs = append(frozenRefs, u.Ref)
+		}
+		frozenRefs = append(frozenRefs, snap.DroppedRefs...)
+	}
+	if _, err := c.RunDailyWithPriorRefusals(context.Background(), day, false, 1); err != nil {
+		t.Fatalf("second read failed: %v", err)
+	}
+	for _, id := range []string{"c1", "c2", "c3"} {
+		if !slices.ContainsFunc(frozenRefs, func(ref string) bool { return strings.Contains(ref, id) }) {
+			t.Errorf("frozen snapshot missing conversation %s; refs=%d", id, len(frozenRefs))
+		}
 	}
 }
 
