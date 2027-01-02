@@ -39,9 +39,11 @@ func TestTrackMessagesBatchFallbackClaim(t *testing.T) {
 	mh := &fallbackTrackHost{
 		fakeMessageHost: &fakeMessageHost{fakeHost: base},
 		items: []proto.Item{
-			// Historical item: no client_msg_id and no item_id, timestamped after the receipt entry.
-			{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: "Book the hotel"},
+			// Exact client-id match: the partial-page fallback is disabled, but precise verification still works.
+			{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ClientMsgID: "app-uuid-1", Text: "Book the hotel"},
 			{Seq: 2, TS: created.Add(2 * time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Booked for Friday."},
+			// ID-less item with the same text: no partial-page digest/window claim is allowed.
+			{Seq: 3, TS: created.Add(3 * time.Minute), Role: "user", Kind: proto.KindText, Text: "Book the hotel"},
 		},
 		receipts: conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{{
 			MachineID: "mac", SessionID: "sess-1", ClientMsgID: "app-uuid-1",
@@ -60,12 +62,15 @@ func TestTrackMessagesBatchFallbackClaim(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(got.Messages) != 2 {
-		t.Fatalf("len(Messages) = %d, want 2", len(got.Messages))
+	if len(got.Messages) != 3 {
+		t.Fatalf("len(Messages) = %d, want 3", len(got.Messages))
 	}
 	if got.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect ||
 		got.Messages[0].SenderKind != assistantwire.AssistantMessageSenderHuman {
-		t.Fatalf("user msg = (%q,%q), want human_direct/human", got.Messages[0].Origin, got.Messages[0].SenderKind)
+		t.Fatalf("exact-match user msg = (%q,%q), want human_direct/human", got.Messages[0].Origin, got.Messages[0].SenderKind)
+	}
+	if got.Messages[2].Origin != "" || got.Messages[2].SenderKind != "" {
+		t.Fatalf("ID-less partial-page item = (%q,%q), want empty origin (fallback disabled)", got.Messages[2].Origin, got.Messages[2].SenderKind)
 	}
 }
 
