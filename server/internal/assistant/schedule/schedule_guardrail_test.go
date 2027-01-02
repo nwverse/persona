@@ -96,7 +96,10 @@ func TestRunTaskOnceGuardrail(t *testing.T) {
 			mh := &guardrailModelsHost{busyModelsHost: &busyModelsHost{store: b.MemStore(), taskID: task.ID}, launcher: "claude"}
 			host := &guardrailRunHost{busyScheduleHost: h, mh: mh}
 			c.host = host
-			h.models = models.New(mh)
+			h.models = models.New(mh,
+				models.WithSchedule(func() models.ScheduleCollaborator { return mh }),
+				models.WithLogicalHistory(nil, mh.PhysicalDeviceLayer),
+			)
 			if tc.refresh {
 				mh.launcher = "codex"
 				task.RunIf = &RoutineCheck{RoutineCheckParams: proto.RoutineCheckParams{Command: "true"}}

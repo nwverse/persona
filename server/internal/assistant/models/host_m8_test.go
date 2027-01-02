@@ -245,18 +245,12 @@ func (r rootHostM8) ConversationMachine(ctx context.Context, sid, machine string
 // LogicalUpdatePick is the root's logicalUpdatePick (logical_pick.go) on a store that keeps no logical conversations:
 // the pick is not a logical conversation's, so the component's own book takes it.
 func (r rootHostM8) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return false, nil
-	}
-	return r.Host.LogicalUpdatePick(ctx, session, change)
+	return false, nil
 }
 
 // LogicalIndex is the root's logicalIndex (logical_devices.go) on a store that keeps no logical conversations: none.
 func (r rootHostM8) LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return nil, nil, nil
-	}
-	return r.Host.LogicalIndex(useLastGood)
+	return nil, nil, nil
 }
 
 // StoreInstalled is the root's storeInstalled (service.go) for a Service made by New, as every one here is: New

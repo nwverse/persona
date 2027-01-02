@@ -75,7 +75,7 @@ func (c *Component) hubRelayEnabledFor(l StoredLauncher, machine string) bool {
 // modelRelayNodeAnnounced reports whether machine's connected node announced nodeproto.ModelRelay.
 // Offline or unknown nodes return false (fail-closed: never send a relayed loopback provider to an unverified node).
 func (c *Component) modelRelayNodeAnnounced(machine string) bool {
-	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+	nodes, ok := c.physicalDeviceLayer().(interface {
 		NodeAnnounced(id, capability string) bool
 	})
 	return ok && nodes.NodeAnnounced(machine, nodeproto.ModelRelay)
@@ -153,7 +153,7 @@ func shownBase(base string) string {
 // link entry that reaches the hub's own computer (the device layer merged it with the local entry by machine_uid,
 // Summary.HubOwn): a gateway on the hub's loopback is right there (#36529).
 func (c *Component) machineRemote(machine string) bool {
-	devs := c.host.DeviceLayer()
+	devs := c.deviceLayer()
 	if devs == nil || machine == "" {
 		return false
 	}
@@ -237,7 +237,7 @@ func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) delivered
 
 // hubMachine identifies the local sender even if the assistant runs on another computer.
 func (c *Component) hubMachine(ctx context.Context) string {
-	devs := c.host.DeviceLayer()
+	devs := c.deviceLayer()
 	hub := c.host.Settings(ctx).machineID
 	var legacy string
 	for _, d := range c.host.DeviceList(ctx) {

@@ -209,7 +209,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 	h := &transientTestHost{
 		t:      t,
 		base:   base,
-		models: models.New(mh),
+		models: models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh })),
 		runCtx: watchCtx,
 	}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), h.wiredOptions())
