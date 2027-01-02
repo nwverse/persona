@@ -721,6 +721,39 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 	return nil
 }
 
+// resumeUnownedSharedPausedSession resumes a target paused by this guard's browser-wide autoAttach that belongs
+// to another concurrent logical handle or temporary auto-attach session. It never closes the target and only
+// detaches the temporary auto-attach session when no logical handle has claimed that session id; another handle's
+// explicit Target.attachToTarget session is left attached. Caller holds g.mu; this helper unlocks it.
+func (g *cdpSiteGuard) resumeUnownedSharedPausedSession(sessionID string) {
+	claimed := g.client.sessionClaimed(sessionID)
+	g.wg.Add(1)
+	g.mu.Unlock()
+	go func() {
+		defer g.wg.Done()
+		hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = g.client.call(hctx, sessionID, "Runtime.runIfWaitingForDebugger", map[string]any{}, nil)
+		if !claimed && !g.client.sessionClaimed(sessionID) {
+			_ = g.client.call(hctx, "", "Target.detachFromTarget", map[string]any{"sessionId": sessionID}, nil)
+		}
+	}()
+}
+
+// detachSharedTempSession removes an unclaimed temporary auto-attach session created by this guard's browser-wide
+// Target.setAutoAttach without touching the target or any logical handle's explicit attach session. Caller holds
+// g.mu; this helper unlocks it.
+func (g *cdpSiteGuard) detachSharedTempSession(sessionID string) {
+	g.wg.Add(1)
+	g.mu.Unlock()
+	go func() {
+		defer g.wg.Done()
+		hctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = g.client.call(hctx, "", "Target.detachFromTarget", map[string]any{"sessionId": sessionID}, nil)
+	}()
+}
+
 func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 	switch ev.Method {
 	case "Fetch.requestPaused":
@@ -905,7 +938,12 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 				return
 			}
 			if g.client.pipe != nil {
-				// Shared pipe: explicit attach sessions from other concurrent calls are not this guard's to detach.
+				// Shared pipe: detach only an unclaimed temporary auto-attach session; sessions claimed by another
+				// logical handle or the subject of its in-flight explicit Target.attachToTarget stay untouched.
+				if p.TargetInfo.TargetID != "" && !g.client.sessionClaimed(p.SessionID) && !g.client.attachInFlight(p.TargetInfo.TargetID) {
+					g.detachSharedTempSession(p.SessionID)
+					return
+				}
 				g.mu.Unlock()
 				return
 			}
@@ -923,7 +961,7 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 		// Non-page/non-webview targets (workers, service workers, etc.): immediately resume and detach untouched.
 		if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "webview" {
 			if g.client.pipe != nil {
-				g.mu.Unlock()
+				g.resumeUnownedSharedPausedSession(p.SessionID)
 				return
 			}
 			g.wg.Add(1)
@@ -952,8 +990,10 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 		owned := fromRunnerByOpener || fromKnownOpener || hasPending
 		if !owned {
 			if g.client.pipe != nil {
-				// Shared pipe: another concurrent call owns or is handling this paused popup; leave it alone.
-				g.mu.Unlock()
+				// Shared pipe: autoAttach is browser-wide, so resume another concurrent call's paused target without
+				// closing it or detaching a session it owns. Targets opened by this guard or its own runner were
+				// classified owned above and still go through the allowlist check below.
+				g.resumeUnownedSharedPausedSession(p.SessionID)
 				return
 			}
 			g.wg.Add(1)

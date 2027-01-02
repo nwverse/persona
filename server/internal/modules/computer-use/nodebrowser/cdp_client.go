@@ -82,24 +82,28 @@ type managedCDPPipe struct {
 	mu     sync.Mutex
 	// pending maps request ids to callers, subs maps subscription ids to event callbacks, and sessionOwners maps
 	// attached flattened CDP session ids to the logical handle that created them on this shared pipe.
-	pending       map[int64]chan cdpReply
-	subs          map[int64]func(cdpEvent)
-	sessionOwners map[string]*cdpClient
-	nextSubID     int64
-	done          chan struct{}
-	err           error
-	guard         chan struct{}
+	pending          map[int64]chan cdpReply
+	pendingAttach    map[int64]string
+	attachingTargets map[string]int
+	subs             map[int64]func(cdpEvent)
+	sessionOwners    map[string]*cdpClient
+	nextSubID        int64
+	done             chan struct{}
+	err              error
+	guard            chan struct{}
 }
 
 func newManagedCDPPipe(r io.ReadCloser, w io.WriteCloser) *managedCDPPipe {
 	p := &managedCDPPipe{
-		r:             r,
-		w:             w,
-		pending:       map[int64]chan cdpReply{},
-		subs:          map[int64]func(cdpEvent){},
-		sessionOwners: map[string]*cdpClient{},
-		done:          make(chan struct{}),
-		guard:         make(chan struct{}, 1),
+		r:                r,
+		w:                w,
+		pending:          map[int64]chan cdpReply{},
+		pendingAttach:    map[int64]string{},
+		attachingTargets: map[string]int{},
+		subs:             map[int64]func(cdpEvent){},
+		sessionOwners:    map[string]*cdpClient{},
+		done:             make(chan struct{}),
+		guard:            make(chan struct{}, 1),
 	}
 	if d, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		p.writeDead = d
@@ -160,7 +164,7 @@ func (p *managedCDPPipe) readLoop() {
 		}
 		p.mu.Lock()
 		ch := p.pending[msg.ID]
-		delete(p.pending, msg.ID)
+		p.forgetLocked(msg.ID)
 		p.mu.Unlock()
 		if ch != nil {
 			rep := cdpReply{result: msg.Result}
@@ -177,7 +181,7 @@ func (p *managedCDPPipe) readLoop() {
 	p.err = readErr
 	for id, ch := range p.pending {
 		ch <- cdpReply{err: readErr}
-		delete(p.pending, id)
+		p.forgetLocked(id)
 	}
 	close(p.done)
 	p.mu.Unlock()
@@ -216,6 +220,12 @@ func (p *managedCDPPipe) call(ctx context.Context, sessionID, method string, par
 		return err
 	}
 	payload = append(payload, 0)
+	attachTarget := ""
+	if method == "Target.attachToTarget" {
+		if m, ok := params.(map[string]any); ok {
+			attachTarget, _ = m["targetId"].(string)
+		}
+	}
 	ch := make(chan cdpReply, 1)
 	p.mu.Lock()
 	select {
@@ -226,6 +236,10 @@ func (p *managedCDPPipe) call(ctx context.Context, sessionID, method string, par
 	default:
 	}
 	p.pending[id] = ch
+	if attachTarget != "" {
+		p.pendingAttach[id] = attachTarget
+		p.attachingTargets[attachTarget]++
+	}
 	p.mu.Unlock()
 
 	p.writeMu.Lock()
@@ -256,10 +270,28 @@ func (p *managedCDPPipe) call(ctx context.Context, sessionID, method string, par
 	}
 }
 
+func (p *managedCDPPipe) forgetLocked(id int64) {
+	delete(p.pending, id)
+	if targetID := p.pendingAttach[id]; targetID != "" {
+		delete(p.pendingAttach, id)
+		if n := p.attachingTargets[targetID]; n <= 1 {
+			delete(p.attachingTargets, targetID)
+		} else {
+			p.attachingTargets[targetID] = n - 1
+		}
+	}
+}
+
 func (p *managedCDPPipe) forget(id int64) {
 	p.mu.Lock()
-	delete(p.pending, id)
+	p.forgetLocked(id)
 	p.mu.Unlock()
+}
+
+func (p *managedCDPPipe) attachInFlight(targetID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.attachingTargets[targetID] > 0
 }
 
 func (p *managedCDPPipe) subscribe(fn func(cdpEvent)) (int64, func()) {
@@ -291,6 +323,12 @@ func (p *managedCDPPipe) ownsSession(sessionID string, owner *cdpClient) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.sessionOwners[sessionID] == owner
+}
+
+func (p *managedCDPPipe) sessionOwner(sessionID string) *cdpClient {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sessionOwners[sessionID]
 }
 
 func (p *managedCDPPipe) discardSessions(owner *cdpClient) {
@@ -461,6 +499,20 @@ func (c *cdpClient) ownsManagedSession(sessionID string) bool {
 		return true
 	}
 	return c.pipe.ownsSession(sessionID, c)
+}
+
+func (c *cdpClient) attachInFlight(targetID string) bool {
+	if c == nil || c.pipe == nil || targetID == "" {
+		return false
+	}
+	return c.pipe.attachInFlight(targetID)
+}
+
+func (c *cdpClient) sessionClaimed(sessionID string) bool {
+	if c == nil || c.pipe == nil || sessionID == "" {
+		return false
+	}
+	return c.pipe.sessionOwner(sessionID) != nil
 }
 
 func (c *cdpClient) acquireSiteGuard(ctx context.Context) (func(), error) {

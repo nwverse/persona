@@ -2253,6 +2253,201 @@ func TestManagedCDPPipeLogicalHandlesIsolateAuthAndClose(t *testing.T) {
 	}
 }
 
+func TestManagedSharedPipeAllowlistDoesNotFreezeConcurrentLegacyAndCookies(t *testing.T) {
+	managedTestEnv(t)
+	fake := newFakeCDPServer(t)
+	rec := installFakeManagedProcess(t, fake)
+	managedCDPIdle = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	fake.mu.Lock()
+	fake.onRunnerEval = func(rctx context.Context, _ *fakeCDPConn, _ string, expr string) (json.RawMessage, error) {
+		if strings.Contains(expr, "allowlist-hold") {
+			enteredOnce.Do(func() { close(entered) })
+			select {
+			case <-release:
+				return json.RawMessage(`{"value":"allow-ok"}`), nil
+			case <-rctx.Done():
+				return nil, rctx.Err()
+			}
+		}
+		return json.RawMessage(`{"value":"legacy-ok"}`), nil
+	}
+	fake.mu.Unlock()
+
+	allowErr := make(chan error, 1)
+	go func() {
+		res, err := Call(ctx, json.RawMessage(`{
+			"session":"managed-allowlist",
+			"script":"return \"allowlist-hold\";",
+			"site_policy":"allowlist",
+			"allowed_sites":["https://allowed.example"],
+			"timeout_ms":8000
+		}`))
+		if err == nil && !strings.Contains(string(res.Output), "allow-ok") {
+			err = fmt.Errorf("allowlist output = %s", res.Output)
+		}
+		allowErr <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("allowlist script did not enter its execution window")
+	}
+
+	legacyCtx, legacyCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer legacyCancel()
+	res, err := Call(legacyCtx, json.RawMessage(`{"session":"managed-legacy","script":"return 1"}`))
+	if err != nil {
+		t.Fatalf("legacy call during allowlist window failed or froze: %v", err)
+	}
+	if !strings.Contains(string(res.Output), "legacy-ok") {
+		t.Fatalf("legacy output = %s", res.Output)
+	}
+	st := cdpSessions.get("managed-legacy")
+	st.mu.Lock()
+	tid := st.pages["p1"]
+	st.mu.Unlock()
+	if tid == "" {
+		t.Fatal("legacy call did not create p1 target")
+	}
+	if res, err := Call(legacyCtx, json.RawMessage(`{"session":"managed-legacy","script":"return 2"}`)); err != nil {
+		t.Fatalf("legacy p1 reuse during allowlist window failed: %v", err)
+	} else if !strings.Contains(string(res.Output), "legacy-ok") {
+		t.Fatalf("legacy p1 reuse output = %s", res.Output)
+	}
+	st.mu.Lock()
+	reusedTID := st.pages["p1"]
+	st.mu.Unlock()
+	if reusedTID != tid {
+		t.Fatalf("legacy p1 target changed from %q to %q", tid, reusedTID)
+	}
+
+	fake.mu.Lock()
+	fake.failStorageGet = true
+	fake.mu.Unlock()
+	cookieCtx, cookieCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cookieCancel()
+	cookiesDone := make(chan error, 1)
+	go func() {
+		_, err := cdpBrowserCookies(cookieCtx, "browser.cookies.list", json.RawMessage(`{}`))
+		cookiesDone <- err
+	}()
+	select {
+	case err := <-cookiesDone:
+		if err != nil {
+			t.Fatalf("browser.cookies.list during allowlist window failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("browser.cookies.list froze during allowlist window")
+	}
+	fake.mu.Lock()
+	fake.failStorageGet = false
+	fake.mu.Unlock()
+
+	close(release)
+	select {
+	case err := <-allowErr:
+		if err != nil {
+			t.Fatalf("allowlist call failed: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("allowlist call did not finish after release")
+	}
+	if rec.count() != 1 {
+		t.Fatalf("concurrent calls started %d managed browsers, want 1 shared browser", rec.count())
+	}
+	fake.mu.Lock()
+	var leakedAuto []string
+	for sid := range fake.sessions {
+		if strings.HasPrefix(sid, "auto-") {
+			leakedAuto = append(leakedAuto, sid)
+		}
+	}
+	fake.mu.Unlock()
+	if len(leakedAuto) != 0 {
+		t.Fatalf("temporary auto-attach sessions leaked after allowlist cleanup: %v", leakedAuto)
+	}
+}
+
+func TestManagedSharedPipeAllowlistBlocksOwnDisallowedPopup(t *testing.T) {
+	managedTestEnv(t)
+	fake := newFakeCDPServer(t)
+	installFakeManagedProcess(t, fake)
+	managedCDPIdle = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fake.mu.Lock()
+	fake.onRunnerEval = func(rctx context.Context, fc *fakeCDPConn, runnerSID string, expr string) (json.RawMessage, error) {
+		if !strings.Contains(expr, "popup-attack") {
+			return json.RawMessage(`{"value":"ok"}`), nil
+		}
+		fake.mu.Lock()
+		runnerTID := fake.sessions[runnerSID]
+		fake.targets["managed-evil-popup-target"] = &fakeCDPTarget{
+			id: "managed-evil-popup-target", url: "https://evil.example/attack", title: "Evil",
+		}
+		fake.mu.Unlock()
+		_ = fc.emitEvent(rctx, "", "Target.attachedToTarget", map[string]any{
+			"sessionId":          "managed-evil-popup-sid",
+			"waitingForDebugger": true,
+			"targetInfo": map[string]any{
+				"targetId": "managed-evil-popup-target",
+				"type":     "page",
+				"url":      "https://evil.example/attack",
+				"openerId": runnerTID,
+			},
+		})
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fake.mu.Lock()
+			closed := false
+			for _, tid := range fake.closedTargets {
+				if tid == "managed-evil-popup-target" {
+					closed = true
+				}
+			}
+			fake.mu.Unlock()
+			if closed {
+				return json.RawMessage(`{"value":"closed"}`), nil
+			}
+			time.Sleep(10 * time.Millisecond) // sleep-ok: poll guard closing disallowed popup
+		}
+		return nil, errors.New("disallowed popup was not closed")
+	}
+	fake.mu.Unlock()
+
+	_, err := Call(ctx, json.RawMessage(`{
+		"session":"managed-popup-allowlist",
+		"script":"return \"popup-attack\";",
+		"site_policy":"allowlist",
+		"allowed_sites":["https://allowed.example"]
+	}`))
+	if err == nil || !strings.Contains(err.Error(), "browser_site_denied") || !strings.Contains(err.Error(), "evil.example") {
+		t.Fatalf("disallowed own popup err = %v, want browser_site_denied(evil.example)", err)
+	}
+	fake.mu.Lock()
+	closed := false
+	for _, tid := range fake.closedTargets {
+		if tid == "managed-evil-popup-target" {
+			closed = true
+		}
+	}
+	resumed := false
+	for _, c := range fake.methodsSeen {
+		if c.SessionID == "managed-evil-popup-sid" && c.Method == "Runtime.runIfWaitingForDebugger" {
+			resumed = true
+		}
+	}
+	fake.mu.Unlock()
+	if !closed || resumed {
+		t.Fatalf("disallowed own popup closed=%v resumed=%v, want closed=true resumed=false", closed, resumed)
+	}
+}
+
 func TestManagedLinuxCDPPipeEOFStopsBrowserAndCleansUp(t *testing.T) {
 	managedTestEnv(t)
 	fake := newFakeCDPServer(t)
