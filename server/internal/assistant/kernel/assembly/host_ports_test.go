@@ -1517,41 +1517,26 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewSecrets", func(t *testing.T) {
 		approvals := &secrets.Approvals{}
 		full := SecretsPorts{
-			AskSecretForm:    func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
-			HandoffApprover:  func(string) (string, bool) { return "", false },
-			OwnerCardMaxWait: func() time.Duration { return time.Minute },
-			HandoffCardWait:  func() time.Duration { return time.Minute },
-			RunCardWait:      func() time.Duration { return time.Minute },
-			KnowsMachine:     func(string) bool { return true },
-			MachineByName:    func(context.Context, string) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
-			MachineIDs:       func(context.Context) string { return "" },
-			MachineName:      func(id string) string { return id },
+			AskSecretForm:   func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
+			HandoffApprover: func(string) (string, bool) { return "", false },
 			VerifySession: func(context.Context, string, string, bool) (proto.Session, bool, bool, error) {
 				return proto.Session{}, false, false, nil
 			},
 			AssistantCaller: func(context.Context, string, string) bool { return false },
-			IsGuestSession:  func(context.Context, string, string) (bool, error) { return false, nil },
-			Refs:            func() models.LauncherSecrets { return nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewSecrets(nil, approvals, full) })
 		assertMissingPortPanic(t, "Approvals", func() { NewSecrets(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[SecretsPorts]{
 			{"AskSecretForm", func(p *SecretsPorts) { p.AskSecretForm = nil }},
 			{"HandoffApprover", func(p *SecretsPorts) { p.HandoffApprover = nil }},
-			{"OwnerCardMaxWait", func(p *SecretsPorts) { p.OwnerCardMaxWait = nil }},
-			{"HandoffCardWait", func(p *SecretsPorts) { p.HandoffCardWait = nil }},
-			{"RunCardWait", func(p *SecretsPorts) { p.RunCardWait = nil }},
-			{"KnowsMachine", func(p *SecretsPorts) { p.KnowsMachine = nil }},
-			{"MachineByName", func(p *SecretsPorts) { p.MachineByName = nil }},
-			{"MachineIDs", func(p *SecretsPorts) { p.MachineIDs = nil }},
-			{"MachineName", func(p *SecretsPorts) { p.MachineName = nil }},
 			{"VerifySession", func(p *SecretsPorts) { p.VerifySession = nil }},
 			{"AssistantCaller", func(p *SecretsPorts) { p.AssistantCaller = nil }},
-			{"IsGuestSession", func(p *SecretsPorts) { p.IsGuestSession = nil }},
-			{"Refs", func(p *SecretsPorts) { p.Refs = nil }},
 		}, func(p SecretsPorts) { NewSecrets(nonNilBase, approvals, p) })
 		if NewSecrets(nonNilBase, approvals, full) == nil {
 			t.Fatal("NewSecrets returned nil")
+		}
+		if NewSecrets(nonNilBase, approvals, full, secrets.WithCollaborators(nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewSecrets with options returned nil")
 		}
 	})
 
