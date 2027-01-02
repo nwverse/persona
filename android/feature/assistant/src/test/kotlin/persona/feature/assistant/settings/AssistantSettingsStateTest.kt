@@ -8,6 +8,8 @@ import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.SupervisionFrequency
+import persona.core.contracts.api.SupervisionIntensity
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
@@ -858,6 +860,109 @@ class AssistantSettingsStateTest {
         legacyState.setAutoSupervisionMode(AutoSupervisionMode.Off)
         assertEquals(listOf(AssistantConfigUpdate(autoSupervisionMessages = false)), legacyApi.updates)
         assertEquals(AutoSupervisionMode.Off, legacyState.state.value.config?.effectiveSupervisionMode)
+    }
+
+    @Test fun supervisionFrequencyWritesOnlyItsNameAndTakesEverythingTheHubChanged() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(
+                manager = "assistant",
+                supervisionFrequency = SupervisionFrequency.Custom,
+                supervisionIntervalMinutes = 45,
+                supervisionDigestEnabled = true,
+            )
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+
+        // Custom is shown, never written.
+        state.setSupervisionFrequency(SupervisionFrequency.Custom)
+        state.setSupervisionFrequency(SupervisionFrequency.Unknown("every_120"))
+        assertTrue(api.updates.isEmpty())
+
+        // The choice also sets the minutes and turns the older digest off; the answer replaces the whole config.
+        api.updateAnswer = { update ->
+            api.config.copy(
+                supervisionFrequency = update.supervisionFrequency,
+                supervisionIntervalMinutes = 30,
+                supervisionDigestEnabled = false,
+            )
+        }
+        state.setSupervisionFrequency(SupervisionFrequency.Every30)
+        assertEquals(listOf(AssistantConfigUpdate(supervisionFrequency = SupervisionFrequency.Every30)), api.updates)
+        val confirmed = state.state.value.config
+        assertEquals(SupervisionFrequency.Every30, confirmed?.effectiveSupervisionFrequency)
+        assertEquals(30, confirmed?.supervisionIntervalMinutes)
+        assertEquals(false, confirmed?.supervisionDigestEnabled)
+        assertNull(state.state.value.notice)
+
+        // An answer with another value keeps the confirmed config and says so.
+        api.updateAnswer = { confirmed!!.copy(supervisionIntervalMinutes = 5) }
+        state.setSupervisionFrequency(SupervisionFrequency.Immediate)
+        assertEquals(confirmed, state.state.value.config)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_supervision_follow_up_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // A refusal keeps it too.
+        api.updateAnswer = null
+        api.fail = true
+        state.setSupervisionFrequency(SupervisionFrequency.Every10)
+        assertEquals(confirmed, state.state.value.config)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun supervisionIntensityWritesOnlyItsNameAndTakesTheModeTheHubChose() = runTest {
+        val api = FakeApi().apply {
+            config = config.copy(
+                manager = "assistant",
+                supervisionIntensity = SupervisionIntensity.Custom,
+                autoSupervisionMode = AutoSupervisionMode.Off,
+                autoSupervisionMessages = false,
+            )
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        state.setSupervisionIntensity(SupervisionIntensity.Custom)
+        state.setSupervisionIntensity(SupervisionIntensity.Unknown("forensic"))
+        assertTrue(api.updates.isEmpty())
+
+        api.updateAnswer = { update ->
+            api.config.copy(
+                supervisionIntensity = update.supervisionIntensity,
+                autoSupervisionMode = AutoSupervisionMode.Outcomes,
+                autoSupervisionMessages = true,
+            )
+        }
+        state.setSupervisionIntensity(SupervisionIntensity.Light)
+        assertEquals(listOf(AssistantConfigUpdate(supervisionIntensity = SupervisionIntensity.Light)), api.updates)
+        val confirmed = state.state.value.config
+        assertEquals(SupervisionIntensity.Light, confirmed?.effectiveSupervisionIntensity)
+        assertEquals(AutoSupervisionMode.Outcomes, confirmed?.effectiveSupervisionMode)
+        assertNull(state.state.value.notice)
+
+        api.updateAnswer = { confirmed!! }
+        state.setSupervisionIntensity(SupervisionIntensity.Close)
+        assertEquals(confirmed, state.state.value.config)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_supervision_follow_up_unconfirmed),
+            state.state.value.notice?.shown)
+
+        api.updateAnswer = null
+        api.fail = true
+        state.setSupervisionIntensity(SupervisionIntensity.Standard)
+        assertEquals(confirmed, state.state.value.config)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun followUpSettingsAreNoOpsOnAnOlderHubThatOmitsThem() = runTest {
+        val api = FakeApi().apply { config = config.copy(autoSupervisionMode = AutoSupervisionMode.All) }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        state.setSupervisionFrequency(SupervisionFrequency.Every30)
+        state.setSupervisionIntensity(SupervisionIntensity.Close)
+        assertTrue(api.updates.isEmpty())
+        assertNull(state.state.value.config?.effectiveSupervisionFrequency)
+        assertNull(state.state.value.config?.effectiveSupervisionIntensity)
     }
 
     @Test fun standingMemoryBytesWritesBytesConfirmsEchoAndRejectsUnconfirmedOrAbsent() = runTest {

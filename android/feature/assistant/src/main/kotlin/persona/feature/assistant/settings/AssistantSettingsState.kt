@@ -23,6 +23,8 @@ import persona.core.contracts.api.RepositoryPreview
 import persona.core.contracts.api.RepositoryProvider
 import persona.core.contracts.api.RepositoryRemoval
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.SupervisionFrequency
+import persona.core.contracts.api.SupervisionIntensity
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantSkills
 import persona.core.contracts.api.MemoryEdit
@@ -606,6 +608,28 @@ internal class AssistantSettingsState(
         if (!state.value.pendingAutonomousConfirmation || state.value.busy) return
         set { copy(pendingAutonomousConfirmation = false) }
         setOrchestrationPolicy(OrchestrationPolicy.Autonomous, confirmAutonomous = true)
+    }
+
+    /** How often to follow up (#52161): confirmed by hub echo, which also brings the minutes and digest switch it changed. */
+    suspend fun setSupervisionFrequency(frequency: SupervisionFrequency) {
+        val config = state.value.config ?: return
+        val current = config.effectiveSupervisionFrequency ?: return
+        if (state.value.busy || current == frequency || frequency !in SupervisionFrequency.CHOICES) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(supervisionFrequency = frequency),
+            SettingsText(R.string.assistant_settings_supervision_follow_up_unconfirmed),
+        ) { it.effectiveSupervisionFrequency == frequency }
+    }
+
+    /** How closely to follow up (#52161): confirmed by hub echo, which also brings the supervision mode it changed. */
+    suspend fun setSupervisionIntensity(intensity: SupervisionIntensity) {
+        val config = state.value.config ?: return
+        val current = config.effectiveSupervisionIntensity ?: return
+        if (state.value.busy || current == intensity || intensity !in SupervisionIntensity.CHOICES) return
+        confirmConfigUpdate(
+            AssistantConfigUpdate(supervisionIntensity = intensity),
+            SettingsText(R.string.assistant_settings_supervision_follow_up_unconfirmed),
+        ) { it.effectiveSupervisionIntensity == intensity }
     }
 
     /** Automatic supervision messages (#16475): confirmed by hub echo; older hubs write the boolean switch. */

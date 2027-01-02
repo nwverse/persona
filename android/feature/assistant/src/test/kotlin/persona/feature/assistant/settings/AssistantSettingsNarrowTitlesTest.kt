@@ -58,6 +58,9 @@ class AssistantSettingsNarrowTitlesTest {
         recentTaskChats = true,
         nextSuggestions = true,
         mainSupervisesOwnTasks = true,
+        supervisionFrequency = SupervisionFrequency.Custom,
+        supervisionIntervalMinutes = 45,
+        supervisionIntensity = SupervisionIntensity.Light,
         autoSupervisionMode = AutoSupervisionMode.Outcomes,
         autoSupervisionMessages = true,
         supervisionDigestEnabled = true,
@@ -122,6 +125,8 @@ class AssistantSettingsNarrowTitlesTest {
 
             val lowerTitles = listOf(
                 "Main chat supervises its own tasks",
+                "How often to follow up",
+                "How closely to follow up",
                 "Automatic supervision messages",
                 "Combine routine supervision reminders",
                 "Combined message window",

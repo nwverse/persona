@@ -138,6 +138,12 @@ data class AssistantConfig(
      * decisions only) or `off`; null from a hub before it.
      */
     @SerialName("auto_supervision_mode") val autoSupervisionMode: AutoSupervisionMode? = null,
+    /** How often one conversation's tasks are followed up (#52161); null from a hub before it. */
+    @SerialName("supervision_frequency") val supervisionFrequency: SupervisionFrequency? = null,
+    /** The least minutes between two follow-up rounds, 0 to 1440: what [SupervisionFrequency.Custom] shows beside its name. */
+    @SerialName("supervision_interval_minutes") val supervisionIntervalMinutes: Int? = null,
+    /** How closely finished work is checked (#52161); null from a hub before it. */
+    @SerialName("supervision_intensity") val supervisionIntensity: SupervisionIntensity? = null,
     /** Opt-in routine supervision digest (#24025); null from a hub before it. */
     @SerialName("supervision_digest_enabled") val supervisionDigestEnabled: Boolean? = null,
     @SerialName("supervision_todo_interval_minutes") val supervisionTodoIntervalMinutes: Int? = null,
@@ -308,6 +314,14 @@ data class AssistantConfig(
     val supervisionModeChoices: List<AutoSupervisionMode>
         get() = if (supportsSupervisionOutcomes) AutoSupervisionMode.ALL_MODES else AutoSupervisionMode.LEGACY_MODES
 
+    /** How often tasks are followed up, or null when an older hub leaves it out. */
+    val effectiveSupervisionFrequency: SupervisionFrequency?
+        get() = supervisionFrequency?.takeUnless { it.wire.isBlank() }
+
+    /** How closely finished work is checked, or null when an older hub leaves it out. */
+    val effectiveSupervisionIntensity: SupervisionIntensity?
+        get() = supervisionIntensity?.takeUnless { it.wire.isBlank() }
+
     /** The task orchestration policy in effect, or null when absent/blank on an older hub (#18766). */
     val effectiveOrchestrationPolicy: OrchestrationPolicy?
         get() = orchestrationPolicy?.takeUnless { it.wire.isBlank() }
@@ -465,6 +479,10 @@ data class AssistantConfigUpdate(
     @SerialName("auto_supervision_messages") val autoSupervisionMessages: Boolean? = null,
     /** Three-state supervision mode (`all` / `outcomes` / `off`, #16475). */
     @SerialName("auto_supervision_mode") val autoSupervisionMode: AutoSupervisionMode? = null,
+    /** One of [SupervisionFrequency.CHOICES]; the hub sets the minutes and the older digest switch to match (#52161). */
+    @SerialName("supervision_frequency") val supervisionFrequency: SupervisionFrequency? = null,
+    /** One of [SupervisionIntensity.CHOICES]; it also sets `auto_supervision_mode`, so the hub refuses both in one body (#52161). */
+    @SerialName("supervision_intensity") val supervisionIntensity: SupervisionIntensity? = null,
     /** Routine supervision digest switch and minute windows (#24025); null leaves each unchanged. */
     @SerialName("supervision_digest_enabled") val supervisionDigestEnabled: Boolean? = null,
     @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
@@ -802,6 +820,67 @@ object AutoSupervisionModeSerializer : KSerializer<AutoSupervisionMode> {
     override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.AutoSupervisionMode", PrimitiveKind.STRING)
     override fun deserialize(decoder: Decoder): AutoSupervisionMode = AutoSupervisionMode.fromWire(decoder.decodeString())
     override fun serialize(encoder: Encoder, value: AutoSupervisionMode) = encoder.encodeString(value.wire)
+}
+
+/**
+ * How often one conversation's tasks are followed up (`supervision_frequency` on `GET` / `PUT /api/v1/assistant`, #52161).
+ * [Custom] is an interval or older digest settings that match no choice; a hub reports it and never takes it.
+ * Preserves unknown future hub values without coercing them to a known option.
+ */
+@Serializable(with = SupervisionFrequencySerializer::class)
+sealed interface SupervisionFrequency {
+    val wire: String
+
+    data object Immediate : SupervisionFrequency { override val wire: String = "immediate" }
+    data object Every10 : SupervisionFrequency { override val wire: String = "every_10" }
+    data object Every30 : SupervisionFrequency { override val wire: String = "every_30" }
+    data object Every60 : SupervisionFrequency { override val wire: String = "every_60" }
+    data object Custom : SupervisionFrequency { override val wire: String = "custom" }
+    data class Unknown(override val wire: String) : SupervisionFrequency
+
+    companion object {
+        /** What the owner can choose, in order; the hub takes exactly these names. */
+        val CHOICES: List<SupervisionFrequency> = listOf(Immediate, Every10, Every30, Every60)
+
+        fun fromWire(value: String): SupervisionFrequency =
+            CHOICES.firstOrNull { it.wire == value } ?: if (value == Custom.wire) Custom else Unknown(value)
+    }
+}
+
+object SupervisionFrequencySerializer : KSerializer<SupervisionFrequency> {
+    override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.SupervisionFrequency", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): SupervisionFrequency = SupervisionFrequency.fromWire(decoder.decodeString())
+    override fun serialize(encoder: Encoder, value: SupervisionFrequency) = encoder.encodeString(value.wire)
+}
+
+/**
+ * How closely finished work is checked (`supervision_intensity` on `GET` / `PUT /api/v1/assistant`, #52161).
+ * [Custom] is a review depth whose `auto_supervision_mode` was chosen apart from it; a hub reports it and never takes it.
+ * Preserves unknown future hub values without coercing them to a known option.
+ */
+@Serializable(with = SupervisionIntensitySerializer::class)
+sealed interface SupervisionIntensity {
+    val wire: String
+
+    data object Light : SupervisionIntensity { override val wire: String = "light" }
+    data object Standard : SupervisionIntensity { override val wire: String = "standard" }
+    data object Close : SupervisionIntensity { override val wire: String = "close" }
+    data object Custom : SupervisionIntensity { override val wire: String = "custom" }
+    data class Unknown(override val wire: String) : SupervisionIntensity
+
+    companion object {
+        /** What the owner can choose, in order; the hub takes exactly these names. */
+        val CHOICES: List<SupervisionIntensity> = listOf(Light, Standard, Close)
+
+        fun fromWire(value: String): SupervisionIntensity =
+            CHOICES.firstOrNull { it.wire == value } ?: if (value == Custom.wire) Custom else Unknown(value)
+    }
+}
+
+object SupervisionIntensitySerializer : KSerializer<SupervisionIntensity> {
+    override val descriptor = PrimitiveSerialDescriptor("persona.core.contracts.api.SupervisionIntensity", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): SupervisionIntensity = SupervisionIntensity.fromWire(decoder.decodeString())
+    override fun serialize(encoder: Encoder, value: SupervisionIntensity) = encoder.encodeString(value.wire)
 }
 
 /**
