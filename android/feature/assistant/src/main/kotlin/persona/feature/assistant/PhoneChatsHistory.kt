@@ -48,7 +48,9 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.ConversationGroupSection
 import persona.core.domain.conversationGroupOf
 import persona.core.domain.partitionConversationsByGroup
+import persona.core.moduleapi.SecondaryAction
 import persona.core.navigation.MessageJumps
+import persona.feature.chat.rememberConversationShell
 
 /**
  * Pure projection for the compact-phone **Chats first** full-screen history layer (#49077, aligned with iOS
@@ -223,6 +225,7 @@ internal fun PhoneChatsHistoryContent(
     val unpinLabel = stringResource(R.string.assistant_unpin_conversation)
     val archiveLabel = stringResource(R.string.assistant_archive)
     val mainSelected = active != null && active == groups.mainSession
+    val showOriginMarks = rememberConversationShell().sidebar.pinned(SecondaryAction.ConversationOriginMark)
 
     @Composable
     fun HistoryConversationItem(
@@ -281,6 +284,7 @@ internal fun PhoneChatsHistoryContent(
             named = if (isLeader) groups.names[session.sessionId] else null,
             said = said,
             compact = true,
+            showOriginMark = showOriginMarks,
             swipeOverride = swipe,
             useSwipeOverride = true,
         )
