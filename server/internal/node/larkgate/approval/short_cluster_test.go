@@ -140,6 +140,18 @@ func TestShortClusterCannotBypassDeny(t *testing.T) {
 		"split before command":    argv("-h", "-o", "api", "out.bin", "POST", route, "--help=false"),
 		"long switch first":       argv("--help", "-o", "api", "out.bin", "POST", route, "--help=false"),
 		"switch displaces method": argv("--help", "POST", "api", route, "--help=false"),
+		// With a "--" or a body that is hard to read as well (#25899).
+		"path after terminator":            {"api", "POST", "-hq", ".", "--help=false", "--data", `{"perm":"full_access"}`, "--", route},
+		"method and path after terminator": {"api", "-ho", "out.bin", "--help=false", "--data", `{"perm":"full_access"}`, "--", "POST", route},
+		"terminator as jq value":           argv("api", "POST", "-hq", "--", "--help=false", route),
+		"body flag as output value":        argv("api", "POST", "-ho", `--data={"perm":"view"}`, "--help=false", route),
+		"body flag as jq value":            {"api", "POST", route, "-hq", "--data", `{"perm":"full_access"}`, "--help=false"},
+		"cluster after terminator":         {"api", "POST", "--data", `{"perm":"view"}`, "--", route, "-hq", "."},
+		"unreadable body":                  {"api", "POST", "-hq", ".", "--help=false", "--data", "not-json", "--", route},
+		"case variant body":                {"api", "POST", route, "-hoout.bin", "--help=false", `--data={"PERM":"full_access"}`},
+		"empty body":                       {"api", "POST", route, "-hq", ".", "--help=false", "--data="},
+		"body in unknown short flag":       {"api", "POST", route, `-d{"perm":"full_access"}`},
+		"unknown short flag in cluster":    {"api", "-hd", `{"perm":"full_access"}`, "--help=false", "--", "POST", route},
 	}
 	for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 		for ruleName, rule := range rules {
@@ -157,9 +169,18 @@ func TestShortClusterCannotBypassDeny(t *testing.T) {
 
 // A cluster the gate can read does not get in the way of an allowed route.
 func TestShortClusterAllowedRouteRuns(t *testing.T) {
-	rule := proto.LarkRule{Method: "POST", Path: "/open-apis/denied", Action: "deny"}
-	got := runShortCluster(t, proto.ModeBypass, rule, []string{"api", "POST", "-hq", ".", "--help=false", "/open-apis/allowed"})
-	if got.static == "deny" || got.exit != 0 || !got.ran || got.cards != 0 {
-		t.Fatalf("got %+v, want the call to run without a card", got)
+	for _, tc := range []struct {
+		rule proto.LarkRule
+		args []string
+	}{
+		{proto.LarkRule{Method: "POST", Path: "/open-apis/denied", Action: "deny"},
+			[]string{"api", "POST", "-hq", ".", "--help=false", "/open-apis/allowed"}},
+		{proto.LarkRule{Method: "POST", Path: "/open-apis/x", Body: map[string]any{"perm": "full_access"}, Action: "deny"},
+			[]string{"api", "POST", "-hq", ".", "--help=false", "--data", `{"perm":"view"}`, "--", "/open-apis/x"}},
+	} {
+		got := runShortCluster(t, proto.ModeBypass, tc.rule, tc.args)
+		if got.static == "deny" || got.exit != 0 || !got.ran || got.cards != 0 {
+			t.Errorf("%q: got %+v, want the call to run without a card", tc.args, got)
+		}
 	}
 }

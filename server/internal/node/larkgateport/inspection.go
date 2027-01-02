@@ -389,6 +389,13 @@ func SafeUniqArgs(args []string) bool {
 // That lookup runs before pflag and knows no switches: every `--name` or `-x` without "=" skips the next word, and no
 // cluster does. So `-ho api out GET /x`, `-h -o api out GET /x` and `-h GET api /x` all run `api GET /x`.
 func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags []string, leadingUnknown, unresolved bool) {
+	words, flags, rest, leadingUnknown, unresolved := SplitTerminatedCLIArgs(args, boolFlags, valueFlags)
+	return words, append(flags, rest...), leadingUnknown, unresolved
+}
+
+// SplitTerminatedCLIArgs is SplitCLIArgs with the "--" that ends the flags, and what follows it, apart in rest. A "--"
+// that is a flag's value ends nothing and stays in flags.
+func SplitTerminatedCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags, rest []string, leadingUnknown, unresolved bool) {
 	seenWord := false
 	lookup := 0        // the next word the command lookup reads
 	displaced := false // the lookup skipped a command word
@@ -406,10 +413,9 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 		valueInDoubt := !settled && lookup == i+1 && i+1 < len(args)
 		switch {
 		case a == "--":
-			// Everything after "--" is a positional argument to the resolved command, not a command word; keep it in
-			// flags so the dynamic-expansion scan still sees a "$" there.
-			flags = append(flags, args[i:]...)
-			return words, flags, leadingUnknown, unresolved || skipped && !settled
+			// Everything after "--" is a positional argument to the resolved command, not a command word; SplitCLIArgs
+			// keeps it in flags so the dynamic-expansion scan still sees a "$" there.
+			return words, flags, args[i:], leadingUnknown, unresolved || skipped && !settled
 		case a == "-" || !strings.HasPrefix(a, "-"):
 			unresolved = unresolved || displaced && !skipped
 			displaced = displaced || skipped && !settled
@@ -440,7 +446,7 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 			}
 		}
 	}
-	return words, flags, leadingUnknown, unresolved
+	return words, flags, nil, leadingUnknown, unresolved
 }
 
 // expandShortFlags reads one short-flag token as pflag does, one letter at a time: a switch moves on to the next

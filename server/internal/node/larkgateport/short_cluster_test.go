@@ -66,6 +66,29 @@ func TestSplitCLIArgsShortFlags(t *testing.T) {
 	}
 }
 
+// Only a "--" that no flag took ends the flags, and a cluster past it stays as it was written (#53177, #25899).
+func TestSplitTerminatedCLIArgsClusters(t *testing.T) {
+	for _, tc := range []struct{ args, words, flags, rest string }{
+		{"api -ho out --help=false --data {} -- POST /x", "api", "-h -o out --help=false --data {}", "-- POST /x"},
+		{"api POST -hq -- --data {} -- /x", "api POST", "-h -q -- --data {}", "-- /x"},
+		{"api POST -hq -- /x", "api POST /x", "-h -q --", ""},
+		{"api POST -hoout -- /x -hq .", "api POST", "-h -o=out", "-- /x -hq ."},
+		{"api POST -- /x -z", "api POST", "", "-- /x -z"},
+		{"api POST /x -ho --", "api POST /x", "-h -o --", ""},
+	} {
+		words, flags, rest, unknown, unresolved := SplitTerminatedCLIArgs(strings.Fields(tc.args), clusterSwitches, clusterValues)
+		if unknown || unresolved || strings.Join(words, " ") != tc.words || strings.Join(flags, " ") != tc.flags || strings.Join(rest, " ") != tc.rest {
+			t.Errorf("%q: words=%q flags=%q rest=%q unknown=%v unresolved=%v", tc.args, words, flags, rest, unknown, unresolved)
+		}
+	}
+	// What makes the command doubtful before "--" is not forgotten there.
+	for _, args := range []string{"api -hx -- POST /x", "-ho api -- POST /x", "--help -- api POST /x", "im --help +send -hq messages -- create"} {
+		if _, _, _, _, unresolved := SplitTerminatedCLIArgs(strings.Fields(args), clusterSwitches, clusterValues); !unresolved {
+			t.Errorf("%q: resolved", args)
+		}
+	}
+}
+
 // A read-only call has to be provable, and `-qo out` is easily taken for an output file.
 func TestReadonlyArgsRefusesAttachedShortValues(t *testing.T) {
 	for _, args := range []string{"docs search -qo out", "docs search -ho=f", "docs search -hoout"} {

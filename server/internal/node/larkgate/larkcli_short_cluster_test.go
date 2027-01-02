@@ -1,6 +1,10 @@
 package larkgate
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 // A cluster is read flag by flag, so the route, the body and the switches match what lark-cli runs (#53177).
 func TestParseLarkCLIShortClusters(t *testing.T) {
@@ -66,5 +70,66 @@ func TestParseLarkCLIAttachedShortExpansion(t *testing.T) {
 		if c, _, ok := ParseLarkCLIArgs([]string{"api", "GET", "/x", arg}, nil, false, false); ok {
 			t.Errorf("%s: classified as %q", arg, c.Path)
 		}
+	}
+}
+
+// Clusters, "--" and a body the gate has to read, in one call (#53177, #25899). lark-cli 1.0.101 was run offline with
+// --dry-run on each form: runs says that it sends the request, and otherwise it stops with a usage error. A body-scoped
+// deny holds either way, and the gate must never read another route or an earlier body.
+func TestLarkCLIClusterTerminatorAndBody(t *testing.T) {
+	needsLarkGate(t)
+	const (
+		route  = "/open-apis/drive/v1/permissions/doc1/members"
+		denied = `{"perm":"full_access"}`
+		view   = `{"perm":"view"}`
+	)
+	rules := []proto.LarkRule{{Method: "POST", Path: "/open-apis/drive/v1/permissions/*/members", Body: map[string]any{"perm": "full_access"}, Action: "deny"}}
+	for _, tc := range []struct {
+		name string
+		args []string // after `api`
+		runs bool
+		want string // the decision, or "refused" before any rule is read
+	}{
+		{"cluster, then the path after --", []string{"POST", "-hq", ".", "--help=false", "--data", denied, "--", route}, true, "deny"},
+		{"cluster, then method and path after --", []string{"-ho", "out", "--help=false", "--data", denied, "--", "POST", route}, true, "deny"},
+		{"attached cluster before a trailing --", []string{"POST", route, "-hq.", "--help=false", "--data", denied, "--"}, true, "deny"},
+		{"cluster takes an inline body as its value", []string{"POST", "-ho", "--data=" + view, "--help=false", route, "--data=" + denied}, true, "deny"},
+		{"cluster, then the last body wins", []string{"POST", route, "-hq", ".", "--help=false", "--data", view, "--data", denied}, true, "deny"},
+		{"cluster switched off, then the json switch", []string{"POST", route, "-hh=false", "--json", "--data", denied}, true, "deny"},
+		{"cluster, then a body in quotes the CLI strips", []string{"POST", route, "-hq", ".", "--help=false", "--data='" + denied + "'"}, true, "deny"},
+		{"cluster, then an empty body", []string{"POST", route, "-hq", ".", "--help=false", "--data="}, true, "deny"},
+		{"cluster takes -- as its value", []string{"POST", "-hq", "--", "--help=false", route, "--data", denied}, false, "deny"},
+		{"cluster takes --, and another -- ends the flags", []string{"POST", "-hq", "--", "--help=false", "--data", denied, "--", route}, false, "deny"},
+		{"cluster takes --data, leaving its body an argument", []string{"POST", route, "-hq", "--data", denied, "--help=false"}, false, "deny"},
+		{"cluster takes --data before the real one", []string{"POST", route, "-hq", "--data", "--help=false", "--data", denied}, false, "deny"},
+		{"cluster, then no body value", []string{"POST", route, "-hq", ".", "--help=false", "--data"}, false, "deny"},
+		{"cluster after --", []string{"POST", "--data", view, "--", route, "-hq", "."}, false, "deny"},
+		{"help after -- turns nothing off", []string{"POST", "--data", view, "--", route, "--help=false"}, false, "deny"},
+		{"unknown short flag after --", []string{"POST", route, "--", "-d", denied}, false, "deny"},
+		{"unknown short flag with the body attached", []string{"POST", route, "-d" + denied}, false, "refused"},
+		{"unknown short flag in a cluster", []string{"POST", route, "-hd", denied, "--help=false"}, false, "refused"},
+		{"unknown short flag in a cluster before --", []string{"-hd", denied, "--help=false", "--", "POST", route}, false, "refused"},
+
+		{"allowed body, cluster, path after --", []string{"POST", "-hq", ".", "--help=false", "--data", view, "--", route}, true, "confirm"},
+		{"allowed body wins over a denied one", []string{"POST", "-ho", "--data=" + denied, "--help=false", "--data", denied, "--data", view, "--", route}, true, "confirm"},
+		{"no body, cluster before a trailing --", []string{"POST", route, "-hq.", "--help=false", "--"}, true, "confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, actual := range []bool{false, true} { // the static gate's argv, then the runtime shim's
+				c, reason, ok := ParseLarkCLIArgs(append([]string{"api"}, tc.args...), nil, false, actual)
+				if tc.want == "refused" {
+					if ok || reason != LarkCLIFlagsUnresolved {
+						t.Errorf("actual=%v: ok=%v reason=%q, want refused", actual, ok, reason)
+					}
+					continue
+				}
+				if !ok || reason != "" || c.Method != "POST" || c.Path != route || c.Risk != "" {
+					t.Fatalf("actual=%v runs=%v: %s %s risk=%q ok=%v reason=%q", actual, tc.runs, c.Method, c.Path, c.Risk, ok, reason)
+				}
+				if got := LarkDecision(proto.AssistantLark{Rules: rules}, c); got != tc.want {
+					t.Errorf("actual=%v runs=%v: got %s, want %s (body=%q opaque=%v)", actual, tc.runs, got, tc.want, c.Body, c.OpaqueBody)
+				}
+			}
+		})
 	}
 }
