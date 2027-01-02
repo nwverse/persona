@@ -2,6 +2,7 @@ package kbtools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -145,12 +146,13 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]in
 		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
-	// An implicit project create derives its directory slug from name, not the
-	// raw id; watch that slug so create/delete/recreate is detected.
-	if a.Kind == kb.KindProject {
+	// An implicit project create derives its directory slug from
+	// Slug(cmp.Or(name, id)), exactly as projectForUpdate does. Explicit
+	// create:true already carries the validated canonical slug.
+	if a.Kind == kb.KindProject && !entityFileExists(e, a.Kind, id) {
 		var update updateArgs
-		if json.Unmarshal(p.Args, &update) == nil && strings.TrimSpace(update.Name) != "" {
-			if slug := kb.Slug(update.Name); slug != "" && slug != id && !entityFileExists(e, a.Kind, id) {
+		if json.Unmarshal(p.Args, &update) == nil && (update.Create == nil || !*update.Create) {
+			if slug := kb.Slug(cmp.Or(update.Name, a.ID)); slug != "" && slug != id {
 				id = slug
 			}
 		}

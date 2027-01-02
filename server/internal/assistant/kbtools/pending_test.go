@@ -332,6 +332,29 @@ func TestPendingRelationsDoNotCrossEndpointReincarnation(t *testing.T) {
 	}
 }
 
+func TestPendingImplicitProjectSlugUsesDisplayName(t *testing.T) {
+	h := newHost(t)
+	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+	if _, err := callKBUpdate(h, ctx, `{"kind":"projects","id":"My Project","note":"Queued slug marker"}`); err != nil {
+		t.Fatal(err)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) {
+			if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"My Project","note":"Newer slug note"}`); err != nil {
+				t.Error(err)
+			}
+			return nil, nil
+		}, time.Second)
+	paths := pendingFiles(t, h.e, 1)
+	if !strings.HasSuffix(paths[0], ".held") {
+		t.Fatalf("display-name slug mismatch did not hold the replay: %s", paths[0])
+	}
+	project := h.e.FindProject("my-project")
+	if project == nil || project.Note != "Newer slug note" || strings.Contains(project.Note, "Queued slug marker") {
+		t.Fatalf("stale replay reached the derived slug project: %+v", project)
+	}
+}
+
 func TestPendingReceiptReportsUnsupportedFields(t *testing.T) {
 	h := newHost(t)
 	if err := h.e.Store.PutPerson(&kb.Person{ID: "alice", Name: "Alice"}); err != nil {
