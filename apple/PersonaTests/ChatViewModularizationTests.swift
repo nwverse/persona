@@ -100,7 +100,7 @@ struct ChatViewModularizationTests {
         let end = try #require(afterStart.range(of: "func shownModes(")?.lowerBound)
         let body = String(chat[start..<end])
 
-        let cacheCheck = try #require(body.range(of: "if scratch.linesKey == key")?.lowerBound)
+        let cacheCheck = try #require(body.range(of: "if scratch.linesKey?.stands(for: key) == true")?.lowerBound)
         let preCheckPrefix = String(body[..<cacheCheck])
         #expect(!preCheckPrefix.contains("Array(visibleItems)"),
                 "currentLines() must not copy Array(visibleItems) before cache hit check")

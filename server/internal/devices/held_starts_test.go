@@ -15,7 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -321,7 +321,7 @@ func TestHeldStartReplaysOnceOnReconnectAndRefusal(t *testing.T) {
 	d.heldStartWake("mac")
 
 	refused := host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opA && e.State == proto.HeldStartFailed })
-	if refused.Failure != db.HeldRefused || !refused.CanRetry {
+	if refused.Failure != heldstore.HeldRefused || !refused.CanRetry {
 		t.Fatalf("expected refused opA: %+v", refused)
 	}
 	startedB := host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opB && e.State == proto.HeldStartStarted })
@@ -373,7 +373,7 @@ func TestHeldStartExpiresAfter24Hours(t *testing.T) {
 	d.heldStartExpire(context.Background())
 
 	expired := host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opID && e.State == proto.HeldStartFailed })
-	if expired.Failure != db.HeldExpired || !expired.CanRetry {
+	if expired.Failure != heldstore.HeldExpired || !expired.CanRetry {
 		t.Fatalf("expected expired: %+v", expired)
 	}
 }
@@ -405,7 +405,7 @@ func TestHeldStartMidFlightDisconnectReconcilesWithoutDuplicate(t *testing.T) {
 		// Connection 1 drops mid-flight -> unclear.
 		d.heldStartWake("mac")
 		unclear := host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opID && e.State == proto.HeldStartFailed })
-		if unclear.Failure != db.HeldUnclear {
+		if unclear.Failure != heldstore.HeldUnclear {
 			t.Fatalf("expected unclear, got %+v", unclear)
 		}
 		d.workers.Wait() // Reconnect only after the first worker can no longer publish events.
@@ -427,7 +427,7 @@ func TestHeldStartMidFlightDisconnectReconcilesWithoutDuplicate(t *testing.T) {
 		d.heldStartWake("mac")
 		host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opID && e.State == proto.HeldStartStarting })
 		host.waitEvent(t, func(e proto.HeldStart) bool {
-			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == db.HeldUnclear
+			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == heldstore.HeldUnclear
 		})
 		// The failed event is published before the worker releases its wake guard.
 		d.workers.Wait()
@@ -487,7 +487,7 @@ func TestHeldStartMidFlightDisconnectReconcilesWithoutDuplicate(t *testing.T) {
 		}
 		d.heldStartWake("mac")
 		host.waitEvent(t, func(e proto.HeldStart) bool {
-			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == db.HeldUnclear
+			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == heldstore.HeldUnclear
 		})
 
 		// Reconnect: check runs on the older node, leaves it unclear, NEVER blindly auto-retries.
@@ -496,7 +496,7 @@ func TestHeldStartMidFlightDisconnectReconcilesWithoutDuplicate(t *testing.T) {
 		d.heldStartWake("mac")
 		host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opID && e.State == proto.HeldStartStarting })
 		host.waitEvent(t, func(e proto.HeldStart) bool {
-			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == db.HeldUnclear && e.CanRetry
+			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == heldstore.HeldUnclear && e.CanRetry
 		})
 		if liveAttempts.Load() != 1 {
 			t.Fatalf("older node blindly auto-retried (%d attempts)", liveAttempts.Load())
@@ -509,7 +509,7 @@ func TestHeldStartMidFlightDisconnectReconcilesWithoutDuplicate(t *testing.T) {
 			t.Fatalf("retry 1: %d %s", r1.Code, r1.Body)
 		}
 		host.waitEvent(t, func(e proto.HeldStart) bool {
-			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == db.HeldUnconfirmed
+			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == heldstore.HeldUnconfirmed
 		})
 		if liveAttempts.Load() != 1 {
 			t.Fatalf("first retry on unconfirmed node launched prematurely (%d attempts)", liveAttempts.Load())
@@ -542,7 +542,7 @@ func TestHeldStartManagerRestartRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mark opSending as sending in the store (simulating manager crash mid-flight).
-	op, found, err := store.HeldOperationOf(context.Background(), db.HeldKindStart, "mac", "", opSending)
+	op, found, err := store.HeldOperationOf(context.Background(), heldstore.HeldKindStart, "mac", "", opSending)
 	if err != nil || !found {
 		t.Fatalf("lookup opSending: %v %v", found, err)
 	}
@@ -627,7 +627,7 @@ func TestHeldStartRevocationCapAndDeleteWhileStarting(t *testing.T) {
 	host.mu.Unlock()
 	d.heldCredentialRevoked("dev-phone")
 	revEv := host.waitEvent(t, func(e proto.HeldStart) bool { return e.OpID == opRev && e.State == proto.HeldStartFailed })
-	if revEv.Failure != db.HeldSignedOut || !revEv.DeleteOnly || revEv.CanRetry {
+	if revEv.Failure != heldstore.HeldSignedOut || !revEv.DeleteOnly || revEv.CanRetry {
 		t.Fatalf("revoked event: %+v", revEv)
 	}
 	retryRev := httptest.NewRecorder()
@@ -707,7 +707,7 @@ func TestHeldStartRevocationDuringCheckPreservesSignedOut(t *testing.T) {
 		}
 		d2.heldStartWake("mac")
 		host2.waitEvent(t, func(e proto.HeldStart) bool {
-			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == db.HeldUnclear
+			return e.OpID == opID && e.State == proto.HeldStartFailed && e.Failure == heldstore.HeldUnclear
 		})
 		waitIdle()
 	}
@@ -726,7 +726,7 @@ func TestHeldStartRevocationDuringCheckPreservesSignedOut(t *testing.T) {
 	close(release)
 	waitIdle()
 
-	if r := store.all()[0]; r.State != db.HeldFailed || r.Failure != db.HeldSignedOut {
+	if r := store.all()[0]; r.State != heldstore.HeldFailed || r.Failure != heldstore.HeldSignedOut {
 		t.Fatalf("stored held start after check = %+v, want failed/signed_out", r)
 	}
 	host2.mu.Lock()
@@ -737,7 +737,7 @@ func TestHeldStartRevocationDuringCheckPreservesSignedOut(t *testing.T) {
 		}
 	}
 	host2.mu.Unlock()
-	if last.State != proto.HeldStartFailed || last.Failure != db.HeldSignedOut || !last.DeleteOnly || last.CanRetry {
+	if last.State != proto.HeldStartFailed || last.Failure != heldstore.HeldSignedOut || !last.DeleteOnly || last.CanRetry {
 		t.Fatalf("final held_start event = %+v, want failed/signed_out DeleteOnly !CanRetry", last)
 	}
 	retry := httptest.NewRecorder()

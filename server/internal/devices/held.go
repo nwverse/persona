@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,13 +46,13 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// heldStore keeps the held messages (db.DB); a store without it holds none: a send fails as before.
+// heldStore keeps the held messages (heldstore.Store); a store without it holds none: a send fails as before.
 type heldStore interface {
-	HoldOperation(ctx context.Context, op db.HeldOperation) (db.HeldOperation, bool, error)
-	HeldOperationOf(ctx context.Context, kind, machine, session, opID string) (db.HeldOperation, bool, error)
-	HeldOperations(ctx context.Context, kind string) ([]db.HeldOperation, error)
+	HoldOperation(ctx context.Context, op heldstore.HeldOperation) (heldstore.HeldOperation, bool, error)
+	HeldOperationOf(ctx context.Context, kind, machine, session, opID string) (heldstore.HeldOperation, bool, error)
+	HeldOperations(ctx context.Context, kind string) ([]heldstore.HeldOperation, error)
 	RecoverHeldOperations(ctx context.Context, kind string) (int64, error)
-	ClaimHeldOperation(ctx context.Context, seq int64, at time.Time) (db.HeldOperation, bool, error)
+	ClaimHeldOperation(ctx context.Context, seq int64, at time.Time) (heldstore.HeldOperation, bool, error)
 	SettleHeldOperation(ctx context.Context, seq int64, from, state, failure, reason string) (bool, error)
 	SettleHeldTry(ctx context.Context, seq int64, attempts int, state, failure, reason string) (bool, error)
 	DeleteHeldTry(ctx context.Context, seq int64, attempts int) (bool, error)
@@ -60,6 +61,8 @@ type heldStore interface {
 	DeleteHeldOperation(ctx context.Context, seq int64, states ...string) (bool, error)
 	DeleteUnsureHeld(ctx context.Context, kind, machine, session, opID string) (bool, error)
 }
+
+var _ heldStore = (*heldstore.Store)(nil)
 
 // heldLogicalStore resolves a public conversation root to its physical segments. db.DB implements it; stores without
 // logical conversations keep the exact machine/session lookup.
@@ -163,7 +166,7 @@ type heldSessionKey struct {
 
 // heldRow is one held message as the manager has it.
 type heldRow struct {
-	db.HeldOperation
+	heldstore.HeldOperation
 	text   string
 	images int
 	// route is the resolved active segment, when the row belongs to a logical conversation. A nil route sends to the
@@ -187,23 +190,27 @@ type heldRow struct {
 
 // newHeldRow is op as the manager keeps it: what its row shows, not its call (pictures up to heldMaxBytes), which is
 // read from the store when it goes.
-func newHeldRow(op db.HeldOperation) *heldRow {
+func newHeldRow(op heldstore.HeldOperation) *heldRow {
 	r := &heldRow{HeldOperation: op, text: op.Text, images: op.Images}
 	r.Call = nil
 	return r
 }
 
 // unclear: a try of it may have arrived; the later ones of its session wait behind it.
-func (r *heldRow) unclear() bool { return r.State == db.HeldFailed && r.Failure == db.HeldUnclear }
+func (r *heldRow) unclear() bool {
+	return r.State == heldstore.HeldFailed && r.Failure == heldstore.HeldUnclear
+}
 
 // checkFirst reports whether the owner retried an unclear send. The node's echo evidence decides whether it
 // arrived, can be sent again, or still needs the owner's decision.
-func (r *heldRow) checkFirst() bool { return r.State == db.HeldWaiting && r.Failure == db.HeldUnclear }
+func (r *heldRow) checkFirst() bool {
+	return r.State == heldstore.HeldWaiting && r.Failure == heldstore.HeldUnclear
+}
 
 // awaitsOwner: it may have arrived (unclear, unconfirmed): the owner decides, and the later ones of its session wait
 // behind it.
 func (r *heldRow) awaitsOwner() bool {
-	return r.State == db.HeldFailed && (r.Failure == db.HeldUnclear || r.Failure == db.HeldUnconfirmed)
+	return r.State == heldstore.HeldFailed && (r.Failure == heldstore.HeldUnclear || r.Failure == heldstore.HeldUnconfirmed)
 }
 
 // taken: something writes it now (the owner's change, the expiry, the repair) or reads its transcript: the later ones
@@ -252,8 +259,7 @@ func (h *heldBook) clock() time.Time {
 }
 
 func (d *Devices) heldStore() heldStore {
-	s, _ := d.opts.Store.(heldStore)
-	return s
+	return heldstore.Resolve[heldStore](d.opts.Store)
 }
 
 // heldStoreCtx bounds one store write, which goes on when ctx ended (what was decided is kept).
@@ -294,12 +300,12 @@ func (d *Devices) heldLoad(ctx context.Context) bool {
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
 	// Nothing of this manager's is being sent before the load: every row left sending is a stopped manager's.
-	if n, err := st.RecoverHeldOperations(sctx, db.HeldKindMessage); err != nil {
+	if n, err := st.RecoverHeldOperations(sctx, heldstore.HeldKindMessage); err != nil {
 		return fail(err)
 	} else if n > 0 {
 		d.logf("held messages: %d left being sent by a stopped manager, marked unclear", n)
 	}
-	ops, err := st.HeldOperations(sctx, db.HeldKindMessage)
+	ops, err := st.HeldOperations(sctx, heldstore.HeldKindMessage)
 	if err != nil {
 		return fail(err)
 	}
@@ -436,7 +442,7 @@ func (d *Devices) holdBehind(ctx context.Context, c *heldCall) error {
 			held = true
 			break
 		}
-		if r.State != db.HeldFailed || r.awaitsOwner() || r.taken() || r.stale {
+		if r.State != heldstore.HeldFailed || r.awaitsOwner() || r.taken() || r.stale {
 			blocked = true
 		}
 	}
@@ -510,13 +516,13 @@ func (d *Devices) hold(ctx context.Context, c *heldCall) error {
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
 	st := d.heldStore()
-	op, fresh, err := st.HoldOperation(sctx, db.HeldOperation{Kind: db.HeldKindMessage, OpID: c.id, MachineID: c.machine,
+	op, fresh, err := st.HoldOperation(sctx, heldstore.HeldOperation{Kind: heldstore.HeldKindMessage, OpID: c.id, MachineID: c.machine,
 		SessionID: c.session, Call: raw, Lang: string(c.lang), SentAt: now, HeldAt: now})
 	if err != nil {
 		// It may be kept all the same (the answer lost after the commit): one look by its key decides, else a row the
 		// app was told failed would go after the next start, maybe after the owner sent it again.
 		lctx, lcancel := heldStoreCtx(ctx)
-		kept, found, lerr := st.HeldOperationOf(lctx, db.HeldKindMessage, c.machine, c.session, c.id)
+		kept, found, lerr := st.HeldOperationOf(lctx, heldstore.HeldKindMessage, c.machine, c.session, c.id)
 		lcancel()
 		if lerr != nil { // it may be kept, and the app is told it failed: heldRepair drops it unless held since
 			h.mu.Lock()
@@ -637,27 +643,27 @@ func (r *heldRow) wire(lang i18n.Lang, computer string, behind bool) proto.Undel
 	m := proto.UndeliveredMessage{ID: r.OpID, Text: r.text, Images: r.images, At: r.SentAt, State: proto.UndeliveredWaiting,
 		Computer: computer}
 	switch {
-	case r.State == db.HeldFailed:
+	case r.State == heldstore.HeldFailed:
 		// Every way it stopped is failed on the wire: an older app takes any other state for one sent by itself.
 		m.State = proto.UndeliveredFailed
 		switch r.Failure {
-		case db.HeldRefused:
+		case heldstore.HeldRefused:
 			reason := localizeHeldReason(lang, r.Error)
 			if reason == "" {
 				reason = i18n.T(lang, "devices-held.no_reason")
 			}
 			m.Error = i18n.T(lang, "devices-held.refused", i18n.Args{"reason": reason})
-		case db.HeldExpired:
+		case heldstore.HeldExpired:
 			m.Error = i18n.T(lang, "devices-held.expired", i18n.Args{"name": computer})
-		case db.HeldUnconfirmed:
+		case heldstore.HeldUnconfirmed:
 			m.Error = i18n.T(lang, "devices-held.unconfirmed")
-		case db.HeldSignedOut:
+		case heldstore.HeldSignedOut:
 			m.Error = i18n.T(lang, "undelivered.signed_out")
 			m.DeleteOnly = true
 		default:
 			m.Error = i18n.T(lang, "devices-held.unclear")
 		}
-	case r.State == db.HeldSending:
+	case r.State == heldstore.HeldSending:
 		m.Error = i18n.T(lang, "devices-held.sending")
 	case behind:
 		m.Error = i18n.T(lang, "devices-held.behind")
@@ -731,13 +737,13 @@ func (h *heldBook) headLocked(machine, session string) (*heldRow, heldHead) {
 			continue
 		}
 		switch {
-		case r.taken(), r.stale, r.State == db.HeldSending:
+		case r.taken(), r.stale, r.State == heldstore.HeldSending:
 			return r, heldHeadNone
 		case r.unclear():
 			return r, heldHeadUnclear
 		case r.awaitsOwner(): // unconfirmed: looked for already; the owner decides
 			return r, heldHeadNone
-		case r.State == db.HeldWaiting:
+		case r.State == heldstore.HeldWaiting:
 			return r, heldHeadSend
 		}
 	}
@@ -1076,13 +1082,13 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 				fromState := r.State
 				h.mu.Unlock()
 				sctx, cancel := heldStoreCtx(ctx)
-				ok, serr := st.SettleHeldOperation(sctx, seq, fromState, db.HeldFailed, db.HeldRefused, slDec.Reason())
+				ok, serr := st.SettleHeldOperation(sctx, seq, fromState, heldstore.HeldFailed, heldstore.HeldRefused, slDec.Reason())
 				cancel()
 				h.mu.Lock()
 				if row := h.rowLocked(machine, seq); row != nil {
 					row.busy = false
 					if ok {
-						row.State, row.Failure, row.Error = db.HeldFailed, db.HeldRefused, slDec.Reason()
+						row.State, row.Failure, row.Error = heldstore.HeldFailed, heldstore.HeldRefused, slDec.Reason()
 					}
 				}
 				delete(h.sending, key)
@@ -1100,7 +1106,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 			h.mu.Unlock()
 			return
 		}
-		r.State = db.HeldSending // from now on Delete answers that it is being sent
+		r.State = heldstore.HeldSending // from now on Delete answers that it is being sent
 		h.mu.Unlock()
 		sctx, cancel := heldStoreCtx(ctx)
 		claim, claimed, err := st.ClaimHeldOperation(sctx, seq, now)
@@ -1110,7 +1116,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 			// sent there (another manager, or this one's claim whose answer was lost) it may arrive.
 			h.mu.Lock()
 			if r := h.rowLocked(machine, seq); r != nil {
-				r.State = db.HeldWaiting
+				r.State = heldstore.HeldWaiting
 				if err != nil {
 					r.TriedAt = now // the claim may have been taken: its try began now at the latest
 				}
@@ -1130,7 +1136,7 @@ func (d *Devices) heldSend(ctx context.Context, machine, session string) {
 		}
 		h.mu.Unlock()
 		d.heldChanged(machine)
-		checkUnseen := claim.Failure == db.HeldUnclear
+		checkUnseen := claim.Failure == heldstore.HeldUnclear
 		// Resolve once more after the durable claim: a switch during the claim must not replay the pre-claim target.
 		// If ownership is now ambiguous, settle this try back to waiting instead of asking a retired node to send.
 		h.mu.Lock()
@@ -1175,7 +1181,7 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session, e
 		revoke := false
 		if r := h.rowLocked(machine, seq); r != nil {
 			r.checking = false
-			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut
+			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != heldstore.HeldSending && r.Failure != heldstore.HeldSignedOut
 		}
 		h.mu.Unlock()
 		if revoke {
@@ -1226,7 +1232,7 @@ func (d *Devices) heldCheck(ctx context.Context, m *Machine, machine, session, e
 	sctx, scancel := heldStoreCtx(ctx)
 	defer scancel()
 	// Failed, or waiting after the owner's Retry: either way it is there, and never sent again.
-	ok, err := d.heldStore().DeleteHeldOperation(sctx, seq, db.HeldFailed, db.HeldWaiting)
+	ok, err := d.heldStore().DeleteHeldOperation(sctx, seq, heldstore.HeldFailed, heldstore.HeldWaiting)
 	if err != nil {
 		d.logf("[%s] %s: a held message that arrived stays: %v", machine, session, err)
 		return true, false
@@ -1269,12 +1275,12 @@ func heldEchoState(ctx context.Context, m *Machine, session, id string) (proto.S
 // heldUnconfirmed leaves message seq, which may have arrived and was not found or not read, to the owner: failed,
 // unconfirmed (a Retry then sends it as it is). retried: it waits (checkFirst); else it failed as unclear.
 func (d *Devices) heldUnconfirmed(ctx context.Context, machine, session string, seq int64, retried bool) {
-	from := db.HeldFailed
+	from := heldstore.HeldFailed
 	if retried {
-		from = db.HeldWaiting
+		from = heldstore.HeldWaiting
 	}
 	sctx, cancel := heldStoreCtx(ctx)
-	ok, err := d.heldStore().SettleHeldOperation(sctx, seq, from, db.HeldFailed, db.HeldUnconfirmed, "")
+	ok, err := d.heldStore().SettleHeldOperation(sctx, seq, from, heldstore.HeldFailed, heldstore.HeldUnconfirmed, "")
 	cancel()
 	switch {
 	case err != nil:
@@ -1285,7 +1291,7 @@ func (d *Devices) heldUnconfirmed(ctx context.Context, machine, session string, 
 		h := &d.held
 		h.mu.Lock()
 		if r := h.rowLocked(machine, seq); r != nil {
-			r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnconfirmed, ""
+			r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldUnconfirmed, ""
 		}
 		h.mu.Unlock()
 		d.logf("[%s] %s: a held message that may have arrived is left to the owner", machine, session)
@@ -1480,21 +1486,21 @@ func (d *Devices) heldSettle(ctx context.Context, machine, session string, seq i
 		d.logf("[%s] %s: a held message was sent", machine, session)
 		return true
 	}
-	state, failure := db.HeldFailed, ""
+	state, failure := heldstore.HeldFailed, ""
 	switch outcome {
 	case heldNotSent:
-		state, reason = db.HeldWaiting, ""
+		state, reason = heldstore.HeldWaiting, ""
 		if checkUnseen {
-			failure = db.HeldUnclear // the next connection must check the original send again
+			failure = heldstore.HeldUnclear // the next connection must check the original send again
 		}
 	case heldRefused:
-		failure = db.HeldRefused
+		failure = heldstore.HeldRefused
 	case heldEchoUnknown:
-		failure, reason = db.HeldUnconfirmed, ""
+		failure, reason = heldstore.HeldUnconfirmed, ""
 	case heldSignedOut:
-		failure = db.HeldSignedOut
+		failure = heldstore.HeldSignedOut
 	default:
-		failure, reason = db.HeldUnclear, ""
+		failure, reason = heldstore.HeldUnclear, ""
 	}
 	ok, err := st.SettleHeldTry(sctx, seq, attempts, state, failure, reason)
 	h.mu.Lock()
@@ -1515,13 +1521,13 @@ func (d *Devices) heldSettle(ctx context.Context, machine, session string, seq i
 		return false
 	}
 	switch {
-	case state == db.HeldWaiting:
+	case state == heldstore.HeldWaiting:
 		d.logf("[%s] %s: a held message waits again", machine, session)
 		return false
-	case failure == db.HeldRefused:
+	case failure == heldstore.HeldRefused:
 		d.logf("[%s] %s: a held message was refused: %s", machine, session, reason)
 		return true // nothing typed: the next one goes
-	case failure == db.HeldSignedOut:
+	case failure == heldstore.HeldSignedOut:
 		return true
 	}
 	d.logf("[%s] %s: a held message may have arrived: left to the owner", machine, session)
@@ -1549,7 +1555,7 @@ func (d *Devices) heldExpire(ctx context.Context) {
 				// A retried one to be looked for is the owner's decision already: it does not expire (a Delete
 				// still works, and the expiry would drop its mark), and the later ones wait behind it.
 				behind[r.SessionID] = true
-			case r.State != db.HeldWaiting || r.taken() || r.stale:
+			case r.State != heldstore.HeldWaiting || r.taken() || r.stale:
 			case behind[r.SessionID] && now.Sub(r.HeldAt) >= heldBlockedRenew:
 				r.busy = true // neither sent nor changed by the owner meanwhile
 				dues = append(dues, due{machine, r.Seq, true})
@@ -1569,7 +1575,7 @@ func (d *Devices) heldExpire(ctx context.Context) {
 		if e.renew {
 			ok, err = d.heldStore().RenewHeldOperation(sctx, e.seq, now)
 		} else {
-			ok, err = d.heldStore().SettleHeldOperation(sctx, e.seq, db.HeldWaiting, db.HeldFailed, db.HeldExpired, "")
+			ok, err = d.heldStore().SettleHeldOperation(sctx, e.seq, heldstore.HeldWaiting, heldstore.HeldFailed, heldstore.HeldExpired, "")
 		}
 		cancel()
 		if err == nil && !ok {
@@ -1584,7 +1590,7 @@ func (d *Devices) heldExpire(ctx context.Context) {
 			case ok && e.renew:
 				r.HeldAt = now
 			case ok:
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldExpired, ""
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldExpired, ""
 				changed[e.machine] = true
 			}
 		}
@@ -1645,7 +1651,7 @@ func (h *heldBook) heldFindAllowed(allowed map[string]heldMachineSet, msg string
 	if found == nil {
 		return nil, nil
 	}
-	if found.State == db.HeldSending || found.busy || found.checking && !deleting {
+	if found.State == heldstore.HeldSending || found.busy || found.checking && !deleting {
 		return nil, errHeldSendingNow
 	}
 	found.busy = true
@@ -1901,7 +1907,7 @@ func (d *Devices) heldRetry(ctx context.Context, machine, sid, msg string) (bool
 		return err != nil, err
 	}
 	h.mu.Lock()
-	signedOut := r.Failure == db.HeldSignedOut || h.revoked[r.CredentialID]
+	signedOut := r.Failure == heldstore.HeldSignedOut || h.revoked[r.CredentialID]
 	if row := h.rowLocked(r.MachineID, r.Seq); signedOut && row != nil {
 		row.busy = false
 	}
@@ -1923,7 +1929,7 @@ func (d *Devices) heldRetry(ctx context.Context, machine, sid, msg string) (bool
 	}
 	now := h.clock()
 	held, wrote, check := true, false, false
-	if r.State != db.HeldWaiting { // a waiting one is only woken: nothing to write
+	if r.State != heldstore.HeldWaiting { // a waiting one is only woken: nothing to write
 		held, wrote, check, err = d.heldRetryStore(ctx, r, now)
 	}
 	h.mu.Lock()
@@ -1931,9 +1937,9 @@ func (d *Devices) heldRetry(ctx context.Context, machine, sid, msg string) (bool
 		row.busy = false
 		row.checked, row.failedReads = time.Time{}, 0 // one that may have arrived is looked for again
 		if wrote {
-			row.State, row.Failure, row.Error, row.HeldAt, row.stale = db.HeldWaiting, "", "", now, false
+			row.State, row.Failure, row.Error, row.HeldAt, row.stale = heldstore.HeldWaiting, "", "", now, false
 			if check {
-				row.Failure = db.HeldUnclear
+				row.Failure = heldstore.HeldUnclear
 			}
 		}
 	}
@@ -1972,11 +1978,11 @@ func (d *Devices) heldRetryStore(ctx context.Context, r *heldRow, now time.Time)
 	}
 	// That try is over: what it was decided here when it was this manager's own (nothing typed: refused, expired, or
 	// waiting), else it may have arrived (unclear: looked for before it goes).
-	failure := db.HeldUnclear
-	if r.stale && r.staleOwn && r.Attempts == attempts && r.Failure != db.HeldUnclear {
+	failure := heldstore.HeldUnclear
+	if r.stale && r.staleOwn && r.Attempts == attempts && r.Failure != heldstore.HeldUnclear {
 		failure = r.Failure
 	}
-	settled, err := st.SettleHeldTry(sctx, r.Seq, attempts, db.HeldFailed, failure, "")
+	settled, err := st.SettleHeldTry(sctx, r.Seq, attempts, heldstore.HeldFailed, failure, "")
 	if err == nil && settled {
 		if ok, check, err = st.RetryHeldOperation(sctx, r.Seq, now); err == nil && ok {
 			return true, true, check, nil
@@ -2080,7 +2086,7 @@ func (d *Devices) heldMirror(ctx context.Context, r *heldRow) (held, stale bool,
 	case !found:
 		h.dropLocked(r.MachineID, r.Seq)
 		return false, false, 0, nil
-	case op.State == db.HeldSending:
+	case op.State == heldstore.HeldSending:
 		own := row != nil && row.stale && row.staleOwn && row.Attempts == op.Attempts
 		if !h.sending[r.MachineID+"/"+r.SessionID] && (own || heldTryOver(op.TriedAt, h.clock())) {
 			return true, true, op.Attempts, nil
@@ -2117,12 +2123,12 @@ func (d *Devices) heldSync(ctx context.Context, machine string, seq int64) {
 	switch {
 	case r == nil:
 	case err != nil: // not read: it may have arrived
-		r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnclear, ""
+		r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldUnclear, ""
 	case !found:
 		h.dropLocked(machine, seq)
-	case op.State == db.HeldSending:
+	case op.State == heldstore.HeldSending:
 		// The try it holds is the one judged, by its attempts: a repair never writes over a newer one.
-		r.State, r.Failure, r.Error, r.stale, r.staleOwn = db.HeldFailed, db.HeldUnclear, "", true, false
+		r.State, r.Failure, r.Error, r.stale, r.staleOwn = heldstore.HeldFailed, heldstore.HeldUnclear, "", true, false
 		r.Attempts = op.Attempts
 		if !op.TriedAt.IsZero() {
 			r.TriedAt = op.TriedAt
@@ -2172,7 +2178,7 @@ func (d *Devices) heldRepair(ctx context.Context) {
 	st := d.heldStore()
 	for _, u := range unsure {
 		sctx, cancel := heldStoreCtx(ctx)
-		ok, err := st.DeleteUnsureHeld(sctx, db.HeldKindMessage, u.key.machine, u.key.session, u.key.id)
+		ok, err := st.DeleteUnsureHeld(sctx, heldstore.HeldKindMessage, u.key.machine, u.key.session, u.key.id)
 		cancel()
 		h.mu.Lock()
 		delete(h.repairing, u.key)

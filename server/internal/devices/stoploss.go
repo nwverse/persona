@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -306,7 +306,7 @@ func (d *Devices) cancelHeldMessagesForStopLoss(ctx context.Context) int {
 	var probes []probe
 	for machine, rows := range h.rows {
 		for _, r := range rows {
-			if r.taken() || r.stale || r.State != db.HeldWaiting {
+			if r.taken() || r.stale || r.State != heldstore.HeldWaiting {
 				continue
 			}
 			probes = append(probes, probe{seq: r.Seq, machine: machine, session: r.SessionID})
@@ -333,13 +333,13 @@ func (d *Devices) cancelHeldMessagesForStopLoss(ctx context.Context) int {
 	}
 	// Step 3: re-verify row state under h.mu and mark busy before settling in store.
 	type candidate struct {
-		op     db.HeldOperation
+		op     heldstore.HeldOperation
 		reason string
 	}
 	h.mu.Lock()
 	var cands []candidate
 	for _, mt := range matches {
-		if r := h.rowLocked(mt.machine, mt.seq); r != nil && !r.taken() && !r.stale && r.State == db.HeldWaiting {
+		if r := h.rowLocked(mt.machine, mt.seq); r != nil && !r.taken() && !r.stale && r.State == heldstore.HeldWaiting {
 			r.busy = true
 			cands = append(cands, candidate{op: r.HeldOperation, reason: mt.reason})
 		}
@@ -354,7 +354,7 @@ func (d *Devices) cancelHeldMessagesForStopLoss(ctx context.Context) int {
 	cancelled := 0
 	touched := map[string]bool{}
 	for _, c := range cands {
-		ok, err := st.SettleHeldOperation(sctx, c.op.Seq, c.op.State, db.HeldFailed, db.HeldRefused, c.reason)
+		ok, err := st.SettleHeldOperation(sctx, c.op.Seq, c.op.State, heldstore.HeldFailed, heldstore.HeldRefused, c.reason)
 		if err != nil {
 			d.logf("[%s] %s: cancel held message for stop-loss: %v", c.op.MachineID, c.op.SessionID, err)
 		} else if !ok {
@@ -364,7 +364,7 @@ func (d *Devices) cancelHeldMessagesForStopLoss(ctx context.Context) int {
 		if r := h.rowLocked(c.op.MachineID, c.op.Seq); r != nil {
 			r.busy = false
 			if ok {
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldRefused, c.reason
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldRefused, c.reason
 				cancelled++
 				touched[c.op.MachineID] = true
 			}
@@ -392,7 +392,7 @@ func (d *Devices) cancelHeldStartsForStopLoss(ctx context.Context) int {
 	var probes []probe
 	for machine, rows := range h.rows {
 		for _, r := range rows {
-			if r.taken() || r.stale || r.State != db.HeldWaiting {
+			if r.taken() || r.stale || r.State != heldstore.HeldWaiting {
 				continue
 			}
 			probes = append(probes, probe{seq: r.Seq, machine: machine, meta: r.meta})
@@ -418,13 +418,13 @@ func (d *Devices) cancelHeldStartsForStopLoss(ctx context.Context) int {
 	}
 	// Step 3: re-verify row state under h.mu and mark busy.
 	type candidate struct {
-		op     db.HeldOperation
+		op     heldstore.HeldOperation
 		reason string
 	}
 	h.mu.Lock()
 	var cands []candidate
 	for _, mt := range matches {
-		if r := h.rowLocked(mt.machine, mt.seq); r != nil && !r.taken() && !r.stale && r.State == db.HeldWaiting {
+		if r := h.rowLocked(mt.machine, mt.seq); r != nil && !r.taken() && !r.stale && r.State == heldstore.HeldWaiting {
 			r.busy = true
 			cands = append(cands, candidate{op: r.HeldOperation, reason: mt.reason})
 		}
@@ -438,7 +438,7 @@ func (d *Devices) cancelHeldStartsForStopLoss(ctx context.Context) int {
 	defer cancel()
 	cancelled := 0
 	for _, c := range cands {
-		ok, err := st.SettleHeldOperation(sctx, c.op.Seq, c.op.State, db.HeldFailed, db.HeldRefused, c.reason)
+		ok, err := st.SettleHeldOperation(sctx, c.op.Seq, c.op.State, heldstore.HeldFailed, heldstore.HeldRefused, c.reason)
 		if err != nil {
 			d.logf("[%s] cancel held start for stop-loss: %v", c.op.MachineID, err)
 		} else if !ok {
@@ -450,7 +450,7 @@ func (d *Devices) cancelHeldStartsForStopLoss(ctx context.Context) int {
 		if r := h.rowLocked(c.op.MachineID, c.op.Seq); r != nil {
 			r.busy = false
 			if ok {
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldRefused, c.reason
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldRefused, c.reason
 				snap, changed = *r, true
 				cancelled++
 			}

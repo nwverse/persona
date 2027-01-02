@@ -15,7 +15,7 @@ extension EnvironmentValues {
 
 /// The label under one finished reply, and the card a tap opens (#5470, the web's reply bar; one card for an Agent's turn
 /// and a Persona reply, #22903): what it draws and its lines, which VoiceOver reads.
-struct ReplyUsageView: Equatable {
+nonisolated struct ReplyUsageView: Equatable, Sendable {
     var label: String
     var detail: ReplyUsageDetail
     var lines: [String]
@@ -52,6 +52,12 @@ struct ReplyUsageMap: Equatable {
         views = next
         revision = next.isEmpty ? 0 : Self.takeRevision()
         return true
+    }
+
+    /// Takes one reply's label off at once: that reply is being written again.
+    mutating func remove(_ id: String) {
+        guard views.removeValue(forKey: id) != nil else { return }
+        revision = views.isEmpty ? 0 : Self.takeRevision()
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
@@ -205,7 +211,12 @@ struct ReplyUsageDetails: View {
 
 /// Asks the catalog once per model id and publishes the labels. The book is created once. Each task and each line
 /// change stores the latest lines and the current group's client on `box` (a `View` body cannot assign them).
+///
+/// Summing the transcript (`ReplyUsageDigest`) and writing the labels (`ReplyUsageText.render`) run off the main actor:
+/// on it they took about 8% of the main thread as a chat opened (#53195).
 struct ReplyUsageLoader: ViewModifier {
+    /// The chat shown. Its items are read when they are summed, with the revision they are kept by.
+    var store: ChatStore
     var items: [Item]
     var lines: [ChatLine]
     var persona: Bool
@@ -234,32 +245,35 @@ struct ReplyUsageLoader: ViewModifier {
             .task(id: itemKey) {
                 guard canAsk else { return }
                 prepare()
-                let exchanges = chatUsage(items)
-                box.exchanges = exchanges
+                let kept = await ReplyUsageDigests.shared.digest(of: store)
+                guard !Task.isCancelled else { return }
+                box.kept = kept
+                // A chat shown a moment ago: its labels as they were, until they are written again below.
+                if map.isEmpty, let shown = kept.shown, shown.persona == box.persona, shown.hide == box.hide {
+                    map.publish(shown.views)
+                    pending = shown.waiting
+                }
                 publishAnswers()
-                let key = ReplyUsageText.catalogIDs(exchanges).joined(separator: "\n")
+                let key = kept.digest.catalogIDs.joined(separator: "\n")
                 if key != idsKey { idsKey = key }
-                map.publish(ReplyUsageText.views(box))
-                pending = ReplyUsageText.pendingIDs(box)
+                await publishViews()
             }
             .task(id: canAsk ? idsKey : "") {
                 guard canAsk, !idsKey.isEmpty else { return }
                 prepare()
-                box.book.onUpdate = {
-                    map.publish(ReplyUsageText.views(box))
-                    pending = ReplyUsageText.pendingIDs(box)
-                }
+                box.book.onUpdate = { Task { await publishViews() } }
                 box.book.request(idsKey.split(separator: "\n").map(String.init))
-                do {
-                    try await box.book.drain()
-                } catch {
-                    pending = ReplyUsageText.pendingIDs(box)
-                    return
-                }
-                map.publish(ReplyUsageText.views(box))
-                pending = ReplyUsageText.pendingIDs(box)
+                try? await box.book.drain()
+                await publishViews()
             }
-            .onChange(of: hideAnswerID) { _, _ in publish() }
+            .onChange(of: hideAnswerID) { _, hidden in
+                // The reply being written loses its label with the change; the rest follow once they are written.
+                if let hidden {
+                    map.remove(hidden)
+                    pending.remove(hidden)
+                }
+                publish()
+            }
             .onChange(of: persona) { _, _ in publish() }
     }
 
@@ -270,20 +284,34 @@ struct ReplyUsageLoader: ViewModifier {
         box.timings = ReplyUsageText.timings(lines)
         box.persona = persona
         box.hide = hideAnswerID
-        box.durationText = ReplyUsageText.durationText
     }
 
     private func publish() {
         prepare()
-        map.publish(ReplyUsageText.views(box))
-        pending = ReplyUsageText.pendingIDs(box)
         publishAnswers()
+        Task { await publishViews() }
     }
 
-    /// The exchanges' last replies, but not the one still being written.
+    /// Writes the labels from the latest inputs off the main actor, then shows them unless newer inputs came meanwhile.
+    private func publishViews() async {
+        guard let kept = box.kept else { return }
+        box.pass &+= 1
+        let pass = box.pass
+        let input = ReplyUsageInput(digest: kept.digest, timings: box.timings, persona: box.persona, hide: box.hide,
+                                    prices: box.book.known)
+        let next = await Task.detached(priority: .userInitiated) { ReplyUsageText.render(input) }.value
+        guard box.pass == pass else { return }
+        map.publish(next.views)
+        if pending != next.waiting { pending = next.waiting }
+        kept.shown = next
+    }
+
+    /// The exchanges' last replies, but not the one still being written: `box`'s, as this may run after a wait during which
+    /// the turn ended or the next began (`hideAnswerID` is the one from before it).
     private func publishAnswers() {
-        var next = Set(box.exchanges.compactMap(\.answerID))
-        if let hideAnswerID { next.remove(hideAnswerID) }
+        guard let digest = box.kept?.digest else { return }
+        var next = Set(digest.replies.compactMap(\.answerID))
+        if let hidden = box.hide { next.remove(hidden) }
         if next != answers { answers = next }
     }
 }
@@ -295,9 +323,92 @@ private final class ReplyUsageBox {
     var timings: [ReplyTiming] = []
     var persona = false
     var hide: String?
-    var durationText = UsageDurationText.english
-    var exchanges: [ExchangeUsage] = []
+    var kept: ReplyUsageDigests.Kept?
+    /// The last writing of the labels asked for: an earlier one that ends later is dropped.
+    var pass = 0
     var book: PriceBook { ReplyPriceBooks.book(group) }
+}
+
+/// What each exchange of a transcript used, before prices: everything the labels need from the items.
+nonisolated struct ReplyUsageDigest: Sendable {
+    struct Reply: Equatable, Sendable {
+        var answerID: String?
+        var summary: UsageSummary?
+        /// The model ids its price is asked by; empty when it cannot have one (`catalogIds`).
+        var catalogIDs: [String] = []
+    }
+
+    var replies: [Reply]
+    /// Every reply's `catalogIDs`, once each, in order.
+    var catalogIDs: [String]
+
+    init(_ items: [Item]) {
+        replies = chatUsage(items).map { exchange in
+            let summary = summarize(exchange.usage)
+            return Reply(answerID: exchange.answerID, summary: summary, catalogIDs: summary.map(catalogIds) ?? [])
+        }
+        var seen: Set<String> = []
+        catalogIDs = replies.flatMap(\.catalogIDs).filter { seen.insert($0).inserted }
+    }
+}
+
+/// Each chat's `ReplyUsageDigest`, kept as long as its `ChatStore`: a page made again for a chat whose items have not
+/// changed (every switch back to it) takes it from here instead of reading the whole transcript again.
+@MainActor final class ReplyUsageDigests {
+    static let shared = ReplyUsageDigests()
+
+    final class Kept {
+        let revision: Int
+        let digest: ReplyUsageDigest
+        /// The labels last written from it.
+        var shown: ReplyUsageShown?
+
+        init(revision: Int, digest: ReplyUsageDigest) {
+            self.revision = revision
+            self.digest = digest
+        }
+    }
+
+    private let kept = NSMapTable<ChatStore, Kept>.weakToStrongObjects()
+    #if DEBUG
+    /// How many transcripts were summed (tests).
+    private(set) var sumsForTests = 0
+    /// Waited for before a new sum is handed over (tests).
+    var gateForTests: (@MainActor () async -> Void)?
+    #endif
+
+    func digest(of store: ChatStore) async -> Kept {
+        let revision = store.itemsRevision, items = store.items
+        if let known = kept.object(forKey: store), known.revision == revision { return known }
+        #if DEBUG
+        sumsForTests += 1
+        #endif
+        let digest = await Task.detached(priority: .userInitiated) { ReplyUsageDigest(items) }.value
+        #if DEBUG
+        await gateForTests?()
+        #endif
+        let next = Kept(revision: revision, digest: digest)
+        // A page that asked later may have kept a newer one while this was summed.
+        if (kept.object(forKey: store)?.revision ?? .min) < revision { kept.setObject(next, forKey: store) }
+        return next
+    }
+}
+
+/// What the labels are written from (`ReplyUsageText.render`), and what came of it.
+nonisolated struct ReplyUsageInput: Sendable {
+    var digest: ReplyUsageDigest
+    var timings: [ReplyTiming] = []
+    var persona = false
+    var hide: String?
+    var prices = KnownPrices()
+}
+
+nonisolated struct ReplyUsageShown: Equatable, Sendable {
+    var persona: Bool
+    var hide: String?
+    var views: [String: ReplyUsageView] = [:]
+    /// The replies whose label waits for a price.
+    var waiting: Set<String> = []
 }
 
 /// Each hub group's catalog prices, shared by every chat that shows its replies' usage. A chat page's loader is made
@@ -329,7 +440,7 @@ enum ReplyPriceBooks {
 /// The label and the card, from the same strings the web uses.
 enum ReplyUsageText {
     /// Hour-and-above words from the catalog. Under an hour the digits are the same in every language.
-    static var durationText: UsageDurationText {
+    nonisolated static var durationText: UsageDurationText {
         UsageDurationText(
             hoursMinutes: { hours, minutes in String(localized: "\(hours)h \(minutes)m") },
             daysHoursMinutes: { days, hours, minutes in String(localized: "\(days)d \(hours)h \(minutes)m") }
@@ -348,44 +459,30 @@ enum ReplyUsageText {
         }
     }
 
-    static func catalogIDs(_ exchanges: [ExchangeUsage]) -> [String] {
-        var ids: [String] = []
-        var seen: Set<String> = []
-        for ex in exchanges {
-            for id in summarize(ex.usage).map(catalogIds) ?? [] where seen.insert(id).inserted { ids.append(id) }
-        }
-        return ids
-    }
-
-    fileprivate static func pendingIDs(_ box: ReplyUsageBox) -> Set<String> {
-        var out: Set<String> = []
-        for ex in box.exchanges {
-            guard let summary = summarize(ex.usage), let answer = ex.answerID, answer != box.hide else { continue }
-            let ids = catalogIds(summary)
-            if !ids.isEmpty, !box.book.ready(ids) { out.insert(answer) }
-        }
-        return out
-    }
-
-    fileprivate static func views(_ box: ReplyUsageBox) -> [String: ReplyUsageView] {
-        let durations = replyUsageMillis(box.timings)
-        var out: [String: ReplyUsageView] = [:]
-        for ex in box.exchanges {
-            guard let summary = summarize(ex.usage), let answer = ex.answerID, answer != box.hide else { continue }
-            let ids = catalogIds(summary)
-            if !ids.isEmpty, !box.book.ready(ids) { continue }
-            let cost = ids.isEmpty ? nil : turnCost(summary.models) { box.book.priceOf($0) }
-            guard let label = replyLabel(persona: box.persona, usage: summary, cost: cost) else { continue }
+    /// The labels and cards of `input`'s replies, and which still wait for a price. Any thread.
+    nonisolated static func render(_ input: ReplyUsageInput) -> ReplyUsageShown {
+        let durations = replyUsageMillis(input.timings), text = durationText
+        var out = ReplyUsageShown(persona: input.persona, hide: input.hide)
+        for reply in input.digest.replies {
+            guard let summary = reply.summary, let answer = reply.answerID, answer != input.hide else { continue }
+            let ids = reply.catalogIDs
+            if !ids.isEmpty, !input.prices.ready(ids) {
+                out.waiting.insert(answer)
+                continue
+            }
+            let cost = ids.isEmpty ? nil : turnCost(summary.models) { input.prices.priceOf($0) }
+            guard let label = replyLabel(persona: input.persona, usage: summary, cost: cost) else { continue }
             // One card in both chats (#22903): a Persona reply's value is an estimate at list prices, and says so.
-            let card = usageCard(summary, cost: cost, ms: durations[answer], text: box.durationText)
-            let detail = ReplyUsageDetail.make(summary, card: card, cost: cost, estimate: box.persona)
-            out[answer] = ReplyUsageView(label: labelText(label), detail: detail, lines: lines(card, estimate: box.persona, tokens: detail.tokens != nil),
-                                         actionLabel: String(localized: "Request details"))
+            let card = usageCard(summary, cost: cost, ms: durations[answer], text: text)
+            let detail = ReplyUsageDetail.make(summary, card: card, cost: cost, estimate: input.persona)
+            out.views[answer] = ReplyUsageView(label: labelText(label), detail: detail,
+                                               lines: lines(card, estimate: input.persona, tokens: detail.tokens != nil),
+                                               actionLabel: String(localized: "Request details"))
         }
         return out
     }
 
-    private static func labelText(_ label: ReplyLabel) -> String {
+    nonisolated private static func labelText(_ label: ReplyLabel) -> String {
         switch label.kind {
         case .worth: String(localized: "Worth \(label.amount)")
         case .tokens: String(localized: "\(label.amount) tokens")
@@ -395,7 +492,7 @@ enum ReplyUsageText {
 
     /// The card's lines, in the web's order (`usageLines`): what VoiceOver reads. A Persona reply's value is an estimate
     /// (`estimate`); without `tokens` (the exchange reported none) there is no token or cache line.
-    static func lines(_ card: ReplyUsageCard, estimate: Bool, tokens: Bool) -> [String] {
+    nonisolated static func lines(_ card: ReplyUsageCard, estimate: Bool, tokens: Bool) -> [String] {
         var lines: [String] = []
         if let cost = card.cost {
             lines.append(String(localized: "Request details"))
