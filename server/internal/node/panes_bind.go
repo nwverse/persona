@@ -17,12 +17,12 @@ import (
 // keeps current (a /clear moves it to a new session id). The pane's pid is cached for a minute; not finding it only
 // for a few seconds: right after node starts the claudes' config directories are not all known yet, and a minute of
 // "no pid file" let a stale pane binding show another session after every redeploy (2026-10-31).
-func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]claudeProc) string {
+func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]string) string {
 	fresh := n.observations.Fresh(pane)
 	n.mu.Lock()
 	c := n.panePIDs[pane]
 	n.mu.Unlock()
-	pid, checked := scan.New(n.hosts, &n.panes).ProbePID(pane, c.pid, c.checked, fresh, n.claudeDirsOwner(), func(id int) bool { return liveByPID[id].SessionID != "" })
+	pid, checked := scan.New(n.hosts, &n.panes).ProbePID(pane, c.pid, c.checked, fresh, n.claudeDirsOwner(), func(id int) bool { return liveByPID[id] != "" })
 	if !checked.IsZero() {
 		n.mu.Lock()
 		n.panePIDs[pane] = panePID{pid: pid, checked: checked}
@@ -33,16 +33,16 @@ func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]claudeProc) s
 
 // sessionFromKnownProcessIn is sessionFromProcessIn without asking the pane's host: from the pid an earlier look found,
 // however long ago ("" when none was found).
-func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudeProc) string {
+func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]string) string {
 	n.mu.Lock()
 	c := n.panePIDs[pane]
 	n.mu.Unlock()
 	return n.sessionOfPIDIn(pane, c.pid, liveByPID)
 }
 
-func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc) string {
-	if p, hit := liveByPID[pid]; hit && p.SessionID != "" {
-		return p.SessionID
+func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]string) string {
+	if p := liveByPID[pid]; p != "" {
+		return p
 	}
 	return n.SessionOfPID(pane, pid)
 }
@@ -97,7 +97,8 @@ func (n *Node) ReissueReadonlyGrant(token, pane, session string, grace time.Dura
 
 // guessSession picks a transcript for an agent herdr could not identify. Claude sets the terminal title to the
 // session's AI title, so a title match wins; otherwise the newest unclaimed transcript in the project directory.
-func (n *Node) guessSession(a host.Agent, taken map[string]host.Agent) string {
+func (c claudeCLI) GuessSession(a host.Agent, taken map[string]host.Agent) string {
+	n := c.n
 	if a.Cwd == "" {
 		return ""
 	}
@@ -113,7 +114,7 @@ func (n *Node) guessSession(a host.Agent, taken map[string]host.Agent) string {
 		if err != nil {
 			continue
 		}
-		if title != "" && n.meta(p, st).title == title {
+		if title != "" && n.metadata().Read(p, st).Tail().Title == title {
 			return id
 		}
 		if st.ModTime().After(bestT) {

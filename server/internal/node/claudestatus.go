@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,8 +44,8 @@ func (p livePort) ReadLive(ctx context.Context, pane string) (*proto.SessionLive
 func (p livePort) PushLive(id string, l *proto.SessionLive) { p.n.pushLive(id, l) }
 
 // pumpLive runs one status-line tick for a watch via claude.PumpLive.
-func (n *Node) pumpLive(w *watch) {
-	claude.PumpLive(w.ctx, w.id, &w.live, livePort{n})
+func (n *Node) PumpLive(w *stream.Watch[watchCLI]) {
+	claude.PumpLive(w.Context(), w.ID(), &w.Local().live, livePort{n})
 }
 
 // pluginCompactionLive is what Persona's plugin reported a pane-less outside Claude is compacting, refreshed every
@@ -73,18 +74,18 @@ func (n *Node) wakeCompactionLive(id string) {
 	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
 	if w != nil {
-		go n.pumpLive(w)
+		go n.PumpLive(w)
 	}
 }
 
 // setLive pushes l as the watch's status line through the tracker's ordering lock.
-func (n *Node) setLive(w *watch, l *proto.SessionLive) {
-	w.live.Emit(l, func(emit *proto.SessionLive) { n.pushLive(w.id, emit) })
+func (n *Node) setLive(w *stream.Watch[watchCLI], l *proto.SessionLive) {
+	w.Local().live.Emit(l, func(emit *proto.SessionLive) { n.pushLive(w.ID(), emit) })
 }
 
 // endLive: the watch ended (session.unwatch, or its connection closed). A line that went out ends with null.
-func (n *Node) endLive(w *watch) {
-	w.live.End(func(frame *proto.SessionLive) { n.pushLive(w.id, frame) })
+func (n *Node) EndLive(w *stream.Watch[watchCLI]) {
+	w.Local().live.End(func(frame *proto.SessionLive) { n.pushLive(w.ID(), frame) })
 }
 
 func (n *Node) pushLive(id string, l *proto.SessionLive) {

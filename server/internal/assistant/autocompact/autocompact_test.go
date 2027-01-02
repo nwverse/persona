@@ -11,11 +11,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const box = "box"
+
+type stubDevices struct{ ports.Devices }
 
 // deviceCall is one Call the component made, whole.
 type deviceCall struct {
@@ -34,7 +37,6 @@ type fakeHost struct {
 	windows      map[string]int    // machine + "/" + sid -> explicit per-conversation compact window override
 	session      proto.Session
 	hasSession   bool
-	background   bool
 	nonPreempt   bool
 	queued       int
 	meeting      bool
@@ -96,7 +98,7 @@ func (h *fakeHost) Settings(context.Context) View {
 		defer h.mu.Unlock()
 		h.note("Role %s %s", machine, sid)
 		return h.roles[machine+"/"+sid]
-	})
+	}).WithSettleDelay(h.settle)
 	if h.windows != nil {
 		v = v.WithWindow(func(machine, sid string) (int, bool) {
 			h.mu.Lock()
@@ -115,66 +117,56 @@ func (h *fakeHost) ReadSession(_ context.Context, machine, sid string) (proto.Se
 	return h.session, h.hasSession
 }
 
-func (h *fakeHost) BackgroundRunning(sess proto.Session) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("BackgroundRunning %s", sess.SessionID)
-	return h.background
-}
-
-func (h *fakeHost) HasNonPreemptibleQueuedRelay(id string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("HasNonPreemptibleQueuedRelay %s", id)
-	return h.nonPreempt
-}
-
-func (h *fakeHost) QueuedFor(id string) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("QueuedFor %s", id)
-	return h.queued
-}
-
-func (h *fakeHost) MeetingTurnNow(machine, session string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("MeetingTurnNow %s %s", machine, session)
-	return h.meeting
-}
-
-func (h *fakeHost) PendingQuestions() []proto.Interaction {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("PendingQuestions")
-	return h.questions
-}
-
-func (h *fakeHost) FleetOn() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("FleetOn")
-	return h.fleet
-}
-
-func (h *fakeHost) PendingInteractions() []proto.Interaction {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("PendingInteractions")
-	return h.interactions
-}
-
-func (h *fakeHost) SettleDelay(context.Context) time.Duration {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("SettleDelay")
-	return h.settle
-}
-
-func (h *fakeHost) SchedulePendingSupervision() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.note("SchedulePendingSupervision")
+func (h *fakeHost) wire(c *Component) *Component {
+	WithCollaborators(
+		nil,
+		nil,
+		func() []proto.Interaction {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.note("PendingQuestions")
+			return h.questions
+		},
+		func() ports.Devices {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.note("FleetOn")
+			if h.fleet {
+				return stubDevices{}
+			}
+			return nil
+		},
+		func() []proto.Interaction {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.note("PendingInteractions")
+			return h.interactions
+		},
+		func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.note("SchedulePendingSupervision")
+		},
+	)(c)
+	c.nonPreemptHook = func(id string) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.note("HasNonPreemptibleQueuedRelay %s", id)
+		return h.nonPreempt
+	}
+	c.queuedHook = func(id string) int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.note("QueuedFor %s", id)
+		return h.queued
+	}
+	c.meetingHook = func(machine, session string) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.note("MeetingTurnNow %s %s", machine, session)
+		return h.meeting
+	}
+	return c
 }
 
 // scheduled is one function the book was asked to run later, with its delay.
@@ -209,7 +201,7 @@ func newFixture(t *testing.T) *fixture {
 		f.pending = append(f.pending, scheduled{delay: d, fn: fn})
 		return nil
 	})
-	f.c = New(f.h, f.book)
+	f.c = f.h.wire(New(f.h, f.book))
 	return f
 }
 
@@ -242,10 +234,10 @@ func compactCall(sid string) deviceCall {
 	}
 }
 
-// idleChecks are the Host calls of one idle check of sid on box that finds it idle, with no fleet and queued relays
-// counted (turn-end compaction off).
+// idleChecks are the collaborator calls of one idle check of sid on box that finds it idle, with no fleet and queued
+// relays counted (turn-end compaction off).
 func idleChecks(sid string) []string {
-	return []string{"BackgroundRunning " + sid, "QueuedFor " + sid, "MeetingTurnNow box " + sid, "PendingQuestions", "FleetOn"}
+	return []string{"QueuedFor " + sid, "MeetingTurnNow box " + sid, "PendingQuestions", "FleetOn"}
 }
 
 // started is the log line of a compaction of sid (role tag) started on an overThreshold row.
@@ -309,7 +301,7 @@ func TestScheduleWaitsTheSettleDelayCappedAtTurnEnd(t *testing.T) {
 			f.c.Schedule(ctx, func(ctx context.Context, machine, sid string) {
 				got = append(got, fmt.Sprintf("%v %s %s", ctx.Value(ctxKey{}), machine, sid))
 			}, box, "main")
-			wantCalls(t, "schedule", f.h.took(), []string{"SettleDelay", "Settings"})
+			wantCalls(t, "schedule", f.h.took(), []string{"Settings"})
 			if len(f.pending) != 1 || f.pending[0].delay != tc.want {
 				t.Fatalf("scheduled %+v, want one run after %v", f.pending, tc.want)
 			}
@@ -384,6 +376,8 @@ func TestSessionIdleHoldsBackABusyConversation(t *testing.T) {
 	idle := overThreshold("main")
 	working := idle
 	working.Status = proto.StatusWorking
+	bgRunning := idle
+	bgRunning.Subagents = []proto.Subagent{{Running: true}}
 	for _, tc := range []struct {
 		name         string
 		sess         proto.Session
@@ -394,22 +388,21 @@ func TestSessionIdleHoldsBackABusyConversation(t *testing.T) {
 		calls        []string
 	}{
 		{"idle", idle, queuedPolicy, false, nil, true, idleChecks("main")},
-		{"a working row", working, queuedPolicy, false, nil, false, []string{"BackgroundRunning main"}},
-		{"background work running", idle, queuedPolicy, false, func(h *fakeHost) { h.background = true }, false,
-			[]string{"BackgroundRunning main"}},
+		{"a working row", working, queuedPolicy, false, nil, false, nil},
+		{"background work running", bgRunning, queuedPolicy, false, nil, false, nil},
 		{"a queued relay", idle, queuedPolicy, false, func(h *fakeHost) { h.queued = 1 }, false,
-			[]string{"BackgroundRunning main", "QueuedFor main"}},
+			[]string{"QueuedFor main"}},
 		{"turn end: a queued relay that may wait", idle, turnEndPolicy, false, func(h *fakeHost) { h.queued = 3 }, true,
-			[]string{"BackgroundRunning main", "HasNonPreemptibleQueuedRelay main", "MeetingTurnNow box main", "PendingQuestions", "FleetOn"}},
+			[]string{"HasNonPreemptibleQueuedRelay main", "MeetingTurnNow box main", "PendingQuestions", "FleetOn"}},
 		{"turn end: a queued relay that may not wait", idle, turnEndPolicy, false, func(h *fakeHost) { h.nonPreempt = true }, false,
-			[]string{"BackgroundRunning main", "HasNonPreemptibleQueuedRelay main"}},
+			[]string{"HasNonPreemptibleQueuedRelay main"}},
 		{"relays ignored", idle, turnEndPolicy, true, func(h *fakeHost) { h.queued, h.nonPreempt = 3, true }, true,
-			[]string{"BackgroundRunning main", "MeetingTurnNow box main", "PendingQuestions", "FleetOn"}},
+			[]string{"MeetingTurnNow box main", "PendingQuestions", "FleetOn"}},
 		{"a meeting turn", idle, queuedPolicy, false, func(h *fakeHost) { h.meeting = true }, false,
-			[]string{"BackgroundRunning main", "QueuedFor main", "MeetingTurnNow box main"}},
+			[]string{"QueuedFor main", "MeetingTurnNow box main"}},
 		{"a pending question", idle, queuedPolicy, false,
 			func(h *fakeHost) { h.questions = []proto.Interaction{{SessionID: "main", MachineID: box}} }, false,
-			[]string{"BackgroundRunning main", "QueuedFor main", "MeetingTurnNow box main", "PendingQuestions"}},
+			[]string{"QueuedFor main", "MeetingTurnNow box main", "PendingQuestions"}},
 		{"a pending fleet interaction", idle, queuedPolicy, false, func(h *fakeHost) {
 			h.fleet, h.interactions = true, []proto.Interaction{{SessionID: "main", MachineID: box}}
 		}, false, append(idleChecks("main"), "PendingInteractions")},
@@ -510,7 +503,7 @@ func TestBeforeRelayWaitsOnlyWithTurnEndCompactionOn(t *testing.T) {
 		}
 		wantCalls(t, "a busy conversation", f.h.took(), []string{
 			"Settings", "Role box main", "Settings", "Role box main", "ReadSession box main",
-			"BackgroundRunning main", "MeetingTurnNow box main",
+			"MeetingTurnNow box main",
 		})
 		if len(f.h.devices) != 0 {
 			t.Fatalf("device calls %+v for a busy conversation", f.h.devices)
@@ -527,7 +520,7 @@ func TestBeforeRelayWaitsOnlyWithTurnEndCompactionOn(t *testing.T) {
 		}
 		wantCalls(t, "a compaction before a relay", f.h.took(), []string{
 			"Settings", "Role box main", "Settings", "Role box main", "ReadSession box main",
-			"BackgroundRunning main", "MeetingTurnNow box main", "PendingQuestions", "FleetOn",
+			"MeetingTurnNow box main", "PendingQuestions", "FleetOn",
 			"Call box " + assistantwire.DeviceAssistantCompact, started("main", "main"),
 		})
 		if want := []deviceCall{compactCall("main")}; !reflect.DeepEqual(f.h.devices, want) {
@@ -563,7 +556,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		row := overThreshold("main")
 		f.c.ObserveSessions(ctx, box, []string{"side", "main"}, []proto.Session{row})
-		wantCalls(t, "a row that grew", f.h.took(), []string{"SettleDelay", "Settings"})
+		wantCalls(t, "a row that grew", f.h.took(), []string{"Settings"})
 		if len(f.pending) != 1 || f.pending[0].delay != 30*time.Second {
 			t.Fatalf("scheduled %+v, want one check after 30s", f.pending)
 		}
@@ -589,7 +582,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		under := overThreshold("main")
 		under.ContextTokens = 20_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{under})
-		wantCalls(t, "a row under the threshold", f.h.took(), []string{"SettleDelay", "Settings"})
+		wantCalls(t, "a row under the threshold", f.h.took(), []string{"Settings"})
 		if len(f.pending) != 1 {
 			t.Fatalf("scheduled %d checks, want 1", len(f.pending))
 		}
@@ -604,7 +597,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		grew := under
 		grew.Rev, grew.ContextTokens = 21, 21_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{grew})
-		wantCalls(t, "a row that grew after the check", f.h.took(), []string{"SettleDelay", "Settings"})
+		wantCalls(t, "a row that grew after the check", f.h.took(), []string{"Settings"})
 		if len(f.pending) != 2 {
 			t.Fatalf("scheduled %d checks after the first ran, want 2", len(f.pending))
 		}

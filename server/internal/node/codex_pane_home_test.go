@@ -139,7 +139,7 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	}()
 	n.IndexCodexHome(slow, time.Time{})
 	done := make(chan []proto.Session, 1)
-	go func() { done <- n.sessionList(context.Background(), false) }()
+	go func() { done <- n.listing().List(context.Background(), false) }()
 	select {
 	case rows := <-done:
 		if !slices.ContainsFunc(rows, func(s proto.Session) bool {
@@ -152,7 +152,10 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 		<-done
 		t.Fatal("list between host refreshes waited for the blocked rollout")
 	}
-	go func() { n.setAgentsAt([]host.Agent{a, b}, 0, nil); done <- n.sessionList(context.Background(), false) }()
+	go func() {
+		n.setAgentsAt([]host.Agent{a, b}, 0, nil)
+		done <- n.listing().List(context.Background(), false)
+	}()
 	select {
 	case ss := <-done:
 		for _, id := range []string{fastID, "runtime-healthy"} {
@@ -188,7 +191,7 @@ func TestVerifiedHerdrPaneDoesNotNeedAHistoryScanSlot(t *testing.T) {
 	defer fillHomeScanSlotsForTest()()
 	n.setAgentsAt([]host.Agent{a}, 0, nil)
 	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	for _, row := range n.sessionList(context.Background(), false) {
+	for _, row := range n.listing().List(context.Background(), false) {
 		if row.SessionID == id && row.PaneID == a.PaneID && row.Status != proto.StatusUnknown {
 			return
 		}

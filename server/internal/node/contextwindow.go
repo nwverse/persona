@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -17,39 +18,39 @@ import (
 
 // setContext copies cached title provenance and cumulative output alongside the context fields.
 // The context fields stay zero (and so off the wire) while the transcript has no reply yet.
-func setContext(s *proto.Session, m quickMeta) {
-	if m.codex && m.serviceTier != "" {
-		s.ServiceTier = m.serviceTier
+func setContext(s *proto.Session, m metadata.Meta) {
+	if m.Tail().Codex && m.Tail().ServiceTier != "" {
+		s.ServiceTier = m.Tail().ServiceTier
 	}
-	s.SetOutputTokens(m.outputTokens)
-	s.ContextRestartRecommended = m.contextRestartRecommended
-	s.TitleManual = s.TitleManual || m.titleManual
-	if m.title != "" && s.Title == m.title || m.title == "" && m.titleSource == "prompt" {
+	s.SetOutputTokens(m.Tail().OutputTokens)
+	s.ContextRestartRecommended = m.ContextRestartRecommended()
+	s.TitleManual = s.TitleManual || m.Tail().TitleManual
+	if m.Tail().Title != "" && s.Title == m.Tail().Title || m.Tail().Title == "" && m.Tail().TitleSource == "prompt" {
 		// A terminal's tool-only fallback still has known transcript provenance
 		// once the complete scan proves that no custom/AI title exists.
-		s.TitleSource = proto.ParseTitleSource(m.titleSource)
+		s.TitleSource = proto.ParseTitleSource(m.Tail().TitleSource)
 	}
-	s.SetContextSampleTime(m.contextAt)
-	if m.contextTokens <= 0 {
+	s.SetContextSampleTime(m.Tail().ContextAt)
+	if m.Tail().ContextTokens <= 0 {
 		s.SetContextSampleTime(time.Time{})
 		s.SetContextBreakdown(nil)
 		s.SetPromptCache(nil)
 		return
 	}
-	if m.codex {
+	if m.Tail().Codex {
 		s.SetPromptCache(nil) // Claude Code's cache lifetimes only (#18249); a Codex rollout reports none
 	} else {
-		s.SetPromptCache(proto.NewPromptCache(m.contextAt, m.cacheTTL, m.contextTokens))
+		s.SetPromptCache(proto.NewPromptCache(m.Tail().ContextAt, m.Tail().CacheTTL, m.Tail().ContextTokens))
 	}
-	s.ContextTokens = proto.Tokens32(m.contextTokens)
-	s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowOf(m.model, m.contextWindow, m.contextTokens))
-	if m.contextStats.Native == nil {
+	s.ContextTokens = proto.Tokens32(m.Tail().ContextTokens)
+	s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
+	if m.Tail().ContextStats.Native == nil {
 		if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
 			fillBreakdownDerived(s, existing, 0)
 			return
 		}
 	}
-	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.contextFullWindow))
+	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.Tail().ContextFullWindow))
 }
 
 // setRuntimeContext is setContext for a runtime's session whose conversation is a transcript here (Paseo). The model
@@ -59,10 +60,10 @@ func setContext(s *proto.Session, m quickMeta) {
 // the session answers as another model: a refusal's fallback, or a reply from a Claude model that is not the one the
 // runtime names (an overload fallback). The title is the runtime's too: it is the first prompt only when it is what
 // Paseo makes of that prompt (runtimetitle.go, #8133).
-func setRuntimeContext(s *proto.Session, m quickMeta) {
+func setRuntimeContext(s *proto.Session, m metadata.Meta) {
 	setContext(s, m)
-	runtimereg.TitleSource(s, m.first)
-	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
+	runtimereg.TitleSource(s, m.Tail().First)
+	if s.ContextTokens == 0 || m.Tail().ContextWindow > 0 || m.Tail().ModelFallback != nil {
 		return
 	}
 	run := strings.ToLower(strings.TrimSpace(s.Model))
@@ -70,7 +71,7 @@ func setRuntimeContext(s *proto.Session, m quickMeta) {
 		return
 	}
 	run = strings.TrimSuffix(run, modelswitch.OneMillionSuffix)
-	said := strings.ToLower(strings.TrimSpace(m.model))
+	said := strings.ToLower(strings.TrimSpace(m.Tail().Model))
 	// Two Claude ids that are not one model (neither begins the other: a transcript may add the model's date).
 	if strings.HasPrefix(run, "claude-") && strings.HasPrefix(said, "claude-") && !strings.HasPrefix(said, run) && !strings.HasPrefix(run, said) {
 		return
@@ -80,7 +81,7 @@ func setRuntimeContext(s *proto.Session, m quickMeta) {
 		fillBreakdownDerived(s, existing, 0)
 		return
 	}
-	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.contextFullWindow))
+	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.Tail().ContextFullWindow))
 }
 
 // sessionManagedLauncher returns the managed launcher associated with session id (explicit row Launcher first, else
@@ -113,8 +114,8 @@ func (n *Node) sessionManagedLauncher(id, explicit string) (proto.ManagedLaunche
 
 // sessionFallbackModels returns the session's configured/displayed model IDs to try after m.model when no refusal or
 // cross-Claude overload fallback occurred on the latest reply.
-func (n *Node) sessionFallbackModels(s *proto.Session, m quickMeta) []string {
-	if s == nil || m.modelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.model) {
+func (n *Node) sessionFallbackModels(s *proto.Session, m metadata.Meta) []string {
+	if s == nil || m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model) {
 		return nil
 	}
 	var requested string
@@ -125,8 +126,8 @@ func (n *Node) sessionFallbackModels(s *proto.Session, m quickMeta) []string {
 			requested = st.Model()
 		}
 	}
-	hasShown := s.Model != "" && s.Model != m.model
-	hasReq := requested != "" && requested != m.model && requested != s.Model
+	hasShown := s.Model != "" && s.Model != m.Tail().Model
+	hasReq := requested != "" && requested != m.Tail().Model && requested != s.Model
 	switch {
 	case hasShown && hasReq:
 		return []string{s.Model, requested}
@@ -141,23 +142,23 @@ func (n *Node) sessionFallbackModels(s *proto.Session, m quickMeta) []string {
 
 // sessionContextWindow computes the context window for session id from quickMeta m, falling back to its managed
 // launcher's MaxContext / Models when the transcript itself records no window.
-func (n *Node) sessionContextWindow(id, explicitLauncher string, s *proto.Session, m quickMeta) int {
-	if m.contextWindow > 0 {
-		return m.contextWindow
+func (n *Node) sessionContextWindow(id, explicitLauncher string, s *proto.Session, m metadata.Meta) int {
+	if m.Tail().ContextWindow > 0 {
+		return m.Tail().ContextWindow
 	}
 	l, ok := n.sessionManagedLauncher(id, explicitLauncher)
 	if !ok {
-		return transcriptindex.ContextWindowOf(m.model, m.contextWindow, m.contextTokens)
+		return transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
 	}
 	// When the reply came from a refusal or overload fallback onto a known Claude model, keep that fallback model's own
 	// window rather than attributing the configured launcher's capacity to it.
-	if s != nil && (m.modelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.model)) {
-		if w := transcriptindex.ContextWindowOf(m.model, m.contextWindow, m.contextTokens); w > 0 {
+	if s != nil && (m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model)) {
+		if w := transcriptindex.ContextWindowOf(m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens); w > 0 {
 			return w
 		}
-		return transcriptindex.ContextWindowWithLauncher(&l, m.model, m.contextWindow, m.contextTokens)
+		return transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens)
 	}
-	return transcriptindex.ContextWindowWithLauncher(&l, m.model, m.contextWindow, m.contextTokens, n.sessionFallbackModels(s, m)...)
+	return transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...)
 }
 
 // sessionAutoCompactThreshold returns the session's explicitly known auto-compact token threshold
@@ -189,7 +190,7 @@ func fillBreakdownDerived(s *proto.Session, existing *proto.ContextBreakdown, au
 }
 
 // setSessionContext is setContext with a managed-launcher fallback when the transcript records no context window.
-func (n *Node) setSessionContext(s *proto.Session, m quickMeta) {
+func (n *Node) setSessionContext(s *proto.Session, m metadata.Meta) {
 	var native *proto.ContextBreakdown
 	if s != nil {
 		if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
@@ -200,11 +201,11 @@ func (n *Node) setSessionContext(s *proto.Session, m quickMeta) {
 	if s == nil || s.ContextTokens == 0 {
 		return
 	}
-	if m.contextWindow <= 0 {
+	if m.Tail().ContextWindow <= 0 {
 		s.ContextWindow = proto.Tokens32(n.sessionContextWindow(s.SessionID, s.Launcher, s, m))
 	}
 	autoCompact := n.sessionAutoCompactThreshold(s.SessionID, s.Launcher, int(s.ContextWindow))
-	if native != nil && m.contextStats.Native == nil {
+	if native != nil && m.Tail().ContextStats.Native == nil {
 		fillBreakdownDerived(s, native, autoCompact)
 		return
 	}
@@ -212,11 +213,11 @@ func (n *Node) setSessionContext(s *proto.Session, m quickMeta) {
 		fillBreakdownDerived(s, existing, autoCompact)
 		return
 	}
-	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.contextFullWindow))
+	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.Tail().ContextFullWindow))
 }
 
 // setRuntimeSessionContext is setRuntimeContext with a managed-launcher fallback when the transcript records no window.
-func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
+func (n *Node) setRuntimeSessionContext(s *proto.Session, m metadata.Meta) {
 	var native *proto.ContextBreakdown
 	if s != nil {
 		if existing := s.ContextBreakdown(); existing != nil && existing.Source == proto.ContextBreakdownExact {
@@ -227,13 +228,13 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 	if s == nil || s.ContextTokens == 0 {
 		return
 	}
-	if m.contextWindow <= 0 {
+	if m.Tail().ContextWindow <= 0 {
 		if l, ok := n.sessionManagedLauncher(s.SessionID, s.Launcher); ok {
-			if m.modelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.model) {
+			if m.Tail().ModelFallback != nil || transcriptindex.DifferentClaudeModels(s.Model, m.Tail().Model) {
 				if s.ContextWindow == 0 {
-					s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowWithLauncher(&l, m.model, m.contextWindow, m.contextTokens))
+					s.ContextWindow = proto.Tokens32(transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens))
 				}
-			} else if w := transcriptindex.ContextWindowWithLauncher(&l, m.model, m.contextWindow, m.contextTokens, n.sessionFallbackModels(s, m)...); w > 0 {
+			} else if w := transcriptindex.ContextWindowWithLauncher(&l, m.Tail().Model, m.Tail().ContextWindow, m.Tail().ContextTokens, n.sessionFallbackModels(s, m)...); w > 0 {
 				// Keep a runtime's explicit [1m] variant at 1M when MaxContext is unset and the catalog entry says 200k.
 				if !(l.MaxContext <= 0 && w == transcriptindex.ClaudeWindow && s.ContextWindow == transcriptindex.ClaudeWindow1M) {
 					s.ContextWindow = proto.Tokens32(w)
@@ -242,7 +243,7 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 		}
 	}
 	autoCompact := n.sessionAutoCompactThreshold(s.SessionID, s.Launcher, int(s.ContextWindow))
-	if native != nil && m.contextStats.Native == nil {
+	if native != nil && m.Tail().ContextStats.Native == nil {
 		fillBreakdownDerived(s, native, autoCompact)
 		return
 	}
@@ -250,5 +251,5 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 		fillBreakdownDerived(s, existing, autoCompact)
 		return
 	}
-	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.contextFullWindow))
+	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.Tail().ContextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.Tail().ContextFullWindow))
 }

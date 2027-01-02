@@ -1,9 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"os"
 	"path/filepath"
@@ -13,7 +10,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,16 +55,16 @@ func TestContextWindowOf(t *testing.T) {
 
 func TestSetContextOmitsUnknown(t *testing.T) {
 	var s proto.Session
-	setContext(&s, quickMeta{model: "claude-opus-5-5"})
+	setContext(&s, metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-5-5"}))
 	if s.ContextTokens != 0 || s.ContextWindow != 0 {
 		t.Fatalf("no reply yet must leave the fields empty: %+v", s)
 	}
-	setContext(&s, quickMeta{model: "claude-opus-4-5", contextTokens: 61_000})
+	setContext(&s, metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-4-5", ContextTokens: 61_000}))
 	if s.ContextTokens != 61_000 || s.ContextWindow != 200_000 {
 		t.Fatalf("got %d / %d", s.ContextTokens, s.ContextWindow)
 	}
 	// The report in #5758: 179k on claude-opus-5-5 is 18% of its 1M window, not 90% of 200k.
-	setContext(&s, quickMeta{model: "claude-opus-5-5", contextTokens: 179_000})
+	setContext(&s, metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-5-5", ContextTokens: 179_000}))
 	if s.ContextTokens != 179_000 || s.ContextWindow != 1_000_000 {
 		t.Fatalf("claude-opus-5-5: got %d / %d", s.ContextTokens, s.ContextWindow)
 	}
@@ -97,27 +99,27 @@ func TestContextWindowOfClaudeCodesModels(t *testing.T) {
 func TestSetRuntimeContext(t *testing.T) {
 	for _, c := range []struct {
 		name, runAs string
-		m           quickMeta
+		m           metadata.Meta
 		want        int
 	}{
-		{"the 1M variant of the model that answered", "claude-fable-5-2[1m]", quickMeta{model: "claude-fable-5-2", contextTokens: 80_000}, 1_000_000},
-		{"a gateway answering under its own id", "gw-model-high[1m]", quickMeta{model: "gw-model-trial", contextTokens: 80_000}, 1_000_000},
-		{"no variant named", "claude-opus-4-6", quickMeta{model: "claude-opus-4-6", contextTokens: 80_000}, 200_000},
-		{"a model that is 1M without the variant", "claude-fable-5-2", quickMeta{model: "claude-fable-5-2", contextTokens: 80_000}, 1_000_000},
-		{"a gateway model with no variant named", "gw-model-high", quickMeta{model: "gw-model-trial", contextTokens: 80_000}, 0},
-		{"a window the transcript records", "gw-model[1m]", quickMeta{model: "gw-model", contextTokens: 80_000, contextWindow: 400_000}, 400_000},
+		{"the 1M variant of the model that answered", "claude-fable-5-2[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-fable-5-2", ContextTokens: 80_000}), 1_000_000},
+		{"a gateway answering under its own id", "gw-model-high[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "gw-model-trial", ContextTokens: 80_000}), 1_000_000},
+		{"no variant named", "claude-opus-4-6", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-4-6", ContextTokens: 80_000}), 200_000},
+		{"a model that is 1M without the variant", "claude-fable-5-2", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-fable-5-2", ContextTokens: 80_000}), 1_000_000},
+		{"a gateway model with no variant named", "gw-model-high", metadata.FromTail(transcripttail.QuickMeta{Model: "gw-model-trial", ContextTokens: 80_000}), 0},
+		{"a window the transcript records", "gw-model[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "gw-model", ContextTokens: 80_000, ContextWindow: 400_000}), 400_000},
 		{"answering as a fallback model", "claude-fable-5-2[1m]",
-			quickMeta{model: "claude-opus-4-5", contextTokens: 80_000, modelFallback: &proto.ModelRefusal{}}, 200_000},
-		{"answered by another Claude model (an overload fallback)", "claude-fable-5-2[1m]", quickMeta{model: "claude-sonnet-4-5", contextTokens: 80_000}, 200_000},
-		{"the same model under its dated id", "claude-opus-5-5[1m]", quickMeta{model: "claude-opus-5-5-20261101", contextTokens: 80_000}, 1_000_000},
-		{"a gateway's name answered under a Claude id", "gw-model-high[1m]", quickMeta{model: "claude-fable-5-2", contextTokens: 80_000}, 1_000_000},
-		{"a transcript that names no model", "claude-fable-5-2[1m]", quickMeta{contextTokens: 80_000}, 1_000_000},
-		{"no reply yet", "claude-fable-5-2[1m]", quickMeta{model: "claude-fable-5-2"}, 0},
+			metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-4-5", ContextTokens: 80_000, ModelFallback: &proto.ModelRefusal{}}), 200_000},
+		{"answered by another Claude model (an overload fallback)", "claude-fable-5-2[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-sonnet-4-5", ContextTokens: 80_000}), 200_000},
+		{"the same model under its dated id", "claude-opus-5-5[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-opus-5-5-20261101", ContextTokens: 80_000}), 1_000_000},
+		{"a gateway's name answered under a Claude id", "gw-model-high[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-fable-5-2", ContextTokens: 80_000}), 1_000_000},
+		{"a transcript that names no model", "claude-fable-5-2[1m]", metadata.FromTail(transcripttail.QuickMeta{ContextTokens: 80_000}), 1_000_000},
+		{"no reply yet", "claude-fable-5-2[1m]", metadata.FromTail(transcripttail.QuickMeta{Model: "claude-fable-5-2"}), 0},
 	} {
 		s := proto.Session{Model: c.runAs}
 		setRuntimeContext(&s, c.m)
-		if int(s.ContextWindow) != c.want || int(s.ContextTokens) != c.m.contextTokens {
-			t.Errorf("%s: %d / %d, want %d / %d", c.name, s.ContextTokens, s.ContextWindow, c.m.contextTokens, c.want)
+		if int(s.ContextWindow) != c.want || int(s.ContextTokens) != c.m.Tail().ContextTokens {
+			t.Errorf("%s: %d / %d, want %d / %d", c.name, s.ContextTokens, s.ContextWindow, c.m.Tail().ContextTokens, c.want)
 		}
 	}
 }
@@ -136,12 +138,12 @@ func TestQuickMetaContextClaude(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
-	if m.contextTokens != 2+40000+21000 {
-		t.Fatalf("context tokens = %d, want the latest reply's input + cache read + cache creation", m.contextTokens)
+	m := metadata.Read(path, st)
+	if m.Tail().ContextTokens != 2+40000+21000 {
+		t.Fatalf("context tokens = %d, want the latest reply's input + cache read + cache creation", m.Tail().ContextTokens)
 	}
-	if m.contextWindow != 0 {
-		t.Fatalf("Claude transcripts record no window, got %d", m.contextWindow)
+	if m.Tail().ContextWindow != 0 {
+		t.Fatalf("Claude transcripts record no window, got %d", m.Tail().ContextWindow)
 	}
 	var s proto.Session
 	setContext(&s, m)
@@ -158,15 +160,15 @@ func TestQuickMetaContextCarriedOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	prev := readQuickMeta(path, st)
-	big := `{"type":"system","subtype":"x","content":"` + strings.Repeat("a", quickTail+10) + `"}` + "\n"
+	prev := metadata.Read(path, st)
+	big := `{"type":"system","subtype":"x","content":"` + strings.Repeat("a", metadata.QuickTail+10) + `"}` + "\n"
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	_, _ = f.WriteString(big)
 	f.Close()
 	st, _ = os.Stat(path)
-	m := readQuickMetaSince(path, st, prev)
-	if m.contextTokens != prev.contextTokens || m.contextTokens != 5102 {
-		t.Fatalf("carried context = %d, prev %d", m.contextTokens, prev.contextTokens)
+	m := metadata.ReadSince(path, st, prev)
+	if m.Tail().ContextTokens != prev.Tail().ContextTokens || m.Tail().ContextTokens != 5102 {
+		t.Fatalf("carried context = %d, prev %d", m.Tail().ContextTokens, prev.Tail().ContextTokens)
 	}
 }
 
@@ -187,21 +189,21 @@ func TestQuickMetaContextAfterCompaction(t *testing.T) {
 		f.Close()
 	}
 	st, _ := os.Stat(path)
-	prev := readQuickMeta(path, st)
-	if prev.contextTokens != 970_002 {
-		t.Fatalf("before = %d", prev.contextTokens)
+	prev := metadata.Read(path, st)
+	if prev.Tail().ContextTokens != 970_002 {
+		t.Fatalf("before = %d", prev.Tail().ContextTokens)
 	}
 	add(`{"type":"system","subtype":"compact_boundary","timestamp":"2026-01-01T00:00:02.000Z","compactMetadata":{"trigger":"auto","preTokens":970002,"postTokens":15000}}`)
 	st, _ = os.Stat(path)
-	m := readQuickMetaSince(path, st, prev)
+	m := metadata.ReadSince(path, st, prev)
 	var s proto.Session
-	if setContext(&s, m); m.contextTokens != 0 || s.ContextTokens != 0 || s.ContextWindow != 0 {
-		t.Fatalf("after the compaction: %d, session %d / %d", m.contextTokens, s.ContextTokens, s.ContextWindow)
+	if setContext(&s, m); m.Tail().ContextTokens != 0 || s.ContextTokens != 0 || s.ContextWindow != 0 {
+		t.Fatalf("after the compaction: %d, session %d / %d", m.Tail().ContextTokens, s.ContextTokens, s.ContextWindow)
 	}
 	add(ctxReply("msg_2", 2, 50_000, 12_000))
 	st, _ = os.Stat(path)
-	if m = readQuickMetaSince(path, st, m); m.contextTokens != 62_002 {
-		t.Fatalf("after the next reply = %d", m.contextTokens)
+	if m = metadata.ReadSince(path, st, m); m.Tail().ContextTokens != 62_002 {
+		t.Fatalf("after the next reply = %d", m.Tail().ContextTokens)
 	}
 }
 
@@ -219,9 +221,9 @@ func TestQuickMetaContextCodex(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	m := readQuickMeta(path, st)
-	if m.contextTokens != 6 || m.contextWindow != 475_000 {
-		t.Fatalf("codex context = %d / %d, want 6 / 475000", m.contextTokens, m.contextWindow)
+	m := metadata.Read(path, st)
+	if m.Tail().ContextTokens != 6 || m.Tail().ContextWindow != 475_000 {
+		t.Fatalf("codex context = %d / %d, want 6 / 475000", m.Tail().ContextTokens, m.Tail().ContextWindow)
 	}
 }
 
@@ -292,7 +294,7 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	tkSetDiscoveryList([]proto.Launcher{})
 	tkSetDiscoveryLoaded(true)
 	t.Cleanup(func() {
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 	})
 
 	const (
@@ -321,7 +323,7 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	testSeedBySession(n, map[string]claude.ProcEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}})
 	testConfigDirs(n, nil)
 
-	before := n.sessionList(context.Background(), false)
+	before := n.listing().List(context.Background(), false)
 	byID := map[string]proto.Session{}
 	for _, s := range before {
 		byID[s.SessionID] = s
@@ -342,7 +344,7 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 		Withheld:   true,
 	}})
 
-	after := n.sessionList(context.Background(), false)
+	after := n.listing().List(context.Background(), false)
 	byID = map[string]proto.Session{}
 	for _, s := range after {
 		byID[s.SessionID] = s
@@ -364,7 +366,7 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 
 func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	const (
 		txMax     = "eeeeeeee-0000-4000-8000-000000000001"
@@ -424,18 +426,18 @@ func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 func TestSetContextPreservesRequestSample(t *testing.T) {
 	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	var row proto.Session
-	m := quickMeta{contextTokens: 200000, contextAt: at}
+	m := metadata.FromTail(transcripttail.QuickMeta{ContextTokens: 200000, ContextAt: at})
 	setContext(&row, m)
 	if !row.ContextSampleTime().Equal(at) {
 		t.Fatalf("sample = %v, want %v", row.ContextSampleTime(), at)
 	}
 	// Equal-sized requests refresh sampling evidence without relying on a token change.
-	m.contextAt = at.Add(time.Minute)
+	m = m.WithContextAt(at.Add(time.Minute))
 	setContext(&row, m)
-	if !row.ContextSampleTime().Equal(m.contextAt) {
+	if !row.ContextSampleTime().Equal(m.Tail().ContextAt) {
 		t.Fatal("equal-sized request did not refresh sample")
 	}
-	m.contextTokens = 0
+	m = m.WithContextTokens(0)
 	setContext(&row, m)
 	if !row.ContextSampleTime().IsZero() {
 		t.Fatal("unknown context kept a request sample")

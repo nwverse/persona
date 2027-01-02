@@ -18,7 +18,7 @@ func (n *Node) displayHook(raw json.RawMessage) {
 		return
 	}
 	sid := in.SessionID()
-	mu := n.pushLock(sid)
+	mu := n.output().Lock(sid)
 	mu.Lock()
 	defer mu.Unlock()
 	now := time.Now()
@@ -47,7 +47,7 @@ func (n *Node) LiveTurnHook(in hookwire.Input) {
 	}
 	switch in.HookEventName {
 	case "UserPromptSubmit":
-		mu := n.pushLock(sid)
+		mu := n.output().Lock(sid)
 		mu.Lock()
 		defer mu.Unlock()
 		n.liveBook.Prompt(sid, string(in.PromptID))
@@ -60,7 +60,7 @@ func (n *Node) LiveTurnHook(in hookwire.Input) {
 
 // liveRecheck is showLive for a session that Has a message, after its new transcript lines were pushed: the caller
 // holds the session's pushLock.
-func (n *Node) liveRecheck(id string) {
+func (n *Node) LiveRecheck(id string) {
 	if n.liveBook.Has(id) {
 		n.showLive(id)
 	}
@@ -73,7 +73,7 @@ func (n *Node) liveUnwatched(id string) {
 	if !n.liveBook.Has(id) {
 		return
 	}
-	mu := n.pushLock(id)
+	mu := n.output().Lock(id)
 	mu.Lock()
 	defer mu.Unlock()
 	n.showLive(id)
@@ -131,7 +131,7 @@ func (n *Node) liveCheck(id string) {
 		default:
 		}
 	}
-	mu := n.pushLock(id)
+	mu := n.output().Lock(id)
 	mu.Lock()
 	defer mu.Unlock()
 	n.showLive(id)

@@ -38,7 +38,7 @@ var connectionWouldCut = func(ctx context.Context, n *Node) bool {
 		return true
 	}
 	isStarting := func(s proto.Session) bool { return s.Starting }
-	return slices.ContainsFunc(n.sessionList(ctx, true), isStarting) ||
+	return slices.ContainsFunc(n.listing().List(ctx, true), isStarting) ||
 		slices.ContainsFunc(n.sessionLaunch.Listed(nil), isStarting)
 }
 

@@ -121,7 +121,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 	}
 
 	// While the gate is closed, sessions.exists has no fresh published inventory and fails closed.
-	if _, err := b.sessionsExists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)}); err == nil {
+	if _, err := b.publisher().Exists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)}); err == nil {
 		t.Fatal("expected sessions.exists error while listing gate has never opened")
 	}
 
@@ -143,7 +143,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 		t.Fatalf("expected gate-opened log after sessions.list, got:\n%s", logs.String())
 	}
 	// Once sessions.list populated the fresh probe inventory, sessions.exists confirms presence.
-	reply, err := b.sessionsExists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)})
+	reply, err := b.publisher().Exists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)})
 	if err != nil || !reply.Exists {
 		t.Fatalf("sessions.exists after gate opened = (%+v, %v), want exists=true", reply, err)
 	}
@@ -162,7 +162,7 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	conn := addRuntime(runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 
 	// Non-publishing sessionList must not toggle the transition log state.
-	_ = n.sessionList(context.Background(), false)
+	_ = n.listing().List(context.Background(), false)
 	if logs.Len() != 0 || n.inventory.Incomplete() {
 		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.inventory.Incomplete(), logs.String())
 	}
@@ -177,17 +177,17 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 
 	// Runtime unlisted during appendSessions that finishes before the post-build check.
 	midPass := newListRound()
-	_ = n.sessionListIn(context.Background(), false, midPass)
+	_ = n.BuildRows(context.Background(), false, midPass)
 	n.runtimes.SetSessions(conn, nil)
-	if !n.sessionListIncomplete(midPass, false) {
+	if !n.listing().Incomplete(midPass, false) {
 		t.Fatal("snapshot copied while runtime was unlisted must stay incomplete after it lists")
 	}
 	// Runtime that connects and delivers its first list after appendSessions but before post-build check.
 	latePass := newListRound()
-	_ = n.sessionListIn(context.Background(), false, latePass)
+	_ = n.BuildRows(context.Background(), false, latePass)
 	lateConn := addRuntime(runtimewire.Hello{Runtime: "paseo", Name: "Paseo"})
 	n.runtimes.SetSessions(lateConn, []proto.Session{{SessionID: "paseo-1"}})
-	if name, inc := n.runtimes.IncompleteSince(latePass.runtimeSnap); !inc || name != "Paseo" || !n.sessionListIncomplete(latePass, false) {
+	if name, inc := n.runtimes.IncompleteSince(latePass.round().Snapshot()); !inc || name != "Paseo" || !n.listing().Incomplete(latePass, false) {
 		t.Fatalf("post-copy first-list runtime = (%q, %v), want (Paseo, true)", name, inc)
 	}
 	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != nil {
@@ -236,7 +236,7 @@ func TestSessionsListEmptyCompletenessTracksSources(t *testing.T) {
 			t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
 			linkRuntime(t, n.runtimes, rpc.New("node", c2), 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 		}
-		if list, incomplete := n.sessionListWithCompleteness(context.Background(), false); len(list) != 0 || incomplete != unread {
+		if list, incomplete := n.listing().Snapshot(context.Background(), false); len(list) != 0 || incomplete != unread {
 			t.Errorf("a source unread %t: incomplete %t, list %+v", unread, incomplete, list)
 		}
 	}
@@ -302,7 +302,7 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		case "switch":
 			return !n.verifySwitchIdle(ctx), passes
 		case "pull":
-			_, incomplete := n.sessionListWithCompleteness(ctx, false)
+			_, incomplete := n.listing().Snapshot(ctx, false)
 			return incomplete, passes
 		default:
 			n.events.Poke(true)

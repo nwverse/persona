@@ -43,11 +43,11 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	testSeedFound(n, roots)
 	testSeedByPID(n, byPID)
 
-	_ = n.sessionListIn(context.Background(), false, n.newPollRound()) // warm offline cache
+	_ = n.BuildRows(context.Background(), false, n.newPollRound()) // warm offline cache
 	var probes atomic.Int64
 	n.dirProbes.SetEval(func(d string) (string, bool) { probes.Add(1); return localpath.ProbeDirectory(d) })
 	n.projectGlobs.Store(0)
-	_ = n.sessionListIn(context.Background(), false, n.newPollRound())
+	_ = n.BuildRows(context.Background(), false, n.newPollRound())
 	if got := n.projectGlobs.Load(); got != 0 || probes.Load() > 16 {
 		t.Fatalf("warm sessionListIn projectGlobs=%d probes=%d, want 0 and <=16", got, probes.Load())
 	}

@@ -826,6 +826,12 @@ than Web, and the client title tables cover different routes. Compare every shar
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
 
+## Check the bits when replaying a binary float (#52866)
+
+JSON equality alone cannot tell a negative zero from a positive one. For scroll records, compare the canonical
+bytes too: the three reserved bytes reset to zero, but both finite deltas keep their exact bits. Swift passes
+non-finite values through while the node refuses them. Test both readers before comparing Rust with the node.
+
 ## Keep an ordinary message distinct from a failed native call (#52502)
 
 An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
@@ -845,6 +851,20 @@ projection and feed the published JSON straight into the display reader to catch
 Checking just the archive flag and IDs misses the required scalars and zero times in that snapshot. Compare
 both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
 using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
+
+## Compare frame bytes separately from the projected message (#53038)
+
+An unknown link message projects only its type code. A fixed example payload can pass the shared case but
+lose every other unknown body. Vary the opaque bytes and supply them separately when testing the encoder.
+For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
+Read the original token before that step and compare the result through the other client's real decoder.
+
+## Keep map source settings distinct from client hints (#52982)
+
+`max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
+Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
+predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
+For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
 
 ## Stream a large projection batch into Node (#52648)
 

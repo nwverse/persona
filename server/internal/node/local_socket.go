@@ -175,7 +175,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "preflight": // personad node doctor's path-access check, read with this node's permissions (preflight.go)
 			resp = n.preflightIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default))
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
-			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
+			resp = map[string]any{"sessions": n.routes().DoctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
 			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), n.hookSource()); ok {
 				resp = check
@@ -631,7 +631,7 @@ func (n *Node) ScriptPane(pane string) (id, title string) {
 	if id != "" {
 		if path := n.TranscriptPath(id); path != "" {
 			if st, err := os.Stat(path); err == nil {
-				title = n.meta(path, st).title
+				title = n.metadata().Read(path, st).Tail().Title
 			}
 		}
 	}

@@ -1,0 +1,51 @@
+package sessionlist
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+func TestSessionsExistsMatchesFreshRuntimeAndHostAliases(t *testing.T) {
+	n := Publisher{inventory: &listpush.Inventory{}}
+	runtimeRow := proto.Session{SessionID: "runtime-current", SourceKind: "runtime"}
+	runtimeRow.SetAliases([]string{"runtime-alias", "shared-fork"})
+	hostRow := proto.Session{SessionID: "host-current", PaneID: "host-pane"}
+	hostRow.SetAliases([]string{"host-alias", "shared-fork"})
+	n.inventory.RememberProbe([]proto.Session{runtimeRow, hostRow}, false, time.Now())
+
+	for _, id := range []string{"runtime-current", "runtime-alias", "host-current", "host-alias", "shared-fork"} {
+		got, err := n.Exists(t.Context(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(id)})
+		if err != nil || !got.Exists {
+			t.Fatalf("sessionsExists(%q) = %+v, %v; want present", id, got, err)
+		}
+	}
+	got, err := n.Exists(t.Context(), devicewire.SessionsExistsParams{SessionID: "gone"})
+	if err != nil || got.Exists {
+		t.Fatalf("sessionsExists(gone) = %+v, %v; want confirmed absent", got, err)
+	}
+}
+
+func TestSessionsExistsUnavailableOrCancelledFailsClosed(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	check := func(n Publisher, ctx context.Context, id wireids.SessionID) {
+		t.Helper()
+		if got, err := n.Exists(ctx, devicewire.SessionsExistsParams{SessionID: id}); err == nil || got.Exists {
+			t.Fatalf("sessionsExists(%q) = %+v, %v; want an error and no presence claim", id, got, err)
+		}
+	}
+	n := Publisher{inventory: &listpush.Inventory{}}
+	check(n, t.Context(), "")
+	check(n, t.Context(), "worker")
+	n.inventory.SetProbe(nil, time.Now().Add(-sessionexec.SessionProbeInventoryMaxAge-time.Second))
+	check(n, t.Context(), "worker")
+	n.inventory.RememberProbe([]proto.Session{{SessionID: "other"}}, false, time.Now())
+	check(n, cancelled, "worker")
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +30,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	n, _, o, procs, home := orcaNode(t)
 	withLoginShellConfigDir(t, "", true)
 	withShellLaunchers(t)
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	pad := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("x", 2048) + `"}}` // offline listing skips files under 2 KB
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), append([]string{pad}, finishedTurn(cwd)...)...)

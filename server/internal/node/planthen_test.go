@@ -263,7 +263,7 @@ func (m *modeTerminal) listed() string {
 // pane on the same connection, and never makes a session that may not write writable.
 func TestFailedModeReadKeepsNewFailure(t *testing.T) {
 	live := func(n *Node) { n.readLive(context.Background(), "w1:p1") }
-	dialog := func(n *Node) { n.readDialogFor("w1:p1", &paneDialog{session: sidA}, false) }
+	dialog := func(n *Node) { n.readDialogFor("w1:p1", seedDialog(n, sidA, "w1:p1", "", time.Now()), false) }
 	stay := func(*testing.T, *modeTerminal) {}
 	fail := func(t *testing.T, m *modeTerminal) { m.failChange(t, "default") }
 	put := func(change func(*recordtest.Row)) func(*testing.T, *modeTerminal) {

@@ -61,19 +61,18 @@ func (n *Node) ompSession(id string) (light.DiskSession, bool) {
 // the pane goes beats resuming into a second omp. Directories are compared as physical paths, so a pane opened
 // through a symlink still matches the file's directory.
 func (n *Node) ompDiskWrittenByLivePane(s light.DiskSession) bool {
-	panes := n.ompFallbackPanes()
-	if len(panes) == 0 {
+	n.mu.Lock()
+	live := n.listPolicy.FallbackPanes(n.panes.View())
+	n.mu.Unlock()
+	if len(live) == 0 {
 		return false
-	}
-	live := make([]light.LivePane, len(panes))
-	for i, p := range panes {
-		live[i] = light.LivePane{Dir: p.cwd, Session: p.session, Seen: p.seen}
 	}
 	return light.DiskWrittenByLivePane(s, live)
 }
 
-// ompOfflineRows are the stopped sessions no live row covers, as the list wants them.
-func (n *Node) ompOfflineRows(seen map[string]bool) []proto.Session {
+// OmpOfflineRows are the stopped sessions no live row covers, as the list wants them.
+func (source piCLI) OmpOfflineRows(seen map[string]bool) []proto.Session {
+	n := source.n
 	var out []proto.Session
 	for _, d := range n.ompSessions() {
 		if seen[d.ID] || d.ID == "" || n.ompDiskWrittenByLivePane(d) {

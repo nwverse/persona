@@ -8,10 +8,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -19,6 +18,7 @@ import (
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -98,7 +98,7 @@ func (h workspaceSessionObserver) RuntimeSessions() []proto.Session {
 	return h.n.runtimes.AppendSessions(nil)
 }
 func (h workspaceSessionObserver) Sessions(ctx context.Context, refreshAgents bool) []proto.Session {
-	return h.n.sessionList(ctx, refreshAgents)
+	return h.n.listing().List(ctx, refreshAgents)
 }
 func (h workspaceSessionObserver) AgentCwd(ctx context.Context, id, pane string) (string, bool) {
 	a, live := h.n.agent(id)
@@ -259,17 +259,18 @@ func (s launchRecordSource) UnlistedSession(id string) (RecordsLoaded, starting 
 	return true, false, "", desktop
 }
 func (s launchRecordSource) SessionFileCwd(id string) (string, error) {
-	f, err := s.n.file(id)
+	f, err := s.n.files().Open(id)
 	if err != nil {
 		return "", err
 	}
-	s.n.refresh(id, f)
+	s.n.output().Refresh(id, f)
 	return f.Meta().Cwd, nil
 }
 
 func (s launchRecordSource) NotFoundReason(id string, err error) string {
-	if missing := (noTranscript{}); errors.As(err, &missing) {
-		return s.n.readReason(id, missing.id)
+	var missing stream.Missing
+	if errors.As(err, &missing) {
+		return s.n.readReason(id, missing.ID())
 	}
 	return ""
 }
@@ -289,8 +290,8 @@ func (s codexStopSource) UnlistedCodex(id string) (bool, string, bool) {
 
 func (n *Node) codexRolloutFresh(path string) bool {
 	if info, err := os.Stat(path); path != "" && err == nil {
-		m := n.meta(path, info)
-		return localws.FreshOpenTurn(m.turnOpen, m.turnClosed, m.turnActivityAt, time.Now(), codexFreshWorking)
+		m := n.metadata().Read(path, info)
+		return localws.FreshOpenTurn(m.Tail().TurnOpen, m.Tail().TurnClosed, m.Tail().TurnActivityAt, time.Now(), codexFreshWorking)
 	}
 	return false
 }

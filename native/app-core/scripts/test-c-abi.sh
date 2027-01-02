@@ -13,11 +13,14 @@
 # star prompts (13), answer and display_answer (15 + 9 cases), stream_chunks (21),
 # stream_repair (80 complete objects, #9241),
 # forwarding (12), time forms (12) and tool input clipping (21 per encoder),
+# due groups (9 per reader, join and fallback + 9 waits), attention stats and policy (4 + 11), scrolls (9 x 2 + 6),
 # filed to-do counts (11), preference scope (9), file types (2 byte probes and extension checks),
 # rewind/edit (36 eligibility decisions, 26 points, 8 branch views),
 # graph layouts (19), wait lines (17 plus 10 hub snapshots) and prompt cache estimates (6),
 # session info (53), provider import links (61) and Inbox sources (7),
 # bot sessions (30), passed-up cards (13) and Markdown exports (5),
+# approval policies (40 current + 40 unified), link and video frames (17 + 20 in both directions),
+# to-do writes (24 outcomes and 3 settlements), comments (14) and map tiles (9 descriptors and 11 coordinates),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -44,6 +47,8 @@ mkdir -p "$OUT"
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -lz -o "$OUT/c_abi_smoke"
 python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
 python3 -I "$WORK/tests/session_provider_inbox_cases.py" > "$OUT/session_provider_inbox_manifest.json"
+python3 -I "$WORK/tests/due_decay_scroll_cases.py" > "$OUT/due_decay_scroll.json"
+python3 -I "$WORK/tests/todo_comments_map_cases.py" > "$OUT/todo_comments_map_manifest.json"
 args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" \
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" \
@@ -59,7 +64,10 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json" \
   "$WORK/tests/agent_summaries_manifest.json" \
   "$OUT/session_provider_inbox_manifest.json" \
-  "$WORK/tests/chat_projections_manifest.json")
+  "$WORK/tests/chat_projections_manifest.json" \
+  "$OUT/due_decay_scroll.json" \
+  "$WORK/tests/approval_screen_manifest.json" \
+  "$OUT/todo_comments_map_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
@@ -74,12 +82,24 @@ expect_failure() {
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:22}" "${args[@]:23}"
 expect_failure 1 'FAIL graph_layout/manifest' "${args[@]:0:21}" "${args[22]}" "${args[21]}" "${args[@]:23}"
 printf 'test-c-abi: ok missing argument 23 (exit 2), swapped arguments 22/23 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:23}" "${args[@]:24}"
+expect_failure 1 'FAIL agent summaries/manifest' "${args[@]:0:22}" "${args[23]}" "${args[22]}" "${args[@]:24}"
+printf 'test-c-abi: ok missing argument 24 (exit 2), swapped arguments 23/24 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:24}" "${args[@]:25}"
 expect_failure 1 'FAIL session_provider_inbox/manifest' "${args[@]:0:23}" "${args[24]}" "${args[23]}" "${args[@]:25}"
 printf 'test-c-abi: ok missing argument 25 (exit 2), swapped arguments 24/25 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:25}" "${args[@]:26}"
 expect_failure 1 'FAIL chat_projections/manifest' "${args[@]:0:24}" "${args[25]}" "${args[24]}" "${args[@]:26}"
 printf 'test-c-abi: ok missing argument 26 (exit 2), swapped arguments 25/26 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:26}" "${args[@]:27}"
+expect_failure 1 'FAIL due_decay_scroll/manifest' "${args[@]:0:25}" "${args[26]}" "${args[25]}" "${args[@]:27}"
+printf 'test-c-abi: ok missing argument 27 (exit 2), swapped arguments 26/27 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:27}" "${args[@]:28}"
+expect_failure 1 'FAIL approval_screen/manifest' "${args[@]:0:26}" "${args[27]}" "${args[26]}" "${args[@]:28}"
+printf 'test-c-abi: ok missing argument 28 (exit 2), swapped arguments 27/28 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:28}" "${args[@]:29}"
+expect_failure 1 'FAIL todo_comments_map/manifest' "${args[@]:0:27}" "${args[28]}" "${args[27]}" "${args[@]:29}"
+printf 'test-c-abi: ok missing argument 29 (exit 2), swapped arguments 28/29 (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -92,6 +112,10 @@ missing=sorted(set(required)-actual)
 extra=sorted(actual-set(required))
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
+# Detect a declaration and its definition disappearing together, too.
+expected = 72 + 3  # Existing C API plus to-do writes, comment blocks and map tiles.
+if len(actual) != expected:
+    raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \
   "$WORK/crates/persona-core-ffi/include/persona_core.h" "$OUT/exports.txt"
 printf 'test-c-abi: ok %s\n' "$OUT"

@@ -210,6 +210,27 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectChatExport(input: String): String
 
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
+    /** Offline host/debug replays only. Do not authorize actions or open a session from these results. */
+    @JvmStatic external fun projectApprovalPolicy(input: String): String
+
+    @JvmStatic external fun projectScreenLink(input: String): String
+
+    @JvmStatic external fun projectScreenVideo(input: String): String
+
+    /** Off-thread host/debug only. JSON null is a result; an empty string is a failed call. */
+    @JvmStatic external fun projectTodoWrites(input: String): String
+
+    @JvmStatic external fun projectComments(input: String): String
+
+    @JvmStatic external fun projectMapTiles(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

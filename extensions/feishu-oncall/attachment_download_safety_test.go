@@ -150,3 +150,65 @@ func TestWatcherImageDownloadRejectsSymlinkDirectoriesAndFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestDownloadImagesByKeyRemovesEmptyBatchDir(t *testing.T) {
+	t.Run("cancelled context", func(t *testing.T) {
+		root := t.TempDir()
+		b := &feishuBot{
+			cfg: extConfig{DataDir: root},
+			nowFn: func() time.Time {
+				return time.Now()
+			},
+			customDownload: func(ctx context.Context, msg, key, dir, profile string) (string, error) {
+				t.Fatalf("download should not run with cancelled context")
+				return "", nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		saved := b.downloadImagesByKey(ctx, "case_cancel", []feishuImageRef{
+			{MessageID: "om_1", FileKey: "img_1"},
+		})
+		if len(saved) != 0 {
+			t.Fatalf("expected no saved images, got %v", saved)
+		}
+		parent := filepath.Join(b.cfg.AttachmentsDir(), "case_cancel")
+		entries, err := os.ReadDir(parent)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no leftover batch directories, found %v", entries)
+		}
+	})
+
+	t.Run("all downloads fail with leftover file", func(t *testing.T) {
+		root := t.TempDir()
+		b := &feishuBot{
+			cfg: extConfig{DataDir: root},
+			nowFn: func() time.Time {
+				return time.Now()
+			},
+			customDownload: func(ctx context.Context, msg, key, dir, profile string) (string, error) {
+				if err := os.WriteFile(filepath.Join(dir, key+".part"), []byte("partial"), 0o600); err != nil {
+					return "", err
+				}
+				return "", os.ErrNotExist
+			},
+		}
+		saved := b.downloadImagesByKey(context.Background(), "case_fail", []feishuImageRef{
+			{MessageID: "om_1", FileKey: "img_1"},
+		})
+		if len(saved) != 0 {
+			t.Fatalf("expected no saved images, got %v", saved)
+		}
+		parent := filepath.Join(b.cfg.AttachmentsDir(), "case_fail")
+		entries, err := os.ReadDir(parent)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected no leftover batch directories, found %v", entries)
+		}
+	})
+}

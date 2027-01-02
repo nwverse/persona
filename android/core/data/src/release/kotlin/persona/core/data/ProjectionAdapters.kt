@@ -15,7 +15,10 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.ChatActions
+import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.InboxStoredSources
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.UsageAccount
 import persona.core.domain.counts.CountsViewEvent
@@ -34,6 +37,8 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) = Unit
+    fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions = delegate
     fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
         assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) = Unit
     fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
