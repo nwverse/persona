@@ -43,7 +43,9 @@ struct MarkdownTextBlockTests {
         #expect(parsedBack?.comments.first?.quoted == "direct")
         #expect(parsedBack?.comments.first?.note == "Explain this")
         // Plain quote blocks beginning with `Quote <n>` remain plain quotes (never misparsed as comment blocks).
-        #expect(MessageComments.split("> Quote 5\n> more words") == nil)
+        let plainQuote = MessageComments.split("> Quote 5\n> more words")
+        #expect(plainQuote?.comments.isEmpty == true)
+        #expect(plainQuote?.quote == "Quote 5\nmore words")
     }
 
     @Test func textAnchorCaptureAndResolutionAcrossOffsetsAndBlocks() throws {
