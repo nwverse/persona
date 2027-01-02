@@ -321,12 +321,12 @@ func (a *Admin) HandleMachineConnector(w http.ResponseWriter, r *http.Request) {
 			restart = true
 		}
 	}
-	writeJSON(w, map[string]any{
-		"ok":               true,
-		"address":          addr,
-		"proxy":            machinecards.RedactProxy(proxyURL),
-		"version":          version,
-		"restart_required": restart,
+	writeJSON(w, connectorRepairResponse{
+		OK:              true,
+		Address:         addr,
+		Proxy:           machinecards.RedactProxy(proxyURL),
+		Version:         version,
+		RestartRequired: restart,
 	})
 }
 

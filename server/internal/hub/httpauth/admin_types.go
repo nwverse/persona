@@ -85,6 +85,14 @@ type adminMachinesView struct {
 	Restart  RestartView `json:"restart"`
 }
 
+type connectorRepairResponse struct {
+	OK              bool   `json:"ok"`
+	Address         string `json:"address"`
+	Proxy           string `json:"proxy"`
+	Version         string `json:"version"`
+	RestartRequired bool   `json:"restart_required"`
+}
+
 type RestartView = restartView
 
 type restartView struct {
