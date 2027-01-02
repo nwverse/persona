@@ -36,7 +36,6 @@ type recoveryHost struct {
 
 func (r recoveryHost) Store() platform.Store           { return r.store }
 func (r recoveryHost) RunCtx() context.Context         { return r.t.Context() }
-func (r recoveryHost) HistoryTimeout() time.Duration   { return 10 * time.Second }
 func (r recoveryHost) Logf(format string, args ...any) { r.t.Logf("recovery: "+format, args...) }
 
 type recoveryBeforeSettle struct {
@@ -88,7 +87,7 @@ func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stray row: %v", err)
 			}
-			recovery := approvaldurable.New(recoveryHost{store: database, t: t})
+			recovery := approvaldurable.New(recoveryHost{store: database, t: t}, approvaldurable.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, func() time.Duration { return 10 * time.Second }))
 			if c.recoveryBoot != "" {
 				recovery.SetBootEpoch(c.recoveryBoot)
 			}
