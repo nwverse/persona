@@ -8,6 +8,8 @@ mod origins;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use serde::de::value::StrDeserializer;
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,7 +21,7 @@ use origins::{Automation, EncodedOrigin, Injection, Origin, OriginFormat, Source
 const INVALID: &str = "timeline_highlights: invalid request";
 const MAX_SEQ: u32 = i32::MAX as u32 - 1;
 
-// Declaration order is the display priority. Unknown and obsolete marks are never emitted.
+// Declaration order is the display priority. Only known marks can be inferred locally.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mark {
@@ -29,6 +31,50 @@ pub enum Mark {
     Conclusion,
     #[serde(other)]
     Unknown,
+}
+
+// Overlay stars can arrive after sanitization. Keep known marks ordered separately so a
+// newly added star always precedes the peer's opaque marks, in their first-seen order.
+#[derive(Default)]
+struct Marks<'a> {
+    known: BTreeSet<Mark>,
+    extra: Vec<&'a str>,
+}
+
+impl<'a> Marks<'a> {
+    fn from_snapshot(words: &'a [String]) -> Self {
+        let mut marks = Self::default();
+        let mut seen = HashSet::new();
+        for raw in words.iter().map(String::as_str) {
+            if matches!(raw, "" | "error" | "interrupted" | "delivered") {
+                continue;
+            }
+            let mark = Mark::deserialize(StrDeserializer::<serde::de::value::Error>::new(raw)).unwrap_or(Mark::Unknown);
+            if mark != Mark::Unknown {
+                marks.known.insert(mark);
+            } else if seen.insert(raw) {
+                marks.extra.push(raw);
+            }
+        }
+        marks
+    }
+
+    fn is_empty(&self) -> bool {
+        self.known.is_empty() && self.extra.is_empty()
+    }
+}
+
+impl Serialize for Marks<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.known.len() + self.extra.len()))?;
+        for mark in &self.known {
+            seq.serialize_element(mark)?;
+        }
+        for raw in &self.extra {
+            seq.serialize_element(raw)?;
+        }
+        seq.end()
+    }
 }
 
 #[derive(Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -152,10 +198,10 @@ pub struct Input(Record<Request>);
 struct Position<'a> {
     id: &'a ItemId,
     seq: u32,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    marks: BTreeSet<Mark>,
+    #[serde(skip_serializing_if = "Marks::is_empty")]
+    marks: Marks<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<EncodedOrigin>,
+    origin: Option<EncodedOrigin<'a>>,
 }
 
 #[derive(Serialize)]
@@ -263,8 +309,11 @@ fn classify<'a>(
         inputs.push(Position {
             id: &turn[0].id,
             seq: turn[0].seq,
-            marks,
-            origin: group.origin.map(|origin| EncodedOrigin(origin, format)),
+            marks: Marks {
+                known: marks,
+                extra: Vec::new(),
+            },
+            origin: group.origin.map(|origin| EncodedOrigin::Known(origin, format)),
         });
     }
     inputs.reverse();
@@ -312,19 +361,11 @@ fn overlay<'a>(
         if by_id.insert(&row.id, i).is_some() {
             return Err(INVALID);
         }
-        let marks = row
-            .marks
-            .iter()
-            .filter_map(|raw| {
-                let mark = Mark::deserialize(Value::String(raw.clone())).ok()?;
-                (mark != Mark::Unknown).then_some(mark)
-            })
-            .collect();
         inputs.push(Position {
             id: &row.id,
             seq: row.seq,
-            marks,
-            origin: Origin::normalize(&row.origin).map(|origin| EncodedOrigin(origin, format)),
+            marks: Marks::from_snapshot(&row.marks),
+            origin: EncodedOrigin::from_snapshot(&row.origin, format),
         });
     }
     for star in stars {
@@ -358,7 +399,7 @@ fn overlay<'a>(
             None if !proof.is_empty() => continue,
             None => {
                 if let Some(&index) = by_id.get(&star.item_id) {
-                    inputs[index].marks.insert(Mark::Starred);
+                    inputs[index].marks.known.insert(Mark::Starred);
                     continue;
                 }
             }
@@ -366,7 +407,7 @@ fn overlay<'a>(
         if let Some(seq @ 1..=MAX_SEQ) = star.seq
             && let Some(index) = inputs.partition_point(|p| p.seq <= seq).checked_sub(1)
         {
-            inputs[index].marks.insert(Mark::Starred);
+            inputs[index].marks.known.insert(Mark::Starred);
         }
     }
     // Retire Phase 1 fields after mapping: even a removed turn still bounds the preceding interval.

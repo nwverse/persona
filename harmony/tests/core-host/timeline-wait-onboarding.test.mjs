@@ -95,9 +95,16 @@ test('ArkTS host frames: all 7+3 timeline cases, 14 waits and 8 resumable setup 
   const marks = ['error', 'changed_files', 'decision', 'interrupted', 'conclusion', 'starred', 'delivered', 'needs_you'];
   for (const origin of ['supervision', 'conversation', 'scheduled_task', 'extension', 'system']) {
     const inputs = [{ id: 'u', seq: 1, marks, changed_files: 3, origin }];
-    assert.deepEqual(await host.projection('timeline_highlights', { inputs, stars: [] }),
-      { inputs: [{ id: 'u', seq: 1, marks: normalizeHighlightMarks(marks), origin: normalizeHighlightOrigin(origin) }] });
+    const projected = await host.projection('timeline_highlights', { inputs, stars: [] });
+    // The old count field disappears. The same spelling inside marks is an opaque wire value.
+    assert.deepEqual(projected, { inputs: [{ id: 'u', seq: 1,
+      marks: [...normalizeHighlightMarks(marks), 'changed_files'], origin: normalizeHighlightOrigin(origin) }] });
+    assert.deepEqual(normalizeHighlightMarks(projected.inputs[0].marks), normalizeHighlightMarks(marks));
   }
+  const future = [{ id: 'hidden', seq: 1, origin: 'later', marks: ['error'] },
+    { id: 'kept', seq: 2, origin: 'later', marks: ['z', 'decision', 'a', 'z'] }];
+  assert.deepEqual(await host.projection('timeline_highlights', { inputs: future, stars: [{ item_id: 'kept' }] }),
+    { inputs: [{ id: 'kept', seq: 2, origin: 'later', marks: ['starred', 'decision', 'z', 'a'] }] });
   await assert.rejects(host.projectionJSON('{"kind":"timeline_highlights","input":{"items":[],"items":[]}}'), /timeline_highlights:/);
   await assert.rejects(host.projection('onboarding', { enabled: true, operations: [{ op: 'restart', want_writes: 1 }] }), /onboarding:/);
   await host.end();

@@ -1277,8 +1277,11 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   extension origin. The replay follows hub annotation for restart continuations, relayed approvals and the first
   supervision level. Queued blocks can promote a decision only inside the turn, never beyond a wake. The Go
   comparison checks the raw reader separately, including where it lacks the delivery metadata.
-  Only live calls, stars and owner answers introduce marks. Existing `conclusion` marks survive normalization; obsolete marks and
-  `changed_files` do not. The default `origin_format: "display"` uses `scheduled` and `relay`; `"wire"` emits
+  Only live calls, stars and owner answers introduce marks. The cold overlay drops empty marks, `error`,
+  `interrupted`, `delivered` and the old `changed_files` count field. It keeps other nonempty marks once,
+  in first-seen order after the four known priorities. Only an empty origin denotes a user. An unfamiliar
+  origin survives verbatim if the turn has a mark after the star overlay; otherwise the turn is hidden.
+  The default `origin_format: "display"` uses `scheduled` and `relay`; `"wire"` emits
   the original `scheduled_task` and `conversation` spellings. Both are checked separately. The transcript classifier
   accepts the host's already resolved `starred_item_ids`; only the cold overlay consumes raw star records.
   Stable star IDs match before sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
@@ -1291,8 +1294,10 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   only `wait_state`, as in Go. It is a runtime report, not a filed phase. Independent live work, a park or a
   leading step can change placement. Parent ties favor the parent;
   child ties use creation time, then ID. An uncounted reply request on a stopped child ranks below a parent or
-  sibling already waiting, but ahead of an idle parent's ledger fallback. An open pull request must have a matching observation less than 15 minutes
-  old. A usage reset has ten minutes of grace. Dates are absolute UTC instants, never local labels or relative timers.
+  sibling already waiting, but ahead of an idle parent's ledger fallback. An open pull request needs a matching
+  observation less than 15 minutes old. Live delivery and standing acceptance settle an ordinary task, but an
+  open `concern` can still wait for that pull request. A usage reset has ten minutes of grace. Dates are absolute
+  UTC instants, never local labels or relative timers.
   Watch commands are data only. No probe, link or wake runs here.
 - `onboarding` takes `{enabled, operations}` (up to 256 events and 1 MiB). Submit only `op` and the applicable
   `owner`, `device`, `receipt` and `step`, never fixture `want_*` keys. Each non-restart operation returns one entry

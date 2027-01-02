@@ -27,30 +27,35 @@ pub(super) enum OriginFormat {
     Wire,
 }
 
-/// The five display origins have two historical wire spellings. Keep the choice at serialization,
-/// not in turn membership or in the reference reader used by the differential.
-pub(super) struct EncodedOrigin(pub Origin, pub OriginFormat);
+/// A future origin is still a non-user turn. Only the empty string denotes user input.
+pub(super) enum EncodedOrigin<'a> {
+    Known(Origin, OriginFormat),
+    Unknown(&'a str),
+}
 
-impl Serialize for EncodedOrigin {
+impl Serialize for EncodedOrigin<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match (self.0, self.1) {
-            (Origin::Scheduled, OriginFormat::Wire) => s.serialize_str("scheduled_task"),
-            (Origin::Relay, OriginFormat::Wire) => s.serialize_str("conversation"),
-            (value, _) => value.serialize(s),
+        match self {
+            Self::Known(Origin::Scheduled, OriginFormat::Wire) => s.serialize_str("scheduled_task"),
+            Self::Known(Origin::Relay, OriginFormat::Wire) => s.serialize_str("conversation"),
+            Self::Known(value, _) => value.serialize(s),
+            Self::Unknown(raw) => s.serialize_str(raw),
         }
     }
 }
 
-impl Origin {
-    pub(super) fn normalize(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "scheduled_task" | "scheduled" => Some(Self::Scheduled),
-            "conversation" | "relay" => Some(Self::Relay),
-            "supervision" => Some(Self::Supervision),
-            "extension" => Some(Self::Extension),
-            "system" => Some(Self::System),
-            _ => None,
-        }
+impl<'a> EncodedOrigin<'a> {
+    pub(super) fn from_snapshot(raw: &'a str, format: OriginFormat) -> Option<Self> {
+        let origin = match raw {
+            "" => return None,
+            "scheduled_task" | "scheduled" => Origin::Scheduled,
+            "conversation" | "relay" => Origin::Relay,
+            "supervision" => Origin::Supervision,
+            "extension" => Origin::Extension,
+            "system" => Origin::System,
+            _ => return Some(Self::Unknown(raw)),
+        };
+        Some(Self::Known(origin, format))
     }
 }
 

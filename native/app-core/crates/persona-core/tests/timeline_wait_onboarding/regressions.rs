@@ -364,7 +364,7 @@ pub(super) fn reply_steps() -> Vec<Case> {
 }
 
 pub(super) fn overlays() -> Vec<Case> {
-    [
+    let mut rows: Vec<_> = [
         ("scheduled_task", Some("starred")),
         ("", Some("future")),
         ("future", None),
@@ -392,7 +392,26 @@ pub(super) fn overlays() -> Vec<Case> {
             before_annotation: None,
         }
     })
-    .collect()
+    .collect();
+    // A star can rescue a silent non-user turn. Strip retired fields, not arbitrary
+    // strings: even the spelling of the old count field is opaque inside the array.
+    for origin in ["future", " ", " relay "] {
+        rows.push(Case {
+            name: format!("overlay/order/{origin:?}"),
+            input: json!({"origin_format":"wire","inputs":[
+                {"id":"a","seq":1,"origin":origin,"marks":["","error","interrupted","delivered"]},
+                {"id":"b","seq":4,"origin":origin,"marks":["error"]},
+                {"id":"c","seq":7,"origin":origin,"changed_files":3,
+                 "marks":["z","decision","alpha","z","needs_you","conclusion","alpha"," ","changed_files"]}],
+                "stars":[{"item_id":"reply","seq":6},{"item_id":"c"},{"item_id":"c"}]}),
+            want: json!({"inputs":[
+                {"id":"b","seq":4,"origin":origin,"marks":["starred"]},
+                {"id":"c","seq":7,"origin":origin,
+                 "marks":["needs_you","starred","decision","conclusion","z","alpha"," ","changed_files"]}]}),
+            before_annotation: None,
+        });
+    }
+    rows
 }
 
 pub(super) fn concerns() -> Vec<Case> {
@@ -429,6 +448,37 @@ pub(super) fn concerns() -> Vec<Case> {
             });
         }
     }
+    // The concern exception applies only to settlement. It must not open a closed row,
+    // bypass PR freshness, or cancel the separate acceptance check on a runtime report.
+    let mut edges = Vec::new();
+    for case in rows.iter().filter(|c| c.input["todo"]["kind"] == "concern") {
+        for edge in ["closed", "draft", "stale", "runtime"] {
+            let mut input = case.input.clone();
+            let task = &mut input["todo"];
+            let mut want = Value::Null;
+            match edge {
+                "closed" => task["done_at"] = json!(NOW),
+                "draft" => task["pr_status"]["draft"] = json!(true),
+                "stale" => task["pr_status"]["checked_at"] = json!("2026-11-18T09:45:00Z"),
+                _ => {
+                    task["phase"] = json!("waiting");
+                    task["wait_state"] = json!({"waiting_on":"external","wait_target":{"ref":"Event"}});
+                    want = if task["supervision"]["state"] == "accepted" {
+                        case.want.clone()
+                    } else {
+                        json!({"kind":"external_event","waiting_on":"Event"})
+                    };
+                }
+            }
+            edges.push(Case {
+                name: format!("{}/{edge}", case.name),
+                input,
+                want,
+                before_annotation: None,
+            });
+        }
+    }
+    rows.extend(edges);
     rows
 }
 
@@ -436,6 +486,11 @@ pub(super) fn concerns() -> Vec<Case> {
 fn future_overlay_metadata_survives_until_filtering() {
     for case in overlays() {
         assert_eq!(timeline(&case.input), case.want, "{}", case.name);
+        if case.input["inputs"][0]["origin"] != "scheduled_task" {
+            let mut display = case.input;
+            display.as_object_mut().unwrap().remove("origin_format");
+            assert_eq!(timeline(&display), case.want, "{}", case.name);
+        }
     }
 }
 

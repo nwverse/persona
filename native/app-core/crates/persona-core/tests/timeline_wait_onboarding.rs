@@ -339,14 +339,21 @@ fn canonical_priority_and_provenance_survive_sanitization() {
         for shift in 0..4 {
             let mut marks = want.clone();
             marks.extend(&want);
-            marks.extend(["error", "changed_files", "delivered", "interrupted", "future"]);
+            marks.extend(["error", "", "delivered", "interrupted"]);
             marks.rotate_left(shift);
-            let actual = timeline(&json!({"inputs":[{"id":"u","seq":1,"marks":marks,"changed_files":3}],"stars":[]}));
+            let mut input = json!({"inputs":[{"id":"u","seq":1,"marks":marks,"changed_files":3}],"stars":[]});
             let mut row = json!({"id":"u","seq":1});
             if !want.is_empty() {
                 row["marks"] = json!(want);
             }
-            assert_eq!(actual, json!({"inputs":[row]}));
+            assert_eq!(timeline(&input), json!({"inputs":[row]}));
+
+            marks.extend(["future", "alpha", "future", " ", "alpha", "changed_files"]);
+            input["inputs"][0]["marks"] = json!(marks);
+            let mut with_future = want.clone();
+            with_future.extend(["future", "alpha", " ", "changed_files"]);
+            row["marks"] = json!(with_future);
+            assert_eq!(timeline(&input), json!({"inputs":[row]}));
         }
     }
     for fp in [
@@ -924,6 +931,7 @@ fn fail_closed_at_the_foreign_boundary() {
     }
     for bad in [
         json!({"now":NOW,"todo":["id","title"]}),
+        json!({"now":NOW,"todo":{"id":"t","title":"T","kind":{"concern":null}}}),
         json!({"now":"2025-02-29T08:00:00Z","todo":{"id":"t","title":"T"}}),
         json!({"now":NOW,"todo":{"id":"t","title":"T","supervision":{"state":{"parked":null}}}}),
         json!({"now":NOW,"todo":{"id":"t","title":"T","supervision":{"state":"parked","parked":{"until":"tomorrow"}}}}),

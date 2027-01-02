@@ -111,10 +111,20 @@ fn records<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Resul
     Ok(Option::<Vec<Record<T>>>::deserialize(d)?.unwrap_or_default())
 }
 
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum RowKind {
+    Concern,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Deserialize)]
 struct Row {
     id: TodoID,
     title: String,
+    #[serde(default, deserialize_with = "optional_word")]
+    kind: Option<RowKind>,
     part_of: Option<TodoID>,
     created_at: Option<Time>,
     updated_at: Option<Time>,
@@ -386,7 +396,10 @@ impl Row {
         {
             return Waiting(wait);
         }
-        let settled = accepted || self.delivery.as_ref().is_some_and(|d| d.state == DeliveryState::Live);
+        // Standing acceptance still gates a runtime wait above. Neither it nor a live
+        // delivery settles an open concern, which can still be waiting for a PR.
+        let settled = self.kind != Some(RowKind::Concern)
+            && (accepted || self.delivery.as_ref().is_some_and(|d| d.state == DeliveryState::Live));
         if interrupted && !settled && !matches!(review, ReviewState::Parked | ReviewState::UserCheck) {
             return Active;
         }
