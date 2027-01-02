@@ -458,3 +458,100 @@ func TestSyncListedConcurrentNewCardDuringPrefetchHandledSafely(t *testing.T) {
 		t.Fatalf("expected the live card tightened and still published: ok=%v %+v", ok, v)
 	}
 }
+
+// A card that needed a review from the start, and whose first save failed, has no row, or a row of an earlier moment
+// without the floor. Listing it again must save the floor, also when the list itself no longer asks for a review.
+func TestSyncListedSavesTheFloorALiveReviewCardLacksInTheStore(t *testing.T) {
+	created := time.Now().UTC().Truncate(time.Millisecond)
+	live := reviewPermission("ix_live_review", created, true)
+	loose, older := live, live
+	loose.RequiresReview = false
+	older.CreatedAt = created.Add(-time.Hour)
+	for _, tc := range []struct {
+		name   string
+		row    *db.InteractionRecord
+		listed proto.Interaction
+		saves  bool
+	}{
+		{"no row", nil, live, true},
+		{"no row, listed without a review", nil, loose, true},
+		{"row without the floor", &db.InteractionRecord{Interaction: loose, Status: "pending"}, live, true},
+		{"row without the floor, listed without a review", &db.InteractionRecord{Interaction: loose, Status: "pending"}, loose, true},
+		{"only an older occurrence's row", &db.InteractionRecord{Interaction: older, Status: "resolved"}, loose, true},
+		{"row with the floor", &db.InteractionRecord{Interaction: live, Status: "pending"}, loose, false},
+		{"row that ended", &db.InteractionRecord{Interaction: loose, Status: "resolved"}, loose, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b Book
+			b.Register(NewDraft(live, created), nil)
+			st := &floorStore{rows: map[string]db.InteractionRecord{}}
+			if tc.row != nil {
+				st.rows[live.ID] = *tc.row
+			}
+			if got := st.list(&b, created, tc.listed); len(got.Added) != 0 {
+				t.Fatalf("the live card was added again: %+v", got.Added)
+			}
+			if n := len(b.unsettledReviews("mac")); (n == 1) != tc.saves {
+				t.Fatalf("unsettled = %d, want saves=%v", n, tc.saves)
+			}
+			if v, _ := b.View(live.ID); v.Unpublished() || !v.Display().RequiresReview {
+				t.Fatalf("the live card must stay published with its review: %+v", v)
+			}
+			if !tc.saves {
+				return
+			}
+
+			st.down = true
+			if shown, published := settle(&b, st); len(shown)+len(published) != 0 || len(b.unsettledReviews("mac")) != 1 {
+				t.Fatalf("a failed write must keep the floor pending: shown=%+v published=%+v", shown, published)
+			}
+			st.down = false
+			if shown, published := settle(&b, st); len(shown) != 1 || !shown[0].RequiresReview || len(published) != 0 {
+				t.Fatalf("shown=%+v published=%+v", shown, published)
+			}
+			if rec := st.rows[live.ID]; rec.Status != "pending" || !rec.Interaction.RequiresReview || !rec.Interaction.CreatedAt.Equal(created) {
+				t.Fatalf("row = %+v", rec)
+			}
+			st.list(&b, created, tc.listed)
+			if n := len(b.unsettledReviews("mac")); n != 0 {
+				t.Fatalf("a saved floor is pending again: %d", n)
+			}
+		})
+	}
+}
+
+func TestFailedSaveHoldsOnlyTheSameCardThatNeedsAReview(t *testing.T) {
+	created := time.Now().UTC().Truncate(time.Millisecond)
+	later := reviewPermission("ix_hold", created.Add(time.Second), true)
+	for _, tc := range []struct {
+		name       string
+		live, save proto.Interaction
+		want       int
+	}{
+		{"needs a review", reviewPermission("ix_hold", created, true), reviewPermission("ix_hold", created, true), 1},
+		{"raised while its first save ran", reviewPermission("ix_hold", created, true), reviewPermission("ix_hold", created, false), 1},
+		{"needs none", reviewPermission("ix_hold", created, false), reviewPermission("ix_hold", created, false), 0},
+		{"replaced by a later card", later, reviewPermission("ix_hold", created, true), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b Book
+			st := &floorStore{rows: map[string]db.InteractionRecord{}}
+			save := func(want error) {
+				t.Helper()
+				if err := b.Save(t.Context(), st.InsertInteraction, tc.save); !errors.Is(err, want) {
+					t.Fatalf("Save = %v, want %v", err, want)
+				}
+			}
+			b.Register(NewDraft(tc.live, created), nil)
+			save(nil)
+			if n := len(b.unsettledReviews("")); n != 0 {
+				t.Fatalf("unsettled = %d after a save that worked", n)
+			}
+			st.down = true
+			save(errFloorStoreDown)
+			if n := len(b.unsettledReviews("")); n != tc.want {
+				t.Fatalf("unsettled = %d, want %d", n, tc.want)
+			}
+		})
+	}
+}

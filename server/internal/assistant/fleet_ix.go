@@ -813,7 +813,7 @@ func (s *Service) Record(ix proto.Interaction) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
 	defer cancel()
-	if err := st.InsertInteraction(ctx, ix); err != nil {
+	if err := s.fleet.cards.Save(ctx, st.InsertInteraction, ix); err != nil {
 		s.logf("record interaction: %v", err)
 	}
 }

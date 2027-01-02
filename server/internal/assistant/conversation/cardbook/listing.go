@@ -52,7 +52,7 @@ func (l listed) GoneReason(id string) string { return l.why.GoneReason(id) }
 // SyncListed brings the Codex cards in line with a node's list. SettleReviews then makes the review floors it raised
 // durable.
 func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
-	unconfirmed := raiseStoredFloors(l)
+	unconfirmed, unsaved := raiseStoredFloors(l)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	recs := codexq.ResolveCollisions(l.Machine, l.Cards, func(id string) (string, bool) {
@@ -80,6 +80,11 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 		c := b.cards[id]
 		c.ix.RequiresReview, c.reviewPersistPending = true, true
 	})
+	for id, ix := range l.Cards {
+		if unsaved[id] {
+			b.holdReviewLocked(ix) // a pending card that already needed a review, whose first save failed
+		}
+	}
 	diff.EachCompleted(func(id string, end codexq.Outcome) { out.Settled[b.cards[id]] = end })
 	diff.EachListing(func(id string, unlisted bool) {
 		c := b.cards[id]
@@ -136,26 +141,49 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 	return out
 }
 
-// raiseStoredFloors gives the listed cards the review floor their stored rows have. It returns the cards whose floor
-// the store does not hold yet: their row lacks it, or could not be read and the card is held to a review until it can.
-func raiseStoredFloors(l NodeList) map[string]bool {
-	if l.Record == nil {
-		return nil
+// Save has insert store ix, outside Book's lock. When that fails and ix's pending card needs a review, SettleReviews
+// saves it later: without a row a restart would forget the review floor, and the same occurrence asked again could pass
+// without a review.
+func (b *Book) Save(ctx context.Context, insert func(context.Context, proto.Interaction) error, ix proto.Interaction) error {
+	err := insert(ctx, ix)
+	if err != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.holdReviewLocked(ix)
 	}
-	unconfirmed := map[string]bool{}
+	return err
+}
+
+// holdReviewLocked has SettleReviews make the review floor of ix's pending card durable.
+func (b *Book) holdReviewLocked(ix proto.Interaction) {
+	if c := b.cards[ix.ID]; c != nil && c.ix.RequiresReview && askround.SameDurableOccurrence(c.ix, ix) {
+		c.reviewPersistPending = true
+	}
+}
+
+// raiseStoredFloors gives the listed cards the review floor their stored rows have. unconfirmed are the cards whose
+// floor the store does not hold yet: their row lacks it, or could not be read and the card is held to a review until it
+// can. unsaved are those the store was read for and has no floor of: a row without it, or no row of this occurrence.
+func raiseStoredFloors(l NodeList) (unconfirmed, unsaved map[string]bool) {
+	if l.Record == nil {
+		return nil, nil
+	}
+	unconfirmed, unsaved = map[string]bool{}, map[string]bool{}
 	for id, ix := range l.Cards {
 		if !codexq.CarriesReviewFloor(ix) {
 			continue
 		}
 		rec, err := l.Record(id)
-		stored := err == nil && rec != nil && rec.Status == "pending" && askround.SameDurableOccurrence(rec.Interaction, ix)
+		recorded := err == nil && rec != nil && askround.SameDurableOccurrence(rec.Interaction, ix)
+		stored := recorded && rec.Status == "pending"
 		if err != nil || stored && rec.Interaction.RequiresReview {
 			ix.RequiresReview = true
 			l.Cards[id] = ix
 		}
 		unconfirmed[id] = err != nil || stored && ix.RequiresReview && !rec.Interaction.RequiresReview
+		unsaved[id] = err == nil && !recorded || stored && !rec.Interaction.RequiresReview
 	}
-	return unconfirmed
+	return unconfirmed, unsaved
 }
 
 // SettleReviews makes the raised review floors of machine's cards (every machine's for "") durable, and only then shows

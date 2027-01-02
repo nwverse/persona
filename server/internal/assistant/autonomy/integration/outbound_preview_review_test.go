@@ -2602,3 +2602,119 @@ func TestProductionRepositoryStoreRestartPersistencePostgres(t *testing.T) {
 	<-waitDone2
 	s2.FinishInteraction(ix.ID)
 }
+
+// setInsertErr makes only the first save of a card fail; nil ends it.
+func (m *previewMemStore) setInsertErr(err error) {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+	m.insertErr = err
+}
+
+func requireStoredReview(t *testing.T, st *previewMemStore, id string) {
+	t.Helper()
+	if rec, err := st.InteractionRecord(t.Context(), id); err != nil || rec == nil || rec.Status != "pending" || !rec.Interaction.RequiresReview {
+		t.Fatalf("row = %+v, %v; want it pending with its review", rec, err)
+	}
+}
+
+// A card that needs a review from the start, as inline preview is off, may fail its first save. The manager saves it
+// later, so the same occurrence asked again after a restart, with inline preview back on, still waits for its review.
+func TestFailedFirstSaveOfAReviewCardIsRetriedAndSurvivesRestart(t *testing.T) {
+	ask := func(ctx context.Context, svc *assistant.Service, ix proto.Interaction) <-chan proto.Resolution {
+		done := make(chan proto.Resolution, 1)
+		go func() {
+			r, _ := sendNodeInteraction(ctx, svc, ix)
+			done <- r
+		}()
+		return done
+	}
+	for _, tc := range []struct {
+		name  string
+		save  func(ctx context.Context, svc *assistant.Service, ix proto.Interaction) // what comes after the store is back
+		list  bool                                                                    // the node lists the card instead of its hook asking for it
+		again bool                                                                    // restart restores the history before the card is asked again
+	}{
+		{name: "hook, saved by the tick", save: func(context.Context, *assistant.Service, proto.Interaction) { synctest.Sleep(31 * time.Second) }},
+		{name: "hook, saved by the tick, restored first", save: func(context.Context, *assistant.Service, proto.Interaction) { synctest.Sleep(31 * time.Second) }, again: true},
+		{name: "hook, saved when it asks again", save: func(ctx context.Context, svc *assistant.Service, ix proto.Interaction) {
+			ask(ctx, svc, ix)
+			synctest.Wait()
+		}},
+		{name: "hook, saved when the node lists it", save: func(_ context.Context, svc *assistant.Service, ix proto.Interaction) {
+			sendCodexListed(t, svc, "mac", ix)
+		}},
+		{name: "listed, saved by the tick", save: func(context.Context, *assistant.Service, proto.Interaction) { synctest.Sleep(31 * time.Second) }, list: true},
+		{name: "listed, saved when listed again", save: func(_ context.Context, svc *assistant.Service, ix proto.Interaction) {
+			sendCodexListed(t, svc, "mac", ix)
+		}, list: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, _, st := seedPreviewOutwardService(t, false)
+				hub := newPreviewTestHub()
+				svc := newPreviewService(t, hub, st)
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				svc.FleetUp(ctx)
+				ix := settleCard("ix_first_save", "main-sess", time.Now().UTC())
+				ix.WriteOperation, ix.EditableText = true, ix.MessagePreview.Body
+
+				st.setInsertErr(errors.New("database away"))
+				if tc.list {
+					sendCodexListed(t, svc, "mac", ix)
+				} else {
+					ask(ctx, svc, ix)
+				}
+				synctest.Sleep(time.Minute) // a pass that fails too
+				if got, ok := findCard(visibleCards(hub), ix.ID); !ok || !got.RequiresReview {
+					t.Fatalf("the card must wait for its review: ok=%v %+v", ok, got)
+				}
+				if rec, _ := st.InteractionRecord(ctx, ix.ID); rec != nil {
+					t.Fatalf("expected no row: %+v", rec)
+				}
+
+				setInlinePreview(t, svc, true)
+				st.setInsertErr(nil)
+				tc.save(ctx, svc, ix)
+				requireStoredReview(t, st, ix.ID)
+				stop()
+				synctest.Wait()
+
+				hub2 := newPreviewTestHub()
+				svc2 := newPreviewService(t, hub2, st)
+				ctx2, stop2 := context.WithCancel(t.Context())
+				defer stop2()
+				if tc.again {
+					svc2.RestoreInteractions(ctx2)
+				}
+				done := ask(ctx2, svc2, ix)
+				synctest.Wait()
+				select {
+				case r := <-done:
+					t.Fatalf("the restarted manager answered without a review: %+v", r)
+				default:
+				}
+				svc2.FleetUp(ctx2)
+				got, ok := findCard(latestReconnectSnapshot(t, hub2).Interactions, ix.ID)
+				if !ok || !got.RequiresReview || proto.AutonomousApprovalEligible(got) {
+					t.Fatalf("the restarted manager lost the review: ok=%v %+v", ok, got)
+				}
+				if payload := pushburst.InteractionPayloadIn(i18n.En, got, "box"); payload["requires_review"] != true {
+					t.Fatalf("a push may offer a quick Allow: %+v", payload)
+				}
+
+				// The same card is allowed on its own when nothing kept its floor, so the wait above is the floor's.
+				fresh := newPreviewMemStore()
+				putPreviewAssistantSettings(t, fresh, true)
+				if err := fresh.PutSetting(ctx2, settings.OutboundUserConfirmKey, false); err != nil {
+					t.Fatal(err)
+				}
+				if r, err := sendNodeInteraction(ctx2, newPreviewService(t, newPreviewTestHub(), fresh), ix); err != nil || r.Allow == nil || !*r.Allow {
+					t.Fatalf("control: %+v, %v", r, err)
+				}
+				stop2()
+				synctest.Wait()
+			})
+		})
+	}
+}
