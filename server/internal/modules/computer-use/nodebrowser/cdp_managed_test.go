@@ -92,6 +92,89 @@ func (m *managedFakeStarts) last(t *testing.T) managedLaunch {
 	return m.starts[len(m.starts)-1]
 }
 
+// managedPipeBridgeGate is a test-only gate over the fake browser websocket bridge. It emulates Chromium pausing a
+// target after Target.setAutoAttach(waitForDebuggerOnStart: true): commands for a paused target are held until the
+// auto-attach session receives Runtime.runIfWaitingForDebugger, which makes the freeze regression test fail if the
+// production resume path regresses.
+type managedPipeBridgeGate interface {
+	observeBrowserFrame(data []byte)
+	routeCommand(msg []byte) [][]byte
+}
+
+var managedPipeBridgeGates sync.Map // *fakeCDPServer -> managedPipeBridgeGate
+
+type managedPipePauseGate struct {
+	mu              sync.Mutex
+	targetBySession map[string]string
+	pausedTargets   map[string]string // targetId -> auto-attach sessionId
+	held            map[string][][]byte
+}
+
+func newManagedPipePauseGate() *managedPipePauseGate {
+	return &managedPipePauseGate{
+		targetBySession: map[string]string{},
+		pausedTargets:   map[string]string{},
+		held:            map[string][][]byte{},
+	}
+}
+
+func (g *managedPipePauseGate) observeBrowserFrame(data []byte) {
+	var msg struct {
+		Method string `json:"method"`
+		Params struct {
+			SessionID          string `json:"sessionId"`
+			WaitingForDebugger bool   `json:"waitingForDebugger"`
+			TargetInfo         struct {
+				TargetID string `json:"targetId"`
+			} `json:"targetInfo"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(data, &msg) != nil || msg.Method != "Target.attachedToTarget" {
+		return
+	}
+	sid, tid := msg.Params.SessionID, msg.Params.TargetInfo.TargetID
+	if sid == "" || tid == "" {
+		return
+	}
+	g.mu.Lock()
+	g.targetBySession[sid] = tid
+	if msg.Params.WaitingForDebugger {
+		g.pausedTargets[tid] = sid
+	}
+	g.mu.Unlock()
+}
+
+func (g *managedPipePauseGate) routeCommand(msg []byte) [][]byte {
+	var req struct {
+		Method    string `json:"method"`
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(msg, &req) != nil {
+		return [][]byte{msg}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	tid := g.targetBySession[req.SessionID]
+	if req.Method == "Runtime.runIfWaitingForDebugger" && tid != "" {
+		if autoSID, paused := g.pausedTargets[tid]; paused && autoSID == req.SessionID {
+			delete(g.pausedTargets, tid)
+			held := g.held[tid]
+			delete(g.held, tid)
+			out := make([][]byte, 0, 1+len(held))
+			out = append(out, msg)
+			out = append(out, held...)
+			return out
+		}
+	}
+	if tid != "" {
+		if _, paused := g.pausedTargets[tid]; paused {
+			g.held[tid] = append(g.held[tid], msg)
+			return nil
+		}
+	}
+	return [][]byte{msg}
+}
+
 // startFakeManagedPipeBridge connects a managed NUL-delimited CDP pipe to the existing loopback WebSocket fake so
 // managed-mode tests exercise the real pipe transport, framing, shared handle dispatch and event fanout.
 func startFakeManagedPipeBridge(t *testing.T, fake *fakeCDPServer) (*managedCDPPipe, func()) {
@@ -108,11 +191,22 @@ func startFakeManagedPipeBridge(t *testing.T, fake *fakeCDPServer) (*managedCDPP
 	clientR, clientW := io.Pipe()
 	serverR, serverW := io.Pipe()
 	pipe := newManagedCDPPipe(serverR, clientW)
+	var gate managedPipeBridgeGate
+	if loaded, ok := managedPipeBridgeGates.Load(fake); ok {
+		gate = loaded.(managedPipeBridgeGate)
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		br := bufio.NewReader(clientR)
+		writeFrame := func(frame []byte) bool {
+			if err := ws.Write(ctx, websocket.MessageText, frame); err != nil {
+				_ = serverW.Close()
+				return false
+			}
+			return true
+		}
 		for {
 			msg, err := readManagedCDPMessage(br)
 			if err != nil {
@@ -120,9 +214,16 @@ func startFakeManagedPipeBridge(t *testing.T, fake *fakeCDPServer) (*managedCDPP
 				_ = serverW.Close()
 				return
 			}
-			if err := ws.Write(ctx, websocket.MessageText, msg); err != nil {
-				_ = serverW.Close()
-				return
+			if gate == nil {
+				if !writeFrame(msg) {
+					return
+				}
+				continue
+			}
+			for _, frame := range gate.routeCommand(msg) {
+				if !writeFrame(frame) {
+					return
+				}
 			}
 		}
 	}()
@@ -136,6 +237,9 @@ func startFakeManagedPipeBridge(t *testing.T, fake *fakeCDPServer) (*managedCDPP
 			}
 			if typ != websocket.MessageText {
 				continue
+			}
+			if gate != nil {
+				gate.observeBrowserFrame(data)
 			}
 			frame := append(append([]byte(nil), data...), 0)
 			if _, err := serverW.Write(frame); err != nil {
@@ -2256,10 +2360,24 @@ func TestManagedCDPPipeLogicalHandlesIsolateAuthAndClose(t *testing.T) {
 func TestManagedSharedPipeAllowlistDoesNotFreezeConcurrentLegacyAndCookies(t *testing.T) {
 	managedTestEnv(t)
 	fake := newFakeCDPServer(t)
+	gate := newManagedPipePauseGate()
+	managedPipeBridgeGates.Store(fake, gate)
+	t.Cleanup(func() { managedPipeBridgeGates.Delete(fake) })
 	rec := installFakeManagedProcess(t, fake)
 	managedCDPIdle = time.Hour
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	autoResumesSince := func(start int) []string {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		var resumed []string
+		for _, c := range fake.methodsSeen[start:] {
+			if c.Method == "Runtime.runIfWaitingForDebugger" && strings.HasPrefix(c.SessionID, "auto-") {
+				resumed = append(resumed, c.SessionID)
+			}
+		}
+		return resumed
+	}
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enteredOnce sync.Once
@@ -2298,11 +2416,17 @@ func TestManagedSharedPipeAllowlistDoesNotFreezeConcurrentLegacyAndCookies(t *te
 		t.Fatal("allowlist script did not enter its execution window")
 	}
 
+	fake.mu.Lock()
+	methodsBeforeLegacy := len(fake.methodsSeen)
+	fake.mu.Unlock()
 	legacyCtx, legacyCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer legacyCancel()
 	res, err := Call(legacyCtx, json.RawMessage(`{"session":"managed-legacy","script":"return 1"}`))
 	if err != nil {
 		t.Fatalf("legacy call during allowlist window failed or froze: %v", err)
+	}
+	if resumed := autoResumesSince(methodsBeforeLegacy); len(resumed) == 0 {
+		t.Fatal("legacy concurrent target did not receive Runtime.runIfWaitingForDebugger on its paused auto-attach session")
 	}
 	if !strings.Contains(string(res.Output), "legacy-ok") {
 		t.Fatalf("legacy output = %s", res.Output)
@@ -2328,6 +2452,7 @@ func TestManagedSharedPipeAllowlistDoesNotFreezeConcurrentLegacyAndCookies(t *te
 
 	fake.mu.Lock()
 	fake.failStorageGet = true
+	methodsBeforeCookies := len(fake.methodsSeen)
 	fake.mu.Unlock()
 	cookieCtx, cookieCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cookieCancel()
@@ -2343,6 +2468,9 @@ func TestManagedSharedPipeAllowlistDoesNotFreezeConcurrentLegacyAndCookies(t *te
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("browser.cookies.list froze during allowlist window")
+	}
+	if resumed := autoResumesSince(methodsBeforeCookies); len(resumed) == 0 {
+		t.Fatal("browser.cookies.list temporary target did not receive Runtime.runIfWaitingForDebugger on its paused auto-attach session")
 	}
 	fake.mu.Lock()
 	fake.failStorageGet = false
