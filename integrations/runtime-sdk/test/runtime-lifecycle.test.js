@@ -306,3 +306,73 @@ test('listening runtime: duplicate start() returns same endpoint and stop() mid-
   assert.equal(rt2.address(), undefined)
 })
 
+test('launchersChanged deduplicates against hello baseline, flushes mid-hello updates, and resets across reconnect and stop', { timeout: 5000 }, async (t) => {
+  const n = await startFakeNode(t)
+  const initial = [{ name: 'agy', agent: 'agy', model: 'm1', models: [{ id: 'm1', name: 'M1', default: true }] }]
+  const rt = createRuntime(minimal({
+    start: async () => ({ session: { session_id: 's1', status: 'idle' } }),
+  }), {
+    runtime: 'agy',
+    socketPath: n.path,
+    retryMs: 20,
+    refreshMs: 0,
+    launchers: initial,
+  })
+  t.after(() => rt.stop())
+
+  rt.start()
+  await n.ready
+  await until('runtime ready', () => rt.ready, 2000)
+
+  // Calling launchersChanged with an identical payload to runtime.hello emits nothing.
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm1', models: [{ id: 'm1', name: 'M1', default: true }] }])
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(n.all('runtime.launchers').length, 0, 'identical launchers to hello must not emit runtime.launchers')
+
+  // First genuine change emits once; duplicate call is skipped.
+  const updated = [{ name: 'agy', agent: 'agy', model: 'm2', models: [{ id: 'm2', name: 'M2', default: true }] }]
+  rt.launchersChanged(updated)
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm2', models: [{ id: 'm2', name: 'M2', default: true }] }])
+  await until('one runtime.launchers event', () => n.all('runtime.launchers').length === 1, 2000)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(n.all('runtime.launchers').length, 1, 'duplicate launchersChanged call must be deduplicated')
+
+  // In-place mutation of the previously passed array/object is still detected because payload was serialized.
+  updated[0].model = 'm3'
+  rt.launchersChanged(updated)
+  await until('mutated launchers emitted', () => n.all('runtime.launchers').length === 2, 2000)
+  assert.equal(n.last('runtime.launchers').launchers[0].model, 'm3')
+
+  // Disconnect and reconnect while holding hello so an update arrives mid-handshake.
+  const hold = Promise.withResolvers()
+  n.holdHello = hold.promise
+  const hellosBefore = n.hellos
+  const activePeer = n.peer
+  activePeer.close(new Error('socket drop'))
+  await until('second hello arrived', () => n.hellos > hellosBefore, 2000)
+  // Update while runtime.hello is still in flight; hello carried m3, update changes to m4.
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm4', models: [{ id: 'm4', name: 'M4', default: true }] }])
+  n.holdHello = undefined
+  hold.resolve()
+  await until('mid-hello update flushed after reconnect', () => n.all('runtime.launchers').length === 3, 2000)
+  assert.equal(n.last('runtime.launchers').launchers[0].model, 'm4')
+
+  // Repeating m4 after reconnect is deduplicated.
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm4', models: [{ id: 'm4', name: 'M4', default: true }] }])
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(n.all('runtime.launchers').length, 3)
+
+  // stop() and start() resets per-connection dedupe state and re-aligns baseline to the new hello.
+  rt.stop()
+  const hellosBeforeRestart = n.hellos
+  rt.start()
+  await until('third hello completed after stop/start', () => n.hellos > hellosBeforeRestart && rt.ready, 2000)
+  assert.equal(n.hello.launchers[0].model, 'm4')
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm4', models: [{ id: 'm4', name: 'M4', default: true }] }])
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(n.all('runtime.launchers').length, 3, 'matching launchers after stop/start must align with new hello')
+  rt.launchersChanged([{ name: 'agy', agent: 'agy', model: 'm5', models: [{ id: 'm5', name: 'M5', default: true }] }])
+  await until('change after stop/start emitted', () => n.all('runtime.launchers').length === 4, 2000)
+  assert.equal(n.last('runtime.launchers').launchers[0].model, 'm5')
+})
+

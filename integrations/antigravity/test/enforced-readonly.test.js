@@ -395,3 +395,134 @@ test('listing a restored read-only session without its worker preserves the enti
     await runtime.stop()
   }
 })
+
+test('enforced read-only start with unchanged ACP availableModels emits no duplicate runtime.launchers (#52758)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ro-nodup-'))
+  const home = join(dir, 'home')
+  const agyDir = join(home, '.gemini', 'antigravity-cli')
+  const work = join(dir, 'work')
+  const binDir = join(dir, 'bin')
+  mkdirSync(agyDir, { recursive: true })
+  mkdirSync(work, { recursive: true })
+  mkdirSync(binDir, { recursive: true })
+
+  const sandboxWrapper = join(binDir, 'fake-sandbox')
+  writeFileSync(sandboxWrapper, '#!/bin/sh\nshift\nexec "$@"\n')
+  chmodSync(sandboxWrapper, 0o755)
+  const effectiveSandbox = [sandboxWrapper, 'profile']
+
+  writeFileSync(join(agyDir, 'settings.json'), JSON.stringify({ model: 'gemini-4-neon-high' }))
+  const acpStateFile = join(dir, 'acp-state.json')
+  writeFileSync(acpStateFile, JSON.stringify({
+    availableModels: [
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+    ],
+    availableModes: [{ id: 'default' }, { id: 'auto' }],
+  }))
+  const fakeScript = join(dir, 'fake-agy-ro-models.mjs')
+  writeFileSync(fakeScript, `
+    import { readFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    import { randomUUID } from 'node:crypto'
+    if (process.argv.includes('models')) {
+      console.log('gemini-4-neon-high\\tGemini 4 Neon (High)\\tcontext_window=256k')
+      console.log('gemini-4-neon-low\\tGemini 4 Neon (Low)')
+      process.exit(0)
+    }
+    const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line)
+      const state = JSON.parse(readFileSync(${JSON.stringify(acpStateFile)}, 'utf8'))
+      if (msg.method === 'initialize') {
+        return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'fake-agy', version: '0.0.0' }, agentCapabilities: {} } })
+      }
+      if (msg.method === 'session/new') {
+        return send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: randomUUID(),
+            models: { currentModelId: 'gemini-4-neon-high', availableModels: state.availableModels },
+            modes: { currentModeId: 'default', availableModes: state.availableModes },
+          },
+        })
+      }
+      if (msg.method === 'session/set_model' || msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+        return send({ jsonrpc: '2.0', id: msg.id, result: {} })
+      }
+      if (msg.id !== undefined) send({ jsonrpc: '2.0', id: msg.id, result: {} })
+    })
+  `)
+  const fakeBin = join(dir, 'fake-agy')
+  writeFileSync(fakeBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`)
+  chmodSync(fakeBin, 0o755)
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const n = await startFakeNode(t, {
+    features: ['prefer_running', 'input', 'enforce_readonly', 'assistant_command_gate'],
+    readonlySandbox: effectiveSandbox,
+  })
+  const rt = createAgyRuntime({
+    runtime: 'agy',
+    socketPath: n.path,
+    home,
+    agyDir,
+    agyBin: fakeBin,
+    env: { HOME: home, PERSONA_AGY_SHARED_MAX: '4' },
+    retryMs: 20,
+    idleCheckMs: 20,
+    catalogEveryMs: 0,
+    usageWindowsEveryMs: 0,
+    listDays: 3650,
+  })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await until('initial catalog published', () => {
+    const list = n.last('runtime.launchers')?.launchers ?? n.hello?.launchers
+    return list?.[0]?.models?.length === 2
+  }, SLOW)
+
+  const eventsBefore = n.all('runtime.launchers').length
+  const initialLauncher = (n.last('runtime.launchers')?.launchers ?? n.hello.launchers)[0]
+  assert.equal(initialLauncher.models[0].context_window, 256_000)
+
+  // Starting an enforced read-only session spawns a fresh worker (acp.sequence > discoveredGeneration)
+  // whose session/new returns the same availableModels (without context_window) and availableModes (with auto).
+  const started = await n.peer.call('session.start', {
+    cwd: work,
+    enforce_readonly: true,
+    readonly_sandbox: effectiveSandbox,
+  })
+  assert.ok(started.session?.session_id)
+
+  // Repeated cached launchers.models and hub reconnect with unchanged catalog must also emit no duplicate event.
+  const listed = await n.peer.call('launchers.models', {})
+  assert.equal(listed.models[0].context_window, 256_000, 'ACP availableModels must not drop CLI context_window metadata')
+  n.setHub(false)
+  n.setHub(true)
+  await new Promise((r) => setTimeout(r, 80))
+  assert.equal(n.all('runtime.launchers').length, eventsBefore, 'unchanged read-only start, cached lookup, and hub reconnect must not re-emit runtime.launchers')
+
+  // A genuine catalog change on a subsequent start MUST still emit runtime.launchers once.
+  writeFileSync(acpStateFile, JSON.stringify({
+    availableModels: [
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+    ],
+    availableModes: [{ id: 'default' }],
+  }))
+  await n.peer.call('session.start', {
+    cwd: work,
+    enforce_readonly: true,
+    readonly_sandbox: effectiveSandbox,
+  })
+  await until('genuine launcher update emitted', () => n.all('runtime.launchers').length > eventsBefore, SLOW)
+  const latest = n.last('runtime.launchers').launchers[0]
+  assert.equal(latest.models.length, 3)
+  assert.equal(latest.models[0].context_window, 256_000)
+  assert.deepEqual(latest.permission_modes, ['default', 'acceptEdits', 'plan', 'bypassPermissions'])
+})

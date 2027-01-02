@@ -2,9 +2,11 @@ package runtimeowner
 
 import (
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -889,4 +891,401 @@ func TestEngineKindsAreIsolated(t *testing.T) {
 	if IsEngine("external") || !IsEngine(old) || EngineRuntime(old) != old || EngineKinds()[0] != old {
 		t.Fatal("enumeration changed engine policy")
 	}
+}
+
+func TestSetLaunchersCapGenIdempotenceAndFieldCoverage(t *testing.T) {
+	// Guard against newly added fields being forgotten in launchersEqual.
+	if got := reflect.TypeFor[runtimewire.Launcher]().NumField(); got != 9 {
+		t.Fatalf("runtimewire.Launcher field count = %d, want 9; update launchersEqual and this test", got)
+	}
+	if got := reflect.TypeFor[proto.AgentModel]().NumField(); got != 19 {
+		t.Fatalf("proto.AgentModel field count = %d, want 19; update agentModelEqual and this test", got)
+	}
+	if got := reflect.TypeFor[proto.ModelPrice]().NumField(); got != 5 {
+		t.Fatalf("proto.ModelPrice field count = %d, want 5; update modelPriceEqual and this test", got)
+	}
+	if got := reflect.TypeFor[proto.OrchestratorSpec]().NumField(); got != 2 {
+		t.Fatalf("proto.OrchestratorSpec field count = %d, want 2; update orchestratorSpecEqual and this test", got)
+	}
+	if got := reflect.TypeFor[proto.ModelEffortOption]().NumField(); got != 2 {
+		t.Fatalf("proto.ModelEffortOption field count = %d, want 2; verify equality coverage", got)
+	}
+	if got := reflect.TypeFor[proto.ServiceTier]().NumField(); got != 3 {
+		t.Fatalf("proto.ServiceTier field count = %d, want 3; verify equality coverage", got)
+	}
+
+	makeFull := func() []runtimewire.Launcher {
+		return []runtimewire.Launcher{{
+			Name:            "agy",
+			Model:           "m1",
+			Agent:           agyAgent,
+			PromptOptional:  true,
+			AutoAccept:      true,
+			DisplayName:     "Antigravity",
+			PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan),
+			AssistantFor:    "helper",
+			Models: []proto.AgentModel{{
+				OwnedBy:         "google",
+				ID:              "m1",
+				Name:            "Model One",
+				Description:     "Primary",
+				ContextWindow:   256000,
+				Resolved:        "m1-resolved",
+				ResolvedOffered: true,
+				Default:         true,
+				Efforts:         []string{"low", "high"},
+				DefaultEffort:   "high",
+				EffortOptions:   []proto.ModelEffortOption{{ID: "low", Model: "m1-low"}, {ID: "high", Model: "m1-high"}},
+				ServiceTiers:    []proto.ServiceTier{{ID: "fast", Name: "Fast", Description: "Low latency"}},
+				Custom:          true,
+				NoEffort:        true,
+				Price: &proto.ModelPrice{
+					Input:        1.5,
+					Output:       6.0,
+					CacheRead:    new(0.25),
+					CacheWrite:   new(1.75),
+					CacheWrite1h: new(2.5),
+				},
+				Aliases:      []string{"m1-alias"},
+				EffortModels: map[string]string{"high": "m1-high"},
+				Orchestrator: &proto.OrchestratorSpec{DefaultPlanner: "planner", DefaultExecutor: "executor"},
+				EdgeTier:     proto.EdgeNative,
+			}},
+		}}
+	}
+
+	// Nil receiver / nil conn / unready conn return false.
+	var nilDir *Directory
+	if nilDir.SetLaunchers(nil, nil) {
+		t.Fatal("nil Directory accepted SetLaunchers")
+	}
+	dir := New()
+	if dir.SetLaunchers(nil, nil) {
+		t.Fatal("nil Conn accepted SetLaunchers")
+	}
+	unready := dir.Open(NewOpenConn(nil))
+	if dir.SetLaunchers(unready, nil) {
+		t.Fatal("unready Conn accepted SetLaunchers")
+	}
+
+	// Nil vs empty slice/map normalization must not bump capGen.
+	hEmpty := dir.Open(NewOpenConn(nil))
+	if _, _, err := dir.RegisterHello(hEmpty, runtimewire.Hello{Runtime: "rt-empty"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	gen0 := hEmpty.CurrentCapGen()
+	if !dir.SetLaunchers(hEmpty, []runtimewire.Launcher{}) || hEmpty.CurrentCapGen() != gen0 {
+		t.Fatalf("empty slice against nil launchers bumped capGen: got %d want %d", hEmpty.CurrentCapGen(), gen0)
+	}
+	if !dir.SetLaunchers(hEmpty, nil) || hEmpty.CurrentCapGen() != gen0 {
+		t.Fatalf("nil slice against nil launchers bumped capGen: got %d want %d", hEmpty.CurrentCapGen(), gen0)
+	}
+	nilNested := []runtimewire.Launcher{{Name: "a", Models: []proto.AgentModel{{ID: "m"}}}}
+	emptyNested := []runtimewire.Launcher{{Name: "a", Models: []proto.AgentModel{{
+		ID:            "m",
+		Efforts:       []string{},
+		EffortOptions: []proto.ModelEffortOption{},
+		ServiceTiers:  []proto.ServiceTier{},
+		Aliases:       []string{},
+		EffortModels:  map[string]string{},
+	}}}}
+	if !dir.SetLaunchers(hEmpty, nilNested) || hEmpty.CurrentCapGen() != gen0+1 {
+		t.Fatalf("initial non-empty launchers did not bump capGen: got %d want %d", hEmpty.CurrentCapGen(), gen0+1)
+	}
+	if !dir.SetLaunchers(hEmpty, emptyNested) || hEmpty.CurrentCapGen() != gen0+1 {
+		t.Fatalf("empty nested slices/maps against nil bumped capGen: got %d want %d", hEmpty.CurrentCapGen(), gen0+1)
+	}
+
+	// Full launcher equality + clone isolation + every single field mutation.
+	h := dir.Open(NewOpenConn(nil))
+	if _, _, err := dir.RegisterHello(h, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Launchers: makeFull()}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	baseGen := h.CurrentCapGen()
+	if !dir.SetLaunchers(h, makeFull()) {
+		t.Fatal("SetLaunchers rejected identical active launchers")
+	}
+	if got := h.CurrentCapGen(); got != baseGen {
+		t.Fatalf("identical SetLaunchers bumped capGen from %d to %d", baseGen, got)
+	}
+
+	// NaN float prices remain reflexive and do not spuriously bump capGen.
+	nanList := makeFull()
+	nanList[0].Models[0].Price.Input = math.NaN()
+	nanList[0].Models[0].Price.CacheRead = new(math.NaN())
+	if !dir.SetLaunchers(h, nanList) || h.CurrentCapGen() != baseGen+1 {
+		t.Fatalf("NaN price update did not bump capGen: got %d want %d", h.CurrentCapGen(), baseGen+1)
+	}
+	nanRepeat := makeFull()
+	nanRepeat[0].Models[0].Price.Input = math.NaN()
+	nanRepeat[0].Models[0].Price.CacheRead = new(math.NaN())
+	if !dir.SetLaunchers(h, nanRepeat) || h.CurrentCapGen() != baseGen+1 {
+		t.Fatalf("repeated NaN price bumped capGen: got %d want %d", h.CurrentCapGen(), baseGen+1)
+	}
+
+	// Restore baseline before mutating every field individually.
+	if !dir.SetLaunchers(h, makeFull()) {
+		t.Fatal("failed restoring full launchers")
+	}
+	mutations := []struct {
+		name   string
+		mutate func([]runtimewire.Launcher) []runtimewire.Launcher
+	}{
+		{"Launcher.Name", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Name = "other"; return l }},
+		{"Launcher.Model", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Model = "m2"; return l }},
+		{"Launcher.Agent", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Agent = "claude"; return l }},
+		{"Launcher.PromptOptional", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].PromptOptional = false; return l }},
+		{"Launcher.AutoAccept", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].AutoAccept = false; return l }},
+		{"Launcher.DisplayName", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].DisplayName = "Other"; return l }},
+		{"Launcher.PermissionModes", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault)
+			return l
+		}},
+		{"Launcher.AssistantFor", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].AssistantFor = ""; return l }},
+		{"Launcher.Models.len", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models = nil; return l }},
+		{"Launcher.order", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			return append(l, runtimewire.Launcher{Name: "second", Agent: agyAgent})
+		}},
+		{"Model.OwnedBy", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].OwnedBy = "other"; return l }},
+		{"Model.ID", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].ID = "m2"; return l }},
+		{"Model.Name", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Name = "Model Two"; return l }},
+		{"Model.Description", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Description = "Other"; return l }},
+		{"Model.ContextWindow", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].ContextWindow = 128000; return l }},
+		{"Model.Resolved", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Resolved = "m2-r"; return l }},
+		{"Model.ResolvedOffered", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].ResolvedOffered = false
+			return l
+		}},
+		{"Model.Default", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Default = false; return l }},
+		{"Model.Efforts.order", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].Efforts = []string{"high", "low"}
+			return l
+		}},
+		{"Model.DefaultEffort", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].DefaultEffort = "low"; return l }},
+		{"Model.EffortOptions", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].EffortOptions[0].Model = "changed"
+			return l
+		}},
+		{"Model.ServiceTiers", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].ServiceTiers[0].Description = "Other"
+			return l
+		}},
+		{"Model.Custom", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Custom = false; return l }},
+		{"Model.NoEffort", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].NoEffort = false; return l }},
+		{"Model.Price.nil", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Price = nil; return l }},
+		{"Model.Price.Input", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Price.Input = 2.0; return l }},
+		{"Model.Price.Output", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Price.Output = 7.0; return l }},
+		{"Model.Price.CacheRead.nil", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Price.CacheRead = nil; return l }},
+		{"Model.Price.CacheRead.val", func(l []runtimewire.Launcher) []runtimewire.Launcher { *l[0].Models[0].Price.CacheRead = 0.5; return l }},
+		{"Model.Price.CacheWrite.val", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			*l[0].Models[0].Price.CacheWrite = 2.0
+			return l
+		}},
+		{"Model.Price.CacheWrite1h.nil", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].Price.CacheWrite1h = nil
+			return l
+		}},
+		{"Model.Aliases", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].Aliases = []string{"other"}
+			return l
+		}},
+		{"Model.EffortModels", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].EffortModels["high"] = "other"
+			return l
+		}},
+		{"Model.Orchestrator.nil", func(l []runtimewire.Launcher) []runtimewire.Launcher { l[0].Models[0].Orchestrator = nil; return l }},
+		{"Model.Orchestrator.Executor", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].Orchestrator.DefaultExecutor = "other"
+			return l
+		}},
+		{"Model.EdgeTier", func(l []runtimewire.Launcher) []runtimewire.Launcher {
+			l[0].Models[0].EdgeTier = proto.EdgeBridgedStable
+			return l
+		}},
+	}
+
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			// Reset to canonical baseline first.
+			if !dir.SetLaunchers(h, makeFull()) {
+				t.Fatal("reset SetLaunchers returned false")
+			}
+			before := h.CurrentCapGen()
+			changed := tc.mutate(makeFull())
+			if !dir.SetLaunchers(h, changed) {
+				t.Fatal("mutated SetLaunchers returned false")
+			}
+			after := h.CurrentCapGen()
+			if after != before+1 {
+				t.Fatalf("mutation %s: capGen=%d, want %d", tc.name, after, before+1)
+			}
+			// Mutating the caller's slice after SetLaunchers must not alias Conn state.
+			if len(changed) > 0 {
+				changed[0].Name = "caller-mutated"
+			}
+			if !dir.SetLaunchers(h, tc.mutate(makeFull())) || h.CurrentCapGen() != after {
+				t.Fatalf("repeated identical mutated launchers bumped capGen or caller mutation leaked: got %d want %d", h.CurrentCapGen(), after)
+			}
+		})
+	}
+}
+
+func TestSetLaunchersReadonlyAcceptStartAndForkWithCapGen(t *testing.T) {
+	openRO := func() (*Directory, *Conn, []runtimewire.Launcher) {
+		dir := New()
+		h := dir.Open(NewOpenConn(nil))
+		initial := []runtimewire.Launcher{{
+			Name:  opencodeRuntimeID,
+			Agent: opencodeAgent,
+			Model: "m1",
+			Models: []proto.AgentModel{{
+				ID:      "m1",
+				Name:    "Model 1",
+				Default: true,
+				Efforts: []string{"low", "high"},
+			}},
+		}}
+		hello := runtimewire.Hello{
+			Runtime:   opencodeRuntimeID,
+			Agent:     opencodeAgent,
+			Launchers: initial,
+		}
+		hello.Caps.Start = true
+		hello.Caps.Assistant = true
+		hello.Caps.EnforceReadonly = true
+		if _, _, err := dir.RegisterHello(h, hello, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		h.Offered(true, false)
+		return dir, h, initial
+	}
+
+	t.Run("unchanged SetLaunchers during AcceptStart succeeds", func(t *testing.T) {
+		dir, h, initial := openRO()
+		records := new(record.Store)
+		pg, cg := h.CurrentProfileGen(), h.CurrentCapGen()
+		start, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, cg).WithIDs([]string{"ro-1"}).WithPredicted([]string{"ro-1"}), records)
+		if !ok {
+			t.Fatal("BeginReadonlyStart failed")
+		}
+		// Identical launchers advertisement arrives while start is in flight.
+		if !dir.SetLaunchers(h, initial) {
+			t.Fatal("SetLaunchers rejected identical launchers")
+		}
+		if h.CurrentCapGen() != cg {
+			t.Fatalf("capGen changed on identical launchers: got %d want %d", h.CurrentCapGen(), cg)
+		}
+		row, _, accepted := dir.AcceptStart(h, NewStartReply(start, proto.Session{SessionID: "ro-1", Status: proto.StatusWorking}).
+			WithGens(pg, cg).WithCheckIDs([]string{"ro-1"}), records, nil, nil)
+		dir.FinishReadonlyStart(start, accepted, "ro-1")
+		if !accepted || row.SessionID != "ro-1" {
+			t.Fatalf("AcceptStart failed after unchanged SetLaunchers: accepted=%v row=%+v", accepted, row)
+		}
+	})
+
+	t.Run("changed SetLaunchers during AcceptStart fails closed", func(t *testing.T) {
+		dir, h, initial := openRO()
+		records := new(record.Store)
+		pg, cg := h.CurrentProfileGen(), h.CurrentCapGen()
+		start, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, cg).WithIDs([]string{"ro-2"}).WithPredicted([]string{"ro-2"}), records)
+		if !ok {
+			t.Fatal("BeginReadonlyStart failed")
+		}
+		changed := []runtimewire.Launcher{initial[0].Clone()}
+		changed[0].PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
+		if !dir.SetLaunchers(h, changed) {
+			t.Fatal("SetLaunchers rejected changed launchers")
+		}
+		if h.CurrentCapGen() != cg+1 {
+			t.Fatalf("capGen did not increment on changed launchers: got %d want %d", h.CurrentCapGen(), cg+1)
+		}
+		_, _, accepted := dir.AcceptStart(h, NewStartReply(start, proto.Session{SessionID: "ro-2", Status: proto.StatusWorking}).
+			WithGens(pg, cg).WithCheckIDs([]string{"ro-2"}), records, nil, nil)
+		dir.FinishReadonlyStart(start, accepted, "ro-2")
+		if accepted {
+			t.Fatal("AcceptStart unexpectedly succeeded after changed SetLaunchers bumped capGen")
+		}
+	})
+
+	t.Run("AcceptForkID succeeds on unchanged SetLaunchers and fails closed on changed", func(t *testing.T) {
+		dir, h, initial := openRO()
+		records := new(record.Store)
+		pg, cg := h.CurrentProfileGen(), h.CurrentCapGen()
+		start, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, cg).WithIDs([]string{"ro-fork-ok"}).WithPredicted([]string{"ro-fork-ok"}), records)
+		if !ok {
+			t.Fatal("BeginReadonlyStart failed")
+		}
+		if !dir.SetLaunchers(h, initial) {
+			t.Fatal("SetLaunchers failed")
+		}
+		err := dir.AcceptForkID(h, "ro-fork-ok", false, pg, cg, start, nil, nil, nil)
+		dir.FinishReadonlyStart(start, err == nil, "ro-fork-ok")
+		if err != nil {
+			t.Fatalf("AcceptForkID failed after unchanged SetLaunchers: %v", err)
+		}
+
+		cg2 := h.CurrentCapGen()
+		start2, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, cg2).WithIDs([]string{"ro-fork-fail"}).WithPredicted([]string{"ro-fork-fail"}), records)
+		if !ok {
+			t.Fatal("second BeginReadonlyStart failed")
+		}
+		changed := []runtimewire.Launcher{initial[0].Clone()}
+		changed[0].Model = "m2"
+		if !dir.SetLaunchers(h, changed) {
+			t.Fatal("SetLaunchers failed")
+		}
+		err = dir.AcceptForkID(h, "ro-fork-fail", false, pg, cg2, start2, nil, nil, nil)
+		dir.FinishReadonlyStart(start2, err == nil, "ro-fork-fail")
+		if err == nil {
+			t.Fatal("AcceptForkID unexpectedly succeeded after changed SetLaunchers bumped capGen")
+		}
+	})
+}
+
+func TestSetLaunchersConcurrentRace(t *testing.T) {
+	dir := New()
+	h := dir.Open(NewOpenConn(nil))
+	base := []runtimewire.Launcher{{
+		Name:   opencodeRuntimeID,
+		Agent:  opencodeAgent,
+		Model:  "m1",
+		Models: []proto.AgentModel{{ID: "m1", Name: "M1", Efforts: []string{"low"}}},
+	}}
+	alt := []runtimewire.Launcher{{
+		Name:   opencodeRuntimeID,
+		Agent:  opencodeAgent,
+		Model:  "m2",
+		Models: []proto.AgentModel{{ID: "m2", Name: "M2", Efforts: []string{"high"}}},
+	}}
+	hello := runtimewire.Hello{Runtime: opencodeRuntimeID, Agent: opencodeAgent, Launchers: base}
+	hello.Caps.Start = true
+	hello.Caps.Assistant = true
+	hello.Caps.EnforceReadonly = true
+	if _, _, err := dir.RegisterHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.Offered(true, false)
+	records := new(record.Store)
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Go(func() {
+			for i := range 100 {
+				if g%2 == 0 {
+					dir.SetLaunchers(h, base)
+				} else if i%2 == 0 {
+					dir.SetLaunchers(h, alt)
+				} else {
+					dir.SetLaunchers(h, base)
+				}
+				_ = h.Facts()
+				_ = h.LauncherList()
+				pg, cg := h.CurrentProfileGen(), h.CurrentCapGen()
+				if start, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, cg), records); ok {
+					dir.FinishReadonlyStart(start, false, "")
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

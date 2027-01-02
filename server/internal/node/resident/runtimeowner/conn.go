@@ -3,6 +3,8 @@ package runtimeowner
 import (
 	"cmp"
 	"context"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -285,7 +287,12 @@ func (h *Conn) LauncherNamed(name string) (runtimewire.Launcher, bool) {
 }
 
 // SetLaunchers replaces h's launchers and reports whether the update was accepted.
+// Unchanged launcher lists are accepted without incrementing capGen so in-flight
+// read-only starts and forks are not invalidated by duplicate advertisements.
 func (b *Directory) SetLaunchers(h *Conn, list []runtimewire.Launcher) bool {
+	if b == nil || h == nil {
+		return false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.memberLocked(h) {
@@ -296,6 +303,10 @@ func (b *Directory) SetLaunchers(h *Conn, list []runtimewire.Launcher) bool {
 		h.mu.Unlock()
 		return false
 	}
+	if launchersEqual(h.hello.Launchers, list) {
+		h.mu.Unlock()
+		return true
+	}
 	cloned := make([]runtimewire.Launcher, len(list))
 	for i, l := range list {
 		cloned[i] = l.Clone()
@@ -304,6 +315,73 @@ func (b *Directory) SetLaunchers(h *Conn, list []runtimewire.Launcher) bool {
 	h.capGen++
 	h.mu.Unlock()
 	return true
+}
+
+func launchersEqual(a, b []runtimewire.Launcher) bool {
+	return slices.EqualFunc(a, b, launcherEqual)
+}
+
+func launcherEqual(a, b runtimewire.Launcher) bool {
+	return a.Name == b.Name &&
+		a.Model == b.Model &&
+		a.Agent == b.Agent &&
+		a.PromptOptional == b.PromptOptional &&
+		a.AutoAccept == b.AutoAccept &&
+		a.DisplayName == b.DisplayName &&
+		a.PermissionModes == b.PermissionModes &&
+		a.AssistantFor == b.AssistantFor &&
+		slices.EqualFunc(a.Models, b.Models, agentModelEqual)
+}
+
+func agentModelEqual(a, b proto.AgentModel) bool {
+	return a.OwnedBy == b.OwnedBy &&
+		a.ID == b.ID &&
+		a.Name == b.Name &&
+		a.Description == b.Description &&
+		a.ContextWindow == b.ContextWindow &&
+		a.Resolved == b.Resolved &&
+		a.ResolvedOffered == b.ResolvedOffered &&
+		a.Default == b.Default &&
+		a.DefaultEffort == b.DefaultEffort &&
+		a.Custom == b.Custom &&
+		a.NoEffort == b.NoEffort &&
+		a.EdgeTier == b.EdgeTier &&
+		slices.Equal(a.Efforts, b.Efforts) &&
+		slices.Equal(a.EffortOptions, b.EffortOptions) &&
+		slices.Equal(a.ServiceTiers, b.ServiceTiers) &&
+		slices.Equal(a.Aliases, b.Aliases) &&
+		maps.Equal(a.EffortModels, b.EffortModels) &&
+		modelPriceEqual(a.Price, b.Price) &&
+		orchestratorSpecEqual(a.Orchestrator, b.Orchestrator)
+}
+
+func float64Equal(a, b float64) bool {
+	return a == b || (math.IsNaN(a) && math.IsNaN(b))
+}
+
+func float64PtrEqual(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return float64Equal(*a, *b)
+}
+
+func modelPriceEqual(a, b *proto.ModelPrice) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return float64Equal(a.Input, b.Input) &&
+		float64Equal(a.Output, b.Output) &&
+		float64PtrEqual(a.CacheRead, b.CacheRead) &&
+		float64PtrEqual(a.CacheWrite, b.CacheWrite) &&
+		float64PtrEqual(a.CacheWrite1h, b.CacheWrite1h)
+}
+
+func orchestratorSpecEqual(a, b *proto.OrchestratorSpec) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // EngineRuntime returns the runtime behind an engine, or an empty ID for terminal hosts.

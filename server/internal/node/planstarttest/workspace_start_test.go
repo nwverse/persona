@@ -41,11 +41,12 @@ type acme struct {
 	sock string
 	caps map[string]bool
 
-	mu     sync.Mutex
-	log    []string // "pull <launcher>", "start <session>", "close <session>" and "typed" (terminal), in the order they came
-	answer func(c net.Conn, p map[string]any) (any, error)
-	stays  bool // it refuses to close a session
-	peer   *rpc.Peer
+	mu        sync.Mutex
+	log       []string // "pull <launcher>", "start <session>", "close <session>" and "typed" (terminal), in the order they came
+	answer    func(c net.Conn, p map[string]any) (any, error)
+	stays     bool // it refuses to close a session
+	relistGen int
+	peer      *rpc.Peer
 }
 
 func (a *acme) note(line string) {
@@ -295,9 +296,15 @@ func writable(_ net.Conn, p map[string]any) (any, error) {
 		"permission_mode": proto.ModeBypass}}, nil
 }
 
-// relisting answers a start after the runtime said its launchers again, as Antigravity does once it knows its modes.
+// relisting answers a start after the runtime changed its launchers, as a runtime does when its catalog updates.
 func (a *acme) relisting(_ net.Conn, p map[string]any) (any, error) {
-	return a.after("runtime.launchers", map[string]any{"launchers": []map[string]any{{"name": "acme", "agent": "acme"}}}, p["cwd"])
+	a.mu.Lock()
+	a.relistGen++
+	gen := a.relistGen
+	a.mu.Unlock()
+	return a.after("runtime.launchers", map[string]any{"launchers": []map[string]any{
+		{"name": "acme", "agent": "acme", "model": fmt.Sprintf("m%d", gen)},
+	}}, p["cwd"])
 }
 
 // after answers a start in cwd once the node has taken in what the runtime tells it.
@@ -688,6 +695,19 @@ func TestWorkspaceStartRefusedAfterAnswer(t *testing.T) {
 			w.dispatched(2, true)
 		})
 	}
+	t.Run("unchanged launchers keep read-only start alive", func(t *testing.T) {
+		w := newCheckout(t, "enforce_readonly", "close")
+		w.acme.set(func() {
+			w.acme.answer = func(_ net.Conn, p map[string]any) (any, error) {
+				return w.acme.after("runtime.launchers", map[string]any{"launchers": []map[string]any{{"name": "acme", "agent": "acme"}}}, p["cwd"])
+			}
+		})
+		is(t, "start", w.start(readonly), "session "+acmeOther)
+		if got := w.acme.noted(); !slices.Equal(got, []string{"start "}) {
+			t.Errorf("unchanged launchers should not close the read-only session; got %v", got)
+		}
+		w.dispatched(1, true)
+	})
 	for name, caps := range map[string][]string{
 		"a runtime that closes none": {"enforce_readonly"}, "a runtime that refuses to close it": {"enforce_readonly", "close"},
 	} {

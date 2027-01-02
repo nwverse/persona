@@ -597,7 +597,7 @@ func TestRuntimeAssistantPlainStartRechecksTarget(t *testing.T) {
 			case "profile":
 				n.runtimes.InvalidateDataDir(h, t.TempDir())
 			case "capabilities":
-				n.runtimes.SetLaunchers(h, nil)
+				n.runtimes.SetLaunchers(h, []runtimewire.Launcher{{Name: "external", Agent: "external"}})
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()

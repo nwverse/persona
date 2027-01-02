@@ -1,6 +1,7 @@
 package runtimeowner
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -436,4 +437,176 @@ func TestDirectoryLifecycleProperties(t *testing.T) {
 			checkInvariants()
 		}
 	})
+}
+
+// TestSetLaunchersCapGenProperty verifies that Directory.SetLaunchers increments
+// capGen if and only if the normalized launcher list changes, and that in-flight
+// read-only starts succeed across unchanged advertisements and fail closed on
+// any actual change.
+func TestSetLaunchersCapGenProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := New()
+		h := dir.Open(NewOpenConn(nil))
+		hello := runtimewire.Hello{Runtime: opencodeRuntimeID, Agent: opencodeAgent}
+		hello.Caps.Start = true
+		hello.Caps.Assistant = true
+		hello.Caps.EnforceReadonly = true
+		if _, _, err := dir.RegisterHello(h, hello, nil, nil); err != nil {
+			rt.Fatal(err)
+		}
+		h.Offered(true, false)
+		records := new(record.Store)
+
+		canonicalJSON := func(list []runtimewire.Launcher) string {
+			// Normalize nil vs empty slices/maps into canonical JSON for the reference oracle.
+			norm := make([]runtimewire.Launcher, len(list))
+			for i, l := range list {
+				cp := l.Clone()
+				if len(cp.Models) == 0 {
+					cp.Models = nil
+				} else {
+					for j := range cp.Models {
+						m := &cp.Models[j]
+						if len(m.Efforts) == 0 {
+							m.Efforts = nil
+						}
+						if len(m.EffortOptions) == 0 {
+							m.EffortOptions = nil
+						}
+						if len(m.ServiceTiers) == 0 {
+							m.ServiceTiers = nil
+						}
+						if len(m.Aliases) == 0 {
+							m.Aliases = nil
+						}
+						if len(m.EffortModels) == 0 {
+							m.EffortModels = nil
+						}
+					}
+				}
+				norm[i] = cp
+			}
+			if len(norm) == 0 {
+				norm = nil
+			}
+			raw, err := json.Marshal(norm)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			return string(raw)
+		}
+
+		drawLaunchers := func(label string) []runtimewire.Launcher {
+			count := rapid.IntRange(0, 2).Draw(rt, label+"_n")
+			if count == 0 {
+				if rapid.Bool().Draw(rt, label+"_nil") {
+					return nil
+				}
+				return []runtimewire.Launcher{}
+			}
+			out := make([]runtimewire.Launcher, count)
+			for i := range count {
+				modelCount := rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("%s_%d_mn", label, i))
+				var models []proto.AgentModel
+				if modelCount == 0 {
+					if !rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_mnil", label, i)) {
+						models = []proto.AgentModel{}
+					}
+				} else {
+					models = make([]proto.AgentModel, modelCount)
+					for j := range modelCount {
+						var efforts []string
+						switch rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("%s_%d_%d_ef", label, i, j)) {
+						case 0:
+							efforts = nil
+						case 1:
+							efforts = []string{}
+						case 2:
+							efforts = []string{rapid.SampledFrom([]string{"low", "high"}).Draw(rt, fmt.Sprintf("%s_%d_%d_efv", label, i, j))}
+						}
+						var effortModels map[string]string
+						switch rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("%s_%d_%d_em", label, i, j)) {
+						case 0:
+							effortModels = nil
+						case 1:
+							effortModels = map[string]string{}
+						case 2:
+							effortModels = map[string]string{"high": rapid.SampledFrom([]string{"m-a", "m-b"}).Draw(rt, fmt.Sprintf("%s_%d_%d_emv", label, i, j))}
+						}
+						var price *proto.ModelPrice
+						if rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_%d_pr", label, i, j)) {
+							p := &proto.ModelPrice{Input: rapid.SampledFrom([]float64{1.0, 2.0}).Draw(rt, fmt.Sprintf("%s_%d_%d_pi", label, i, j))}
+							if rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_%d_cr", label, i, j)) {
+								p.CacheRead = new(rapid.SampledFrom([]float64{0.1, 0.5}).Draw(rt, fmt.Sprintf("%s_%d_%d_crv", label, i, j)))
+							}
+							price = p
+						}
+						models[j] = proto.AgentModel{
+							ID:           rapid.SampledFrom([]string{"m1", "m2"}).Draw(rt, fmt.Sprintf("%s_%d_%d_id", label, i, j)),
+							Name:         rapid.SampledFrom([]string{"M1", "M2"}).Draw(rt, fmt.Sprintf("%s_%d_%d_nm", label, i, j)),
+							Default:      rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_%d_df", label, i, j)),
+							Efforts:      efforts,
+							EffortModels: effortModels,
+							Price:        price,
+						}
+					}
+				}
+				var modes proto.PermissionModeSet
+				if rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_pm", label, i)) {
+					modes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)
+				}
+				out[i] = runtimewire.Launcher{
+					Name:            rapid.SampledFrom([]string{opencodeRuntimeID, "other"}).Draw(rt, fmt.Sprintf("%s_%d_name", label, i)),
+					Agent:           opencodeAgent,
+					Model:           rapid.SampledFrom([]string{"", "m1", "m2"}).Draw(rt, fmt.Sprintf("%s_%d_model", label, i)),
+					PermissionModes: modes,
+					Models:          models,
+				}
+			}
+			return out
+		}
+
+		wantJSON := canonicalJSON(nil)
+		wantCapGen := h.CurrentCapGen()
+		steps := rapid.IntRange(10, 35).Draw(rt, "steps")
+		for step := range steps {
+			pg := h.CurrentProfileGen()
+			sid := fmt.Sprintf("ro-prop-%d", step)
+			start, ok := dir.BeginReadonlyStart(h, NewReadonlyAsk(pg, wantCapGen).WithIDs([]string{sid}).WithPredicted([]string{sid}), records)
+			if !ok {
+				rt.Fatalf("step %d: BeginReadonlyStart failed at expected capGen %d", step, wantCapGen)
+			}
+			var next []runtimewire.Launcher
+			if rapid.Bool().Draw(rt, fmt.Sprintf("repeat_%d", step)) {
+				next = h.Facts().Hello().Launchers
+			} else {
+				next = drawLaunchers(fmt.Sprintf("l_%d", step))
+			}
+			nextJSON := canonicalJSON(next)
+			changed := nextJSON != wantJSON
+			if !dir.SetLaunchers(h, next) {
+				rt.Fatalf("step %d: SetLaunchers returned false on active conn", step)
+			}
+			if changed {
+				wantCapGen++
+				wantJSON = nextJSON
+			}
+			if got := h.CurrentCapGen(); got != wantCapGen {
+				rt.Fatalf("step %d: capGen=%d, want %d (changed=%v)", step, got, wantCapGen, changed)
+			}
+			_, _, accepted := dir.AcceptStart(h, NewStartReply(start, proto.Session{SessionID: sid, Status: proto.StatusWorking}).
+				WithGens(pg, wantCapGen-btoi(changed)).WithCheckIDs([]string{sid}), records, nil, nil)
+			dir.FinishReadonlyStart(start, accepted, sid)
+			if accepted == changed {
+				rt.Fatalf("step %d: AcceptStart accepted=%v, want %v (changed=%v)", step, accepted, !changed, changed)
+			}
+		}
+	})
+}
+
+func btoi(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
 }
