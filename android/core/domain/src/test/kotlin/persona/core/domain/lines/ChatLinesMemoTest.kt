@@ -40,6 +40,64 @@ class ChatLinesMemoTest {
         assertEquals(late.size, memo.reused)
     }
 
+    @Test fun serverBackgroundFoldsStayStandaloneInMemoAndNeverBecomeLiveTurn() {
+        val memo = ChatLinesMemo()
+        val bgFold = LineItem(
+            Item(
+                "fold:sched1", 5, role = "assistant", kind = "fold",
+                fold = persona.core.contracts.Fold(
+                    items = 3, throughSeq = 7, throughId = "s7", scope = "background", rounds = 1,
+                    categories = listOf(persona.core.contracts.FoldCategoryCount("scheduled_task", 1)),
+                ),
+            ),
+            fold = Fold(3, 0, 0, 7, "s7", scope = "background", rounds = 1, categories = listOf(FoldCategory("scheduled_task", 1))),
+        )
+        val first = turn(0) + bgFold
+        val liveOpts = LineOptions(live = true)
+        val snap1 = memo.lines(first, liveOpts)
+        assertEquals(chatLines(first, liveOpts), snap1)
+        assertEquals(null, snap1.liveTurnId)
+        val bgWork = snap1.lines.filterIsInstance<ChatLine.Work>().first { it.id == "w-fold:sched1" }
+        assertEquals(listOf("fold:sched1"), bgWork.steps.map { it.id })
+        assertTrue(!bgWork.live)
+
+        val second = first + turn(10)
+        assertEquals(chatLines(second, liveOpts), memo.lines(second, liveOpts))
+    }
+
+    @Test fun serverBackgroundFoldWorkLineRespectsOpenWorkWhenNotUnified() {
+        val memo = ChatLinesMemo()
+        val bgFold = LineItem(
+            Item(
+                "fold:sched1", 5, role = "assistant", kind = "fold",
+                fold = persona.core.contracts.Fold(
+                    items = 3, tools = 2, thoughts = 1, throughSeq = 7, throughId = "s7",
+                    scope = "background", rounds = 1,
+                    categories = listOf(persona.core.contracts.FoldCategoryCount("scheduled_task", 1)),
+                ),
+            ),
+            fold = Fold(3, 2, 1, 7, "s7", scope = "background", rounds = 1, categories = listOf(FoldCategory("scheduled_task", 1))),
+        )
+        val items = turn(0) + bgFold
+        val closedOpts = LineOptions(openWork = emptySet())
+        val closed = memo.lines(items, closedOpts)
+        assertEquals(chatLines(items, closedOpts), closed)
+        val closedWork = closed.lines.filterIsInstance<ChatLine.Work>().first { it.id == "w-fold:sched1" }
+        assertTrue(!closedWork.open)
+        assertTrue(closed.lines.filterIsInstance<ChatLine.Step>().none { it.groupId == "w-fold:sched1" })
+
+        val openOpts = LineOptions(openWork = setOf("w-fold:sched1"))
+        val opened = memo.lines(items, openOpts)
+        assertEquals(chatLines(items, openOpts), opened)
+        val openedWork = opened.lines.filterIsInstance<ChatLine.Work>().first { it.id == "w-fold:sched1" }
+        assertTrue("Background fold work line must open when toggled in options.openWork", openedWork.open)
+        val steps = opened.lines.filterIsInstance<ChatLine.Step>().filter { it.groupId == "w-fold:sched1" }
+        assertEquals(1, steps.size)
+        assertEquals("fold:sched1", (steps.single().step as WorkItem.Folded).id)
+        val end = opened.lines.filterIsInstance<ChatLine.End>().single { it.groupId == "w-fold:sched1" }
+        assertEquals(3, end.count)
+    }
+
     @Test fun randomStreamsDrawWhatChatLinesDraws() {
         var reused = 0L
         for (seed in 1..40) reused += Stream(Random(seed)).run(seed, steps = 250)
@@ -153,6 +211,13 @@ class ChatLinesMemoTest {
                 }
                 in 34..35 -> of(base.copy(role = "assistant", kind = "recap", text = "recap"))
                 36 -> LineItem(base.copy(role = "assistant", kind = "fold"), fold = Fold(3, 2, 1, seq, id))
+                37 -> LineItem(
+                    base.copy(
+                        role = "assistant", kind = "fold",
+                        fold = persona.core.contracts.Fold(items = 2, throughSeq = seq, throughId = id, scope = "background", rounds = 1),
+                    ),
+                    fold = Fold(2, 0, 0, seq, id, scope = "background", rounds = 1),
+                )
                 else -> of(base.copy(role = "system", kind = pick("unknown", "turn_duration")))
             }
         }

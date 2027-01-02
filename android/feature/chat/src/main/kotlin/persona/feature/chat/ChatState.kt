@@ -15,7 +15,19 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 internal fun Item.asLineItem() = LineItem(this,
-    fold?.let { LineFold(it.items, it.tools, it.thoughts, it.throughSeq, it.throughId, parseTime(it.until)) },
+    fold?.let {
+        LineFold(
+            items = it.items,
+            tools = it.tools,
+            thoughts = it.thoughts,
+            throughSeq = it.throughSeq,
+            throughId = it.throughId,
+            until = parseTime(it.until),
+            scope = it.scope,
+            rounds = it.rounds,
+            categories = it.categories.map { c -> FoldCategory(c.kind, c.count) },
+        )
+    },
     task?.let { LineTask(it.kind, it.title, it.status, it.toolUseId, it.taskId, it.detail, it.exitCode, it.outputFile) })
 
 internal fun itemBlockPart(id: String): Int {

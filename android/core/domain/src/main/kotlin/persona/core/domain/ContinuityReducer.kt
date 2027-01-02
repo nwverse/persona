@@ -1,6 +1,8 @@
 package persona.core.domain
 
 import persona.core.contracts.Item
+import persona.core.domain.tasks.canHideBackgroundReplay
+import persona.core.domain.tasks.realOwnerBoundaries
 
 /**
  * iOS continuity rules from spec/fixtures/continuity and ChatStore.apply/merge/replace.
@@ -25,6 +27,7 @@ class ContinuityReducer {
     )
 
     private val byId = LinkedHashMap<String, Item>()
+    private val backgroundFoldIds = HashSet<String>()
     private val cachedPromotionIds = mutableSetOf<String>()
     private val opened = mutableMapOf<String, Item>()
     private var ordered: List<Item>? = null
@@ -57,12 +60,14 @@ class ContinuityReducer {
     /** Restores cached state without treating the cache as a received backlog. */
     fun restore(items: List<Item>, history: String?, covered: Int, hasMore: Boolean? = null, loadedOnce: Boolean = false) {
         byId.clear()
+        backgroundFoldIds.clear()
         opened.clear()
         ordered = null
         cachedPromotionIds.clear()
         for (item in items) {
             if (item.supervisionUser == true) cachedPromotionIds += item.id
             byId[item.id] = item
+            if (item.isBackgroundFold()) backgroundFoldIds += item.id else backgroundFoldIds -= item.id
         }
         this.history = history
         this.covered = covered.coerceAtLeast(0)
@@ -88,6 +93,7 @@ class ContinuityReducer {
             val item = it.next().value
             if (item.seq > committedFloor && (upperInclusive == null || item.seq <= upperInclusive)) {
                 it.remove()
+                backgroundFoldIds.remove(item.id)
                 ordered = null
             }
         }
@@ -219,6 +225,7 @@ class ContinuityReducer {
         val keep = if (sameHistory && !syntheticShrank)
             byId.values.filter { toSeq != null && it.seq > toSeq } else emptyList()
         byId.clear()
+        backgroundFoldIds.clear()
         opened.clear()
         ordered = null
         rereadThrough = null
@@ -239,6 +246,7 @@ class ContinuityReducer {
     /** Publish accumulated range pages together, discarding fold placeholders in the response. */
     fun unfold(fold: Item, work: List<Item>) {
         val retained = byId.remove(fold.id) ?: return
+        backgroundFoldIds.remove(fold.id)
         opened[fold.id] = retained
         ordered = null
         merge(work.filter { it.kind != "fold" })
@@ -275,7 +283,11 @@ class ContinuityReducer {
             start = spanning
         }
         val first = sorted[start]
-        for (index in 0 until start) byId.remove(sorted[index].id)
+        for (index in 0 until start) {
+            val droppedId = sorted[index].id
+            byId.remove(droppedId)
+            backgroundFoldIds.remove(droppedId)
+        }
         // An opened fold wholly before the cut lost its work: a page that brings it back shows it folded again.
         opened.values.removeAll { it.before(first) && !it.folds(first) }
         ordered = null
@@ -302,7 +314,7 @@ class ContinuityReducer {
             if (item.supervisionUser != true && item.fold?.supervisionUser != true) return
             if (item.supervisionUser == true) promotedIDs += item.id
             if (item.fold != null) promotedFolds += item
-            if (item.isWork()) promotedWork += item
+            if (item.isWork() && !item.isBackgroundFold()) promotedWork += item
         }
         byId.values.forEach(::note)
         opened.values.forEach(::note)
@@ -311,7 +323,7 @@ class ContinuityReducer {
         fun retain(item: Item): Item {
             if (!promoting) return item
             val keep = promotedIDs.contains(item.id) ||
-                item.isWork() && promotedFolds.any { it.folds(item) } ||
+                item.isWork() && !item.isBackgroundFold() && promotedFolds.any { it.folds(item) } ||
                 item.kind == "fold" && promotedWork.any { item.folds(it) }
             return if (keep) item.promoted() else item
         }
@@ -319,25 +331,82 @@ class ContinuityReducer {
         val promoted = LinkedHashMap<String, Item>()
         new.forEach { promoted[it.id] = retain(it) }
         val fresh = promoted.values
-        val batchWork = fresh.filter { it.isWork() && it.kind != "fold" }
-        val incoming = fresh.filter { item ->
-            val previous = opened[item.id]?.fold
-            val current = item.fold
-            val stillOpen = item.kind == "fold" && previous != null && current != null &&
-                (current.throughSeq < previous.throughSeq ||
-                    current.throughSeq == previous.throughSeq && part(current.throughId) <= part(previous.throughId))
-            !stillOpen && !(item.kind == "fold" && batchWork.any { item.folds(it) })
+        fun isStillOpen(item: Item): Boolean {
+            if (item.kind != "fold") return false
+            val previous = opened[item.id]?.fold ?: return false
+            val current = item.fold ?: return false
+            return current.throughSeq < previous.throughSeq ||
+                current.throughSeq == previous.throughSeq && part(current.throughId) <= part(previous.throughId)
         }
+        val batchWork = fresh.filter { it.isWork() && it.kind != "fold" }
+        val hasBgFolds = backgroundFoldIds.isNotEmpty() || fresh.any { it.isBackgroundFold() }
+        val ownerBoundaries = if (hasBgFolds) realOwnerBoundaries(byId.values + fresh) else emptyList()
+        fun Item.isSafeBgFold(): Boolean = isBackgroundFold() && ownerBoundaries.none { folds(it) }
+        val safeIncomingBg = if (hasBgFolds) {
+            fresh.filter { item ->
+                item.isSafeBgFold() && !isStillOpen(item) && !item.hasOpeningIn(promoted::get) &&
+                    byId[item.id]?.fold != item.fold
+            }
+        } else emptyList()
+        fun Item.hasSurvivingOldOpening(): Boolean {
+            if (!id.startsWith("fold:")) return false
+            val opening = byId[id.removePrefix("fold:")] ?: return false
+            return opening.seq == seq && safeIncomingBg.none { it.folds(opening) }
+        }
+        fun Item.canKeepIncomingBgFold(): Boolean =
+            !hasOpeningIn(promoted::get) && (isSafeBgFold() || !hasSurvivingOldOpening())
+        // The server names a background fold after its opening input (web turns.ts mergeBatch). A bare tail replay
+        // without that opening input is not an expansion: keep the background fold closed and drop the covered tail so
+        // it never becomes an orphan reply to the preceding turn.
+        val closedIncomingBg = fresh.filter { item ->
+            item.isBackgroundFold() && !isStillOpen(item) && item.canKeepIncomingBgFold()
+        }
+        val closedExistingBg = if (backgroundFoldIds.isEmpty()) emptyList() else backgroundFoldIds.mapNotNull { id ->
+            val old = byId[id] ?: return@mapNotNull null
+            if (!old.hasOpeningIn(promoted::get) && closedIncomingBg.none { it.id == old.id }) old else null
+        }
+        val closedBg = if (closedIncomingBg.isEmpty()) closedExistingBg
+        else if (closedExistingBg.isEmpty()) closedIncomingBg
+        else closedIncomingBg + closedExistingBg
+        fun Item.clipsBeforeOwner(target: Item): Boolean =
+            folds(target) && ownerBoundaries.none { u -> folds(u) && comparePos(u, target) <= 0 }
+        val incoming = fresh.filter { item ->
+            if (isStillOpen(item)) return@filter false
+            if (item.kind == "fold") {
+                if (item.isBackgroundFold()) item.canKeepIncomingBgFold()
+                else batchWork.none { item.folds(it) } &&
+                    closedBg.none { it.id != item.id && it.coversFold(item) && it.clipsBeforeOwner(item) }
+            } else {
+                !(closedBg.isNotEmpty() && closedBg.any { it.clipsBeforeOwner(item) } && canHideBackgroundReplay(item))
+            }
+        }
+        val incomingWork = incoming.filter { it.isWork() && it.kind != "fold" }
         val folds = incoming.filter { it.kind == "fold" && byId[it.id]?.fold != it.fold }
+        // Mirror Web withoutFolded: a background fold spanning a real owner user boundary never discards kept items.
+        val safeBgFolds = if (hasBgFolds) folds.filter { it.isSafeBgFold() } else emptyList()
+        val hasOpeningExpansion = backgroundFoldIds.isNotEmpty() && backgroundFoldIds.any { id ->
+            byId[id]?.hasOpeningIn(promoted::get) == true
+        }
         // Changed folds replace the work they cover, and new work replaces the folds covering it: one pass, no copy.
-        if (folds.isNotEmpty() || batchWork.isNotEmpty()) {
+        if (folds.isNotEmpty() || incomingWork.isNotEmpty() || hasOpeningExpansion) {
             val olds = byId.values.iterator()
             while (olds.hasNext()) {
                 val old = olds.next()
-                val covered = if (old.kind == "fold") batchWork.any { old.folds(it) }
-                    else old.isWork() && folds.any { it.folds(old) }
+                val covered = if (old.kind == "fold") {
+                    if (old.isBackgroundFold()) {
+                        old.hasOpeningIn(promoted::get) ||
+                            safeBgFolds.any { it.id != old.id && it.coversFold(old) }
+                    } else {
+                        incomingWork.any { old.folds(it) } ||
+                            safeBgFolds.any { it.id != old.id && it.coversFold(old) }
+                    }
+                } else {
+                    folds.any { fold -> !fold.isBackgroundFold() && fold.folds(old) && old.isWork() } ||
+                        safeBgFolds.any { fold -> fold.folds(old) }
+                }
                 if (covered) {
                     olds.remove()
+                    backgroundFoldIds.remove(old.id)
                     ordered = null
                 }
             }
@@ -345,6 +414,7 @@ class ContinuityReducer {
         for (item in incoming) {
             if (byId[item.id] != item) ordered = null
             byId[item.id] = item
+            if (item.isBackgroundFold()) backgroundFoldIds += item.id else backgroundFoldIds -= item.id
         }
         if (paging) {
             val existingFirst = firstBefore ?: incoming.firstOrNull()?.seq
@@ -353,6 +423,17 @@ class ContinuityReducer {
         }
         if (backlog) loadedOnce = true
     }
+
+    private fun Item.isBackgroundFold(): Boolean = kind == "fold" && fold?.scope == "background"
+
+    private fun Item.hasOpeningIn(lookup: (String) -> Item?): Boolean {
+        if (!id.startsWith("fold:")) return false
+        val opening = lookup(id.removePrefix("fold:")) ?: return false
+        return opening.seq == seq
+    }
+
+    private fun comparePos(a: Item, b: Item): Int =
+        if (a.seq == b.seq) part(a.id).compareTo(part(b.id)) else a.seq.compareTo(b.seq)
 
     private fun Item.isWork(): Boolean = when (kind) {
         "thinking", "tool_use", "tool_result", "fold" -> true
@@ -366,6 +447,14 @@ class ContinuityReducer {
         val range = fold ?: return false
         return (other.seq > seq || other.seq == seq && part(other.id) >= part(id)) &&
             (other.seq < range.throughSeq || other.seq == range.throughSeq && part(other.id) <= part(range.throughId))
+    }
+
+    private fun Item.coversFold(inner: Item): Boolean {
+        val outerRange = fold ?: return false
+        val innerRange = inner.fold ?: return false
+        return comparePos(this, inner) <= 0 &&
+            (outerRange.throughSeq > innerRange.throughSeq ||
+                outerRange.throughSeq == innerRange.throughSeq && part(outerRange.throughId) >= part(innerRange.throughId))
     }
 
     private fun part(id: String): Int = id.substringAfterLast('#', "").toIntOrNull() ?: 0

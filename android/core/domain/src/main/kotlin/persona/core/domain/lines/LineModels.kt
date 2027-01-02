@@ -26,7 +26,9 @@ data class LineItem(
     val time: Instant? get() = item.ts?.let(::parseLineInstant)
     /** Persona typed it in for the model (a task's notice, a scheduled run…): the chat shows its line, not a bubble. */
     val injected: Injected? by lazy { injectedOf(item) }
-    internal val isWork get() = kind in setOf("thinking", "tool_use", "tool_result", "fold") ||
+    /** Server-side cross-turn background fold placeholder (`scope="background"`): never ordinary in-turn work. */
+    internal val isBackgroundFold get() = kind == "fold" && (item.fold?.scope == "background" || fold?.scope == "background")
+    internal val isWork get() = (kind in setOf("thinking", "tool_use", "tool_result") || (kind == "fold" && !isBackgroundFold)) ||
         (kind == "image" && item.toolUseId != null)
 
     internal fun covers(other: LineItem): Boolean = fold?.let {
@@ -110,9 +112,9 @@ sealed interface WorkItem {
     data class Folded(val item: LineItem) : WorkItem {
         override val id get() = item.id
         override val start get() = item.time
-        override val end get() = item.fold?.until ?: start
-        override val tools get() = item.fold?.tools ?: 0
-        override val thoughts get() = item.fold?.thoughts ?: 0
+        override val end get() = item.fold?.until ?: item.item.fold?.until?.let(::parseLineInstant) ?: start
+        override val tools get() = item.fold?.tools ?: item.item.fold?.tools ?: 0
+        override val thoughts get() = item.fold?.thoughts ?: item.item.fold?.thoughts ?: 0
     }
     data class Narration(val item: LineItem) : WorkItem {
         override val id get() = "t-" + item.id
