@@ -260,6 +260,65 @@ def latest_tag(repository, gh="gh"):
     return tag
 
 
+BASELINE_DISAGREEMENT = "Latest manifest disagrees with its stable tag"
+APPLE_TAG_DELTA_PREFIXES = ("apple/",)
+APPLE_TAG_DELTA_MAX_COMMITS = 250
+APPLE_TAG_DELTA_MAX_FILES = 300
+
+
+def _is_strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_allowlisted_tag_delta_path(path, prefixes=APPLE_TAG_DELTA_PREFIXES):
+    if not isinstance(path, str) or not path or "\\" in path:
+        return False
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in path):
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return any(path.startswith(prefix) for prefix in prefixes)
+
+
+def _is_allowlisted_tag_delta(repository, manifest_commit, tag_sha, gh="gh"):
+    if (not isinstance(repository, str) or not REPOSITORY.fullmatch(repository)
+            or not isinstance(manifest_commit, str) or not SHA.fullmatch(manifest_commit)
+            or not isinstance(tag_sha, str) or not SHA.fullmatch(tag_sha)):
+        return False
+    try:
+        output = subprocess.check_output(
+            [gh, "api", f"repos/{repository}/compare/{manifest_commit}...{tag_sha}"],
+            text=True, timeout=60, encoding="utf-8",
+        )
+        compare = json.loads(output)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    if not isinstance(compare, dict) or compare.get("status") != "ahead":
+        return False
+    behind_by = compare.get("behind_by")
+    ahead_by = compare.get("ahead_by")
+    if not _is_strict_int(behind_by) or behind_by != 0:
+        return False
+    if not _is_strict_int(ahead_by) or not (0 < ahead_by <= APPLE_TAG_DELTA_MAX_COMMITS):
+        return False
+    files = compare.get("files")
+    if not isinstance(files, list) or not (0 < len(files) < APPLE_TAG_DELTA_MAX_FILES):
+        return False
+    for entry in files:
+        if not isinstance(entry, dict):
+            return False
+        if not _is_allowlisted_tag_delta_path(entry.get("filename")):
+            return False
+        previous = entry.get("previous_filename")
+        if entry.get("status") in ("renamed", "copied") and previous is None:
+            return False
+        if "previous_filename" in entry and previous is not None:
+            if not _is_allowlisted_tag_delta_path(previous):
+                return False
+    return True
+
+
 def stable_baseline(repository, gh="gh"):
     tag = latest_tag(repository, gh)
     commit = tag_commit(repository, tag)
@@ -268,12 +327,24 @@ def stable_baseline(repository, gh="gh"):
     manifest = json.loads(subprocess.check_output(
         [gh, "release", "download", tag, "--repo", repository, "--pattern", "latest.json", "--output", "-"],
         text=True, timeout=120, encoding="utf-8"))
-    if (manifest.get("version"), manifest.get("commit"), manifest.get("channel")) != (tag[1:], commit, "release"):
-        raise ReleaseError("Latest manifest disagrees with its stable tag")
-    if repository == "nwverse/persona" and (tag, commit) == BOOTSTRAP:
-        raw = (json.dumps(BOOTSTRAP_POLICY, indent=2) + "\n").encode()
-    else:
+    if not isinstance(manifest, dict) or (manifest.get("version"), manifest.get("channel")) != (tag[1:], "release"):
+        raise ReleaseError(BASELINE_DISAGREEMENT)
+    manifest_commit = manifest.get("commit")
+    if manifest_commit == commit:
+        if repository == "nwverse/persona" and (tag, commit) == BOOTSTRAP:
+            raw = (json.dumps(BOOTSTRAP_POLICY, indent=2) + "\n").encode()
+        else:
+            raw = snapshot(repository, commit, gh)
+        return tag, commit, raw
+    if not _is_allowlisted_tag_delta(repository, manifest_commit, commit, gh=gh):
+        raise ReleaseError(BASELINE_DISAGREEMENT)
+    try:
         raw = snapshot(repository, commit, gh)
+        manifest_raw = snapshot(repository, manifest_commit, gh)
+    except (ReleaseError, subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
+        raise ReleaseError(BASELINE_DISAGREEMENT) from error
+    if raw != manifest_raw:
+        raise ReleaseError(BASELINE_DISAGREEMENT)
     return tag, commit, raw
 
 

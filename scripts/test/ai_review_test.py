@@ -1500,17 +1500,38 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
 
     def test_workflow_enforces_security_boundaries(self):
         wf_path = ROOT / ".github" / "workflows" / "ai-review.yml"
-        wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        wf_text = wf_path.read_text(encoding="utf-8")
+        wf = yaml.load(wf_text, Loader=yaml.BaseLoader)
         triggers = wf["on"]
-        # Public repositories block pull_request_target by default (Dec 2026 GitHub policy) and emit
-        # startup_failure on every PR push; keep this workflow strictly workflow_dispatch on default branch.
-        self.assertEqual(set(triggers), {"workflow_dispatch"})
+        self.assertEqual(set(triggers), {"pull_request_target", "workflow_dispatch"})
+        self.assertEqual(
+            triggers["pull_request_target"]["types"],
+            ["opened", "reopened", "synchronize", "ready_for_review", "labeled", "unlabeled"],
+        )
+        self.assertIn("pr_number", triggers["workflow_dispatch"]["inputs"])
         self.assertEqual(wf["permissions"], {})
         job = wf["jobs"]["review"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
         self.assertEqual(job["runs-on"], "persona-linux-fast")
+        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
         self.assertIn("github.event.repository.default_branch", job["if"])
+        self.assertIn("github.event_name == 'pull_request_target'", job["if"])
+        self.assertIn("github.event.pull_request.draft != true", job["if"])
+        self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ma-skip')", job["if"])
+        self.assertIn("vars.PERSONASIDE_BOT_APP_ID != ''", job["if"])
+        self.assertIn("vars.MA_REVIEW_ARK_BASE_URL != ''", job["if"])
+        self.assertIn("vars.MA_REVIEW_ENVIRONMENT_ID != ''", job["if"])
+        self.assertIn("github.event.action == 'labeled' && github.event.label.name == 'ai-review'", job["if"])
+        self.assertIn("github.event.action == 'unlabeled' && github.event.label.name == 'ma-skip'", job["if"])
+        self.assertIn("vars.AI_REVIEW_AUTO_ENABLED == 'true'", job["if"])
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ai-review')", job["if"])
+        # Concurrency must be job-level so skipped unrelated label events never cancel an active review.
         self.assertNotIn("concurrency", wf)
         self.assertIn("concurrency", job)
+        self.assertEqual(
+            job["concurrency"]["group"],
+            "ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}",
+        )
         self.assertEqual(job["concurrency"]["cancel-in-progress"], "true")
 
         checkout_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
@@ -1519,6 +1540,14 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertEqual(checkout_with["ref"], "${{ github.event.repository.default_branch }}")
         self.assertEqual(checkout_with["persist-credentials"], "false")
         self.assertIn("scripts/ci/ai_review.py", checkout_with["sparse-checkout"])
+        self.assertEqual(checkout_with["sparse-checkout-cone-mode"], "false")
+
+        run_steps = [s for s in job["steps"] if s.get("name") == "Run read-only MA PR review"]
+        self.assertEqual(len(run_steps), 1)
+        self.assertEqual(
+            run_steps[0]["env"]["PR_NUMBER"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}",
+        )
 
     def test_private_repo_bundle_timeout_never_leaks_credentials(self):
         secret_tok = "ghs_super_secret_install_token_123456"

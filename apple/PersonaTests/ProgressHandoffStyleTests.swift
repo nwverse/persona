@@ -285,4 +285,34 @@ struct ProgressHandoffStyleTests {
         #expect(TrayOpenTaskButton.lead(for: Theme.Size.wellXS) == Theme.Space.m + Theme.Size.wellXS + Theme.Space.s)
         #expect(TrayOpenTaskButton.lead(for: Theme.Size.wellXS) > TrayOpenTaskButton.lead(for: Theme.Size.markM))
     }
+
+    @Test func completedHandoffCardUsesTodoFallbackTimestampAndNeverShowsNoActivityYet() throws {
+        let doneAt = Date(timeIntervalSince1970: 1_800_005_000)
+        let releasedAt = Date(timeIntervalSince1970: 1_800_004_000)
+        let updatedAt = Date(timeIntervalSince1970: 1_800_003_000)
+        let entry = DispatchedTasks.Entry(
+            id: "mac/s-old",
+            todoID: "t-done",
+            title: "Fix message action icon size",
+            machineID: "mac",
+            sessionID: "s-old",
+            agent: "antigravity",
+            releasedAt: releasedAt
+        )
+        let completedTodo = todo(id: "t-done", title: "Fix message action icon size", doneAt: doneAt, updatedAt: updatedAt)
+        #expect(DispatchHandoffCard.fallbackActivityAt(entry: entry, todo: completedTodo) == doneAt)
+
+        // When the completed session has no activity/updated timestamp, agentMeta falls back to todo.doneAt.
+        let bareSession = try session(id: "s-old", agent: "antigravity", state: "idle", status: "idle", activityAt: nil, updatedAt: nil)
+        let sessionMeta = DispatchHandoffCard.agentMeta(todo: completedTodo, session: bareSession)
+        #expect(sessionMeta == .agent(at: doneAt, state: .done, limit: false, autoResumes: false))
+
+        // Even when a completed card has no timestamp at all, resolveAgentMeta suppresses "No activity yet".
+        let doneWithoutTime = DispatchHandoffCard.Meta.agent(at: nil, state: .done, limit: false, autoResumes: false)
+        let resolvedDone = DispatchHandoffCard.resolveAgentMeta(
+            entry: entry, meta: doneWithoutTime, session: nil, showsRoles: false, machine: machine(name: "Mac mini", online: true)
+        )
+        #expect(resolvedDone.activeAt == nil)
+        #expect(!resolvedDone.showsNoActivity)
+    }
 }

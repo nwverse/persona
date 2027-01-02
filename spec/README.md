@@ -74,6 +74,7 @@ spec/
     session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
     chat-search/      searchable fields and index text per hub item, checked by Go, Web, Android and the shared Rust core
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
+    screen-tiers/     display quality ladders, receiver measurements and decisions shared by Apple, Web and native hosts
     runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
     file-kinds/       the visual kind and optional named color of a filename, shared by Web, Apple and Rust
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
@@ -155,6 +156,7 @@ spec/
 | speakers-align | [README](fixtures/speakers-align/README.md): speaker timeline rules (#17674), first-time numbering, overlap pairing, recording trimming, two-layer alignment, line eligibility (`spread` / holes / echo), original and merged stats, minor threshold and the four quality checks, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | speakers-names | [README](fixtures/speakers-names/README.md): speaker display-name four-row table (including `also`) and roster edit rules (#17674), name trimming and length limits, duplicate-name auto-merge and server `undo`, manual merge chain flattening, unmerge returning unnamed, and `clear`, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | screen-link | [README](fixtures/screen-link/README.md): the live screen's session wire (#6398), every message framed byte for byte alike by the node and the iPhone's client |
+| screen-tiers | [Display quality](fixtures/screen-tiers/README.md): Apple and Web share 13 ladders, 14 measurement timelines and 29 decision timelines. Rust, C11, host JNI and [ArkTS host replays](../native/app-core/README.md#display-quality-timelines-53105) check all 56 files. |
 | model-names | [README](fixtures/model-names/README.md): the [Rust projection](../native/app-core/README.md#model-names-and-file-kinds-52423), C11, host JNI and the ArkTS host replay all 164 display, comparison and compact cases shared by Go, Web and the mobile clients. |
 | file-kinds | [README](fixtures/file-kinds/README.md): extensions and named icon colors shared by Web and the iPhone (#39885). Rust, C11, host JNI and the ArkTS host check all 208 extensions in two spellings plus ten plain files (#52423). |
 | file-types | [README](fixtures/file-types/README.md): a `.ts` / `.mts` / `.cts` file typed by its first bytes (#7974), a real TypeScript module and a real MPEG-TS segment, checked by the node and the hub (Go). Rust, C11, host JNI and the ArkTS host replay the full bytes, 512- and 576-byte probes and extension checks (#52668). |

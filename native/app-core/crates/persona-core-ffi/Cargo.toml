@@ -12,8 +12,9 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "meeting-replay"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-replay"]
 frame-replay = ["persona-core-domain/frame-replay"]
+screen-tiers = ["persona-core-domain/screen-tiers"]
 meeting-replay = ["persona-core-domain/meeting-replay"]
 chat-replay = ["persona-core-domain/chat-replay"]
 chat-search = ["persona-core-domain/chat-search"]
