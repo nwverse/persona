@@ -31,8 +31,11 @@ const (
 	portalRequestIface = "org.freedesktop.portal.Request"
 	portalSessionIface = "org.freedesktop.portal.Session"
 
-	atspiRegistryDest = "org.a11y.atspi.Registry"
-	atspiRootPath     = "/org/a11y/atspi/accessible/root"
+	atspiRegistryDest        = "org.a11y.atspi.Registry"
+	atspiRootPath            = "/org/a11y/atspi/accessible/root"
+	atspiAccessibleInterface = "org.a11y.atspi.Accessible"
+	atspiNameProperty        = atspiAccessibleInterface + ".Name"
+	atspiDescriptionProperty = atspiAccessibleInterface + ".Description"
 
 	xdotoolTimeout = 2 * time.Second
 	atspiMaxDepth  = 64
@@ -310,19 +313,15 @@ func atspiStringProperty(obj dbus.BusObject, name string) (string, error) {
 func atspiRole(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) (string, error) {
 	obj := atspiObject(conn, ref)
 	var role string
-	roleErr := obj.CallWithContext(ctx, "org.a11y.atspi.Accessible.GetRoleName", 0).Store(&role)
+	roleErr := obj.CallWithContext(ctx, atspiAccessibleInterface+".GetRoleName", 0).Store(&role)
 	if roleErr == nil && strings.TrimSpace(role) != "" {
 		return role, nil
 	}
-	variant, err := obj.GetProperty("Role")
-	if err != nil {
+	var number uint32
+	if err := obj.CallWithContext(ctx, atspiAccessibleInterface+".GetRole", 0).Store(&number); err != nil {
 		if roleErr != nil {
 			return "", roleErr
 		}
-		return "", err
-	}
-	var number uint32
-	if err := variant.Store(&number); err != nil {
 		return "", err
 	}
 	if name := atspiRoleName(number); name != "" {
@@ -333,23 +332,27 @@ func atspiRole(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) (str
 
 func atspiRoleName(number uint32) string {
 	switch number {
+	case 2:
+		return "alert"
 	case 7:
 		return "check box"
 	case 8:
 		return "check menu item"
 	case 11:
 		return "combo box"
-	case 15:
+	case 16:
 		return "dialog"
-	case 22:
+	case 19:
+		return "file chooser"
+	case 23:
 		return "frame"
-	case 28:
+	case 29:
 		return "label"
-	case 31:
-		return "list item"
 	case 32:
+		return "list item"
+	case 33:
 		return "menu"
-	case 34:
+	case 35:
 		return "menu item"
 	case 37:
 		return "page tab"
@@ -367,7 +370,7 @@ func atspiRoleName(number uint32) string {
 		return "scroll bar"
 	case 51:
 		return "slider"
-	case 53:
+	case 52:
 		return "spin button"
 	case 56:
 		return "table cell"
@@ -379,13 +382,13 @@ func atspiRoleName(number uint32) string {
 		return "window"
 	case 75:
 		return "application"
-	case 78:
+	case 79:
 		return "entry"
-	case 81:
+	case 83:
 		return "heading"
-	case 86:
+	case 88:
 		return "link"
-	case 89:
+	case 91:
 		return "tree item"
 	default:
 		return ""
@@ -445,7 +448,7 @@ func (o atspiDBusOps) state(ctx context.Context, ref dbusAccessibleRef) ([]uint3
 }
 
 func (o atspiDBusOps) name(_ context.Context, ref dbusAccessibleRef) (string, error) {
-	return atspiStringProperty(atspiObject(o.conn, ref), "Name")
+	return atspiStringProperty(atspiObject(o.conn, ref), atspiNameProperty)
 }
 
 func (o atspiDBusOps) extents(ctx context.Context, ref dbusAccessibleRef) (int, int, int, int, error) {
@@ -488,7 +491,7 @@ func readATSPITree(ctx context.Context, conn *dbus.Conn, target target) (treeSna
 	chosen := -1
 	chosenName := ""
 	for i, app := range apps {
-		name, err := atspiStringProperty(atspiObject(conn, app), "Name")
+		name, err := atspiStringProperty(atspiObject(conn, app), atspiNameProperty)
 		if err != nil {
 			return treeSnapshot{}, fmt.Errorf("%w: accessibility application name: %v", errUnavailable, err)
 		}
@@ -565,11 +568,11 @@ func readATSPINode(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef, 
 
 	var name, description string
 	if !secure {
-		name, err = atspiStringProperty(obj, "Name")
+		name, err = atspiStringProperty(obj, atspiNameProperty)
 		if err != nil {
 			return nil, err
 		}
-		description, err = atspiStringProperty(obj, "Description")
+		description, err = atspiStringProperty(obj, atspiDescriptionProperty)
 		if err != nil {
 			return nil, err
 		}

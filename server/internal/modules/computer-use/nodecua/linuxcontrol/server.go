@@ -219,8 +219,8 @@ func (s *server) statusLocked(ctx context.Context) proto.PersonaControlStatus {
 		ApprovalRevision: s.approvalLocked(),
 		TreeRevision:     s.treeRevisionLocked(),
 		DiffSupported:    false,
-		DisplayBackend:   caps.DisplayBackend,
-		Consent:          caps.Consent,
+		DisplayBackend:   proto.PersonaDisplayBackend(caps.DisplayBackend),
+		Consent:          proto.PersonaConsentState(caps.Consent),
 		LastError:        proto.PersonaControlError(lastErr),
 	}
 }

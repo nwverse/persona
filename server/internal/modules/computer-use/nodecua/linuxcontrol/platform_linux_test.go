@@ -201,6 +201,73 @@ func TestATSPIScreenEnumerationTruncationFailsClosed(t *testing.T) {
 	})
 }
 
+type recordingPropertyObject struct {
+	dbus.BusObject
+	property string
+}
+
+func (r *recordingPropertyObject) GetProperty(name string) (dbus.Variant, error) {
+	if !strings.Contains(name, ".") {
+		return dbus.Variant{}, errors.New("dbus: invalid property " + name)
+	}
+	r.property = name
+	return dbus.MakeVariant("value"), nil
+}
+
+func TestATSPIPropertyReadsUseQualifiedInterfaceNames(t *testing.T) {
+	obj := &recordingPropertyObject{}
+	got, err := atspiStringProperty(obj, atspiNameProperty)
+	if err != nil || got != "value" || obj.property != "org.a11y.atspi.Accessible.Name" {
+		t.Fatalf("name property = %q %q err=%v", got, obj.property, err)
+	}
+	got, err = atspiStringProperty(obj, atspiDescriptionProperty)
+	if err != nil || got != "value" || obj.property != "org.a11y.atspi.Accessible.Description" {
+		t.Fatalf("description property = %q %q err=%v", got, obj.property, err)
+	}
+}
+
+func TestATSPIRoleNameMappingUsesRealEnumValues(t *testing.T) {
+	cases := map[uint32]string{
+		2:  "alert",
+		7:  "check box",
+		8:  "check menu item",
+		11: "combo box",
+		16: "dialog",
+		19: "file chooser",
+		23: "frame",
+		29: "label",
+		32: "list item",
+		33: "menu",
+		35: "menu item",
+		37: "page tab",
+		39: "panel",
+		40: "password text",
+		43: "push button",
+		44: "radio button",
+		45: "radio menu item",
+		48: "scroll bar",
+		51: "slider",
+		52: "spin button",
+		56: "table cell",
+		61: "text",
+		62: "toggle button",
+		69: "window",
+		75: "application",
+		79: "entry",
+		83: "heading",
+		88: "link",
+		91: "tree item",
+	}
+	for number, want := range cases {
+		if got := atspiRoleName(number); got != want {
+			t.Errorf("atspiRoleName(%d) = %q, want %q", number, got, want)
+		}
+	}
+	if got := atspiRoleName(999); got != "" {
+		t.Errorf("atspiRoleName(999) = %q, want empty", got)
+	}
+}
+
 func TestX11ParsingRejectsPartialOrTruncatedWindows(t *testing.T) {
 	ids, err := parseWindowIDs("11\n22\n33\n", 3)
 	if err != nil || len(ids) != 3 || ids[0] != 11 || ids[2] != 33 {

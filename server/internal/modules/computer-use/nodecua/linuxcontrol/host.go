@@ -147,8 +147,8 @@ func (h *Host) ControlStatus(ctx context.Context) proto.PersonaControlStatus {
 		ProtocolVersion: protocolVersion,
 		Accessibility:   caps.Accessibility,
 		Arbiter:         "idle",
-		DisplayBackend:  caps.DisplayBackend,
-		Consent:         caps.Consent,
+		DisplayBackend:  proto.PersonaDisplayBackend(caps.DisplayBackend),
+		Consent:         proto.PersonaConsentState(caps.Consent),
 		LastError:       proto.PersonaControlError(caps.LastError),
 	}
 }
