@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AWAY_REST_MS, createMotionRest, documentLoops, IDLE_REST_MS } from "./motion-rest";
 
@@ -140,5 +141,23 @@ describe("document loops", () => {
     expect(late.playState).toBe("paused");
     loops.apply(false);
     expect(late.playState).toBe("running");
+  });
+});
+
+describe("loops the script cannot see", () => {
+  it("pauses a Web Animation whose play is still pending: it reports running", () => {
+    const doc = { getAnimations: () => [] } as unknown as Document;
+    const loops = documentLoops(doc);
+    loops.apply(true);
+    const fresh = Object.assign(fakeAnimation(Infinity), { pending: true }); // el.animate() just returned
+    loops.pause([fresh as unknown as Animation]);
+    expect(fresh.pause).toHaveBeenCalledTimes(1);
+    loops.apply(false);
+    expect(fresh.play).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds busy loops in CSS while resting, for one a control releases mid-rest", () => {
+    const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    expect(css).toContain(":root[data-motion-rest] .busy-motion, :root[data-motion-rest] .busy-motion::before, :root[data-motion-rest] .busy-motion::after { animation-play-state: paused !important; }");
   });
 });

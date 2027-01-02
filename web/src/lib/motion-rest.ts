@@ -8,8 +8,10 @@
 // and play again, from where they stopped, at the next input, focus or showing. Only loops pause (infinite iterations):
 // an element coming in or leaving finishes its one-off animation, so nothing is left half drawn. What a loop says
 // stays on screen while it rests: the arc, the dot and the words keep their shape and color, only the motion stops.
-// Web Animations started while resting (views/assistant/face-motion.ts) pass through `restIfResting()`; CSS loops that
-// start while resting pause on their `animationstart`.
+// Web Animations started while resting (views/assistant/face-motion.ts) pass through `restIfResting()` (a new one is
+// "running" with a pending play, and pause() wins over it); CSS loops that start while resting pause on their
+// `animationstart`. A busy loop a control already holds in CSS when the rest begins is held by styles.css's
+// `:root[data-motion-rest] .busy-motion` rule, so letting it go mid-rest does not start it.
 
 export const AWAY_REST_MS = 10_000;
 export const IDLE_REST_MS = 60_000;
