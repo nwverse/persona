@@ -2,9 +2,9 @@
 // Loaded lazily by Messages.tsx when opening `/messages/source/<sourceId>/<conversationId>`.
 // Minimal-profile sources (GET status, GET conversations, GET conversations/{id}/messages) work read-only with zero
 // invalid optional requests; sources declaring `send` and `read` gain message sending and read reporting.
-import { cloneElement, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { cloneElement, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { t } from "../../i18n";
-import { ApiError, errorText } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import type { MessagingMessage, MessagingPart } from "../../lib/extension-wire";
 import { clock, safeWebURL } from "../../lib/format";
 import { firstCharacter } from "../../lib/first-character";
@@ -40,15 +40,62 @@ function newClientId(): string {
   });
 }
 
-function mergeById(older: readonly MessagingMessage[], newer: readonly MessagingMessage[]): MessagingMessage[] {
+const BOTTOM_THRESHOLD_PX = 48;
+
+function isPageVisible(): boolean {
+  if (typeof document === "undefined") return true;
+  return !document.hidden && document.visibilityState === "visible";
+}
+
+function isNearBottom(el: HTMLElement | null): boolean {
+  if (!el) return true;
+  if (el.scrollHeight <= 0 || el.clientHeight <= 0) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_THRESHOLD_PX;
+}
+
+function scrollToBottom(el: HTMLElement | null): void {
+  if (!el) return;
+  try {
+    el.scrollTop = el.scrollHeight;
+  } catch {
+    // Ignore read-only scrollTop stubs in unit tests.
+  }
+}
+
+function dedupById(list: readonly MessagingMessage[]): MessagingMessage[] {
   const seen = new Set<string>();
   const out: MessagingMessage[] = [];
-  for (const m of [...older, ...newer]) {
+  for (const m of list) {
     if (!m?.id || seen.has(m.id)) continue;
     seen.add(m.id);
     out.push(m);
   }
   return out;
+}
+
+function mergeById(older: readonly MessagingMessage[], newer: readonly MessagingMessage[]): MessagingMessage[] {
+  return dedupById([...older, ...newer]);
+}
+
+function mergeLatestMessages(
+  existing: readonly MessagingMessage[],
+  latest: readonly MessagingMessage[],
+): { messages: MessagingMessage[]; preservedOlder: boolean; disjoint: boolean } {
+  const fresh = dedupById(latest);
+  if (!existing.length) return { messages: fresh, preservedOlder: false, disjoint: false };
+  if (!fresh.length) return { messages: [], preservedOlder: false, disjoint: false };
+  const latestIds = new Set(fresh.map((m) => m.id));
+  const overlapStart = existing.findIndex((m) => latestIds.has(m.id));
+  if (overlapStart === -1) {
+    return { messages: fresh, preservedOlder: false, disjoint: true };
+  }
+  const prefix = existing.slice(0, overlapStart);
+  if (!prefix.length) return { messages: fresh, preservedOlder: false, disjoint: false };
+  return {
+    messages: mergeById(prefix, fresh),
+    preservedOlder: true,
+    disjoint: false,
+  };
 }
 
 export interface MessagingThreadProps {
@@ -59,6 +106,7 @@ export interface MessagingThreadProps {
 
 export function MessagingThread({ provider, conversationId, account }: MessagingThreadProps) {
   const { source, capabilities } = provider;
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const [messages, setMessages] = useState<MessagingMessage[]>([]);
   const [hasOlder, setHasOlder] = useState(false);
   const [olderCursor, setOlderCursor] = useState<string | undefined>();
@@ -68,11 +116,28 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendUnsupported, setSendUnsupported] = useState(false);
-  const lastReadPos = useRef<string | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
-  const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const scopeOwnerRef = useRef(owner);
+  const latestOrderRef = useRef(0);
+  const appliedOrderRef = useRef(0);
+  const primarySeqRef = useRef(0);
+  const primaryOrderRef = useRef(0);
+  const olderSeqRef = useRef(0);
   const sendSeqRef = useRef(0);
-  const convKey = `${source.id}\0${conversationId}\0${account ?? ""}`;
+  const sendingRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const lastReadPos = useRef<string | null>(null);
+  const messagesRef = useRef<MessagingMessage[]>([]);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const atBottomRef = useRef(true);
+  const pendingScrollActionRef = useRef<
+    | { kind: "bottom" }
+    | { kind: "preserve"; prevScrollHeight: number }
+    | null
+  >(null);
+  const convKey = `${owner}\0${source.id}\0${conversationId}\0${account ?? ""}`;
   const convKeyRef = useRef(convKey);
   convKeyRef.current = convKey;
   const outboundAttemptRef = useRef<{ fingerprint: string; clientId: string } | null>(null);
@@ -92,43 +157,184 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
     loading: sendersEnabled && senders.loading,
   });
 
-  const reportRead = useCallback((list: readonly MessagingMessage[]) => {
-    if (!capabilities.canRead || !provider.markRead || !list.length) return;
-    const latest = list[list.length - 1];
-    if (!latest?.position || latest.position === lastReadPos.current) return;
-    lastReadPos.current = latest.position;
-    void provider.markRead(conversationId, { position: latest.position }, account).catch(() => {});
-  }, [capabilities.canRead, provider, conversationId, account]);
+  const isScopeCurrent = useCallback(
+    (epoch: number, requestOwner: string) =>
+      mountedRef.current && scopeEpochRef.current === epoch && credentialOwner() === requestOwner,
+    [],
+  );
 
-  const loadLatest = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const page = await provider.messages(conversationId, { limit: 40, account });
-      const list = page.messages ?? [];
-      setMessages(list);
-      setHasOlder(Boolean(page.has_older));
-      setOlderCursor(page.older_cursor || list[0]?.position);
-      setError("");
-      reportRead(list);
-    } catch (e) {
-      if (!silent) setError(errorText(e));
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [provider, conversationId, account, reportRead]);
-
-  useEffect(() => {
-    lastReadPos.current = null;
-    outboundAttemptRef.current = null;
+  const fenceInFlightRequests = useCallback(() => {
+    scopeEpochRef.current += 1;
+    latestOrderRef.current += 1;
+    primarySeqRef.current += 1;
+    olderSeqRef.current += 1;
     sendSeqRef.current += 1;
     sendingRef.current = false;
+    loadingOlderRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fenceInFlightRequests();
+    };
+  }, [fenceInFlightRequests]);
+
+  const reportRead = useCallback((
+    list: readonly MessagingMessage[],
+    epoch = scopeEpochRef.current,
+    requestOwner = scopeOwnerRef.current,
+  ) => {
+    if (!isScopeCurrent(epoch, requestOwner)) return;
+    if (!capabilities.canRead || !provider.markRead || !list.length) return;
+    if (!isPageVisible()) return;
+    const scrollEl = scrollRef.current;
+    if (!scrollEl || !isNearBottom(scrollEl)) return;
+    const latest = list[list.length - 1];
+    if (!latest?.position || latest.position === lastReadPos.current) return;
+    const prevRead = lastReadPos.current;
+    const pos = latest.position;
+    lastReadPos.current = pos;
+    void provider.markRead(conversationId, { position: pos }, account).catch(() => {
+      if (isScopeCurrent(epoch, requestOwner) && lastReadPos.current === pos) {
+        lastReadPos.current = prevRead;
+      }
+    });
+  }, [capabilities.canRead, provider, conversationId, account, isScopeCurrent]);
+
+  const loadLatest = useCallback(async (
+    silent = false,
+    options?: { scrollToBottomAfter?: boolean },
+  ) => {
+    const epoch = scopeEpochRef.current;
+    const requestOwner = scopeOwnerRef.current;
+    if (!isScopeCurrent(epoch, requestOwner)) return;
+    const order = ++latestOrderRef.current;
+    const primarySeq = silent ? primarySeqRef.current : ++primarySeqRef.current;
+    if (!silent) {
+      primaryOrderRef.current = order;
+      olderSeqRef.current += 1;
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+      setLoading(true);
+    }
+    try {
+      const page = await provider.messages(conversationId, { limit: 40, account });
+      if (!isScopeCurrent(epoch, requestOwner)) return;
+      if (silent) {
+        if (order < primaryOrderRef.current || order <= appliedOrderRef.current) return;
+      } else if (primarySeqRef.current !== primarySeq || order <= appliedOrderRef.current) {
+        return;
+      }
+      appliedOrderRef.current = order;
+      const list = page.messages ?? [];
+      if (silent) {
+        const wasAtBottom = scrollRef.current ? isNearBottom(scrollRef.current) : atBottomRef.current;
+        const merged = mergeLatestMessages(messagesRef.current, list);
+        messagesRef.current = merged.messages;
+        if (merged.disjoint) {
+          olderSeqRef.current += 1;
+          loadingOlderRef.current = false;
+          setLoadingOlder(false);
+        }
+        if (options?.scrollToBottomAfter || wasAtBottom) {
+          pendingScrollActionRef.current = { kind: "bottom" };
+        }
+        setMessages(merged.messages);
+        if (!merged.preservedOlder) {
+          setHasOlder(Boolean(page.has_older));
+          setOlderCursor(page.older_cursor || merged.messages[0]?.position);
+        }
+        setLoading(false);
+      } else {
+        const fresh = dedupById(list);
+        messagesRef.current = fresh;
+        pendingScrollActionRef.current = { kind: "bottom" };
+        setMessages(fresh);
+        setHasOlder(Boolean(page.has_older));
+        setOlderCursor(page.older_cursor || fresh[0]?.position);
+      }
+      setError("");
+    } catch (e) {
+      if (silent) return;
+      if (!isScopeCurrent(epoch, requestOwner)) return;
+      if (primarySeqRef.current !== primarySeq || order <= appliedOrderRef.current) return;
+      setError(errorText(e));
+    } finally {
+      if (!silent && isScopeCurrent(epoch, requestOwner) && primarySeqRef.current === primarySeq) {
+        setLoading(false);
+      }
+    }
+  }, [provider, conversationId, account, isScopeCurrent]);
+
+  useEffect(() => {
+    fenceInFlightRequests();
+    scopeOwnerRef.current = owner;
+    appliedOrderRef.current = 0;
+    primaryOrderRef.current = 0;
+    lastReadPos.current = null;
+    outboundAttemptRef.current = null;
+    messagesRef.current = [];
+    atBottomRef.current = true;
+    pendingScrollActionRef.current = null;
     setSending(false);
+    setLoadingOlder(false);
+    setHasOlder(false);
+    setOlderCursor(undefined);
     setMessages([]);
     setDraft("");
     setSendUnsupported(false);
     setError("");
     void loadLatest(false);
-  }, [loadLatest]);
+    return fenceInFlightRequests;
+  }, [owner, provider, conversationId, account, loadLatest, fenceInFlightRequests]);
+
+  useEffect(() => {
+    const action = pendingScrollActionRef.current;
+    pendingScrollActionRef.current = null;
+    if (action?.kind === "bottom") {
+      scrollToBottom(scrollRef.current);
+    } else if (action?.kind === "preserve" && scrollRef.current && action.prevScrollHeight > 0) {
+      const delta = scrollRef.current.scrollHeight - action.prevScrollHeight;
+      if (delta > 0) {
+        try {
+          scrollRef.current.scrollTop += delta;
+        } catch {
+          // Ignore read-only scrollTop stubs in unit tests.
+        }
+      }
+    }
+    atBottomRef.current = isNearBottom(scrollRef.current);
+    reportRead(messagesRef.current);
+  }, [messages, owner, provider, conversationId, account, reportRead]);
+
+  useEffect(() => {
+    const syncReadOnWake = () => {
+      if (!isPageVisible()) return;
+      const nearBottom = isNearBottom(scrollRef.current);
+      atBottomRef.current = nearBottom;
+      if (nearBottom) {
+        reportRead(messagesRef.current);
+      }
+    };
+    document.addEventListener("visibilitychange", syncReadOnWake);
+    window.addEventListener("focus", syncReadOnWake);
+    window.addEventListener("resize", syncReadOnWake);
+    return () => {
+      document.removeEventListener("visibilitychange", syncReadOnWake);
+      window.removeEventListener("focus", syncReadOnWake);
+      window.removeEventListener("resize", syncReadOnWake);
+    };
+  }, [reportRead]);
+
+  const handleScroll = useCallback(() => {
+    const nearBottom = isNearBottom(scrollRef.current);
+    atBottomRef.current = nearBottom;
+    if (nearBottom) {
+      reportRead(messagesRef.current);
+    }
+  }, [reportRead]);
 
   // Refresh when the hub broadcasts a `messaging` event for this source/conversation.
   useEffect(() => {
@@ -142,18 +348,34 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
   }, [source.id, conversationId, loadLatest]);
 
   const loadOlder = async () => {
-    if (!hasOlder || !olderCursor || loadingOlder) return;
+    if (!hasOlder || !olderCursor || loadingOlderRef.current) return;
+    const epoch = scopeEpochRef.current;
+    const requestOwner = scopeOwnerRef.current;
+    if (!isScopeCurrent(epoch, requestOwner)) return;
+    const seq = ++olderSeqRef.current;
+    loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
       const page = await provider.messages(conversationId, { before: olderCursor, limit: 40, account });
+      if (!isScopeCurrent(epoch, requestOwner) || olderSeqRef.current !== seq) return;
       const batch = page.messages ?? [];
-      setMessages((cur) => mergeById(batch, cur));
+      const prevScrollHeight = scrollRef.current?.scrollHeight ?? 0;
+      const next = mergeById(batch, messagesRef.current);
+      messagesRef.current = next;
+      if (batch.length > 0) {
+        pendingScrollActionRef.current = { kind: "preserve", prevScrollHeight };
+      }
+      setMessages(next);
       setHasOlder(Boolean(page.has_older) && batch.length > 0);
       setOlderCursor(page.older_cursor || batch[0]?.position);
     } catch (e) {
+      if (!isScopeCurrent(epoch, requestOwner) || olderSeqRef.current !== seq) return;
       toast(errorText(e), "error");
     } finally {
-      setLoadingOlder(false);
+      if (isScopeCurrent(epoch, requestOwner) && olderSeqRef.current === seq) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   };
 
@@ -166,6 +388,9 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
     const selectedSender = sender.effectiveSelected;
     if (useAlternate && !selectedSender) return;
     if (!useAlternate && !provider.send) return;
+    const epoch = scopeEpochRef.current;
+    const requestOwner = scopeOwnerRef.current;
+    if (!isScopeCurrent(epoch, requestOwner)) return;
     const sentKey = convKey;
     const seq = ++sendSeqRef.current;
     sendingRef.current = true;
@@ -183,17 +408,23 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
           client_id: clientId,
           account,
         });
-        if (convKeyRef.current === sentKey) outboundAttemptRef.current = null;
+        if (isScopeCurrent(epoch, requestOwner) && convKeyRef.current === sentKey) {
+          outboundAttemptRef.current = null;
+        }
       } else {
         await provider.send!(conversationId, { client_id: newClientId(), text }, account);
       }
-      if (convKeyRef.current !== sentKey) return;
+      if (!isScopeCurrent(epoch, requestOwner) || sendSeqRef.current !== seq || convKeyRef.current !== sentKey) return;
       setDraft("");
-      await loadLatest(true);
-      if (convKeyRef.current === sentKey) {
+      await loadLatest(true, { scrollToBottomAfter: true });
+      if (isScopeCurrent(epoch, requestOwner) && sendSeqRef.current === seq && convKeyRef.current === sentKey) {
+        scrollToBottom(scrollRef.current);
         endRef.current?.scrollIntoView({ block: "end" });
+        atBottomRef.current = isNearBottom(scrollRef.current);
+        reportRead(messagesRef.current, epoch, requestOwner);
       }
     } catch (e) {
+      if (!isScopeCurrent(epoch, requestOwner) || sendSeqRef.current !== seq) return;
       if (useAlternate) {
         if (convKeyRef.current === sentKey && isConfirmedUndeliveredError(e)) {
           outboundAttemptRef.current = null;
@@ -208,7 +439,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
         toast(errorText(e), "error");
       }
     } finally {
-      if (sendSeqRef.current === seq) {
+      if (isScopeCurrent(epoch, requestOwner) && sendSeqRef.current === seq) {
         sendingRef.current = false;
         setSending(false);
       }
@@ -233,7 +464,7 @@ export function MessagingThread({ provider, conversationId, account }: Messaging
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+      <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
         <div className="mx-auto flex max-w-[760px] flex-col gap-3">
           {hasOlder && (
             <div className="flex justify-center pb-1">
