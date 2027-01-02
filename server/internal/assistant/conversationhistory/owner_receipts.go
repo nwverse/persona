@@ -2,7 +2,6 @@ package conversationhistory
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantshare"
@@ -13,17 +12,9 @@ import (
 )
 
 // canonicalItemID aligns the echo line stem stored in assistant_share_receipts.item_id with the transcript item
-// ids the read projection carries. The node's session.echo line is the physical item id before its "#<part>"
-// suffix (node echomatch.LineKey), and logical segment projection prefixes later segments with
-// "segment:<segment>:". Both forms canonicalize to the same physical line stem.
+// ids the read projection carries. It is the same stem rule the share projection uses (assistantshare.CanonicalItemStem).
 func canonicalItemID(id string) string {
-	if _, source, ok := proto.ParseSegmentItemID(id); ok {
-		id = source
-	}
-	if i := strings.LastIndexByte(id, '#'); i >= 0 {
-		id = id[:i]
-	}
-	return id
+	return assistantshare.CanonicalItemStem(id)
 }
 
 // OwnerReceiptStore reads durable write-once owner-typed text receipts (assistant_share_receipts).
@@ -52,9 +43,11 @@ type OwnerReceipts struct {
 	firstTurnRows []int
 	// loadComplete is false when a required receipt/segment lookup failed, so fallback claims must stay disabled.
 	loadComplete bool
-	// clearFloorSeq is the logical conversation's clear floor (0 when none). A nonzero floor omits pre-clear items
-	// from the page while their receipts remain loaded, so fallback claims must be disabled for such reads.
-	clearFloorSeq int
+	// clearFloor reports that the logical conversation has an accepted clear floor. A clear omits pre-clear items
+	// from the page while their receipts remain loaded (including root-scoped rows), so fallback claims must be
+	// disabled for such reads. An explicit zero-offset boundary (ClearFloorSeq pointer to 0) still counts: it may
+	// be paired with a positive ClearFloorOrdinal that drops older segments even though no positive seq is stored.
+	clearFloor bool
 }
 
 // Logical segment scope for a receipt row. The logical root pair is unrestricted: app sends recorded there are
@@ -309,8 +302,8 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		}
 	}
 	out := newOwnerReceipts(rows, pairSeg, loadComplete)
-	if lc != nil && lc.ClearFloorSeq != nil && *lc.ClearFloorSeq > 0 {
-		out.clearFloorSeq = *lc.ClearFloorSeq
+	if lc != nil && (lc.ClearFloorSeq != nil || lc.ClearFloorOrdinal > 0) {
+		out.clearFloor = true
 	}
 	return out
 }
@@ -395,7 +388,7 @@ func (o Options) ReadMessages(
 	}
 	var pending []pendingItem
 	flush := func() assistantwire.AssistantMessagesResult {
-		batch.SetFallbackEnabled(receipts.loadComplete && receipts.clearFloorSeq == 0 &&
+		batch.SetFallbackEnabled(receipts.loadComplete && !receipts.clearFloor &&
 			startAfter == 0 && since.IsZero() && !truncated)
 		batch.Resolve()
 		// Persist each unique fallback binding before projecting so the claim is cross-read one-to-one.

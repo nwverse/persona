@@ -1196,3 +1196,70 @@ func TestReadMessagesClearFloorDisablesFallback(t *testing.T) {
 		t.Fatalf("clear-floor read persisted a claim: %v", store.claims)
 	}
 }
+
+// TestReadMessagesZeroOffsetClearFloorDisablesFallback covers an accepted clear that starts at offset 0: the
+// persisted floor seq can be an explicit pointer to zero while ClearFloorOrdinal stays positive. Either signal
+// must disable fallback, because root-scoped receipts remain loaded and could be paired with post-clear items.
+func TestReadMessagesZeroOffsetClearFloorDisablesFallback(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		lc   *db.LogicalConversation
+	}{
+		{
+			name: "explicit_zero_seq_pointer",
+			lc: func() *db.LogicalConversation {
+				zero := 0
+				return &db.LogicalConversation{
+					MachineID: "mac", SessionID: "root", ClearFloorSeq: &zero,
+					Segments: []logwire.Segment{
+						{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+						{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+					},
+				}
+			}(),
+		},
+		{
+			name: "positive_ordinal_without_seq",
+			lc: &db.LogicalConversation{
+				MachineID: "mac", SessionID: "root", ClearFloorOrdinal: 1,
+				Segments: []logwire.Segment{
+					{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+					{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rcpt := fallbackReceipt(t, "app-1", "Shared phrase.", created)
+			store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+				{"mac", "root"}: {rcpt},
+			}}}
+			it := proto.Item{
+				Seq: 11, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText,
+				ID: "segment:seg2:line-post#0", Text: "Shared phrase.",
+			}
+			call := func(_ context.Context, _, _ string, _ any, out any) error {
+				res := out.(*struct {
+					Items     []proto.Item `json:"items"`
+					MoreAfter bool         `json:"more_after"`
+				})
+				res.Items = []proto.Item{it}
+				return nil
+			}
+			opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+				Logical(func(_, _ string) (*db.LogicalConversation, error) { return tc.lc, nil }, nil)
+			res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Messages) != 1 || res.Messages[0].Origin != "" {
+				t.Fatalf("zero-offset clear floor must not fallback-claim: %+v", res.Messages)
+			}
+			if len(store.claims) != 0 {
+				t.Fatalf("zero-offset clear floor persisted a claim: %v", store.claims)
+			}
+		})
+	}
+}

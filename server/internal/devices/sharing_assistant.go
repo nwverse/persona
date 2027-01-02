@@ -128,8 +128,11 @@ func LoadAssistantSegmentsFromDB(ctx context.Context, database *db.DB, machine, 
 				}
 			}
 			if r.ItemID != "" {
-				if _, exists := receipts[r.ItemID]; !exists {
-					receipts[r.ItemID] = r.OwnerTypedText
+				// Scope the stem to the physical pair the receipt was loaded from: a logical share merges
+				// several segments into one projection, and the same line stem can recur in another session.
+				key := assistantshare.ScopedReceiptItemKey(m, sid, r.ItemID)
+				if _, exists := receipts[key]; !exists {
+					receipts[key] = r.OwnerTypedText
 				}
 			}
 		}

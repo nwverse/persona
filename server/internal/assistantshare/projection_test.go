@@ -369,6 +369,78 @@ func TestProjectPrefersOwnerTypedReceipt(t *testing.T) {
 	}
 }
 
+// TestProjectItemIDReceiptMatchesPartSuffixedItem verifies an owner receipt bound to the bare line stem (the
+// session.echo backfill / fallback claim form) still verifies a ledger item whose id carries a "#<part>" suffix.
+// The receipt key is scoped to the segment's physical pair exactly as LoadAssistantSegmentsFromDB builds it.
+func TestProjectItemIDReceiptMatchesPartSuffixedItem(t *testing.T) {
+	receiptText := "Owner typed phrase."
+	key := assistantshare.ScopedReceiptItemKey("m1", "phys-1", "line-1")
+	res := assistantshare.Project(
+		assistantshare.NewConversationInput("m1", "conv-itemid-receipt").
+			WithOrigin("user").
+			WithLogicalState(1, 0, false, false, true).
+			WithReceipts(map[string]string{key: receiptText}).
+			WithSegments(baseSegment(
+				ledgerItem("line-1#0", 1, 0, false, proto.Item{
+					Role: "user", Kind: proto.KindText, Text: "Owner typed phrase.",
+				}),
+				ledgerItem("a1", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Reply"}),
+			)),
+		nil,
+	)
+	if !res.Complete() || len(res.Messages()) != 2 {
+		t.Fatalf("part-suffixed item id receipt should keep the turn: complete=%v msgs=%+v omissions=%+v",
+			res.Complete(), res.Messages(), res.OmissionCounts())
+	}
+	if got := res.Messages()[0].Message.Text; got != receiptText {
+		t.Fatalf("message text = %q, want receipt text %q", got, receiptText)
+	}
+	if res.OmissionCounts()[assistantshare.OmissionIncompleteOrUnclosed] != 0 {
+		t.Fatalf("receipted incomplete turn was omitted: %+v", res.OmissionCounts())
+	}
+}
+
+// TestProjectItemIDReceiptDoesNotCrossPhysicalSegmentScope ensures a stem receipt loaded for one physical pair
+// cannot verify a same-stem item in another segment's physical session.
+func TestProjectItemIDReceiptDoesNotCrossPhysicalSegmentScope(t *testing.T) {
+	// The receipt belongs to phys-other; the projected segment here is phys-1.
+	key := assistantshare.ScopedReceiptItemKey("m1", "phys-other", "line-1")
+	res := assistantshare.Project(
+		assistantshare.NewConversationInput("m1", "conv-itemid-scope").
+			WithOrigin("user").
+			WithLogicalState(1, 0, false, false, true).
+			WithReceipts(map[string]string{key: "Owner typed phrase."}).
+			WithSegments(baseSegment(
+				ledgerItem("line-1#0", 1, 0, false, proto.Item{
+					Role: "user", Kind: proto.KindText, Text: "Owner typed phrase.",
+				}),
+				ledgerItem("a1", 2, 0, true, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Reply"}),
+			)),
+		nil,
+	)
+	if res.OmissionCounts()[assistantshare.OmissionIncompleteOrUnclosed] == 0 {
+		t.Fatalf("cross-segment stem receipt must not verify this item: omissions=%+v msgs=%+v",
+			res.OmissionCounts(), res.Messages())
+	}
+}
+
+// TestCanonicalItemStem covers the shared stem rule the writer and share reader both apply.
+func TestCanonicalItemStem(t *testing.T) {
+	cases := map[string]string{
+		"line-1":                 "line-1",
+		"line-1#0":               "line-1",
+		"line-1#12":              "line-1",
+		"segment:seg-2:line-1#0": "line-1",
+		"segment:seg-2:line-1":   "line-1",
+		"":                       "",
+	}
+	for in, want := range cases {
+		if got := assistantshare.CanonicalItemStem(in); got != want {
+			t.Fatalf("CanonicalItemStem(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestProjectFirstTurnReceiptAndTruncatedContext(t *testing.T) {
 	// First turn launched without a client_msg_id whose wrapped ledger row exceeded 64 KB
 	// (complete=false) must still publish the recorded owner-typed text and disclose hidden context.

@@ -945,7 +945,7 @@ func Project(input ConversationInput, previous *Frontier) Result {
 		})
 	}
 
-	explicitReceiptOf := func(it proto.Item) (string, bool) {
+	explicitReceiptOf := func(seg SegmentInput, it proto.Item) (string, bool) {
 		if len(input.receipts) == 0 {
 			return "", false
 		}
@@ -955,7 +955,10 @@ func Project(input ConversationInput, previous *Frontier) Result {
 			}
 		}
 		if it.ID != "" {
-			if text, ok := input.receipts[it.ID]; ok {
+			// Receipt item ids are canonical physical stems (possibly written before a "#<part>" suffix);
+			// scope the lookup to this segment's physical pair so a reused stem cannot match another segment.
+			key := ScopedReceiptItemKey(seg.machineID, seg.physicalSessionID, it.ID)
+			if text, ok := input.receipts[key]; ok {
 				return text, true
 			}
 		}
@@ -1033,7 +1036,7 @@ func Project(input ConversationInput, previous *Frontier) Result {
 				isFirstUserTurn := !seenUserTurn
 				seenUserTurn = true
 
-				receiptText, hasReceipt := explicitReceiptOf(it)
+				receiptText, hasReceipt := explicitReceiptOf(seg, it)
 
 				var parsedInjected *proto.Injected
 				var src, dsrc *proto.MessageSource
