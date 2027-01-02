@@ -198,6 +198,10 @@ func (c *Component) canonical(machine string) string {
 	return machine
 }
 
+// CanonicalMachine returns the canonical machine id as the manager keeps it through the active device layer
+// (preserving logical conversation root ids when wrapped by LogicalDevices), or machine itself without a device layer.
+func (c *Component) CanonicalMachine(machine string) string { return c.canonical(machine) }
+
 func (c *Component) physicalLogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
 	if st == nil {
 		return nil, nil
