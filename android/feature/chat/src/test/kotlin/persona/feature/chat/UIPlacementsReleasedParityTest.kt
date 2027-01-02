@@ -43,6 +43,7 @@ class UIPlacementsReleasedParityTest {
         "core/messages.workspace-toolbar" to UIPlacementCountRule.Overflow,
         "core/todos.calendar-options" to UIPlacementCountRule.None,
         "core/published.card-actions" to UIPlacementCountRule.None,
+        "core/settings.meeting-auto-join" to UIPlacementCountRule.None,
         "core/conversation.delivery-actions" to UIPlacementCountRule.None,
         "core/web-and-document-preview.toolbar" to UIPlacementCountRule.Overflow,
         "core/conversation.header-overflow" to UIPlacementCountRule.None,
@@ -207,6 +208,10 @@ class UIPlacementsReleasedParityTest {
                         val actualVis = mapOf(MessageProcessBlock.BackgroundActivity.id.raw to MessageProcessBlock.BackgroundActivity.defaultVisibility)
                         assertEquals("$regionId (${form.clientScope.raw}) visibility", actualVis, gen.entries.associate { it.id to it.visibility })
                     }
+                    "core/settings.meeting-auto-join" -> {
+                        val actualVis = MeetingAutoJoinEntry.entries.associate { it.id.raw to null.meetingAutoJoinVisibility(form) }
+                        assertEquals("$regionId (${form.clientScope.raw}) visibility", actualVis, gen.entries.associate { it.id to it.visibility })
+                    }
                     "core/composer.actions" -> {
                         val composer = ChatActionPlacement(null, form, ComposerTool.region)
                         val toolEntries = ComposerTool.entries + ComposerFixedSlot.entries
@@ -238,7 +243,7 @@ class UIPlacementsReleasedParityTest {
 
         // Assert 100% coverage of UIPlacementsReleasedGen.regions (either checked or skipped with reason).
         assertEquals(UIPlacementsReleasedGen.regions.keys, checked + skippedRegions.keys)
-        assertEquals(27, checked.size)
+        assertEquals(28, checked.size)
     }
 
     private fun assertRegionMetadata(regionId: String, gen: UIPlacementReleasedRegion) {

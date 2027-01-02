@@ -31,6 +31,7 @@ import androidx.navigation3.runtime.NavKey
 import persona.core.contracts.api.ExternalSourcesApi
 import persona.core.contracts.api.BindPrompt
 import persona.core.contracts.api.ChannelDetail
+import persona.core.contracts.api.ChannelFeature
 import persona.core.contracts.api.ChannelManagement
 import persona.core.contracts.api.HubChannel
 import persona.core.designsystem.*
@@ -158,12 +159,13 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
     }
     val detail = state.detail
     val channel = detail?.channel
+    val meetingRules = rememberMeetingRulesSection(remember(channels) { channels.meetingRules }, channel, scope)
     val externalHost = rememberEmbeddedExternalSourcesHost(
         api = externalSources.takeIf { channel != null && channel.installed && channel.kind != "app" },
         connectorId = channelId,
     )
     JListPage(title = channel?.label ?: stringResource(R.string.settings_src_channels_title), onBack = onBack, largeTitle = false,
-        refreshing = state.loading && detail != null, onRefresh = { scope.launch { model.load() } }) {
+        refreshing = state.loading && detail != null, onRefresh = { scope.launch { model.load(); meetingRules?.model?.load(quiet = true) } }) {
         header(res, channelId, state, onRetry = { scope.launch { model.load() } })
         state.conflict?.let { conflict ->
             item("channel-conflict") {
@@ -198,7 +200,7 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
             }
             if (ChannelText.binds(channel)) binding(res, channel, state, model, onUnbind = { unbinding = true }, scope = scope)
             if (editable && state.effectiveTarget != null) target(res, state.effectiveTarget, onPick = { picking = true }, busy = state.busy != null)
-            if (editable && channel.features.isNotEmpty()) features(channel, state, model, scope)
+            if (editable && channel.features.isNotEmpty()) features(channel, state, model, scope, meetingRules)
             recent(res, detail)
             abilities(res, channel)
             if (editable && channel.state == "connected") item("test") {
@@ -402,10 +404,21 @@ private fun LazyListScope.target(res: Resources, target: persona.core.contracts.
     }
 }
 
-private fun LazyListScope.features(channel: HubChannel, state: ChannelState, model: ChannelModel, scope: kotlinx.coroutines.CoroutineScope) {
+private fun LazyListScope.features(channel: HubChannel, state: ChannelState, model: ChannelModel, scope: kotlinx.coroutines.CoroutineScope,
+    meetingRules: MeetingRulesSection? = null) {
     item("features-title") { JSectionHeader(stringResource(R.string.settings_src_channel_features)) }
-    itemsIndexed(channel.features, key = { _, it -> "feature-${it.id}" }) { index, feature ->
-        JGroupItem(GroupPosition.of(index, channel.features.size)) {
+    // The auto-join rules go right under the switch they depend on; the switches after it, if any, follow them.
+    val above = if (meetingRules == null) channel.features.size else channel.features.indexOfFirst { it.id == MeetingsFeature } + 1
+    featureSwitches(channel.features.take(above), state, model, scope)
+    if (meetingRules == null) return
+    meetingRulesItems(meetingRules, busy = state.busy != null, scope)
+    featureSwitches(channel.features.drop(above), state, model, scope, Modifier.padding(top = Tokens.Space.l))
+}
+
+private fun LazyListScope.featureSwitches(features: List<ChannelFeature>, state: ChannelState, model: ChannelModel,
+    scope: kotlinx.coroutines.CoroutineScope, first: Modifier = Modifier) {
+    itemsIndexed(features, key = { _, it -> "feature-${it.id}" }) { index, feature ->
+        JGroupItem(GroupPosition.of(index, features.size), if (index == 0) first else Modifier) {
             JSwitchRow(feature.title.ifBlank { feature.id }, state.effectiveFeatureOn(feature), { on -> scope.launch { model.setFeature(feature.id, on) } },
                 subtitle = feature.description?.takeIf { it.isNotBlank() }, enabled = state.busy == null)
         }

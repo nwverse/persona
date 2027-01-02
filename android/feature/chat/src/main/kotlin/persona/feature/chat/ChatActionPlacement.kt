@@ -116,6 +116,30 @@ enum class MessageProcessBlock(
 }
 
 /**
+ * The Lark bot's auto-join rules for meetings (#34164), drawn by Settings › Channels › Lark bot under Join online
+ * meetings. Its entry belongs to the Lark module, so it is declared with the other `module/` entries here, where the
+ * placement parity check reads literal ids. Hidden until the owner shows it in Settings › Interface layout.
+ */
+enum class MeetingAutoJoinEntry(
+    val id: UIPlacementID,
+    val defaultVisibility: UIPlacementVisibility = UIPlacementVisibility.Hidden,
+) {
+    Rules(UIPlacementID("module/lark/meeting-auto-join"));
+
+    companion object {
+        val region = UIPlacementRegion(
+            UIPlacementRegionID("core/settings.meeting-auto-join"), entries.mapTo(mutableSetOf()) { it.id },
+            nativeVisibility = entries.associate { it.id to it.defaultVisibility },
+        )
+    }
+}
+
+/** Whether the rules show in [form]; the default until the layout is read, and on a Hub that does not offer them to Android. */
+fun UIPlacementSnapshot?.meetingAutoJoinVisibility(form: UIPlacementFormFactor): UIPlacementVisibility =
+    this?.project(MeetingAutoJoinEntry.region, form)?.entries?.firstOrNull { it.id == MeetingAutoJoinEntry.Rules.id }?.visibility
+        ?: MeetingAutoJoinEntry.Rules.defaultVisibility
+
+/**
  * Effective visibility of the background-activity fold leaf for [form], or null when the Hub does not advertise the
  * leaf for Android (an older Hub). The chat fold prefers this governed value over the legacy
  * `assistant.main_background_folded` boolean (#36137). This is a direct snapshot projection, not a shell action

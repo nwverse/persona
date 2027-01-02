@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings › Channels › Lark bot: the auto-join rules for online meetings; words shared with the web (settings-feishubot rules_*). -->
+<resources>
+    <string name="settings_meeting_rules_title">Join meetings automatically</string>
+    <string name="settings_meeting_rules_needs_join">Turn on Join online meetings above to let Persona join meetings by your rules.</string>
+    <string name="settings_meeting_rules_loading">Loading your rules…</string>
+    <string name="settings_meeting_rules_failed">Couldn’t load your auto-join rules.</string>
+    <string name="settings_meeting_rules_retry">Try again</string>
+    <string name="settings_meeting_rules_intro">Besides the meetings you pick, Persona joins the Feishu meetings these rules match in your calendar, up to a week ahead. Each rule is off until you turn it on.</string>
+    <string name="settings_meeting_rules_organizer">Meetings I organize</string>
+    <string name="settings_meeting_rules_organizer_hint">Every meeting you set up in your Feishu calendar.</string>
+    <string name="settings_meeting_rules_by_title">Meetings with these words in the title</string>
+    <string name="settings_meeting_rules_by_title_hint">Any meeting whose title contains one of your words.</string>
+    <string name="settings_meeting_rules_accepted">Every meeting I accept</string>
+    <string name="settings_meeting_rules_accepted_hint">Every meeting you said yes to in your Feishu calendar.</string>
+    <string name="settings_meeting_rules_words">Words</string>
+    <string name="settings_meeting_rules_words_hint">Separate words with commas. Capital letters don’t matter.</string>
+    <string name="settings_meeting_rules_words_needed">Add at least one word and save to turn this rule on.</string>
+    <string name="settings_meeting_rules_words_placeholder">e.g. review, weekly sync</string>
+    <string name="settings_meeting_rules_save">Save</string>
+    <string name="settings_meeting_rules_never">Never join automatically</string>
+    <string name="settings_meeting_rules_declined">Meetings you declined are never joined automatically. These apply to every rule:</string>
+    <string name="settings_meeting_rules_exclude">Titles containing</string>
+    <string name="settings_meeting_rules_exclude_hint">Meetings whose title contains one of these words.</string>
+    <string name="settings_meeting_rules_exclude_placeholder">e.g. 1:1, interview</string>
+    <string name="settings_meeting_rules_skip_private">Skip private events</string>
+    <string name="settings_meeting_rules_skip_private_hint">Events marked private in your calendar.</string>
+    <string name="settings_meeting_rules_skip_unanswered">Skip meetings I haven’t answered</string>
+    <string name="settings_meeting_rules_skip_unanswered_hint">Invitations you haven’t accepted, declined or answered maybe.</string>
+    <string name="settings_meeting_rules_coming_up">Coming up</string>
+    <string name="settings_meeting_rules_coming_up_hint">Skip one to keep Persona out of it. No rule will add it again.</string>
+    <string name="settings_meeting_rules_no_matches">No meeting in the next week matches your rules yet. Persona checks your calendar every 15 minutes.</string>
+    <string name="settings_meeting_rules_calendar_needed">Persona can’t read your Feishu calendar yet. Allow it under Online meetings on the Meetings page.</string>
+    <string name="settings_meeting_rules_calendar_unavailable">Persona can’t read your Feishu calendar on this server, so no rule can book a meeting yet.</string>
+    <string name="settings_meeting_rules_why_organizer">you organize it</string>
+    <string name="settings_meeting_rules_why_title">title matches</string>
+    <string name="settings_meeting_rules_why_accepted">you accepted it</string>
+    <string name="settings_meeting_rules_unnamed">Meeting</string>
+    <string name="settings_meeting_rules_skip">Skip</string>
+    <string name="settings_meeting_rules_skip_named">Skip %1$s</string>
+    <string name="settings_meeting_rules_show_all">Show all</string>
+    <string name="settings_meeting_rules_save_failed">Couldn’t save your rules: %1$s</string>
+    <string name="settings_meeting_rules_skip_failed">Couldn’t skip that meeting: %1$s</string>
+    <plurals name="settings_meeting_rules_words_too_many">
+        <item quantity="one">Use %1$d word or fewer.</item>
+        <item quantity="other">Use %1$d words or fewer.</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_words_too_long">
+        <item quantity="one">Keep each word to %1$d character.</item>
+        <item quantity="other">Keep each word to %1$d characters or fewer.</item>
+    </plurals>
+    <plurals name="settings_meeting_rules_more">
+        <item quantity="one">%1$d more meeting</item>
+        <item quantity="other">%1$d more meetings</item>
+    </plurals>
+</resources>

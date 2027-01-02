@@ -35,7 +35,7 @@ import persona.core.moduleapi.project
 /**
  * Verifies that receiving server `resolved` where every entry has `source = released` (constructed from
  * [UIPlacementsReleasedGen]) produces the exact same Android visibility, ordering, menu grouping, composer model
- * variant, and background-activity legacy fallback as having no placement data (`snapshot = null`) across all 27
+ * variant, and background-activity legacy fallback as having no placement data (`snapshot = null`) across all 28
  * Android regions and both form factors (#42204, #42275, #42226).
  */
 class UIPlacementResolvedUnadoptedParityTest {
@@ -138,6 +138,9 @@ class UIPlacementResolvedUnadoptedParityTest {
                         assertEquals("$scopeLabel reversed order", baseline.order(nativeOrder.reversed()) { it.id }, resolved.order(nativeOrder.reversed()) { it.id })
                     }
 
+                    "core/settings.meeting-auto-join" ->
+                        assertEquals("$scopeLabel meetingAutoJoinVisibility", null.meetingAutoJoinVisibility(form), snapshot.meetingAutoJoinVisibility(form))
+
                     "core/message.process-blocks" -> {
                         // Unadopted released entry must not override the user's legacy background-activity boolean.
                         assertNull("$scopeLabel backgroundActivityVisibility must stay null", snapshot.backgroundActivityVisibility(form))
@@ -214,7 +217,7 @@ class UIPlacementResolvedUnadoptedParityTest {
         }
 
         assertEquals(UIPlacementsReleasedGen.regions.keys, checked)
-        assertEquals(27, checked.size)
+        assertEquals(28, checked.size)
     }
 
     @Test

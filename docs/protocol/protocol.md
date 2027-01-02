@@ -9391,7 +9391,8 @@ The owner's own rules make the assistant join meetings they did not pick one by 
 the owner turns it on; with none on, the assistant joins only the meetings the owner picked or booked. The rules are
 kept per provider, for the account the provider joins meetings for (`server/internal/meetings/rules.go`), and read and
 set with `GET` and `PUT /api/v1/meetings/rules` (`MeetingRuleSet`, `schema/wire/meetings.schema.json`). The web sets
-them under the Feishu bot's **Join online meetings** ([web.md](../web/web.md) "Auto-join rules").
+them under the Feishu bot's **Join online meetings** ([web.md](../web/web.md) "Auto-join rules"), and so does Android
+([android.md](../android/android.md) "Auto-join rules for meetings").
 
 - **The rules.** One of each kind: `organizer`, the meetings the owner organizes; `title`, the meetings whose title
   contains one of its keywords (any case; on only with at least one); `accepted`, every meeting the owner accepted. A

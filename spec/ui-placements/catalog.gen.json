@@ -25398,6 +25398,34 @@
       "domain": "secondary",
       "count_rule": "none",
       "scopes": {
+        "android:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/lark/meeting-auto-join"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/lark/meeting-auto-join"
+            ]
+          }
+        },
+        "android:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/lark/meeting-auto-join"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/lark/meeting-auto-join"
+            ]
+          }
+        },
         "web:compact": {
           "released": {
             "count_rule": "none",
@@ -25431,6 +25459,22 @@
         {
           "id": "module/lark/meeting-auto-join",
           "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "hidden"

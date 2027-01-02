@@ -98,6 +98,8 @@ interface ConversationPlacements {
     @Composable fun messages(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection
     /** Message process-block controls, e.g. the two-state background-activity fold switch (#36137). */
     @Composable fun processBlocks(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection? = null
+    /** The Lark bot's auto-join rules in Settings › Channels: shown in their place there, or hidden. */
+    @Composable fun meetingAutoJoin(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection? = null
     @Composable fun hasPrompts(): Boolean
     @Composable fun prompts(form: UIPlacementFormFactor): PromptSection?
 }
@@ -169,6 +171,7 @@ internal fun InterfaceLayoutSettingsPage(
                 secondaryPlacementGroups.forEach { group ->
                     item(key = group.title) { SecondaryPagePlacementSettings(editor, group) }
                 }
+                item("meeting-auto-join-placement") { MeetingAutoJoinPlacementSettings(editor) }
             }
         }
         JToastHost(toast, Modifier.align(Alignment.TopCenter))
@@ -544,6 +547,7 @@ private fun knownRegionLabelRes(regionId: UIPlacementRegionID): Int? = when (reg
     "core/message.footer" -> R.string.settings_layout_message_actions
     "core/message.process-blocks" -> R.string.settings_layout_message_process_blocks
     "core/composer.saved-prompts" -> R.string.settings_layout_prompt_title
+    "core/settings.meeting-auto-join" -> R.string.settings_feishu_bot_title
     else -> secondaryRegionLabelsById[regionId]
 }
 
@@ -609,6 +613,7 @@ private fun conversationEntryLabels(
     sections += placements.messages(state, form)
     sections += placements.composer(state, form)
     sections += placements.processBlocks(state, form)
+    sections += placements.meetingAutoJoin(state, form)
     if (placements.hasPrompts()) sections += placements.prompts(form)?.options
     return sections.filterNotNull().flatMap { it.rows }.associate { it.id to it.title }
 }
@@ -687,6 +692,7 @@ private fun knownOverallEntryLabel(entryId: UIPlacementID): Int? = when (entryId
     "core/composer.expand" -> persona.core.designsystem.R.string.designsystem_composer_expand
     "core/composer.model" -> R.string.settings_layout_entry_model
     "module/voice/dictation" -> R.string.settings_layout_entry_dictate
+    "module/lark/meeting-auto-join" -> R.string.settings_layout_action_meeting_rules
     else -> null
 }
 
@@ -1024,6 +1030,14 @@ fun MessageProcessBlockPlacementSettings(editor: UIPlacementEditor, collapsible:
             stringResource(R.string.settings_layout_background_activity_hint), section.rows,
             collapsible = collapsible, restore = section.restore,
         )
+    }
+}
+
+/** The Lark bot's auto-join rules: shown under Join online meetings in the bot's settings, or hidden. */
+@Composable
+fun MeetingAutoJoinPlacementSettings(editor: UIPlacementEditor, collapsible: Boolean = true) {
+    ChatToolPlacementSettings(editor, stringResource(R.string.settings_feishu_bot_title), collapsible) { state, form ->
+        LocalConversationPlacements.current?.meetingAutoJoin(state, form)
     }
 }
 

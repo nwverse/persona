@@ -26,6 +26,7 @@ import persona.core.moduleapi.globalVisibilityTarget
 import persona.core.moduleapi.moveBefore
 import persona.core.moduleapi.restoreGlobalRegion
 import persona.core.moduleapi.restoreRegion
+import persona.core.moduleapi.secondaryPlacementSnapshot
 import persona.core.moduleapi.visibilityTarget
 import persona.feature.chat.ChatActionPlacement
 import persona.feature.chat.ComposerModelVariant
@@ -35,10 +36,12 @@ import persona.feature.chat.ConversationHeaderAction
 import persona.feature.chat.ConversationShell
 import persona.feature.chat.LocalSavedPromptPlacements
 import persona.feature.chat.LocalSavedPrompts
+import persona.feature.chat.MeetingAutoJoinEntry
 import persona.feature.chat.MessageFooterAction
 import persona.feature.chat.MessageProcessBlock
 import persona.feature.chat.SavedPromptPlacement
 import persona.feature.chat.backgroundActivityVisibility
+import persona.feature.chat.meetingAutoJoinVisibility
 import persona.feature.settings.ConversationPlacements
 import persona.feature.settings.PlacementRow
 import persona.feature.settings.PlacementSection
@@ -114,6 +117,29 @@ internal object AppConversationPlacements : ConversationPlacements {
             choiceLabels = choiceLabels,
         )
         return PlacementSection(listOf(row), preview?.restoreGlobalRegion(region))
+    }
+
+    @Composable
+    override fun meetingAutoJoin(state: UIPlacementEditorState, form: UIPlacementFormFactor): PlacementSection {
+        val preview = state.secondaryPlacementSnapshot()
+        val region = MeetingAutoJoinEntry.region
+        val id = MeetingAutoJoinEntry.Rules.id
+        // One place under the switch it depends on: shown there or hidden. The region has no pinned budget, so Show
+        // writes More, as the other fixed in-place entries do.
+        val shown = preview.meetingAutoJoinVisibility(form) != UIPlacementVisibility.Hidden
+        val row = PlacementRow(
+            id = id,
+            title = stringResource(R.string.settings_layout_action_meeting_rules),
+            choice = if (shown) UIPlacementVisibility.More else UIPlacementVisibility.Hidden,
+            target = preview?.visibilityTarget(region, form, id),
+            choices = listOf(UIPlacementVisibility.More, UIPlacementVisibility.Hidden),
+            choiceLabels = mapOf(
+                UIPlacementVisibility.More to stringResource(R.string.settings_layout_show),
+                UIPlacementVisibility.Hidden to stringResource(R.string.settings_layout_hidden),
+            ),
+            fixedPosition = true,
+        )
+        return PlacementSection(listOf(row), preview?.restoreRegion(region, form))
     }
 
     @Composable

@@ -3528,6 +3528,32 @@ Verification image removed; see the associated PR.
 
 Verification image removed; see the associated PR.
 
+### Auto-join rules for meetings (#34164)
+
+For an owner whose Lark bot joins online meetings: which meetings Persona joins without being picked one by one. The hub's
+side is [protocol.md](../protocol/protocol.md) "Auto-join rules"; the web's is [web.md](../web/web.md) "Auto-join rules".
+They show in Settings › Channels › Lark bot, right under **Join online meetings**, for a paired bot.
+
+- **Hidden by default**: the optional placement `module/lark/meeting-auto-join` in region `core/settings.meeting-auto-join`.
+  **Settings › Appearance › Interface layout › Other pages › Lark bot › Auto-join rules for meetings › Show** turns it on,
+  once for phones and once for wide windows. While it is hidden the app asks the hub nothing about the rules. A hub whose
+  catalog offers the entry to the web only keeps it hidden and says so there. Hiding it turns no rule off.
+  `MeetingAutoJoinEntry` (`feature:chat`, `ChatActionPlacement.kt`) declares it with the other `module/` entries, and the
+  app hands it to both pages through `ConversationPlacements.meetingAutoJoin`.
+- **Data**: `ChannelManagement.meetingRules` (`MeetingRulesSettings`, `HttpMeetingRules`), for the assistant the page is of.
+  A 404, `meetings_off` or `forbidden` on reading the rules means this hub has none to show, and the section is left out.
+  Any other failure says so with **Try again**.
+- **Page** (`MeetingRulesItems.kt`, `MeetingRulesModel`): with joining off, one inactive row with the reason. With it on,
+  the three rules, the exclusions and, while a rule joins meetings, the meetings the rules booked with **Skip**. They are
+  read when the page shows, on pull to refresh and quietly when the app comes back to the front.
+- **Saving**: a change shows at once and sends the whole set. A refusal puts back what was there, says why in a toast and
+  reads the rules again. A rule kind only the hub knows goes back as it came, so an older app does not turn it off.
+  Word lists are checked before sending (20 words of 40 characters, counted as the hub counts them).
+- **Skipping**: the meeting leaves the list at once and returns to its place on a refusal. Reads that began before a change
+  or a skip are dropped.
+- Tests: `HttpMeetingRulesTest`, `MeetingRulesModelTest`, `MeetingRulesScreenTest` (also pictures in every style, light and
+  dark, in three languages: `build/meeting-rules-shots/`), `MeetingAutoJoinPlacementTest`, `ConversationPlacementSettingsTest`.
+
 ## Hub version (Settings › Hub version, #1746)
 
 Specification [hub-update.md](../operations/hub-update.md) ("In the App"), same content/copy as iOS `HubSettingsPage`, web `HubSettings`. Connection section below hub gains Hub version, version or updating state/New version/New image (`HubUpdateText.summary`, reload home/reconnect, live hub_update). No demo.

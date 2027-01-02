@@ -4,6 +4,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import persona.core.contracts.generated.MeetingBookingID
+import persona.core.contracts.generated.MeetingRuleSet
 
 // Settings for the current assistant (docs/assistant/managers.md "Clients"): every request made through one of these
 // names [manager] (RequestManager), as ProviderSetup.forManager and ModelConfiguration.forManager do, so a page reads
@@ -60,6 +62,15 @@ private class ManagerChannels(private val source: ChannelManagement, private val
     override suspend fun bind(id: String, step: String?, values: Map<String, String>?) = withContext(owner) { source.bind(id, step, values) }
     override suspend fun unbind(id: String) = withContext(owner) { source.unbind(id) }
     override suspend fun test(id: String) = withContext(owner) { source.test(id) }
+    override val meetingRules: MeetingRulesSettings? get() = source.meetingRules?.let { ManagerMeetingRules(it, owner) }
+}
+
+private class ManagerMeetingRules(private val source: MeetingRulesSettings, private val owner: RequestManager) : MeetingRulesSettings {
+    override suspend fun rules() = withContext(owner) { source.rules() }
+    override suspend fun setRules(set: MeetingRuleSet) = withContext(owner) { source.setRules(set) }
+    override suspend fun bookings() = withContext(owner) { source.bookings() }
+    override suspend fun skip(id: MeetingBookingID) = withContext(owner) { source.skip(id) }
+    override suspend fun calendars() = withContext(owner) { source.calendars() }
 }
 
 private class ManagerFeishuBot(private val source: FeishuBotSettings, private val owner: RequestManager) : FeishuBotSettings {
