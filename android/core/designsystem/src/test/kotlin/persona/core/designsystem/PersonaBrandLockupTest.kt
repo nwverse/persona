@@ -116,6 +116,25 @@ class PersonaBrandLockupTest {
         rule.onNodeWithText(PersonaBrandLockup.REPOSITORY).assertIsDisplayed()
     }
 
+    @Test fun statusBarRepoLockupRendersCompactSingleLineMarkAndRepositoryWithoutClickAction() {
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
+                Box(Modifier.width(200.dp).background(PersonaTheme.palette.background).padding(Tokens.Space.xs)) {
+                    PersonaScreenshotRepoLockup()
+                }
+            }
+        }
+        rule.onNodeWithTag("persona-screenshot-repo-lockup", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertHasNoClickAction()
+        rule.onNodeWithTag("persona-screenshot-repo-mark", useUnmergedTree = true)
+            .assertIsDisplayed()
+        rule.onNodeWithTag("persona-screenshot-repo-text", useUnmergedTree = true)
+            .assertIsDisplayed()
+        rule.onNodeWithText(PersonaBrandLockup.REPOSITORY, useUnmergedTree = true)
+            .assertIsDisplayed()
+    }
+
     @Test fun extremeNarrowOrLargeFontDropsRepositoryTextAndKeepsGitHubMarkOnly() {
         val longName = "家庭生活、研究资料与日程整理全能助理"
         rule.setContent {

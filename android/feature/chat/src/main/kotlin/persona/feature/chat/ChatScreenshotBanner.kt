@@ -218,7 +218,8 @@ private data class ScreenshotStageJob(
     val scale: Int,
 )
 
-private sealed interface ScreenshotOverlayState {
+/** Shared state for the floating screenshot Share / Save action overlay (#9578, #53595). */
+sealed interface ScreenshotOverlayState {
     data object Hidden : ScreenshotOverlayState
     data object Preparing : ScreenshotOverlayState
     data class Ready(val output: BrandedScreenshotFile, val thumbnail: ImageBitmap?) : ScreenshotOverlayState
@@ -581,17 +582,22 @@ internal fun ChatScreenshotBannerHost(
 }
 
 /**
- * Lightweight, dismissible floating Share / Save bar shown at the top of the chat after a system
- * screenshot is detected (clear of Android's bottom-left system screenshot preview and composer).
+ * Lightweight, dismissible floating Share / Save bar shown at the top of the window after a system
+ * screenshot is detected (clear of Android's bottom-left system screenshot preview and composers).
+ * Shared between [ChatScreenshotBannerHost] and the app-root screenshot watermark host (#53595).
  */
 @Composable
-private fun ScreenshotBannerOverlay(
+fun ScreenshotBannerOverlay(
     state: ScreenshotOverlayState,
     busy: Boolean,
     onShare: (BrandedScreenshotFile) -> Unit,
     onSave: (BrandedScreenshotFile) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    overlayTag: String = "chat-screenshot-banner-overlay",
+    shareTag: String = "chat-screenshot-banner-share",
+    saveTag: String = "chat-screenshot-banner-save",
+    dismissTag: String = "chat-screenshot-banner-dismiss",
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -601,7 +607,7 @@ private fun ScreenshotBannerOverlay(
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = Tokens.Size.readable)
-            .testTag("chat-screenshot-banner-overlay"),
+            .testTag(overlayTag),
         padding = Tokens.Space.m,
     ) {
         Row(
@@ -664,7 +670,7 @@ private fun ScreenshotBannerOverlay(
                         JButton(
                             text = stringResource(R.string.chat_screenshot_banner_share),
                             onClick = { onShare(state.output) },
-                            modifier = Modifier.testTag("chat-screenshot-banner-share"),
+                            modifier = Modifier.testTag(shareTag),
                             kind = JButtonKind.Primary,
                             size = JButtonSize.Small,
                             icon = PersonaIcons.share,
@@ -673,7 +679,7 @@ private fun ScreenshotBannerOverlay(
                         JButton(
                             text = stringResource(R.string.chat_screenshot_banner_save),
                             onClick = { onSave(state.output) },
-                            modifier = Modifier.testTag("chat-screenshot-banner-save"),
+                            modifier = Modifier.testTag(saveTag),
                             kind = JButtonKind.Secondary,
                             size = JButtonSize.Small,
                             icon = PersonaIcons.down,
@@ -687,7 +693,7 @@ private fun ScreenshotBannerOverlay(
                 icon = PersonaIcons.close,
                 contentDescription = stringResource(R.string.chat_screenshot_banner_close),
                 onClick = onDismiss,
-                modifier = Modifier.testTag("chat-screenshot-banner-dismiss"),
+                modifier = Modifier.testTag(dismissTag),
                 raised = false,
             )
         }

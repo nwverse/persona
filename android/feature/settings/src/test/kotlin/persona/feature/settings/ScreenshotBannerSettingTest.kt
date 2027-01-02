@@ -53,6 +53,7 @@ class ScreenshotBannerSettingTest {
             .assertIsDisplayed()
             .assertIsEnabled()
             .assertIsOff()
+        rule.onNodeWithTag("settings-preview-capture-header").assertIsDisplayed()
         rule.onNodeWithText(PersonaBrandLockup.REPOSITORY, substring = true).assertIsDisplayed()
 
         rule.onNodeWithTag("settings-screenshot-banner").performClick().assertIsOn()
@@ -79,6 +80,7 @@ class ScreenshotBannerSettingTest {
             .assertIsDisplayed()
             .assertIsNotEnabled()
             .assertIsOff()
+        rule.onNodeWithTag("settings-preview-capture-header").assertDoesNotExist()
         rule.onNodeWithText("Android 14", substring = true).assertIsDisplayed()
     }
 }

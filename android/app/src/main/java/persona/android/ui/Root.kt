@@ -284,6 +284,7 @@ private fun PersonaRootContent(
                         },
                     )
                 }
+                AppScreenshotWatermarkHost(blocked = shell.automation)
                 persona.core.designsystem.JToastHost(toast, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = persona.core.designsystem.ToastTopBarClearance), toastDock)
             }
         }

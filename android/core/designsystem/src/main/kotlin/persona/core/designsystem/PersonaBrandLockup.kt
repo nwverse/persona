@@ -6,15 +6,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import kotlin.math.ceil
 
@@ -275,6 +278,51 @@ fun PersonaBannerRow(
                     modifier = Modifier.testTag("persona-banner-repository"),
                 )
             }
+        }
+    }
+}
+
+/**
+ * Compact single-line GitHub mark + repository name used in the phone top status-bar screenshot
+ * watermark (#53595; aligned with iOS `PersonaScreenshotRepoLockup`).
+ *
+ * Fixed at 1x font scale so it matches the fixed-height system status bar and fits cleanly between
+ * the left clock and right signal/battery indicators without overflowing. Purely decorative.
+ */
+@Composable
+fun PersonaScreenshotRepoLockup(
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val palette = PersonaTheme.palette
+    val type = PersonaTheme.type
+    val baseDensity = LocalDensity.current
+    val markSize = if (compact) Tokens.Size.markXS else Tokens.Size.markS
+    val textStyle = if (compact) type.micro else type.labelSmall
+
+    CompositionLocalProvider(LocalDensity provides Density(density = baseDensity.density, fontScale = 1f)) {
+        Row(
+            modifier = modifier
+                .testTag("persona-screenshot-repo-lockup")
+                .clearAndSetSemantics {},
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        ) {
+            JBrandMark(
+                brand = Brand.GitHub,
+                size = markSize,
+                modifier = Modifier.testTag("persona-screenshot-repo-mark"),
+                contentDescription = null,
+                tint = palette.ink2,
+            )
+            Text(
+                text = PersonaBrandLockup.REPOSITORY,
+                style = textStyle,
+                color = palette.ink2,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.testTag("persona-screenshot-repo-text"),
+            )
         }
     }
 }
