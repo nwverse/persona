@@ -135,9 +135,15 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 	return res.Session, err
 }
 
-// startResolvedFrom starts r with params as startResolved does, its custody naming only where the start came from.
-func (s *Service) startResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error) {
-	return s.startResolved(ctx, r, params, launchCustodyMeta{Origin: origin})
+// startResolvedFrom starts r with params under origin using startCtx; when todoTitle is non-empty, it also files a
+// quiet linked to-do with ctx and returns any to-do error without failing the started session.
+func (s *Service) startResolvedFrom(ctx, startCtx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin, todoTitle, todoNotes, machine, cwd string) (proto.Session, string, error, error) {
+	started, err := s.startResolved(startCtx, r, params, launchCustodyMeta{Origin: origin})
+	if err != nil || todoTitle == "" {
+		return started, "", nil, err
+	}
+	todoID, todoErr := s.newLinkedTodo(ctx, todoTitle, todoNotes, machine, started.SessionID, cwd, started.Agent)
+	return started, todoID, todoErr, nil
 }
 
 func isSubagentOrigin(origin string) bool {

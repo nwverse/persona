@@ -584,6 +584,14 @@ var movedClusters = []struct {
 		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
 		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
 	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

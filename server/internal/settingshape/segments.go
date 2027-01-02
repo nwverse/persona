@@ -3,7 +3,9 @@ package settingshape
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -47,26 +49,28 @@ func MarshalFlat(fields any, segments []Segment) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(segments) == 0 {
+		return out, nil
+	}
+	if !isObject(out) {
+		return nil, fmt.Errorf("settingshape: %T does not encode to a JSON object", fields)
+	}
 	declared := declaredNames(reflect.TypeOf(fields))
+	hidden := func(name string) bool {
+		return slices.ContainsFunc(declared, func(d string) bool { return strings.EqualFold(d, name) })
+	}
 	for _, seg := range segments {
 		raw, err := json.Marshal(seg)
 		if err != nil {
 			return nil, err
 		}
-		if slices.ContainsFunc(seg.SegmentKeys(), func(key string) bool { return slices.Contains(declared, key) }) {
-			var members map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &members); err != nil {
-				return nil, err
-			}
-			for _, name := range declared {
-				delete(members, name)
-			}
-			if raw, err = json.Marshal(members); err != nil {
-				return nil, err
-			}
-		}
-		if !isObject(out) || !isObject(raw) {
+		if !isObject(raw) {
 			return nil, fmt.Errorf("settingshape: %T does not encode to a JSON object", seg)
+		}
+		if slices.ContainsFunc(seg.SegmentKeys(), hidden) {
+			if raw, err = dropMembers(raw, hidden); err != nil {
+				return nil, err
+			}
 		}
 		if members := raw[1 : len(raw)-1]; len(members) > 0 {
 			out = out[:len(out)-1]
@@ -117,6 +121,10 @@ func UnmarshalSegments(data []byte, fields any, segments []Segment) error {
 // dropMembers copies the object data without the members drop names. The others keep their order and their repeats, so
 // they decode as they would from data itself. Data that is no object is returned as it is.
 func dropMembers(data []byte, drop func(string) bool) ([]byte, error) {
+	if !json.Valid(data) {
+		var raw json.RawMessage
+		return nil, json.Unmarshal(data, &raw)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
 		return data, err
@@ -127,14 +135,18 @@ func dropMembers(data []byte, drop func(string) bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		keyName, ok := name.(string)
+		if !ok {
+			return nil, fmt.Errorf("settingshape: expected JSON object key, got %T", name)
+		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return nil, err
 		}
-		if drop(name.(string)) {
+		if drop(keyName) {
 			continue
 		}
-		key, err := json.Marshal(name)
+		key, err := json.Marshal(keyName)
 		if err != nil {
 			return nil, err
 		}
@@ -142,6 +154,17 @@ func dropMembers(data []byte, drop func(string) bool) ([]byte, error) {
 			out = append(out, ',')
 		}
 		out = append(append(append(out, key...), ':'), value...)
+	}
+	if end, err := dec.Token(); err != nil {
+		return nil, err
+	} else if end != json.Delim('}') {
+		return nil, fmt.Errorf("settingshape: expected closing }, got %v", end)
+	}
+	if tok, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("settingshape: unexpected trailing token %v", tok)
 	}
 	return append(out, '}'), nil
 }
@@ -153,36 +176,56 @@ func unmarshalSegment(data []byte, seg Segment) error {
 	return json.Unmarshal(data, seg)
 }
 
-// segmentKeys lists the members v's segments own, or nil when v has none.
+// segmentKeys lists the members v's segments own, or nil when v has none. Pointer-to-struct values and types
+// are unwrapped so Preserving[*T] and CheckRoundTrip[*T] match Preserving[T] and CheckRoundTrip[T].
 func segmentKeys(v any) []string {
-	owner, ok := v.(Segmented)
-	if !ok {
-		return nil
+	rv := reflect.ValueOf(v)
+	for rv.IsValid() && rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			break
+		}
+		if owner, ok := rv.Interface().(Segmented); ok {
+			return collectSegmentKeys(owner)
+		}
+		rv = rv.Elem()
 	}
+	if rv.IsValid() && rv.Kind() != reflect.Pointer {
+		if owner, ok := rv.Interface().(Segmented); ok {
+			return collectSegmentKeys(owner)
+		}
+	}
+	if st, ok := structType(reflect.TypeOf(v)); ok {
+		if owner, ok := reflect.New(st).Interface().(Segmented); ok {
+			return collectSegmentKeys(owner)
+		}
+	}
+	return nil
+}
+
+func collectSegmentKeys(owner Segmented) []string {
 	var keys []string
 	for _, seg := range owner.SettingSegments() {
+		if seg == nil {
+			continue
+		}
 		keys = append(keys, seg.SegmentKeys()...)
 	}
 	return keys
 }
 
 // checkSegmentKeys refuses a member of T that two segments, or a segment and a field, both claim. Names compare
-// without case, as encoding/json matches them.
+// without case via strings.EqualFold, as encoding/json matches them.
 func checkSegmentKeys[T any]() error {
 	keys := segmentKeys(new(T))
 	if len(keys) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
-	for _, name := range declaredNames(reflect.TypeFor[T]()) {
-		seen[strings.ToLower(name)] = true
-	}
+	seen := declaredNames(reflect.TypeFor[T]())
 	for _, key := range keys {
-		lower := strings.ToLower(key)
-		if seen[lower] {
+		if slices.ContainsFunc(seen, func(prev string) bool { return strings.EqualFold(prev, key) }) {
 			return fmt.Errorf("JSON member %q is declared twice", key)
 		}
-		seen[lower] = true
+		seen = append(seen, key)
 	}
 	return nil
 }

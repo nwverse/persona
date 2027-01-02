@@ -533,6 +533,13 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "onboard_presets" => {
             return persona_core::onboard_presets::project_json(frame.input.get()).map_err(str::to_owned);
         }
+        "preview_handoff" => {
+            return persona_core::preview_handoff::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "plan_continuation" => {
+            return persona_core::plan_continuation::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "persona_cards" => return persona_core::persona_cards::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

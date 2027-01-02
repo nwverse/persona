@@ -72,7 +72,7 @@ _spec_cs = importlib.util.spec_from_file_location("core_sample", ROOT / "scripts
 cs = importlib.util.module_from_spec(_spec_cs)
 _spec_cs.loader.exec_module(cs)
 
-Failed, TimedOut, check = smoke.Failed, smoke.TimedOut, smoke.check
+Failed, TimedOut, OverallTimedOut, check = smoke.Failed, smoke.TimedOut, smoke.OverallTimedOut, smoke.check
 DOCKER = smoke.DOCKER
 
 DETAIL_PATH = f"/api/v1/extensions/{ID}/-/"
@@ -125,8 +125,9 @@ class ScheduleE2E:
 
     def wait(self, what, seconds, probe, interval=0.25):
         remaining = self.deadline - time.monotonic()
-        seconds = max(1, min(seconds, remaining))
-        deadline = time.monotonic() + seconds
+        if remaining <= 0:
+            raise OverallTimedOut(f"overall budget ({OVERALL_BUDGET_S}s) expired before {what}")
+        deadline = time.monotonic() + min(seconds, remaining)
         while True:
             try:
                 if probe():
@@ -134,9 +135,10 @@ class ScheduleE2E:
             except (OSError, Exception) as exc:
                 if isinstance(exc, (Failed, TimedOut)):
                     raise
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimedOut(what)
-            time.sleep(interval)
+            time.sleep(min(interval, remaining))
 
     def wake_scheduler(self):
         """Wake Manager.scheduleLoop after an out-of-band SQL next_due/lease_until update without waiting up to 30 s

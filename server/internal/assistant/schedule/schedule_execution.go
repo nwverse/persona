@@ -537,21 +537,7 @@ func (c *Component) checkTaskLauncherPurpose(ctx context.Context, machine, provi
 // taskLauncherCatalog takes one authoritative snapshot for a direct launcher or all candidates
 // of a tier, including hidden launchers that the saved configuration explicitly names.
 func (c *Component) taskLauncherCatalog(ctx context.Context, machine string, names ...string) (picker, fits []assistantwire.ConfiguredLauncher, known bool) {
-	stored, known := c.host.Models().StoredLaunchersKnown(ctx)
-	if !known {
-		return nil, nil, false
-	}
-	ctx, cancel := context.WithTimeout(models.WithUnhidden(models.WithManagedSnapshot(ctx, stored), names...), 10*time.Second)
-	defer cancel()
-	picker, known, err := c.host.Models().PickerLaunchersKnown(ctx, machine, "")
-	if err != nil || !known {
-		return nil, nil, false
-	}
-	fits, err = c.host.Models().ScheduledLaunchersOf(ctx, machine, picker)
-	if err != nil {
-		return nil, nil, false
-	}
-	return picker, fits, true
+	return c.host.Models().TaskLauncherCatalog(ctx, machine, names...)
 }
 
 var errTaskEditGone = i18n.Err("assistant-schedule.gone")
