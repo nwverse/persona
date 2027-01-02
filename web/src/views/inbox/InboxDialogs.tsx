@@ -5,30 +5,28 @@ import { defaultManager, otherManager } from "../../lib/manager-choice";
 import { BindingDialog } from "../../features/external-sources/BindingDialog";
 import type { ExternalSourceBindingEditorProps } from "../../features/external-sources/ExternalSourceBindingEditor";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, errorText } from "../../lib/api";
+import { api, errorText } from "../../lib/api";
 import { adoptConversation, sendToSession } from "../../lib/outbox-ask";
 import { baseName, stateOf, unnamedBotChat } from "../../lib/format";
 import { itemKey, unsentReplies, type InboxHandoff, type InboxItem } from "../../lib/inbox";
 import { agentDraft, connectorReference, draftWithAgent, isLark, itemPath, itemRequest, keepDropped, useDroppedChanges, setDone } from "../../lib/inbox-more";
 import { sendReply } from "../../lib/inbox-writes";
 import { generatedReplies } from "./draft-cache";
-import { sessionTargetPath, storedHandOffTarget, type HandOffTarget } from "../../lib/inbox-handoff";
+import { sessionTargetPath, storedHandOffTarget, type HandOffStart, type HandOffTarget } from "../../lib/inbox-handoff";
 import { docChangeKey, docChangeLine, HANDOFF_PRESETS, handOffContext, handOffMessage, keptChanges, openInboxConversation, recordHandOff } from "../../lib/inbox-page";
 import { hasFinePointer, PHONE, useMedia } from "../../lib/viewport";
 import { navigate } from "../../lib/router";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { openNewAgent } from "../../lib/new-agent";
-import { followedBinding, machineLaunchers, pickerLauncher, type PickerTier, type UnavailableLauncher } from "../../lib/launcher-models";
-import { modelPurpose, modelSummary, type ModelBinding } from "../../lib/model-config";
-import { formatFollowDetail, resolveFollowBinding } from "../../lib/new-agent-follow";
+import type { PickerTier } from "../../lib/launcher-models";
 import type { ModelChoice } from "../../lib/new-agent-panel";
-import { readModels } from "../../lib/session-models";
-import { launcherBlock } from "../../lib/launcher-health";
 import { providersPath } from "../../lib/readiness";
 import { settingsHref } from "../settings/nav";
 import { NewAgentModel } from "../NewAgentModel";
+import { NO_CHOICE, useLauncherChoice } from "../launcher-choice";
 import { Segmented } from "../assistant/parts";
 import { refreshAssistant, useStore } from "../../lib/store";
-import type { Launcher, Session } from "../../lib/types";
+import type { Session } from "../../lib/types";
 import { agentTarget } from "../../lib/handoff-memory";
 import { t } from "../../i18n";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
@@ -38,11 +36,13 @@ import { Spark } from "./InboxParts";
 import { useItemReadOnly } from "./item-write-gate";
 import { Target, TARGET_SUB } from "./HandOffTargets";
 import { handoffContent } from "./handoff-content";
+import { HandoffModel } from "./HandoffModel";
 import { HandoffSheet, destinationField } from "./HandoffSheet";
 import { HandoffSearch } from "./HandoffSearch";
 import { validateAgent } from "./handoff-agents";
 import { useHandoffPicker, type PickerChat } from "./handoff-conversations";
-import { handOffs, queueHandOff, recallInboxHandOff, rememberInboxHandOff, targetName } from "./handoff-send";
+import { INBOX_HANDOFF_MODEL, projectInboxDetailToolbar } from "./inbox-detail-toolbar-placements";
+import { HANDOFF_MODEL_FEATURE, handOffs, queueHandOff, recallInboxHandOff, rememberInboxHandOff, targetName } from "./handoff-send";
 import { OutboundSenderPicker, useOutboundSenderSelection, useOutboundToneAdapt } from "../chat/outbound-sender";
 import { invalidateInboxSenders, isEligibleInboxSenderItem, isSenderInvalidationCode, useInboxSenders } from "./outbound-senders";
 import { spaceLabel } from "../../lib/space-name";
@@ -135,79 +135,26 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
   }, [assistant?.machine_id, machines]);
 
   const [agentInstruction, setAgentInstruction] = useState("");
-  const [agentLaunchers, setAgentLaunchers] = useState<Launcher[]>([]);
-  const [agentUnavailable, setAgentUnavailable] = useState<UnavailableLauncher[]>([]);
-  const [agentTiers, setAgentTiers] = useState<PickerTier[]>([]);
-  const [agentConfigured, setAgentConfigured] = useState<ModelBinding | null>(null);
-  const [agentDefaultLabel, setAgentDefaultLabel] = useState("");
-  const [agentLaunchersReady, setAgentLaunchersReady] = useState(false);
-  const [agentLaunchersErr, setAgentLaunchersErr] = useState("");
-  const [agentReloadSeq, setAgentReloadSeq] = useState(0);
-  const [agentChoice, setAgentChoice] = useState<ModelChoice>({ launcher: "", model: "", effort: "" });
+  const [agentChoice, setAgentChoice] = useState<ModelChoice>(NO_CHOICE);
   const [agentTier, setAgentTier] = useState<PickerTier | null>(null);
   const [agentSubmitting, setAgentSubmitting] = useState(false);
   const [agentStarted, setAgentStarted] = useState<InboxHandoff | null>(null);
   const [agentError, setAgentError] = useState("");
 
   useEffect(() => {
-    setAgentChoice({ launcher: "", model: "", effort: "" });
+    setAgentChoice(NO_CHOICE);
     setAgentTier(null);
-    setAgentLaunchers([]);
-    setAgentUnavailable([]);
-    setAgentTiers([]);
-    setAgentConfigured(null);
-    setAgentDefaultLabel("");
-    setAgentLaunchersReady(false);
-    setAgentLaunchersErr("");
     setAgentError("");
   }, [agentMachine, item.manager]);
 
-  useEffect(() => {
-    if (draftMode !== "agent" || !agentMachine) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    setAgentLaunchersReady(false);
-    setAgentLaunchersErr("");
-    const mgr = otherManager(item.manager);
-    Promise.all([
-      machineLaunchers(agentMachine, { purpose: "inbox.agent", manager: mgr, signal }),
-      modelPurpose("inbox.agent", mgr).catch((e) => {
-        if (e instanceof ApiError && e.status === 404) return null;
-        throw e;
-      }),
-    ])
-      .then(([r, config]) => {
-        if (signal.aborted) return;
-        const ls = r.launchers ?? [];
-        const hasUnified = config !== null || Boolean(r.default);
-        const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
-        setAgentLaunchers(ls);
-        setAgentUnavailable(r.unavailable ?? []);
-        setAgentTiers(r.tiers ?? []);
-        setAgentConfigured(effective);
-        setAgentDefaultLabel(config ? modelSummary(config.purpose, config.providers) : "");
-        setAgentLaunchersReady(true);
-      })
-      .catch((e) => {
-        if (!signal.aborted) {
-          setAgentLaunchersErr(errorText(e));
-          setAgentLaunchersReady(true);
-        }
-      });
-    return () => controller.abort();
-  }, [draftMode, agentMachine, item.manager, agentReloadSeq]);
-
-  const agentFollowed = followedBinding(agentChoice.launcher, agentConfigured);
-  const agentRuns = agentLaunchersReady ? pickerLauncher(agentChoice.launcher, agentFollowed) : "";
-  useEffect(() => {
-    if (draftMode !== "agent" || !agentMachine || !agentRuns) return;
-    void readModels(agentMachine, agentRuns, { first: true });
-  }, [draftMode, agentMachine, agentRuns]);
-
-  const agentDefaultLauncher = agentConfigured?.provider?.startsWith("launcher.") ? agentConfigured.provider.slice("launcher.".length) : "";
-  const agentDefaultBlock = agentDefaultLauncher ? launcherBlock(agentLaunchers.find((l) => l.name === agentDefaultLauncher)) : undefined;
-  const agentFollowDetail = agentConfigured ? formatFollowDetail(agentConfigured, agentDefaultLauncher, undefined, agentLaunchers) : "";
-  const noUsableLaunchers = Boolean(agentMachine && agentLaunchersReady && !agentLaunchersErr && agentLaunchers.length === 0);
+  const agentPick = useLauncherChoice({
+    machine: agentMachine,
+    manager: otherManager(item.manager),
+    purpose: "inbox.agent",
+    enabled: draftMode === "agent",
+    choice: agentChoice,
+  });
+  const noUsableLaunchers = Boolean(agentMachine && agentPick.ready && !agentPick.error && agentPick.launchers.length === 0);
   const canStartAgent = !readOnly && Boolean(agentMachine) && !agentSubmitting && !noUsableLaunchers;
 
   const pickAgentChoice = (c: ModelChoice, preset: PickerTier | null = null) => {
@@ -218,7 +165,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
   const pickAgentTier = (x: PickerTier) => {
     pickAgentChoice({ launcher: x.launcher, model: x.model ?? "", effort: x.effort ?? "" }, x);
   };
-  const followAgentDefault = () => pickAgentChoice({ launcher: "", model: "", effort: "" }, null);
+  const followAgentDefault = () => pickAgentChoice(NO_CHOICE, null);
 
   // Save as text changes (the draft card shows it): navigation can unmount without onClose, and sendReply owns
   // clearing/restoring on send.
@@ -424,20 +371,21 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
                   <span className="min-w-0 max-w-full" data-testid="draft-agent-model">
                     <NewAgentModel
                       mid={agentMachine}
+                      manager={otherManager(item.manager)}
                       startHost=""
-                      launchers={agentLaunchers}
-                      ready={agentLaunchersReady}
-                      onRetry={agentLaunchersErr ? () => setAgentReloadSeq((n) => n + 1) : undefined}
+                      launchers={agentPick.launchers}
+                      ready={agentPick.ready}
+                      onRetry={agentPick.error ? agentPick.retry : undefined}
                       choice={agentChoice}
-                      runs={agentRuns}
-                      configured={agentConfigured}
-                      tiers={agentTiers}
-                      unavailable={agentUnavailable}
-                      follow={agentConfigured ? { label: t("inbox-inboxdialogs.agent_follow_row"), active: agentChoice.launcher === "" && !agentChoice.runtime && !agentChoice.channel, detail: agentFollowDetail, warning: agentDefaultBlock?.reason } : undefined}
-                      fallback={agentDefaultLabel || t("chat-modelpill.default_model")}
+                      runs={agentPick.runs}
+                      configured={agentPick.configured}
+                      tiers={agentPick.tiers}
+                      unavailable={agentPick.unavailable}
+                      follow={agentPick.configured ? { label: t("inbox-inboxdialogs.agent_follow_row"), active: agentChoice.launcher === "" && !agentChoice.runtime && !agentChoice.channel, detail: agentPick.followDetail, warning: agentPick.followWarning } : undefined}
+                      fallback={agentPick.defaultLabel || t("chat-modelpill.default_model")}
                       onChoice={(c) => pickAgentChoice(c, null)}
                       onPreset={(name) => {
-                        const x = agentTiers.find((v) => v.name === name);
+                        const x = agentPick.tiers.find((v) => v.name === name);
                         if (x) pickAgentTier(x);
                       }}
                       onFollow={followAgentDefault}
@@ -456,10 +404,10 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
               {noUsableLaunchers && (
                 <p role="alert" className={ERROR} data-testid="draft-agent-no-launchers">{t("inbox-inboxdialogs.agent_no_launchers")}</p>
               )}
-              {agentLaunchersErr && (
+              {agentPick.error && (
                 <p role="alert" className="text-xs text-orange">
                   {t("inbox-inboxdialogs.agent_launchers_failed")}{" "}
-                  <button type="button" onClick={() => setAgentReloadSeq((n) => n + 1)} className="text-accent-ink hover:underline">
+                  <button type="button" onClick={agentPick.retry} className="text-accent-ink hover:underline">
                     {t("inbox-inboxdialogs.agent_retry")}
                   </button>
                 </p>
@@ -587,6 +535,10 @@ export function HandOffDialog({ item, page, onClose, presets = HANDOFF_PRESETS }
   const picker = useHandoffPicker(item, page ?? item, true, remembered);
   const { start } = picker;
   const phone = useMedia(PHONE);
+  const publicPlacements = usePublicUIPlacements();
+  const detailPlacement = useMemo(() => projectInboxDetailToolbar(publicPlacements, phone ? "compact" : "regular"), [publicPlacements, phone]);
+  const canPickStart = useStore((s) => s.features.includes(HANDOFF_MODEL_FEATURE));
+  const [newStart, setNewStart] = useState<HandOffStart>();
   const sheet = Boolean(picker.panel);
   const [picked, setTarget] = useState<HandOffTarget>();
   const target = picked ?? start.target;
@@ -662,7 +614,7 @@ export function HandOffDialog({ item, page, onClose, presets = HANDOFF_PRESETS }
     if (busy || blocked) return;
     const instruction = ask.trim() || presets[0] || "";
     if (target.kind !== "agent") {
-      const job = queueHandOff(item, target, { text: instruction }, { sendNow: true, markDone, page });
+      const job = queueHandOff(item, target, { text: instruction }, { sendNow: true, markDone, page, start: newStart });
       const from = location.href;
       onClose();
       handOffs.view(job, () => location.href === from);
@@ -792,6 +744,13 @@ export function HandOffDialog({ item, page, onClose, presets = HANDOFF_PRESETS }
         {picker.group && <div className="mb-2"><HandoffSearch picker={picker} /></div>}
         {destinations}
       </>}
+      {!blocked && target.kind === "new" && canPickStart && detailPlacement.showHandoffModel && (
+        <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-control bg-field px-3 py-2">
+          <span className="text-xs font-medium text-ink-2">{t("inbox-quick.new_chat_model")}</span>
+          {/* chooses what the new chat starts on (core/inbox.handoff-model) */}
+          <HandoffModel data-ui-placement={INBOX_HANDOFF_MODEL} manager={item.manager} value={newStart} onChange={setNewStart} />
+        </div>
+      )}
       {lookupError && <p role="alert" className={ERROR}>{lookupError}</p>}
       {!phone && picker.note && picker.note !== lookupError && <p role="status" className="px-3 py-2 text-meta text-ink-2">{picker.note}</p>}
       {checkingTarget && <div role="status" className="mt-2"><Loading /></div>}

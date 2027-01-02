@@ -441,12 +441,13 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(71);
+    expect(WORKBENCH_REGIONS.length).toBe(72);
     for (const id of [
       "core/link-routing",
       "core/conversation.header-actions",
       "core/conversation.header-overflow",
       "core/settings.meeting-auto-join",
+      "core/todos.handoff-model",
       "core/composer.attachment-preview-tools",
       "core/message.attachment-actions",
       "core/conversation.side-chat-actions",
@@ -1438,11 +1439,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 4 module-only regions (online-meetings/recording, health-starter/health,
-    // direction-okr/task-workspace, meeting-auto-join/lark) stay hidden when their modules are not registered/enabled.
+    // the 5 module-only regions (online-meetings/recording, health-starter/health,
+    // direction-okr/task-workspace, meeting-auto-join/lark, todos.handoff-model/personal-todos) stay hidden when their modules are not registered/enabled.
     // composer.trailing-actions stays visible because the quota ring has no module dependency.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 22 enabled regions.
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 23 enabled regions.
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 5 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -2705,7 +2706,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The hidden-by-default link routing picker controls (core/link-routing.choose-machine and
     // core/link-routing.remember-rule) add two opt-in hidden entries: 92 + 2 = 94.
     // The opt-in remote preview sign-ins shortcut (core/files.preview-signins) adds one: 94 + 1 = 95.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("95");
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("96");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
@@ -2713,6 +2714,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-snooze:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/inbox.handoff-model:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.decision-reply-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

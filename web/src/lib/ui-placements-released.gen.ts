@@ -1450,6 +1450,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/inbox.detail-status", visibility: "pinned" },
         { id: "core/inbox.reply-quote", visibility: "pinned" },
         { id: "core/inbox.handoff-images", visibility: "hidden" },
+        { id: "core/inbox.handoff-model", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1464,6 +1465,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/inbox.detail-status", visibility: "pinned" },
         { id: "core/inbox.reply-quote", visibility: "pinned" },
         { id: "core/inbox.handoff-images", visibility: "hidden" },
+        { id: "core/inbox.handoff-model", visibility: "hidden" },
       ],
     },
   },
@@ -1762,6 +1764,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/messages.collaboration-next-round", visibility: "hidden" },
         { id: "core/messages.collaboration-chair-advice", visibility: "hidden" },
         { id: "core/messages.collaboration-result-links", visibility: "hidden" },
+      ],
+    },
+  },
+  "core/todos.handoff-model": {
+    "web:compact": {
+      region_id: "core/todos.handoff-model",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "module/personal-todos/handoff-model", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/todos.handoff-model",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "module/personal-todos/handoff-model", visibility: "hidden" },
       ],
     },
   },

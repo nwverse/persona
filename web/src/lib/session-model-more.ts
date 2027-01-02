@@ -12,9 +12,9 @@ import type { ModelForget } from "./session-models";
 import type { Session } from "./types";
 
 /** Forgets an ID typed before (#1644): off the list at once, back where it was when the hub says no. "": done; else why not. */
-export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string): Promise<string> {
+export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string, manager?: string): Promise<string> {
   if (!launcher || isExecutionProviderId(launcher)) return "";
-  const scope = catalogScope(purpose);
+  const scope = catalogScope(purpose, false, manager);
   const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
   const pending = forgetting.get(sharedKey) ?? new Map<string, ModelForget>();
   const existing = pending.get(id);

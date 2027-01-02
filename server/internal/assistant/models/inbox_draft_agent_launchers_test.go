@@ -179,6 +179,37 @@ func TestLaunchersRouteInboxAgentPurpose(t *testing.T) {
 	}
 }
 
+// A hand-off to a new chat offers the presets a Persona chat can run on (#40534), by the chat's fit, not the Inbox Agent's.
+func TestLaunchersRouteAssistantPresets(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.launcherList = []proto.Launcher{
+		{Name: "claude", Agent: "claude", Source: "builtin", Assistant: true},
+		{Name: "cursor", Agent: "cursor", Source: "zshrc"},
+	}
+	if err := s.host.Store().PutSetting(t.Context(), ModelProfilesKey, ModelProfiles{Revision: 1, Profiles: []ModelProfile{{
+		ID: "work", Name: "Work", Tiers: map[string]ModelTier{
+			"core": {Launcher: "claude", Model: "claude-sonnet-4-6", Effort: "medium"}, "terminal": {Launcher: "cursor"}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.host.Store().PutSetting(t.Context(), ModelProfileStateKey, ModelProfileState{Active: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	r := request(s, http.MethodGet, "/api/v1/machines/server/launchers?purpose=assistant&presets=1", "")
+	var body struct {
+		Tiers []struct {
+			Name     string `json:"name"`
+			Launcher string `json:"launcher"`
+		} `json:"tiers"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &body); err != nil || r.Code != http.StatusOK {
+		t.Fatalf("%d %s: %v", r.Code, r.Body, err)
+	}
+	if len(body.Tiers) != 1 || body.Tiers[0].Name != "core" || body.Tiers[0].Launcher != "claude" {
+		t.Fatalf("presets = %+v", body.Tiers)
+	}
+}
+
 func TestModelPickRefusalEnforcesInboxPolicy(t *testing.T) {
 	s, f, _ := modelService(t)
 	extLauncher := proto.ExternalLauncherPrefix + "0123456789abcdef0123456789abcdef"

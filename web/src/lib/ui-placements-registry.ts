@@ -529,7 +529,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "inbox.detail-toolbar-and-reply": [
     {
       ...items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
-        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote", "core/inbox.handoff-images"),
+        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote", "core/inbox.handoff-images",
+        "core/inbox.handoff-model"),
       pendingEntries: ["core/inbox.knowledge", "core/inbox.reply-attachment", "core/inbox.reply-mention"],
       migratedHosts: [
         "web/src/views/inbox/InboxBar.tsx",
@@ -538,6 +539,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/inbox/ConnectorThread.tsx",
         "web/src/views/inbox/LarkComposer.tsx",
         "web/src/views/inbox/InboxHandOff.tsx",
+        "web/src/views/inbox/InboxDialogs.tsx",
+        "web/src/views/inbox/HandoffModel.tsx",
       ],
     },
     protectedSurface("core/inbox.reply-delivery"),
@@ -958,6 +961,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "todos.detail-and-selection-actions": [
     items("core/todos.detail-and-selection-actions", "core/todos.set-stage", "core/todos.resend-ask",
       "module/personal-todos/complete", "module/personal-todos/someday"),
+    {
+      ...items("core/todos.handoff-model", "module/personal-todos/handoff-model"),
+      migratedHosts: ["web/src/modules/personal-todos/PersonalTodoHandOff.tsx"],
+    },
     surface("core/todos.detail"),
   ],
   "todos.list-board-and-calendar": [

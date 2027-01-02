@@ -645,8 +645,12 @@ func (s *Component) pickerTiersForPurpose(ctx context.Context, machine string, l
 			}
 			if slices.Contains(hidden, c.Launcher) {
 				if hiddenList, known, usable := s.hiddenLauncherInventory(ctx, machine, c.Launcher); usable { // hidden still runs (#4661)
-					if purpose == PurposeAgent {
-						if fit, _ := s.MainChatFit(context.WithValue(ctx, InboxAssistantFitKey{}, true), machine, c.Launcher); fit != MainChatFits {
+					if purpose == PurposeAgent || purpose == "assistant" {
+						fitCtx := ctx
+						if purpose == PurposeAgent {
+							fitCtx = context.WithValue(ctx, InboxAssistantFitKey{}, true)
+						}
+						if fit, _ := s.MainChatFit(fitCtx, machine, c.Launcher); fit != MainChatFits {
 							continue
 						}
 					}
@@ -853,7 +857,8 @@ func (c *Component) MachineLauncherRoutes() {
 		if unavailable != nil {
 			out["unavailable"] = unavailable
 		}
-		if purpose == "" || purpose == "agent.new" || purpose == PurposeAgent {
+		// The main chat's own picker has no presets: a hand-off's new chat asks for them (#40534).
+		if purpose == "" || purpose == "agent.new" || purpose == PurposeAgent || purpose == "assistant" && r.URL.Query().Get("presets") == "1" {
 			if purpose == "" || purpose == "agent.new" {
 				// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
 				if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {

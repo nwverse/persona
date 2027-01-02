@@ -21266,7 +21266,8 @@
               "core/inbox.hand-off",
               "core/inbox.detail-status",
               "core/inbox.reply-quote",
-              "core/inbox.handoff-images"
+              "core/inbox.handoff-images",
+              "core/inbox.handoff-model"
             ]
           },
           "recommended": {
@@ -21278,7 +21279,8 @@
               "core/inbox.hand-off",
               "core/inbox.detail-status",
               "core/inbox.reply-quote",
-              "core/inbox.handoff-images"
+              "core/inbox.handoff-images",
+              "core/inbox.handoff-model"
             ]
           }
         },
@@ -21292,7 +21294,8 @@
               "core/inbox.hand-off",
               "core/inbox.detail-status",
               "core/inbox.reply-quote",
-              "core/inbox.handoff-images"
+              "core/inbox.handoff-images",
+              "core/inbox.handoff-model"
             ]
           },
           "recommended": {
@@ -21304,7 +21307,8 @@
               "core/inbox.hand-off",
               "core/inbox.detail-status",
               "core/inbox.reply-quote",
-              "core/inbox.handoff-images"
+              "core/inbox.handoff-images",
+              "core/inbox.handoff-model"
             ]
           }
         }
@@ -21630,6 +21634,27 @@
         },
         {
           "id": "core/inbox.handoff-images",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/inbox.handoff-model",
           "scopes": {
             "web:compact": {
               "released": {
@@ -25274,6 +25299,64 @@
               }
             },
             "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "region_id": "core/todos.handoff-model",
+      "domain": "secondary",
+      "count_rule": "none",
+      "scopes": {
+        "web:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          }
+        },
+        "web:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "module/personal-todos/handoff-model"
+            ]
+          }
+        }
+      },
+      "entries": [
+        {
+          "id": "module/personal-todos/handoff-model",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
               "released": {
                 "visibility": "hidden"
               },

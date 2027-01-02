@@ -20,7 +20,7 @@ import {
 import type { DraftImage } from "../../lib/drafts";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureRoom } from "../../lib/image-limits";
 import { itemKey, type InboxItem } from "../../lib/inbox";
-import { handOffPresets, sessionTargetPath, setTypedAsk, storedHandOffTarget, useTypedAsk, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
+import { handOffPresets, sessionTargetPath, setTypedAsk, storedHandOffTarget, useTypedAsk, type HandOffJob, type HandOffPreset, type HandOffStart, type HandOffTarget } from "../../lib/inbox-handoff";
 import { browserStartKeys } from "../../lib/new-agent";
 import type { OutboxImage } from "../../lib/outbox";
 import { useStore } from "../../lib/store";
@@ -30,12 +30,13 @@ import { AttachmentTray } from "../../ui/AttachmentTray";
 import { cx, EASE, Menu, Spinner, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { PHONE, useMedia } from "../../lib/viewport";
+import { HandoffModel } from "./HandoffModel";
 import { HandoffSheet, destinationField } from "./HandoffSheet";
 import { HandoffSearch } from "./HandoffSearch";
 import type { PickerAgent } from "./handoff-agents";
 import { useHandoffPicker, type PickerChat } from "./handoff-conversations";
-import { HANDOFF_IMAGES_FEATURE, handOffs, handOffToNewAgent, queueHandOff, recallInboxHandOff, targetName } from "./handoff-send";
-import { INBOX_HANDOFF_IMAGES, projectInboxDetailToolbar } from "./inbox-detail-toolbar-placements";
+import { HANDOFF_IMAGES_FEATURE, HANDOFF_MODEL_FEATURE, handOffs, handOffToNewAgent, queueHandOff, recallInboxHandOff, targetName } from "./handoff-send";
+import { INBOX_HANDOFF_IMAGES, INBOX_HANDOFF_MODEL, projectInboxDetailToolbar } from "./inbox-detail-toolbar-placements";
 
 const loadComposerOverlays = () => import("../chat/ComposerOverlays");
 const loadImageScale = () => import("../../lib/image-scale");
@@ -94,6 +95,9 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
   const mountedRef = useRef(true);
   const [dragging, setDragging] = useState(false);
   const canAttachImages = useStore((s) => s.features.includes(HANDOFF_IMAGES_FEATURE));
+  const canPickStart = useStore((s) => s.features.includes(HANDOFF_MODEL_FEATURE));
+  // what a new chat starts on; kept with the destination, so an undone hand-off goes again as it was
+  const [start, setStart] = useState<HandOffStart>();
   const atts = useComposerImages(handOff ? imageDraftKey : null);
   const preparing = useComposerPreparingImages(handOff ? imageDraftKey : null);
   const preparingImages = preparing.length > 0;
@@ -206,7 +210,7 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
 
   const send = (ask: { preset: HandOffPreset } | { text: string; images?: OutboxImage[] }, settleImages?: (restore: boolean) => void) => {
     if (blocked) return;
-    queueHandOff(item, target, ask, { page, settleImages });
+    queueHandOff(item, target, ask, { page, settleImages, start });
   };
   const sendTyped = () => {
     if (preparingImages) {
@@ -305,7 +309,7 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
               void addFiles(e.dataTransfer.files);
             }}
             className={cx("min-w-0 rounded-control border border-line bg-surface focus-within:border-accent", dragging && "border-accent bg-accent-tint/30")}>
-            <div className="flex p-1">
+            <div className="flex flex-wrap items-center gap-1 p-1">
               {/* selects the destination conversation or Agent for the hand-off composer */}
               <button type="button" onClick={(e) => {
                 if (phone) {
@@ -321,6 +325,10 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
                 {lastTime && <span className="shrink-0 rounded-full bg-field px-1.5 text-submeta leading-5 font-medium text-ink-2">{t("inbox-inboxdialogs.last_time")}</span>}
                 <Icon name="chevron" size={11} className="shrink-0 text-ink-2" />
               </button>
+              {target.kind === "new" && canPickStart && detailPlacement.showHandoffModel && (
+                // chooses what the new chat starts on (core/inbox.handoff-model)
+                <HandoffModel data-ui-placement={INBOX_HANDOFF_MODEL} manager={item.manager} value={start} onChange={setStart} />
+              )}
             </div>
             {trayItems.length > 0 && (
               <div className="border-t border-line px-3 pt-2 pb-1">

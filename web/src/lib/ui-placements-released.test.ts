@@ -123,6 +123,7 @@ import { projectFilePreviewToolbar } from "../views/session/files/file-preview-t
 import { projectWorkspaceTabs } from "../views/session/files/workspace-tabs-placements";
 import { projectMeetingAutoJoin } from "../views/settings/integrations/meeting-auto-join-placements";
 import { projectAssistantMigration } from "../views/settings-v2/assistant-migration-placements";
+import { projectPersonalTodoHandoffModel } from "../views/todos/personal-todo-handoff-model-placements";
 import {
   releasedSidebarConversationMenuSpec,
   resolveSidebarConversationMenuPlacements,
@@ -840,6 +841,14 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
   });
 
+  // 30c. core/todos.handoff-model
+  checkSecondary("core/todos.handoff-model", ({ formFactor, gen, limitProbe }) => {
+    const res = projectPersonalTodoHandoffModel(undefined, formFactor);
+    assertBooleanVisibility(gen, { "module/personal-todos/handoff-model": res.shown });
+    const lim = projectPersonalTodoHandoffModel(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
+  });
+
   // 31. core/media.online-meetings
   checkSecondary("core/media.online-meetings", ({ formFactor, gen, limitProbe }) => {
     const res = projectOnlineMeetings(undefined, formFactor);
@@ -1009,6 +1018,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   ["core/messages.workspace-toolbar", projectMessagesWorkspaceToolbar],
   ["core/settings.meeting-auto-join", projectMeetingAutoJoin],
   ["core/settings.assistant-migration", projectAssistantMigration],
+  ["core/todos.handoff-model", projectPersonalTodoHandoffModel],
   ["core/media.online-meetings", projectOnlineMeetings],
   ["core/media.health-starter", projectHealthStarter],
   ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],

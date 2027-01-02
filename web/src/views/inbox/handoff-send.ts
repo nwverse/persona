@@ -9,7 +9,7 @@ import { baseName, uuid } from "../../lib/format";
 import { handOffSourceKey, recallHandOff, rememberHandOff, storedAgentPath, storedConversationPath } from "../../lib/handoff-memory";
 import { itemKey, type InboxItem } from "../../lib/inbox";
 import { handOffToMain, itemPath, itemRequest, setDone } from "../../lib/inbox-more";
-import { HandOffQueue, setTypedAsk, startTarget, storedHandOffTarget, typedAsk, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
+import { conversationStart, HandOffQueue, setTypedAsk, startTarget, storedHandOffTarget, typedAsk, type HandOffJob, type HandOffPreset, type HandOffStart, type HandOffTarget } from "../../lib/inbox-handoff";
 import { handOffContext, handOffMessage, recordHandOff } from "../../lib/inbox-page";
 import { otherManager, ownerHeaders } from "../../lib/manager-choice";
 import { machineWithHub } from "../../lib/mesh";
@@ -28,6 +28,8 @@ import { validateAgent } from "./handoff-agents";
 import { handoffContent } from "./handoff-content";
 
 export const HANDOFF_IMAGES_FEATURE = "inbox_handoff_images";
+/** The managers start a hand-off's new chat on what was picked for it; an older one would ignore the pick. */
+export const HANDOFF_MODEL_FEATURE = "inbox_handoff_model";
 
 type Place = { machine_id: string; session_id: string };
 type HandoffAttempt = { text: string; id: string; version?: string; uncertain?: boolean };
@@ -103,7 +105,7 @@ async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
     let opened = false;
     const send = () => enqueueInboxTurn(`${itemPath(item.id)}/handoff/queue`, {
       text, ...withImages, version, session, main: target.kind === "main" || undefined, title: target.kind === "conversation" ? target.title : undefined,
-      client_id: id, mark_done: job.markDone,
+      client_id: id, mark_done: job.markDone, ...job.start,
     }, id, itemRequest(item), () => {
       if (!session) return;
       adoptConversation(item.manager, session.session_id, session.machine_id);
@@ -212,7 +214,7 @@ async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
   }
   // a new conversation of the item's own manager, whatever assistant is current
   const { text, id } = await attemptFor(job);
-  const r = await startConversation({ prompt: text, ...withImages }, ownerHeaders(item.manager), id).catch((e: unknown) => {
+  const r = await startConversation({ prompt: text, ...withImages, ...conversationStart(job.start) }, ownerHeaders(item.manager), id).catch((e: unknown) => {
     if (!mayHaveGone(e)) attempts.delete(job.id);
     throw e;
   });
@@ -269,7 +271,7 @@ export function queueHandOff(
   item: InboxItem,
   target: HandOffTarget,
   ask: { preset: HandOffPreset } | { text: string; images?: OutboxImage[] },
-  options?: { sendNow?: boolean; markDone?: boolean; page?: InboxItem; settleImages?: (restore: boolean) => void },
+  options?: { sendNow?: boolean; markDone?: boolean; /** what a new chat starts on */ start?: HandOffStart; page?: InboxItem; settleImages?: (restore: boolean) => void },
 ): number {
   const pending = handOffs.pending(itemKey(item));
   if (pending?.phase === "sending") {
@@ -292,6 +294,7 @@ export function queueHandOff(
     typed,
     images,
     markDone: options?.markDone,
+    start: target.kind === "new" ? options?.start : undefined,
   }, options?.sendNow);
   if (options?.settleImages) {
     const cur = handOffs.snapshot().find((j) => j.id === id);

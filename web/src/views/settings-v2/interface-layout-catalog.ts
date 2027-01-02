@@ -2534,6 +2534,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/inbox.detail-status", titleKey: "settings-ui-layout.item_inbox_detail_status", descKey: "settings-ui-layout.item_inbox_detail_status_desc", icon: "flag", defaultVisibility: "pinned" },
       { id: "core/inbox.reply-quote", titleKey: "settings-ui-layout.item_inbox_reply_quote", descKey: "settings-ui-layout.item_inbox_reply_quote_desc", icon: "quote", defaultVisibility: "pinned" },
       { id: "core/inbox.handoff-images", titleKey: "settings-ui-layout.item_inbox_handoff_images", descKey: "settings-ui-layout.item_inbox_handoff_images_desc", icon: "clip", defaultVisibility: "hidden" },
+      { id: "core/inbox.handoff-model", titleKey: "settings-ui-layout.item_inbox_handoff_model", descKey: "settings-ui-layout.item_inbox_handoff_model_desc", icon: "chip", defaultVisibility: "hidden" },
       {
         id: "protected/inbox.reply-delivery",
         hostProtected: true,
@@ -2834,6 +2835,33 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         management: {
           labelKey: "settings-ui-layout.link_assistants",
           route: { category: "assistant" },
+          assistantScoped: true,
+        },
+      },
+    ],
+  },
+  {
+    id: "core/todos.handoff-model",
+    domain: "workspace",
+    scene: "overview",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_todos_handoff_model",
+    descKey: "settings-ui-layout.slot_todos_handoff_model_desc",
+    icon: "chip",
+    clients: ["web"],
+    variants: [],
+    items: [
+      {
+        id: "module/personal-todos/handoff-model",
+        titleKey: "settings-ui-layout.item_todos_handoff_model",
+        descKey: "settings-ui-layout.item_todos_handoff_model_desc",
+        icon: "chip",
+        defaultVisibility: "hidden",
+        management: {
+          labelKey: "settings-ui-layout.link_personal_todos",
+          targetNameKey: "settings-ui-layout.item_todos_handoff_model",
+          route: { category: "integrations", integrationSub: "builtin_module:personal-todos" },
           assistantScoped: true,
         },
       },

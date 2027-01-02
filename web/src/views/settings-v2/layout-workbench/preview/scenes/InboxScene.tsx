@@ -56,7 +56,8 @@ export function InboxScene({
       !e.item.hostProtected &&
       e.item.id !== "core/inbox.detail-status" &&
       e.item.id !== "core/inbox.reply-quote" &&
-      e.item.id !== "core/inbox.handoff-images",
+      e.item.id !== "core/inbox.handoff-images" &&
+      e.item.id !== "core/inbox.handoff-model",
   );
   const inboxDetailSplit = visibleForBar(inboxDetailHeaderCandidates, showHidden, inboxDetailRegion.limit);
   const inboxDetailMoreItems = makeMenuItems(

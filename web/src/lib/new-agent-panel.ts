@@ -65,6 +65,8 @@ export interface NewAgentPanelInput {
   choice: ModelChoice;
   /** Model settings › New agent as it applies now; null: not followed (an older hub, or none set). */
   configured: ModelBinding | null;
+  /** The Default row's name where `configured` is another purpose's settings than New agent's. */
+  followName?: string;
   /** The launcher the start runs on ("" when the model settings run something that is not a launcher). */
   runs: string;
   tiers: PickerTier[];
@@ -86,7 +88,7 @@ export interface NewAgentPanel {
  * off and its reason, never hidden. The row lit is the model picked, else the Default row of the launcher that runs.
  * No Recommended group (a new task has none in Cindy); the presets are offered as rows of their own.
  */
-export function newAgentPanel({ launchers, listOf, choice, configured, runs, tiers, unavailable = [], startHost, catalog, machine }: NewAgentPanelInput): NewAgentPanel {
+export function newAgentPanel({ launchers, listOf, choice, configured, followName, runs, tiers, unavailable = [], startHost, catalog, machine }: NewAgentPanelInput): NewAgentPanel {
   let providers = launchers.map((l): PanelProvider => {
     const e = listOf(l.name);
     const list = e.list;
@@ -137,7 +139,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     const followsAgents = Boolean(!locked && followed.model);
     const first: PanelModel = {
       id: DEFAULT_ROW,
-      name: t(followsAgents ? "lib-new-agent-panel.follow_agents" : "lib-new-agent-panel.follow_launcher"),
+      name: followsAgents ? followName ?? t("lib-new-agent-panel.follow_agents") : t("lib-new-agent-panel.follow_launcher"),
       efforts: effortChoices(list, "", followed, rule),
       providerDefault: true,
     };

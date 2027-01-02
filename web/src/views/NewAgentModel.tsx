@@ -37,10 +37,10 @@ const NO_LIST: ModelList = {};
 /** One launcher's list as read, drawn again only when that list changes (the pill and the form need one or two lists,
  *  not the panel's every one); "" for either: nothing. Here rather than in lib/session-models.ts, which the first
  *  screen loads: a list's entry is replaced on every change, so it is its own snapshot. */
-export function useModelList(mid: string, launcher: string, host?: string): ModelList {
+export function useModelList(mid: string, launcher: string, host?: string, manager?: string): ModelList {
   const read = () => {
     if (!mid || !launcher) return NO_LIST;
-    const e = modelList(mid, launcher, undefined, host);
+    const e = modelList(mid, launcher, undefined, host, false, manager);
     return e.list !== undefined || e.loading || e.error ? e : NO_LIST;
   };
   return useSyncExternalStore(subscribeModelLists, read, () => NO_LIST);
@@ -51,6 +51,8 @@ export interface NewAgentModelProps {
   exhaustedLauncher?: string;
   onManageAccounts?: () => void;
   mid: string;
+  /** The manager whose model catalog this picker reads when it is not the default one. */
+  manager?: string;
   host?: string;
   startHost: string;
   launchers: Launcher[];
@@ -65,6 +67,8 @@ export interface NewAgentModelProps {
   expected?: string;
   /** Model settings › New agent as it applies now; null: not followed. */
   configured: ModelBinding | null;
+  /** The name of the row that runs `configured`'s model, where it is not New agent's settings. */
+  followName?: string;
   tiers: PickerTier[];
   /** Persona-managed providers left out on this computer, with why (#8109): listed off in the panel. */
   unavailable?: UnavailableLauncher[];
@@ -93,7 +97,7 @@ export interface NewAgentModelProps {
 }
 
 export function NewAgentModel(props: NewAgentModelProps) {
-  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, quiet, onOpenChange } = props;
+  const { mid, manager, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, quiet, onOpenChange } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -104,18 +108,19 @@ export function NewAgentModel(props: NewAgentModelProps) {
       if (panelOpen) onOpenChange?.(false);
     };
   }, [onOpenChange, panelOpen]);
-  // a different computer closes it (its providers are another computer's)
-  const opened = useRef(mid);
+  // a different computer or manager closes it (its providers are another scope's)
+  const scopeKey = `${manager ?? ""}\0${mid}`;
+  const opened = useRef(scopeKey);
   useEffect(() => {
-    if (opened.current !== mid) setAnchor(null);
-    opened.current = mid;
-  }, [mid]);
+    if (opened.current !== scopeKey) setAnchor(null);
+    opened.current = scopeKey;
+  }, [scopeKey]);
   useEffect(() => {
     if (ready && props.intent) setAnchor(button.current);
   }, [ready, props.intent, mid]);
   // the pill follows the one list it names; the panel, mounted only while open, follows every launcher's
   const catalogHost = startCatalogHost(launchers.find((l) => l.name === runs), host, startHost);
-  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, catalogHost), choice, configured, fallback, expected, startHost });
+  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, catalogHost, manager), choice, configured, fallback, expected, startHost });
   // no launchers read: no model to name, only that it failed ("Model loading failed" after the warning)
   return (
     <>
@@ -137,25 +142,25 @@ export function NewAgentModel(props: NewAgentModelProps) {
 /** The panel while it is open: the computer's launchers with their lists, read again behind the ones shown once per
  *  opening (the one that runs first; not the ones that can't start here, whose rows are off anyway; at most three at a
  *  time, as each may start its agent's CLI on the computer). */
-function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
+function NewAgentPanel({ mid, manager, host, startHost, launchers, choice, runs, configured, followName, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
   const active = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
     return () => { active.current = false; };
-  }, [mid]);
-  const owner = () => getState().machines.find(machine => machine.id === mid)?.manager || defaultManager();
+  }, [mid, manager]);
+  const owner = () => manager || getState().machines.find(machine => machine.id === mid)?.manager || defaultManager();
   const omp = launchers.find((l) => l.name === "omp");
   const catalogHost = (name: string) => name === "omp" ? startCatalogHost(omp, host, startHost) : host;
   useEffect(() => {
-    for (const l of launchers) if (l.name === runs || !launcherBlock(l)) void readModels(mid, l.name, { again: true, first: l.name === runs, host: catalogHost(l.name) });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh on opening or when the selected host changes
-  }, [mid, host, startHost]);
+    for (const l of launchers) if (l.name === runs || !launcherBlock(l)) void readModels(mid, l.name, { again: true, first: l.name === runs, host: catalogHost(l.name), manager });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refresh on opening or when the selected host/manager changes
+  }, [mid, manager, host, startHost]);
   const { catalog, reload: reloadExecution } = useExecutionCatalog(mid || undefined);
   const { providers, state, presets } = useMemo(
-    () => newAgentPanel({ catalog, machine: mid, launchers, listOf: (name) => modelList(mid, name, undefined, catalogHost(name)), choice, configured, runs, tiers, unavailable, startHost }),
+    () => newAgentPanel({ catalog, machine: mid, launchers, listOf: (name) => modelList(mid, name, undefined, catalogHost(name), false, manager), choice, configured, followName, runs, tiers, unavailable, startHost }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` stands for what was read
-    [launchers, mid, host, choice.launcher, choice.model, choice.effort, configured, runs, tiers, unavailable, version, startHost, catalog, choice.runtime, choice.channel],
+    [launchers, mid, manager, host, choice.launcher, choice.model, choice.effort, configured, followName, runs, tiers, unavailable, version, startHost, catalog, choice.runtime, choice.channel],
   );
 
   // The optional model-first view uses the hub's recommended routes.
@@ -175,7 +180,7 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
   };
   const onForget = (provider: string, model: string) => {
     if (provider === choice.launcher && model === choice.model) onChoice({ ...choice, model: "" });
-    void forgetModel(mid, provider, model, undefined, catalogHost(provider)).then((error) => error && toast(error, "error"));
+    void forgetModel(mid, provider, model, undefined, catalogHost(provider), manager).then((error) => error && toast(error, "error"));
   };
 
   return (
@@ -185,11 +190,11 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
       onManageAccounts={onManageAccounts}
       quotas={quotas}
       onCheckQuota={async provider => {
-        const manager = owner();
-        await checkAGYQuota(mid, provider, manager);
-        if (!active.current || owner() !== manager) throw new DOMException("Superseded", "AbortError");
-        await readModels(mid, provider, { again: true, host: catalogHost(provider) });
-        if (!active.current || owner() !== manager) throw new DOMException("Superseded", "AbortError");
+        const targetManager = owner();
+        await checkAGYQuota(mid, provider, targetManager);
+        if (!active.current || owner() !== targetManager) throw new DOMException("Superseded", "AbortError");
+        await readModels(mid, provider, { again: true, host: catalogHost(provider), manager });
+        if (!active.current || owner() !== targetManager) throw new DOMException("Superseded", "AbortError");
       }}
       anchor={anchor}
       onClose={onClose}
@@ -207,7 +212,7 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
       onReload={(provider) => {
         const route = providers.find((p) => p.id === provider);
         if (route?.channel) void refreshExecutionChannelModels(route.channel).then(reloadExecution).catch((e) => toast(errorText(e), "error"));
-        else void readModels(mid, provider, { refresh: true, first: provider === runs, host: catalogHost(provider) });
+        else void readModels(mid, provider, { refresh: true, first: provider === runs, host: catalogHost(provider), manager });
       }}
       onForget={onForget}
       currentExtra={speed ? <SpeedSwitch options={speed.options} speed={speed.value} disabled={false} onSpeed={speed.onChange} /> : ultracode}

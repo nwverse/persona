@@ -3706,3 +3706,40 @@ items:
         - apple/Persona/Views/Settings/HubUpdateViews.swift
         - android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt
         - harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts
+
+  - id: handoff-new-chat-model
+    title: Choose the model, preset and computer when handing off to a new chat
+    priority: P2
+    kind: feature
+    client_changes:
+      - When an Inbox item or Personal to-do goes to New chat, offer the existing model panel with its presets, effort and speed, and the computer when there are several. Follow the default until the user picks.
+      - "Send the pick as `tier`, `launcher`, `runtime`, `channel`, `model`, `effort`, `service_tier` and `machine_id` on `POST /api/v1/inbox/{id}/handoff/queue` while the hub lists `inbox_handoff_model`. A Personal to-do sends the same fields without `tier` to `POST /api/v1/assistant/conversations`."
+      - Read the choices from `GET /api/v1/machines/{mid}/launchers?purpose=assistant&presets=1`, whose `tiers` are the presets a Persona chat can run on.
+    impact: People can give one hand-off a stronger, cheaper or faster model without changing the default for every new chat.
+    rollout: Both the Inbox picker (`core/inbox.handoff-model`) and the Personal to-do picker (`module/personal-todos/handoff-model` in `core/todos.handoff-model`) are optional Web entries hidden until Interface Layout shows them. An untouched hand-off sends the same request as before.
+    clients:
+      server:
+        status: shipped
+        note: The queued hand-off keeps the pick, settles a preset for its computer and refuses a launcher that cannot run there. The hub refuses a pick for an older manager.
+      web:
+        status: experiment
+        note: The Inbox bar, Hand to AI and Personal to-do bar show the picker once Interface Layout enables their opt-in entries (`core/inbox.handoff-model` and `module/personal-todos/handoff-model`).
+      ios:
+        status: gap
+        note: The Inbox hand-off bar starts a new chat on the default model.
+      android:
+        status: gap
+        note: The Inbox event page has no New chat destination with a model choice.
+      harmony:
+        status: gap
+        note: The Inbox hand-off starts a new chat on the default model.
+    desktop_note: Desktop uses the Web picker.
+    exit_bar: Every client that hands off to a new chat offers the pick, sends nothing when it is untouched and shows the reason when the pick cannot run.
+    evidence:
+      issues: [40534]
+      paths:
+        - server/internal/assistantwire/queued_handoff.go
+        - server/internal/assistant/inbox_handoff_queue.go
+        - web/src/views/inbox/handoff-model.ts
+        - web/src/views/inbox/HandoffModel.tsx
+        - web/src/modules/personal-todos/PersonalTodoHandOff.tsx
