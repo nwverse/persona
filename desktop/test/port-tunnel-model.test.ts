@@ -1134,10 +1134,24 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
     opened: boolean;
     fireOpen(): void;
   }
+  interface OpenCtx {
+    readonly kind: "open";
+    readonly key: string;
+    readonly generationAtStart: number;
+    readonly epochAtStart: number;
+    readonly startTunnel: DebugTunnel | undefined;
+  }
+  interface ConnCtx {
+    readonly kind: "conn";
+    readonly tunnel: DebugTunnel;
+  }
+  type FlowCtx = OpenCtx | ConnCtx;
   interface GatedRequest {
     readonly kind: "machines" | "open" | "conn-sign" | "create-sign";
     readonly url: string;
+    readonly body: string | undefined;
     readonly auth: string | undefined;
+    readonly ctx: FlowCtx | undefined;
     readonly tunnel: DebugTunnel | undefined;
     readonly resolve: (res: FetchResult) => void;
     settled: boolean;
@@ -1162,7 +1176,7 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
     const pendingWS: AsyncConnWS[] = [];
     const violations: string[] = [];
     const allSockets: Array<{ socket: ModelSocket; tunnel: DebugTunnel }> = [];
-    const als = new AsyncLocalStorage<{ kind: "open" | "conn"; tunnel?: DebugTunnel }>();
+    const als = new AsyncLocalStorage<FlowCtx>();
 
     const makeWS = (url: string, tunnel: DebugTunnel): AsyncConnWS => {
       const listeners = new Map<string, Array<(event: unknown) => void>>();
@@ -1207,6 +1221,12 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
       currentHub.url.origin === tunnel.hub.url.origin &&
       currentHub.prefix === tunnel.hub.prefix;
 
+    let internals!: DebugInternals;
+    const isOpenCtxStale = (ctx: OpenCtx): boolean =>
+      internals.generation !== ctx.generationAtStart ||
+      (internals.keyEpochs.get(ctx.key) ?? 0) !== ctx.epochAtStart ||
+      (ctx.startTunnel !== undefined && (ctx.startTunnel.closed || internals.tunnels.get(ctx.key) !== ctx.startTunnel));
+
     const manager = new DesktopPortTunnel({
       hub: () => currentHub,
       token: () => currentToken,
@@ -1237,7 +1257,7 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
         }
         if (currentPin !== undefined) violations.push(`seed ${String(seed)}: ${kind} fired while pinned`);
         if (kind === "conn-sign") {
-          const t = ctx?.tunnel;
+          const t = ctx?.kind === "conn" ? ctx.tunnel : undefined;
           if (!t) violations.push(`seed ${String(seed)}: conn-sign missing tunnel`);
           else {
             const expectedPrefix = `${t.hub.url.origin}${t.hub.prefix || "/"}api/v1/`;
@@ -1247,6 +1267,9 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
           }
         }
         if (kind === "open") {
+          if (ctx?.kind === "open" && isOpenCtxStale(ctx)) {
+            violations.push(`seed ${String(seed)}: POST /open fired after open became stale`);
+          }
           if (!currentHub) violations.push(`seed ${String(seed)}: POST /open fired with missing Hub`);
           else if (!url.startsWith(`${currentHub.url.origin}${currentHub.prefix || "/"}api/v1/`)) {
             violations.push(`seed ${String(seed)}: POST /open hub prefix mismatch`);
@@ -1257,8 +1280,10 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
           pending.push({
             kind,
             url,
+            body: init.body,
             auth: init.headers.Authorization,
-            tunnel: ctx?.tunnel,
+            ctx,
+            tunnel: ctx?.kind === "conn" ? ctx.tunnel : undefined,
             resolve,
             settled: false,
           });
@@ -1266,7 +1291,7 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
       },
       webSocket: (url) => {
         const ctx = als.getStore();
-        const t = ctx?.tunnel;
+        const t = ctx?.kind === "conn" ? ctx.tunnel : undefined;
         if (!t) violations.push(`seed ${String(seed)}: webSocket missing tunnel`);
         else if (!identityMatches(t)) violations.push(`seed ${String(seed)}: webSocket opened after invalidation`);
         const ws = makeWS(url, t!);
@@ -1274,10 +1299,22 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
         return ws.ws;
       },
     });
-    const internals = manager as unknown as DebugInternals;
+    internals = manager as unknown as DebugInternals;
     const drain = async () => {
       await new Promise<void>((r) => setImmediate(r));
       await new Promise<void>((r) => setImmediate(r));
+    };
+    const startOpen = (port: number) => {
+      const key = `m1\u0000${String(port)}`;
+      const existing = internals.tunnels.get(key);
+      const ctx: OpenCtx = {
+        kind: "open",
+        key,
+        generationAtStart: internals.generation,
+        epochAtStart: internals.keyEpochs.get(key) ?? 0,
+        startTunnel: existing && !existing.closed ? existing : undefined,
+      };
+      void als.run(ctx, () => manager.open({ machineId: "m1", port }));
     };
     const settleReq = (req: GatedRequest) => {
       if (req.settled) return;
@@ -1289,12 +1326,20 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
       } else if (req.kind === "open") {
         req.resolve({ ok: true, status: 200, json: async () => ({ listening: true }) });
       } else {
-        const portMatch = /\/ports\/(\d+)\//.exec(req.url);
-        const port = portMatch?.[1] ?? "5173";
+        let urls: unknown;
+        try {
+          urls = (JSON.parse(req.body ?? "{}") as { urls?: unknown }).urls;
+        } catch {
+          urls = undefined;
+        }
+        const paths = Array.isArray(urls) ? urls.filter((value): value is string => typeof value === "string") : [];
         req.resolve({
           ok: true,
           status: 200,
-          json: async () => ({ urls: [`/api/v1/machines/m1/ports/${port}/connect?sig=v1.fake.signature`] }),
+          json: async () => ({
+            urls: paths.map((path) => `${path}?sig=v1.fake.signature`),
+            expires_at: "2099-01-01T00:00:00Z",
+          }),
         });
       }
     };
@@ -1322,16 +1367,16 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
     };
 
     try {
-      for (let step = 0; step < 40; step += 1) {
+      for (let step = 0; step < 60; step += 1) {
         const live = [...internals.tunnels.values()].filter((t) => !t.closed);
-        const op = next(10);
+        const op = next(12);
         if (live.length === 0 && pending.length === 0) {
           restoreValidIdentity();
-          void als.run({ kind: "open" }, () => manager.open({ machineId: "m1", port: pick(next, PORTS) }));
+          startOpen(pick(next, PORTS));
         } else if (op < 2) {
           if (currentPin || !currentHub || !currentToken) restoreValidIdentity();
-          void als.run({ kind: "open" }, () => manager.open({ machineId: "m1", port: pick(next, PORTS) }));
-        } else if (op < 4 && live.length > 0) {
+          startOpen(pick(next, PORTS));
+        } else if (op < 5 && live.length > 0) {
           const tunnel = pick(next, live);
           const hadMismatch = !identityMatches(tunnel);
           const sock = new ModelSocket();
@@ -1342,14 +1387,21 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
           if (hadMismatch) {
             assert.equal(sock.destroyed, true, `seed ${String(seed)}: mismatched accept must destroy socket`);
             assert.equal(tunnel.closed, true, `seed ${String(seed)}: mismatched accept must close stale tunnel`);
+            for (const other of live) {
+              if (!identityMatches(other)) {
+                assert.equal(other.closed, true, `seed ${String(seed)}: mismatched sibling tunnel must close`);
+              }
+            }
             bump("conn:accept-invalidated");
           } else {
             bump("conn:accept-valid");
           }
-        } else if (op < 6 && pending.length > 0) {
+        } else if (op < 8 && pending.length > 0) {
           const req = pick(next, pending);
-          const wasInvalid = req.kind === "conn-sign" && req.tunnel !== undefined && !identityMatches(req.tunnel);
-          const wasMachinesInvalid = req.kind === "machines" && (
+          const wasConnLive = req.kind === "conn-sign" && req.tunnel !== undefined && !req.tunnel.closed;
+          const wasConnInvalid = wasConnLive && !identityMatches(req.tunnel!);
+          const wasMachinesStale = req.kind === "machines" && req.ctx?.kind === "open" && isOpenCtxStale(req.ctx);
+          const wasMachinesIdentityInvalid = req.kind === "machines" && !wasMachinesStale && (
             currentPin !== undefined ||
             currentHub === undefined ||
             currentToken === undefined ||
@@ -1358,26 +1410,27 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
           );
           settleReq(req);
           await drain();
-          if (wasInvalid && req.tunnel) {
-            assert.equal(req.tunnel.closed, true, `seed ${String(seed)}: invalidated conn-sign must close tunnel`);
+          if (wasConnInvalid && req.tunnel) {
+            assert.equal(req.tunnel.closed, true, `seed ${String(seed)}: invalidated conn-sign must close live tunnel`);
             bump("conn:sign-invalidated");
           }
-          if (wasMachinesInvalid) bump("prepare:machines-invalidated");
-        } else if (op === 6 && pendingWS.length > 0) {
+          if (wasMachinesStale) bump("prepare:machines-stale-invalidated");
+          if (wasMachinesIdentityInvalid) bump("prepare:machines-identity-invalidated");
+        } else if (op < 10 && pendingWS.length > 0) {
           const entry = pendingWS.splice(next(pendingWS.length), 1)[0]!;
+          const wasLive = !entry.closed && !entry.tunnel.closed;
           const hadMismatch = !identityMatches(entry.tunnel);
           entry.fireOpen();
-          if (hadMismatch && !entry.closed) {
-            assert.fail(`seed ${String(seed)}: WS open after invalidation must close WS immediately`);
-          }
-          if (hadMismatch) {
-            assert.equal(entry.tunnel.closed, true, `seed ${String(seed)}: invalidated WS open must close tunnel`);
+          if (wasLive && hadMismatch) {
+            assert.equal(entry.closed, true, `seed ${String(seed)}: WS open after invalidation must close WS immediately`);
+            assert.equal(entry.tunnel.closed, true, `seed ${String(seed)}: invalidated WS open must close live tunnel`);
             assert.equal(entry.tunnel.connections.size, 0, `seed ${String(seed)}: invalidated WS open must clear connections`);
             bump("conn:ws-open-invalidated");
-          } else if (!entry.closed) {
+          } else if (wasLive && !entry.closed) {
             bump("conn:ws-open-valid");
+            bump(`conn:ws-open-valid:${String(entry.tunnel.request.port)}`);
           }
-        } else if (op === 7 || op === 8) {
+        } else if (op === 10 || (op < 10 && pendingWS.length === 0)) {
           const cause = mutateIdentity(next(4));
           bump(`mutate:${cause}`);
         } else {
@@ -1399,6 +1452,7 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
       for (const entry of pendingWS.splice(0)) entry.fireOpen();
       manager.closeAll();
       await drain();
+      assert.deepEqual(violations, [], `seed ${String(seed)} final: zero violations`);
       assert.equal(internals.tunnels.size, 0, `seed ${String(seed)}: tunnels empty after closeAll`);
       assert.equal(internals.reserved, 0, `seed ${String(seed)}: reserved zero after closeAll`);
       for (const server of servers) assert.equal(server.closed, true, `seed ${String(seed)}: server closed`);
@@ -1414,8 +1468,11 @@ test("seeded connection-path interleavings enforce identity, pin and prepare inv
     "conn:accept-invalidated",
     "conn:sign-invalidated",
     "conn:ws-open-valid",
+    "conn:ws-open-valid:5173",
+    "conn:ws-open-valid:5174",
     "conn:ws-open-invalidated",
-    "prepare:machines-invalidated",
+    "prepare:machines-identity-invalidated",
+    "prepare:machines-stale-invalidated",
     "mutate:pin",
     "mutate:token-rotate",
     "mutate:token-clear",

@@ -1625,7 +1625,6 @@ test("accepted connections enforce Hub/token identity and TLS pin and close stal
       setPin: (pin: { origin: string; fp: string } | undefined) => void;
       baseHub: HubAddress;
     }) => void;
-    readonly closesAllTunnels?: boolean;
   }
   const cases: readonly InvalidationCase[] = [
     { name: "token rotated", mutate: (s) => s.setToken(`${TOKEN}-rotated`) },
@@ -1636,7 +1635,6 @@ test("accepted connections enforce Hub/token identity and TLS pin and close stal
     {
       name: "TLS pin configured",
       mutate: (s) => s.setPin({ origin: s.baseHub.url.origin, fp: "P".repeat(43) }),
-      closesAllTunnels: true,
     },
   ];
   for (const entry of cases) {
@@ -1675,18 +1673,13 @@ test("accepted connections enforce Hub/token identity and TLS pin and close stal
       const incoming = await connectLocal(first.localPort);
       await closed(incoming);
       await closed(existing);
+      await closed(otherConn);
       assert.equal(servers[0]?.listening, false, `${entry.name}: invalidated listener must close`);
+      assert.equal(servers[1]?.listening, false, `${entry.name}: mismatched sibling listener must also close`);
       assert.equal(hub.requests.length, requestsBefore, `${entry.name}: must not send url-sign with stale/foreign credentials`);
       assert.equal(hub.upgrades.length, upgradesBefore, `${entry.name}: must not upgrade WebSocket`);
       await assert.rejects(() => connectLocal(first.localPort), entry.name);
-
-      if (entry.closesAllTunnels) {
-        await closed(otherConn);
-        assert.equal(servers[1]?.listening, false, `${entry.name}: TLS pin must close every active listener`);
-      } else {
-        otherConn.destroy();
-        await closed(otherConn);
-      }
+      await assert.rejects(() => connectLocal(other.localPort), entry.name);
     } finally {
       manager.closeAll();
       await hub.close();
@@ -1771,7 +1764,6 @@ test("in-flight connection url-sign and WebSocket open abort and close stale lis
       setToken: (token: string | undefined) => void;
       setPin: (pin: { origin: string; fp: string } | undefined) => void;
     }) => void;
-    readonly closesAll?: boolean;
   }> = [
     { name: "token rotated", mutate: (s) => s.setToken(`${TOKEN}-rotated`) },
     { name: "token cleared", mutate: (s) => s.setToken(undefined) },
@@ -1781,7 +1773,6 @@ test("in-flight connection url-sign and WebSocket open abort and close stale lis
     {
       name: "TLS pin configured",
       mutate: (s) => s.setPin({ origin: baseHub.url.origin, fp: "Q".repeat(43) }),
-      closesAll: true,
     },
   ];
 
@@ -1841,10 +1832,14 @@ test("in-flight connection url-sign and WebSocket open abort and close stale lis
 
         const existing = new TrackingSocket();
         servers[0]!.emit("connection", existing);
+        const sibling = new TrackingSocket();
+        servers[1]!.emit("connection", sibling);
         await new Promise<void>((resolve) => setImmediate(resolve));
-        assert.equal(createdWS.length, 1, `${phase}/${entry.name}: existing connection creates WS`);
+        assert.equal(createdWS.length, 2, `${phase}/${entry.name}: existing and sibling connections create WS`);
         createdWS[0]!.fireOpen();
+        createdWS[1]!.fireOpen();
         assert.equal(existing.resumed, true, `${phase}/${entry.name}: existing connection opens`);
+        assert.equal(sibling.resumed, true, `${phase}/${entry.name}: sibling connection opens`);
 
         const incoming = new TrackingSocket();
         if (phase === "in-flight-sign") {
@@ -1860,33 +1855,79 @@ test("in-flight connection url-sign and WebSocket open abort and close stale lis
           releaseSign!();
           await new Promise<void>((resolve) => setImmediate(resolve));
           await new Promise<void>((resolve) => setImmediate(resolve));
-          assert.equal(createdWS.length, 1, `${phase}/${entry.name}: must not create WebSocket after invalidation`);
+          assert.equal(createdWS.length, 2, `${phase}/${entry.name}: must not create WebSocket after invalidation`);
         } else {
           servers[0]!.emit("connection", incoming);
           await new Promise<void>((resolve) => setImmediate(resolve));
-          assert.equal(createdWS.length, 2, `${phase}/${entry.name}: WS constructed before invalidation`);
+          assert.equal(createdWS.length, 3, `${phase}/${entry.name}: WS constructed before invalidation`);
           entry.mutate({
             setHub: (next) => { currentHub = next; },
             setToken: (next) => { token = next; },
             setPin: (next) => { pin = next; },
           });
-          createdWS[1]!.fireOpen();
+          createdWS[2]!.fireOpen();
           await new Promise<void>((resolve) => setImmediate(resolve));
-          assert.equal(createdWS[1]!.closed, true, `${phase}/${entry.name}: WS must close immediately on open`);
+          assert.equal(createdWS[2]!.closed, true, `${phase}/${entry.name}: WS must close immediately on open`);
         }
 
         assert.equal(incoming.destroyed, true, `${phase}/${entry.name}: incoming socket must be destroyed`);
         assert.equal(incoming.resumed, false, `${phase}/${entry.name}: invalidated socket must never resume`);
         assert.equal(existing.destroyed, true, `${phase}/${entry.name}: existing connection must be destroyed`);
+        assert.equal(sibling.destroyed, true, `${phase}/${entry.name}: mismatched sibling connection must be destroyed`);
         assert.equal(servers[0]!.closed, true, `${phase}/${entry.name}: stale listener must close`);
-        if (entry.closesAll) {
-          assert.equal(servers[1]!.closed, true, `${phase}/${entry.name}: pin must close all listeners`);
-        }
+        assert.equal(servers[1]!.closed, true, `${phase}/${entry.name}: mismatched sibling listener must also close`);
       } finally {
         releaseSign?.();
         manager.closeAll();
       }
     }
+  }
+
+  // Sweeping mismatched listeners must preserve a sibling listener opened under the new identity.
+  let sweepToken = TOKEN;
+  const sweepServers: FakeLocalServer[] = [];
+  const sweepWS: DeferredWS[] = [];
+  const sweepManager = new DesktopPortTunnel({
+    hub: () => baseHub,
+    token: () => sweepToken,
+    createServer: () => {
+      const s = new FakeLocalServer();
+      sweepServers.push(s);
+      return s as unknown as Server;
+    },
+    fetch: async (url, init) => {
+      if (url.endsWith("/api/v1/machines")) return { ok: true, status: 200, json: async () => ({ machines: [{ id: "m1" }] }) };
+      if (/\/ports\/\d+\/open$/.test(url)) return { ok: true, status: 200, json: async () => ({ listening: true }) };
+      if (url.endsWith("/api/v1/auth/url-sign")) {
+        const body = JSON.parse(init.body ?? "{}") as { urls: string[] };
+        return { ok: true, status: 200, json: async () => ({ urls: body.urls.map((u) => `${u}?sig=${SIGNED}`) }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    webSocket: () => {
+      const d = makeDeferredWS();
+      sweepWS.push(d);
+      return d.ws;
+    },
+  });
+  try {
+    assert.equal((await sweepManager.open({ machineId: "m1", port: 5173 })).ok, true);
+    sweepToken = `${TOKEN}-rotated`;
+    assert.equal((await sweepManager.open({ machineId: "m1", port: 5174 })).ok, true);
+    const freshConn = new TrackingSocket();
+    sweepServers[1]!.emit("connection", freshConn);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sweepWS[0]!.fireOpen();
+    assert.equal(freshConn.resumed, true);
+
+    const staleIncoming = new TrackingSocket();
+    sweepServers[0]!.emit("connection", staleIncoming);
+    assert.equal(staleIncoming.destroyed, true, "stale listener rejects incoming connection");
+    assert.equal(sweepServers[0]!.closed, true, "stale listener closes on mismatch");
+    assert.equal(sweepServers[1]!.closed, false, "sibling listener matching the new identity stays open");
+    assert.equal(freshConn.destroyed, false, "sibling connection matching the new identity stays open");
+  } finally {
+    sweepManager.closeAll();
   }
 });
 
@@ -1966,6 +2007,7 @@ test("prepare stops before POST /open when identity changes or tunnel is closed 
         releaseMachines!();
         assert.deepEqual(await pending, { ok: false, reason: "unavailable" }, `${mode}/${entry.name}`);
         assert.equal(openPosts, openPostsBefore, `${mode}/${entry.name}: must not send stale POST /open`);
+        assert.equal(servers.length, mode === "create" ? 0 : 1, `${mode}/${entry.name}: listener count`);
         for (const server of servers) {
           assert.equal(server.closed, true, `${mode}/${entry.name}: listener must be closed`);
         }

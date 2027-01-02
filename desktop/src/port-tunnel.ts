@@ -306,12 +306,17 @@ export class DesktopPortTunnel {
     return true;
   }
 
-  /** Verify an active listener still matches the window's unpinned Hub and token; close stale listeners on mismatch. */
+  /** Verify an active listener still matches the window's unpinned Hub and token; close mismatched listeners. */
   private ensureTunnelIdentity(tunnel: ActiveTunnel): boolean {
     if (this.blockIfPinned()) return false;
     if (tunnel.closed || this.tunnels.get(tunnel.key) !== tunnel) return false;
-    if (!sameIdentity(this.options.hub(), this.options.token(), tunnel.hub, tunnel.token)) {
-      this.closeTunnel(tunnel);
+    const hub = this.options.hub();
+    const token = this.options.token();
+    if (!sameIdentity(hub, token, tunnel.hub, tunnel.token)) {
+      for (const active of [...this.tunnels.values()]) {
+        if (!sameIdentity(hub, token, active.hub, active.token)) this.closeTunnel(active);
+      }
+      if (!tunnel.closed) this.closeTunnel(tunnel);
       return false;
     }
     return true;
