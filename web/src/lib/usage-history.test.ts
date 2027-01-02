@@ -6,6 +6,8 @@ const api = vi.hoisted(() => vi.fn());
 // token the sync settles immediately without a PUT, so the response-validation tests stay focused.
 vi.mock("./api", () => ({
   api,
+  ApiError: Error,
+  credentialOwner: () => "owner",
   getToken: () => "",
   isTemporaryViewSession: () => false,
   onCredentialChange: () => {},

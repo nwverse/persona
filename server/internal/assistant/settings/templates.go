@@ -201,6 +201,13 @@ func TemplateRoutes(handle func(string, http.HandlerFunc), h TemplateHost) {
 			apierr.Write(w, http.StatusBadRequest, errors.New("a template carries at most 64 settings"))
 			return
 		}
+		if !body.DryRun {
+			for _, item := range body.Settings {
+				if strings.EqualFold(ManagerKey(strings.TrimSpace(item.Key)), TimezoneKey) && !AllowTimezone(w, r) {
+					return
+				}
+			}
+		}
 		ctx := r.Context()
 		l := h.Lang(ctx)
 		results := make([]templateSettingResult, 0, len(body.Settings))

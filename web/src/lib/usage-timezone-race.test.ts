@@ -11,7 +11,13 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => ({
-  api: (...a: unknown[]) => mocks.api(...a),
+  ApiError: Error,
+  credentialOwner: () => "owner",
+  api: (path: string, ...args: unknown[]) => {
+    if (path !== "/auth/tokens") return mocks.api(path, ...args);
+    const id = mocks.getToken() === "jd_second" ? "second" : "first";
+    return Promise.resolve({ current: id, tokens: [{ id, role: "full", kind: "web" }] });
+  },
   getToken: () => mocks.getToken(),
   isTemporaryViewSession: () => false,
   onCredentialChange: (...a: unknown[]) => mocks.onCredentialChange(...a),
@@ -28,9 +34,10 @@ async function loadModules() {
 describe("usage reads await the current timezone sync (round 2 race windows)", () => {
   beforeEach(() => {
     vi.resetModules();
+    localStorage.clear();
     mocks.api.mockReset();
     mocks.getToken.mockReset();
-    mocks.getToken.mockReturnValue("owner-1-token");
+    mocks.getToken.mockReturnValue("jd_first");
     mocks.onCredentialChange.mockClear();
   });
 
@@ -110,7 +117,7 @@ describe("usage reads await the current timezone sync (round 2 race windows)", (
     await flush(10);
 
     // Credential/owner change: the listener resets the zone marker and starts a second, delayed PUT.
-    mocks.getToken.mockReturnValue("owner-2-token");
+    mocks.getToken.mockReturnValue("jd_second");
     expect(mocks.onCredentialChange).toHaveBeenCalledTimes(1);
     const listener = mocks.onCredentialChange.mock.calls[0]![0] as () => void;
     listener();
@@ -164,7 +171,7 @@ describe("usage reads await the current timezone sync (round 2 race windows)", (
     await flush();
     expect(mocks.api.mock.calls.filter(([p]) => String(p) === "/assistant")).toHaveLength(1);
 
-    mocks.getToken.mockReturnValue("owner-2-token");
+    mocks.getToken.mockReturnValue("jd_second");
     const listener = mocks.onCredentialChange.mock.calls[0]![0] as () => void;
     listener();
     await flush();
@@ -226,7 +233,7 @@ describe("usage reads await the current timezone sync (round 2 race windows)", (
     expect(mocks.onCredentialChange).not.toHaveBeenCalled();
 
     // The credential changes in that window; the next read's ensure must notice the generation mismatch.
-    mocks.getToken.mockReturnValue("owner-2-token");
+    mocks.getToken.mockReturnValue("jd_second");
     const secondRead = usageHistory.fetchUsageHours(7);
     await flush();
     expect(mocks.api.mock.calls.filter(([p]) => String(p) === "/assistant")).toHaveLength(2);

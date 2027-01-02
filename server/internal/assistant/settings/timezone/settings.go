@@ -65,6 +65,15 @@ func (s *Settings) Apply(patch Settings) {
 	settingshape.Take(&s.v.TimezonePicked, patch.v.TimezonePicked)
 }
 
+// WouldChange compares the stored choice, including an explicit return to
+// device sync when the previous preference was absent.
+func (s Settings) WouldChange(patch Settings) bool {
+	before := s
+	s.Apply(patch)
+	return before.Name() != s.Name() || before.picked() != s.picked() ||
+		(before.v.TimezonePicked == nil) != (s.v.TimezonePicked == nil)
+}
+
 // Pick saves the zone the user chose; "" goes back to following the devices.
 func (s *Settings) Pick(name string) {
 	s.v = stored{Timezone: name}

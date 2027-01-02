@@ -28,12 +28,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/settings/cachekeepalive"
 	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
@@ -42,7 +42,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/settingshape"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -99,16 +98,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		TodosV2QuietHoursPatch        json.RawMessage `json:"todos_v2_quiet_hours"`
 	}
 	patch := (*Settings)(&in.settingsFields)
-	raw, fields, err := settings.DecodeProfilePatch(r, &in)
-	if err == nil {
-		err = settingshape.UnmarshalSegments(raw, &in, patch.SettingSegments())
-	}
-	var keepalive cachekeepalive.Patch
-	if err == nil {
-		err = json.Unmarshal(raw, &keepalive)
-	}
-	if err != nil {
-		apierr.Write(w, http.StatusBadRequest, err)
+	raw, fields, keepalive, ok := settings.ReadProfilePatch(w, r, &in, patch.SettingSegments())
+	if !ok {
 		return
 	}
 	in.Lists.ReadOnly()
@@ -186,8 +177,17 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if fields.OnlyLabsSeen(labsSeen != nil) {
-		if err := settings.PutLabsSeen(ctx, settingsHost{s, s}, labsSeen); err != nil {
+	if err := in.Zone.Check(); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if onlyZone := fields.OnlyTimezone(); onlyZone || fields.OnlyLabsSeen(labsSeen != nil) {
+		if onlyZone {
+			err = settings.PutTimezone(ctx, in.Zone, s.updateSettingsChecked, func(v *Settings) *timezone.Settings { return &v.Zone }, s.settingsChanged)
+		} else {
+			err = settings.PutLabsSeen(ctx, settingsHost{s, s}, labsSeen)
+		}
+		if err != nil {
 			writeSettingsSaveError(w, err)
 		} else {
 			apierr.WriteJSON(w, response())
@@ -544,10 +544,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if in.Naming.Sent() && !s.explicitSettingsTarget(w, r) {
-		return
-	}
-	if err := in.Zone.Check(); err != nil {
-		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
 	if !readable {

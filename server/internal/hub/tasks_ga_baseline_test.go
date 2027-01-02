@@ -123,8 +123,8 @@ func TestTasksGASettingsConflictEnvelope(t *testing.T) {
 	svc := assistant.New(assistant.Options{ID: id, Hub: bus, Store: func() assistant.Store { return store }})
 	request := func(method, patch string, lang i18n.Lang) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "/api/v1/assistant", strings.NewReader(patch)).WithContext(t.Context())
-		r.Header.Set(ManagerHeader, id)
-		r.Header.Set(assistantwire.RoleHeader, "full")
+		r.Header = http.Header{ManagerHeader: {id}, assistantwire.RoleHeader: {"full"},
+			assistantwire.PersonHeader: {"1"}, assistantwire.DeviceIDHeader: {"device"}}
 		w := httptest.NewRecorder()
 		svc.ServeHTTP(langRecorder{w, lang}, r)
 		return w

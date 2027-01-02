@@ -4,12 +4,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   api: vi.fn(),
-  getToken: vi.fn(() => "saved-token"),
+  getToken: vi.fn(() => "jd_first"),
   onCredentialChange: vi.fn(),
 }));
 
 vi.mock("./api", () => ({
-  api: (...a: unknown[]) => mocks.api(...a),
+  ApiError: Error,
+  credentialOwner: () => "owner",
+  api: (path: string, ...args: unknown[]) => {
+    if (path !== "/auth/tokens") return mocks.api(path, ...args);
+    const id = mocks.getToken() === "jd_second" ? "second" : "first";
+    return Promise.resolve({ current: id, tokens: [{ id, role: "full", kind: "web" }] });
+  },
   getToken: () => mocks.getToken(),
   isTemporaryViewSession: () => false,
   onCredentialChange: (...a: unknown[]) => mocks.onCredentialChange(...a),
@@ -20,8 +26,9 @@ import { fetchUsageHours } from "./usage-history";
 
 describe("usage reads await the timezone sync", () => {
   beforeEach(() => {
+    localStorage.clear();
     mocks.api.mockReset();
-    mocks.getToken.mockReturnValue("saved-token");
+    mocks.getToken.mockReturnValue("jd_first");
   });
 
   it("issues the usage request only after the delayed timezone PUT settles", async () => {
@@ -39,12 +46,8 @@ describe("usage reads await the timezone sync", () => {
     });
 
     const sync = syncBrowserTimezone();
-    await Promise.resolve();
-    await Promise.resolve();
-
     const usage = fetchUsageHours(7);
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(mocks.api.mock.calls.some(([path]) => path === "/assistant")).toBe(true));
     const usageStartedEarly = mocks.api.mock.calls.some(([p]) => String(p).startsWith("/usage/hours"));
     expect(usageStartedEarly).toBe(false);
 

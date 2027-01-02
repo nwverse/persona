@@ -180,7 +180,14 @@ func TestExtraProfileBoundsDefaultsAndTimezonePinning(t *testing.T) {
 	if _, unchanged := ch.Unchanged(); unchanged {
 		t.Fatal("setting same timezone when timezone_picked is unset must not be treated as unchanged")
 	}
+	move, err := tz.set(t.Context(), json.RawMessage(`"Europe/Berlin"`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = ch.Assign(&prof)
+	if move.Check(prof) == nil {
+		t.Fatal("a concurrent pin must invalidate a pending time zone change")
+	}
 	if string(prof.Zone.Choice()) != `{"timezone":"UTC","picked":true}` {
 		t.Fatal("timezone explicit set did not pin TimezonePicked=true")
 	}

@@ -246,6 +246,7 @@ func (f ListFilter) WithReversible(v bool) ListFilter {
 
 // RollbackHooks binds target-specific dirty-write-checked rollback callbacks from the manager.
 type RollbackHooks struct {
+	timezoneOwner bool
 	layout        *uiplacementshttp.Setting
 	trust         *settings.TrustWriter
 	restoreSwitch interface {
@@ -513,6 +514,14 @@ func (e *Engine) Rollback(ctx context.Context, st SettingStore, id assistantwire
 		return assistantwire.AutonomousRollbackResponse{}, ErrNotReversible
 	}
 	payload := *rec.Rollback
+	if !hooks.timezoneOwner {
+		for _, field := range payload.Fields {
+			if settings.TimezoneField(field.Key) {
+				e.mu.Unlock()
+				return assistantwire.AutonomousRollbackResponse{}, settings.ErrTimezoneOwner
+			}
+		}
+	}
 	e.inFlight[id] = true
 	e.mu.Unlock()
 

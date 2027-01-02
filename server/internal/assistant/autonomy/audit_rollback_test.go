@@ -465,3 +465,26 @@ func TestAutonomyAuditHTTPRoutes(t *testing.T) {
 		t.Fatalf("duplicate rollback status=%d want 409", rec.Code)
 	}
 }
+
+func TestTimezoneRollbackRequiresOwner(t *testing.T) {
+	eng, st := NewEngine(), newMemSettingStore()
+	caller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "machine", "main").WithRoles(true, false, false, false))
+	spec, before, after, err := NewSettingsRollbackSpec([]byte(`{}`), []byte(`{"timezone_picked":true}`), nil, nil)
+	if err != nil || spec == nil {
+		t.Fatalf("rollback spec: %v", err)
+	}
+	entry, err := eng.Record(t.Context(), st, NewAuditInput(caller, assistantwire.AutonomousActionPersonaSettings, "persona_settings", "set", "time zone").
+		WithBeforeAfter(before, after).WithRollback(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored bool
+	hooks := RollbackHooks{restoreSettings: func(context.Context, ProfileRollback) error { restored = true; return nil }}
+	if _, err := eng.Rollback(t.Context(), st, entry.ID, hooks); !errors.Is(err, settings.ErrTimezoneOwner) || restored {
+		t.Fatalf("rollback without owner: restored %t, error %v", restored, err)
+	}
+	hooks.timezoneOwner = true
+	if _, err := eng.Rollback(t.Context(), st, entry.ID, hooks); err != nil || !restored {
+		t.Fatalf("owner rollback: restored %t, error %v", restored, err)
+	}
+}
