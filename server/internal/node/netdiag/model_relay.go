@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,11 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,9 +31,21 @@ import (
 const (
 	modelRelayPathPrefix      = "/mr/"
 	modelRelayTokenBytes      = 20
+	modelRelayTokenHexLen     = modelRelayTokenBytes * 2
+	modelRelayMaxRoutes       = 256
+	modelRelayMaxStateBytes   = 1 << 20
 	modelRelayReadHeaderWait  = 30 * time.Second
 	modelRelayShutdownTimeout = 2 * time.Second
 )
+
+// ModelRelayStateFile is the per-node runtime file name under the resident coordination directory (`run/`)
+// that preserves the loopback port and opaque provider->token routes across persona-node restarts (#53041).
+const ModelRelayStateFile = "model-relay.json"
+
+type modelRelayDiskState struct {
+	Port   int               `json:"port"`
+	Routes map[string]string `json:"routes"`
+}
 
 var (
 	modelRelayProcToken = sync.OnceValue(func() string {
@@ -65,17 +82,23 @@ type modelRelayRoute struct {
 }
 
 // ModelRelayProxy is a process-long loopback-only HTTP reverse proxy on persona-node that forwards managed provider
-// requests over the node's current authenticated streams.Mux link to the manager's model relay (#52666).
+// requests over the node's current authenticated streams.Mux link to the manager's model relay (#52666, #53041).
 //
-// Each managed provider gets an opaque random path prefix `/mr/<token>` on `127.0.0.1:0` (mirroring sourceproxy) so
-// other local processes cannot guess routes, and the URL remains stable across manager reconnects. When the link
-// drops, in-flight requests cleanly fail with 502/EOF (allowing CLI retry) and subsequent requests transparently dial
-// on the newly bound connection without restarting the Agent session.
+// Each managed provider gets an opaque random path prefix `/mr/<token>` on `127.0.0.1` (mirroring sourceproxy) so
+// other local processes cannot guess routes, and the URL remains stable across manager reconnects and persona-node
+// restarts. When a persistence path is configured, the bound port and provider->token map (no credentials) are stored
+// atomically at mode 0600 and restored automatically on startup so already-running Agent sessions keep working even
+// before a fresh RouteURL call. When the link drops, in-flight requests cleanly fail with 502/EOF (allowing CLI retry)
+// and subsequent requests transparently dial on the newly bound connection without restarting the Agent session.
 type ModelRelayProxy struct {
 	mu         sync.Mutex
+	persistMu  sync.Mutex
+	statePath  string
+	savedPort  int
 	ln         net.Listener
 	srv        *http.Server
 	addr       string
+	port       int
 	closed     bool
 	byProvider map[string]*modelRelayRoute
 	byToken    map[string]*modelRelayRoute
@@ -83,10 +106,37 @@ type ModelRelayProxy struct {
 	logf       func(string, ...any)
 }
 
-// NewModelRelayProxy creates a lazily started ModelRelayProxy. The loopback listener is bound only on the first
-// RouteURL call, so nodes that never receive a RelayViaHub provider open zero extra sockets.
+// NewModelRelayProxy creates an in-memory, lazily started ModelRelayProxy. The loopback listener is bound only on the
+// first RouteURL call, so nodes that never receive a RelayViaHub provider open zero extra sockets.
 func NewModelRelayProxy(logf func(string, ...any)) *ModelRelayProxy {
-	return &ModelRelayProxy{logf: logf}
+	return NewModelRelayProxyWithState("", logf)
+}
+
+// NewModelRelayProxyWithState creates a ModelRelayProxy backed by statePath (mode 0600, atomic rename) when non-empty.
+//
+// Laziness is preserved: if statePath does not exist or has no valid persisted routes, no socket is bound and no file
+// is created until the first RouteURL call. If statePath already holds valid persisted routes from an earlier run, the
+// routes are loaded immediately and the loopback listener is bound eagerly (trying the saved 127.0.0.1:<port> first
+// before falling back to 127.0.0.1:0) so surviving Agent processes can send requests as soon as the manager link
+// reconnects without waiting for another RouteURL call.
+func NewModelRelayProxyWithState(statePath string, logf func(string, ...any)) *ModelRelayProxy {
+	p := &ModelRelayProxy{
+		statePath: statePath,
+		logf:      logf,
+	}
+	if statePath != "" {
+		p.loadPersistedStateLocked()
+	}
+	if len(p.byProvider) > 0 {
+		if portChanged, err := p.ensureStartedLocked(); err != nil {
+			if p.logf != nil {
+				p.logf("model relay: restore loopback listener: %v", err)
+			}
+		} else if portChanged {
+			p.persistCurrent()
+		}
+	}
+	return p
 }
 
 // Bind attaches the current manager connection (or nil on disconnect). Any idle pooled HTTP connections dialed over
@@ -99,12 +149,23 @@ func (p *ModelRelayProxy) Bind(conn *ModelRelayConn) {
 	if prev == conn {
 		return
 	}
+	var persistPort bool
 	p.mu.Lock()
+	if conn != nil && !p.closed && p.srv == nil && len(p.byProvider) > 0 {
+		var err error
+		persistPort, err = p.ensureStartedLocked()
+		if err != nil && p.logf != nil {
+			p.logf("model relay: restore loopback listener on bind: %v", err)
+		}
+	}
 	routes := make([]*modelRelayRoute, 0, len(p.byProvider))
 	for _, r := range p.byProvider {
 		routes = append(routes, r)
 	}
 	p.mu.Unlock()
+	if persistPort {
+		p.persistCurrent()
+	}
 	for _, r := range routes {
 		if r.transport != nil {
 			r.transport.CloseIdleConnections()
@@ -144,21 +205,44 @@ func (p *ModelRelayProxy) RouteURL(provider string) string {
 		return ""
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return ""
 	}
-	if err := p.ensureStartedLocked(); err != nil {
+	portChanged, err := p.ensureStartedLocked()
+	if err != nil {
+		p.mu.Unlock()
 		if p.logf != nil {
 			p.logf("model relay: listen loopback: %v", err)
 		}
 		return ""
 	}
 	if existing := p.byProvider[provider]; existing != nil {
-		return "http://" + p.addr + modelRelayPathPrefix + existing.token
+		url := "http://" + p.addr + modelRelayPathPrefix + existing.token
+		p.mu.Unlock()
+		if portChanged {
+			p.persistCurrent()
+		}
+		return url
 	}
-	tok, err := randomModelRelayToken()
-	if err != nil {
+	if p.byProvider != nil && len(p.byProvider) >= modelRelayMaxRoutes {
+		p.mu.Unlock()
+		return ""
+	}
+	var tok string
+	for range 8 {
+		candidate, err := randomModelRelayToken()
+		if err != nil {
+			p.mu.Unlock()
+			return ""
+		}
+		if p.byToken == nil || p.byToken[candidate] == nil {
+			tok = candidate
+			break
+		}
+	}
+	if tok == "" {
+		p.mu.Unlock()
 		return ""
 	}
 	r := p.newRoute(provider, tok)
@@ -168,7 +252,13 @@ func (p *ModelRelayProxy) RouteURL(provider string) string {
 	}
 	p.byProvider[provider] = r
 	p.byToken[tok] = r
-	return "http://" + p.addr + modelRelayPathPrefix + tok
+	url := "http://" + p.addr + modelRelayPathPrefix + tok
+	shouldPersist := p.statePath != ""
+	p.mu.Unlock()
+	if shouldPersist {
+		p.persistCurrent()
+	}
+	return url
 }
 
 // Addr returns the bound loopback host:port, or "" before first start.
@@ -218,15 +308,39 @@ func (p *ModelRelayProxy) Close() error {
 	return nil
 }
 
-func (p *ModelRelayProxy) ensureStartedLocked() error {
+func (p *ModelRelayProxy) ensureStartedLocked() (portChanged bool, err error) {
 	if p.srv != nil {
-		return nil
+		return false, nil
 	}
-	ln, err := osproc.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
+	var ln net.Listener
+	if p.savedPort > 0 && p.savedPort <= 65535 {
+		ln, err = osproc.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p.savedPort)))
+		if err != nil && p.logf != nil {
+			p.logf("model relay: saved port 127.0.0.1:%d unavailable (%v); falling back to ephemeral port", p.savedPort, err)
+		}
 	}
+	if ln == nil {
+		ln, err = osproc.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return false, err
+		}
+	}
+	_, port, ok := loopbackListenerHostPort(ln)
+	if !ok {
+		_ = ln.Close()
+		return false, errors.New("model relay: listener address is not loopback TCP")
+	}
+	p.startWithListenerLocked(ln, port)
+	// Reject symlinks or directories when persisting; writeDiskState replaces regular files atomically.
+	if p.statePath != "" && len(p.byProvider) > 0 && port != p.savedPort {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (p *ModelRelayProxy) startWithListenerLocked(ln net.Listener, port int) {
 	p.ln = ln
+	p.port = port
 	p.addr = ln.Addr().String()
 	p.srv = &http.Server{
 		Handler:           http.HandlerFunc(p.serveHTTP),
@@ -235,7 +349,159 @@ func (p *ModelRelayProxy) ensureStartedLocked() error {
 	go func() {
 		_ = p.srv.Serve(ln)
 	}()
-	return nil
+}
+
+func loopbackListenerHostPort(ln net.Listener) (string, int, bool) {
+	if ln == nil || ln.Addr() == nil {
+		return "", 0, false
+	}
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return "", 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return "", 0, false
+	}
+	return host, port, true
+}
+
+func validModelRelayToken(tok string) bool {
+	if len(tok) != modelRelayTokenHexLen {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *ModelRelayProxy) loadPersistedStateLocked() {
+	info, err := os.Lstat(p.statePath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > modelRelayMaxStateBytes {
+		return
+	}
+	raw, err := os.ReadFile(p.statePath)
+	if err != nil {
+		return
+	}
+	var disk modelRelayDiskState
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return
+	}
+	if disk.Port >= 1 && disk.Port <= 65535 {
+		p.savedPort = disk.Port
+	}
+	if len(disk.Routes) == 0 {
+		return
+	}
+	byProvider := make(map[string]*modelRelayRoute, min(len(disk.Routes), modelRelayMaxRoutes))
+	byToken := make(map[string]*modelRelayRoute, min(len(disk.Routes), modelRelayMaxRoutes))
+	keys := make([]string, 0, len(disk.Routes))
+	for k := range disk.Routes {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, rawKey := range keys {
+		if len(byProvider) >= modelRelayMaxRoutes {
+			break
+		}
+		tok := disk.Routes[rawKey]
+		provider := strings.TrimSpace(rawKey)
+		if provider == "" || !validModelRelayToken(tok) {
+			continue
+		}
+		if byProvider[provider] != nil || byToken[tok] != nil {
+			continue
+		}
+		r := p.newRoute(provider, tok)
+		byProvider[provider] = r
+		byToken[tok] = r
+	}
+	if len(byProvider) > 0 {
+		p.byProvider = byProvider
+		p.byToken = byToken
+	}
+}
+
+func (p *ModelRelayProxy) snapshotDiskStateLocked() modelRelayDiskState {
+	routes := make(map[string]string, len(p.byProvider))
+	for provider, r := range p.byProvider {
+		if r != nil && provider != "" && validModelRelayToken(r.token) {
+			routes[provider] = r.token
+		}
+	}
+	return modelRelayDiskState{
+		Port:   p.port,
+		Routes: routes,
+	}
+}
+
+func (p *ModelRelayProxy) persistCurrent() {
+	if p.statePath == "" {
+		return
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	p.mu.Lock()
+	if p.closed || p.port <= 0 || len(p.byProvider) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	snap := p.snapshotDiskStateLocked()
+	p.savedPort = snap.Port
+	p.mu.Unlock()
+	p.writeDiskState(snap)
+}
+
+func (p *ModelRelayProxy) writeDiskState(snap modelRelayDiskState) {
+	if info, err := os.Lstat(p.statePath); err == nil && !info.Mode().IsRegular() {
+		return
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(p.statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".model-relay-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, p.statePath); err == nil {
+		cleanup = false
+	}
 }
 
 func (p *ModelRelayProxy) newRoute(provider, token string) *modelRelayRoute {

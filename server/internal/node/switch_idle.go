@@ -13,7 +13,7 @@ import (
 
 func (n *Node) switchSourcesQuiet() bool {
 	if n.codexPool == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
-		n.inventory.Incomplete() || !n.canPublishSessionList() || AssistantsBusy() {
+		n.inventory.Incomplete() || !n.publisher().Ready() || AssistantsBusy() {
 		return false
 	}
 	select {
@@ -43,8 +43,8 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		return false
 	}
 	pass := newListRound()
-	rows := n.sessionListIn(ctx, false, pass)
-	if ctx.Err() != nil || !hostsCurrent() || n.sessionListIncomplete(pass, false) || pass.codex.unsettled() ||
+	rows := n.BuildRows(ctx, false, pass)
+	if ctx.Err() != nil || !hostsCurrent() || n.listing().Incomplete(pass, false) || pass.codex.unsettled() ||
 		slices.ContainsFunc(rows, proto.BlocksHubSwitch) {
 		return false
 	}
@@ -90,5 +90,5 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	same := current != nil && maps.Equal(peers, current)
 	connections, now := r.Connections()
 	same = same && maps.Equal(servers, connections) && slices.Equal(cfg.Homes, now.Homes) && slices.Equal(cfg.Servers, now.Servers)
-	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
+	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.listing().Incomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
 }

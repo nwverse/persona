@@ -1174,7 +1174,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "other todo runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-other-todo" {
 					return true
 				}
@@ -1214,7 +1214,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "holder runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-holder-1" {
 					return true
 				}

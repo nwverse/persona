@@ -72,9 +72,9 @@ type stretchReader interface {
 
 // handoffStretch are sp's items, oldest first, the session its transcript is named by and the transcript's path.
 func (n *Node) handoffStretch(sp modelswitch.HandoffSpan) (items []proto.Item, session, path string, err error) {
-	f, err := n.file(sp.SessionID)
+	f, err := n.files().Open(sp.SessionID)
 	if err == nil {
-		err = n.refresh(sp.SessionID, f)
+		err = n.output().Refresh(sp.SessionID, f)
 	}
 	if err != nil {
 		return nil, "", "", err

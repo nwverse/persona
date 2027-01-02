@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
-
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,7 +29,7 @@ func outsideSession(t *testing.T, home, id string) string {
 		`{"type":"user",`+at+`,"timestamp":"2026-11-12T08:00:00Z","message":{"role":"user","content":"tidy the release notes"},"uuid":"u1"}`,
 		`{"type":"assistant",`+at+`,"timestamp":"2026-11-12T08:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"`+
 			strings.Repeat("sorted by module. ", 150)+`"}]},"uuid":"a1","parentUuid":"u1"}`) // past the 2 KB a listed session has
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	return cwd
 }
 

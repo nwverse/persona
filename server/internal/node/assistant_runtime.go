@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
@@ -1323,8 +1324,8 @@ func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool
 func fileExists(p string) bool {
 	return runtimeextras.FileExists(p, nil)
 }
-func transcriptFileExistsIn(p string, pass *listFS) bool {
-	return runtimeextras.FileExists(p, pass.pathPresence)
+func transcriptFileExistsIn(p string, pass *sessionlist.Files) bool {
+	return runtimeextras.FileExists(p, pass.PathPresence)
 }
 
 // runtimeSkillDeps adapts the node's prepared skill state to

@@ -486,7 +486,7 @@ func TestASwitchUnderWayIsListedPastItsAge(t *testing.T) {
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", PendingSwitch: &ps})
 	release, _ := n.switching().Occupy(sidA, proto.Session{SessionID: sidA, Starting: true, SessionPending: &proto.SessionPending{PendingSwitch: &ps}})
 	defer release()
-	listed := slices.DeleteFunc(n.sessionList(t.Context(), false), func(s proto.Session) bool { return s.SessionID != sidA })
+	listed := slices.DeleteFunc(n.listing().List(t.Context(), false), func(s proto.Session) bool { return s.SessionID != sidA })
 	for _, s := range append(listed, proto.Session{SessionID: sidA}) {
 		if n.decorateIn(&s, nil); len(listed) != 1 || s.PendingSwitchValue() == nil || s.PendingSwitchValue().Agent != "codex" {
 			t.Errorf("a switch under way past switchflow.MaxAge is not listed (%d rows): %+v", len(listed), s.SessionPending)

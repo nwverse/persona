@@ -119,7 +119,7 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 37, 37),
+                                              ('android-test.yml', 'android', 39, 39),
                                               ('core-test.yml', 'core', 3, 3),
                                               ('scripts-tests.yml', 'scripts', 12, 12),
                                               ('runtimes-test.yml', 'runtimes', 9, 9)]:

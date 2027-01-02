@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -1032,8 +1033,8 @@ func TestAgyPaneWatchIgnoresSubagentConversation(t *testing.T) {
 	if spans := hub.spans(); len(spans) != 1 {
 		t.Fatalf("returning to parent triggered unexpected reset: %+v", spans)
 	}
-	if w.agy.conversation != parentID || w.agy.history != baseHistory {
-		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.agy.conversation, w.agy.history)
+	if w.Local().agy.conversation != parentID || w.Local().agy.history != baseHistory {
+		t.Fatalf("watch drifted from parent: conv=%q history=%q", w.Local().agy.conversation, w.Local().agy.history)
 	}
 }
 
@@ -1308,13 +1309,8 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	w := &watch{
-		cancel: cancel,
-		ctx:    ctx,
-		parent: ctx,
-		id:     agyTestRow,
-		agy:    &agyWatch{pane: agyTestPane, since: page["to_seq"].(int), history: page["history"].(string)},
-	}
+	w := stream.NewWatch[watchCLI](ctx, ctx, cancel, agyTestRow)
+	w.Local().agy = &agyWatch{pane: agyTestPane, since: page["to_seq"].(int), history: page["history"].(string)}
 
 	agyTestAppend(t, file, `{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:00:02Z","content":"Slow push"}`+"\n")
 	pollDone := make(chan struct{})
@@ -1344,8 +1340,8 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 			return
 		}
 		base := n.agyEchoBase(agyTestRow, agyTestPane)
-		if base.seq < 3 {
-			readDone <- fmt.Errorf("agyEchoBase seq = %d, want >= 3", base.seq)
+		if base.Seq() < 3 {
+			readDone <- fmt.Errorf("agyEchoBase seq = %d, want >= 3", base.Seq())
 			return
 		}
 		readDone <- nil

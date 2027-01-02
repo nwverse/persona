@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -63,7 +63,7 @@ func decodePublicJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes 
 	return true
 }
 
-func (access *Access) unlock(w http.ResponseWriter, r *http.Request, store Store, gateway Gateway, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, ipHash string, now time.Time) {
+func (access *Access) unlock(w http.ResponseWriter, r *http.Request, store Store, gateway Gateway, snap *reviewstore.ReviewSnapshot, reviewer *reviewstore.ReviewReviewerIdentity, ipHash string, now time.Time) {
 	var req struct {
 		Passcode string `json:"passcode"`
 	}
@@ -94,7 +94,7 @@ func (access *Access) unlock(w http.ResponseWriter, r *http.Request, store Store
 	_ = json.NewEncoder(w).Encode(map[string]any{"unlocked": true})
 }
 
-func profile(w http.ResponseWriter, r *http.Request, store Store, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite) {
+func profile(w http.ResponseWriter, r *http.Request, store Store, snap *reviewstore.ReviewSnapshot, reviewer *reviewstore.ReviewReviewerIdentity, inv *reviewstore.ReviewSnapshotInvite) {
 	var req struct {
 		DisplayName string `json:"display_name"`
 	}
@@ -128,7 +128,7 @@ func sameOptional[T comparable](a, b *T) bool {
 	return a == b || a != nil && b != nil && *a == *b
 }
 
-func writeComment(w http.ResponseWriter, status int, comment db.ReviewComment, authorName string, inv *db.ReviewSnapshotInvite) {
+func writeComment(w http.ResponseWriter, status int, comment reviewstore.ReviewComment, authorName string, inv *reviewstore.ReviewSnapshotInvite) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -139,7 +139,7 @@ func writeComment(w http.ResponseWriter, status int, comment db.ReviewComment, a
 
 // answerRetry answers a client_id that already has a stored comment: that comment for the same contents, a refusal for
 // others.
-func answerRetry(w http.ResponseWriter, stored, sent db.ReviewComment, authorName string, inv *db.ReviewSnapshotInvite) {
+func answerRetry(w http.ResponseWriter, stored, sent reviewstore.ReviewComment, authorName string, inv *reviewstore.ReviewSnapshotInvite) {
 	if stored.SectionKey != sent.SectionKey || stored.Body != sent.Body || stored.QuoteText != sent.QuoteText ||
 		!sameOptional(stored.ParentID, sent.ParentID) || !sameOptional(stored.QuoteStart, sent.QuoteStart) || !sameOptional(stored.QuoteEnd, sent.QuoteEnd) {
 		Error(w, http.StatusConflict, "client_id_reused", "client_id was already used for another comment")
@@ -150,7 +150,7 @@ func answerRetry(w http.ResponseWriter, stored, sent db.ReviewComment, authorNam
 
 // lockedComment answers a comment sent to a locked review: refused, unless its client_id has a comment saved before the
 // lock.
-func lockedComment(w http.ResponseWriter, r *http.Request, store Store, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite, clientID string, sent db.ReviewComment) {
+func lockedComment(w http.ResponseWriter, r *http.Request, store Store, snap *reviewstore.ReviewSnapshot, reviewer *reviewstore.ReviewReviewerIdentity, inv *reviewstore.ReviewSnapshotInvite, clientID string, sent reviewstore.ReviewComment) {
 	if clientID != "" {
 		comments, err := store.ReviewComments(r.Context(), snap.ID, reviewer.ID)
 		if err != nil {
@@ -168,7 +168,7 @@ func lockedComment(w http.ResponseWriter, r *http.Request, store Store, snap *db
 	Error(w, http.StatusLocked, "locked", "Comments are locked for this review")
 }
 
-func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Store, gateway Gateway, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite, ipHash string, now time.Time) {
+func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Store, gateway Gateway, snap *reviewstore.ReviewSnapshot, reviewer *reviewstore.ReviewReviewerIdentity, inv *reviewstore.ReviewSnapshotInvite, ipHash string, now time.Time) {
 	var req struct {
 		// ClientID names this comment across retries; pages loaded before it existed send none.
 		ClientID    string  `json:"client_id"`
@@ -198,7 +198,7 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		parentID = &p
 	}
 	if snap.Locked {
-		lockedComment(w, r, store, snap, reviewer, inv, req.ClientID, db.ReviewComment{
+		lockedComment(w, r, store, snap, reviewer, inv, req.ClientID, reviewstore.ReviewComment{
 			SectionKey: sectionKey,
 			ParentID:   parentID,
 			Body:       body,
@@ -279,7 +279,7 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		inviteLabel = inv.ReviewerLabel
 	}
 	sectionLabel := reviewsections.Label(snap.Markdown, sectionKey, "", quoteText)
-	sent := db.ReviewComment{
+	sent := reviewstore.ReviewComment{
 		ID:           cid,
 		SnapshotID:   snap.ID,
 		ReviewerID:   reviewer.ID,
@@ -300,11 +300,11 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		IPHash:       ipHash,
 	}
 	created, err := store.CreateReviewComment(r.Context(), sent)
-	if errors.Is(err, db.ErrReviewCommentParent) {
+	if errors.Is(err, reviewstore.ErrReviewCommentParent) {
 		Error(w, http.StatusBadRequest, "invalid_parent", "Parent comment not found")
 		return
 	}
-	if errors.Is(err, db.ErrReviewCommentExists) {
+	if errors.Is(err, reviewstore.ErrReviewCommentExists) {
 		answerRetry(w, created, sent, authorName, inv)
 		return
 	}

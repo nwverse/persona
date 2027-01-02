@@ -121,7 +121,7 @@ func TestEditQueueUsesFreshMetaAndReconcilesSettle(t *testing.T) {
 	// Populate the meta cache so n.meta stays stale within metaMinInterval.
 	cached := func() []string {
 		st, _ := os.Stat(p)
-		return n.meta(p, st).queue
+		return n.metadata().Read(p, st).Tail().Queue
 	}
 	if q := cached(); !slices.Equal(q, []string{"first"}) {
 		t.Fatalf("warm queue = %v, want [first]", q)
@@ -175,7 +175,7 @@ func TestSendQueuedNowClaudeInvalidatesMetaAndWatchesSettle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := n.meta(p, st).queue; !slices.Equal(q, []string{"Also run the linter at the end."}) {
+	if q := n.metadata().Read(p, st).Tail().Queue; !slices.Equal(q, []string{"Also run the linter at the end."}) {
 		t.Fatalf("warm queue = %v", q)
 	}
 
@@ -201,7 +201,7 @@ func TestSessionInterruptInvalidatesMetaAndWatchesSettle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := n.meta(p, st).queue; !slices.Equal(q, []string{"queued item"}) {
+	if q := n.metadata().Read(p, st).Tail().Queue; !slices.Equal(q, []string{"queued item"}) {
 		t.Fatalf("warm queue = %v", q)
 	}
 

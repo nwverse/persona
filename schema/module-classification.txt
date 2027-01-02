@@ -851,6 +851,7 @@ go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
+go server/internal/extmgr/botmention core
 go server/internal/extmgr/browserprofiles core
 go server/internal/extmgr/channelcall core
 go server/internal/extmgr/computerpersona core
@@ -957,6 +958,7 @@ go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewsections core
+go server/internal/hub/reviewshares/reviewstore core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
 go server/internal/hub/routeowner core
@@ -1245,6 +1247,8 @@ go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core
 go server/internal/node/transcriptindex/livereply core
+go server/internal/node/transcriptindex/metadata core
+go server/internal/node/transcriptindex/stream core
 go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core

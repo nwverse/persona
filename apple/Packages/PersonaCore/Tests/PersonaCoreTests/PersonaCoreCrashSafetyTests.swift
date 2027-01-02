@@ -96,6 +96,11 @@ final class PersonaCoreCrashSafetyTests: XCTestCase {
             ("turns", PersonaCoreProjections.turns),
             ("taskIndex", PersonaCoreProjections.taskIndex),
             ("viewedImages", PersonaCoreProjections.viewedImages),
+            ("needsYou", PersonaCoreProjections.needsYou),
+            ("sidebarChats", PersonaCoreProjections.sidebarChats),
+            ("sessionSearch", PersonaCoreProjections.sessionSearch),
+            ("chatSearch", PersonaCoreProjections.chatSearch),
+            ("inbox", PersonaCoreProjections.inbox),
         ]
         for (name, fn) in projections {
             for payload in adversarialInputs {

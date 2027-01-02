@@ -31,18 +31,6 @@ import (
 // piResumeWait is how long a resume in the engine waits for the pi it started to list the session (its extension).
 var piResumeWait = 30 * time.Second
 
-// piSession is the session the pi in pane a runs: what herdr's pi integration reported (its session file), else what
-// the extension in it said (the pane in its list), else the pane a resume of ours started it in.
-func (n *Node) piSession(a host.Agent) string {
-	if id := a.SessionID(); id != "" && runtimeowner.ValidID(id) {
-		return id
-	}
-	if id := n.runtimes.SessionInPane(a.PaneID, n.ownPane); id != "" {
-		return id
-	}
-	return n.panes.View().Session(a.PaneID)
-}
-
 func (n *Node) mergePiRow(s *proto.Session) {
 	r, _, ok := n.runtimes.RowOf(s.SessionID)
 	light.MergePiRow(s, r, ok)

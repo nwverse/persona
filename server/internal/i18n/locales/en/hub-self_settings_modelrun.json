@@ -1,0 +1,4 @@
+{
+  "title": "Background model requests at once",
+  "change": "Background model requests at once on {machine}: from {now} to {slots}. Each one runs a command-line Agent tool on that computer and uses its account's quota"
+}

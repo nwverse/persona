@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
@@ -1008,7 +1009,7 @@ func (rh *RuntimeHost) event(h *runtimeowner.Conn, event string, params json.Raw
 			return // another connection answers for the runtime now
 		}
 		if taken.UnlistedChanged() {
-			forgetOfflineScan() // its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
+			sessionlist.ForgetOfflineScan() // its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
 		}
 		rh.companions.WakePackageDrain(h)
 		for _, id := range taken.Driven() { // started for the hub by another runtime: its cards go to the phone first here too

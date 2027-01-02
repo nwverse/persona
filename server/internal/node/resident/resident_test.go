@@ -4,10 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -149,5 +151,62 @@ func TestQuestionArchivesAcrossConnections(t *testing.T) {
 	expired.Confirm("chat", now)
 	if ids, _ := expired.Confirmed(); len(ids) != 0 {
 		t.Fatalf("reported an archive past the question deadline: %v", ids)
+	}
+}
+
+// Resident.New derives <runDir>/model-relay.json beside manager-epochs.json and perm-occurrences.json so
+// ModelRelayProxy preserves its loopback port and per-provider /mr/<token> URL across resident restarts (#53041).
+// Passing "" keeps the proxy strictly in-memory without touching disk, and unused residents stay lazy.
+func TestResidentModelRelayStablePortAndTokenAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	permPath := filepath.Join(dir, "run", "perm-occurrences.json")
+	relayState := filepath.Join(dir, "run", netdiag.ModelRelayStateFile)
+
+	// Unused resident must stay lazy and never create model-relay.json.
+	rIdle := New(permPath)
+	if addr := rIdle.ModelRelay().Addr(); addr != "" {
+		rIdle.Close()
+		t.Fatalf("idle resident bound model relay at %q, want empty", addr)
+	}
+	rIdle.Close()
+	if _, err := os.Stat(relayState); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idle resident created %s (err=%v), want ErrNotExist", relayState, err)
+	}
+
+	// Resident 1 allocates a relayed provider route, persists model-relay.json (0600), then closes (as before exec).
+	r1 := New(permPath)
+	url1 := r1.ModelRelay().RouteURL("claude_relayed")
+	addr1 := r1.ModelRelay().Addr()
+	if url1 == "" || addr1 == "" {
+		r1.Close()
+		t.Fatalf("r1 RouteURL=%q Addr=%q", url1, addr1)
+	}
+	info, err := os.Stat(relayState)
+	if err != nil {
+		r1.Close()
+		t.Fatalf("stat %s: %v", relayState, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		r1.Close()
+		t.Fatalf("%s mode = %o, want 0600", relayState, info.Mode().Perm())
+	}
+	r1.Close()
+
+	// Resident 2 starts from the same permOccurrencesPath: listener is restored eagerly on the exact same port,
+	// and RouteURL returns the exact same URL without drifting.
+	r2 := New(permPath)
+	defer r2.Close()
+	if gotAddr := r2.ModelRelay().Addr(); gotAddr != addr1 {
+		t.Fatalf("restarted resident ModelRelay.Addr() = %q, want %q", gotAddr, addr1)
+	}
+	if gotURL := r2.ModelRelay().RouteURL("claude_relayed"); gotURL != url1 {
+		t.Fatalf("restarted resident RouteURL = %q, want %q", gotURL, url1)
+	}
+
+	// Empty permOccurrencesPath stays purely in memory and never creates files.
+	rMem := New("")
+	defer rMem.Close()
+	if u := rMem.ModelRelay().RouteURL("mem_provider"); u == "" {
+		t.Fatal("in-memory resident RouteURL returned empty")
 	}
 }

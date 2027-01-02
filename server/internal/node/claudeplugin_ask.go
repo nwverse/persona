@@ -47,7 +47,7 @@ func (n *Node) pluginAskSession(id string) (pane string, pid int, dir, why strin
 			return a.Agent, a.PaneID, ok, v.OnAgentsList(id)
 		},
 		n.personaStartedSessionsOnly.Load,
-		func() bool { return n.startedByPersona(&proto.Session{SessionID: id}) },
+		func() bool { return n.publisher().StartedByPersona(&proto.Session{SessionID: id}) },
 		func() (int, string, bool) {
 			run, ok := n.claudeDirsOwner().SessionRun(id)
 			return run.RunPID(), run.RunStart(), ok

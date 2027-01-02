@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,7 +62,7 @@ func TestPersonaStartedSessionsHaveSeparateOfflineQuota(t *testing.T) {
 	for i := 0; i < 80; i++ {
 		writeHistoryTranscript(t, dir, fmt.Sprintf("22222222-0000-4000-8000-%012d", i), "External work", now.Add(-time.Duration(i+1)*time.Second))
 	}
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	filtered := listedSessions(t, n)
 	hist := historyCall(t, n, map[string]any{"since": now.Add(-24 * time.Hour).Format(time.RFC3339Nano), "source": "claude"})
 	t.Logf("filtered current rows before 80 external chats=1; afterwards=%d; filtered history rows=%d", len(filtered), len(hist.Rows))

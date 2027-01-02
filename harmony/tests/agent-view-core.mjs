@@ -175,6 +175,18 @@ export function hostNavigation(input) {
   return project(12, 'navigation', input);
 }
 
+export function hostApprovalPolicy(input) {
+  return project(12, 'approval_policy', input);
+}
+
+export function hostScreenLink(input) {
+  return project(12, 'screen_link', input);
+}
+
+export function hostScreenVideo(input) {
+  return project(12, 'screen_video', input);
+}
+
 export function hostUsageWindows(input) {
   return project(12, 'usage_windows', input);
 }

@@ -13,6 +13,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -127,7 +128,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	}
 	if s, h, ok := n.runtimes.RowOf(id); ok {
 		supported := h.Facts().Hello().Caps.Rewind
-		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, subagentSep), n.runtimes.Compacting(id)); err != nil {
+		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, stream.SubagentSep), n.runtimes.Compacting(id)); err != nil {
 			return nil, err
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
@@ -233,7 +234,7 @@ func (h rewindHost) Refusal(code, message, draft string) error {
 }
 
 func (h rewindHost) RewindFile(id string) (*transcript.File, error) {
-	return h.n.file(id)
+	return h.n.files().Open(id)
 }
 
 func (h rewindHost) AsListed(id, prompt string, occurrence int, promptsAfter *int) (int, *int) {
@@ -253,11 +254,11 @@ func (n *Node) asListed(id string, o rewindOpts) rewindOpts {
 	if o.PromptsAfter == nil {
 		return o
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return o
 	}
-	n.refresh(id, f)
+	n.output().Refresh(id, f)
 	if occ, after, ok := f.AsListed(o.Prompt, o.Occurrence, *o.PromptsAfter); ok {
 		o.Occurrence, o.PromptsAfter = occ, &after
 	}
@@ -272,12 +273,12 @@ func (n *Node) forgetRewound(id string, o rewindOpts) {
 }
 
 func (n *Node) forgetRewoundAt(id string, o rewindOpts, targetUUID string) {
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return
 	}
-	n.refresh(id, f) // the lines written up to now are known to the tree, and pushed first
-	mu := n.pushLock(id)
+	n.output().Refresh(id, f) // the lines written up to now are known to the tree, and pushed first
+	mu := n.output().Lock(id)
 	mu.Lock()
 	defer mu.Unlock()
 	var (
@@ -302,12 +303,10 @@ func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span)
 	// The session list's quick read is told too, and reads the file again at once: its last words, and an API error
 	// in them, may be the rewound turn's.
 	path := f.Where()
-	m := n.transcriptMetaCache.Metas().Value(path)
-	m.rewound, m.mtime, m.readAt = f.RewoundLines(), time.Time{}, time.Time{}
-	n.transcriptMetaCache.Metas().Put(path, m)
+	n.metadata().RewindLocked(path, f)
 	n.mu.Unlock()
 	if watched {
-		n.pushItems(id, nil, span)
+		n.output().Push(id, nil, span)
 	}
 }
 

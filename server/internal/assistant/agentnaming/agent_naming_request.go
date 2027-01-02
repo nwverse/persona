@@ -90,7 +90,7 @@ func (c *Component) RoutesOn(r platform.Routes) {
 func (c *Component) requestAgentName(ctx context.Context, machine, sid string) (agentNameResult, error) {
 	if canonical, _, ok := c.host.FleetMachine(machine); ok {
 		machine = canonical // an id another one absorbed names that one
-	} else if c.host.FleetOn() {
+	} else if c.fleetOn() {
 		return agentNameResult{}, errAgentNameNoMachine
 	}
 	result := c.agentNames.requests.DoChan(Key(machine, sid), func() (any, error) {

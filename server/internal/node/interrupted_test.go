@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -21,49 +19,6 @@ import (
 )
 
 const restartPane = "w1:p1"
-
-// Which stopped sessions a restart cut off, by when they started and were last seen to run, and what is recorded of it.
-func TestMarkInterrupted(t *testing.T) {
-	n, _ := testNode(t)
-	n.boot.node = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
-	before, recent, stale := n.boot.node.Add(-time.Hour), n.boot.node.Add(-3*time.Minute).Unix(), n.boot.node.Add(-4*time.Hour).Unix()
-	const offline, cutOff = proto.StatusOffline, proto.StatusInterrupted
-	cases := []struct {
-		id        string
-		st        recordtest.Row
-		was, want string
-		cause     proto.StopCause
-	}{
-		{"never seen to run", recordtest.Row{Pane: "p", StartedAt: before}, offline, cutOff, proto.StopUnknown},
-		{"ended on its own", recordtest.Row{Pane: "p", StartedAt: n.boot.node.Add(time.Hour)}, offline, offline, proto.StopUnknown},
-		{"no pane", recordtest.Row{StartedAt: before}, offline, offline, proto.StopUnknown},
-		{"still running", recordtest.Row{Pane: "p", StartedAt: before}, offline, offline, proto.StopUnknown},
-		{"working", recordtest.Row{Pane: "p", StartedAt: before}, proto.StatusWorking, proto.StatusWorking, proto.StopUnknown},
-		{"blocked, no record", recordtest.Row{}, proto.StatusBlocked, proto.StatusBlocked, proto.StopUnknown},
-		{"no record", recordtest.Row{}, offline, offline, proto.StopUnknown},
-		{"ran until the restart", recordtest.Row{Pane: "p", StartedAt: before, RanAt: recent}, offline, cutOff, proto.StopRestart},
-		{"cut off, recorded", recordtest.Row{Pane: "p", StartedAt: before, RanAt: recent, StopCause: proto.StopRestart}, offline, cutOff, proto.StopRestart},
-		{"ran long before", recordtest.Row{Pane: "p", StartedAt: before, RanAt: stale}, offline, offline, proto.StopUnknown},
-		{"an earlier restart", recordtest.Row{Pane: "p", StartedAt: before, RanAt: stale, StopCause: proto.StopRestart}, offline, offline, proto.StopRestart},
-	}
-	for _, cause := range []proto.StopCause{proto.StopTaskCompleted, proto.StopExit, proto.StopIdle, proto.StopUser, proto.StopTimeout} {
-		cases = append(cases, cases[0])
-		c := &cases[len(cases)-1]
-		c.id, c.st.RanAt, c.st.StopCause, c.want, c.cause = "clean stop "+string(cause), recent, cause, offline, cause
-	}
-	rows := make([]proto.Session, len(cases))
-	for i, tc := range cases {
-		if rows[i] = (proto.Session{SessionID: tc.id, Status: tc.was, Assistant: tc.id == "cut off, recorded"}); !strings.Contains(tc.id, "no record") {
-			recordtest.Set(n.state, tc.id, tc.st)
-		}
-	}
-	n.markInterruptedIn(rows, map[string]bool{"still running": true}, nil)
-	for i, tc := range cases {
-		if got := n.stopCause(tc.id); rows[i].Status != tc.want || got != tc.cause || rows[i].RestartGone() != (tc.want == cutOff) {
-			t.Errorf("%s: status %q, stop cause %q, restart_gone %v, want %q, %q, %v", tc.id, rows[i].Status, got, rows[i].RestartGone(), tc.want, tc.cause, tc.want == cutOff)
-		}
-	}
-}
 
 func TestRestartIsRecordedFromTheHubsCopy(t *testing.T) {
 	old, _ := testNode(t)
@@ -80,7 +35,7 @@ func TestRestartIsRecordedFromTheHubsCopy(t *testing.T) {
 	n.boot.node = time.Unix(sent.RanAt, 0).Add(2 * time.Minute)
 	recordtest.Load(n.state, loaded)
 	rows := []proto.Session{{SessionID: "cut-off", Status: proto.StatusOffline}}
-	n.markInterruptedIn(rows, nil, nil)
+	n.restartEvidence(nil).MarkInterrupted(rows, nil)
 	if rows[0].Status != proto.StatusInterrupted || n.stopCause("cut-off") != proto.StopRestart {
 		t.Fatalf("after the hub's copy: status %s, cause %q (ran_at %d)", rows[0].Status, n.stopCause("cut-off"), loaded["cut-off"].RanAt)
 	}

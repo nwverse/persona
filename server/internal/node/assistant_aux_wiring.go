@@ -471,13 +471,11 @@ func (n *Node) hasRunningSubagent(id string) bool {
 	if path == "" {
 		return false
 	}
-	sc := n.backgroundScan(path)
+	sc := n.metadata().BackgroundScan(path)
 	var ended func(agentID, toolUseID string) bool
 	if sc != nil {
 		ended = func(agentID, toolUseID string) bool {
-			sc.mu.Lock()
-			defer sc.mu.Unlock()
-			return !sc.pending && sc.meta.SubagentEnded(agentID, toolUseID)
+			return sc.SubagentEnded(agentID, toolUseID)
 		}
 	}
 	return nodeassistant.HasRunningSubagent(id, subagentlife.Directory(path), ended)
