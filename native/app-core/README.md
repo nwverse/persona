@@ -149,6 +149,7 @@ emulator results never fill the physical-device column.
 | `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
+| `meeting_echo` / `meeting_transcription_problems` / `capability_matrix` | [25 echo decisions](../../spec/fixtures/meeting-echo/README.md), [9 transcription problems](../../spec/fixtures/meeting-transcription-problems/README.md), [6 snapshots](../../spec/fixtures/capability-matrix/cases.json) and bounded matrices | All 40 under CheckJNI, test declarations only | All 40, independent C11 client | | All 40 through the helper and explicitly registered hooks | Compile and declaration checks only | Offline replay only (#53189) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1253,6 +1254,40 @@ cargo build --locked -p persona-core-ohos --example host_replay
 PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/todo_comments_map_differential.mjs
 ```
 
+## Meeting echo, transcription problems and capability snapshots (#53189)
+
+For native maintainers checking existing contracts off the UI thread. The [manifest](tests/meeting_capabilities_manifest.json)
+pins names and order only. Each replay takes one object (at most 512 KiB), with no fixture metadata or answer.
+Malformed requests fail with empty bytes in C, an empty string in JNI or a NAPI error. HarmonyOS tests explicitly
+register optional hooks; the app does not bind them. The recording extension and server still own live decisions.
+
+- `meeting_echo`: `{line: {start, end, text}, spans: [{start, end, text?}]}` in finite seconds returns `{echo}`.
+  One span must both overlap within 0.5 seconds and contain at least 60% of the line's distinct scalar pairs.
+  Compare NFKC lowercase letters and decimal digits, not bytes or words. A single scalar must occur in the span;
+  an empty normalized line cannot match text. A missing or empty span text uses half the line duration without a
+  margin. Zero-length and reversed lines use the start instant. The `meeting-echo` feature opts into the existing
+  normalizer independently of `tool-names`.
+- `meeting_transcription_problems`: `{extension_code}` maps job failures to `{problem, kind}`. `{problem}` instead
+  classifies a hub code without changing it. An unknown job code becomes `upstream_failed`; an unknown hub problem
+  keeps a JSON `null` kind. Never pass the upstream message or the expected kind into the reader.
+- `capability_matrix`: supply all six booleans (`model_configured`, `launcher_installed`, `hub_online`, `push_enabled`,
+  `channel_connected`, `work_queued`). The version 1 answer keeps the five rows in order and the most severe state.
+  Only an offline hub with pending work carries `queued: true`.
+
+The `status-replay` feature enables problem classification and capability snapshots without normalization.
+The default host build and the OHOS adapter include both replay features. Android Release enables neither:
+excluding just the C and JNI symbols can still leave exception tables for the unused decoders in the library.
+
+The [optional differential](tests/meeting_capabilities_differential.mjs) runs the recording extension's `echo.IsEcho`
+and `capturelive.problemOf` and the server's `capabilitymatrix.Build` through test overlays. It checks the original
+cases, multilingual and binary64 edge cases, unknown errors and all 64 readiness combinations. From `native/app-core`
+with Go, Node.js 24 and Python 3:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/meeting_capabilities_differential.mjs
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1830,6 +1865,8 @@ and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and o
 timelines and `persona_core_project_screen_tier_policy` for 29 decision timelines,
 `persona_core_project_todo_writes` for 24 replies and three settlements, `persona_core_project_comments` for
 14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
+`persona_core_project_meeting_echo` for 25 lines, `persona_core_project_meeting_transcription_problems` for
+nine classifications, `persona_core_project_capability_matrix` for six readiness snapshots,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -1870,8 +1907,9 @@ chat search, Inbox, fold changes and sources, deep links, side fold, card action
 file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
 injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
 time, tool input clipping, session details, provider links, source choices, filed to-do counts, preference scope,
-raw file probes, extension checks, due groups, attention statistics and policy, pixel scrolls, state and
-static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the
+raw file probes, extension checks, due groups, attention statistics and policy, pixel scrolls, echo decisions,
+transcription problems, capability snapshots, state and static-turn fixtures through the real JNI binding under CheckJNI.
+`StateBindingFixtureTest` (#9691) compares the
 complete expected objects for two `session_state` and eleven `hub_state` fixtures through `NativeBridge.projectState`.
 The pure fixture adapter in `persona_core::state` is shared with the ArkTS host helper; no second state machine,
 persisted client state or production adapter is introduced. The JNI
@@ -2158,6 +2196,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
 `coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
 `coreProjectScreenTierLadder`, `coreProjectScreenTierSignals`, `coreProjectScreenTierPolicy`,
+`coreProjectMeetingEcho`, `coreProjectMeetingTranscriptionProblems`, `coreProjectCapabilityMatrix`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

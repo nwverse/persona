@@ -46,6 +46,9 @@ type agentSwitchArgs struct {
 // AgentSwitch is the agent_switch tool: it moves the running agent args names to another launcher on its computer
 // and goes on with it, sending args' text (or the usage-limit continuation) with the switch.
 func (s *Component) AgentSwitch(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	if s == nil || s.host == nil {
+		return "", errors.New("agent switch host unavailable")
+	}
 	var a agentSwitchArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -137,6 +140,9 @@ func (s *Component) switchUnsupported(c proto.Session, launcher string) error {
 // switchReachable says why agents on am cannot be moved to launcher now, nil when they can: this manager connects the
 // computer, its node can (capability), and the launcher is in the computer's scope.
 func (c *Component) switchReachable(ctx context.Context, am assistantwire.Device, launcher, capability string) error {
+	if c == nil || c.host == nil {
+		return errors.New("agent switch host unavailable")
+	}
 	connected, announced := c.host.NodeReady(am.ID, capability)
 	if !connected {
 		return fmt.Errorf("%s is not connected by this manager: it cannot move agents there", am.Name)
@@ -146,13 +152,13 @@ func (c *Component) switchReachable(ctx context.Context, am assistantwire.Device
 			"Update it; meanwhile the user can switch it from the agent's chat on the web", am.Name)
 	}
 	if c.scope == nil {
-		return nil
+		return errors.New("launcher scope checker unavailable")
 	}
 	return c.scope.LauncherScopeErr(ctx, am.ID, launcher) // a provider out of this computer's scope
 }
 
 func (c *Component) confirmOutbound(ctx context.Context, machine, self, tool, text, summary string, input json.RawMessage) (bool, string, error) {
-	if c.outbound == nil {
+	if c == nil || c.outbound == nil {
 		return false, "", errors.New("outbound confirmation gate unavailable")
 	}
 	return c.outbound.Confirm(ctx, machine, self, tool, text, summary, input)

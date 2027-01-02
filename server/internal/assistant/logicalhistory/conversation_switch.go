@@ -1382,7 +1382,21 @@ func (sw *Component) DrainLogicalInput(ctx context.Context, st LogicalSwitchStor
 		pick := models.ModelPick{Launcher: a.Launcher, Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort}
 		follows, purpose := sw.models.FollowsDefault(ctx, c.MachineID, c.SessionID)
 		follows = follows && !sw.schedule.Schedule().KeepsFollowupModel(ctx, c.MachineID, c.SessionID, queued.Params)
-		if sw.models.Models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, a.Engine, a.PermissionMode, follows, queued.Params, sw.models.SegmentEngine(ctx, a.MachineID)) {
+		// A Codex thread before its first turn lives only in the process the switch prepared: on another launcher the
+		// computer would refuse the message (missing_generation). That one input goes to the segment's launcher.
+		var pin models.ModelPick
+		unwritten := hasHandoff && proto.AssistantEngineKind(a.Engine) == "codex"
+		// The pin is for a message known to name no launcher or model, not for one that says nothing of it: an older manager
+		// queued it, or no launcher was resolved for it. A relayed one stays on the segment like one relayed directly,
+		// unless the segment's launcher was deleted.
+		named, known := queued.Params[models.NamedModelParam].(bool)
+		if queued.Relayed {
+			known = sw.models.Models().RelayedAsTyped(ctx, a.Launcher)
+		}
+		if !unwritten && known && !named {
+			pin, _ = convswitch.LogicalLeadPin(ctx, sw.models.Models(), c.MachineID, c.SessionID, a, sw.models.SegmentEngine)
+		}
+		if sw.models.Models().QueuedSegmentSend(ctx, purpose, c.MachineID, c.SessionID, a.MachineID, pick, pin, a.Engine, a.PermissionMode, follows, queued.Params, sw.models.SegmentEngine(ctx, a.MachineID)) {
 			sw.WithSwitchExec(ctx, queued.Params, convswitch.LogicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: a.Effort})
 			// Fingerprinted like the preparation and a direct send.
 			if err := sw.models.FingerprintSegmentTurn(ctx, queued.Params); err != nil {
@@ -1394,9 +1408,13 @@ func (sw *Component) DrainLogicalInput(ctx context.Context, st LogicalSwitchStor
 		// the current default; non-Claude and external segments keep their legacy generic mode without a resume default.
 		delete(queued.Params, assistantwire.PermissionModeExplicitParam)
 		defaultMode, _ := queued.Params[assistantwire.DefaultPermissionModeParam].(string)
-		useDefault := defaultMode != "" && !proto.IsExternalLauncher(a.Launcher) && sw.models.StartPermissionModeSupported(ctx, a.MachineID, a.Launcher, defaultMode)
-		if useDefault && a.Launcher != "" && a.Launcher != "claude" {
-			agent := sw.models.Models().LauncherAgent(models.WithUnhidden(ctx, a.Launcher), a.MachineID, a.Launcher)
+		used := a.Launcher
+		if pin.Launcher != "" {
+			used, _ = queued.Params["launcher"].(string) // a deleted segment launcher's agent can't be told
+		}
+		useDefault := defaultMode != "" && !proto.IsExternalLauncher(used) && sw.models.StartPermissionModeSupported(ctx, a.MachineID, used, defaultMode)
+		if useDefault && used != "" && used != "claude" {
+			agent := sw.models.Models().LauncherAgent(models.WithUnhidden(ctx, used), a.MachineID, used)
 			useDefault = agent == "" || agent == "claude"
 		}
 		if useDefault && a.Ordinal != c.ClearFloorOrdinal {
@@ -1804,6 +1822,7 @@ type queuedSwitchInput struct {
 	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
 	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
 	Wake      json.RawMessage           `json:"card_wake,omitempty"`
+	Relayed   bool                      `json:"relayed,omitempty"` // models.WithRelayedSend
 }
 
 type LogicalPickStore interface {

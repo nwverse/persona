@@ -100,8 +100,8 @@ the section's rows). The directory is
   `TEST_RUNNER_PERSONA_COUNTS_REPORT=<directory>` in its environment (xcodebuild hands it to the test as
   `PERSONA_COUNTS_REPORT`).
 
-A replay reports what its client counts, marks included: Android's `a_directory_hidden_card_counts_nowhere` reports 2
-(`spec/fixtures/needs-you/README.md`, "Known differences").
+A replay reports what its client counts, marks included: Android's `a_directory_hidden_card_counts_nowhere` now reports 1,
+and no known difference remains on any of the 18 cases (`spec/fixtures/needs-you/README.md`, "Known differences").
 
 ## The agreement report
 

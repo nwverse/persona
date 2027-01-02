@@ -57,7 +57,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L03 | Incremental sync | extensions/lark/syncjob/syncjob.go | The extension's scheduler, its connector for the knowledge base and the push of documents. It reads only accounts the host set up. |
 | B-L03 | Incremental sync | extensions/lark/syncstore/syncstoretest/syncstoretest.go | The host's record storage in memory, for tests. |
 | B-L03 | Incremental sync | larksync/service_switch.go | Hand the sync over and take it back: refuse, copy, compare, save the owner, and watch beside the extension. Delete it with the built-in. |
-| B-L03 | Incremental sync | db/lark_sync_switch.go | Read and replace the tables whole, in the transaction that changes the owner. |
+| B-L03 | Incremental sync | botport/syncstore/switch.go | Read and replace the tables whole, in the transaction that changes the owner. |
 | B-L03 | Incremental sync | extensions/lark/syncstore/syncstore.go, extensions/lark/syncstore/accounts.go, extensions/lark/syncstore/copy.go | The extension's cursors, index, outbox, accounts and run states in the host's structured records. A run is stored whole or not at all, whatever its size. |
 | B-L03 | Incremental sync | larksync/reader.go, larksync/service_run.go | Give a run the hub's tables, token and error kinds. One run per account and bot binding across manual, scheduled and IM work. Preserve refresh lock, health and schedule. |
 | B-L03 | Incremental sync | extensions/lark/syncread/syncreadtest/syncreadtest.go | The made-up platform the tests of both sides read from. |
@@ -182,7 +182,7 @@ Core code that only calls a port in `larkhost` is not listed. It works the same 
 
 | Step | State domain | Files | Responsibility and handoff |
 | --- | --- | --- | --- |
-| CORE | Core policy and contracts | db/lark_sync.go, lark/*.go, extension/lark_token_providers.go | Keep the sync tables, the CLI configuration and the registry of token providers in the host. |
+| CORE | Core policy and contracts | botport/syncstore/store.go, lark/*.go, extension/lark_token_providers.go | Keep the sync tables, the CLI configuration and the registry of token providers in the host. |
 | CORE | Core policy and contracts | larkhost/*.go, larkcommentwire/*.go, larkmeetingwire/*.go, larksyncwire/*.go, botport/botport.go, cliport/cliport.go, botcard/viewfeishu.go | Define what the core and the module exchange. |
 | CORE | Core policy and contracts | assistantwire/feishu_group_access.go, assistantwire/larkasks.go, assistantwire/larkchat.go, assistantwire/larkprogress.go, assistantwire/larkpush.go, connectorwire/lark_reply.go, extwire/lark_avatars.go, proto/larksent.go | Keep the formats that released clients, extensions and computers already use. |
 | ROOT | Root package direction | collabport/lark_rules.go | Pure rules for round tables. |

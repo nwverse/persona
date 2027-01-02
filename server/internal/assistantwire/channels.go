@@ -356,17 +356,49 @@ type FeishuMessage struct {
 	Wake *FeishuMentionWake `json:"wake,omitempty"`
 }
 
-// FeishuMentionWake carries the owner question and untrusted data read by the mention connector.
+// FeishuMentionWake carries the owner question and untrusted data read by the mention connector. SourceName is the
+// trusted display name of the installed extension that delivered the wake, filled by the hub host from its manifest;
+// it is never taken from the request itself.
 type FeishuMentionWake struct {
-	Question    string         `json:"question"`
-	LarkxChatID FeishuChatID   `json:"larkx_chat_id"`
-	ThreadID    FeishuThreadID `json:"thread_id,omitempty"` // verified open-platform thread, set by the hub
-	Quote       string         `json:"quote,omitempty"`
-	Context     string         `json:"context,omitempty"`
-	Images      []proto.Image  `json:"images,omitempty"`
+	Question     string         `json:"question"`
+	SourceChatID FeishuChatID   `json:"source_chat_id"`
+	SourceName   string         `json:"source_name,omitempty"`
+	ThreadID     FeishuThreadID `json:"thread_id,omitempty"` // verified open-platform thread, set by the hub
+	Quote        string         `json:"quote,omitempty"`
+	Context      string         `json:"context,omitempty"`
+	Images       []proto.Image  `json:"images,omitempty"`
 }
 
-// FeishuFromMentionWake is the paired owner's structured mention from LarkAgentX.
+// MarshalJSON dual-emits the chat id under source_chat_id and the legacy larkx_chat_id so hubs
+// and assistants from before the rename keep reading the wake during rolling upgrades.
+func (w FeishuMentionWake) MarshalJSON() ([]byte, error) {
+	type wake FeishuMentionWake
+	return json.Marshal(struct {
+		wake
+		LegacyChatID FeishuChatID `json:"larkx_chat_id"`
+	}{wake(w), w.SourceChatID})
+}
+
+// UnmarshalJSON reads source_chat_id and falls back to the legacy larkx_chat_id when the new key
+// is empty. The value is reset first so decoding into a reused pointer cannot retain stale fields.
+func (w *FeishuMentionWake) UnmarshalJSON(data []byte) error {
+	type wake FeishuMentionWake
+	*w = FeishuMentionWake{}
+	var decoded struct {
+		wake
+		LegacyChatID FeishuChatID `json:"larkx_chat_id"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*w = FeishuMentionWake(decoded.wake)
+	if w.SourceChatID == "" {
+		w.SourceChatID = decoded.LegacyChatID
+	}
+	return nil
+}
+
+// FeishuFromMentionWake is the paired owner's structured mention handed over by the wake connector extension.
 const FeishuFromMentionWake = "mention_wake"
 
 // FeishuMentionWakeSynthetic identifies a read source with no open-platform anchor.

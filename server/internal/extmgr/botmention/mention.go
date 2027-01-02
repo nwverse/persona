@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,9 @@ type deps struct {
 	BeginHandoff func(api botport.Client, ev botcard.MessageEvent, inThread bool) bool
 	ToAssistant  func(method string, params any, since time.Time) error
 	MaxBytes     func() int
+	// ExtensionName returns the trusted display name of the installed extension that owns a wake
+	// connector; the wake request can never supply it. Empty when unknown.
+	ExtensionName func(extensionID string, lang i18n.Lang) string
 	// MentionsFrom resolves the trusted extension ids for the target channel's current holder. An extension-held
 	// channel reads its installed manifest; the built-in holder reads the composition root's parsed declaration.
 	MentionsFrom func(ctx context.Context, targetChannelID string) []string
@@ -50,6 +54,7 @@ type Target struct {
 	pairedAt    time.Time
 	blocked     func(chatID string) bool
 	topic       func(chatID string) bool
+	sourceName  string
 }
 
 // NewTarget constructs the target from the manager's settings.
@@ -67,6 +72,24 @@ func (t Target) OwnerChatID() string           { return t.ownerChatID }
 func (t Target) PairedAt() time.Time           { return t.pairedAt }
 func (t Target) Blocked(chatID string) bool    { return t.blocked(chatID) }
 func (t Target) Topic(chatID string) bool      { return t.topic(chatID) }
+func (t Target) SourceName() string            { return t.sourceName }
+
+// WithSourceName returns a copy carrying the host-resolved extension name for the wake payload.
+func (t Target) WithSourceName(name string) Target {
+	t.sourceName = name
+	return t
+}
+
+// ResolveSourceName returns the installed extension's manifest display name, falling back to
+// the extension id when the host reports no name (unknown or blank manifest name).
+func ResolveSourceName(name func(extensionID string, lang i18n.Lang) string, lang i18n.Lang, extensionID string) string {
+	if name != nil {
+		if resolved := strings.TrimSpace(name(extensionID, lang)); resolved != "" {
+			return resolved
+		}
+	}
+	return extensionID
+}
 
 type host struct{ deps deps }
 
@@ -150,11 +173,13 @@ func NewDeps(clock func() time.Time,
 	takeSource func(botport.Client, string, time.Time, string, string) bool,
 	beginHandoff func(botport.Client, botcard.MessageEvent, bool) bool,
 	toAssistant func(string, any, time.Time) error, maxBytes func() int,
+	extensionName func(string, i18n.Lang) string,
 	mentionsFrom func(context.Context, string) []string) deps {
 	return deps{
 		Clock: clock, Logf: logf, BotInfo: botInfo, Grants: grants,
 		Audit: audit, UserLang: userLang, TakeSource: takeSource, BeginHandoff: beginHandoff,
-		ToAssistant: toAssistant, MaxBytes: maxBytes, MentionsFrom: mentionsFrom,
+		ToAssistant: toAssistant, MaxBytes: maxBytes, ExtensionName: extensionName,
+		MentionsFrom: mentionsFrom,
 	}
 }
 
@@ -193,6 +218,15 @@ func (s *Service) Call(ctx context.Context, target func() botport.MentionTarget,
 	var t botport.MentionTarget
 	if target != nil {
 		t = target()
+	}
+	// Attach the host-resolved extension name only after authorization and target resolution,
+	// so an unauthorized or missing target never triggers the manifest lookup.
+	if named, ok := t.(Target); ok {
+		var lang i18n.Lang
+		if s.deps.UserLang != nil {
+			lang = s.deps.UserLang()
+		}
+		t = named.WithSourceName(ResolveSourceName(s.deps.ExtensionName, lang, extensionID))
 	}
 	if method == "feishu_bot_identity" {
 		result, err := service.Target(t, params)

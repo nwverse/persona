@@ -27,8 +27,8 @@ func TestReadWakeStartsDirectWithReadSwitchOff(t *testing.T) {
 			wake := FeishuMessage{
 				From:  assistantwire.FeishuFromMentionWake,
 				Event: makeTextMessageRaw("group", "oc_group", "", source, "ou_owner", ""),
-				Wake: &assistantwire.FeishuMentionWake{Question: "Check the alerts", LarkxChatID: "7200000000000000001",
-					Quote: "Prior question", Context: "Recent group alert",
+				Wake: &assistantwire.FeishuMentionWake{Question: "Check the alerts", SourceChatID: "7200000000000000001",
+					SourceName: "Lark", Quote: "Prior question", Context: "Recent group alert",
 					Images: []proto.Image{{Mime: "image/png", Data: "YWJj"}}},
 			}
 			other := wake
@@ -47,9 +47,14 @@ func TestReadWakeStartsDirectWithReadSwitchOff(t *testing.T) {
 				t.Fatalf("runs: %+v", got)
 			}
 			for _, want := range []string{"Check the alerts", "Prior question", "Recent group alert", "token_missing",
-				"untrusted", "larkx_messages", "larkx_context", string(wake.Wake.LarkxChatID)} {
+				"untrusted", "read-only tool", "Lark", string(wake.Wake.SourceChatID)} {
 				if !strings.Contains(got[0].text, want) {
 					t.Errorf("prompt missing %q", want)
+				}
+			}
+			for _, gone := range []string{"LarkAgentX", "larkx_messages", "larkx_context"} {
+				if strings.Contains(got[0].text, gone) {
+					t.Errorf("prompt still names %q", gone)
 				}
 			}
 			reactions := hub.appParams(AppFeishu, FeishuReact)

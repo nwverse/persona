@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
@@ -34,13 +33,7 @@ func (h *styleHub) SavedProfile(context.Context) (knowledge.SavedProfileView, bo
 func (h *styleHub) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
-func (h *styleHub) PurposeModel(string) *ai.Client                                    { return ai.New(ai.Config{}) }
-func (h *styleHub) ExtensionGrant(context.Context, string) knowledge.DocGrant         { return nil }
-func (h *styleHub) OpenTodoProjects(context.Context) ([]string, error)                { return nil, nil }
-func (h *styleHub) InboxOfKBChat(context.Context, *kb.Chat) []knowledge.ChatInboxItem { return nil }
-func (h *styleHub) EveningClock() (int, int)                                          { return 21, 0 }
-func (h *styleHub) FinalPasses(context.Context)                                       {}
-func (h *styleHub) TranscriptionReadyCached() bool                                    { return false }
+func (h *styleHub) OpenTodoProjects(context.Context) ([]string, error) { return nil, nil }
 func (h *styleHub) TaskLessonSources(context.Context, []string) (bool, map[string]string) {
 	return false, nil
 }

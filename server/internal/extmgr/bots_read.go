@@ -134,7 +134,7 @@ func (h *Manager) botMention() *botmention.Service {
 			},
 			func() botport.OwnerTokenGrants { g, _ := h.larkSync().(ownerGrants); return g },
 			h.audit, h.userLang, h.takeBotWakeSource, h.beginBotHandoff, h.toAssistantSince,
-			func() int { return channelMessageMost }, h.channelMentionsFrom,
+			func() int { return channelMessageMost }, h.ExtensionDisplayName, h.channelMentionsFrom,
 		))
 	}
 	return h.bots.botMentions
