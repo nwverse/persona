@@ -773,6 +773,15 @@ export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectInboxSources,
     inbox_sources
 );
+#[cfg(feature = "chat-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectBotSessions, bot_sessions);
+#[cfg(feature = "chat-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPassedUpCards,
+    passed_up_cards
+);
+#[cfg(feature = "chat-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectChatExport, chat_export);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);

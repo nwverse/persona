@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"slices"
 	"time"
@@ -42,7 +43,7 @@ func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 			}
 			continue
 		}
-		return withStartHost(ctx, kind), nil
+		return startflow.WithHost(ctx, kind), nil
 	}
 	if firstErr != nil {
 		return ctx, firstErr

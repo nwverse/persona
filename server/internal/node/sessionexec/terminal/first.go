@@ -28,7 +28,6 @@ type Opening interface {
 	WatchFirst(pane, id, prompt string, since time.Time) Attempt
 	BoxFreeAfterDialog(context.Context, string) (ready, gone bool)
 	PromptedSince(string, time.Time) bool
-	GoalAfterFirst(context.Context, string, string, string, func())
 }
 
 type Announcer interface {
@@ -37,6 +36,9 @@ type Announcer interface {
 }
 
 type First struct {
+	goalOutcome                                   func(string, string) (bool, string)
+	claude                                        Readiness
+	goalWait                                      time.Duration
 	input                                         Input
 	driver                                        Opening
 	state                                         *record.Store
@@ -46,8 +48,8 @@ type First struct {
 	wait, recoverWait, dialogWaitTime, dialogPoll time.Duration
 }
 
-func NewFirst(input Input, driver Opening, state *record.Store, announce Announcer, firstWait, dialogWait *sync.WaitGroup, parent context.Context, wait, recoverWait, dialogWaitTime, dialogPoll time.Duration) First {
-	return First{input, driver, state, announce, firstWait, dialogWait, parent, wait, recoverWait, dialogWaitTime, dialogPoll}
+func NewFirst(input Input, claude Readiness, goalOutcome func(string, string) (bool, string), goalWait time.Duration, driver Opening, state *record.Store, announce Announcer, firstWait, dialogWait *sync.WaitGroup, parent context.Context, wait, recoverWait, dialogWaitTime, dialogPoll time.Duration) First {
+	return First{goalOutcome, claude, goalWait, input, driver, state, announce, firstWait, dialogWait, parent, wait, recoverWait, dialogWaitTime, dialogPoll}
 }
 
 // FirstPromptTries is how many times the first message is typed at most.
@@ -97,7 +99,7 @@ func (n First) Send(ctx context.Context, pane, id, prompt string, a *host.Agent,
 			n.announce.NotifySessions()
 			return // no goal without the task it is about
 		}
-		n.driver.GoalAfterFirst(parent, id, pane, goal, release) // gives the lock back once /goal is typed
+		n.GoalAfterFirst(parent, id, pane, goal, release) // gives the lock back once /goal is typed
 	}()
 	return nil
 }
@@ -161,7 +163,7 @@ func (n First) firstAfterDialog(pane, id, prompt string, since time.Time, wait, 
 		}
 		why := n.typeFirstAfterDialog(pane, id, prompt)
 		if why == "" {
-			n.driver.GoalAfterFirst(context.Background(), id, pane, goal, unlock) // gives the lock back once /goal is typed
+			n.GoalAfterFirst(context.Background(), id, pane, goal, unlock) // gives the lock back once /goal is typed
 		} else {
 			unlock()
 		}

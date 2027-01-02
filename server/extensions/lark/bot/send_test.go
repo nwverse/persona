@@ -128,9 +128,13 @@ func TestUnknownOutcomeIsNeverRetried(t *testing.T) {
 	recs := newFakeRecords()
 	s := buildService(t, feishu, recs, &fakeHost{})
 
+	before := feishu.messageRequestCount()
 	_, err := s.send(context.Background(), sendParams("ref-unknown", "hi", ""))
 	if err == nil {
 		t.Fatal("expected failure on 5xx")
+	}
+	if got := feishu.messageRequestCount() - before; got != sendMaxAttempts {
+		t.Fatalf("first call requests = %d, want %d bounded attempts with the same uuid", got, sendMaxAttempts)
 	}
 	raw := recs.get(receiptCollection, receiptKeyOf("ref-unknown"))
 	var doc receiptDoc
@@ -141,14 +145,14 @@ func TestUnknownOutcomeIsNeverRetried(t *testing.T) {
 		t.Fatalf("state = %q, want unknown", doc.State)
 	}
 
-	// Host retries with the same ref; plugin must not call the platform again.
+	// Host retries with the same ref; the exhausted unknown outcome must not call the platform again.
+	requestsBeforeReplay := feishu.messageRequestCount()
 	_, err = s.send(context.Background(), sendParams("ref-unknown", "hi", ""))
 	if err == nil {
 		t.Fatal("unknown must still surface as error")
 	}
-	sends, _, _, _, _ := feishu.counts()
-	if sends != 1 {
-		t.Fatalf("platform sends = %d, want 1 (no resend)", sends)
+	if added := feishu.messageRequestCount() - requestsBeforeReplay; added != 0 {
+		t.Fatalf("second call added %d platform requests, want 0 (unknown outcome is never resent)", added)
 	}
 }
 
@@ -161,16 +165,20 @@ func TestResponseLostMarksUnknownAndSurvivesRestart(t *testing.T) {
 	if _, err := first.send(context.Background(), sendParams("ref-lost", "hi", "")); err == nil {
 		t.Fatal("malformed success response must be an error")
 	}
+	// The lost response is transport-class: the same uuid gets the bounded in-call retries.
+	if got := feishu.messageRequestCount(); got != sendMaxAttempts {
+		t.Fatalf("requests after first call = %d, want %d", got, sendMaxAttempts)
+	}
 
 	// A new process (restart) shares the durable record but has fresh in-memory locks.
 	second := buildService(t, feishu, recs, &fakeHost{})
+	requestsBeforeRestart := feishu.messageRequestCount()
 	_, err := second.send(context.Background(), sendParams("ref-lost", "hi", ""))
 	if err == nil {
 		t.Fatal("restart must not resend an unknown intent")
 	}
-	sends, _, _, _, _ := feishu.counts()
-	if sends != 1 {
-		t.Fatalf("platform sends = %d, want 1 across restart", sends)
+	if added := feishu.messageRequestCount() - requestsBeforeRestart; added != 0 {
+		t.Fatalf("restart added %d requests, want 0 for unknown outcome", added)
 	}
 }
 

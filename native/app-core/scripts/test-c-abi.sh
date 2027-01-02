@@ -17,6 +17,7 @@
 # rewind/edit (36 eligibility decisions, 26 points, 8 branch views),
 # graph layouts (19), wait lines (17 plus 10 hub snapshots) and prompt cache estimates (6),
 # session info (53), provider import links (61) and Inbox sources (7),
+# bot sessions (30), passed-up cards (13) and Markdown exports (5),
 # to-do writes (24 outcomes and 3 settlements), comments (14) and map tiles (9 descriptors and 11 coordinates),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -60,6 +61,7 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json" \
   "$WORK/tests/agent_summaries_manifest.json" \
   "$OUT/session_provider_inbox_manifest.json" \
+  "$WORK/tests/chat_projections_manifest.json" \
   "$OUT/todo_comments_map_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
@@ -79,8 +81,11 @@ expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:24}" "${args[@]:25}"
 expect_failure 1 'FAIL session_provider_inbox/manifest' "${args[@]:0:23}" "${args[24]}" "${args[23]}" "${args[@]:25}"
 printf 'test-c-abi: ok missing argument 25 (exit 2), swapped arguments 24/25 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:25}" "${args[@]:26}"
-expect_failure 1 'FAIL todo_comments_map/manifest' "${args[@]:0:24}" "${args[25]}" "${args[24]}" "${args[@]:26}"
+expect_failure 1 'FAIL chat_projections/manifest' "${args[@]:0:24}" "${args[25]}" "${args[24]}" "${args[@]:26}"
 printf 'test-c-abi: ok missing argument 26 (exit 2), swapped arguments 25/26 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:26}" "${args[@]:27}"
+expect_failure 1 'FAIL todo_comments_map/manifest' "${args[@]:0:25}" "${args[26]}" "${args[25]}" "${args[@]:27}"
+printf 'test-c-abi: ok missing argument 27 (exit 2), swapped arguments 26/27 (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -91,7 +96,10 @@ actual={fields[2] for fields in (line.split() for line in exports)
         if len(fields) == 3 and fields[1] in {"T", "W"} and fields[2].startswith("persona_core_")}
 missing=sorted(set(required)-actual)
 extra=sorted(actual-set(required))
-if not required or missing or extra:
+# Also catch a declaration and its definition disappearing together.
+if len(required) != 69:
+    raise SystemExit(f"test-c-abi: FAIL expected 69 declared C exports, got {len(required)}")
+if missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \
   "$WORK/crates/persona-core-ffi/include/persona_core.h" "$OUT/exports.txt"

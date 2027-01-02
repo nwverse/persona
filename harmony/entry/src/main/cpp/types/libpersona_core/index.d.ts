@@ -53,6 +53,9 @@ export interface PersonaCoreNative {
   coreProjectSessionInfo(input: string): string;
   coreProjectProviderImportLink(input: string): string;
   coreProjectInboxSources(input: string): string;
+  coreProjectBotSessions(input: string): string;
+  coreProjectPassedUpCards(input: string): string;
+  coreProjectChatExport(input: string): string;
   coreProjectTodoWrites(input: string): string;
   coreProjectComments(input: string): string;
   coreProjectMapTiles(input: string): string;

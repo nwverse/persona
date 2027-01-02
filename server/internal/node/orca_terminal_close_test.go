@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
@@ -39,21 +41,20 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 	cwd := mkdir(t, home+"/project")
 	o.SetWorktrees(orcarttest.Worktree("wt", cwd, "refs/heads/main"))
 	o.SetTerminals(orcarttest.Terminal("term_user", "tab_user", "leaf_user", "wt", cwd, "", "Shell", ""))
-	mark := &taskTerminalStart{token: taskTerminalTestToken}
-	ctx := context.WithValue(t.Context(), taskTerminalStartKey{}, mark)
+	ctx, mark := startflow.MarkTask(t.Context(), taskTerminalTestToken)
 	created, err := n.newTab(ctx, h, cwd, "", "Agent", sidA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pane := created.Pane.String()
-	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
+	n.state.StartOtherAgent(sidA, n.ResolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
 	n.BindPaneSeen(pane, sidA, time.Now)
 	st, _ := recordtest.Get(n.state, sidA)
-	if st.OrcaTerminal == nil || mark.pane != pane {
+	if st.OrcaTerminal == nil || mark.Pane() != pane {
 		t.Fatalf("new Orca tab has no ownership record: %+v", st.OrcaTerminal)
 	}
 	owner := *st.OrcaTerminal
-	if owner.RootPID <= 0 || owner.RootStart == "" || owner.TaskToken != mark.token {
+	if owner.RootPID <= 0 || owner.RootStart == "" || owner.TaskToken != mark.Token() {
 		t.Fatal("record does not match the created shell or the task start")
 	}
 	o.SetScreen(owner.Handle, "$ ")
@@ -392,9 +393,10 @@ func (f orcaCloseFixture) task(t *testing.T, pid int) devicewire.TaskTerminal {
 	if err := f.n.refreshHosts(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	mark := taskTerminalStart{token: f.owner.TaskToken, pane: f.owner.Pane}
-	target := f.n.reclaimer().TaskReceipt(t.Context(), f.n, &proto.Session{SessionID: sidA, PaneID: f.owner.Pane,
-		TabID: term.TabID, WorkspaceID: term.WorktreeID, Agent: "claude"}, mark.pane, mark.token)
+	_, mark := startflow.MarkTask(t.Context(), f.owner.TaskToken)
+	mark.Bound(f.owner.Pane)
+	target := f.n.reclaimer().ForWork(f.n).TaskReceipt(t.Context(), &proto.Session{SessionID: sidA, PaneID: f.owner.Pane,
+		TabID: term.TabID, WorkspaceID: term.WorktreeID, Agent: "claude"}, mark.Pane(), mark.Token())
 	if target == nil || target.PID != pid {
 		t.Fatalf("start receipt = %+v, want process %d", target, pid)
 	}
@@ -500,7 +502,7 @@ func TestOrcaNameTabClaimsDelayedTerminalOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	pane := created.Pane.String()
-	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(t.Context(), h, pane, ""), "codex", cwd, "", "", false)
+	n.state.StartOtherAgent(sidA, n.ResolveAlias, startPlaceOf(t.Context(), h, pane, ""), "codex", cwd, "", "", false)
 	n.BindPaneSeen(pane, sidA, time.Now)
 	if st, _ := recordtest.Get(n.state, sidA); st.OrcaTerminal != nil {
 		t.Fatalf("expected no receipt before NameTab, got %+v", st.OrcaTerminal)

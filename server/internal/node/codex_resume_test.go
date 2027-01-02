@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,13 +28,13 @@ func TestCodexHistoryIsReadOnlyWhenStopped(t *testing.T) {
 	n, f, _ := codexHistoryNode(t)
 	s, ok := byID(listSessions(t, n))[startThread]
 	if !ok || s.SourceKind != "codex_history" || s.Capabilities == nil || s.Capabilities.Send || !s.Capabilities.Terminal ||
-		s.ReadOnlyReason != stoppedReason {
+		s.ReadOnlyReason != startflow.StoppedReason {
 		t.Fatalf("history row = %+v (%+v)", s, s.Capabilities)
 	}
 
 	fixtureHolder(n, startThread, codexHolderCLI)
 
-	if s := byID(listSessions(t, n))[startThread]; s.Capabilities.Send || s.ReadOnlyReason == stoppedReason {
+	if s := byID(listSessions(t, n))[startThread]; s.Capabilities.Send || s.ReadOnlyReason == startflow.StoppedReason {
 		t.Errorf("held open by a Codex CLI: %+v", s)
 	}
 	_, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on", "launcher": "claude"})
@@ -272,7 +272,7 @@ func TestCodexResumeUsesRequestedHost(t *testing.T) {
 					var err error
 					if direct {
 						var session *proto.Session
-						session, err = n.handoff().Resume(withStartHost(context.Background(), tc.explicit), startThread, "cx", "", "")
+						session, err = n.handoff().Resume(startflow.WithHost(context.Background(), tc.explicit), startThread, "cx", "", "")
 						if err == nil && (session == nil || session.SessionID != startThread || session.PaneID != "w1:p2") {
 							t.Fatalf("resumed session = %+v", session)
 						}

@@ -26,7 +26,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 	if err != nil {
 		return nil, n.paneless(id, "queue_edit_unsupported", "its queue is on its own screen, in no pane Persona can type in", err)
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}

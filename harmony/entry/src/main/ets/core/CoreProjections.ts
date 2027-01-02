@@ -75,6 +75,9 @@ export interface CoreProjectionHooks {
   coreProjectSessionInfo?: (input: string) => string;
   coreProjectProviderImportLink?: (input: string) => string;
   coreProjectInboxSources?: (input: string) => string;
+  coreProjectBotSessions?: (input: string) => string;
+  coreProjectPassedUpCards?: (input: string) => string;
+  coreProjectChatExport?: (input: string) => string;
   /** Offline replay only. JSON null is a value, not an unavailable projection. */
   coreProjectTodoWrites?: (input: string) => string;
   coreProjectComments?: (input: string) => string;
@@ -148,6 +151,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectSessionInfo) next.coreProjectSessionInfo = source.coreProjectSessionInfo;
   if (source.coreProjectProviderImportLink) next.coreProjectProviderImportLink = source.coreProjectProviderImportLink;
   if (source.coreProjectInboxSources) next.coreProjectInboxSources = source.coreProjectInboxSources;
+  if (source.coreProjectBotSessions) next.coreProjectBotSessions = source.coreProjectBotSessions;
+  if (source.coreProjectPassedUpCards) next.coreProjectPassedUpCards = source.coreProjectPassedUpCards;
+  if (source.coreProjectChatExport) next.coreProjectChatExport = source.coreProjectChatExport;
   if (source.coreProjectTodoWrites) next.coreProjectTodoWrites = source.coreProjectTodoWrites;
   if (source.coreProjectComments) next.coreProjectComments = source.coreProjectComments;
   if (source.coreProjectMapTiles) next.coreProjectMapTiles = source.coreProjectMapTiles;
@@ -230,6 +236,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSessionInfo) merged.coreProjectSessionInfo = hooks.coreProjectSessionInfo;
   if (hooks.coreProjectProviderImportLink) merged.coreProjectProviderImportLink = hooks.coreProjectProviderImportLink;
   if (hooks.coreProjectInboxSources) merged.coreProjectInboxSources = hooks.coreProjectInboxSources;
+  if (hooks.coreProjectBotSessions) merged.coreProjectBotSessions = hooks.coreProjectBotSessions;
+  if (hooks.coreProjectPassedUpCards) merged.coreProjectPassedUpCards = hooks.coreProjectPassedUpCards;
+  if (hooks.coreProjectChatExport) merged.coreProjectChatExport = hooks.coreProjectChatExport;
   if (hooks.coreProjectTodoWrites) merged.coreProjectTodoWrites = hooks.coreProjectTodoWrites;
   if (hooks.coreProjectComments) merged.coreProjectComments = hooks.coreProjectComments;
   if (hooks.coreProjectMapTiles) merged.coreProjectMapTiles = hooks.coreProjectMapTiles;
@@ -360,6 +369,18 @@ export function projectProviderImportLinkOrFallback<T>(input: string, decode: (j
 
 export function projectInboxSourcesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectInboxSources, input, decode, pureTS);
+}
+
+export function projectBotSessionsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectBotSessions, input, decode, pureTS);
+}
+
+export function projectPassedUpCardsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPassedUpCards, input, decode, pureTS);
+}
+
+export function projectChatExportOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectChatExport, input, decode, pureTS);
 }
 
 export function projectTodoWritesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

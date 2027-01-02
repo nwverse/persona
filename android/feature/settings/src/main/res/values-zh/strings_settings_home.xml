@@ -99,9 +99,11 @@
     <string name="settings_group_system">系统</string>
     <string name="settings_group_system_footer">无论当前是哪个助手，这些设置都适用于本设备和 Hub。</string>
     <string name="settings_home_automation">自动化</string>
-    <string name="settings_home_automation_detail">Agent 自动跟进与任务自动化</string>
-    <string name="settings_search_automation_aliases">自动化 Agent 自动跟进 分拣 会话分诊 自动跟进 自动继续 定时唤醒 收尾 定时任务</string>
-    <string name="settings_home_permissions_detail">长期权限与安全边界</string>
+    <string name="settings_home_automation_detail">只读自动化摘要、会话分拣与任务跟进</string>
+    <string name="settings_search_automation_aliases">自动化 Agent 自动跟进 分拣 会话分诊 自动跟进 自动继续 定时唤醒 收尾 定时任务 权限 策略 只读摘要 触发信任</string>
+    <string name="settings_home_permissions_title">权限</string>
+    <string name="settings_home_permissions_detail">权限层级、个人域、凭据与安全边界</string>
+    <string name="settings_home_permissions_aliases">权限 权限策略 预设 严格管控 开发者效率 完全托管 工作区 完全访问 自动编辑 每次询问 个人域 消费 健康隐私 代表本人发言 凭据 密码 登录 双重验证 设备锁 触发信任 自动化 长期授权 始终允许 撤销 合并 推送 部署 安全边界</string>
     <string name="settings_search_sent_aliases">以你的名义发出 外发记录 发送记录 权限 安全 审计</string>
     <string name="settings_home_repositories">仓库</string>
     <string name="settings_home_repositories_detail">绑定的代码仓库与任务工作流</string>

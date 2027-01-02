@@ -287,7 +287,7 @@ func TestAQuestionPausesUntilTurnAndChannelAnswered(t *testing.T) {
 
 func TestALateQuestionEndsTheCard(t *testing.T) {
 	p := newFlowPort(t)
-	p.durable = New(newFakeHost(t))
+	p.durable = newTestComponent(newFakeHost(t))
 	p.register(flowCard("ix", true), cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, time.Now().Add(-time.Second)))
 	err := ClarifyFlow{}.ClarifyAt(p, t.Context(), "ix", "Too late?", "late-1", nil, nil)
 	if !errors.Is(err, cardbook.ErrCannotAsk) || p.count("send") != 0 || p.cards.Has("ix") {
@@ -308,7 +308,7 @@ func TestDRQuarantineRefusesBeforeAnythingIsClaimed(t *testing.T) {
 		h.SetHello(assistantwire.Hello{Assistant: assistantwire.Placement{Standby: on, DRQuarantine: on}})
 	}
 	quarantine(true)
-	p := &flowPort{Base: h, durable: New(h)}
+	p := &flowPort{Base: h, durable: newTestComponent(h)}
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	ix, d := sendCard(t, "ix-dr-gate", created, created.Add(time.Hour))
 	saved, ok := p.durable.Persist(t.Context(), ix, approvalops.Operation{Durable: d})
@@ -349,7 +349,7 @@ func TestAnAnswerAfterTheDeadlineAppliesNothing(t *testing.T) {
 	} {
 		h, _ := storedHost(t)
 		h.SetHello(assistantwire.Hello{})
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix := flowCard("ix", false)
 		ix.CreatedAt, ix.ExpiresAt = past.Add(-time.Minute), past
 		var applied atomic.Int32
@@ -389,7 +389,7 @@ func TestAWithdrawnRowIsNotOverwritten(t *testing.T) {
 	h := newFakeHost(t)
 	st := &nonGuardedFinishStore{MemStore: &platformtest.MemStore{}, state: db.PreparedApprovalWithdrawn}
 	h.SetStore(st)
-	p := &flowPort{Base: h, durable: New(h)}
+	p := &flowPort{Base: h, durable: newTestComponent(h)}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	ix, d := sendCard(t, "ix_keep_withdrawn", now, now.Add(time.Hour))
 	var applied atomic.Int32
@@ -408,7 +408,7 @@ func TestARecoveredEntryEndsALiveApprovalAsItSays(t *testing.T) {
 	}{"expired": {reason: proto.DismissedExpired}, "denied": {reason: "assistant_restarted", denied: true}} {
 		h := newFakeHost(t)
 		h.SetStore(&platformtest.MemStore{})
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix := flowCard("ix", false)
 		c := p.register(ix, cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, time.Now().Add(time.Hour)))
 		entry := JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, CreatedAt: ix.CreatedAt, Status: status, Result: "the end", UpdatedAt: ix.CreatedAt}
@@ -429,7 +429,7 @@ func TestAnOperationNamesItsOwnReport(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		h, _ := storedHost(t)
 		h.SetHello(assistantwire.Hello{})
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		var a *cardbook.Prepared
 		a = cardbook.NewRetained(t.Context(), approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 			p.cards.ReportAs(a, "approved")
@@ -453,7 +453,7 @@ func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
 
 	t.Run("approved_durable_claim_not_applied_sets_outcome_not_applied", func(t *testing.T) {
 		h, st := storedHost(t)
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix, d := sendCard(t, "ix_claim_cancelled", now, now.Add(time.Hour))
 		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalCancelled, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
 		var applied atomic.Int32
@@ -472,7 +472,7 @@ func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
 
 	t.Run("approved_durable_claim_uncertain_preserves_err_and_diagnostic", func(t *testing.T) {
 		h, st := storedHost(t)
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix, d := sendCard(t, "ix_claim_executing", now, now.Add(time.Hour))
 		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalExecuting, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
 		var applied atomic.Int32
@@ -489,7 +489,7 @@ func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
 
 	t.Run("approved_apply_timeout_preserves_err_and_uncertain_diagnostic", func(t *testing.T) {
 		h, _ := storedHost(t)
-		p := &flowPort{Base: h, durable: New(h)}
+		p := &flowPort{Base: h, durable: newTestComponent(h)}
 		ix := flowCard("ix_apply_timeout", false)
 		var applied atomic.Int32
 		op := approvalops.Operation{

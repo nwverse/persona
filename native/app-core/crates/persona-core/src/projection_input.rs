@@ -7,6 +7,16 @@ use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::M
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+// Fixed protocol expressions only, compiled once. Never accept a caller's pattern.
+#[cfg(any(feature = "chat-search", feature = "chat-replay"))]
+macro_rules! pattern {
+    ($pattern:expr) => {{
+        static RE: std::sync::LazyLock<regex_lite::Regex> =
+            std::sync::LazyLock::new(|| regex_lite::Regex::new($pattern).expect("chat pattern"));
+        &*RE
+    }};
+}
+
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type
 /// error or sort aliases. The last non-null scalar wins, and trailing data invalidates the record.

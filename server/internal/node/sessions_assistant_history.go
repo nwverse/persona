@@ -129,7 +129,7 @@ func (n *Node) codexAssistantHistory(ctx context.Context, q historywire.Query, o
 			return nil, state, err
 		}
 		cwd := n.resolvedCodexAssistantDir(id, storedCwd, pass.codexFacts())
-		if cwd == "" || (ownedOnly && !n.state.OwnsLaunch(id)) || n.codexBlocked(id) || !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {
+		if cwd == "" || (ownedOnly && !n.state.OwnsLaunch(id)) || n.CodexBlocked(id) || !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {
 			continue
 		}
 		src, ok := n.codexAssistantResumeSource(id, pass.rolloutFacts())

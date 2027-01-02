@@ -746,6 +746,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "which launcher (model) new Persona conversations start with by default",
 			Value: "a launcher name from this setting's get",
 		},
+		MachineIDKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_machine_id"),
+			About: "which computer new Persona conversations and defaults inheriting the assistant placement run on by default; " +
+				"changing it moves future conversations immediately while existing conversations (including the main conversation) " +
+				"keep running where they are. Every change requires owner confirmation",
+			Value: "a registered computer ID from this setting's get",
+		},
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
@@ -1025,6 +1032,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
+	MachineIDKey:                                    "title_machine_id",
 	LaunchersHiddenKey:                              "title_launcher",
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",

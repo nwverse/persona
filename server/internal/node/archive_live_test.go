@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -96,11 +97,11 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	}
 	check := func(archive bool, via, want string) {
 		t.Helper()
-		res, err := n.nativeArchive(context.Background(), id, archive)
-		if err != nil || res.Native != nativeArchiveDone || res.Via != via || at() != want {
+		res, err := n.archives().Native(context.Background(), id, archive)
+		if err != nil || res.Native != startflow.NativeArchiveDone || res.Via != via || at() != want {
 			t.Fatalf("archive=%v: %+v %v, rollout in %s", archive, res, err, at())
 		}
-		again, err := n.nativeArchive(context.Background(), id, archive)
+		again, err := n.archives().Native(context.Background(), id, archive)
 		if err != nil || !again.Already {
 			t.Fatalf("again archive=%v: %+v %v", archive, again, err)
 		}

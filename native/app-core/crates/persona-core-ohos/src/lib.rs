@@ -299,6 +299,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_bot_sessions(input: String) -> Result<String> {
+        persona_core::bot_sessions::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_passed_up_cards(input: String) -> Result<String> {
+        persona_core::passed_up_cards::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_chat_export(input: String) -> Result<String> {
+        persona_core::chat_export::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_writes(input: String) -> Result<String> {
         persona_core::todo_writes::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
