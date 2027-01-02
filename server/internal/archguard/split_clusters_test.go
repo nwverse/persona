@@ -524,6 +524,14 @@ var movedClusters = []struct {
 		"UpdatePreparedApprovalExpiry", "GetPreparedApproval",
 		"ClaimPreparedApprovalExecution", "FinishPreparedApproval", "ScanPreparedApprovalsByState",
 	}},
+	// Lark user sync persistence and writer-handover table copy (#34788, #53153): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and the existing capability_owners methods on *db.DB.
+	{"db", "botport/syncstore", []string{"lark_sync"}, []string{
+		"LarkSyncOutbox", "LarkSyncChat", "LarkSyncDoc",
+		"LarkSyncTenure", "LarkSyncCursors", "DeleteLarkSyncCursors", "LarkSyncIndex",
+		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
+		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
+	}},
 	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
 	// onto db.Executor / db.NewExecutor(d).
 	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{

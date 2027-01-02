@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## A final delivery frame is not a manager notification (#53184)
+
+Compare the ask reply before applying any early socket settlement. A successful `none` means the supervisor took
+it; a recorded refusal with `none` is a failed delivery. An empty operation ID has no receipt. A `todo_send_state`
+frame contains neither the manager event nor its `handed` bit. Never manufacture either from the status the
+tracker returned. Compare pending registration before any notification and count terminal frames as unsupported.
+
 ## A published bot row is not a node roster (#53045)
 
 Check the words the Agents list actually selected and the order of the filtered rows. The app has no
