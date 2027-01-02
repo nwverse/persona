@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -284,6 +285,42 @@ func TestATSPIRoleInteractiveAliases(t *testing.T) {
 		if atspiRoleInteractive(role) {
 			t.Errorf("atspiRoleInteractive(%q) = true, want false", role)
 		}
+	}
+}
+
+func TestPortalConsentTimeoutAndTransientState(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	if portalConsentTimeout < 30*time.Second {
+		t.Fatalf("portal consent timeout = %s, want at least 30s", portalConsentTimeout)
+	}
+	if got := portalConsentForError(errConsentDenied); got != "denied" {
+		t.Fatalf("denied consent state = %q", got)
+	}
+	if got := portalConsentForError(context.DeadlineExceeded); got != "required" {
+		t.Fatalf("timeout consent state = %q, want retryable required", got)
+	}
+	if got := portalConsentForError(errors.New("bus error")); got != "required" {
+		t.Fatalf("transient portal error consent state = %q, want retryable required", got)
+	}
+	if reason := portalFailureReason(context.DeadlineExceeded); !strings.Contains(reason, "timed out") {
+		t.Fatalf("timeout reason = %q", reason)
+	}
+
+	p := &linuxPlatform{backend: "wayland-portal", consent: "required"}
+	p.setPortalFailure(context.DeadlineExceeded)
+	caps := p.capabilities(context.Background())
+	if !caps.Available || caps.Consent != "required" || !strings.Contains(caps.LastError, "timed out") {
+		t.Fatalf("timeout capabilities = %+v", caps)
+	}
+	p.setPortalSuccess()
+	caps = p.capabilities(context.Background())
+	if !caps.Available || caps.Consent != "granted" || caps.LastError != "" {
+		t.Fatalf("granted capabilities = %+v", caps)
+	}
+	p.setPortalFailure(errConsentDenied)
+	caps = p.capabilities(context.Background())
+	if caps.Available || caps.Consent != "denied" {
+		t.Fatalf("denied capabilities = %+v", caps)
 	}
 }
 

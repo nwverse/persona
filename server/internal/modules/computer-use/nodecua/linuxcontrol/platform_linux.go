@@ -37,9 +37,10 @@ const (
 	atspiNameProperty        = atspiAccessibleInterface + ".Name"
 	atspiDescriptionProperty = atspiAccessibleInterface + ".Description"
 
-	xdotoolTimeout = 2 * time.Second
-	atspiMaxDepth  = 64
-	atspiMaxVisits = 1200
+	xdotoolTimeout       = 2 * time.Second
+	portalConsentTimeout = 60 * time.Second
+	atspiMaxDepth        = 64
+	atspiMaxVisits       = 1200
 
 	atspiMaxScreenApps    = 64
 	atspiMaxScreenWindows = 128
@@ -84,6 +85,7 @@ type linuxPlatform struct {
 	backend    string
 	backendErr string
 	consent    string
+	portalErr  string
 	tokenSeq   atomic.Uint64
 }
 
@@ -100,7 +102,7 @@ func (p *linuxPlatform) nextToken() string {
 
 func (p *linuxPlatform) capabilities(ctx context.Context) capabilities {
 	p.mu.Lock()
-	backend, backendErr, consent := p.backend, p.backendErr, p.consent
+	backend, backendErr, consent, portalErr := p.backend, p.backendErr, p.consent, p.portalErr
 	p.mu.Unlock()
 	available := backend != "unavailable" && backendErr == ""
 	if backend == "wayland-portal" && (consent == "denied" || consent == "unavailable") {
@@ -117,9 +119,8 @@ func (p *linuxPlatform) capabilities(ctx context.Context) capabilities {
 	lastErr := backendErr
 	if backend == "wayland-portal" && consent == "denied" {
 		lastErr = "desktop portal remote desktop consent was denied"
-	}
-	if backend == "wayland-portal" && consent == "unavailable" && lastErr == "" {
-		lastErr = "desktop portal remote desktop is unavailable"
+	} else if backend == "wayland-portal" && lastErr == "" && portalErr != "" {
+		lastErr = portalErr
 	}
 	return capabilities{
 		Available:      available,
@@ -136,6 +137,29 @@ func dialSessionBus(ctx context.Context) (*dbus.Conn, error) {
 		return nil, errUnavailable
 	}
 	conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// dialSessionBusPersistent opens a session-bus connection whose lifetime is the connection itself, not a request
+// context. godbus closes a connection when the context passed to Dial is cancelled, so a long-lived portal session
+// must not be tied to the request that created it.
+func dialSessionBusPersistent() (*dbus.Conn, error) {
+	addr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+	if addr == "" {
+		return nil, errUnavailable
+	}
+	conn, err := dbus.Dial(addr, dbus.WithContext(context.Background()))
 	if err != nil {
 		return nil, err
 	}
@@ -739,28 +763,30 @@ func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, e
 // ---- XDG Desktop Portal RemoteDesktop ----
 
 func (p *linuxPlatform) startPortalSession(ctx context.Context) (inputBackend, error) {
-	conn, err := dialSessionBus(ctx)
+	conn, err := dialSessionBusPersistent()
 	if err != nil {
-		p.setConsent("unavailable")
+		p.setPortalFailure(err)
 		return nil, fmt.Errorf("%w: desktop portal session bus is unavailable: %v", errUnavailable, err)
 	}
-	session, err := portalCreateSession(ctx, conn, p.nextToken)
+	consentCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilContext(ctx)), portalConsentTimeout)
+	defer cancel()
+	session, err := portalCreateSession(consentCtx, conn, p.nextToken)
 	if err != nil {
 		_ = conn.Close()
-		p.setConsent(portalConsentForError(err))
+		p.setPortalFailure(err)
 		return nil, err
 	}
-	if err := portalSelectDevices(ctx, conn, session, p.nextToken); err != nil {
+	if err := portalSelectDevices(consentCtx, conn, session, p.nextToken); err != nil {
 		_ = conn.Close()
-		p.setConsent(portalConsentForError(err))
+		p.setPortalFailure(err)
 		return nil, err
 	}
-	if err := portalStart(ctx, conn, session, p.nextToken); err != nil {
+	if err := portalStart(consentCtx, conn, session, p.nextToken); err != nil {
 		_ = conn.Close()
-		p.setConsent(portalConsentForError(err))
+		p.setPortalFailure(err)
 		return nil, err
 	}
-	p.setConsent("granted")
+	p.setPortalSuccess()
 	return &portalInput{platform: p, conn: conn, session: session}, nil
 }
 
@@ -768,7 +794,32 @@ func portalConsentForError(err error) string {
 	if errors.Is(err, errConsentDenied) {
 		return "denied"
 	}
-	return "unavailable"
+	return "required"
+}
+
+func portalFailureReason(err error) string {
+	switch {
+	case errors.Is(err, errConsentDenied):
+		return "desktop portal remote desktop consent was denied"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "desktop portal consent timed out"
+	default:
+		return "desktop portal remote desktop is unavailable"
+	}
+}
+
+func (p *linuxPlatform) setPortalSuccess() {
+	p.mu.Lock()
+	p.consent = "granted"
+	p.portalErr = ""
+	p.mu.Unlock()
+}
+
+func (p *linuxPlatform) setPortalFailure(err error) {
+	p.mu.Lock()
+	p.consent = portalConsentForError(err)
+	p.portalErr = portalFailureReason(err)
+	p.mu.Unlock()
 }
 
 func portalCall(ctx context.Context, conn *dbus.Conn, method string, buildArgs func() []any) (map[string]dbus.Variant, error) {
@@ -1005,7 +1056,10 @@ func (b *portalInput) Close(ctx context.Context) error {
 		b.conn = nil
 	}
 	if b.platform != nil {
-		b.platform.setConsent("required")
+		b.platform.mu.Lock()
+		b.platform.consent = "required"
+		b.platform.portalErr = ""
+		b.platform.mu.Unlock()
 	}
 	return nil
 }

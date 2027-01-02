@@ -387,7 +387,10 @@ func (s *server) handleOpenLeaseLocked(ctx context.Context, req proto.PersonaCon
 	if err := s.ensureInputLocked(ctx); err != nil {
 		return s.refusalFromErrorLocked(req.Op, err)
 	}
-	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
+	safetyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
+	code, reason := s.checkLiveSafetyLocked(safetyCtx)
+	cancel()
+	if code != "" {
 		return s.refuseLocked(req.Op, code, reason)
 	}
 
