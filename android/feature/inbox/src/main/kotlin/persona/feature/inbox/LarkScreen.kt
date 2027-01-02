@@ -217,8 +217,6 @@ internal fun LarkConversationBottomBar(
                 },
             )
             if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = reply.canEdit && !attachmentState.sending, compact = true)
-            // Opened in place of the item's extension page, which broke: one line with "Retry" (inbox_item, #1683).
-            InboxExtensionNotice(route.itemId, route, Modifier)
             record?.let { InboxAiActions(onDraft = onDraft, onHandOff = onHandOff) }
             record?.item?.summary?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             if (record != null && !record.item.isDone) AgentDraftCard(record, composers, navigator, onEditingChange = onEditingDraftChange,

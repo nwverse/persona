@@ -162,8 +162,6 @@ private fun PersonaRootContent(
     val link = MainActivity.pendingPairLink.value
     val sheetToasts = remember(toast) { SheetToastHosts(toast) }
     LaunchedEffect(shell, sheetToasts) { shell.feedback.notices.collect(sheetToasts::show) }
-    // The GitHub star toast owed since first setup finished (#5761): here, so leaving the checklist for the shell keeps it.
-    persona.feature.settings.StarPromptWelcome(toast::show)
     CompositionLocalProvider(LocalAppFeedback provides shell.feedback, LocalToastDock provides toastDock,
         LocalSheetToastHosts provides sheetToasts, LocalConversationPlacements provides AppConversationPlacements,
         LocalPairingLinkHost provides pairingLinkHost) {
@@ -670,7 +668,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     }
     // The pages extensions draw for their connectors' inbox items (inbox_item, #1683): the inbox list and inbox links
     // open those. An item whose page broke opens its own page, which says so until "Retry" tries the extension's page again.
-    val nativeInboxChats = persona.core.designsystem.LocalAppStyleStore.current?.nativeInboxChats?.collectAsState()?.value ?: true
     val larkHomeMessages = persona.core.designsystem.LocalAppStyleStore.current?.larkHomeMessages?.collectAsState()?.value ?: false
     val larkMessagesRepository by session.inbox.larkMessages.collectAsStateWithLifecycle()
     val larkFeatures = persona.core.designsystem.LocalLarkFeatures.current
@@ -698,7 +695,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         hosts.forgetPlace(LarkMessagesRoute)
         stacks[AppTab.Persona] = hosts.current
     }
-    val currentNativeInboxChats by rememberUpdatedState(nativeInboxChats)
     val itemPagePlaces = slotsState?.inboxItems.orEmpty()
     val itemPageFailures = remember(session.identity) { mutableStateMapOf<String, String>() }
     val currentItemPlaces by rememberUpdatedState(itemPagePlaces)
@@ -706,7 +702,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val retryItemPage = remember(itemPageFailures) {
         { from: NavKey, itemId: String ->
             itemPageFailures.remove(itemId)
-            currentRecords.firstOrNull { it.item.id == itemId }?.let { InboxItemPages(currentItemPlaces, nativeChats = currentNativeInboxChats).route(it) }?.let { replace(from, it) }
+            currentRecords.firstOrNull { it.item.id == itemId }?.let { InboxItemPages(currentItemPlaces).route(it) }?.let { replace(from, it) }
             Unit
         }
     }
@@ -715,7 +711,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val itemPagesKnown = extensionSlots == null || slotsState?.inboxItemsKnown == true
     val provisionalPages = remember(session.identity) { mutableSetOf<NavKey>() }
     val notePage = remember(provisionalPages) { { page: NavKey -> provisionalPages += page; Unit } }
-    val inboxItemPages = InboxItemPages(itemPagePlaces, itemPageFailures.toMap(), retryItemPage, itemPagesKnown, notePage, nativeChats = nativeInboxChats)
+    val inboxItemPages = InboxItemPages(itemPagePlaces, itemPageFailures.toMap(), retryItemPage, itemPagesKnown, notePage)
     // A landing follows the Inbox host, which stays composed while another root is in front (#9667).
     // The visible stack alone would clear it on the way to To-dos or the conversation. A page that
     // moved the list beside it still puts its choice back when that page leaves the Inbox host (#9053).
@@ -728,7 +724,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     }
     LaunchedEffect(itemPagesKnown) {
         if (!itemPagesKnown) return@LaunchedEffect
-        val pages = InboxItemPages(currentItemPlaces, nativeChats = currentNativeInboxChats)
+        val pages = InboxItemPages(currentItemPlaces)
         val seen = java.util.IdentityHashMap<MutableList<NavKey>, Unit>()
         (hosts.allStacks() + listOf(agentsStack)).forEach { stack ->
             if (seen.put(stack, Unit) == null) pages.swaps(stack.toList(), provisionalPages, currentRecords).forEach { (from, to) -> replace(from, to) }

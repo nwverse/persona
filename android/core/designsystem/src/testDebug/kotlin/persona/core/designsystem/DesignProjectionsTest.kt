@@ -5,9 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
@@ -44,11 +42,11 @@ class DesignProjectionsTest {
         store.later()
         assertSame(observed?.state, store.state.value)
         store.hidePill()
-        assertTrue(store.onboarded())
-        assertFalse(store.onboarded())
+        store.hidePill()
+        store.hidePill()
         store.starred()
         assertEquals(listOf(StarPromptEvent.Launch, StarPromptEvent.Later, StarPromptEvent.HidePill,
-            StarPromptEvent.Onboarded, StarPromptEvent.Onboarded, StarPromptEvent.Star), events)
+            StarPromptEvent.HidePill, StarPromptEvent.HidePill, StarPromptEvent.Star), events)
         assertEquals(1_798_761_600_006L, now)
         assertSame(observed?.state, store.state.value)
         assertEquals(store.state.value, StarPromptStore(context).state.value)

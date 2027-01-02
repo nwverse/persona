@@ -98,11 +98,6 @@ class ShellRoutesTest {
             inboxDestination(InboxItemRoute("doc-item"), listOf(doc), false, pages))
         assertEquals(InboxDestination.Open(InboxEventRoute("mail-item")), inboxDestination(InboxItemRoute("mail-item"), listOf(lark, mail), false, pages))
         assertEquals(InboxDestination.Open(LarkRoute("chat", "lark-item", 42)), inboxDestination(LarkChatRoute("chat"), listOf(lark), false, pages))
-        val pluginPages = pages.copy(nativeChats = false)
-        assertEquals(InboxDestination.Open(InboxEventRoute("lark-item")),
-            inboxDestination(InboxItemRoute("lark-item"), listOf(lark), false, pluginPages))
-        assertEquals(InboxDestination.Open(LarkRoute("chat", "lark-item", 42)),
-            inboxDestination(LarkChatRoute("chat"), listOf(lark), false, pluginPages))
         // No pages (an older hub): the collapsed item page.
         assertEquals(InboxDestination.Open(InboxEventRoute("lark-item")), inboxDestination(InboxItemRoute("lark-item"), listOf(lark), false))
     }

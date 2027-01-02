@@ -23187,10 +23187,6 @@ HSPLpersona/feature/settings/SettingsServices;->equals(Ljava/lang/Object;)Z
 HSPLpersona/feature/settings/SignInPollingKt$pollWhileShown$3$1;->create(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;
 HSPLpersona/feature/settings/SignInPollingKt$pollWhileShown$3$1;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;
 HSPLpersona/feature/settings/SlotBadge;-><init>(IZ)V
-HSPLpersona/feature/settings/StarPromptWelcomeKt$StarPromptWelcome$1$1;-><init>(Lkotlin/jvm/functions/Function1;Ljava/lang/String;Ljava/lang/String;Lpersona/core/designsystem/StarPromptStore;Landroidx/compose/runtime/State;Landroid/content/Context;Lkotlin/coroutines/Continuation;)V
-HSPLpersona/feature/settings/StarPromptWelcomeKt$StarPromptWelcome$1$1;->create(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;
-HSPLpersona/feature/settings/StarPromptWelcomeKt$StarPromptWelcome$1$1;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;
-HSPLpersona/feature/settings/StarPromptWelcomeKt;->StarPromptWelcome(Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;I)V
 HSPLpersona/feature/settings/StorageScreenKt$StoragePage$4$1$1$1;->create(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;
 HSPLpersona/feature/settings/StorageScreenKt$StoragePage$measure$2;->create(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;
 HSPLpersona/feature/settings/StorageScreenKt$StoragePage$measure$2;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;

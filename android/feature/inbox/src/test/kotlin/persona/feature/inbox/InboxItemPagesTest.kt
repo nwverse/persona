@@ -35,18 +35,12 @@ class InboxItemPagesTest {
         assertEquals(MailRoute("mail-1"), inboxOpenPage(mail, pages))
     }
 
-    @Test fun disablingNativeChatsRestoresConnectorPagesAndLateSlotReplacement() {
-        val pages = InboxItemPages(listOf(event), nativeChats = false)
+    @Test fun chatsStayNativeWhenTheConnectorSlotArrivesLate() {
+        val pages = InboxItemPages(listOf(event))
         val native = LarkRoute("F1", lark.item.id, 1051)
-        val plugin = InboxItemUiRoute(lark.item.id, "larkext", "event", lark.item.title)
-        assertEquals(plugin, pages.open(lark))
-        assertEquals(plugin, pages.route(lark))
-        assertEquals(listOf(native to plugin), pages.swaps(listOf(native), setOf(native), listOf(lark)))
-        assertTrue(pages.copy(nativeChats = true).swaps(listOf(native), setOf(native), listOf(lark)).isEmpty())
-        assertEquals(native, pages.copy(nativeChats = true).open(lark))
-        assertEquals(native, InboxItemPages(nativeChats = false).open(lark))
+        assertEquals(native, pages.open(lark))
+        assertTrue(pages.swaps(listOf(native), setOf(native), listOf(lark)).isEmpty())
         assertEquals(native, inboxSourcePage(lark.item.id, listOf(lark)))
-        assertEquals(pages.open(moment), pages.copy(nativeChats = true).open(moment))
     }
 
     @Test fun withoutAPageEveryItemOpensAsBefore() {

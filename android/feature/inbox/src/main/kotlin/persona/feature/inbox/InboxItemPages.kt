@@ -15,7 +15,7 @@ import persona.core.navigation.InboxItemUiRoute
 import persona.core.inbox.*
 
 // An inbox item's page drawn by an extension (docs/extensions/extensions.md "UI slots" `inbox_item`, #1683): an extension's connector (the
-// Feishu extension's `lark`) may draw items it brings in. Chats keep the native conversation and reply composer by default.
+// Feishu extension's `lark`) may draw items it brings in. Chats always keep the native conversation and reply composer.
 // Opening another such item shows its native header over the extension's view (InboxItemExtensionScreen); every other
 // item, and every item on a hub that lists no
 // such page, opens its own page as before. When the extension cannot draw an item, its own page opens instead, saying so
@@ -33,7 +33,6 @@ data class InboxItemPages(
     val retry: (from: NavKey, itemId: String) -> Unit = { _, _ -> },
     val known: Boolean = true,
     val provisional: (NavKey) -> Unit = {},
-    val nativeChats: Boolean = true,
 ) {
     /** The extension's page for [record], when the connector it comes from has one; the first listed wins. */
     fun place(record: InboxRecord): ExtensionUiPlace? {
@@ -41,9 +40,9 @@ data class InboxItemPages(
         return places.firstOrNull { it.placement == Placement && it.connector == source && it.extension.isNotEmpty() && it.id.isNotEmpty() }
     }
 
-    /** The device preference controls item chats, including late slot discovery and extension retries. */
+    /** The extension's page that opens [record]; null for a chat, which is always the native conversation, and where no extension draws it. */
     fun route(record: InboxRecord): InboxItemUiRoute? {
-        if (nativeChats && inboxItemPage(record) is LarkRoute) return null
+        if (inboxItemPage(record) is LarkRoute) return null
         return place(record)?.let { InboxItemUiRoute(record.item.id, it.extension, it.id, record.item.title) }
     }
 
@@ -55,7 +54,7 @@ data class InboxItemPages(
 
     /**
      * Once the list is known: the item pages of [stack] opened before it was ([provisional]) whose connector's extension
-     * draws them, each with the extension's page to put in its place. Native conversations stay chats while preferred, even if provisional.
+     * draws them, each with the extension's page to put in its place. Chats stay native conversations.
      */
     fun swaps(stack: List<NavKey>, provisional: Set<NavKey>, records: List<InboxRecord>): List<Pair<NavKey, InboxItemUiRoute>> =
         stack.filter { it in provisional }.mapNotNull { key ->
@@ -84,7 +83,7 @@ fun inboxItemPage(record: InboxRecord): NavKey = record.moment?.let { LarkMoment
     ?: ConnectorThreadRoute(record.item.id).takeIf { record.isConnector && record.connector?.thread?.isNotBlank() == true && record.doc == null }
     ?: InboxItemDetailRoute(record.item.id)
 
-/** Preferred chats open natively; other items use the connector page when available, else their own page. */
+/** Chats open natively; other items use the connector page when available, else their own page. */
 fun inboxOpenPage(record: InboxRecord, pages: InboxItemPages): NavKey = pages.route(record) ?: inboxItemPage(record)
 
 /**
@@ -100,7 +99,6 @@ fun inboxSourcePage(itemId: String, records: List<InboxRecord>): NavKey? = recor
 @Composable
 internal fun InboxExtensionNotice(itemId: String?, from: NavKey, modifier: Modifier = Modifier.padding(bottom = Tokens.Space.s)) {
     val pages = LocalInboxItemPages.current
-    if (pages.nativeChats && from is LarkRoute) return
     val message = itemId?.let { pages.failures[it] } ?: return
     JNotice(message, modifier, status = Status.NeedsYou, actionLabel = stringResource(R.string.inbox_retry), onAction = { pages.retry(from, itemId) })
 }

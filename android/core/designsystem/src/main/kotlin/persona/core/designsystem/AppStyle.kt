@@ -105,12 +105,6 @@ class AppStyleStore(context: Context) {
     private val glassScope get() = "$glassBuild:${currentGlass.value.key}:"
     val style: StateFlow<AppStyle> = currentStyle.asStateFlow()
     val glass: StateFlow<GlassPreference> = currentGlass.asStateFlow()
-    private val currentNativeInboxChats = MutableStateFlow(preferences.getBoolean(KEY_NATIVE_INBOX_CHATS, true))
-    val nativeInboxChats: StateFlow<Boolean> = currentNativeInboxChats.asStateFlow()
-    fun setNativeInboxChats(enabled: Boolean) {
-        preferences.edit().putBoolean(KEY_NATIVE_INBOX_CHATS, enabled).apply()
-        currentNativeInboxChats.value = enabled
-    }
 
     /** Settings › Labs: the experimental terminal renderer, off by default on each device. */
     private val currentTerminalNativeVt = MutableStateFlow(preferences.getBoolean(KEY_TERMINAL_NATIVE_VT, false))
@@ -493,7 +487,6 @@ class AppStyleStore(context: Context) {
         const val KEY_SCHEME = "scheme"
         const val KEY_COLOR = "color"
         const val KEY_DENSITY = "layout-density"
-        const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
         const val KEY_TERMINAL_NATIVE_VT = "terminal-native-vt"
         const val KEY_PHONE_CHATS = "labs-phone-chats"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
