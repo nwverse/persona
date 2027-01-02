@@ -1188,4 +1188,43 @@ struct AssistantTopBarTests {
             session: nil, pickedLauncher: nil, configuredLauncher: "launcher.codex-gw", response: nil
         ) == "codex-gw")
     }
+
+    /// A route picked in the model sheet (`AssistantModelSheet.chooseRoute`) is stored with an empty launcher.
+    @Test func mainLauncherNamesAPickedExecutionRoute() throws {
+        func main(pick: String) throws -> Session {
+            try JSON.decoder.decode(Session.self, from: Data(
+                #"{"machine_id":"box","session_id":"main","launcher":"claude","agent":"claude","assistant":true,"model_pick":\#(pick)}"#.utf8))
+        }
+        let catalog = APIClient.LaunchersResponse(
+            launchers: [
+                Launcher(name: "claude", agent: "claude", source: "builtin"),
+                Launcher(name: "claude-alt", agent: "claude", source: "persona"),
+            ],
+            default: LauncherDefault(provider: "launcher.claude-alt", model: nil, effort: nil, runtime: nil),
+            unavailable: nil
+        )
+        let route = try main(pick: #"{"launcher":"","model":"opus","runtime":"claude","channel":"gw"}"#)
+        #expect(route.modelPick?.hasSelection == true)
+
+        // The route is named both before and after the catalog loads; the configured default never stands in for it.
+        for response in [catalog, nil] {
+            let launcher = AssistantCopyText.mainLauncher(
+                session: route, pickedLauncher: nil, configuredLauncher: "claude-alt", response: response
+            )
+            #expect(launcher == AssistantModelChoice.executionProviderID(channel: "gw", runtime: "claude"))
+            let info = AssistantCopyText.info(title: nil, isMain: true, sessionID: "main", machine: nil, machineID: "box",
+                                              cwd: "~/x", launcher: launcher, model: nil)
+            #expect(info.contains("execution:gw:claude"))
+        }
+
+        // A pick with one route dimension still names something, and a launcher pick keeps its own name.
+        let channelOnly = try main(pick: #"{"launcher":"","channel":"gw"}"#)
+        let runtimeOnly = try main(pick: #"{"launcher":"","runtime":"codex"}"#)
+        let named = try main(pick: #"{"launcher":"claude-alt","runtime":"claude","channel":"gw"}"#)
+        for (session, expected) in [(channelOnly, "gw"), (runtimeOnly, "codex"), (named, "claude-alt")] {
+            #expect(AssistantCopyText.mainLauncher(
+                session: session, pickedLauncher: nil, configuredLauncher: "claude", response: catalog
+            ) == expected)
+        }
+    }
 }

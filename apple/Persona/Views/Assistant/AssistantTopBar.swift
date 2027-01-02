@@ -1581,7 +1581,10 @@ nonisolated enum AssistantCopyText {
     ) -> String {
         if let picked = pickedLauncher, !picked.isEmpty { return picked }
         if let session {
-            if let pick = session.modelPick, pick.hasSelection, !pick.launcher.isEmpty { return pick.launcher }
+            // A picked execution route has no launcher name, so show its `providerID`, as the model sheet and the web do.
+            if session.modelPick?.hasSelection == true {
+                return AssistantModelChoice.effective(session: session, response: response, rule: .main).providerID
+            }
             if let response {
                 return AssistantModelChoice.effective(session: session, response: response, rule: .main).launcher
             }
