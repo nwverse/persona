@@ -189,6 +189,7 @@ func TestNativeHalfclosePlan(t *testing.T) {
 		Controls  []string
 		Sequences [][]replayPortFrame
 		Plans     [][]replayPlanCall
+		RawPlans  []string
 	}
 	if err := json.Unmarshal(raw, &requests); err != nil {
 		t.Fatal(err)
@@ -197,6 +198,7 @@ func TestNativeHalfclosePlan(t *testing.T) {
 		Controls  []bool
 		Sequences []replayPortResult
 		Plans     [][]*proto.PlanSnapshot
+		RawPlans  [][]*proto.PlanSnapshot
 	}
 	for _, control := range requests.Controls {
 		results.Controls = append(results.Controls, readPortControlEOF(strings.NewReader(control)) == nil)
@@ -204,6 +206,14 @@ func TestNativeHalfclosePlan(t *testing.T) {
 	results.Sequences = replayPortSequences(t, requests.Sequences)
 	for _, stream := range requests.Plans {
 		results.Plans = append(results.Plans, replayPlanStream(t, stream))
+	}
+	// Keep each call's input as RawMessage so the Codex reader sees repeated plan keys.
+	for _, text := range requests.RawPlans {
+		var stream struct{ Calls []replayPlanCall }
+		if err := json.Unmarshal([]byte(text), &stream); err != nil {
+			t.Fatal(err)
+		}
+		results.RawPlans = append(results.RawPlans, replayPlanStream(t, stream.Calls))
 	}
 	encoded, err := json.Marshal(results)
 	if err != nil {

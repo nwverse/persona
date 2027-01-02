@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { halfcloseCases, handoffCases, planCases, webHandoff } from '../../../native/app-core/tests/halfclose_handoff_plan_cases.mjs';
+import { halfcloseCases, handoffCases, planCases, receiptCases, webHandoff } from '../../../native/app-core/tests/halfclose_handoff_plan_cases.mjs';
 import * as hooks from '../../entry/src/main/ets/core/CoreProjections.ts';
 import { hostPortHalfclose, hostHandoffTodoSync, hostPlanSnapshot } from '../agent-view-core.mjs';
 import { startCore } from './host.mjs';
@@ -79,6 +79,18 @@ test('reset restores the real pure TypeScript watermark reader, including legacy
     const result = hooks.projectHandoffTodoSyncOrFallback(JSON.stringify(input), JSON.parse, () => webHandoff(input));
     assert.deepEqual(result, expected, name);
   }
+});
+
+test('timestamp prefixes and duplicate plan fields reach both readers unchanged', async t => {
+  const core = startCore();
+  t.after(() => core.kill());
+  t.after(hooks.resetCoreProjections);
+  hooks.registerCoreProjections({ coreProjectPlanSnapshot: addon ? addon.coreProjectPlanSnapshot : hostPlanSnapshot });
+  for (const { name, raw, expected } of receiptCases) {
+    assert.deepEqual(await core.projectionJSON(`{"kind":"plan_snapshot","input":${raw}}`), expected, name);
+    assert.deepEqual(hooks.projectPlanSnapshotOrFallback(raw, JSON.parse, () => assert.fail(name)), expected, name);
+  }
+  await core.end();
 });
 
 test('a confirmed Codex clear is distinct from an unanswered call and a repeated receipt', t => {

@@ -79,6 +79,20 @@ class HalfcloseHandoffPlanBindingFixtureTest {
         replay(doc.getValue("cases"), manifest.getValue("handoff_todo_sync"), 11, NativeHandoffReplay::projectHandoffTodoSync)
     }
 
+    @Test fun rawPlanReceipts() {
+        assertTrue(ManagementFactory.getRuntimeMXBean().inputArguments.contains("-Xcheck:jni"))
+        val cases = read("native/app-core/tests/plan_receipts_manifest.json").getValue("cases").jsonArray
+        assertEquals(9, cases.size)
+        for (entry in cases) {
+            val row = entry.jsonObject
+            val name = row.getValue("name").jsonPrimitive.content
+            // Preserve duplicate keys; only the output is decoded as an object.
+            val result = NativeHandoffReplay.projectPlanSnapshot(row.getValue("raw").jsonPrimitive.content)
+            assertTrue(name, result.isNotEmpty())
+            assertEquals(name, row.getValue("expected"), Json.parseToJsonElement(result))
+        }
+    }
+
     @Test fun revisions() {
         val doc = read("spec/fixtures/plan-snapshot/cases.json")
         assertEquals(JsonPrimitive(1), doc.getValue("version"))

@@ -1444,6 +1444,13 @@ A malformed request or input over 512 KiB returns empty C bytes, an empty JNI st
   400 Unicode scalars and the current line up to 120. Repeated full revisions can amplify the request;
   a reply over 8 MiB fails the whole replay rather than returning only a prefix.
 
+The [nine extra receipt cases](tests/plan_receipts_manifest.json) are separate from the 43 published cases.
+They pass the original request text to the Go parser and native hosts. `taskSnapshot` strips timestamp
+headers **before** trimming: a leading space or newline prevents a header match. A `TaskUpdate` can then
+apply as a text acknowledgement, whereas `TaskList` cannot parse the wrapped list. For `update_plan`, a
+JSON `null` resets the slice but does not stop decoding later `plan` fields. A final null is not a clear;
+a final empty array is. Parsing the input into a map first would hide this distinction.
+
 From `native/app-core`, the optional [differential](tests/halfclose_handoff_plan_differential.mjs) runs the
 actual Web watermark reader and a test-only Go overlay. Only the reference test opens loopback WebSockets;
 no live hub, client or stored transcript is needed. The Linux Node-API pass uses the prerequisites above.

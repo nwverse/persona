@@ -377,6 +377,19 @@ fn rollout_fields_merge_in_wire_order_and_rejected_receipts_cannot_clear_the_pla
 }
 
 #[test]
+fn timestamp_wrappers_and_repeated_plan_fields_match_the_node() {
+    let doc: Value = serde_json::from_str(include_str!("../../../tests/plan_receipts_manifest.json")).unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 9);
+    for case in cases {
+        // Parsing the request as a Value first would discard the earlier plan members.
+        let raw = case["raw"].as_str().unwrap();
+        let actual: Value = serde_json::from_str(&plan_snapshot::project_json(raw).unwrap()).unwrap();
+        assert_eq!(actual, case["expected"], "{}", case["name"]);
+    }
+}
+
+#[test]
 fn replay_envelopes_are_strict_and_bounded_separately_from_protocol_answers() {
     for (reader, raw, bad) in [
         (

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startCore } from '../../../harmony/tests/core-host/host.mjs';
-import { halfcloseCases, handoffCases, planCases, webHandoff } from './halfclose_handoff_plan_cases.mjs';
+import { halfcloseCases, handoffCases, planCases, receiptCases, webHandoff } from './halfclose_handoff_plan_cases.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const eof = '{"t":"eof"}';
@@ -172,7 +172,8 @@ function* plans() {
 test('offline projections match Go WebSocket reads, transcript.ParseLine and Web missingTodoState', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'native-halfclose-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const batch = { Controls: [...controls()], Sequences: [...sequences()], Plans: [...plans()] };
+  const batch = { Controls: [...controls()], Sequences: [...sequences()], Plans: [...plans()],
+    RawPlans: receiptCases.map(c => c.raw) };
   const results = reference(dir, batch);
   const core = startCore();
   t.after(() => core.kill());
@@ -195,7 +196,14 @@ test('offline projections match Go WebSocket reads, transcript.ParseLine and Web
     assert.deepEqual(await core.projection('plan_snapshot', { calls }), want, `plan ${i}: ${JSON.stringify(calls).slice(0, 2400)}`);
     callsChecked += calls.length;
   }
-  console.log(`Go ParseLine: ${batch.Plans.length} streams, ${callsChecked} calls matched`);
+  for (const [i, { name, raw, expected }] of receiptCases.entries()) {
+    // Never round-trip through JSON.parse: the order of duplicate fields is the input.
+    const reference = { plan_snapshots: results.RawPlans[i] };
+    assert.deepEqual(reference, expected, name);
+    assert.deepEqual(await core.projectionJSON(`{"kind":"plan_snapshot","input":${raw}}`), reference, name);
+    callsChecked += reference.plan_snapshots.length;
+  }
+  console.log(`Go ParseLine: ${batch.Plans.length + receiptCases.length} streams (${receiptCases.length} raw), ${callsChecked} calls matched`);
   let count = 0;
   for (const input of evidence()) {
     const want = webHandoff(input);

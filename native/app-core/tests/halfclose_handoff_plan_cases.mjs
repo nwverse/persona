@@ -31,6 +31,12 @@ export const halfcloseCases = [
 export const handoffCases = checked(handoff.cases, manifest.handoff_todo_sync, 11);
 export const planCases = checked(plans.cases, manifest.plan_snapshot, 7);
 
+// Supplemental cases, separate from the published 43. Keep raw requests as strings until
+// each actual reader sees them: object round trips would collapse repeated plan keys.
+export const receiptCases = read('./plan_receipts_manifest.json').cases;
+assert.equal(receiptCases.length, 9);
+assert.equal(new Set(receiptCases.map(row => row.name)).size, 9);
+
 // Resolve just the extensionless import in the real Web reader, without bringing a Web
 // toolchain or any application code into the HarmonyOS package.
 const source = new URL('../../../web/src/lib/handoff-todo-missing.ts', import.meta.url);
