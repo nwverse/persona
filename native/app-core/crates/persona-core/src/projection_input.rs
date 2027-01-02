@@ -7,6 +7,16 @@ use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::M
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+// Fixed protocol expressions only, compiled once. Never accept a caller's pattern.
+#[cfg(any(feature = "chat-search", feature = "chat-replay"))]
+macro_rules! pattern {
+    ($pattern:expr) => {{
+        static RE: std::sync::LazyLock<regex_lite::Regex> =
+            std::sync::LazyLock::new(|| regex_lite::Regex::new($pattern).expect("chat pattern"));
+        &*RE
+    }};
+}
+
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type
 /// error or sort aliases. The last non-null scalar wins, and trailing data invalidates the record.
@@ -45,6 +55,7 @@ pub(super) struct MessageSource {
     pub owner_quoted: bool,
     pub owner_subscribed: bool,
     pub relay_id: String,
+    pub reaction_id: String,
 }
 
 /// Only the first leading source record counts. A malformed record or the owner's sentinel
@@ -63,13 +74,8 @@ pub(super) fn message_source(body: &str) -> Option<MessageSource> {
             "owner_subscribed" => source.owner_subscribed = value.as_bool()?,
             "owner_quoted" => source.owner_quoted = value.as_bool()?,
             "title" => source.title = Some(value.as_str()?.to_owned()),
-            "turn_model"
-            | "conversation_id"
-            | "push"
-            | "schedule_run_id"
-            | "reaction_id"
-            | "task_result_turn_id"
-            | "origin" => {
+            "reaction_id" => source.reaction_id = value.as_str()?.to_owned(),
+            "turn_model" | "conversation_id" | "push" | "schedule_run_id" | "task_result_turn_id" | "origin" => {
                 value.as_str()?;
             }
             _ => (),
@@ -187,35 +193,133 @@ pub(super) fn web_whitespace(c: char) -> bool {
     c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }
 
+/// Borrow plain strings even inside Option or Vec. Escapes still decode before matching.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Text<'a>(#[serde(borrow)] pub std::borrow::Cow<'a, str>);
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Time(pub i128);
 
-impl TryFrom<String> for Time {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        crate::state::utc_timestamp(&value)
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::state::utc_timestamp(&Text::deserialize(d)?.0)
             .map(Self)
-            .ok_or("invalid RFC 3339 timestamp")
+            .ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
     }
 }
 
 /// Unit variants also accept externally tagged objects. A projection tag must be a string.
 pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    T::deserialize(String::deserialize(d)?.into_deserializer())
+    let text = Text::deserialize(d)?;
+    // A tag may itself use an untagged fallback. It can borrow this decoded text until
+    // the owned result is ready, even when reading through a buffered serde record.
+    T::deserialize(serde::de::value::BorrowedStrDeserializer::new(&text.0))
 }
 
 /// As for `word`, an explicit null is allowed but {"variant":null} is not.
 /// Use `serde(default)` on the field only if omission is also valid.
 pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    Option::<String>::deserialize(d)?
-        .map(|s| T::deserialize(s.into_deserializer()))
+    Option::<Text>::deserialize(d)?
+        .map(|s| T::deserialize(s.0.as_ref().into_deserializer()))
         .transpose()
 }
 
-#[derive(Debug)]
+/// Keep a future kind verbatim for display. It is never evidence of a known card action.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CardKind {
+    Question,
+    Elicitation,
+    Plan,
+    Permission,
+    Screen,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl<'de> Deserialize<'de> for CardKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Text(raw) = Text::deserialize(d)?;
+        Ok(match raw.as_ref() {
+            "question" => Self::Question,
+            "elicitation" => Self::Elicitation,
+            "plan" => Self::Plan,
+            "permission" => Self::Permission,
+            "screen" => Self::Screen,
+            _ => Self::Unknown(raw.into_owned()),
+        })
+    }
+}
+
+// Match proto.AnswerDelivery.AfterAttempt: an unknown delivery is uncertain, never a fresh request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerDelivery {
+    #[serde(rename = "")]
+    Open,
+    Queued,
+    Unconfirmed,
+    InputDraft,
+    DialogOpen,
+    CodexAnswerGone,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Both fleet surfaces discard display copies before attributing cards to their asking session.
+#[derive(Debug, Deserialize)]
+pub(super) struct CardDelivery {
+    mirror_of: Option<crate::ids_wire::InteractionID>,
+    #[serde(default)]
+    question_source_unavailable: bool,
+    #[serde(default, deserialize_with = "optional_word")]
+    answer_delivery: Option<AnswerDelivery>,
+}
+
+impl CardDelivery {
+    pub(super) fn display_copy(&self) -> bool {
+        self.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
+            || self.question_source_unavailable
+            || matches!(
+                self.answer_delivery,
+                Some(AnswerDelivery::Queued | AnswerDelivery::Unconfirmed | AnswerDelivery::Unknown)
+            )
+    }
+}
+
+/// Off-thread, single-operation replays. Keep the original input until the selected
+/// reader can reject duplicate fields and distinguish objects from positional arrays.
+pub const REPLAY_LIMIT: usize = 512 * 1024;
+
+pub(super) fn replay_request<O: DeserializeOwned>(json: &str) -> Option<(O, &str)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, bound(deserialize = "O: DeserializeOwned"))]
+    struct Request<'a, O> {
+        #[serde(deserialize_with = "word")]
+        operation: O,
+        #[serde(borrow)]
+        input: &'a serde_json::value::RawValue,
+    }
+    if json.len() > REPLAY_LIMIT {
+        return None;
+    }
+    let Record(request): Record<Request<'_, O>> = serde_json::from_str(json).ok()?;
+    Some((request.operation, request.input.get()))
+}
+
+pub(super) fn record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    let Record(value) = serde_json::from_str(json).ok()?;
+    Some(value)
+}
+
+pub(super) fn optional_record<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<Record<T>>::deserialize(d).map(|record| record.map(|Record(value)| value))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub(super) struct Record<T>(T);
 
 impl<T> Deref for Record<T> {

@@ -65,7 +65,7 @@ func TestNodeServeDispatchesMCPWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	n.logger.SetOutput(io.Discard)
 	n.mcpWaits.Enable(true)
 	conn := &mcpWaitRecordingConn{}

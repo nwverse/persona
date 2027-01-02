@@ -1,8 +1,6 @@
 {
-  "intro": "View every capability that calls models in the background in one place. They are off by default, and enabling one requires your explicit authorization. You can change switches and model overrides here; items managed by config files or extensions remain read-only.",
   "stats_enabled": "Known enabled: {count}",
   "stats_calls_7d": "{calls} calls across model purposes in the last 7 days",
-  "usage_attribution_note": "Usage comes from model_usage and covers attributed calls only",
   "loading_model_state": "Reading model and settings state…",
   "load_error": "Couldn't load: {error}. Make sure the hub is connected, then refresh.",
   "model_unconfirmed": "Purpose unconfirmed",
@@ -36,7 +34,6 @@
   "settings_save_failed": "Couldn't save settings: {error}",
   "recording_load_failed": "Couldn't load recording module: {error}",
   "model_save_failed": "Couldn't save the model for {name}: {error}",
-  "usage_footer": "Request volume is approximate: multiple capability cards may reference the same shared purpose, and the top summary deduplicates by purpose. Calls from CLI Agent, the main conversation, and some extensions are not fully attributed yet, and cost data is unavailable.",
   "error_load_failed": "Load failed",
   "error_read_failed": "Read failed",
   "error_save_failed": "Save failed",

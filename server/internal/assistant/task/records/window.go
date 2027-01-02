@@ -325,13 +325,14 @@ type version struct {
 	leader              bool
 }
 
-type tryLocker interface {
+// TryLocker is a non-blocking lock section. The history sweep acquires every section with TryLock only.
+type TryLocker interface {
 	TryLock() bool
 	Unlock()
 }
 
 // TryAll never waits on another writer while holding a book lock.
-func TryAll(apply func(), locks ...tryLocker) bool {
+func TryAll(apply func(), locks ...TryLocker) bool {
 	for _, l := range locks {
 		if !l.TryLock() {
 			return false
@@ -342,10 +343,108 @@ func TryAll(apply func(), locks ...tryLocker) bool {
 	return true
 }
 
+// ColdCandidate is one cold todo the durable history scan found, with the version facts the owner rechecks.
+type ColdCandidate struct {
+	id         string
+	revision   int64
+	updated    time.Time
+	supervised time.Time
+	leader     bool
+}
+
+// ID returns the todo ID.
+func (c ColdCandidate) ID() string { return c.id }
+
+// Version returns the durable facts the owner must recheck before dropping the row.
+func (c ColdCandidate) Version() (revision int64, updated, supervised time.Time) {
+	return c.revision, c.updated, c.supervised
+}
+
+// Leader reports whether this candidate leads a closed task group.
+func (c ColdCandidate) Leader() bool { return c.leader }
+
+// ColdBatch is one scanned window batch handed to its owner after the history fence was taken. It names only the rows
+// the store found cold. Others of the same age stay resident, with everything kept beside them.
+type ColdBatch struct {
+	gen        uint64
+	candidates []ColdCandidate
+	epoch      *atomic.Uint64
+}
+
+// Generation returns the residency generation observed before the scan.
+func (b ColdBatch) Generation() uint64 { return b.gen }
+
+// IDs returns the candidates' IDs in order.
+func (b ColdBatch) IDs() []string {
+	ids := make([]string, len(b.candidates))
+	for i, c := range b.candidates {
+		ids[i] = c.id
+	}
+	return ids
+}
+
+// Candidates returns the durable cold rows in ID order.
+func (b ColdBatch) Candidates() []ColdCandidate { return b.candidates }
+
+// Dropped tells the window that the candidates left the memory, so no header read from before serves without them. The
+// owner calls it with the row lock still held.
+func (b ColdBatch) Dropped() { b.epoch.Add(1) }
+
+// VisitColdBatch scans one batch, visits cold rows and takes the history fence, then runs apply. The owner acquires
+// the remaining locks with TryLock in the fixed order and rechecks the whole batch before dropping anything. The
+// window sweep lock and fence are released when apply returns; apply must not block on a lock.
+func (w *Window[T]) VisitColdBatch(ctx context.Context, now time.Time, done func(*T) *time.Time,
+	apply func(batch ColdBatch)) error {
+	s := w.state.Load()
+	if s == nil || !w.sweep.TryLock() {
+		return nil
+	}
+	defer w.sweep.Unlock()
+	cutoff := now.Add(-ResidentAge)
+	s.mu.RLock()
+	gen := s.gen.Load()
+	var ids []string
+	for id, t := range s.hot {
+		if at := done(t); id > w.after && at != nil && at.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.RUnlock()
+	slices.Sort(ids)
+	w.after = ""
+	if len(ids) > windowBatch {
+		ids = ids[:windowBatch]
+		w.after = ids[len(ids)-1]
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	candidates := map[string]version{}
+	err := s.store.VisitColdTodos(ctx, cutoff, ids, func(id string, rev int64, updated, supervised time.Time, leader bool) {
+		candidates[id] = version{rev, updated, supervised, leader}
+	})
+	if err != nil || len(candidates) == 0 {
+		return err
+	}
+	if !w.fence.TryLock() {
+		return nil
+	}
+	defer w.fence.Unlock()
+	batch := ColdBatch{gen: gen, epoch: &w.coldEpoch}
+	for id, v := range candidates {
+		batch.candidates = append(batch.candidates, ColdCandidate{
+			id: id, revision: v.revision, updated: v.updated, supervised: v.supervised, leader: v.leader,
+		})
+	}
+	slices.SortFunc(batch.candidates, func(a, b ColdCandidate) int { return strings.Compare(a.id, b.id) })
+	apply(batch)
+	return ctx.Err()
+}
+
 // Sweep rechecks the same durable version and writer locks before dropping
 // references. No delete, change notification, or lifecycle write is involved.
 func (w *Window[T]) Sweep(ctx context.Context, now time.Time, done func(*T) *time.Time,
-	match func(*T, int64, time.Time, time.Time) bool, drop func(string, *T, bool), locks ...tryLocker) error {
+	match func(*T, int64, time.Time, time.Time) bool, drop func(string, *T, bool), locks ...TryLocker) error {
 	s := w.state.Load()
 	if s == nil || !w.sweep.TryLock() {
 		return nil
@@ -411,12 +510,16 @@ func (w *Window[T]) Schedule(ctx context.Context, now time.Time, run func(contex
 	}()
 }
 
+// MergeRows returns a newly allocated merged map when extra is non-empty, with hot taking
+// precedence over extra, without mutating either input map.
 func MergeRows[T any](hot, extra map[string]*T) map[string]*T {
 	if len(extra) == 0 {
 		return hot
 	}
-	maps.Copy(extra, hot)
-	return extra
+	merged := make(map[string]*T, len(hot)+len(extra))
+	maps.Copy(merged, extra)
+	maps.Copy(merged, hot)
+	return merged
 }
 
 func (h *TodoHistory[T]) ReadPage(ctx context.Context, ids []string, apply func(string, string, *T)) error {

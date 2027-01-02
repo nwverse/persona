@@ -17,6 +17,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
@@ -27,7 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -325,7 +325,21 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	fi2Store := newFI2LifecycleStore()
 	fi2Host := &fi2DurableHost{FakeBase: platformtest.NewBase(t)}
 	fi2Host.SetStore(fi2Store)
-	durableComp := approvaldurable.New(fi2Host)
+	durableComp := approvaldurable.New(
+		fi2Host,
+		approvaldurable.WithCollaborators(
+			func() approvaldurable.SourceExecutor { return fi2Host },
+			func() approvaldurable.MessageExecutor { return fi2Host },
+			nil,
+			func() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
+				return &fi2JournalSteps{found: fi2Host.journal}, nil
+			},
+			nil,
+			nil,
+			func() time.Duration { return time.Hour },
+			func() time.Duration { return 5 * time.Second },
+		),
+	)
 
 	created := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	lateActionID := comp.BeginMessageSendIngress()
@@ -337,7 +351,7 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	); err != nil {
 		t.Fatalf("ReserveComposingWithJournal: %v", err)
 	}
-	if won, row, found, err := durableComp.WithdrawCAS(context.Background(), lateIx.ID, "owner withdrew", created.Add(time.Second)); err != nil || !won || !found || row.State != db.PreparedApprovalWithdrawn {
+	if won, row, found, err := durableComp.WithdrawCAS(context.Background(), lateIx.ID, "owner withdrew", created.Add(time.Second)); err != nil || !won || !found || row.State != approvalstore.PreparedApprovalWithdrawn {
 		t.Fatalf("WithdrawCAS = (won=%v, found=%v, state=%q, err=%v)", won, found, row.State, err)
 	}
 	if _, ok, err := durableComp.PromoteOrPersist(context.Background(), lateIx, approvalops.Operation{Durable: lateDurable}, nil); !errors.Is(err, approvaldurable.ErrWithdrawn) || ok {
@@ -988,24 +1002,24 @@ func TestPass2PartialIntentPreservesTextAndMaxIntentRefsEnforcedBeforeFilter(t *
 type fi2LifecycleStore struct {
 	*platformtest.MemStore
 	mu   sync.Mutex
-	rows map[string]db.PreparedApprovalLifecycle
+	rows map[string]approvalstore.PreparedApprovalLifecycle
 }
 
 func newFI2LifecycleStore() *fi2LifecycleStore {
-	return &fi2LifecycleStore{MemStore: &platformtest.MemStore{}, rows: map[string]db.PreparedApprovalLifecycle{}}
+	return &fi2LifecycleStore{MemStore: &platformtest.MemStore{}, rows: map[string]approvalstore.PreparedApprovalLifecycle{}}
 }
 
 func (s *fi2LifecycleStore) SavePreparedApproval(_ context.Context, id string, createdAt, expiresAt time.Time, family, toolName, machineID, sessionID, token string, envelope []byte) error {
-	return s.SavePreparedApprovalTracked(context.Background(), db.PreparedApprovalLifecycle{
+	return s.SavePreparedApprovalTracked(context.Background(), approvalstore.PreparedApprovalLifecycle{
 		InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, Family: family, ToolName: toolName,
 		MachineID: machineID, SessionID: sessionID, IdempotencyToken: token, Envelope: envelope,
 	})
 }
 
-func (s *fi2LifecycleStore) SavePreparedApprovalTracked(_ context.Context, rec db.PreparedApprovalLifecycle) error {
+func (s *fi2LifecycleStore) SavePreparedApprovalTracked(_ context.Context, rec approvalstore.PreparedApprovalLifecycle) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec.State = db.PreparedApprovalPending
+	rec.State = approvalstore.PreparedApprovalPending
 	rec.Envelope = slices.Clone(rec.Envelope)
 	s.rows[rec.InteractionID] = rec
 	return nil
@@ -1031,10 +1045,10 @@ func (s *fi2LifecycleStore) ClaimPreparedApprovalExecution(_ context.Context, id
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rows[id]
-	if !ok || r.State != db.PreparedApprovalPending {
+	if !ok || r.State != approvalstore.PreparedApprovalPending {
 		return false, r.State, nil
 	}
-	r.State = db.PreparedApprovalExecuting
+	r.State = approvalstore.PreparedApprovalExecuting
 	s.rows[id] = r
 	return true, r.State, nil
 }
@@ -1053,10 +1067,10 @@ func (s *fi2LifecycleStore) ScanPreparedApprovalsByState(_ context.Context, _ st
 	return nil
 }
 
-func (s *fi2LifecycleStore) ReservePreparedApprovalComposing(_ context.Context, rec db.PreparedApprovalLifecycle) error {
+func (s *fi2LifecycleStore) ReservePreparedApprovalComposing(_ context.Context, rec approvalstore.PreparedApprovalLifecycle) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec.State = db.PreparedApprovalComposing
+	rec.State = approvalstore.PreparedApprovalComposing
 	s.rows[rec.InteractionID] = rec
 	return nil
 }
@@ -1064,8 +1078,8 @@ func (s *fi2LifecycleStore) ReservePreparedApprovalComposing(_ context.Context, 
 func (s *fi2LifecycleStore) CancelComposingPreparedApproval(_ context.Context, id string, _ time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r, ok := s.rows[id]; ok && r.State == db.PreparedApprovalComposing {
-		r.State = db.PreparedApprovalCancelled
+	if r, ok := s.rows[id]; ok && r.State == approvalstore.PreparedApprovalComposing {
+		r.State = approvalstore.PreparedApprovalCancelled
 		s.rows[id] = r
 		return true, nil
 	}
@@ -1079,41 +1093,41 @@ func (s *fi2LifecycleStore) PromotePreparedApprovalFromComposing(_ context.Conte
 	if !ok {
 		return false, "", nil
 	}
-	if r.State != db.PreparedApprovalComposing {
+	if r.State != approvalstore.PreparedApprovalComposing {
 		return false, r.State, nil
 	}
-	r.State, r.ExpiresAt, r.Envelope = db.PreparedApprovalPending, expiresAt, slices.Clone(envelope)
+	r.State, r.ExpiresAt, r.Envelope = approvalstore.PreparedApprovalPending, expiresAt, slices.Clone(envelope)
 	s.rows[id] = r
 	return true, r.State, nil
 }
 
-func (s *fi2LifecycleStore) WithdrawPreparedApproval(_ context.Context, id, reason string, _ time.Time) (bool, db.PreparedApprovalLifecycle, bool, error) {
+func (s *fi2LifecycleStore) WithdrawPreparedApproval(_ context.Context, id, reason string, _ time.Time) (bool, approvalstore.PreparedApprovalLifecycle, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rows[id]
 	if !ok {
-		return false, db.PreparedApprovalLifecycle{}, false, nil
+		return false, approvalstore.PreparedApprovalLifecycle{}, false, nil
 	}
-	if r.State != db.PreparedApprovalComposing && r.State != db.PreparedApprovalPending {
+	if r.State != approvalstore.PreparedApprovalComposing && r.State != approvalstore.PreparedApprovalPending {
 		return false, r, true, nil
 	}
-	r.State, r.WithdrawReason = db.PreparedApprovalWithdrawn, reason
+	r.State, r.WithdrawReason = approvalstore.PreparedApprovalWithdrawn, reason
 	s.rows[id] = r
 	return true, r, true, nil
 }
 
-func (s *fi2LifecycleStore) GetPreparedApprovalLifecycle(_ context.Context, id string) (db.PreparedApprovalLifecycle, bool, error) {
+func (s *fi2LifecycleStore) GetPreparedApprovalLifecycle(_ context.Context, id string) (approvalstore.PreparedApprovalLifecycle, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rows[id]
 	return r, ok, nil
 }
 
-func (s *fi2LifecycleStore) FindActiveMessageSendByOrigin(_ context.Context, _ []string, _, _, _, _ string, _ time.Time) (*db.PreparedApprovalLifecycle, *db.PreparedApprovalLifecycle, error) {
+func (s *fi2LifecycleStore) FindActiveMessageSendByOrigin(_ context.Context, _ []string, _, _, _, _ string, _ time.Time) (*approvalstore.PreparedApprovalLifecycle, *approvalstore.PreparedApprovalLifecycle, error) {
 	return nil, nil, nil
 }
 
-func (s *fi2LifecycleStore) ListActiveMessageSendApprovalsForOrigin(_ context.Context, _ []string, _ string, _ time.Time, _ int) ([]db.PreparedApprovalLifecycle, error) {
+func (s *fi2LifecycleStore) ListActiveMessageSendApprovalsForOrigin(_ context.Context, _ []string, _ string, _ time.Time, _ int) ([]approvalstore.PreparedApprovalLifecycle, error) {
 	return nil, nil
 }
 
@@ -1122,19 +1136,12 @@ type fi2DurableHost struct {
 	journal bool
 }
 
-func (h *fi2DurableHost) ApplyHubSetting(context.Context, string, proto.Resolution) (string, error) {
-	return "", nil
-}
 func (h *fi2DurableHost) PrepareOwnSetting(context.Context, assistantwire.ToolCall, string, string, json.RawMessage, string) (string, string, func(context.Context) (string, error), error) {
 	return "", "", nil, nil
 }
-func (h *fi2DurableHost) ApprovalWaitingWindow() time.Duration { return time.Hour }
 func (h *fi2DurableHost) BatchSettingsHooks(assistantwire.ToolCall) settings.BatchHooks {
 	return settings.BatchHooks{}
 }
-func (h *fi2DurableHost) DiscardHubSetting(context.Context, string, string)               {}
-func (h *fi2DurableHost) Messages() approvaldurable.MessageExecutor                       { return h }
-func (h *fi2DurableHost) Sources() approvaldurable.SourceExecutor                         { return h }
 func (h *fi2DurableHost) DiscardMessageSend(context.Context, approvalops.Durable, string) {}
 func (h *fi2DurableHost) ExecuteDurable(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
 	return "", nil
@@ -1145,16 +1152,9 @@ func (h *fi2DurableHost) ExecuteMessageSend(context.Context, approvalops.Durable
 func (h *fi2DurableHost) SaveBinding(context.Context, json.RawMessage) (string, bool, error) {
 	return "", false, nil
 }
-func (h *fi2DurableHost) Journal() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
-	return &fi2JournalSteps{found: h.journal}, nil
-}
-func (h *fi2DurableHost) HistoryTimeout() time.Duration                  { return 5 * time.Second }
-func (h *fi2DurableHost) HubKeepsSettings() bool                         { return false }
-func (h *fi2DurableHost) LivePreparedCreatedAt(string) (time.Time, bool) { return time.Time{}, false }
 func (h *fi2DurableHost) RecordEndOccurrenceStrictBy(proto.Interaction, string, string, *proto.Resolution) error {
 	return nil
 }
-func (h *fi2DurableHost) TellResolved(assistantwire.FleetResolved) {}
 
 type fi2JournalSteps struct {
 	approvaldurable.JournalSteps
@@ -1610,18 +1610,18 @@ func (fi6Devices) Views() []devices.View {
 
 type fi6SentStore struct {
 	mu   sync.Mutex
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
 func (s *fi6SentStore) Setting(context.Context, string, any) (bool, error) { return false, nil }
 func (s *fi6SentStore) PutSetting(context.Context, string, any) error      { return nil }
-func (s *fi6SentStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *fi6SentStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows = append(s.rows, row)
 	return int64(len(s.rows)), nil
 }
-func (s *fi6SentStore) SentAsUsers(context.Context, int64, int, string) ([]db.SentAsUser, int64, error) {
+func (s *fi6SentStore) SentAsUsers(context.Context, int64, int, string) ([]connectorwire.SentAsUser, int64, error) {
 	return nil, 0, nil
 }
 func (s *fi6SentStore) PruneSentAsUser(context.Context, time.Time) (int64, error) { return 0, nil }

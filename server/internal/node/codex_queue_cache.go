@@ -35,7 +35,7 @@ func (n *Node) codexTerminalQueueDispatch(ctx context.Context, id string) (bool,
 // interrupted turn, which stops Codex from draining its queue, it starts the next one (#34268). After a turn that ended
 // by itself it is refused: Codex is about to run it.
 func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, shown 
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}

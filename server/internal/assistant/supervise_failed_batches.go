@@ -93,7 +93,7 @@ func (s *Service) failedStartBatchKey(ctx context.Context, to string, g supervis
 	if reason == "" {
 		return "", false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || t.Supervision.Supervisor != to || !s.supervisionRoleOf(ctx, to).IsLeader() || t.Supervision.StateOf(t) == todobook.ReviewNeedsUser {
 		return "", false
 	}

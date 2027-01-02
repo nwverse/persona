@@ -73,6 +73,7 @@
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [machine-op-guard-switch](#machine-op-guard-switch) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
+| [machine-model-run-slots](#machine-model-run-slots) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `shipped` |
@@ -934,7 +935,7 @@
 2. **Impact**: Without it, a client keeps a Translate button under replies already in the reader's language, which only answers "already in your language".
 3. **Rollout**: Additive optional item field; an older hub or a client that ignores it keeps today's button under every finished reply.
 4. **Client status**:
-   - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`).
+   - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/transcriptindex/stream/language.go`).
    - **Web** (`shipped`): `offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/shell/chat/MessageActions.tsx`).
    - **iOS** (`shipped`): `ReplyLanguage.offersTranslation` and `ReplyTranslations.menuAction` in `Views/Chat/ReplyUsage.swift`; Translate in the long-press bar.
    - **Android** (`shipped`): `Item.textLang`, `ReplyLanguage.offersTranslation`, `HttpTranslationTransport` streaming `/api/v1/translate/message`, `ReplyTranslationManager`, and `MessageActionBar`/`MessageMenu` hide the inline Translate button when `text_lang` matches the interface language family, offer Translate in the reply menu instead, bring the button back while translating/showing, and replay the shared fixture (#21713).
@@ -942,7 +943,7 @@
 5. **Exit bar**: Android and Harmony hide the button for a reply in the interface language, keep Translate in the reply's menu, and pass the shared fixture.
 6. **Evidence**:
    - Issues: [#21695](https://github.com/nwverse/persona/issues/21695), [#21713](https://github.com/nwverse/persona/issues/21713)
-   - Paths: `server/internal/textlang/textlang.go`, `server/internal/node/text_lang.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt`, `android/core/domain/src/test/kotlin/persona/core/domain/translate/ReplyLanguageFixtureTest.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/core/ReplyTranslation.ts`, `harmony/entry/src/main/ets/components/Conversation.ets`, `harmony/tests/reply-translation-protocol.test.mjs`, `spec/fixtures/reply-language/cases.json`
+   - Paths: `server/internal/textlang/textlang.go`, `server/internal/node/transcriptindex/stream/language.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt`, `android/core/domain/src/test/kotlin/persona/core/domain/translate/ReplyLanguageFixtureTest.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/core/ReplyTranslation.ts`, `harmony/entry/src/main/ets/components/Conversation.ets`, `harmony/tests/reply-translation-protocol.test.mjs`, `spec/fixtures/reply-language/cases.json`
 
 ### translation-switched-off
 
@@ -1211,6 +1212,26 @@
 6. **Evidence**:
    - Issues: [#25340](https://github.com/nwverse/persona/issues/25340)
    - Paths: `server/internal/devices/op_guard.go`, `server/internal/node/secgate/op_guard.go`, `server/internal/hub/httpauth/self_settings_opguard.go`, `docs/extensions/secret-providers.md`
+
+### machine-model-run-slots
+
+**Title:** Per-machine number of background model requests at once · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the number per computer under its advanced settings from `GET /api/v1/machines/{mid}/model-run-slots` and change it with `PUT {"slots"}`, 1 to 16 and 2 by default.
+   - Hide it when the hub answers 404 (a hub older than the route).
+2. **Impact**: An owner of a large workstation can let more background model requests run there at once, so bursts stop timing out while they wait.
+3. **Rollout**: Additive route and node.configure field; a hub or node that never says keeps two at once, and the assistant can already change it through `persona_settings` with a phone card.
+4. **Client status**:
+   - **Server** (`shipped`): `devices/model_run_slots.go` keeps the number and sends `node.configure model_run_slots`; `node/modelrun.go` admits waiting and later calls by it; `hub/httpauth/self_settings_modelrun.go` adds `agents.model_run_slots`.
+   - **Web** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **iOS** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Android** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+   - **Harmony** (`gap`): No settings row yet; the number is reachable through the API and the assistant's `persona_settings`.
+5. **Exit bar**: Every client with machine settings shows the number for each computer, reads and writes the route, and hides it on a hub without the route.
+6. **Evidence**:
+   - Issues: [#52264](https://github.com/nwverse/persona/issues/52264)
+   - Paths: `server/internal/devices/model_run_slots.go`, `server/internal/node/modelrun.go`, `server/internal/hub/httpauth/self_settings_modelrun.go`, `docs/assistant/model-config.md`
 
 ### model-names-and-reply-model
 

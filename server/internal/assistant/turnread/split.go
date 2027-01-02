@@ -1,8 +1,9 @@
 package turnread
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func sameTranscriptEntry(prev, cur proto.Item) bool {

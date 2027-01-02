@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -100,7 +101,7 @@ func (h *Service) handleArtifactsStateList(ctx context.Context, caller artifactB
 	if err != nil {
 		return assistantwire.ArtifactStateListResult{}, err
 	}
-	return artifactapp.New(s, &h.artifacts.pending).ListState(ctx, issuer, ownerSubject, art, p)
+	return artifactapp.New(statestore.NewFromDB(s), &h.artifacts.pending).ListState(ctx, issuer, ownerSubject, art, p)
 }
 
 func (h *Service) BusArtifactsStateGet(ctx context.Context, c BusConnection, p assistantwire.ArtifactStateGetParams) (assistantwire.ArtifactStateGetResult, error) {
@@ -122,7 +123,7 @@ func (h *Service) handleArtifactsStateGet(ctx context.Context, caller artifactBu
 	if err != nil {
 		return assistantwire.ArtifactStateGetResult{}, err
 	}
-	return artifactapp.New(s, &h.artifacts.pending).GetState(ctx, issuer, ownerSubject, art, p)
+	return artifactapp.New(statestore.NewFromDB(s), &h.artifacts.pending).GetState(ctx, issuer, ownerSubject, art, p)
 }
 
 func (h *Service) BusArtifactsStateSet(ctx context.Context, c BusConnection, p assistantwire.ArtifactStateSetParams) (assistantwire.ArtifactStateSetResult, error) {
@@ -145,7 +146,7 @@ func (h *Service) handleArtifactsStateSet(ctx context.Context, caller artifactBu
 		return assistantwire.ArtifactStateSetResult{}, err
 	}
 	now := time.Now().UTC()
-	return artifactapp.New(s, &h.artifacts.pending).SetState(ctx, now, h.artifactLimits().MaxPendingDraftsPerOwner,
+	return artifactapp.New(statestore.NewFromDB(s), &h.artifacts.pending).SetState(ctx, now, h.artifactLimits().MaxPendingDraftsPerOwner,
 		issuer, ownerSubject, caller.storedManagerID(), art, p, h.artifactStateLimits())
 }
 
@@ -169,7 +170,7 @@ func (h *Service) handleArtifactsStateDelete(ctx context.Context, caller artifac
 		return assistantwire.ArtifactStateDeleteResult{}, err
 	}
 	now := time.Now().UTC()
-	return artifactapp.New(s, &h.artifacts.pending).DeleteState(ctx, now, h.artifactLimits().MaxPendingDraftsPerOwner,
+	return artifactapp.New(statestore.NewFromDB(s), &h.artifacts.pending).DeleteState(ctx, now, h.artifactLimits().MaxPendingDraftsPerOwner,
 		issuer, ownerSubject, caller.storedManagerID(), art, p)
 }
 
@@ -292,7 +293,7 @@ func (h *Service) artifactStateInteractionGate(w http.ResponseWriter, r *http.Re
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		var applyErr error
-		ev, applyErr = artifactapp.New(s, &h.artifacts.pending).Apply(ctx, now, caller.Issuer, caller.OwnerSubject, h.artifactStateLimits(), op)
+		ev, applyErr = artifactapp.New(statestore.NewFromDB(s), &h.artifacts.pending).Apply(ctx, now, caller.Issuer, caller.OwnerSubject, h.artifactStateLimits(), op)
 		if applyErr != nil {
 			h.notifyArtifactStateSettled(op, ev)
 			h.writeArtifactStateApplyErr(w, r, applyErr)
@@ -326,13 +327,13 @@ type artifactStateInteractionResolveResponse struct {
 
 func (h *Service) writeArtifactStateApplyErr(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, db.ErrArtifactStateLocked):
+	case errors.Is(err, statestore.ErrArtifactStateLocked):
 		h.artifactErr(w, r, http.StatusForbidden, "state_locked", "artifacts.state_locked")
-	case errors.Is(err, db.ErrArtifactStateConflict):
+	case errors.Is(err, statestore.ErrArtifactStateConflict):
 		h.artifactErr(w, r, http.StatusConflict, "conflict", "artifacts.state_conflict")
-	case errors.Is(err, db.ErrArtifactStateQuotaExceeded):
+	case errors.Is(err, statestore.ErrArtifactStateQuotaExceeded):
 		h.artifactErr(w, r, http.StatusConflict, "quota_exceeded", "artifacts.quota_exceeded")
-	case errors.Is(err, db.ErrArtifactStateValueTooLarge):
+	case errors.Is(err, statestore.ErrArtifactStateValueTooLarge):
 		h.artifactErr(w, r, http.StatusRequestEntityTooLarge, "value_too_large", "artifacts.state_value_too_large")
 	case errors.Is(err, db.ErrArtifactNotFound):
 		h.artifactErr(w, r, http.StatusNotFound, "not_found", "artifacts.not_found")

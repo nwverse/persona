@@ -4,11 +4,12 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // Setting a parent that cannot be stored answers 500 and leaves the old parent; clearing one is symmetric. After

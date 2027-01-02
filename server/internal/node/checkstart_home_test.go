@@ -12,34 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A bare "~" is the machine's home, like "~/x" is x under it; the hub may not know the home yet and leave it to us.
-func TestCheckStartExpandsHome(t *testing.T) {
-	home := t.TempDir()
-	if err := os.Mkdir(filepath.Join(home, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	abs := t.TempDir()
-	n := &Node{home: home}
-	for in, want := range map[string]string{
-		"~":     home,
-		"~/":    home,
-		"~/src": filepath.Join(home, "src"),
-		abs:     abs,
-		"":      home,
-	} {
-		got, launcher, err := n.checkStart(in, "", "", "", "", "")
-		if err != nil {
-			t.Fatalf("checkStart(%q): %v", in, err)
-		}
-		if got != want || launcher != "claude" {
-			t.Errorf("checkStart(%q) = %q %q, want %q claude", in, got, launcher, want)
-		}
-	}
-	if _, _, err := n.checkStart("~/missing", "", "", "", "", ""); err == nil {
-		t.Error("checkStart accepted a directory that does not exist")
-	}
-}
-
 // A rejected directory has no pane, persistent owner record or inventory row, including for the Web asynchronous route.
 func TestMissingDirectoryStartLeavesNoSession(t *testing.T) {
 	for name, async := range map[string]bool{"sync": false, "async": true} {
@@ -57,7 +29,7 @@ func TestMissingDirectoryStartLeavesNoSession(t *testing.T) {
 			if !errors.As(err, &re) || re.Code != "directory_missing" || json.Unmarshal(re.Data, &data) != nil || data["delivered"] != "none" || data["directory"] != missing {
 				t.Fatalf("missing typed directory refusal: %v", err)
 			}
-			if _, recorded := recordtest.Get(n.state, startID); recorded || n.starts.get(startID) != nil {
+			if _, recorded := recordtest.Get(n.state, startID); recorded || n.sessionLaunch.Known(startID) {
 				t.Fatal("refused session recorded as started")
 			}
 			if len(host.trace("tab.create", "workspace.create")) != 0 {
@@ -106,5 +78,34 @@ func TestAgyCompanionDirectoryRefusal(t *testing.T) {
 				t.Fatalf("expected %s before companion dispatch, got %v", want, err)
 			}
 		})
+	}
+}
+
+// A bare "~" is the machine's home, like "~/x" is x under it; the hub may not know the home yet and leave it to us.
+func TestCheckStartExpandsHome(t *testing.T) {
+	home := t.TempDir()
+	n := &Node{home: home}
+	if err := os.Mkdir(filepath.Join(home, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	abs := t.TempDir()
+
+	for in, want := range map[string]string{
+		"~":     home,
+		"~/":    home,
+		"~/src": filepath.Join(home, "src"),
+		abs:     abs,
+		"":      home,
+	} {
+		got, launcher, err := n.checkStart(in, "", "", "", "", "")
+		if err != nil {
+			t.Fatalf("checkStart(%q): %v", in, err)
+		}
+		if got != want || launcher != "claude" {
+			t.Errorf("checkStart(%q) = %q %q, want %q claude", in, got, launcher, want)
+		}
+	}
+	if _, _, err := n.checkStart("~/missing", "", "", "", "", ""); err == nil {
+		t.Error("checkStart accepted a directory that does not exist")
 	}
 }

@@ -81,22 +81,25 @@ extension MessageComment {
     }
 }
 
-/// The comments waiting to lead the next message, in a row over the composer; × drops one. They go out as `> `
-/// blocks in front of what is typed (`MessageComments.message`).
+/// The comments waiting to lead the next message, in a row over the composer or embedded inside its surface; × drops one.
+/// They go out as `> ` blocks in front of what is typed (`MessageComments.message`).
 struct CommentCardsRow: View {
     @Binding var comments: [MessageComment]
+    var embedded = false
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.s) {
                 ForEach(Array(comments.enumerated()), id: \.element.id) { i, c in
-                    CommentCard(comment: c, number: i + 1) {
+                    CommentCard(comment: c, number: i + 1, compact: embedded) {
                         withAnimation(Theme.Motion.state) { comments.removeAll { $0.id == c.id } }
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .padding(.horizontal, Theme.Space.page)
+            .padding(.horizontal, embedded ? Theme.Space.s : Theme.Space.page)
+            .padding(.top, embedded ? Theme.Space.s : Theme.Space.flush)
+            .padding(.bottom, embedded ? Theme.Space.xxs : Theme.Space.flush)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .accessibilityElement(children: .contain)
@@ -108,22 +111,29 @@ struct CommentCardsRow: View {
 struct CommentCard: View {
     var comment: MessageComment
     var number: Int
+    var compact = false
     var remove: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.xs) {
+        HStack(alignment: compact ? .center : .top, spacing: Theme.Space.xs) {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {
                     ThemedIcon(comment.icon)
                     // The kind and number stay whole; the review's scope gives way first.
                     Text(comment.heading(number)).lineLimit(1).layoutPriority(1)
                     if let scope = comment.scope { Text(scope).foregroundStyle(.secondary).lineLimit(1) }
+                    if compact, !comment.location.isEmpty {
+                        Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                 }
                 .font(Theme.Font.captionStrong)
                 .foregroundStyle(Theme.accent)
-                // The middle goes first: the path's start and the lines are what tell comments apart.
-                Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                Text(comment.summary).font(Theme.Font.secondary).foregroundStyle(.primary).lineLimit(1)
+                if !compact {
+                    // The middle goes first: the path's start and the lines are what tell comments apart.
+                    Text(comment.location).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Text(comment.summary).font(compact ? Theme.Font.caption : Theme.Font.secondary)
+                    .foregroundStyle(.primary).lineLimit(1)
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("composer.comment")
@@ -137,10 +147,26 @@ struct CommentCard: View {
             .accessibilityLabel(String(localized: "Remove Comment"))
             .accessibilityIdentifier("composer.comment.remove")
         }
-        .padding(Theme.Space.m)
-        .scaledFrame(width: Theme.Size.box240, alignment: .leading)
-        .surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, compact ? Theme.Space.xs : Theme.Space.m)
+        .scaledFrame(width: compact ? Theme.Size.box200 : Theme.Size.box240, alignment: .leading)
+        .modifier(CommentCardSurface(compact: compact))
         .accessibilityElement(children: .contain)
+    }
+}
+
+private struct CommentCardSurface: ViewModifier {
+    var compact: Bool
+
+    func body(content: Content) -> some View {
+        if compact {
+            content.background(
+                Theme.Fill.well,
+                in: .rect(cornerRadius: Theme.Radius.control, style: .continuous)
+            )
+        } else {
+            content.surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        }
     }
 }
 

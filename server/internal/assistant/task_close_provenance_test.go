@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,10 +60,8 @@ func TestClosedTaskArchiveUsesPostStopProvenance(t *testing.T) {
 			if ok, err := s.reviewDoneTodo(ctx, todo.ID, "Closed", true); err != nil || !ok {
 				t.Fatalf("close: %v %v", ok, err)
 			}
-			s.todos.mu.Lock()
 			old := time.Now().Add(-time.Hour)
-			s.todos.todos[todo.ID].DoneAt = &old
-			s.todos.mu.Unlock()
+			bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 			stopped, reads := false, 0
 			f.answerNode(nodeproto.StopIfIdle, func(_ string, raw json.RawMessage) (any, error) {
 				var args map[string]any

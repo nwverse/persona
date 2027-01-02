@@ -53,7 +53,7 @@ func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	since := time.Now().Add(-120 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)
 	ans := historyCall(t, n, map[string]any{"assistant": true, "since": since, "limit": 200})
 	codexhistory.Expire(n.codexHome(), true)
-	if n.codexAssistantsAtRestIn(map[string]bool{}, newListRound()); perID.Load() != 0 {
+	if (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(map[string]bool{}, newListRound()); perID.Load() != 0 {
 		t.Fatalf("assistant history + at-rest scan triggered %d per-ID globs, want 0", perID.Load())
 	}
 	if n.transcriptMetaCache.Scans().Len() != 0 {
@@ -134,7 +134,7 @@ func TestAssistantHistoryFiltersRuntimeRowsToAssistants(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
-	ans, err := n.sessionsHistory(ctx, mustHistoryJSON(t, map[string]any{"assistant": true, "limit": 200,
+	ans, err := n.history().Page(ctx, mustHistoryJSON(t, map[string]any{"assistant": true, "limit": 200,
 		"since": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano), "until": now.Add(time.Hour).Format(time.RFC3339Nano)}))
 	if err != nil {
 		t.Fatal(err)

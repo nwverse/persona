@@ -215,9 +215,9 @@ func TestNoViewErrorsNoBlockNoAck(t *testing.T) {
 	}
 	commit()
 	n.mu.Lock()
-	_, seen := n.ctxSent[other]
+	seen, _ := n.processes.TurnContextBaseline(other)
 	n.mu.Unlock()
-	if seen {
+	if seen != nil {
 		t.Fatal("an errors-only block recorded a snapshot as seen")
 	}
 }

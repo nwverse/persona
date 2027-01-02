@@ -733,7 +733,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 		p = p.Localized(l)
 		p.CategoryID = cmp.Or(p.Parent, p.ID)
 		if p.LaunchForm() == "headless" {
-			p.MachineID = c.host.Settings(ctx).machineID
+			p.MachineID = cmp.Or(targetMachineFrom(ctx), c.host.Settings(ctx).machineID)
 		}
 		if p.ID == "inbox.agent" {
 			h := c.host.Hello(ctx)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -72,7 +73,7 @@ func (s *Service) skipSupervisedCloseoutStart(ctx context.Context, machine, sid 
 	if !ok {
 		return s.stages().HasSlimCloseoutSkip(canon, sid)
 	}
-	if t.Supervision == nil || t.Supervision.Supervisor == "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+	if t.Supervision == nil || t.Supervision.Supervisor == "" || slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 		return s.canonical(a.MachineID) == canon && a.SessionID == sid && a.Active() && a.Source == sourceLeader
 	}) {
 		return false
@@ -90,7 +91,7 @@ func (s *Service) reviewWorktree(machine, cwd string) bool {
 	if cwd == "" {
 		return false
 	}
-	if s.todos.reviewsIn(machine, cwd) {
+	if s.book().ReviewsIn(machine, cwd) {
 		return true
 	}
 	for _, e := range mustSessionReviews(s) {

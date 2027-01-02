@@ -133,10 +133,30 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectGraphLayout', 'persona_core_project_graph_layout',
                                'Java_persona_core_rustcore_NativeBridge_projectMinutesWait', 'persona_core_project_minutes_wait',
                                'Java_persona_core_rustcore_NativeBridge_projectPromptCache', 'persona_core_project_prompt_cache',
+                               'Java_persona_core_rustcore_NativeBridge_projectSessionInfo', 'persona_core_project_session_info',
+                               'Java_persona_core_rustcore_NativeBridge_projectProviderImportLink', 'persona_core_project_provider_import_link',
+                               'Java_persona_core_rustcore_NativeBridge_projectInboxSources', 'persona_core_project_inbox_sources',
+                               'Java_persona_core_rustcore_NativeBridge_projectBotSessions', 'persona_core_project_bot_sessions',
+                               'Java_persona_core_rustcore_NativeBridge_projectPassedUpCards', 'persona_core_project_passed_up_cards',
+                               'Java_persona_core_rustcore_NativeBridge_projectChatExport', 'persona_core_project_chat_export',
+                               'Java_persona_core_rustcore_NativeBridge_projectDueGroups', 'persona_core_project_due_groups',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttentionDecay', 'persona_core_project_attention_decay',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenInput', 'persona_core_project_screen_input',
+                               'Java_persona_core_rustcore_NativeBridge_projectApprovalPolicy', 'persona_core_project_approval_policy',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenLink', 'persona_core_project_screen_link',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenVideo', 'persona_core_project_screen_video',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierLadder', 'persona_core_project_screen_tier_ladder',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierSignals', 'persona_core_project_screen_tier_signals',
+                               'Java_persona_core_rustcore_NativeBridge_projectScreenTierPolicy', 'persona_core_project_screen_tier_policy',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoWrites', 'persona_core_project_todo_writes',
+                               'Java_persona_core_rustcore_NativeBridge_projectComments', 'persona_core_project_comments',
+                               'Java_persona_core_rustcore_NativeBridge_projectMapTiles', 'persona_core_project_map_tiles',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
-                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types'):
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertEqual(result.returncode, 1, (lib.parent.name, symbol, result.stderr))

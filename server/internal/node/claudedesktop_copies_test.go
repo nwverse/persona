@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,8 +52,8 @@ func rowAliases(s proto.Session) []string { return s.Aliases() }
 // listedRows is the node's list now, by id, its offline scan read again.
 func listedRows(t *testing.T, n *Node) map[string]proto.Session {
 	t.Helper()
-	forgetOfflineScan()
-	return byID(n.sessionList(context.Background(), false))
+	sessionlist.ForgetOfflineScan()
+	return byID(n.listing().List(context.Background(), false))
 }
 
 // The app keeps copies of a session's entry under its other account and organization folders, each with the
@@ -102,7 +103,7 @@ func TestADesktopSessionWithStaleCopiesIsListedOnce(t *testing.T) {
 
 	// The earlier transcript written after the current one: the scan's newest-first rule misses it, the list does not.
 	touchTranscript(t, dir, last, 0)
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	scanned := map[string]bool{}
 	for _, s := range n.scanOffline() {
 		scanned[s.SessionID] = true

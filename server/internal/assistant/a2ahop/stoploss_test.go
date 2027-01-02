@@ -8,17 +8,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 type stopLossA2AStore struct {
 	rapidMemStore
-	created []db.A2ARow
+	created []assistantwire.A2ARow
 }
 
-func (s *stopLossA2AStore) A2ACreate(_ context.Context, row db.A2ARow) (*db.A2ARow, error) {
+func (s *stopLossA2AStore) A2ACreate(_ context.Context, row assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	s.created = append(s.created, row)
 	cp := row
 	return &cp, nil

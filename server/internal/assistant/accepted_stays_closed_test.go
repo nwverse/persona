@@ -93,7 +93,7 @@ func receiptCount(t *testing.T, s *Service) int {
 // reviewAndWait runs task_review on id from its supervisor conv1, and waits until the supervision messages it leaves
 // due (what the review itself tells, and a digest still armed for the signals it answered) have gone out, so that a
 // snapshot taken next counts them.
-func reviewAndWait(t *testing.T, s *Service, id, verdict string) Todo {
+func reviewAndWait(t *testing.T, s *Service, id, verdict string) todobook.Todo {
 	t.Helper()
 	args := map[string]any{"todo_id": id, "verdict": verdict, "note": "Checked the PR and the screenshots"}
 	if verdict == todobook.ReviewAccepted { // an acceptance proves every current criterion (#7830)
@@ -112,7 +112,7 @@ func reviewAndWait(t *testing.T, s *Service, id, verdict string) Todo {
 }
 
 // closedUnchanged fails when closed task was's state, stage, PR or verdict moved, or it was opened again.
-func closedUnchanged(t *testing.T, s *Service, was Todo) {
+func closedUnchanged(t *testing.T, s *Service, was todobook.Todo) {
 	t.Helper()
 	got := todoNow(s, was.ID)
 	if got.DoneAt == nil || !got.DoneAt.Equal(*was.DoneAt) || got.DoneBy != was.DoneBy || got.DoneReason != was.DoneReason ||
@@ -123,9 +123,9 @@ func closedUnchanged(t *testing.T, s *Service, was Todo) {
 }
 
 // doneAndReviewed is a plan-started supervised task whose agent finished, told as waiting for review.
-func doneAndReviewed(t *testing.T) (*Service, *fakeHub, Todo) { return judgedAndTold(t, "") }
+func doneAndReviewed(t *testing.T) (*Service, *fakeHub, todobook.Todo) { return judgedAndTold(t, "") }
 
-func judgedAndTold(t *testing.T, judge string) (*Service, *fakeHub, Todo) {
+func judgedAndTold(t *testing.T, judge string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
 	if judge != "" {
@@ -183,7 +183,7 @@ func TestAcceptedTaskStaysClosedWhenARunningTurnEndsAfterIt(t *testing.T) {
 func TestAcceptedWhileItsTurnEndIsRead(t *testing.T) {
 	s, f, todo := judgedAndTold(t, `{"verdict":"not_done","reason":"notes still to tidy"}`)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	var accepted Todo
+	var accepted todobook.Todo
 	var before supervisionSeen
 	var judged, receipted int
 	f.hookReads(receiptHooks{before: func(read int) {
@@ -216,9 +216,9 @@ func TestLateJudgmentOfAnAcceptedTaskIsDropped(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	judgedCopy := todoNow(s, todo.ID) // the task as the judge was handed it
 	waitFor(t, "the clock to pass the work's start", func() bool { return time.Now().After(work) })
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { // task_review, before it closes the to-do
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { // task_review, before it closes the to-do
 		v.State = todobook.ReviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -268,9 +268,9 @@ func TestLateJudgmentLeavesAnAcceptedTaskAsItWas(t *testing.T) {
 			s.tasks.mu.Unlock()
 			judgedCopy := todoNow(s, todo.ID)
 			waitFor(t, "the clock to pass the work's start", func() bool { return time.Now().After(work) })
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { // task_review, before it closes the to-do
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { // task_review, before it closes the to-do
 				v.State = todobook.ReviewAccepted
-				v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted})
+				v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted})
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -319,12 +319,11 @@ func TestAcceptedPlanTaskReopensWhenItsConversationSendsMore(t *testing.T) {
 				}
 			}
 			done := time.Now()
-			putTodo(s, Todo{ID: "todo_a", Title: "Write the plan", Origin: "conv1", PlanID: "plan_1", CreatedAt: done.Add(-time.Hour),
-				DoneAt: &done, DoneBy: db.DoneByReview, Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted},
-				Agents: []TodoAgent{{MachineID: "box", SessionID: sid}}})
-			s.todos.mu.Lock()
-			delete(s.todos.activeBySession, [2]string{"box", sid}) // closed: as setTodoRow does
-			s.todos.mu.Unlock()
+			putTodo(s, todobook.Todo{ID: "todo_a", Title: "Write the plan", Origin: "conv1", PlanID: "plan_1", CreatedAt: done.Add(-time.Hour),
+				DoneAt: &done, DoneBy: db.DoneByReview, Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted},
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: sid}}})
+			// The closed row is seeded through putTodo; the row operation leaves no active session index for a
+			// done task, matching what setTodoRow clears.
 			turn(proto.StateIdle)
 			waitFor(t, "the clock to pass the acceptance", func() bool { return time.Now().After(done) })
 			open := func() bool { return todoNow(s, "todo_a").DoneAt == nil }
@@ -426,7 +425,7 @@ func TestAcceptedWhileACutOffTurnEndIsRead(t *testing.T) {
 	s, f, todo := judgedAndTold(t, `{"verdict":"not_done","reason":"notes still to tidy"}`)
 	tapReports(t, s, testReportDelay, testReportDelay, true)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	var accepted Todo
+	var accepted todobook.Todo
 	var before supervisionSeen
 	var receipted int
 	f.hookReads(receiptHooks{before: func(read int) {

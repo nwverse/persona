@@ -58,14 +58,18 @@ func benchTodosManager(b testing.TB, n int, o Options, listed bool) *Service {
 	s := manyTodosOn(n, o)
 	chats := []proto.Session{{SessionID: "conv1", Title: "Persona", Assistant: true, Status: proto.StatusIdle}}
 	var noted []db.ConversationSpace
-	s.todos.mu.Lock()
-	for _, t := range s.todos.todos {
+	for _, t := range s.book().TreeRows() {
 		chat := "chat_" + strings.TrimPrefix(t.ID, "todo_")
-		t.Origin, t.Supervision.Supervisor = chat, chat
+		bookEditFull(s, t.ID, func(row *todobook.Todo) {
+			row.Origin = chat
+			if row.Supervision == nil {
+				row.Supervision = &todobook.Supervision{}
+			}
+			row.Supervision.Supervisor = chat
+		})
 		chats = append(chats, proto.Session{SessionID: chat, Title: "A chat", Assistant: true, Status: proto.StatusIdle})
 		noted = append(noted, db.ConversationSpace{MachineID: "server", SessionID: chat})
 	}
-	s.todos.mu.Unlock()
 	if listed {
 		f.setSessions("server", chats...)
 		s.conversationSpacesListed("server", chats)
@@ -126,9 +130,7 @@ func BenchmarkTodosList(b *testing.B) {
 			for i := range 1000 {
 				from := fmt.Sprintf("todo_bench%06d", i)
 				id := todoCopyForBench(s, from) // the feed is never pruned: each run writes and reads its own
-				s.todos.mu.Lock()
-				delete(s.todos.todos, from)
-				s.todos.mu.Unlock()
+				bookDeleteRow(s, from)
 				todoFeedForBench(b, s, id, 4, false)
 			}
 			b.ReportAllocs()
@@ -177,29 +179,24 @@ func BenchmarkTodoChangedFlush(b *testing.B) {
 				for i := range 1000 {
 					from := fmt.Sprintf("todo_bench%06d", i)
 					id := todoCopyForBench(s, from)
-					s.todos.mu.Lock()
-					delete(s.todos.todos, from)
-					s.todos.mu.Unlock()
+					bookDeleteRow(s, from)
 					todoFeedForBench(b, s, id, 4, false)
 				}
 			}
-			s.todos.mu.Lock()
-			ids := make([]string, 0, len(s.todos.todos))
-			for id := range s.todos.todos {
-				ids = append(ids, id)
+			rows := s.book().TreeRows()
+			ids := make([]string, 0, len(rows))
+			for i := range rows {
+				ids = append(ids, rows[i].ID)
 			}
 			slices.Sort(ids)
-			s.todoMarksBaseline(s.todos.todos)
-			s.todos.mu.Unlock()
+			s.todoMarksBaseline(s.book().TodoMarks())
 			round := 0
 			b.ReportAllocs()
 			for b.Loop() {
 				round++
-				s.todos.mu.Lock()
 				for _, id := range ids[:c.changed] {
-					s.todos.todos[id].Title = fmt.Sprintf("fix the login crash, round %d", round)
+					bookEditRow(s, id, func(t *todobook.Todo) { t.Title = fmt.Sprintf("fix the login crash, round %d", round) })
 				}
-				s.todos.mu.Unlock()
 				s.todoChangedFlush()
 			}
 		})
@@ -269,15 +266,13 @@ func holdCardsForBench(s *Service, n int) {
 // its computer.
 func reopenForBench(s *Service) []proto.Session {
 	var sessions []proto.Session
-	s.todos.mu.Lock()
-	for _, t := range s.todos.todos {
-		t.DoneAt, t.DoneBy, t.DoneReason = nil, "", ""
+	for _, t := range s.book().TreeRows() {
+		bookEditRow(s, t.ID, func(row *todobook.Todo) { row.DoneAt, row.DoneBy, row.DoneReason = nil, "", "" })
 		for _, a := range t.Agents {
 			sessions = append(sessions, proto.Session{MachineID: a.MachineID, SessionID: a.SessionID, Title: a.Title,
 				Status: proto.StatusIdle, State: proto.StateIdle, StateSince: t.UpdatedAt, UpdatedAt: t.UpdatedAt})
 		}
 	}
-	s.todos.mu.Unlock()
 	return sessions
 }
 
@@ -363,11 +358,9 @@ func todoFeedForBench(tb testing.TB, s *Service, id string, n int, old bool) {
 // rows a run writes (the feed is never pruned), so each run reads only its own.
 func todoCopyForBench(s *Service, from string) string {
 	id := "todo_" + randomHex(8)
-	s.todos.mu.Lock()
-	t := *s.todos.todos[from]
+	t, _ := s.book().Resident(from)
 	t.ID = id
-	s.todos.todos[id] = &t
-	s.todos.mu.Unlock()
+	putTodo(s, t)
 	l := s.tbriefs.MembersOfTodo(from)[from]
 	if err := s.tbriefs.Link(context.Background(), s, l.Brief, id, l.Continues, l.Reason); err != nil {
 		panic(err)
@@ -422,7 +415,7 @@ func BenchmarkTodoItem(b *testing.B) {
 func TestTodosListLineageAsEachHasIt(t *testing.T) {
 	s := manyTodos(40)
 	var list struct {
-		Todos []Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}
 	if err := json.Unmarshal(todosListBody(t, s), &list); err != nil || len(list.Todos) != 40 {
 		t.Fatalf("list: %d to-dos, %v", len(list.Todos), err)
@@ -433,17 +426,17 @@ func TestTodosListLineageAsEachHasIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var one Todo
+		var one todobook.Todo
 		if err := json.Unmarshal(raw, &one); err != nil {
 			t.Fatal(err)
 		}
 		a, _ := json.Marshal(struct {
 			B *briefs.TaskBrief
-			L []LineageStep
+			L []todobook.LineageStep
 		}{got.Brief, got.Lineage})
 		w, _ := json.Marshal(struct {
 			B *briefs.TaskBrief
-			L []LineageStep
+			L []todobook.LineageStep
 		}{one.Brief, one.Lineage})
 		if string(a) != string(w) {
 			t.Fatalf("%s in the list:\n%s\non its own:\n%s", got.ID, a, w)
@@ -512,7 +505,7 @@ func taskStepEvents(tb testing.TB, f *fakeHub) (s *Service, steps []string, even
 	})
 	step("its turn ends: judged, waits for review")
 	if out, bad := tool(tb, s, "task_review", map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "merge it",
-		"checks": []ReviewCheck{{Criterion: "PR merged to main", Met: false, Evidence: "open"}}}); bad {
+		"checks": []todobook.ReviewCheck{{Criterion: "PR merged to main", Met: false, Evidence: "open"}}}); bad {
 		tb.Fatalf("rework: %s", out)
 	}
 	step("task_review rework")
@@ -525,7 +518,7 @@ func taskStepEvents(tb testing.TB, f *fakeHub) (s *Service, steps []string, even
 	waitFor(tb, "pending review again", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	step("its turn ends: judged, waits for review")
 	if out, bad := tool(tb, s, "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "merged",
-		"checks": []ReviewCheck{{Criterion: "PR merged to main", Met: true, Evidence: "https://github.com/o/r/pull/901 merged"},
+		"checks": []todobook.ReviewCheck{{Criterion: "PR merged to main", Met: true, Evidence: "https://github.com/o/r/pull/901 merged"},
 			{Criterion: "a test covers landscape", Met: true, Evidence: "the PR's landscape UI test"}}}); bad {
 		tb.Fatalf("accepted: %s", out)
 	}

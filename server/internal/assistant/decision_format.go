@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // The decision text helpers live in decisionformat (#25309); the root keeps its names for them.
@@ -61,7 +62,7 @@ func hasOptionLeadsOverflow(a *acceptance.Ask) bool {
 	return a != nil && decisionformat.HasOptionLeadsOverflow(a.OptionLeadsFull)
 }
 
-func fullDecisionOptions(a *acceptance.Ask) []DecisionOption {
+func fullDecisionOptions(a *acceptance.Ask) []todobook.DecisionOption {
 	if a == nil {
 		return nil
 	}

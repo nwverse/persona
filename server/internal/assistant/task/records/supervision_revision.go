@@ -6,13 +6,13 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-type supervisionTodos interface {
+type SupervisionTodos interface {
 	ListTodos(context.Context) ([]db.TodoRow, error)
 }
 
 // SupervisionRevision reads after the ledger transaction and before the book lock.
 // Zero keeps the current revision if the committed row cannot be read.
-func SupervisionRevision(ctx context.Context, store supervisionTodos, id string) *int64 {
+func SupervisionRevision(ctx context.Context, store SupervisionTodos, id string) *int64 {
 	var revision int64
 	if reader, ok := store.(TodoStateReader); ok {
 		if states, err := reader.ListTodoStates(ctx, []string{id}); err == nil {

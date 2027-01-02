@@ -61,14 +61,14 @@ func (c *Component) DeliverWatches(
 			failures = append(failures, err)
 			continue
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		c.AcknowledgeWatchMatch(ctx, claimedWatch, work, now)
 		if deliverErr := deliver(ctx, claimedWatch, work, now); deliverErr != nil {
 			failures = append(failures, deliverErr)
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			releaseErr := store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, work.Key, now)
 			if releaseErr == nil {
-				c.host.WatchesChanged(releaseCtx)
+				c.watchesChanged(releaseCtx)
 			}
 			cancel()
 			if releaseErr != nil {
@@ -151,7 +151,7 @@ func (c *Component) DeliverWatchBatch(
 	if err != nil || !claimed {
 		return err
 	}
-	c.host.WatchesChanged(ctx)
+	c.watchesChanged(ctx)
 
 	ackItems := unclaimed
 	if hasBatchStore && len(claimedKeys) < len(keys) {
@@ -190,7 +190,7 @@ func (c *Component) DeliverWatchBatch(
 			releaseErr = store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, coalesced.Key, now)
 		}
 		if releaseErr == nil {
-			c.host.WatchesChanged(releaseCtx)
+			c.watchesChanged(releaseCtx)
 		}
 		cancel()
 		return errors.Join(deliverErr, releaseErr)

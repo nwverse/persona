@@ -60,16 +60,16 @@ func (n *Node) TrackRevertedRollout(id, newPath string) {
 }
 
 func (n *Node) RefreshRevertedThread(id string) string {
-	if n.codexAppHistoryDir() != "" {
+	if n.CodexAppHistoryDir() != "" {
 		if source, ok := n.codexPool.Source(id); ok {
 			invalidateCodexPaginated(source.Home())
-			_ = n.refreshCodexAppHistory(id)
+			_ = n.RefreshCodexAppHistory(id)
 		}
 	}
 
 	history := ""
-	if f, ferr := n.file(id); ferr == nil {
-		_ = n.refresh(id, f)
+	if f, ferr := n.files().Open(id); ferr == nil {
+		_ = n.output().Refresh(id, f)
 		history = f.End().History
 	}
 	n.emitDelta(id, "")

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -355,7 +359,7 @@ const sdkSession = "dddddddd-0000-4000-8000-000000000001"
 // size under which a transcript is not listed offline. Returns its path.
 func sdkTranscript(t *testing.T, n *Node, id, answer string) string {
 	t.Helper()
-	t.Cleanup(freshOffline) // the scan is the package's: the next test must not list this test's transcript
+	t.Cleanup(sessionlist.ClearOfflineRows) // the scan is the package's: the next test must not list this test's transcript
 	return writeTranscript(t, n.home, "/w/app", id, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"fix the build"}}`,
 		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"`+answer+`"}]}}`,
@@ -433,11 +437,8 @@ func (f *fakeRuntime) drivenSessions() []string {
 }
 
 func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
-	rh := NewRuntimeHost(n.Version, n.dir, path)
-	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
-	if n.runtimes != nil {
-		rh.reg = n.runtimes
-	}
+	rh := &RuntimeHost{version: n.Version, dataDir: n.dir, path: path, logger: n.logger, reg: n.runtimes, autoCompanions: n.autoCompanions}
+	rh.initBridges(companionEnv{}, companions.AgySettings{})
 	return rh
 }
 
@@ -648,3 +649,129 @@ func listNode(tb testing.TB) (*Node, *runtimeowner.Conn) {
 
 // listID is the fixtures' session id number i.
 func listID(i int) string { return fmt.Sprintf("0e000000-0000-4000-8000-%012d", i) }
+
+// assistantRuntimeHello is a runtime whose launcher can run the assistant (caps.assistant).
+func assistantRuntimeHello() map[string]any {
+	return map[string]any{"runtime": "dsh", "name": "DSH", "launcher": "dsh",
+		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true}}
+}
+
+type hubCalls struct {
+	mu    sync.Mutex
+	tools []json.RawMessage
+	calls []json.RawMessage
+}
+
+// assistantHub answers what the hub answers an assistant on a runtime: the snapshot, its tools, their calls.
+func assistantHub(hub *runtimeHub) *hubCalls {
+	c := &hubCalls{}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch method {
+		case "assistant.context":
+			return map[string]any{"text": "- 现在：测试时间\n- 在线电脑：测试机"}, nil, true
+		case "assistant.lark":
+			return map[string]any{}, nil, true
+		case "mcp.tools":
+			c.tools = append(c.tools, params)
+			var p struct {
+				Assistant bool `json:"assistant"`
+			}
+			_ = json.Unmarshal(params, &p)
+			tools := []proto.Tool{{Name: "phone_contacts", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+			if p.Assistant {
+				tools = append(tools, proto.Tool{Name: "ask_user", InputSchema: json.RawMessage(`{"type":"object"}`)})
+			}
+			return map[string]any{"tools": tools}, nil, true
+		case "mcp.call":
+			c.calls = append(c.calls, params)
+			return proto.TextResult("ok", false), nil, true
+		}
+		return nil, nil, false
+	}
+	return c
+}
+
+func startedAssistant(t *testing.T, n *Node, host *fakeRuntime) string {
+	t.Helper()
+	host.answer = func(method string, params json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": map[string]any{"session_id": "session-a1", "cwd": filepath.Join(n.home, ".persona", "assistant"), "status": "idle"}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	raw, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "dsh", "cwd": filepath.Join(n.home, ".persona", "assistant"), "text": "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	if res.SessionID != "session-a1" {
+		t.Fatalf("assistant.send %s", raw)
+	}
+	return res.SessionID
+}
+
+func toolList(ts []proto.Tool) string {
+	var out []string
+	for _, x := range ts {
+		out = append(out, x.Name)
+	}
+	return strings.Join(out, ",")
+}
+
+// testToneCard stands for the manager's rendered tone card block (style_instructions); the node treats it as opaque.
+const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings.\n</tone-card>"
+
+func assistantNode(t *testing.T) *Node {
+	t.Helper()
+	return &Node{home: t.TempDir(), panes: boundPanes(nil), state: newRecords(), logger: log.New(io.Discard, "", 0)} // a model recovery reads the transcript's meta (#10277)
+}
+
+// tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
+// connection's node loads (state.load).
+func tasksHub(t *testing.T, n *Node, hub map[string]recordtest.Row) {
+	t.Helper()
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { hub[id] = v })
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// ownAssistantDir makes and returns n's own assistant directory, in its state directory (PERSONA_HOME for the test),
+// with links resolved so the fake CLI's $PWD matches it. Since #22244 a cold send or recovery resumes a Claude
+// conversation only from a directory the node owns (ownedCodexAssistantDir): a ".persona/assistant" anywhere else is no
+// longer this node's assistant, and session.send refuses it as a stopped Agent.
+func ownAssistantDir(t *testing.T, n *Node) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.dir = dir
+	t.Setenv("PERSONA_HOME", dir)
+	cwd := filepath.Join(dir, "assistant")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return cwd
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

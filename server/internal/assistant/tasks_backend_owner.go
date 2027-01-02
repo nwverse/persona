@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,7 +51,7 @@ func (s *Service) ownerBackendPlan(ctx context.Context, id string, in backendSta
 		if err != nil {
 			return nil, err
 		}
-		conversation := firstNonEmpty(supervisorOf(todo), todo.Origin, s.settings(ctx).Main)
+		conversation := firstNonEmpty(todobook.SupervisorOf(todo), todo.Origin, s.settings(ctx).Main)
 		if _, err = s.reusableTodo(ctx, conversation, id, false); err != nil {
 			return nil, err
 		}
@@ -140,7 +141,7 @@ func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPla
 	if !ok {
 		return assistantwire.TaskPlanProposalResult{}, planproposal.NewFailure(http.StatusNotFound, "todo_not_found", "todo not found")
 	}
-	conv := supervisorOf(todo)
+	conv := todobook.SupervisorOf(todo)
 	if conv == "" && todo.DirectionID != "" && s.supervisionRoleOf(ctx, todo.DirectionID).IsLeader() {
 		conv = todo.DirectionID
 	}
@@ -155,7 +156,7 @@ func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPla
 		return assistantwire.TaskPlanProposalResult{}, planproposal.NewFailure(http.StatusForbidden, "dispatch_refused", err.Error())
 	}
 	checkCtx := ctx
-	if todo.Origin == "" && supervisorOf(todo) == "" {
+	if todo.Origin == "" && todobook.SupervisorOf(todo) == "" {
 		checkCtx = context.WithValue(ownerStart(ctx), ownerBackendTodoKey{}, todoID)
 	}
 	if _, err := s.reusableTodo(checkCtx, conv, todoID, false); err != nil {
@@ -189,7 +190,7 @@ func (s *Service) proposeTodoPlan(ctx context.Context, req assistantwire.TaskPla
 	return assistantwire.TaskPlanProposalResult{Plan: assistantwire.SerializedTaskPlan(raw)}, err
 }
 
-func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachine, conv string, todo Todo, req assistantwire.TaskPlanProposalExec) (PlanTask, error) {
+func (s *Service) buildProposedPlanTask(ctx, checkCtx context.Context, convMachine, conv string, todo todobook.Todo, req assistantwire.TaskPlanProposalExec) (PlanTask, error) {
 	emptyPerm := ""
 	task := PlanTask{
 		Title: firstNonEmpty(req.Title, todo.Title), Prompt: firstNonEmpty(req.Prompt, todo.Notes, todo.Title), Context: req.Context, Goal: clip(oneLine(req.Goal), 300),

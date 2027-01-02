@@ -827,6 +827,8 @@ func (e *Engine) DedupeLarkSyncChats() int {
 		return 0
 	}
 
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.ingestMu.Lock()
 	defer e.Store.ingestMu.Unlock()
 
@@ -1015,6 +1017,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 		// Phase 2: re-read fresh day files, receipts, and ledger under chatMu + lockArchive
 		// and apply only the drops that still match.
 		var finalChat Chat
+		var committedMeta []byte
 		droppedTotal := 0
 		refsRemoved := false
 		zoneMoved := false
@@ -1032,7 +1035,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 				return nil
 			}
 			var fresh Chat
-			exists, err := readJSON(s.entityPath(KindChat, id), &fresh)
+			exists, err := s.readCodecJSON(s.entityPath(KindChat, id), &fresh)
 			if err != nil || !exists {
 				return err
 			}
@@ -1124,7 +1127,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 				}
 			}
 			current := map[string]json.RawMessage{}
-			if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+			if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 				return err
 			}
 			incoming := protectedEntity(&fresh, &fresh.Tagging, current, false)
@@ -1144,6 +1147,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 			if err := s.installIngestLocked(&in, &fresh); err != nil {
 				return err
 			}
+			committedMeta = in.Meta
 			for _, d := range emptyDays {
 				_ = os.Remove(s.path(KindChat, id, "messages", d+".md"))
 			}
@@ -1163,6 +1167,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 		}
 		s.notify(KindChat, id, "messages")
 		s.notify(KindChat, id, "metadata")
+		s.notifyContextPut(KindChat, id, committedMeta, "", false)
 		if finalChat.ID != "" {
 			e.index(KindChat, finalChat.ID, finalChat.Name, finalChat.Tagging, finalChat.OneLine, finalChat.LastAt)
 		}
@@ -1420,6 +1425,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 	}
 
 	var finalChat Chat
+	var committedMeta []byte
 	commitErr := func() error {
 		defer s.chatMu.Unlock()
 		s.lockArchive()
@@ -1430,7 +1436,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 		c.Messages = max(0, c.Messages-droppedCount)
 		c.dropPending(droppedCount)
 		current := map[string]json.RawMessage{}
-		if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+		if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 			return err
 		}
 		incoming := protectedEntity(c, &c.Tagging, current, false)
@@ -1450,6 +1456,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 		if err := s.installIngestLocked(&in, c); err != nil {
 			return err
 		}
+		committedMeta = in.Meta
 		for _, d := range emptyDays {
 			_ = os.Remove(s.path(KindChat, id, "messages", d+".md"))
 		}
@@ -1463,6 +1470,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 	}
 	s.notify(KindChat, id, "messages")
 	s.notify(KindChat, id, "metadata")
+	s.notifyContextPut(KindChat, id, committedMeta, "", false)
 	if droppedCount > 0 {
 		s.SearchIndexPurge()
 	}

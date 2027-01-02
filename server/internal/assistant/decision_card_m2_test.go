@@ -125,9 +125,7 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			f.hello.Locale = string(tc.lang)
 			f.mu.Unlock()
 			ctx := context.Background()
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Title = tc.taskTitle
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Title = tc.taskTitle })
 
 			// Inject historical and active context; neither may dump inline onto the first screen.
 			askedAt := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
@@ -391,7 +389,7 @@ func TestDecisionSchemaHeadlineAndEvidenceDetailSplit(t *testing.T) {
 			Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Reason:    "Release pipeline finished verification on cluster-b build 1.0.0.29 with 1,516 rows confirmed. Approve promoting service-alpha-controller to scheduled daily execution and submitting read-only access?",
 			Recommend: "Approve", WhyOwner: whyVisible,
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Approve", LeadsTo: "Enables daily schedule."},
 				{Label: "Hold", LeadsTo: "Keeps schedule paused."},
 			},
@@ -470,7 +468,7 @@ func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 	ask := acceptance.Ask{
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Enable Region-B daily schedule?", Reason: "Enable Region-B daily schedule?",
 		EvidenceDetail: "Stage-1 backfill passed: 1,516 rows verified.", Recommend: "Enable", WhyOwner: whyPriority,
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Enable", LeadsTo: "Starts daily run."},
 			{Label: "Hold", LeadsTo: "Keeps paused."},
 		},
@@ -516,10 +514,8 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	f.hello.Locale = string(i18n.En)
 	f.mu.Unlock()
 	waitsForReview(t, s, f, todo.ID, "The owner needs to choose.")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].StateRevision = 41
-	s.todos.todos[todo.ID].UpdatedAt = time.Unix(1_700_000_100, 0).UTC()
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.StateRevision = 41 })
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.UpdatedAt = time.Unix(1_700_000_100, 0).UTC() })
 
 	type attempt struct{ card, uuid string }
 	var attempts []attempt
@@ -612,9 +608,7 @@ func TestDecisionStoryFirstPostSaveFailureRetriesWithoutRestart(t *testing.T) {
 		return map[string]any{"image_key": "img_v3_first_retry"}, nil
 	})
 	relinkStoryBrief(t, s, todo.ID, "Retry after story write failure", "Transient storage")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.State = todobook.ReviewNeedsUser
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewNeedsUser })
 	cur := todoNow(s, todo.ID)
 	ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve", CostOfWaiting: "One window",
 		VisualEvidence: &acceptance.VisualEvidence{Screenshots: []acceptance.VisualScreenshot{{Path: "private.png"}, {Path: "/code/app/private.png", MachineID: "box"}}}}
@@ -649,12 +643,10 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, _, _ := conclusionServiceOn(t, st, true)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Supervision.State = todobook.ReviewNeedsUser
-			s.todos.mu.Unlock()
+			bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewNeedsUser })
 			cur := todoNow(s, todo.ID)
 			if strings.HasSuffix(kind, "old park") {
-				cur.Supervision = &Supervision{State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}}
+				cur.Supervision = &todobook.Supervision{State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}}
 			}
 			ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
 			acceptancetest.Claim(s.accept, todo.ID)
@@ -690,25 +682,26 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 	waitsForReview(t, s, f, todo.ID, "The owner needs to choose.")
 	ctx := context.Background()
 	at := time.Now().UTC()
-	s.todos.mu.Lock()
-	cur := s.todos.todos[todo.ID]
-	cur.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "Keep the rollout safe", Reason: "The release window is open"}}
-	cur.StateRevision = 42
-	cur.Supervision.State = todobook.ReviewNeedsUser
-	s.todos.todos[todo.ID] = cur
-	s.todos.mu.Unlock()
+	relinkStoryBrief(t, s, todo.ID, "Keep the rollout safe", "The release window is open")
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.StateRevision = 42 })
+	ledger := seedSupervisionCopy(t, s, todo.ID)
+	ledger.State = todobook.ReviewNeedsUser
+	if _, _, err := seedSupervisionValue(t.Context(), s, todo.ID, ledger); err != nil {
+		t.Fatal(err)
+	}
+	cur := todoNow(s, todo.ID)
 	ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: at, Headline: "Hold the release?",
 		EvidenceDetail: "Full evidence detail", Recommend: "Hold", CostOfWaiting: "One window",
 		CostOfWaitingFull: "One full release window", Deadline: at.Add(time.Hour), Reversible: true,
-		Options: []DecisionOption{{Label: "Hold", LeadsTo: "Wait"}, {Label: "Ship", LeadsTo: "Release"}}}
-	prepared := s.decisionStoryNoticeFor(ctx, *cur, &ask)
+		Options: []todobook.DecisionOption{{Label: "Hold", LeadsTo: "Wait"}, {Label: "Ship", LeadsTo: "Release"}}}
+	prepared := s.decisionStoryNoticeFor(ctx, cur, &ask)
 	if prepared == nil || storyFieldsOf(t, prepared).SourceRevision == "" {
 		t.Fatalf("prepared story = %+v", prepared)
 	}
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{todo.ID: &ask})
 	projected, ok := s.todoAsksInZone(ctx, s.location(ctx), map[string]bool{todo.ID: true})[todo.ID]
 	if !ok {
-		current, _ := s.todoNow(todo.ID)
+		current, _ := s.book().Now(todo.ID)
 		t.Fatalf("persisted decision missing from owner projection: decide=%t open=%t stale=%t waits=%t state=%+v ask=%+v",
 			ask.IsDecision(), ask.Open(taskFacts(current)), ask.Stale(taskFacts(current)),
 			ask.Waits(taskFacts(current), s.settings(ctx).Permissions.SavedPolicy(), false), current.Supervision, ask)
@@ -958,7 +951,7 @@ func TestDecisionStoryRedrawRechecksStructuralPrivacy(t *testing.T) {
 		Story:          storyNotice(t, storyFields{Goal: "Sensitive story goal", WhyNow: "Sensitive story why", Impact: "Sensitive story impact"}),
 		VisualEvidence: &acceptance.VisualEvidence{Metrics: []acceptance.VisualMetricRow{{Metric: "Visible metric", Before: "1", After: "2"}}}}
 	clean := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
-	todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
+	todo.Spaces = append(todo.Spaces, todobook.TodoSpace{MachineID: "box", Space: SpaceHealth})
 	private := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
 	for _, text := range []string{"Sensitive story goal", "Sensitive story why", "Sensitive story impact", "Visible metric"} {
 		if !strings.Contains(clean, text) || strings.Contains(private, text) {
@@ -978,7 +971,7 @@ func TestDecisionStoryPostRefreshesAfterAttachingImageLabels(t *testing.T) {
 	f.infoTag = `{"categories":["finance"]}`
 	f.mu.Unlock()
 	cur := todoNow(s, todo.ID)
-	cur.Images = []TodoImage{{ID: "private-image", Name: "Private health label.png"}}
+	cur.Images = []todobook.TodoImage{{ID: "private-image", Name: "Private health label.png"}}
 	ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Approve update?",
 		Story: storyNotice(t, storyFields{Goal: "Safe goal"})}
 	_ = s.postAsk(context.Background(), cur, ask)
@@ -1071,15 +1064,15 @@ func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 	for _, mode := range []string{"legacy_reason", "new_headline"} {
 		t.Run(mode, func(t *testing.T) {
 			s, todo := findingTask(t, nil)
-			finding := investigationFinding{
+			finding := todobook.InvestigationFinding{
 				ID: "region-b-schedule", Summary: "Stage-1 backfill passed; nightly schedule and audit permissions await owner sign-off.",
 				Next: longNext, Source: "service-alpha/rollout.md:42",
 			}
-			r := reportFindings(t, s, todo, []investigationFinding{finding})
+			r := reportFindings(t, s, todo, []todobook.InvestigationFinding{finding})
 			child := createRequestAndPiece(t, s, "conv1", "Decide Region-B schedule", "", todo.ID, nil)
 			reviewArgs := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict": "needs_user", "why_owner": "irreversible", "recommend": "Enable nightly",
-				"options":         []DecisionOption{{Label: "Enable nightly", LeadsTo: "Activates daily run"}, {Label: "Keep paused", LeadsTo: "Holds rollout"}},
+				"options":         []todobook.DecisionOption{{Label: "Enable nightly", LeadsTo: "Activates daily run"}, {Label: "Keep paused", LeadsTo: "Holds rollout"}},
 				"cost_of_waiting": "Delays next cycle",
 			}
 			if mode == "legacy_reason" {
@@ -1101,7 +1094,7 @@ func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 			if n := utf8.RuneCountInString(ask.Headline); n == 0 || n > decisionHeadlineMaxRunes {
 				t.Errorf("ask.Headline len = %d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, ask.Headline)
 			}
-			disposition := findingDisposition{ID: finding.ID, NeedsUser: child.ID}
+			disposition := todobook.FindingDisposition{ID: finding.ID, NeedsUser: child.ID}
 			if _, err := confirmTestFindings(s, todo.ID, r.Version, disposition); err != nil {
 				t.Fatalf("confirmTestFindings failed while decision open: %v", err)
 			}
@@ -1268,7 +1261,7 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 		ask := acceptance.Ask{
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Enable Region-B nightly pipeline?",
 			Reason: "Enable Region-B nightly pipeline?", EvidenceDetail: clipped, Recommend: "Enable", WhyOwner: whyPriority,
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Enable", LeadsTo: "Starts daily run on cluster-b…"},
 				{Label: "Hold", LeadsTo: "Keeps manual mode."},
 				{Label: "Dry run", LeadsTo: "Runs shadow checks only."},
@@ -1301,7 +1294,7 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Approve config rollout?", Reason: "Approve config rollout?",
 			EvidenceDetail: "Summary with **unclosed bold\n\n```yaml\nmode: canary\nreplicas: 3",
 			Recommend:      "Approve", WhyOwner: whyPriority,
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Approve", LeadsTo: "Applies config to cluster-b…"},
 				{Label: "Hold", LeadsTo: "Leaves config untouched."},
 				{Label: "Staging only", LeadsTo: "Applies config to staging only."},
@@ -1345,7 +1338,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 		Headline: "Approve enabling Region-B automated nightly schedule on cluster-b for service-alpha now?",
 		Reason:   "Approve enabling Region-B automated nightly schedule on cluster-b for service-alpha now?", Recommend: "Enable nightly",
 		WhyOwner: whyPriority, Deadline: deadline, Reversible: true,
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "Enable nightly", LeadsTo: "Activates 13:17 daily run on cluster-b."},
 			{Label: "Staging first", LeadsTo: "Runs 24h shadow check before production."},
 			{Label: "Keep paused", LeadsTo: "Leaves schedule disabled until review."},
@@ -1409,7 +1402,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Resume the stopped worker for Region-B backfill verification?",
 			Reason: "Resume the stopped worker for Region-B backfill verification?", Recommend: "Resume the agent in its terminal",
 			WhyOwner: whyPriority, Deadline: deadline, Reversible: true,
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Resume the agent in its terminal", LeadsTo: "Continues backfill checks in the active terminal."},
 				{Label: "Hold", LeadsTo: "Leaves the worker paused until next window."},
 			},
@@ -1469,10 +1462,10 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 func TestDecisionM2ConsumerConsistency(t *testing.T) {
 	t.Run("restated catches legacy persisted >120-rune Reason", func(t *testing.T) {
 		longQ := "Should we enable the automated Region-B daily schedule on cluster-b for service-alpha and keep the read-only permission ticket open until Monday?"
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_restated",
-			Supervision: &Supervision{
-				Reviews: []TaskReview{{
+			Supervision: &todobook.Supervision{
+				Reviews: []todobook.TaskReview{{
 					Verdict: todobook.ReviewNeedsUser, WhyOwner: whyPriority,
 					Reason:        longQ, // pre-M2 persisted record without Headline
 					OwnerResponse: respondDecideYourself,
@@ -1481,7 +1474,7 @@ func TestDecisionM2ConsumerConsistency(t *testing.T) {
 		}
 		d, err := readDecisionSpec(decisionSpec{
 			WhyOwner: whyPriority, Headline: longQ, Recommend: "Enable", CostOfWaiting: "Delays next run.",
-			Options: []DecisionOption{{Label: "Enable", LeadsTo: "Starts run."}, {Label: "Hold", LeadsTo: "Stays paused."}},
+			Options: []todobook.DecisionOption{{Label: "Enable", LeadsTo: "Starts run."}, {Label: "Hold", LeadsTo: "Stays paused."}},
 		}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -1496,7 +1489,7 @@ func TestDecisionM2ConsumerConsistency(t *testing.T) {
 		ask := &acceptance.Ask{
 			Headline: "Enable Region-B nightly?", Reason: "Enable Region-B nightly?",
 			EvidenceDetail: "Backfill verified 1,516 rows with zero duplicates.", Recommend: "Enable", WhyOwner: whyPriority,
-			Options:           []DecisionOption{{Label: "Enable", LeadsTo: "Starts daily run…"}},
+			Options:           []todobook.DecisionOption{{Label: "Enable", LeadsTo: "Starts daily run…"}},
 			OptionLeadsFull:   []string{"Starts daily automated schedule on cluster-b and notifies service-alpha reviewers."},
 			CostOfWaiting:     "Delays tomorrow's slot…",
 			CostOfWaitingFull: "Delays tomorrow's 13:17 cluster-b rollout slot and pushes verification by 24h.",
@@ -1559,7 +1552,7 @@ func TestDecisionM2ConsumerConsistency(t *testing.T) {
 			Note:           "Internal supervisor review memo that must not replace Headline", Recommend: "Enable",
 			Decision: reviewDecision{
 				WhyOwner: whyPriority, Recommend: "Enable", CostOfWaiting: "Delays next run.",
-				Options: []DecisionOption{{Label: "Enable", LeadsTo: "Starts daily run."}, {Label: "Hold", LeadsTo: "Stays paused."}},
+				Options: []todobook.DecisionOption{{Label: "Enable", LeadsTo: "Starts daily run."}, {Label: "Hold", LeadsTo: "Stays paused."}},
 			},
 		})
 		a := askOf(s, todo.ID)
@@ -1652,7 +1645,7 @@ func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 					ask := acceptance.Ask{
 						Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Enable daily schedule on cluster-b?",
 						Reason: "Enable daily schedule on cluster-b?", Recommend: "Enable all", WhyOwner: whyPriority,
-						Options: []DecisionOption{
+						Options: []todobook.DecisionOption{
 							{Label: "Enable all", LeadsTo: "Starts daily run and audit request."},
 							{Label: "Schedule only", LeadsTo: "Starts daily run only."},
 							{Label: "Dry run", LeadsTo: "Runs shadow check only."},
@@ -1736,7 +1729,7 @@ func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 				ask := acceptance.Ask{
 					Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Approve rollout?", Reason: "Approve rollout?",
 					Recommend: "Approve", WhyOwner: whyPriority,
-					Options: []DecisionOption{{Label: "Approve", LeadsTo: "Ships."}, {Label: "Hold", LeadsTo: "Waits."}}, Link: extURL,
+					Options: []todobook.DecisionOption{{Label: "Approve", LeadsTo: "Ships."}, {Label: "Hold", LeadsTo: "Waits."}}, Link: extURL,
 					AskedAt: time.Now().UTC(),
 				}
 				js := s.conclusionCard(context.Background(), todo, ask).JSON()
@@ -1953,7 +1946,7 @@ func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 		"Keeps automated schedules paused on every cluster-b shard while submitting only the read-only audit ticket and merging the code refactoring changes.",
 		"Cancels the current rollout candidate, rolls back staging feature flags on service-alpha, and schedules a fresh planning review for next sprint.",
 	}
-	opts := []DecisionOption{
+	opts := []todobook.DecisionOption{
 		{Label: "Enable full multi-shard daily rollout and submit audit access", LeadsTo: clipWordSafe(fullLeads[0], decisionOptionLeadsToMaxRunes)},
 		{Label: "Enable partial shard-1 and shard-2 rollout with shard-3 shadow", LeadsTo: clipWordSafe(fullLeads[1], decisionOptionLeadsToMaxRunes)},
 		{Label: "Run 48-hour dry-run checksum replay on cluster-b staging first", LeadsTo: clipWordSafe(fullLeads[2], decisionOptionLeadsToMaxRunes)},
@@ -2030,7 +2023,7 @@ func TestDecisionCardExtremeWorstCaseGracefulDegradation(t *testing.T) {
 func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 	t.Run("non-positive budget reports trimmed when options exist", func(t *testing.T) {
 		ask := &acceptance.Ask{
-			Recommend: "Approve", Options: []DecisionOption{{Label: "Approve", LeadsTo: "Ships."}},
+			Recommend: "Approve", Options: []todobook.DecisionOption{{Label: "Approve", LeadsTo: "Ships."}},
 		}
 		if block, trimmed := fitDecisionOptions(i18n.En, ask, 0); block != "" || !trimmed {
 			t.Fatalf("fitDecisionOptions(budget=0) = (%q, %v), want (\"\", true)", block, trimmed)
@@ -2046,7 +2039,7 @@ func TestFitDecisionOptionsWaterFillAndEdgeCases(t *testing.T) {
 		ask := acceptance.Ask{
 			Conclusion: true, Outcome: acceptance.OutcomeDecide, Headline: "Enable daily schedule on cluster-b?",
 			Reason: "Enable daily schedule on cluster-b?", Recommend: "Enable", WhyOwner: whyPriority,
-			Options: []DecisionOption{
+			Options: []todobook.DecisionOption{
 				{Label: "Enable", LeadsTo: clipWordSafe(longLeads, decisionOptionLeadsToMaxRunes)},
 				{Label: "Hold", LeadsTo: ""},
 			},

@@ -48,13 +48,13 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 			}
 		}
 	}
-	if todo, ok := s.todoNow(id); ok && readonlyAt.IsZero() {
+	if todo, ok := s.book().Now(id); ok && readonlyAt.IsZero() {
 		readonlyAt = taskapp.ReadonlyAgentsFallback(len(todo.Agents), func(i int) (string, time.Time) { return todo.Agents[i].Source, todo.Agents[i].LinkedAt })
 	}
 	return taskapp.OwnerReadonlyApproval(rows, readonlyAt)
 }
 
-func (s *Service) openSuccessor(id string) (Todo, bool) {
+func (s *Service) openSuccessor(id string) (todobook.Todo, bool) {
 	found, ok := gates.FindOpenSuccessor(id, func(cur string) []string {
 		var out []string
 		for pred, successors := range s.tbriefs.ContinuationMap() {
@@ -63,14 +63,16 @@ func (s *Service) openSuccessor(id string) (Todo, bool) {
 			}
 		}
 		return out
-	}, func(todo string) bool { t, ok := s.todoNow(todo); return ok && t.DoneAt == nil && !t.Cancelled() })
+	}, func(todo string) bool { t, ok := s.book().Now(todo); return ok && t.DoneAt == nil && !t.Cancelled() })
 	if !ok {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	return s.todoNow(found)
+	return s.book().Now(found)
 }
 
-func errContinued(prev string, succ Todo) error { return gates.ErrContinued(prev, succ.ID, succ.Title) }
+func errContinued(prev string, succ todobook.Todo) error {
+	return gates.ErrContinued(prev, succ.ID, succ.Title)
+}
 
 // takeOver binds a continuation to its original to-do, without stopping Agents or reopening it before Start.
 // An unsafe or unauthorized handoff is refused, never replaced with a second to-do.
@@ -88,7 +90,7 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 	}
 	todo, err := s.taskTodoForConversation(ctx, conversation, id)
 	if err != nil && t.Continues == "" && ownerStarts(ctx) && ctx.Value(ownerBackendTodoKey{}) == id {
-		if manual, ok := s.todoNow(id); ok && manual.Origin == "" && supervisorOf(manual) == "" {
+		if manual, ok := s.book().Now(id); ok && manual.Origin == "" && todobook.SupervisorOf(manual) == "" {
 			todo, err = manual, nil
 		}
 	}
@@ -143,36 +145,40 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 	return err
 }
 
-func todoHasReadonlyHistory(ctx context.Context, s *Service, todo Todo) (bool, error) {
+// readonlyWork reports whether t was given out, or last started, read-only.
+func (t PlanTask) readonlyWork() bool {
+	return taskapp.IsReadonlyTask(t.Readonly, cmp.Or(t.StartPermission, t.Permission), t.Capability)
+}
+
+// readonlyPlanHistory reports whether a started plan other than except gave the to-do read-only work, or could not be read.
+func (s *Service) readonlyPlanHistory(ctx context.Context, todoID, except string) bool {
+	plans, err := s.planAssignmentCandidates(ctx, todoID)
+	return err != nil || slices.ContainsFunc(plans, func(p *TaskPlan) bool {
+		return p.ID != except && slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todoID && t.readonlyWork() })
+	})
+}
+
+func todoHasReadonlyHistory(ctx context.Context, s *Service, todo todobook.Todo) (bool, error) {
 	st, stErr := s.readonlyReportStage(ctx, todo.ID)
 	pred, hasPred := s.todoPredecessor(ctx, todo)
-	isRO := func(p PlanTask) bool {
-		return taskapp.IsReadonlyTask(p.Readonly, cmp.Or(p.StartPermission, p.Permission), p.Capability)
-	}
 	return dispatchcap.TodoHasReadonlyHistory(st.Readonly, st.ReadonlyOrigin, stErr, hasPred && pred.executionNeedsApproval(),
 		len(todo.Agents), func(i int) bool {
 			r, ok := s.resolvedLaunchFor(ctx, todo.Agents[i].MachineID, todo.Agents[i].SessionID)
 			return ok && r.Todo == todo.ID && r.Capability == "readonly"
-		}, todo.PlanID != "" || todo.Origin != "",
-		func() (bool, error) {
+		}, todo.PlanID != "" || todo.Origin != "", func() (bool, error) {
 			plan, at, err := s.currentPlanAssignment(ctx, todo)
-			return err == nil && plan != nil && at >= 0 && at < len(plan.Tasks) && isRO(plan.Tasks[at]), err
+			return err == nil && plan != nil && at >= 0 && at < len(plan.Tasks) && plan.Tasks[at].readonlyWork(), err
 		}, func(err error) bool { return errors.Is(err, errTaskNotInPlan) },
-		func() (bool, error) {
-			plans, err := s.planAssignmentCandidates(ctx, todo.ID)
-			return slices.ContainsFunc(plans, func(pl *TaskPlan) bool {
-				return slices.ContainsFunc(pl.Tasks, func(p PlanTask) bool { return p.TodoID == todo.ID && isRO(p) })
-			}), err
-		})
+		func() (bool, error) { return s.readonlyPlanHistory(ctx, todo.ID, ""), nil })
 }
 
-func (s *Service) observeReadonlyGuard(todo Todo, caller string) {
-	if caller == cmp.Or(supervisorOf(todo), todo.DirectionID) {
+func (s *Service) observeReadonlyGuard(todo todobook.Todo, caller string) {
+	if caller == cmp.Or(todobook.SupervisorOf(todo), todo.DirectionID) {
 		s.autopull.ObserveGuard(todo.ID, caller, false)
 	}
 }
 
-func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conversation string, todo Todo, t *PlanTask) bool {
+func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conversation string, todo todobook.Todo, t *PlanTask) bool {
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok || machine == "" || t.Continues != todo.ID || t.Reroute != nil || t.Readonly {
 		return false
@@ -243,7 +249,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 		rec := *origin
 		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok && !t.manualReview {
 			if contract.ChangesFrom(current) != (briefs.TaskContract{}) {
-				reused, _ := s.todoNow(t.ReuseTodo)
+				reused, _ := s.book().Now(t.ReuseTodo)
 				return dispatchmatch.ContinuationContractError(i+1, t.ReuseTodo, false, reused.ClosedForGood())
 			}
 			rec.TaskContract = briefs.TaskContract{WorkMode: current.WorkModeNow, CompletionMode: current.CompletionModeNow, WorkModeDeclared: current.WorkModeWasDeclared()}
@@ -297,7 +303,7 @@ func continuationScopeChanged(todoID string) error { return gates.ErrContinuatio
 // briefStarted keeps the brief of plan p's task t and appends one dispatch round: the card's brief, dated from the
 // start for new work, or the brief it continues. Every task_plan dispatch, including reuse of a manual/legacy to-do,
 // gets an explicit round id and estimate source. A plan saved before briefs gets a reconstructed brief.
-func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, todo Todo) {
+func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, todo todobook.Todo) {
 	startedAt := time.Now().UTC()
 	t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, t.EstimateSource)
 	briefID := ""

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // The guest-append scope of page storage (#27556; docs/server/web-publishing.md "Guest entries"). It is off for every
@@ -26,8 +26,8 @@ import (
 
 // artifactGuestAppendLimits are the caps of the guest-append scope: its own per-entry, per-page entry and byte caps,
 // plus the owner's and hub's totals on a published page, or the preview's caps on a preview's temporary data.
-func (h *Service) artifactGuestAppendLimits(preview bool) db.ArtifactStateLimits {
-	out := db.ArtifactStateLimits{
+func (h *Service) artifactGuestAppendLimits(preview bool) statestore.ArtifactStateLimits {
+	out := statestore.ArtifactStateLimits{
 		MaxValueBytes: artifactGuestAppendMaxValue,
 		MaxPageBytes:  artifactGuestAppendMaxBytes,
 		MaxPageKeys:   artifactGuestAppendMaxKeys,
@@ -49,7 +49,7 @@ func artifactGuestAppendWireLimits() assistantwire.ArtifactGuestAppendLimits {
 
 // serveArtifactStateAppend adds one guest-append entry for anyone who reached the page (visitor, owner or previewer).
 // The per-address-per-page rate limit is spent first, so a refused append costs as much as an accepted one.
-func (h *Service) serveArtifactStateAppend(ctx context.Context, w http.ResponseWriter, r *http.Request, s *db.DB, caller artifactrules.Caller, now time.Time) {
+func (h *Service) serveArtifactStateAppend(ctx context.Context, w http.ResponseWriter, r *http.Request, s *statestore.Store, caller artifactrules.Caller, now time.Time) {
 	page := caller.Art().ArtifactID
 	if caller.Mode() == artifactrules.ModePreview {
 		page = "preview:" + caller.PreviewHash()
@@ -89,13 +89,13 @@ func (h *Service) serveArtifactStateAppend(ctx context.Context, w http.ResponseW
 		h.artifactStateErr(w, r, http.StatusBadRequest, "INVALID_VALUE", nil)
 		return
 	}
-	add := db.ArtifactStateAppend{Value: in.Value, By: db.ArtifactStateByOwnerPage, Now: now}
+	add := statestore.ArtifactStateAppend{Value: in.Value, By: statestore.ArtifactStateByOwnerPage, Now: now}
 	if caller.Mode() == artifactrules.ModeVisitor {
-		add.By = db.ArtifactStateByGuest
+		add.By = statestore.ArtifactStateByGuest
 	}
-	var it db.ArtifactStateItem
+	var it statestore.ArtifactStateItem
 	for attempt := 0; attempt < 2; attempt++ { // a fresh key collides with nothing; one retry covers the impossible
-		if add.Key, err = db.NewArtifactGuestAppendKey(in.Prefix, now); err != nil {
+		if add.Key, err = statestore.NewArtifactGuestAppendKey(in.Prefix, now); err != nil {
 			break
 		}
 		if caller.Mode() == artifactrules.ModePreview {
@@ -105,12 +105,12 @@ func (h *Service) serveArtifactStateAppend(ctx context.Context, w http.ResponseW
 			add.Limits = h.artifactGuestAppendLimits(false)
 			it, err = s.AppendArtifactState(ctx, caller.Art().Issuer, caller.Art().OwnerSubject, caller.Art().ArtifactID, add)
 		}
-		if !errors.Is(err, db.ErrArtifactStateConflict) {
+		if !errors.Is(err, statestore.ErrArtifactStateConflict) {
 			break
 		}
 	}
 	switch {
-	case errors.Is(err, db.ErrArtifactStateValueTooLarge):
+	case errors.Is(err, statestore.ErrArtifactStateValueTooLarge):
 		h.artifactStateErr(w, r, http.StatusRequestEntityTooLarge, "VALUE_TOO_LARGE", tooLarge)
 	case err != nil:
 		h.writeArtifactStateErr(w, r, err, true)
@@ -153,7 +153,7 @@ func (h *Service) handleArtifactsGuestAppendSet(ctx context.Context, caller arti
 	}
 	if !p.Enabled || art.GuestAppendEnabled {
 		if art.GuestAppendEnabled != p.Enabled {
-			if _, err := s.SetArtifactGuestAppend(ctx, issuer, ownerSubject, art.ArtifactID, false, now); err != nil {
+			if _, err := statestore.NewFromDB(s).SetArtifactGuestAppend(ctx, issuer, ownerSubject, art.ArtifactID, false, now); err != nil {
 				return assistantwire.ArtifactGuestAppendSetResult{}, artifactrules.StateBusError(err)
 			}
 		}

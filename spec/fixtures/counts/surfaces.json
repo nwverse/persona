@@ -59,8 +59,8 @@
       ],
       "view": {"fallback": {"file": "apple/Persona/App/NavigationCounts.swift", "symbol": "legacyTabBadges"}},
       "status": "differs",
-      "decisions": ["D1", "D11"],
-      "why": "The iPhone and iPad badge reads the view. The older-hub fallback still has the bounded-list and held-card differences in the needs-you fixture (D1, D11)."
+      "decisions": ["D1"],
+      "why": "The iPhone and iPad badge reads the view. The older-hub fallback counts the loaded list, so on hubs with bounded lists it can miss a waiting session with no card loaded or count a card in a muted space whose row is not loaded (D1); held cards now count nowhere (D11)."
     },
     {
       "client": "ios",
@@ -69,11 +69,15 @@
       "shown_on": "the Agents list's Needs you section header and filter",
       "count": ["agents_needs_you"],
       "scope": "assistant",
-      "code": [{"file": "apple/Persona/Views/Chats/AgentsNeedsYouRows.swift", "symbol": "AgentsNeedsYou.rows"}],
+      "code": [
+        {"file": "apple/Persona/Views/Chats/AgentsNeedsYouRows.swift", "symbol": "AgentsNeedsYou.rows"},
+        {"file": "apple/Persona/Views/Chats/AgentsNeedsYouRows.swift", "symbol": "AgentsNeedsYou.counted"},
+        {"file": "apple/Persona/Views/Chats/AgentsListView.swift", "symbol": "AgentsList.needsYouCount"}
+      ],
       "tests": [{"file": "apple/PersonaTests/AgentsNeedsYouFixtureTests.swift", "symbol": "AgentsNeedsYouFixtureTests"}],
       "status": "differs",
-      "decisions": ["D6", "D11"],
-      "why": "Its header and filter count every row, muted agents and quiet tasks' agents included, which the count leaves out (D6), and a session whose only card is held (D11): the needs-you fixture's iOS marks."
+      "decisions": ["D1"],
+      "why": "Its header and filter count the rows the badge counts: muted agents, quiet tasks' agents and sessions whose only cards are held are left out (D6, D11), while their rows stay listed in the section. It counts the loaded list, so on hubs with bounded lists it can miss a waiting session with no card loaded (D1)."
     },
     {
       "client": "ios",
@@ -85,8 +89,8 @@
       "code": [{"file": "apple/Persona/App/HomeWidgetWriter.swift", "symbol": "AppModel.homeSnapshot"}],
       "tests": [{"file": "apple/PersonaTests/HomeWidgetTests.swift", "symbol": "needsYouIsTheAgentsBadge"}],
       "status": "differs",
-      "decisions": ["D1", "D2", "D11"],
-      "why": "It draws the Agents badge's rows, with the badge's difference on hubs with bounded lists; its scope outside the app is D2's."
+      "decisions": ["D1", "D2"],
+      "why": "It draws the Agents badge's rows, with the badge's difference on hubs with bounded lists (D1); its scope outside the app is D2's."
     },
     {
       "client": "ios",
@@ -127,8 +131,8 @@
         {"file": "android/core/domain/src/test/kotlin/persona/core/domain/sort/AgentsNeedsYouFixtureTest.kt", "symbol": "AgentsNeedsYouFixtureTest"}
       ],
       "status": "differs",
-      "decisions": ["D1", "D11"],
-      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown. Since #15397 a session counts by the manager's view (view.counted), so a held card's session no longer does, though its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
+      "decisions": ["D1"],
+      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown. Since #15397 a session counts by the manager's view (view.counted), and a card its task's supervisor holds is in no row either."
     },
     {
       "client": "android",
@@ -140,8 +144,8 @@
       "code": [{"file": "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsListInfo.kt", "symbol": "agentNeedsYouRows"}],
       "tests": [{"file": "android/feature/agents/src/test/kotlin/persona/feature/agents/AgentsListInfoTest.kt", "symbol": "agentNeedsYouRows"}],
       "status": "differs",
-      "decisions": ["D1", "D11"],
-      "why": "Reading no hidden_by_directory, a directory-hidden session that waits counts (D1). Since #15397 its header and filter count the badge's rows by the manager's view (view.counted), leaving muted, quiet and held agents out as D6 decides; its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
+      "decisions": ["D1"],
+      "why": "Reading no hidden_by_directory, a directory-hidden session that waits counts (D1). Since #15397 its header and filter count the badge's rows by the manager's view (view.counted), leaving muted, quiet and held agents out as D6 decides; a card its task's supervisor holds is in no row either."
     },
     {
       "client": "web",

@@ -2,7 +2,6 @@ package codexask
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -106,24 +105,4 @@ func MessageShown(text, message string) bool {
 		}
 	}
 	return false
-}
-
-// WithSessionID is params with session_id replaced.
-func WithSessionID(params json.RawMessage, id string) json.RawMessage {
-	return WithParam(params, "session_id", id)
-}
-
-// WithParam is params with key set to value; params that are not a JSON object
-// pass through unchanged.
-func WithParam(params json.RawMessage, key string, value any) json.RawMessage {
-	var m map[string]json.RawMessage
-	if json.Unmarshal(params, &m) != nil || m == nil {
-		return params
-	}
-	m[key], _ = json.Marshal(value)
-	b, err := json.Marshal(m)
-	if err != nil {
-		return params
-	}
-	return b
 }

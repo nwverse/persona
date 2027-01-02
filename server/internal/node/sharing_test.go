@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -26,8 +28,8 @@ func TestShareCreationResultDistinguishesAbsentAndPartialReceiptRequests(t *test
 			var line strings.Builder
 			n := &Node{state: newRecords(), logger: log.New(&line, "", 0)}
 			const id = "synthetic-start"
-			out, err := n.creationResultWithTodo(&proto.Session{SessionID: id}, nil, "", tc.creation, tc.incarnation, "")
-			if err != nil || len(out.(map[string]any)) != 1 {
+			out, err := n.startCommit().Result(&proto.Session{SessionID: id}, nil, "", tc.creation, tc.incarnation, "")
+			if err != nil || len(startReplyFields(t, out)) != 1 {
 				t.Fatalf("unexpected reply: %+v %v", out, err)
 			}
 			if _, ok := recordtest.Get(n.state, id); ok || !strings.Contains(line.String(), `"result":"`+tc.result+`"`) {
@@ -47,7 +49,7 @@ func TestShareCreationResultPreservesReceiptAcrossStateUpdates(t *testing.T) {
 	})
 	for _, id := range []string{"synthetic-terminal", "synthetic-async", "synthetic-runtime-launcher", "synthetic-engine-runtime"} {
 		s := &proto.Session{SessionID: id, Launcher: "synthetic-launcher", Cwd: "/workspace", Starting: id == "synthetic-async"}
-		if _, err := n.creationResultWithTodo(s, nil, "", "creation:"+id, "incarnation:"+id, ""); err != nil {
+		if _, err := n.startCommit().Result(s, nil, "", "creation:"+id, "incarnation:"+id, ""); err != nil {
 			t.Fatal(err)
 		}
 		recordtest.Put(n.state, id, recordtest.Row{Launcher: "synthetic-launcher", Cwd: "/workspace"})
@@ -143,4 +145,17 @@ func TestShareProjectionRefusesAssistantSessions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startReplyFields(t *testing.T, reply *inputwire.StartReply) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

@@ -31,6 +31,9 @@ spec/
     graph-layout/     an extension graph's layout, reading order and folds, checked by the web, iOS, Android and the hub
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
+    attention-decay/  the rolling outcome statistics for fixed notification categories
+    attention-decay-policy/ when the statistics produce advice or a delivery decision
+    due-groups/       due buckets, order, counts, local dates and the next boundary
     link-routing/     cross-machine link routing: wire config samples and shared URL host classification
     permission-title/ permission card localization keys and first-line fallback values
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
@@ -51,7 +54,7 @@ spec/
     provider-import-link/ provider import links: what the web builds and what the hub reads
     deep-links/       links to Persona's pages: the hub's paths and what each client opens for a link
     card-actions/     the hub's pending card classes and ordered secondary actions
-    agent-bots/       the row of an Orca bot in Agents → Bots: what the server decides and every client decodes
+    agent-bots/       bot rows, ordering and chat lists in Agents
     bot-sessions/     an Orca bot's session row (`bot` on Session, `state`, `awaits_reply`, `unseen_result`, `asks`) vs the same row without `bot`
     agent-names/      what every client calls each coding agent (names.json)
     model-names/      a model id as people read it, its context window, and whether a reply's model is the one picked (names.json)
@@ -71,6 +74,7 @@ spec/
     session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
     chat-search/      searchable fields and index text per hub item, checked by Go, Web, Android and the shared Rust core
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
+    screen-tiers/     display quality ladders, receiver measurements and decisions shared by Apple, Web and native hosts
     runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
     file-kinds/       the visual kind and optional named color of a filename, shared by Web, Apple and Rust
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
@@ -105,7 +109,10 @@ spec/
 | injected | [Old-hub fallback](fixtures/injected/README.md): Rust, C11, host JNI and the ArkTS host replay [all 18 cases](fixtures/injected/cases.json) after removing the frozen restart row and appending [its replacement](fixtures/injected/split/lost_tasks.json), as Go, Web and Apple do. The Android reader retains the original line. |
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
-| attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
+| attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app. Rust, C11, host JNI and the ArkTS host compare all six ordered summaries. |
+| attention-decay / attention-decay-policy | [Four recording cases](fixtures/attention-decay/cases.json) and [11 decision cases](fixtures/attention-decay-policy/cases.json). Go and the native hosts compare complete counts, rates, actions and skipped reads. No live setting or delivery changes. |
+| due-groups | [Nine lists](fixtures/due-groups/cases.json) for both Go readers and the HarmonyOS calendar. Rust, C11, host JNI and the ArkTS host replay resolved days, boundary changes, visible joins and fallback order. |
+| screen-input | [Pixel scroll records](fixtures/screen-input/README.md). The node, Swift and [native hosts](../native/app-core/README.md#due-dates-attention-and-pixel-scrolling-52866) check the nine valid and six refused records. Encoding clears reserved bytes. |
 | link-routing | [50 URL classifications](fixtures/link-routing/url-classification.json) replayed by Go, Web and the [native core](../native/app-core/README.md#link-classification-and-permission-titles-52421) through Rust, C11, host JNI and the ArkTS host. The hub and Web still check the [wire samples](fixtures/link-routing/config.json). DNS and consent checks remain server-side. |
 | permission-title | [Title rules](fixtures/permission-title/README.md): all [16 cases](fixtures/permission-title/cases.json) replay through Rust, C11, host JNI and the ArkTS host, including empty keys and fallback values. The [native manifest](../native/app-core/tests/link_routing_permission_title_manifest.json) pins only names and order for both domains. No permission or UI change. |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
@@ -149,6 +156,7 @@ spec/
 | speakers-align | [README](fixtures/speakers-align/README.md): speaker timeline rules (#17674), first-time numbering, overlap pairing, recording trimming, two-layer alignment, line eligibility (`spread` / holes / echo), original and merged stats, minor threshold and the four quality checks, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | speakers-names | [README](fixtures/speakers-names/README.md): speaker display-name four-row table (including `also`) and roster edit rules (#17674), name trimming and length limits, duplicate-name auto-merge and server `undo`, manual merge chain flattening, unmerge returning unnamed, and `clear`, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | screen-link | [README](fixtures/screen-link/README.md): the live screen's session wire (#6398), every message framed byte for byte alike by the node and the iPhone's client |
+| screen-tiers | [Display quality](fixtures/screen-tiers/README.md): Apple and Web share 13 ladders, 14 measurement timelines and 29 decision timelines. Rust, C11, host JNI and [ArkTS host replays](../native/app-core/README.md#display-quality-timelines-53105) check all 56 files. |
 | model-names | [README](fixtures/model-names/README.md): the [Rust projection](../native/app-core/README.md#model-names-and-file-kinds-52423), C11, host JNI and the ArkTS host replay all 164 display, comparison and compact cases shared by Go, Web and the mobile clients. |
 | file-kinds | [README](fixtures/file-kinds/README.md): extensions and named icon colors shared by Web and the iPhone (#39885). Rust, C11, host JNI and the ArkTS host check all 208 extensions in two spellings plus ten plain files (#52423). |
 | file-types | [README](fixtures/file-types/README.md): a `.ts` / `.mts` / `.cts` file typed by its first bytes (#7974), a real TypeScript module and a real MPEG-TS segment, checked by the node and the hub (Go). Rust, C11, host JNI and the ArkTS host replay the full bytes, 512- and 576-byte probes and extension checks (#52668). |
@@ -164,7 +172,7 @@ spec/
 | preview-handoff | [README](fixtures/preview-handoff/README.md): remote browser preview app-link and device-bound SSO handoff rules (RFC #51948 Stage A1 Slice 4, T8): allowlisted custom schemes, denied schemes, safe `http(s)` redirector hosts and non-blocking page metadata, replayed by `server/internal/node/preview/local` and `web/src/lib/preview-handoff.test.ts` |
 | port-halfclose | [README](fixtures/port-halfclose/README.md): port-forwarding WebSocket half-close (`persona-port-halfclose.1`, #9418) strict `{"t":"eof"}` control-frame grammar, 256-byte cap, and duplicate-EOF / post-EOF-data violation sequences, replayed by the hub (`server/internal/hub`) and Android (`android/core/hub`) |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
-| agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
+| agent-bots | [README](fixtures/agent-bots/README.md): 8 bot rows, 2 orders and 3 chat lists. Go produces the answers; Swift reads the rows and Web checks ordering and chat lists. Rust, C11, host JNI and the ArkTS host replay all 13. |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
 | navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
 | people-lookup-bounds | [README](fixtures/people-lookup-bounds/README.md): 128-code-point `people_lookup` URI parsing, astral and percent-encoded UTF-8 bounds, older-hub bare-ID fallback, and Hub `providerWireQuery` rewriting bounds (#51808), replayed by Go (`service_test.go`), Web (`person-refs.test.ts`, `people-lookup.test.tsx`), and Android (`PersonRefsTest.kt`, `PeopleLookupRepositoryTest.kt`) |

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
@@ -62,13 +63,13 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 type runtimeCompacter interface {
 	autoCompact(ctx context.Context, h *runtimeowner.Conn, id string) error
 	// compactChannel is the account conversation id runs on through launcher.
-	compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*agyChannelSpec, error)
+	compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*panebind.ChannelSpec, error)
 	// compactBegun and compactSent are said around the request; stopped: the list showed the conversation as stopped.
 	compactBegun(id string, assistant bool)
 	compactSent(id string, at time.Time) (stopped bool)
 }
 
-func (c agyCLI) compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*agyChannelSpec, error) {
+func (c agyCLI) compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*panebind.ChannelSpec, error) {
 	return c.n.agyChannelForRuntime(c.n.withSessionAgySource(ctx, id), h, launcher)
 }
 func (c agyCLI) compactBegun(id string, assistant bool) {
@@ -170,7 +171,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeow
 	if inbox && host != nil && !n.runtimeSupportsInbox(host) {
 		return nil, sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
-	var agyChannel *agyChannelSpec
+	var agyChannel *panebind.ChannelSpec
 	var own runtimeCompacter
 	if host != nil {
 		own, _ = n.cli(host.Agent()).(runtimeCompacter)

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -171,7 +173,7 @@ func TestAgyPaneModelEffortParity(t *testing.T) {
 			"solo-max\tSolo Max",
 			"plain-model\tPlain Model",
 		}, "\n")+"\n")
-		ctx := withStartHost(t.Context(), proto.EngineHerdr)
+		ctx := startflow.WithHost(t.Context(), proto.EngineHerdr)
 
 		// Lone suffixed catalog model must stay unchanged instead of failing on nonexistent "solo-high".
 		if got, err := n.agyPaneStartModel(ctx, agyAgent, "solo-max", "high"); err != nil || got != "solo-max" {

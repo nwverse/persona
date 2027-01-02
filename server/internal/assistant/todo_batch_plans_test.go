@@ -13,6 +13,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Batch plan reads keep GET /api/v1/todos paged, byte-identical and free of per-row plan queries.
@@ -119,8 +121,8 @@ func TestTodoListReadsGatedPlansInOneBatch(t *testing.T) {
 func TestTodoPageOfRowsEncodeLikeTheRowsDidBeforeTheRawMessageChange(t *testing.T) {
 	at := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
 	list := []listedTodo{
-		{Todo: Todo{ID: "todo_one", Title: "One", CreatedAt: at, UpdatedAt: at}},
-		{Todo: Todo{ID: "todo_two", Title: "Two", CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute)}},
+		{Todo: todobook.Todo{ID: "todo_one", Title: "One", CreatedAt: at, UpdatedAt: at}},
+		{Todo: todobook.Todo{ID: "todo_two", Title: "Two", CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute)}},
 	}
 	raw, _, _, _ := todoPageOf(list, len(list), nil, todoFieldsFull)
 	got, err := json.Marshal(struct {

@@ -63,6 +63,7 @@ var (
 	ErrHandedToOwner      = errors.New("this interaction was handed to the user")
 	ErrHandedOn           = errors.New("this interaction is no longer with you: it was handed on before your answer came in")
 	ErrInvalidElicitation = errors.New("elicitation requires action accept, decline or cancel")
+	ErrUserSpoke          = errors.New("the user wrote in the conversation")
 )
 
 // DeclaredValues are the values of the fields ix declares; any other key is dropped as the answer comes in: nothing

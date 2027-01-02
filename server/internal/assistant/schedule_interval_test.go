@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,9 +22,9 @@ import (
 // 10 minutes while a supervised todo was open.
 
 // workingSupervisedTodo seeds an open todo supervised by "leader" with a working agent.
-func workingSupervisedTodo(f *fakeHub, id string) Todo {
+func workingSupervisedTodo(f *fakeHub, id string) todobook.Todo {
 	f.setSessions("box", proto.Session{SessionID: "agent", Status: proto.StatusWorking, State: proto.StateWorking})
-	return Todo{ID: id, Supervision: &Supervision{Supervisor: "leader"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent"}}}
+	return todobook.Todo{ID: id, Supervision: &todobook.Supervision{Supervisor: "leader"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent"}}}
 }
 
 func TestIntervalFollowupKeepsConfiguredCadenceUnderOpenSupervision(t *testing.T) {

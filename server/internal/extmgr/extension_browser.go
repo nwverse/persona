@@ -62,9 +62,7 @@ func (h *Manager) ensureDefaultBrowserBackend() {
 }
 
 // egoBrowserBackend drives Persona's built-in ego lite browser plugin across paired Macs.
-type egoBrowserBackend struct {
-	h *Manager
-}
+type egoBrowserBackend struct{ h *Manager }
 
 func (e *egoBrowserBackend) Name() string                    { return DefaultBrowserBackend }
 func (e *egoBrowserBackend) enforcesBrowserSitePolicy() bool { return true }
@@ -95,9 +93,7 @@ func (e *egoBrowserBackend) Run(ctx context.Context, extID string, p wire.Browse
 }
 
 // cdpBrowserBackend drives Persona's built-in Linux loopback Chromium CDP browser across paired Linux machines.
-type cdpBrowserBackend struct {
-	h *Manager
-}
+type cdpBrowserBackend struct{ h *Manager }
 
 func (c *cdpBrowserBackend) Name() string                    { return CDPBrowserBackend }
 func (c *cdpBrowserBackend) enforcesBrowserSitePolicy() bool { return true }
@@ -165,6 +161,9 @@ func runBuiltinBrowserBackend(ctx context.Context, h *Manager, backendName, extI
 	}
 	if p.TimeoutMs > 0 {
 		in["timeout_ms"] = p.TimeoutMs
+	}
+	if policy.ReadOnly {
+		in["read_only"] = true
 	}
 	var res proto.ComputerResult
 	if err := m.callBuiltin(ctx, "browser.call", in, &res); err != nil {
@@ -270,19 +269,29 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 		return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method}
 	}
 }
-
-func (h *Manager) AgentBrowserReadOnly(ctx context.Context, req agentbrowser.Request) proto.ToolResult {
+func (h *Manager) AgentBrowser(ctx context.Context, req agentbrowser.Request) proto.ToolResult {
 	h.ensureDefaultBrowserBackend()
 	return agentbrowser.Serve(ctx, req, h.agentBrowserBridge())
 }
-
+func (h *Manager) AgentBrowserRevoke(ctx context.Context, rev agentbrowser.Revocation) proto.ToolResult {
+	h.ensureDefaultBrowserBackend()
+	return agentbrowser.ServeRevocation(ctx, rev, h.agentBrowserBridge())
+}
+func (h *Manager) agentBrowserRevokeMachine(ctx context.Context, machineID string) {
+	if rev, err := agentbrowser.NewRevocation(agentbrowser.RevokeReasonMachineDisabled, "", machineID, nil); err == nil {
+		_ = h.AgentBrowserRevoke(ctx, rev)
+	}
+}
 func (h *Manager) agentBrowserBridge() agentbrowser.Bridge {
 	return agentbrowser.NewBridge(func() []agentbrowser.Backend {
 		var out []agentbrowser.Backend
 		for _, name := range h.browserBackends.Names() {
-			if b := h.browserBackends.Get(name); b != nil {
-				out = append(out, agentBrowserBackend{b: b})
+			b := h.browserBackends.Get(name)
+			if b == nil {
+				continue
 			}
+			g, ok := b.(siteGuardedBrowserBackend)
+			out = append(out, agentbrowser.AdaptBackend(b.Name(), ok && g.enforcesBrowserSitePolicy(), b.Machines, b.Run))
 		}
 		return out
 	}, func(machineID string) bool {
@@ -293,31 +302,23 @@ func (h *Manager) agentBrowserBridge() agentbrowser.Bridge {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		return slices.Contains(m.info.Capabilities, nodeproto.BrowserSiteAllowlist)
-	}, h.opts.Logf)
-}
-
-type agentBrowserBackend struct{ b BrowserBackend }
-
-func (a agentBrowserBackend) Name() string { return a.b.Name() }
-
-func (a agentBrowserBackend) Guarded() bool {
-	g, ok := a.b.(siteGuardedBrowserBackend)
-	return ok && g.enforcesBrowserSitePolicy()
-}
-
-func (a agentBrowserBackend) Machines(ctx context.Context) ([]wire.BrowserMachine, error) {
-	if !a.Guarded() {
-		return nil, &rpc.Error{Code: extension.CodeBrowserSiteGuardUnavailable, Message: "agent browser backend " + a.b.Name() + " cannot enforce browser site allowlists"}
-	}
-	return a.b.Machines(ctx)
-}
-
-func (a agentBrowserBackend) Run(ctx context.Context, extID, machineID, slot, script string, policy extwire.BrowserSitePolicy) (wire.BrowserRunResult, error) {
-	if !a.Guarded() {
-		return wire.BrowserRunResult{}, &rpc.Error{Code: extension.CodeBrowserSiteGuardUnavailable, Message: "agent browser backend " + a.b.Name() + " cannot enforce browser site allowlists"}
-	}
-	if policy.Legacy {
-		return wire.BrowserRunResult{}, &rpc.Error{Code: extension.CodeBrowserSiteGuardUnavailable, Message: "agent browser calls must not use legacy site policy"}
-	}
-	return a.b.Run(ctx, extID, wire.BrowserRunParams{MachineID: machineID, Slot: slot, Script: script}, BrowserSitePolicy(policy))
+	}, h.opts.Logf).WithTracker(agentbrowser.SharedTracker(h)).WithNodeHost(func(name string) (string, bool, bool) {
+		m := h.machineByName(name)
+		if m == nil {
+			return "", false, false
+		}
+		return m.cfg.ID, m.isOnline(), true
+	}, func(ctx context.Context, machineID, method string, params, out any) error {
+		m := h.machineByID(machineID)
+		if m == nil {
+			return errors.New("machine unavailable")
+		}
+		return m.callBuiltin(ctx, method, params, out)
+	}, func(ctx context.Context, machineID, method string, params, out any) error {
+		m := h.machineByID(machineID)
+		if m == nil {
+			return errors.New("machine unavailable")
+		}
+		return m.call(ctx, method, params, out)
+	})
 }

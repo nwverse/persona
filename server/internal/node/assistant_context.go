@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,16 +36,8 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	if st, ok := n.state.Get(id); ok && st.RecoveryPending() != "" && c.requested && st.RecoveryPending() != c.requestedRecoveryID && n.peer != nil {
 		c = n.assistantContext(id)
 	}
-	n.mu.Lock()
-	seen, openIndex := n.ctxSent[id], n.assistantState.ctxOpenTodoIndex[id]
-	n.mu.Unlock()
 	st, _ := n.state.Get(id)
-	block, next, _ := assistant.DeliveryBlock(seen, openIndex, n.preparations.WorkspaceSnapshot(st, c.requested, c.Text))
-	snapshot := block != ""
-	block, c.RecoveryID, c.Recovery = nodeassistant.RecoveryBlock(st, block, c.RecoveryID, c.Recovery)
-	if c.ViewErrors != "" {
-		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
-	}
+	block, delivered := n.processes.TurnContext(id, st, n.preparations.WorkspaceSnapshot(st, c.requested, c.Text), c.RecoveryID, c.Recovery, c.ViewErrors, c.Revision)
 	scope := id
 	if c.clientMsgID != "" {
 		scope, _, _, _ = n.runtimeEchoOrigin(id)
@@ -56,54 +46,11 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 		if c.clientMsgID != "" {
 			n.echoes.RecordMemory(scope, c.clientMsgID, c.MemoryInjections, time.Now())
 		}
-		n.state.ContextDelivered(id, c.Recovery, c.RecoveryID)
+		delivered(n.state)
 		if len(c.Receipts) > 0 {
 			n.ackViewErrors(id, c.Receipts)
 		}
-		if c.Revision > 0 {
-			n.mu.Lock()
-			if n.ctxRev == nil {
-				n.ctxRev = map[string]int64{}
-			}
-			n.ctxRev[id] = c.Revision
-			n.mu.Unlock()
-		}
-		if !snapshot {
-			return
-		}
-		n.mu.Lock()
-		n.ctxSent, n.assistantState.ctxOpenTodoIndex = assistant.CommitDelivery(n.ctxSent, n.assistantState.ctxOpenTodoIndex, id, next)
-		n.mu.Unlock()
 	}
-}
-
-// contextOlder says whether answer was read by the hub before the snapshot the last message to conversation id carried.
-// Sends to one conversation overlap (each asks for its context before it waits for the conversation's turn), so the
-// answer for the one that goes second can be the one read first: sent as it is, it would bring back what the first
-// already took away (a notification aged out of the recently notified line) and the next message would remove it
-// again. The caller asks the hub once more instead, which the hub numbers later than anything it answered before.
-func (n *Node) contextOlder(id string, answer contextAnswer) bool {
-	if answer.Revision <= 0 {
-		return false
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return answer.Revision < n.ctxRev[id]
-}
-
-// contextCompacted forgets what conversation id has seen: its old blocks were summarized away,
-// and marks its frozen opening record for replacement on the next start/resume/send.
-func (n *Node) contextCompacted(id string) {
-	n.state.ContextCompacted(id, newUUID)
-	n.mu.Lock()
-	delete(n.ctxSent, id)
-	p := n.processes.Session(id)
-	// ctxOpenTodoIndex survives only to compare the next full block's index; it is not context the model still has.
-	n.mu.Unlock()
-	if p != nil {
-		p.SupervisionForgotten()
-	}
-	n.processes.ContextReplaced(n.recoveryRecords(), id)
 }
 
 // toolsAtStart notes the tools a conversation's process started with (claude's init) and says so when they differ
@@ -113,9 +60,7 @@ func (n *Node) contextCompacted(id string) {
 // their schema keys in another order, all of it read.
 func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) string {
 	notice := n.missingPersonaMCP.ObserveStart(id, tools, eligible, space, n.logf)
-	n.mu.Lock()
-	added, gone := mcpcatalog.SwapTools(&n.assistantState.ctxTools, id, tools)
-	n.mu.Unlock()
+	added, gone := n.processes.SwapContextTools(id, tools)
 	if len(added)+len(gone) > 0 {
 		n.logger.Printf("assistant %s: tool catalog attribution event=catalog_change added_count=%d gone_count=%d added=%v gone=%v: its prompt cache starts over", short(id), len(added), len(gone), added, gone)
 	}
@@ -173,7 +118,7 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd())); dir != "" {
 		params["cwd"] = dir
 	}
-	if q := strings.TrimSpace(query); q != "" {
+	if q := assistant.CleanContextQuery(query); q != "" {
 		params["query"], _ = clipBytes(q, 4096)
 	}
 	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {

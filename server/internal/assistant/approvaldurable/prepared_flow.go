@@ -10,11 +10,11 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -154,7 +154,7 @@ func (v Prepared) Publish(ctx context.Context, ix proto.Interaction, op approval
 	}
 	steps, jp := v.p.Journal()
 	if err := steps.Start(jp, ctx, ix, waitingUntil); err != nil {
-		v.p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+		v.p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 		return err
 	}
 	draft := cardbook.NewDraft(ix, time.Time{}).Prepared(cardbook.NewRetained(v.p.RunCtx(), op, durable, deadline)).Kept(v.p.Windows(), false)

@@ -33,7 +33,7 @@ func (s *Service) recoverTaskInboxEvents(ctx context.Context) {
 
 // taskInboxTurnEnded handles only server-recorded deliveries to this recipient,
 // not a task's unrelated owner input, an old answer, or a user's explicit stop.
-func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Session, items []proto.Item, silent bool) bool {
+func (s *Service) taskInboxTurnEnded(ctx context.Context, t todobook.Todo, last proto.Session, items []proto.Item, silent bool) bool {
 	_, items = splitLastTurn(items)
 	for _, it := range items {
 		if it.Kind == proto.KindNotice && it.Text == userStoppedNotice {
@@ -78,14 +78,14 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Ses
 		return matched
 	}
 	for _, e := range retry {
-		current, ok := s.todoNow(t.ID)
+		current, ok := s.book().Now(t.ID)
 		var sendErr error
 		switch {
 		case !ok || !taskOpen(current):
 			sendErr = errors.New("the task is no longer open")
 		case current.Supervision != nil && current.Supervision.StateOf(current) == todobook.ReviewNeedsUser:
 			sendErr = errors.New("the task now waits for the owner")
-		case !slices.ContainsFunc(current.Agents, func(a TodoAgent) bool {
+		case !slices.ContainsFunc(current.Agents, func(a todobook.TodoAgent) bool {
 			return a.MachineID == e.Machine && a.SessionID == e.Session && a.ReleasedAt == nil && a.DismissedAt == nil
 		}):
 			sendErr = errors.New("the event's agent is no longer assigned to the task")
@@ -110,7 +110,7 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Ses
 
 // raiseInboxEventFailure retires read-only PR events without waking the supervisor; blocking events escalate (#draft-pr-noise).
 func (s *Service) raiseInboxEventFailure(ctx context.Context, e turns.TaskInboxEvent) {
-	t, ok := s.todoNow(e.Todo)
+	t, ok := s.book().Now(e.Todo)
 	if !ok {
 		s.signal(inboxUnhandledSignal(e))
 		return

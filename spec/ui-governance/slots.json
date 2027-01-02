@@ -534,6 +534,7 @@
       "surface": "settings-appearance",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/DevMode/DevModeViews.swift": {"containers": ["DevModeSection"], "bindings": ["showTouchesRow"]},
         "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]},
         "apple/Persona/Views/Settings/LabsSettingsView.swift": {"containers": ["LabsSettingsView"], "bindings": ["phoneChatsTrial"]},
         "apple/Persona/Views/Settings/SettingsView.swift": {"bindings": ["SettingsSwitchRow"]}

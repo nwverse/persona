@@ -156,29 +156,32 @@ test('phone_device_info includes build metadata and sanitized runtime hub diagno
   assert.equal(sanitizeHubHost('https://user:pass@hub.example.com:8443/path?token=abc'), 'hub.example.com:8443');
 });
 
-test('Health & Workouts tools cover summary, locked snapshot cache, writes, types, samples, sources, watch, and workouts', async () => {
+test('Health & Workouts tools cover summary, locked snapshot cache, writes, types, samples, sources, watch, and workouts', async (t) => {
+  // Start at 00:30 local time, but keep Date.now() advancing for waitFor deadlines.
+  const midnight = new Date(2026, 11, 2).getTime();
+  const now = midnight + 30 * 60000;
+  const started = performance.now();
+  t.mock.method(Date, 'now', () => now + Math.floor(performance.now() - started));
   const { device, callTool, confirmations, backing, context } = await bindFullDevice();
-  const now = Date.now();
-  const oneHourAgo = now - 3600000;
   native.healthSamples = [
     {
       dataType: { id: 1001 },
       dataSourceId: 'com.huawei.health',
-      startTime: oneHourAgo,
+      startTime: midnight,
       endTime: now,
       fields: { step: 4200, distance: 3100, calorie: 215000 }
     },
     {
       dataType: { id: 1002 },
       dataSourceId: 'com.huawei.watch',
-      startTime: oneHourAgo,
+      startTime: midnight,
       endTime: now,
       fields: { bpm: 72 }
     },
     {
       dataType: { id: 1003 },
       dataSourceId: 'com.huawei.watch',
-      startTime: oneHourAgo,
+      startTime: midnight,
       endTime: now,
       fields: { restBpm: 58 }
     }
@@ -187,9 +190,9 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
     {
       dataType: { id: 3001 },
       dataSourceId: 'com.huawei.watch',
-      startTime: now - 8 * 3600000,
-      endTime: now - 3600000,
-      summaries: { fallAsleepTime: now - 8 * 3600000, wakeupTime: now - 3600000, duration: 25200 }
+      startTime: midnight - 7 * 3600000,
+      endTime: midnight,
+      summaries: { fallAsleepTime: midnight - 7 * 3600000, wakeupTime: midnight, duration: 25200 }
     }
   ];
   native.healthWorkouts = [
@@ -246,6 +249,7 @@ test('Health & Workouts tools cover summary, locked snapshot cache, writes, type
   const locked = lockedRes.json();
   assert.equal(locked.source, 'snapshot');
   assert.ok(locked.as_of);
+  assert.deepEqual(locked.data.map((row) => row.date), ['2026-12-02']);
   assert.equal(locked.data[0].steps, 4200);
   assert.equal(locked.data[0].heart_rate.average, 72);
   assert.equal(locked.data[0].partial, true);

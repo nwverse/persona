@@ -91,7 +91,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 		add(handoffCandidate{machine: machine, session: id, role: handoffRoleLeader, title: leaderNames[id]})
 	}
 	if todoID != "" {
-		if t, ok := s.todoNow(todoID); ok && t.DoneAt == nil && !t.Cancelled() {
+		if t, ok := s.book().Now(todoID); ok && t.DoneAt == nil && !t.Cancelled() {
 			sup, isAgentLeader := "", false
 			if t.Supervision != nil && t.Supervision.Supervisor != "" {
 				sup = t.Supervision.Supervisor

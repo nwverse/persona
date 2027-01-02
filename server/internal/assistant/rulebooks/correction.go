@@ -65,7 +65,7 @@ func (c *Component) Correction(ctx context.Context, machine, session string, now
 	}
 	l := a.snapshot.Load()
 	if l == nil {
-		if !c.host.StoreInstalled() {
+		if !c.storeInstalled() {
 			return ""
 		}
 		read, cancel := context.WithTimeout(ctx, time.Second)
@@ -79,7 +79,7 @@ func (c *Component) Correction(ctx context.Context, machine, session string, now
 		l = a.publish(&loaded)
 	}
 	t := auditTarget{Machine: machine, Session: session}
-	if session != c.host.MainConversation(ctx) {
+	if session != c.host.Settings(ctx).main {
 		t.Direction = session
 	}
 	i, _ := l.candidate(t, a.cfg, now, nil)

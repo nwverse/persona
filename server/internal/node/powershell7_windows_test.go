@@ -499,11 +499,12 @@ func TestPowerShell7PanePolicyAndExitEvidence(t *testing.T) {
 	if err := windowsPaneShellError(windowsPaneShellDecision(true, "pwsh.exe", nil, "")...); err != nil {
 		t.Fatal(err)
 	}
-	p := &startProbe{startFile: `C:\node\agent-start-one.ps1`, launcher: "custom"}
-	if err, _ := p.verdict("__PERSONA_START_EXIT__:agent-start-one.ps1:23", func() bool { return true }); err == nil {
+	p := testShellProbe("", "", "custom", "", nil)
+	p.TypedLine(`C:\node\agent-start-one.ps1`, "")
+	if err, _ := p.Verdict("__PERSONA_START_EXIT__:agent-start-one.ps1:23", func() bool { return true }); err == nil {
 		t.Fatal("exited CLI still waits for readiness")
 	}
-	if err, _ := p.verdict("__PERSONA_START_EXIT__:agent-start-other.ps1:23", func() bool { return true }); err != nil {
+	if err, _ := p.Verdict("__PERSONA_START_EXIT__:agent-start-other.ps1:23", func() bool { return true }); err != nil {
 		t.Fatal("old evidence ended current start")
 	}
 }
@@ -517,8 +518,8 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	t.Setenv("PERSONA_PWSH_TEST_RECORD", record)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
 	n, _ := testNode(t)
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy().bin = program
+	n.runtimeHost = testRuntimeHost(t, "test", "runtime.sock")
+	stageAgy(t, n.runtimeHost, "builtin", 0, program)
 	params := proto.ModelRunParams{Launcher: "builtin-agy-test", Model: "model ' $[]", Effort: "high", Prompt: "exact 中文\r\n' $[]", System: "isolated system"}
 	answer, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded})
 	if err != nil || answer.Text != "agy-ok" {

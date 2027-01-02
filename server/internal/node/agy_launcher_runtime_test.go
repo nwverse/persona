@@ -13,7 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -444,7 +447,7 @@ func TestAgyStartResolvesSuffixedModelEffort(t *testing.T) {
 	n, _, home := herdrNode(t)
 	catalog, _ := fakeAgyModels(t, home)
 	writeFile(t, catalog, "example-medium\tExample (Medium)\nexample-high\tExample (High)\nexample-xhigh\tExample (XHigh)\n")
-	ctx := withStartHost(t.Context(), proto.EngineHerdr)
+	ctx := startflow.WithHost(t.Context(), proto.EngineHerdr)
 	model, err := n.agyPaneStartModel(ctx, agyAgent, "example-medium", "high")
 	if err != nil || model != "example-high" {
 		t.Fatalf("mismatched effort did not select its advertised variant: %q, %v", model, err)
@@ -764,7 +767,7 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			return map[string]any{"agent": "agy", "models": []map[string]any{{"id": "acct-model"}}}, nil
 		case "session.check_resume":
 			var p struct {
-				Channel agyChannelSpec `json:"channel"`
+				Channel panebind.ChannelSpec `json:"channel"`
 			}
 			_ = json.Unmarshal(raw, &p)
 			switch p.Channel.Env["AGY_ACCOUNT"] {
@@ -865,7 +868,7 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			t.Fatalf("%s: assistantRuntime != nil, want nil", name)
 		}
 		if ch, err := n.agyChannelForRuntime(t.Context(), companion, name); err != nil || ch != nil {
-			t.Fatalf("%s: agyChannelFor = (%+v, %v), want (nil, nil)", name, ch, err)
+			t.Fatalf("%s: AgyChannelFor = (%+v, %v), want (nil, nil)", name, ch, err)
 		}
 	}
 
@@ -939,8 +942,8 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	}
 	sends := host.got("session.send")
 	var resumed struct {
-		Session string         `json:"session_id"`
-		Channel agyChannelSpec `json:"channel"`
+		Session string               `json:"session_id"`
+		Channel panebind.ChannelSpec `json:"channel"`
 	}
 	if len(host.got("session.start")) != 1 || len(sends) != 2 || json.Unmarshal(sends[1], &resumed) != nil || resumed.Session != sid || resumed.Channel.Env["AGY_ACCOUNT"] != "b" {
 		t.Fatal("resume must send the original session to account B without starting another session")

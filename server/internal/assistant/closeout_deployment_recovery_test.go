@@ -14,6 +14,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func setPRStatusForTest(s *Service, id string, status *stages.TodoPRStatus) {
+	cur, ok := s.book().Resident(id)
+	if !ok {
+		return
+	}
+	st := stages.TodoStage{
+		Stage: cur.Stage, Kind: cur.StageKind, Verified: cur.StageVerified,
+		PR: cur.PRURL, PRs: cur.PRs, PRStatus: status, Delivery: cur.Delivery,
+		Phase: cur.Phase, WaitState: cur.WaitState, RuntimeAt: cur.RuntimeAt, Check: cur.Check,
+	}
+	s.book().SetStage(id, st)
+}
+
 func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 	for _, sibling := range []string{"none", "settled", "working", "missing", "late recovery", "already serving", "read idle", "artifact head", "long wait", "new native turn", "new native turn before the park"} {
 		t.Run(sibling, func(t *testing.T) {
@@ -21,9 +34,7 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 			stopped := now.Add(-time.Minute)
 			if sibling == "late recovery" {
 				stopped = now.Add(-2 * time.Hour)
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Agents[0].LinkedAt = stopped.Add(-time.Hour)
-				s.todos.mu.Unlock()
+				bookEditRow(s, task.ID, func(r *todobook.Todo) { r.Agents[0].LinkedAt = stopped.Add(-time.Hour) })
 			}
 			report, _ := json.Marshal(map[string]any{"kind": "progress", "phase": "working", "text": "The PR is ready; local deployment is pending."})
 			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, report, stopped.Add(-time.Minute)); err != nil {
@@ -36,13 +47,12 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 					st.Phase = assistantwire.TaskPhaseReviewing
 				}
 			})
-			s.todos.mu.Lock()
-			row := s.todos.todos[task.ID]
-			row.PRStatus = &stages.TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now}
+			setPRStatusForTest(s, task.ID, &stages.TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now})
 			if sibling != "none" && sibling != "late recovery" && sibling != "already serving" && sibling != "read idle" && sibling != "artifact head" && sibling != "long wait" && !strings.HasPrefix(sibling, "new native turn") {
-				row.Agents = append(row.Agents, TodoAgent{MachineID: c.MachineID, SessionID: "settled-helper", Source: "spawned", Via: c.MachineID + "/" + c.SessionID, LinkedAt: stopped.Add(-time.Hour)})
+				bookEditRow(s, task.ID, func(row *todobook.Todo) {
+					row.Agents = append(row.Agents, todobook.TodoAgent{MachineID: c.MachineID, SessionID: "settled-helper", Source: "spawned", Via: c.MachineID + "/" + c.SessionID, LinkedAt: stopped.Add(-time.Hour)})
+				})
 			}
-			s.todos.mu.Unlock()
 			reply := automaticCloseout("Wait for deployment batch 20300101T120000-123456, PR head "+commit[:10], "", nil)
 			if sibling == "artifact head" {
 				reply = automaticCloseout("Wait for deployment batch 20300101T120000-123456", "pr "+pr+" PR head "+commit[:10], nil)
@@ -152,9 +162,7 @@ func TestCloseoutStopDistinguishesJitterAndUnchangedRevFromNewerTurn(t *testing.
 			}
 			pr, commit := "https://github.com/nwverse/persona/pull/42", "aabbccdd11"+strings.Repeat("a", 30)
 			changeStage(t, s, task.ID, func(st *stages.TodoStage) { st.PR, st.Kind = pr, "code" })
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].PRStatus = &stages.TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now}
-			s.todos.mu.Unlock()
+			setPRStatusForTest(s, task.ID, &stages.TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now})
 			reply := automaticCloseout("Wait for deployment batch 20300101T120000-123456, PR head "+commit[:10], "", nil)
 			c.Status, c.State, c.UpdatedAt, c.Rev, c.LastText = proto.StatusDone, proto.StateIdle, stopped, tc.initRev, reply
 			f.setSessions(c.MachineID, c)
@@ -206,9 +214,7 @@ func TestCloseoutStopDistinguishesJitterAndUnchangedRevFromNewerTurn(t *testing.
 func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 	s, f, task, c, now := runtimeWaitFixture(t)
 	stopped := now.Add(-2 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Agents[0].LinkedAt = stopped.Add(-time.Hour)
-	s.todos.mu.Unlock()
+	bookEditRow(s, task.ID, func(r *todobook.Todo) { r.Agents[0].LinkedAt = stopped.Add(-time.Hour) })
 	raw, _ := json.Marshal(map[string]any{"kind": "progress", "phase": "working", "text": "Preparing deployment verification"})
 	if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, stopped.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
@@ -299,29 +305,26 @@ func TestShortDeploymentHeadRequiresFreshUniqueTaskBinding(t *testing.T) {
 					st.RuntimeAt = stopped.Add(time.Minute)
 				}
 			})
-			s.todos.mu.Lock()
-			row := s.todos.todos[task.ID]
-			row.PRStatus = &fact
-			if scenario == "before link" {
-				row.Agents[0].LinkedAt = now
-			}
 			if scenario == "unreported owner instruction" {
-				if !row.Supervision.RecordOwnerInstruction(c.MachineID, c.SessionID, assistantwire.OwnerInputApp, "new-instruction", "Continue with the updated scope", now) {
-					s.todos.mu.Unlock()
-					t.Fatal("fixture did not register the verified owner instruction")
+				if _, err := s.book().RecordOwnerInstruction(t.Context(), task.ID, c.MachineID, c.SessionID, assistantwire.OwnerInputApp, "new-instruction", "Continue with the updated scope", now, s.supervisionDB(), s.todoDB() != nil); err != nil {
+					t.Fatal(err)
 				}
 			}
+			if scenario == "before link" {
+				bookEditRow(s, task.ID, func(row *todobook.Todo) { row.Agents[0].LinkedAt = now })
+			}
+			stage := stages.TodoStage{PRStatus: &fact}
 			if scenario == "foreign artifact" {
-				row.PRs = append(row.PRs, "https://github.com/example/project/pull/9")
+				stage.PRs = []string{"https://github.com/example/project/pull/9"}
 			}
 			if scenario == "ambiguous heads" {
 				other := fact
 				other.URL = "https://github.com/nwverse/persona/pull/43"
 				other.HeadOID = commit[:10] + strings.Repeat("c", 30)
-				row.PRs = append(row.PRs, other.URL)
-				row.OtherPRs = []stages.TodoPRStatus{other}
+				stage.PRs = []string{other.URL}
+				stage.EarlierPRStatus = map[string]stages.TodoPRStatus{other.URL: other}
 			}
-			s.todos.mu.Unlock()
+			s.book().SetStage(task.ID, stage)
 			artifact := ""
 			if scenario == "foreign artifact" {
 				text = "Wait for deployment batch 20300101T120000-123456"
@@ -349,9 +352,7 @@ func TestProgressThenDatedCloseoutKeepsOriginalInstant(t *testing.T) {
 			stopped := now.Add(-time.Minute)
 			if late {
 				stopped = now.Add(-2 * time.Hour)
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Agents[0].LinkedAt = stopped.Add(-time.Hour)
-				s.todos.mu.Unlock()
+				bookEditRow(s, task.ID, func(r *todobook.Todo) { r.Agents[0].LinkedAt = stopped.Add(-time.Hour) })
 			}
 			deadline := stopped.Add(10 * time.Minute)
 			changeStage(t, s, task.ID, func(st *stages.TodoStage) {
@@ -397,9 +398,7 @@ func TestRecoveredWaitReasonUsesByteLimitAndKeepsDeploymentSHA(t *testing.T) {
 				if scenario == "late deployment intent" {
 					waiting = padding + " Wait for deployment batch 20300101T120000-123456, PR head " + commit[:10]
 				}
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = &stages.TodoPRStatus{URL: "https://github.com/nwverse/persona/pull/42", State: "open", HeadOID: commit, CheckedAt: now}
-				s.todos.mu.Unlock()
+				setPRStatusForTest(s, task.ID, &stages.TodoPRStatus{URL: "https://github.com/nwverse/persona/pull/42", State: "open", HeadOID: commit, CheckedAt: now})
 			}
 			if len(waiting) <= 600 {
 				t.Fatal("fixture must exceed 600 bytes")

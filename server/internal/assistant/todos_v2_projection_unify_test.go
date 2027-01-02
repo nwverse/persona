@@ -51,43 +51,41 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	agedReviewID := e.leaderTask("Aged pending review", "conv_lead_a")
 	e.worked(agedReviewID)
 	agedSince := now.Add(-15 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[agedReviewID].CreatedAt = agedSince.Add(-time.Hour)
-	e.s.todos.todos[agedReviewID].UpdatedAt = agedSince
-	e.s.todos.todos[agedReviewID].Supervision.State = todobook.ReviewPending
-	e.s.todos.todos[agedReviewID].Supervision.PendingSince = &agedSince
-	e.s.todos.todos[agedReviewID].Supervision.UpdatedAt = agedSince
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, agedReviewID, func(t *todobook.Todo) {
+		t.CreatedAt = agedSince.Add(-time.Hour)
+		t.UpdatedAt = agedSince
+		t.Supervision.State = todobook.ReviewPending
+		t.Supervision.PendingSince = &agedSince
+		t.Supervision.UpdatedAt = agedSince
+	})
 
 	// 2. Task in pending_review for 4h (< 12h custom SLA): review, as the board files it (#23982), NOT needs_you yet.
 	freshReviewID := e.leaderTask("Fresh pending review", "conv_lead_a")
 	e.worked(freshReviewID)
 	freshSince := now.Add(-4 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[freshReviewID].CreatedAt = freshSince.Add(-time.Hour)
-	e.s.todos.todos[freshReviewID].UpdatedAt = freshSince
-	e.s.todos.todos[freshReviewID].Supervision.State = todobook.ReviewPending
-	e.s.todos.todos[freshReviewID].Supervision.PendingSince = &freshSince
-	e.s.todos.todos[freshReviewID].Supervision.UpdatedAt = freshSince
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, freshReviewID, func(t *todobook.Todo) {
+		t.CreatedAt = freshSince.Add(-time.Hour)
+		t.UpdatedAt = freshSince
+		t.Supervision.State = todobook.ReviewPending
+		t.Supervision.PendingSince = &freshSince
+		t.Supervision.UpdatedAt = freshSince
+	})
 
 	// 3. Idle task (> 5h) with an active persistent blocker: projected into waiting, NOT stuck.
 	blockedID := e.leaderTask("Blocked by upstream PR", "conv_lead_a")
 	e.worked(blockedID)
 	idleSince := now.Add(-5 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[blockedID].CreatedAt = idleSince.Add(-time.Hour)
-	e.s.todos.todos[blockedID].UpdatedAt = idleSince
-	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleSince
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, blockedID, func(t *todobook.Todo) {
+		t.CreatedAt = idleSince.Add(-time.Hour)
+		t.UpdatedAt = idleSince
+		t.Supervision.UpdatedAt = idleSince
+	})
 	mustAddTodoBlocker(t, ctx, e.s, blockedID, todoBlockerKindPRMerged, "https://github.com/example/upstream/pull/42", "")
 
 	// 4. Someday task: excluded from open counts in both direction tree and board projection.
 	somedayID := e.leaderTask("Deferred someday task", "conv_lead_a")
 	somedayUntil := now.Add(7 * 24 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[somedayID].SomedayUntil = &somedayUntil
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, somedayID, func(t *todobook.Todo) { t.SomedayUntil = &somedayUntil })
 
 	tree := e.s.directionTree(ctx, now)
 	var leadDir *treeDirection
@@ -156,35 +154,35 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 	agedReviewID := e.leaderTask("Review SLA breached", "conv_lead_a")
 	e.worked(agedReviewID)
 	agedAt := now.Add(-15 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[agedReviewID].CreatedAt = agedAt.Add(-time.Hour)
-	e.s.todos.todos[agedReviewID].UpdatedAt = agedAt
-	e.s.todos.todos[agedReviewID].Supervision.State = todobook.ReviewPending
-	e.s.todos.todos[agedReviewID].Supervision.PendingSince = &agedAt
-	e.s.todos.todos[agedReviewID].Supervision.UpdatedAt = agedAt
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, agedReviewID, func(t *todobook.Todo) {
+		t.CreatedAt = agedAt.Add(-time.Hour)
+		t.UpdatedAt = agedAt
+		t.Supervision.State = todobook.ReviewPending
+		t.Supervision.PendingSince = &agedAt
+		t.Supervision.UpdatedAt = agedAt
+	})
 
 	// 2. pending_review aged 4h (< 12h SLA): still Working -> no stuck report.
 	freshReviewID := e.leaderTask("Review within SLA", "conv_lead_a")
 	e.worked(freshReviewID)
 	freshAt := now.Add(-4 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[freshReviewID].CreatedAt = freshAt.Add(-time.Hour)
-	e.s.todos.todos[freshReviewID].UpdatedAt = freshAt
-	e.s.todos.todos[freshReviewID].Supervision.State = todobook.ReviewPending
-	e.s.todos.todos[freshReviewID].Supervision.PendingSince = &freshAt
-	e.s.todos.todos[freshReviewID].Supervision.UpdatedAt = freshAt
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, freshReviewID, func(t *todobook.Todo) {
+		t.CreatedAt = freshAt.Add(-time.Hour)
+		t.UpdatedAt = freshAt
+		t.Supervision.State = todobook.ReviewPending
+		t.Supervision.PendingSince = &freshAt
+		t.Supervision.UpdatedAt = freshAt
+	})
 
 	// 3. Idle task with active persistent blocker: projected into Waiting -> no false stuck report.
 	blockedID := e.leaderTask("Waiting on external PR", "conv_lead_a")
 	e.worked(blockedID)
 	idleAt := now.Add(-6 * time.Hour)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[blockedID].CreatedAt = idleAt.Add(-time.Hour)
-	e.s.todos.todos[blockedID].UpdatedAt = idleAt
-	e.s.todos.todos[blockedID].Supervision.UpdatedAt = idleAt
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, blockedID, func(t *todobook.Todo) {
+		t.CreatedAt = idleAt.Add(-time.Hour)
+		t.UpdatedAt = idleAt
+		t.Supervision.UpdatedAt = idleAt
+	})
 	mustAddTodoBlocker(t, ctx, e.s, blockedID, todoBlockerKindPRMerged, "https://github.com/example/repo/pull/77", "")
 
 	got := e.reports(now, true)
@@ -217,23 +215,23 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 	somedayUntil := now.Add(48 * time.Hour)
 	doneAt := now.Add(-1 * time.Hour)
 
-	supFailed := Todo{
+	supFailed := todobook.Todo{
 		ID: "todo_sup_fail", Title: "Deploy service alpha", CreatedAt: failedAt.Add(-time.Minute), UpdatedAt: failedAt, DoneAt: &failedAt,
-		StartError: "dial timeout", Supervision: &Supervision{Supervisor: "conv_lead_a"},
+		StartError: "dial timeout", Supervision: &todobook.Supervision{Supervisor: "conv_lead_a"},
 	}
-	supersededFailed := Todo{
+	supersededFailed := todobook.Todo{
 		ID: "todo_superseded_fail", Title: "Fix widget #99123", CreatedAt: failedAt.Add(-2 * time.Minute), UpdatedAt: failedAt,
 		DoneAt: &failedAt, StartError: "temporary failure",
 	}
-	finishedReplacement := Todo{
+	finishedReplacement := todobook.Todo{
 		ID: "todo_finished_ok", Title: "Fix widget #99123", CreatedAt: doneAt.Add(-10 * time.Minute), UpdatedAt: doneAt, DoneAt: &doneAt,
 		DoneBy: db.DoneByReview,
 	}
-	somedayFailed := Todo{
+	somedayFailed := todobook.Todo{
 		ID: "todo_someday_fail", Title: "Someday failed task", CreatedAt: oldFailedAt.Add(-time.Minute), UpdatedAt: oldFailedAt,
 		DoneAt: &oldFailedAt, StartError: "offline", SomedayUntil: &somedayUntil,
 	}
-	failedList := []Todo{supFailed, supersededFailed, somedayFailed}
+	failedList := []todobook.Todo{supFailed, supersededFailed, somedayFailed}
 	allListed := []listedTodo{
 		{Todo: supFailed},
 		{Todo: supersededFailed},
@@ -254,9 +252,9 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 
 	// 2. snapshotDoneRuleWithConfig: honors custom PendingReviewSLAHours and CanWaitSLAHours.
 	agedPendingSince := now.Add(-15 * time.Hour)
-	agedPending := Todo{
+	agedPending := todobook.Todo{
 		ID: "todo_aged_pending", Title: "Aged pending review", CreatedAt: agedPendingSince.Add(-time.Hour), UpdatedAt: agedPendingSince,
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor: "conv_lead_a", State: todobook.ReviewPending, PendingSince: &agedPendingSince, UpdatedAt: agedPendingSince,
 		},
 	}
@@ -264,9 +262,9 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 		t.Fatalf("todos_v2=true aged pending_review (>12h SLA): want %q, got %q", ruleOwnerDecides, rule)
 	}
 	freshPendingSince := now.Add(-3 * time.Hour)
-	freshPending := Todo{
+	freshPending := todobook.Todo{
 		ID: "todo_fresh_pending", Title: "Fresh pending review", CreatedAt: freshPendingSince.Add(-time.Hour), UpdatedAt: freshPendingSince,
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor: "conv_lead_a", State: todobook.ReviewPending, PendingSince: &freshPendingSince, UpdatedAt: freshPendingSince,
 		},
 	}
@@ -277,7 +275,7 @@ func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 	// Can-wait decisions are visible before and after their urgency SLA.
 	canWaitFresh := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-6 * time.Hour), ForBriefing: true}}
 	canWaitAged := &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: acceptance.OutcomeDecide, Verdict: "Choose option", AskedAt: now.Add(-30 * time.Hour), ForBriefing: true}}
-	plainTodo := Todo{ID: "todo_cw", Title: "Can wait task", CreatedAt: now.Add(-40 * time.Hour), UpdatedAt: now.Add(-6 * time.Hour)}
+	plainTodo := todobook.Todo{ID: "todo_cw", Title: "Can wait task", CreatedAt: now.Add(-40 * time.Hour), UpdatedAt: now.Add(-6 * time.Hour)}
 	if rule, _ := snapshotDoneRuleWithConfig(plainTodo, nil, canWaitFresh, nil, nil, now, time.UTC, cfgV2); rule != ruleOwnerDecides {
 		t.Fatalf("todos_v2=true can_wait within 24h SLA must be visible as %q", ruleOwnerDecides)
 	}
@@ -297,12 +295,10 @@ func TestTodosV2TasksSnapshotUsesProjectedCanWait(t *testing.T) {
 		{"todo_escalated", 25 * time.Hour},
 	} {
 		at := now.Add(-decision.age)
-		s.todos.mu.Lock()
-		s.todos.todos[decision.id] = &Todo{ID: decision.id, Title: "Review a change", Origin: "conv_main",
+		seedTodoMap(s, map[string]*todobook.Todo{decision.id: {ID: decision.id, Title: "Review a change", Origin: "conv_main",
 			CreatedAt: at.Add(-time.Hour), UpdatedAt: at,
-			Supervision: &Supervision{State: todobook.ReviewNeedsUser, Supervisor: "conv_main", UpdatedAt: at,
-				Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Choose a rollout option"}}}}
-		s.todos.mu.Unlock()
+			Supervision: &todobook.Supervision{State: todobook.ReviewNeedsUser, Supervisor: "conv_main", UpdatedAt: at,
+				Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Choose a rollout option"}}}}})
 		acceptancetest.Put(s.accept, decision.id, acceptance.Ask{AskedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide,
 			Reason: "Choose a rollout option", Recommend: "Start with a pilot", ForBriefing: true})
 	}
@@ -333,12 +329,12 @@ func TestTodosV2TasksSnapshotUsesProjectedCanWait(t *testing.T) {
 
 func TestTodosV2ChildSummaryExcludesSomedayAndDeferredAttention(t *testing.T) {
 	items := []listedTodo{
-		{Todo: Todo{ID: "parent"}},
-		{Todo: Todo{ID: "immediate", PartOf: "parent"}},
-		{Todo: Todo{ID: "quiet", PartOf: "parent", Quiet: true}},
-		{Todo: Todo{ID: "deferred", PartOf: "parent"}},
-		{Todo: Todo{ID: "someday", PartOf: "parent"}},
-		{Todo: Todo{ID: "closed", PartOf: "parent"}},
+		{Todo: todobook.Todo{ID: "parent"}},
+		{Todo: todobook.Todo{ID: "immediate", PartOf: "parent"}},
+		{Todo: todobook.Todo{ID: "quiet", PartOf: "parent", Quiet: true}},
+		{Todo: todobook.Todo{ID: "deferred", PartOf: "parent"}},
+		{Todo: todobook.Todo{ID: "someday", PartOf: "parent"}},
+		{Todo: todobook.Todo{ID: "closed", PartOf: "parent"}},
 	}
 	views := []assistantwire.TodoSummary{
 		{Phase: assistantwire.TodoPhaseNeedsYou, Section: assistantwire.TodoListSectionNeedsYou},
@@ -398,27 +394,29 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 
 	// Wire parent-child relationships and distinct child states.
 	doneAt := now.Add(-1 * time.Hour)
-	s.todos.mu.Lock()
 	for _, id := range []string{childNeedsYou.ID, childWorking.ID, childOpen.ID, childDone.ID, childCancelled.ID} {
-		s.todos.todos[id].PartOf = parent.ID
+		bookEditFull(s, id, func(t *todobook.Todo) { t.PartOf = parent.ID })
 	}
-	s.todos.todos[grandchild.ID].PartOf = childOpen.ID
-
-	// childNeedsYou: supervision needs_user
-	s.todos.todos[childNeedsYou.ID].Supervision = &Supervision{
-		Supervisor: "conv_main", State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-30 * time.Minute),
-		Reviews: []TaskReview{{At: now.Add(-30 * time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "Approve design"}},
-	}
-	// childWorking: active working agent
-	s.todos.todos[childWorking.ID].Agents = []TodoAgent{{MachineID: "mac1", SessionID: "sess_work", LinkedAt: now.Add(-20 * time.Minute)}}
-	// childDone: completed
-	s.todos.todos[childDone.ID].DoneAt = timePtr(doneAt)
-	s.todos.todos[childDone.ID].DoneBy = db.DoneByReview
-	// childCancelled: cancelled
-	s.todos.todos[childCancelled.ID].DoneAt = timePtr(doneAt)
-	s.todos.todos[childCancelled.ID].DoneBy = db.DoneByCancelled
-	s.todos.todos[childCancelled.ID].CancelledAt = timePtr(doneAt)
-	s.todos.mu.Unlock()
+	bookEditFull(s, grandchild.ID, func(t *todobook.Todo) { t.PartOf = childOpen.ID })
+	bookEditFull(s, childNeedsYou.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{
+			Supervisor: "conv_main", State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-30 * time.Minute),
+			Reviews: []todobook.TaskReview{{At: now.Add(-30 * time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "Approve design"}},
+		}
+	})
+	bookEditFull(s, childWorking.ID, func(t *todobook.Todo) {
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac1", SessionID: "sess_work", LinkedAt: now.Add(-20 * time.Minute)}}
+	})
+	bookSetActiveSession(s, "mac1", "sess_work", childWorking.ID)
+	bookEditFull(s, childDone.ID, func(t *todobook.Todo) {
+		t.DoneAt = timePtr(doneAt)
+		t.DoneBy = db.DoneByReview
+	})
+	bookEditFull(s, childCancelled.ID, func(t *todobook.Todo) {
+		t.DoneAt = timePtr(doneAt)
+		t.DoneBy = db.DoneByCancelled
+		t.CancelledAt = timePtr(doneAt)
+	})
 
 	f.sessions["mac1"] = []proto.Session{{
 		MachineID: "mac1", SessionID: "sess_work", State: proto.StateWorking, UpdatedAt: now.Add(-5 * time.Minute),
@@ -479,11 +477,11 @@ func TestTodosV2ProjectionUnifyParentChildSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[onlyChild.ID].PartOf = allDoneParent.ID
-	s.todos.todos[onlyChild.ID].DoneAt = timePtr(doneAt)
-	s.todos.todos[onlyChild.ID].DoneBy = db.DoneByReview
-	s.todos.mu.Unlock()
+	bookEditFull(s, onlyChild.ID, func(t *todobook.Todo) {
+		t.PartOf = allDoneParent.ID
+		t.DoneAt = timePtr(doneAt)
+		t.DoneBy = db.DoneByReview
+	})
 
 	list2, err := s.listedTodos(ctx, false)
 	if err != nil {

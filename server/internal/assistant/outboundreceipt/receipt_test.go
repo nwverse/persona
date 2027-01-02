@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +19,7 @@ func TestSelectVerifiedSendAndDenial(t *testing.T) {
 	resolved := start.Add(30 * time.Second)
 	allow := &proto.Resolution{Allow: boolPtr(true)}
 	records := []db.InteractionRecord{receiptRecord("ix-sent", resolved, *allow)}
-	sends := []db.SentAsUser{{Action: "POST /conversations/example/messages", MessageRef: "om_sent", At: resolved.Add(time.Minute),
+	sends := []connectorwire.SentAsUser{{Action: "POST /conversations/example/messages", MessageRef: "om_sent", At: resolved.Add(time.Minute),
 		LetThrough: []byte(`{"kind":"card","interaction_id":"ix-sent"}`)}}
 	got := SelectAll(records, sends, time.Time{}, start, nil, func(id string) bool { return true })
 	if len(got) != 1 || got[0].Code != CodeSent || got[0].Title != "Message sent" {
@@ -34,7 +35,7 @@ func TestSelectVerifiedSendAndDenial(t *testing.T) {
 
 	for _, outcome := range []string{"outcome_unknown", "failed_or_unknown"} {
 		unkRec := []db.InteractionRecord{receiptRecord("ix-unk-"+outcome, resolved, *allow)}
-		unkSends := []db.SentAsUser{{Action: "message_send", At: resolved.Add(time.Minute),
+		unkSends := []connectorwire.SentAsUser{{Action: "message_send", At: resolved.Add(time.Minute),
 			LetThrough: []byte(`{"kind":"card","interaction_id":"ix-unk-` + outcome + `","outcome":"` + outcome + `"}`)}}
 		got = SelectAll(unkRec, unkSends, time.Time{}, start, nil, func(string) bool { return true })
 		if len(got) != 1 || got[0].Code != CodeUnknown {
@@ -58,7 +59,7 @@ func TestSelectLedgerRowWithoutOutcomeIsSuccessfulWrite(t *testing.T) {
 		{name: "external doc write", action: "github.issues.create", code: CodeActionCompleted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sends := []db.SentAsUser{{Action: tc.action, MessageRef: tc.ref, At: resolved.Add(time.Second),
+			sends := []connectorwire.SentAsUser{{Action: tc.action, MessageRef: tc.ref, At: resolved.Add(time.Second),
 				LetThrough: []byte(`{"kind":"card","interaction_id":"ix-reply"}`)}}
 			got := SelectAll([]db.InteractionRecord{rec}, sends, time.Time{}, start, nil, func(string) bool { return true })
 			if len(got) != 1 || got[0].Code != tc.code {
@@ -92,7 +93,7 @@ func TestSelectSkipsAssistantAnsweredAndClaimedCandidate(t *testing.T) {
 	resolved := start.Add(30 * time.Second)
 	auto := proto.Resolution{Allow: boolPtr(true), AnsweredBy: proto.AnsweredByAssistant}
 	records := []db.InteractionRecord{receiptRecord("ix-auto", resolved, auto)}
-	sends := []db.SentAsUser{{Action: "message_send", MessageRef: "om_auto", At: resolved.Add(time.Second),
+	sends := []connectorwire.SentAsUser{{Action: "message_send", MessageRef: "om_auto", At: resolved.Add(time.Second),
 		LetThrough: []byte(`{"kind":"card","interaction_id":"ix-auto"}`)}}
 	if got := SelectAll(records, sends, time.Time{}, start, nil, func(string) bool { return true }); len(got) != 0 {
 		t.Fatal("assistant-answered approval must not be described as an owner receipt, even with a send row")
@@ -113,7 +114,7 @@ func TestSelectDetachedApprovalUsesContinuationMarker(t *testing.T) {
 	resolved := time.Now().Add(-2 * time.Minute)
 	allow := true
 	rec := receiptRecord("ix-detached", resolved, proto.Resolution{Allow: &allow})
-	sends := []db.SentAsUser{{Action: "POST /conversations/c/messages", MessageRef: "om_1", At: resolved.Add(time.Minute),
+	sends := []connectorwire.SentAsUser{{Action: "POST /conversations/c/messages", MessageRef: "om_1", At: resolved.Add(time.Minute),
 		LetThrough: []byte(`{"kind":"card","interaction_id":"ix-detached"}`)}}
 	turnStart := resolved.Add(200 * time.Millisecond)
 	if got := SelectAll([]db.InteractionRecord{rec}, sends, time.Time{}, turnStart, nil, func(string) bool { return true }); len(got) != 0 {
@@ -141,7 +142,7 @@ func TestSelectAllReturnsEveryUnclaimedCard(t *testing.T) {
 	allow := true
 	a := receiptRecord("ix-a", t1, proto.Resolution{Allow: &allow})
 	b := receiptRecord("ix-b", t2, proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn})
-	sends := []db.SentAsUser{{Action: "POST /conversations/c/messages", MessageRef: "om_1", At: t1.Add(time.Second),
+	sends := []connectorwire.SentAsUser{{Action: "POST /conversations/c/messages", MessageRef: "om_1", At: t1.Add(time.Second),
 		LetThrough: []byte(`{"kind":"card","interaction_id":"ix-a"}`)}}
 	got := SelectAll([]db.InteractionRecord{a, b}, sends, time.Time{}, start, nil, func(string) bool { return true })
 	if len(got) != 2 {
@@ -153,7 +154,7 @@ func TestSelectAllDefersPendingAllowedAndDoesNotClaimID(t *testing.T) {
 	resolved := time.Now().Add(-time.Minute)
 	allow := true
 	rec := receiptRecord("ix-pending", resolved, proto.Resolution{Allow: &allow})
-	sends := []db.SentAsUser{{Action: "POST /conversations/c/messages", At: resolved.Add(time.Second),
+	sends := []connectorwire.SentAsUser{{Action: "POST /conversations/c/messages", At: resolved.Add(time.Second),
 		LetThrough: []byte(`{"kind":"card","interaction_id":"ix-pending","outcome":"pending"}`)}}
 	claims := map[string]bool{}
 	claim := func(id string) bool {

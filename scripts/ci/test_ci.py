@@ -120,7 +120,7 @@ class PathTests(unittest.TestCase):
         self.assertTrue(paths.select(["sdk/ts/src/wire.ts"])["runtimes"])
         # The shared Rust core: its own lane, and Android, whose tests load it.
         for filename in ["native/app-core/crates/persona-core/src/lib.rs", "spec/fixtures/continuity/append_and_gaps.json",
-                         "spec/fixtures/sync-driver/lifecycle.json", "scripts/ci/core.sh"]:
+                         "spec/fixtures/sync-driver/lifecycle.json", "scripts/ci/core.sh", "scripts/ci/trim-cargo-cache.py"]:
             self.assertTrue(paths.select([filename])["core"], filename)
         self.assertTrue(paths.select(["native/app-core/Cargo.lock"])["android"])
         # The generated ArkTS codec and its host tests run in the same lane as the core they encode for (#7450).
@@ -778,6 +778,12 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
+            # #52660, #53167: read-only AI PR review workflow (authorized solely for this file via a targeted
+            # repository Actions event policy; opt-in via AI_REVIEW_AUTO_ENABLED or ai-review label; checks out
+            # only the trusted default branch).
+            'ai-review.yml': {'pull_request_target': {'types': [
+                'opened', 'reopened', 'synchronize', 'ready_for_review', 'labeled', 'unlabeled',
+            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
@@ -916,7 +922,7 @@ class ManualWorkflowTests(unittest.TestCase):
         # set here would create the missing directory itself and mask the runner failure.
         workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
         for name, job in [('pr-fast-guards', 'static'), ('ui-governance', 'governance'),
-                          ('android-release-compile', 'changes')]:
+                          ('android-release-compile', 'changes'), ('ai-review', 'review')]:
             with self.subTest(workflow=name), tempfile.TemporaryDirectory() as tmp:
                 workflow = yaml.load((workflows / (name + '.yml')).read_text(), Loader=yaml.BaseLoader)
                 steps = workflow['jobs'][job]['steps']

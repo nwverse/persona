@@ -14,7 +14,6 @@ import (
 
 type supervisorRunsHost struct {
 	Host
-	models *models.Component
 }
 
 func (h supervisorRunsHost) ConversationMachine(context.Context, string) string {
@@ -24,8 +23,6 @@ func (h supervisorRunsHost) ConversationMachine(context.Context, string) string 
 func (h supervisorRunsHost) NodeSession(string, string) (proto.Session, bool) {
 	return proto.Session{}, false
 }
-
-func (h supervisorRunsHost) Models() *models.Component { return h.models }
 
 type supervisorRunsModelsHost struct {
 	models.Host
@@ -58,7 +55,7 @@ func TestSupervisorRunsMainPurpose(t *testing.T) {
 		}
 	}
 
-	runs := New(supervisorRunsHost{models: component})
+	runs := New(supervisorRunsHost{}, WithCollaborators(nil, func() *models.Component { return component }))
 	model, effort := runs.SupervisorRuns(ctx, "main-unlisted", SupervisorMain)
 	if model != "main-model" || effort != "medium" {
 		t.Fatalf("main fallback ran on %q/%q, want main-model/medium", model, effort)

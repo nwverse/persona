@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 func larkCLIRecallScript(t *testing.T, deleteBody string) (bin, deleteLog string) {
@@ -111,7 +111,7 @@ func TestLarkCLISentLedgerCanRecallAndRecallRouteEndToEnd(t *testing.T) {
 	phone := deviceToken("dev_phone", roleFull)
 
 	// Record rows covering bot/user recallable rows and non-recallable cases.
-	botID, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+	botID, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:         now.Add(-time.Hour),
 		Connector:  cliwire.ConnectorID,
 		Action:     "message_send",
@@ -123,7 +123,7 @@ func TestLarkCLISentLedgerCanRecallAndRecallRouteEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	userID, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+	userID, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:         now.Add(-30 * time.Minute),
 		Connector:  cliwire.ConnectorID,
 		Action:     "message_send",
@@ -135,20 +135,20 @@ func TestLarkCLISentLedgerCanRecallAndRecallRouteEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noRefID, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	noRefID, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:        now.Add(-time.Hour),
 		Connector: cliwire.ConnectorID,
 		Action:    "message_send",
 		Target:    json.RawMessage(`{"chat":"oc_example_group","identity":"bot"}`),
 	})
-	tooOldID, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	tooOldID, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:         now.Add(-25 * time.Hour),
 		Connector:  cliwire.ConnectorID,
 		Action:     "message_send",
 		Target:     json.RawMessage(`{"chat":"oc_example_group","identity":"bot"}`),
 		MessageRef: "om_example_old",
 	})
-	wrongActionID, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	wrongActionID, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:         now.Add(-time.Hour),
 		Connector:  cliwire.ConnectorID,
 		Action:     "POST /conversations/c1/messages",
@@ -220,7 +220,7 @@ func TestLarkCLIRecallRouteDisabledConnectorAndErrors(t *testing.T) {
 
 	t.Run("disabled connector hides can_recall and returns 503", func(t *testing.T) {
 		h, st, _, now := newLarkCLIRecallManager(t, `printf '{"ok":true,"data":{}}\n'`, 0)
-		id, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+		id, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 			At:         now.Add(-time.Minute),
 			Connector:  cliwire.ConnectorID,
 			Action:     "message_send",
@@ -344,7 +344,7 @@ func TestLarkCLIRecallRouteDisabledConnectorAndErrors(t *testing.T) {
 				sentRecallTimeout = tc.timeout
 				t.Cleanup(func() { sentRecallTimeout = prev })
 			}
-			id, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+			id, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 				At:         now.Add(-time.Minute),
 				Connector:  cliwire.ConnectorID,
 				Action:     "message_send",

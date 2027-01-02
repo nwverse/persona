@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,14 +63,14 @@ func (d *deadlineWatchDevices) CallNode(ctx context.Context, machine, method str
 	return d.h.DeviceCall(ctx, assistant.DeviceCall{Device: machine, Method: method, Params: args})
 }
 
-func getTodoWaitState(t *testing.T, svc *assistant.Service, todoID string) assistant.Todo {
+func getTodoWaitState(t *testing.T, svc *assistant.Service, todoID string) todobook.Todo {
 	t.Helper()
 	code, body := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/v1/todos = %d: %s", code, body)
 	}
 	var list struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {
 		t.Fatalf("unmarshal todos: %v", err)
@@ -80,7 +81,7 @@ func getTodoWaitState(t *testing.T, svc *assistant.Service, todoID string) assis
 		}
 	}
 	t.Fatalf("todo %s not found", todoID)
-	return assistant.Todo{}
+	return todobook.Todo{}
 }
 
 func TestReportedFractionalSecondWaitDeadlineParksAndWakes(t *testing.T) {

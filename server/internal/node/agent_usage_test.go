@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -129,7 +130,7 @@ func TestAgentUsageOnFinishedSubagents(t *testing.T) {
 	}
 	appendUsageLines(t, b2, usageReply("b2r2", "claude-opus-5-5", `{"input_tokens":2,"output_tokens":7}`))
 	hub := withHub(t, n)
-	if err := n.watch(id, 7); err != nil {
+	if err := n.WatchFor(context.Background(), id, 7); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)

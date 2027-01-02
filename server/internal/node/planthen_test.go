@@ -123,7 +123,7 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 		}
 	}
 	before, _ := recordtest.New(map[string]recordtest.Row{"old": {DispatchReadonly: true}}).Snapshot("old")
-	n.state.StartOtherAgent("fresh", n.resolveAlias, record.NewStartPlace(recordwire.StartHost{}, before.Clear(""), nil), "claude", "/work/repo", "", "", false)
+	n.state.StartOtherAgent("fresh", n.ResolveAlias, record.NewStartPlace(recordwire.StartHost{}, before.Clear(""), nil), "claude", "/work/repo", "", "", false)
 	if !recordtest.Of(n.state, "fresh").DispatchReadonly {
 		t.Fatal("Clear Context dropped DispatchReadonly")
 	}
@@ -263,7 +263,7 @@ func (m *modeTerminal) listed() string {
 // pane on the same connection, and never makes a session that may not write writable.
 func TestFailedModeReadKeepsNewFailure(t *testing.T) {
 	live := func(n *Node) { n.readLive(context.Background(), "w1:p1") }
-	dialog := func(n *Node) { n.readDialogFor("w1:p1", &paneDialog{session: sidA}, false) }
+	dialog := func(n *Node) { n.readDialogFor("w1:p1", seedDialog(n, sidA, "w1:p1", "", time.Now()), false) }
 	stay := func(*testing.T, *modeTerminal) {}
 	fail := func(t *testing.T, m *modeTerminal) { m.failChange(t, "default") }
 	put := func(change func(*recordtest.Row)) func(*testing.T, *modeTerminal) {

@@ -82,7 +82,7 @@ type adapter struct {
 
 // New reads the config file and the key. It answers not_signed_in when no profile is usable.
 func New(c Config) (core.Adapter, error) {
-	ini := core.ParseINI(c.ConfigFile)
+	ini := core.ParseINI(unfoldConfig(c.ConfigFile))
 	if len(ini) == 0 {
 		return nil, core.NotSignedIn("The OCI config file is missing or has no profile.")
 	}

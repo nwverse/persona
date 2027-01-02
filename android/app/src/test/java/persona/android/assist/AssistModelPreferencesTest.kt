@@ -1,5 +1,6 @@
 package persona.android.assist
 
+import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -18,7 +19,7 @@ import persona.core.contracts.api.LauncherModels
 import persona.core.contracts.api.OrchestratorSpec
 
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class AssistModelPreferencesTest {
     @Test
     fun persistsChoicePerHubScopeAndClearsToDefaultCleanly() {

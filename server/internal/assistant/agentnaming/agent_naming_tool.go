@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -54,7 +55,7 @@ func (s *Component) ToolAutoname(ctx context.Context, machine, self string, args
 		ix.Cwd = conv.Cwd
 	}
 	r, err := s.host.Ask(ctx, ix)
-	if s.host.UserSpoke(err) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing was renamed.", nil
 	}
 	if err != nil {

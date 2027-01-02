@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,7 +28,7 @@ func freshBranch(t *testing.T) (n *Node, f *fakeHerdr, branch string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := recordtest.Get(n.state, branch); !st.FreshFork || !n.freshFork(branch) {
+	if st, _ := recordtest.Get(n.state, branch); !st.FreshFork || !n.sessionLaunch.Branches(&n.mu, n.state).Pending(branch) {
 		t.Fatalf("a new branch is not marked fresh in its state: %+v", st)
 	}
 	return n, f, branch
@@ -38,10 +40,10 @@ func freshBranch(t *testing.T) (n *Node, f *fakeHerdr, branch string) {
 func TestBranchStaysFreshAcrossANodeRestart(t *testing.T) {
 	n, f, branch := freshBranch(t)
 	n.mu.Lock()
-	n.freshForks = nil // the restart: what the node kept in memory is gone, its state is what the hub had
+	n.sessionLaunch = startflow.State{} // the restart: what the node kept in memory is gone, its state is what the hub had
 	n.mu.Unlock()
 	row := proto.Session{SessionID: branch, Agent: "claude", Status: proto.StatusOffline}
-	n.markStoppedIn(&row, nil)
+	n.MarkStoppedIn(&row, nil)
 	if row.ReadOnlyReason != "" || row.Capabilities != nil {
 		t.Fatalf("after a restart the branch is listed as a stopped Agent: %+v", row)
 	}
@@ -54,7 +56,7 @@ func TestBranchStaysFreshAcrossANodeRestart(t *testing.T) {
 		t.Fatalf("the branch's first message after a restart: %v", err)
 	}
 	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--resume", branch)
-	if st, _ := recordtest.Get(n.state, branch); st.FreshFork || n.freshFork(branch) {
+	if st, _ := recordtest.Get(n.state, branch); st.FreshFork || n.sessionLaunch.Branches(&n.mu, n.state).Pending(branch) {
 		t.Error("the branch is still fresh after it ran: a later stop would leave it writable")
 	}
 }
@@ -63,8 +65,8 @@ func TestBranchStaysFreshAcrossANodeRestart(t *testing.T) {
 // node sees it running, in memory and in its state alike.
 func TestBranchSeenRunningIsNoLongerFresh(t *testing.T) {
 	n, _, branch := freshBranch(t)
-	n.recordRunning(branch)
-	if st, _ := recordtest.Get(n.state, branch); st.FreshFork || n.freshFork(branch) {
+	n.sessionLaunch.Branches(&n.mu, n.state).Running(branch)
+	if st, _ := recordtest.Get(n.state, branch); st.FreshFork || n.sessionLaunch.Branches(&n.mu, n.state).Pending(branch) {
 		t.Errorf("a branch seen running is still fresh: %+v", st)
 	}
 }

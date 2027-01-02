@@ -185,7 +185,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	defer n.stopAtConnectionEnd([]string{testThread}, nil)
+	defer n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 	if _, err := n.admitAssistant(ctx, assistantMessage{id: testThread, text: "next"}); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 			withFakeHub(t, n)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			defer n.stopAtConnectionEnd([]string{testThread}, nil)
+			defer n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 			if _, err := n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: "codex", text: "hello", mode: mode}); err != nil {
 				t.Fatal(err)
 			}

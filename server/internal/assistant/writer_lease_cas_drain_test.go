@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/tokens"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
@@ -928,12 +929,12 @@ func TestTokenListReadDoesNotBlockHandoverDrain(t *testing.T) {
 	}
 	defer close(blockBox)
 	now := time.Now()
-	s.todos.tokens.Reconcile("box", now, nil)
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{"t1": {ID: "t1", Title: "Other work"}}
-	s.todos.activeBySession = map[[2]string]string{{"other", "s1"}: "t1"}
+	s.book().ReconcileTokens("box", now, nil)
+	bookForSeed(s)
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{"t1": {ID: "t1", Title: "Other work"}})
+	replaceActiveForTest(s, map[[2]string]string{{"other", "s1"}: "t1"})
 	rows := tokens.Rows([]proto.Session{{SessionID: "s1", PaneID: "w1:p1", Status: proto.StatusWorking, SpaceKind: host.Herdr}})
-	s.todos.tokens.Reconcile("other", now, rows)
+	s.book().ReconcileTokens("other", now, rows)
 	waitFor(t, "other token write", func() bool { return len(d.callsTo("other", deviceTodoTokens)) == 1 })
 	done := make(chan bool, 1)
 	go func() { done <- s.drainInflight(time.Second) }()

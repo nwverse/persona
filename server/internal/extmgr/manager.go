@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -281,6 +282,7 @@ type Manager struct {
 	build         update.Build
 	logger        *log.Logger
 	store         Store
+	sentStore     sentstore.Cache
 	kbHealth      kbHealthCache
 	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations

@@ -18,7 +18,7 @@ func (c *Component) asidePromoteRoute() {
 		id := r.PathValue("id")
 		machine := c.host.DirectionMachine(ctx, id)
 		// The node checks its durable promotion marker on retries; ordinary sessions cannot acquire one here.
-		if _, _, known, _ := c.host.AsideParent(ctx, machine, id); !known {
+		if _, _, known, _ := c.asideParent(ctx, machine, id); !known {
 			apierr.Write(w, http.StatusConflict, errors.New("side question origin is unavailable"))
 			return
 		} else if visitor, err := c.host.GuestOrVisitor(ctx, machine, id); visitor || err != nil { // a visitor's side chat (or whose cannot be told) stays one
@@ -34,7 +34,7 @@ func (c *Component) asidePromoteRoute() {
 			apierr.Write(w, http.StatusConflict, errors.New("the node returned a different conversation"))
 			return
 		}
-		if err := c.host.PromoteAsideOrigin(ctx, machine, id); err != nil {
+		if err := c.promoteAsideOrigin(ctx, machine, id); err != nil {
 			apierr.Call(w, err)
 			return
 		}

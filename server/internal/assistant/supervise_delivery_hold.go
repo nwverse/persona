@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
@@ -22,7 +23,7 @@ var deliveryHoldSettle = decisionSettle
 // deliveryHoldSignal: supervised task t's delivery is held for the owner by an Agent or the judge, no review came since,
 // and its supervisor was not told yet: the signal that hands it over, once (kept on the hold, so a restart does not
 // tell it again; a newer hold after a review is told anew).
-func (s *Service) deliveryHoldSignal(ctx context.Context, t Todo, now time.Time) (supervisequeue.Signal, bool) {
+func (s *Service) deliveryHoldSignal(ctx context.Context, t todobook.Todo, now time.Time) (supervisequeue.Signal, bool) {
 	d := t.Delivery
 	if t.DoneAt != nil || !d.Held() || !d.SupervisorTold.IsZero() || now.Sub(d.At) < deliveryHoldSettle {
 		return supervisequeue.Signal{}, false
@@ -42,13 +43,13 @@ func (s *Service) deliveryHoldSignal(ctx context.Context, t Todo, now time.Time)
 }
 
 // deliveryHoldStands: the hold signal g told is still the supervisor's to decide (checked again before it goes out).
-func deliveryHoldStands(t Todo, g supervisequeue.Signal) bool {
+func deliveryHoldStands(t todobook.Todo, g supervisequeue.Signal) bool {
 	c := currentDelivery(t)
 	return t.DoneAt == nil && t.Delivery != nil && c != nil && c.Unblock == stages.UnblockSupervisor && "delivery_hold@"+t.Delivery.At.UTC().Format(time.RFC3339Nano) == g.Key
 }
 
 // deliveryHoldAcceptError refuses accepting task t while a live supervisor-level delivery hold still stands (#32651).
-func deliveryHoldAcceptError(t Todo, outcome string, userCheck, withdraw, leader bool, note, reason string) error {
+func deliveryHoldAcceptError(t todobook.Todo, outcome string, userCheck, withdraw, leader bool, note, reason string) error {
 	if c := currentDelivery(t); (t.DoneAt == nil || t.FollowUpStartFailed()) && outcome != acceptance.OutcomeCannot && !userCheck && !withdraw && t.Delivery != nil && c != nil {
 		return supervisepure.DeliveryHoldAcceptErrorFor(t.ID, c.Held(), c.Unblock, c.Gate, !t.Delivery.SupervisorTold.IsZero(), leader, note, reason)
 	}
@@ -58,5 +59,5 @@ func deliveryHoldAcceptError(t Todo, outcome string, userCheck, withdraw, leader
 // markDeliveryHoldTold keeps when task id's hold recorded at was handed to its supervisor; false when it was told
 // already, replaced meanwhile, or could not be kept (then it is not told: the next pass tries again).
 func (s *Service) markDeliveryHoldTold(ctx context.Context, id string, at, now time.Time) bool {
-	return s.stages().MarkHoldTold(ctx, id, at, now, func(st stages.TodoStage) { s.showOnTodo(id, func(t *Todo) { t.Delivery = st.Delivery }) })
+	return s.stages().MarkHoldTold(ctx, id, at, now, func(st stages.TodoStage) { s.book().ShowDelivery(id, st.Delivery) })
 }

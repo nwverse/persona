@@ -144,7 +144,7 @@ func (n *Node) MainPath(id string) string       { return n.ownTranscriptPath(id)
 func (n *Node) MainSteerBlocked(id string) bool { return n.steerBlocked(id) }
 func (c mainConversation) Send(ctx context.Context, session, msg string) error {
 	n := c.node
-	target, _, err := n.resolveAssistant(ctx, session, n.assistantInput(time.Time{}))
+	target, err := n.processes.Bind(session, n.assistantInput(time.Time{}))
 	if err != nil {
 		return err
 	}

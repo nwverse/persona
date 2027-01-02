@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -120,8 +121,8 @@ func TestDirectionTreeOwnTodoAgentNotDuplicatedButReadKeepsFiling(t *testing.T) 
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "agent-own-todo", Agent: "claude",
 		Status: proto.StatusWorking, State: proto.StateWorking, Title: "Own to-do agent"})
 	directionFilingMustPut(t, e.s, "box", "agent-own-todo", "conv_lead_a")
-	todoID := e.task("Owner's own to-do", func(todo *Todo) {
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-own-todo"}}
+	todoID := e.task("Owner's own to-do", func(todo *todobook.Todo) {
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-own-todo"}}
 	})
 
 	directions, _ := directionFilingTreeGet(t, e.s)

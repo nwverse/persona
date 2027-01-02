@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -57,10 +58,7 @@ func noCycle(t *testing.T, s *Service, ids ...string) {
 		t.Helper()
 		after := map[string][]string{}
 		for _, id := range ids {
-			td, ok := s.todoNow(id)
-			if !ok {
-				t.Fatalf("%s: %s is gone", where, id)
-			}
+			td := mustNow(t, s, id)
 			after[id] = td.After
 		}
 		for _, id := range ids {
@@ -79,13 +77,13 @@ func noCycle(t *testing.T, s *Service, ids ...string) {
 func TestTodoPiecesConcurrentWrites(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		s := e.s
-		send := func(method, path, body string) Todo {
-			var res struct{ Todo Todo }
+		send := func(method, path, body string) todobook.Todo {
+			var res struct{ Todo todobook.Todo }
 			_ = json.Unmarshal(e.must(method, path, body).Body.Bytes(), &res)
 			return res.Todo
 		}
 		root := send("POST", "/api/v1/todos", `{"title":"Move house"}`)
-		piece := func(title string) Todo {
+		piece := func(title string) todobook.Todo {
 			td := send("POST", "/api/v1/todos", `{"title":"`+title+`"}`)
 			return send("PATCH", "/api/v1/todos/"+td.ID, `{"part_of":"`+root.ID+`"}`)
 		}
@@ -158,7 +156,7 @@ func TestTodoPiecesConcurrentWrites(t *testing.T) {
 				func() bool { return patch(x.ID, `{"part_of":"`+root.ID+`"}`)() == http.StatusOK },
 			)
 			reloadTodos(t, s)
-			xNow, _ := s.todoNow(x.ID)
+			xNow, _ := s.book().Now(x.ID)
 			if newID != "" {
 				if xNow.PartOf != "" {
 					t.Fatalf("two levels stored: %s is a piece of %s and has piece %s", x.ID, xNow.PartOf, newID)
@@ -176,13 +174,13 @@ func TestTodoPiecesConcurrentWrites(t *testing.T) {
 func TestTodoEditOfADeletedTodo(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		s := e.s
-		send := func(method, path, body string) Todo {
-			var res struct{ Todo Todo }
+		send := func(method, path, body string) todobook.Todo {
+			var res struct{ Todo todobook.Todo }
 			_ = json.Unmarshal(e.must(method, path, body).Body.Bytes(), &res)
 			return res.Todo
 		}
 		root := send("POST", "/api/v1/todos", `{"title":"Move house"}`)
-		piece := func(title string) Todo {
+		piece := func(title string) todobook.Todo {
 			td := send("POST", "/api/v1/todos", `{"title":"`+title+`"}`)
 			return send("PATCH", "/api/v1/todos/"+td.ID, `{"part_of":"`+root.ID+`"}`)
 		}
@@ -203,11 +201,11 @@ func TestTodoEditOfADeletedTodo(t *testing.T) {
 		}
 		gone := func(t *testing.T, id string) {
 			t.Helper()
-			if td, ok := s.todoNow(id); ok {
+			if td, ok := s.book().Now(id); ok {
 				t.Fatalf("memory: %s is back (title %q, part_of %q, after %v)", id, td.Title, td.PartOf, td.After)
 			}
 			reloadTodos(t, s)
-			if td, ok := s.todoNow(id); ok {
+			if td, ok := s.book().Now(id); ok {
 				t.Fatalf("after a reload: %s is back (title %q)", id, td.Title)
 			}
 		}

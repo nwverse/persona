@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -83,7 +85,7 @@ type codexHandover struct {
 	Version int    `json:"v"`
 	Agent   string `json:"agent"`
 	// Proc is the session's process state, as a headless Claude conversation carries it; Proc.Conv is its session id.
-	Proc runnerRecord `json:"proc"`
+	Proc nodeassistant.RunnerRecord `json:"proc"`
 	// Key is the process key: the runner's name and the session its persona MCP server reports until the thread exists.
 	Key          string `json:"key"`
 	VisitorID    string `json:"visitor_id,omitempty"`
@@ -137,7 +139,7 @@ func codexRunnerRetire(dataDir string, proc *atomic.Pointer[nodeassistant.Proces
 			return
 		}
 		if id, _, _, _ := p.StartedAs(); id != "" {
-			retireRunnerRecord(dataDir, id)
+			hosted.RetireRunnerRecord(dataDir, id)
 		}
 	}
 }
@@ -202,7 +204,7 @@ func (r codexRunner) checkpoint(p *nodeassistant.Process, cursor uint64, detach 
 // restore listens on the runner's gate socket again at the same path, restores its gate addresses, and rebuilds the
 // conversation's process and its app-server connection around the attached runner from the adapter state, then asks
 // the approvals the earlier process had not answered again.
-func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*nodeassistant.Process, error) {
+func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *hosted.Stream) (*nodeassistant.Process, error) {
 	var h codexHandover
 	if err := json.Unmarshal(entry.AdapterBlob, &h); err != nil {
 		return nil, fmt.Errorf("adapter state: %w", err)
@@ -241,20 +243,20 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 			}
 		}
 	}
-	client, meta := s.client, s.meta
+	client, meta := s.Connection()
 	// Inputs go on numbered above what the runner already wrote to the app-server, whichever node wrote them.
 	runner.ContinueInputs(max(entry.InSeq, client.InSeq()))
 	var proc atomic.Pointer[nodeassistant.Process]
 	runner.OnRetire(codexRunnerRetire(n.dir, &proc))
-	runner.Reaches(rec.endpoints())
+	runner.Reaches(rec.Endpoints())
 	cmd := &exec.Cmd{Dir: rec.Cwd}
 	if meta.ChildPID > 1 && (meta.ChildStartTime != "" || procStartMark(os.Getpid()) == "") {
 		cmd.Process, _ = os.FindProcess(meta.ChildPID)
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
-	run := rec.run()
+	run := rec.Run()
 	run.Interrupted = h.Interrupted
-	p := nodeassistant.NewProcess(rec.start(r.agent, rec.Visitor, cmd, runner, meta.ChildStartTime), run, rec.Model.Execution, nil)
+	p := nodeassistant.NewProcess(rec.Start(r.agent, rec.Visitor, cmd, runner, meta.ChildStartTime), run, rec.Model, nil)
 	p.WatchedOn(runner, nil, true)
 	proc.Store(p)
 	link := agentexec.CodexLink{Key: h.Key, VisitorID: agentexec.VisitorID(h.VisitorID), MemDir: h.MemDir, ResumeHome: h.ResumeHome, ResumeThread: h.ResumeThread, ResumePath: h.ResumePath,
@@ -271,12 +273,10 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		n.localTranscripts.Paths().Set(id, h.ThreadPath, time.Now())
 		n.mu.Unlock()
 	}
-	// Prepare can stop an unregistered process as soon as it is visible.
-	n.publishSession(p)
-	p.Lives()
+	n.seat().RestoreRunner(p)
 	for _, a := range h.Asks { // before anything is read: the end of their turn must find them
 		if h.EndedTurnID == "" || codexask.AskTurn(json.RawMessage(a.Params)) != h.EndedTurnID {
-			c.AskAgain(a, func(ctx context.Context) { runner.AwaitApplied(ctx, client.OutSeq(), runnerHandoverWithin) }, n.codexDecider(c))
+			c.AskAgain(a, func(ctx context.Context) { runner.AwaitApplied(ctx, client.OutSeq(), hosted.RunnerHandoverWithin) }, n.codexDecider(c))
 		}
 	}
 	p.Watch(releaseGates)
