@@ -180,8 +180,12 @@ func cloneMigrationTask(t Task) (Task, error) {
 }
 
 func (c *Component) readMigrationTaskState(ctx context.Context, taskID string) (migrationTaskState, error) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return migrationTaskState{}, errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return migrationTaskState{}, err
@@ -257,7 +261,11 @@ func (c *Component) MigrationInspect(ctx context.Context, source string, convers
 		if migrationTaskSelection(task, source, selected) == migrationTaskNotSelected {
 			continue
 		}
-		record, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+		m := c.modelsComp()
+		if m == nil {
+			return nil, errModelsUnavailable
+		}
+		record, err := m.ModelRecord(ctx, "task."+task.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -304,8 +312,12 @@ func preserveMigrationModelFields(edit *taskExecutionEdit, old models.ModelRecor
 // a later read could already contain the next scheduler run or a user edit.
 func (c *Component) commitMigrationTaskRebind(ctx context.Context, before migrationTaskSnapshot, next Task,
 	edit taskExecutionEdit) (json.RawMessage, error) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return nil, errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return nil, err
@@ -425,8 +437,12 @@ func (c *Component) MigrationRestore(ctx context.Context, taskID string, beforeR
 		return fmt.Errorf("scheduled task %s migration snapshot changes an absent model record to a present one", taskID)
 	}
 
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return err

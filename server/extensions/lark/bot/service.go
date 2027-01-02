@@ -80,7 +80,7 @@ func WithPingInterval(d time.Duration) Option {
 	return func(c *config) { c.pingInterval = d }
 }
 
-// WithWait replaces the reconnect sleep (tests).
+// WithWait replaces every sleep: reconnects, retries and the wait for a forward's note (tests).
 func WithWait(wait func(context.Context, time.Duration) error) Option {
 	return func(c *config) { c.wait = wait }
 }
@@ -122,15 +122,7 @@ type Service struct {
 	confirmMu sync.Mutex
 	confirm   map[string]struct{}
 
-	inboundMu         sync.Mutex
-	inboundWG         sync.WaitGroup
-	inboundSem        chan struct{}
-	inboundPending    int
-	runCtx            context.Context
-	seenInbound       map[string]seenEntry
-	pendingForwards   map[string]*pendingForward
-	carriedForwards   map[string]time.Time
-	recentNoteParents map[string]time.Time
+	inbound inboundQueue
 }
 
 type sendCall struct {
@@ -218,30 +210,22 @@ func newService(cfg config) *Service {
 		}
 	}
 	s := &Service{
-		cfg:               cfg,
-		inflight:          map[string]*sendCall{},
-		confirm:           map[string]struct{}{},
-		inboundSem:        make(chan struct{}, maxInboundWorkers),
-		seenInbound:       map[string]seenEntry{},
-		pendingForwards:   map[string]*pendingForward{},
-		carriedForwards:   map[string]time.Time{},
-		recentNoteParents: map[string]time.Time{},
+		cfg:      cfg,
+		inflight: map[string]*sendCall{},
+		confirm:  map[string]struct{}{},
+		inbound:  newInboundQueue(),
 	}
 	s.conn = newConnection(cfg, s.handlePayload)
 	return s
 }
 
-// Run connects until ctx ends, reconnecting through the connection loop.
+// Run first takes up the messages the last run acknowledged but did not hand over, then connects until ctx
+// ends, reconnecting through the connection loop. It returns once every delivery has stopped.
 func (s *Service) Run(ctx context.Context) error {
-	s.inboundMu.Lock()
-	s.runCtx = ctx
-	s.inboundMu.Unlock()
-	defer func() {
-		s.inboundWG.Wait()
-		s.inboundMu.Lock()
-		s.runCtx = nil
-		s.inboundMu.Unlock()
-	}()
+	defer s.inbound.bind(ctx)()
+	if !s.retryInbound(ctx, "load waiting messages", func() error { return s.resumeInbound(ctx) }) {
+		return nil
+	}
 	backoff := minBackoff
 	for ctx.Err() == nil {
 		id, err := s.botOpenID(ctx)

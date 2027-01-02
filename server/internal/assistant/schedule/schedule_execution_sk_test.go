@@ -25,7 +25,7 @@ func TestTaskExecutionSaveIsAtomicAndRevisionChecked(t *testing.T) {
 		t.Fatal("failed transaction was accepted")
 	}
 	task, _ := taskByID(s, "job")
-	record, err := s.host.Models().ModelRecord(context.Background(), "task.job")
+	record, err := s.modelsComp().ModelRecord(context.Background(), "task.job")
 	if err != nil || task.Title != "Before" || task.Cwd != "" || task.ExecutionMachineID != "" || record.Revision != 0 {
 		t.Fatalf("partial save: %+v %+v %v", task, record, err)
 	}
@@ -113,12 +113,12 @@ func TestTaskExecutionLegacyExplicitClear(t *testing.T) {
 					binding.Provider = "launcher.claude"
 				}
 				setModel(t, s, "task.job", binding)
-				before, _ := s.host.Models().ModelRecord(context.Background(), "task.job")
+				before, _ := s.modelsComp().ModelRecord(context.Background(), "task.job")
 				body := fmt.Sprintf(`{"title":"After","prompt":"Check files","repeat":"interval","every_minutes":30,"enabled":true,"session_id":%q,%q:""}`, source, field)
 				if r := request(s, "PUT", "/api/v1/assistant/tasks/job", body); r.Code != http.StatusOK {
 					t.Fatalf("legacy clear: %d %s", r.Code, r.Body.String())
 				}
-				after, err := s.host.Models().ModelRecord(context.Background(), "task.job")
+				after, err := s.modelsComp().ModelRecord(context.Background(), "task.job")
 				task, _ := taskByID(s, "job")
 				if err != nil || after.Binding != (assistantwire.ModelBinding{}) || after.Revision != before.Revision+1 || task.ExecutionMachineID != "" || task.SessionID != source {
 					t.Fatalf("explicit clear became an echo or pin: task=%+v before=%+v after=%+v error=%v", task, before, after, err)

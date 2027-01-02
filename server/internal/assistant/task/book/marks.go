@@ -111,17 +111,10 @@ func (b *Book) SessionRefs() []SessionRefFact {
 // ListedRows returns the rows the list view projects, with the parent-child fact read in the same book lock. keep receives
 // detached rows.
 func (b *Book) ListedRows(ctx context.Context, ids map[string]bool, keep func(Todo) bool) ([]ListedTodo, error) {
-	rows, err := b.ReadSelected(ctx, ids, keep)
-	if err != nil {
-		return nil, err
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	out := make([]ListedTodo, 0, len(rows))
-	for _, t := range rows {
-		out = append(out, ListedTodo{todo: t, hasChildren: len(b.childrenByTodo[t.ID]) > 0})
-	}
-	return out, nil
+	// One pass under the read lock the rows are projected in: no intermediate copy of every row.
+	return projectBookRows(ctx, b, ids, detachedKeep(keep), func(t Todo) ListedTodo {
+		return ListedTodo{todo: t, hasChildren: len(b.childrenByTodo[t.ID]) > 0}
+	})
 }
 
 // scopeEvidenceRow is the detached privacy evidence of one to-do.

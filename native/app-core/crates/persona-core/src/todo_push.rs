@@ -1,19 +1,21 @@
 //! Project a decision's notification fields, not an alert or permission to answer it.
 //! The transport still owns delivery, alert fitting and any final removal of actions.
 
-use crate::hub_url::{hub_host, valid_escapes};
+use crate::hub_url::{check_host_name, valid_escapes};
 use crate::ids_wire::TodoID;
-use crate::projection_input::{Time, embedded_fields, escape_json, go_timestamp, record, word};
+use crate::projection_input::{Time, embedded_values, encode_sized, escape_json, go_timestamp, record, word};
 use crate::turns::timestamp_text;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json, value::RawValue};
+use serde_json::{Map, Value, value::RawValue};
+use std::borrow::Cow;
 
 const INVALID: &str = "todo_push: invalid decision";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope<'a> {
-    owner: String,
+    #[serde(borrow)]
+    owner: Cow<'a, str>,
     #[serde(borrow)]
     todo: &'a RawValue,
 }
@@ -83,7 +85,7 @@ fn web_link(raw: &str) -> Option<&str> {
     {
         return None;
     }
-    hub_host(host, false)?;
+    check_host_name(host)?;
     Some(url)
 }
 
@@ -93,11 +95,11 @@ impl Decision {
     // ambiguous duplicate inputs rather than choosing a more permissive value.
     fn parse(raw: &str) -> Option<Self> {
         let mut fields = Map::new();
-        embedded_fields(raw, |key, value| {
+        embedded_values(raw, |key, value| {
             if matches!(
-                key,
+                key.as_str(),
                 "id" | "asked_at" | "recommend" | "options" | "responses" | "ask" | "lockscreen" | "link"
-            ) && fields.insert(key.to_owned(), value.clone()).is_some()
+            ) && fields.insert(key, value).is_some()
             {
                 return None;
             }
@@ -134,7 +136,25 @@ impl Decision {
 struct ProjectedDecision<'a> {
     category: &'static str,
     mutable_content: bool,
-    todo: &'a serde_json::Value,
+    todo: PushFields<'a>,
+}
+
+// Preserve the old JSON map's lexical key order, including the two optional legacy fields.
+#[derive(Serialize)]
+struct PushFields<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask: Option<&'a str>,
+    asked_at: &'a str,
+    id: &'a TodoID,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lockscreen: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manager: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<&'a str>,
+    recommend: &'a str,
 }
 
 pub fn project_json(input: &str) -> Result<String, &'static str> {
@@ -145,36 +165,32 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
     let todo = Decision::parse(todo.get()).ok_or(INVALID)?;
     let (Time(at), _) = go_timestamp(&todo.asked_at).ok_or(INVALID)?;
     let asked_at = timestamp_text(at).ok_or(INVALID)?;
-    let mut fields = json!({"id": todo.id, "asked_at": asked_at, "recommend": todo.recommend});
-    if !owner.is_empty() {
-        fields["manager"] = owner.into();
-    }
-    if let Some(link) = web_link(&todo.link) {
-        fields["link"] = link.into();
-    }
-    if !matches!(todo.lockscreen, LockRule::Legacy) && !todo.ask.is_empty() {
-        fields["ask"] = json!(todo.ask);
-    }
-    let category = match todo.lockscreen {
-        LockRule::Legacy => "TODO_DECIDE",
-        LockRule::Answer => {
-            fields["lockscreen"] = "answer".into();
-            let labels = todo.labels();
-            if !labels.is_empty() {
-                fields["options"] = json!(labels);
-            }
-            "TODO_DECIDE"
-        }
-        LockRule::OpenOnly | LockRule::Unknown => {
-            fields["lockscreen"] = "open_only".into();
-            "TODO_DECIDE_OPEN"
-        }
+    let (category, lockscreen, options) = match todo.lockscreen {
+        LockRule::Legacy => ("TODO_DECIDE", None, Vec::new()),
+        LockRule::Answer => ("TODO_DECIDE", Some("answer"), todo.labels()),
+        LockRule::OpenOnly | LockRule::Unknown => ("TODO_DECIDE_OPEN", Some("open_only"), Vec::new()),
     };
-    serde_json::to_string(&ProjectedDecision {
+    let fields = PushFields {
+        ask: (lockscreen.is_some() && !todo.ask.is_empty()).then_some(&todo.ask),
+        asked_at: &asked_at,
+        id: &todo.id,
+        link: web_link(&todo.link),
+        lockscreen,
+        manager: (!owner.is_empty()).then_some(&owner),
+        options,
+        recommend: &todo.recommend,
+    };
+    let estimate = 224
+        + fields.id.as_str().len()
+        + owner.len()
+        + fields.ask.map_or(0, str::len)
+        + fields.link.map_or(0, str::len)
+        + fields.recommend.len()
+        + fields.options.iter().map(|s| s.len()).sum::<usize>();
+    let result = ProjectedDecision {
         category,
-        mutable_content: fields.get("options").is_some(),
-        todo: &fields,
-    })
-    .map(escape_json)
-    .map_err(|_| INVALID)
+        mutable_content: !fields.options.is_empty(),
+        todo: fields,
+    };
+    encode_sized(&result, estimate).map(escape_json).ok_or(INVALID)
 }

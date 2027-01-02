@@ -46,7 +46,7 @@ func TestCurrentPairAndGeneration(t *testing.T) {
 	receive(ownerGroup, 1, false)
 	receive(messageEnvelope(groupNoMention), 1, false)
 	receive(messageEnvelope(guestGroupMention), 2, false)
-	receive(messageEnvelope(guestGroupMention), 3, false)
+	receive(messageEnvelope(guestGroupMention), 2, false) // delivered again: the same evidence, taken once
 	src, err := s.visitor(ctx, "om_guest_1")
 	if err != nil || src.Chat != "oc_group_1" || src.Sender != "ou_guest_9" {
 		t.Fatal(src, err)
@@ -56,13 +56,13 @@ func TestCurrentPairAndGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	press := cardEvent(map[string]any{"token": "tok", "action": "allow"}, testOwnerOpenID, "om_card")
-	receive(press, 3, false)
+	receive(press, 2, false)
 	if len(h.calls) != 1 {
 		t.Fatal(h.calls)
 	}
 	p.Pair = "next"
 	save()
-	receive(press, 3, false)
+	receive(press, 2, false)
 	if len(h.calls) != 1 {
 		t.Fatal("old pair pressed")
 	}
@@ -73,12 +73,12 @@ func TestCurrentPairAndGeneration(t *testing.T) {
 	}
 	p.Owner = ""
 	save()
-	receive(messageEnvelope(ownerDM), 3, false)
+	receive(messageEnvelope(ownerDM), 2, false)
 	p.Generation++
 	save()
-	receive(messageEnvelope(ownerDM), 3, true)
-	receive(press, 3, true)
+	receive(messageEnvelope(ownerDM), 2, true)
+	receive(press, 2, true)
 	h.seed("chat", "bot/policy", []byte("bad"))
-	receive(press, 3, true)
-	receive(messageEnvelope(ownerDM), 3, true)
+	receive(press, 2, true)
+	receive(messageEnvelope(ownerDM), 2, true)
 }

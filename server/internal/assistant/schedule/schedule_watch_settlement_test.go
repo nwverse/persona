@@ -524,7 +524,7 @@ func TestWatchScheduledRunUnknownFirstPageKeepsRoundAndDraft(t *testing.T) {
 	}
 	host.script.errors = map[int]bool{2: true} // a deadline on the first retry must not consume the whole grace
 
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(8 * time.Millisecond)
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{task}
@@ -638,7 +638,7 @@ func TestWatchScheduledRunUnreadableSessionKeepsDraftAndRound(t *testing.T) {
 			}
 		}
 	}
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{task}
@@ -721,7 +721,7 @@ func TestWatchScheduledRunTransientNeedsYouKeepsDraftAndRound(t *testing.T) {
 			}
 		}
 	}
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{task}
@@ -791,7 +791,7 @@ func TestWatchScheduledRunTransientNeedsYouKeepsDraftAndRound(t *testing.T) {
 func TestWaitRunBackgroundBoundsPersistentUnknownPrompt(t *testing.T) {
 	host := newLaggingHost(t, proto.Session{SessionID: "chat-unknown", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle})
 	host.setItems(proto.Item{ID: "old-a", Role: "assistant", Kind: proto.KindText, Text: "older answer"})
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -817,7 +817,7 @@ func TestFinishTaskStateRunAcceptsFreshPromptReplacement(t *testing.T) {
 	other := settlementPrompt(task, "other-key", now)
 	host := newLaggingHost(t, proto.Session{SessionID: "chat-next", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle})
 	host.setItems(other, proto.Item{ID: "a-other", Role: "assistant", Kind: proto.KindText, Text: "next answer"})
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	run := ScheduleRun{ID: "run-old", SessionID: "chat-next", MachineID: "server"}
 	_, decision := c.finishTaskStateRun(t.Context(), &scheduledWatchWindow{ctx: t.Context()}, task, run, "server", host.session)
@@ -855,7 +855,7 @@ func TestFinishTaskStateRunExitsForHardStops(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := newLaggingHost(t, tc.sess)
-			c := New(host)
+			c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 			task := Task{StateRunKey: "key"}
 			_, decision := c.finishTaskStateRun(t.Context(), &scheduledWatchWindow{ctx: t.Context()}, task, ScheduleRun{}, "server", tc.sess)
 			if decision.exitReason != tc.want {
@@ -872,7 +872,7 @@ func TestFinishTaskStateRunWithoutPendingInteractionKeepsWaiting(t *testing.T) {
 	host := newLaggingHost(t, sess)
 	prompt := settlementPrompt(task, "key", now)
 	host.setItems(prompt, proto.Item{ID: "a-partial", Role: "assistant", Kind: proto.KindText, Text: "still working"})
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
@@ -893,7 +893,7 @@ func TestWaitRunBackgroundHistoryReadFailuresDoNotSettle(t *testing.T) {
 	prompt := settlementPrompt(task, "key", now)
 	host.setItems(prompt, proto.Item{ID: "a-final", Role: "assistant", Kind: proto.KindText, Text: "All done."})
 	host.script.errors = map[int]bool{1: true, 2: true, 3: true}
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -910,7 +910,7 @@ func TestWaitRunBackgroundTurnErrorWithMissingPromptExitsPromptly(t *testing.T) 
 	host := newLaggingHost(t, proto.Session{SessionID: "chat-error", Assistant: true, Status: proto.StatusDone, State: proto.StateIdle})
 	host.setItems(proto.Item{ID: "err-a", Role: "assistant", Kind: proto.KindText,
 		Text: "API Error: 400 invalid_request_error: immediate failure"})
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	c.SetTurnPoll(5 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -954,7 +954,7 @@ func TestWatchScheduledRunPageEvidenceGatesSuccess(t *testing.T) {
 			working := proto.Session{MachineID: "server", SessionID: "chat-page", Assistant: true, Status: proto.StatusWorking, State: proto.StateWorking}
 			host := &pageEvidenceTurnHost{laggingTurnHost: newLaggingHost(t, working), status: tc.status,
 				writer: db.AssistantPageWriter{Kind: db.AssistantPageByRoutine, Machine: "server", Session: "chat-page", RunID: "run-page"}, at: now, version: 3}
-			c := New(host)
+			c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 			c.SetTurnPoll(5 * time.Millisecond)
 			task := Task{ID: "patrol", Title: "Patrol", Prompt: "Check status.", Repeat: RepeatInterval, EveryMinutes: 30,
 				Enabled: true, MachineID: "server", SessionID: "chat-page", LastSessionID: "chat-page", PageID: "pg_test"}
@@ -1024,7 +1024,7 @@ func (h *decisionLogHost) Logf(format string, args ...any) {
 
 func TestWatchDecisionLogHasEvidenceButNoPromptOrStateText(t *testing.T) {
 	host := &decisionLogHost{roundTrackingTestHost: &roundTrackingTestHost{runCtx: t.Context()}}
-	c := New(host)
+	c := New(host, WithSettingsQueries(nil, host.KnownMain, nil, nil, nil))
 	key := c.OpenTaskStateDraft()
 	c.sched.Mu.Lock()
 	c.sched.StateDrafts[key] = TaskStateDraft{Session: "chat-log", Text: "private state contents"}

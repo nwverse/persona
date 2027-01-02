@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -18,7 +18,7 @@ type MemStore struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	maxSize int
-	ops     map[proto.StartOpID]db.AssistantStartOp
+	ops     map[proto.StartOpID]startopstore.AssistantStartOp
 }
 
 // NewMemStore returns an initialized MemStore using now (or time.Now when nil) and maxSize (or
@@ -33,7 +33,7 @@ func NewMemStore(now func() time.Time, maxSize int) *MemStore {
 	return &MemStore{
 		now:     now,
 		maxSize: maxSize,
-		ops:     make(map[proto.StartOpID]db.AssistantStartOp),
+		ops:     make(map[proto.StartOpID]startopstore.AssistantStartOp),
 	}
 }
 
@@ -51,7 +51,7 @@ func (m *MemStore) limit() int {
 	return DefaultMaxMemoryEntries
 }
 
-func cloneOp(op db.AssistantStartOp) *db.AssistantStartOp {
+func cloneOp(op startopstore.AssistantStartOp) *startopstore.AssistantStartOp {
 	cp := op
 	if op.Result != nil {
 		cp.Result = append([]byte(nil), op.Result...)
@@ -59,28 +59,28 @@ func cloneOp(op db.AssistantStartOp) *db.AssistantStartOp {
 	return &cp
 }
 
-func isUnfinished(op db.AssistantStartOp) bool {
-	return op.State == db.AssistantStartOpPending ||
-		(op.State == db.AssistantStartOpUnknown && !op.RecoveredAt.IsZero() && len(op.Result) == 0)
+func isUnfinished(op startopstore.AssistantStartOp) bool {
+	return op.State == startopstore.AssistantStartOpPending ||
+		(op.State == startopstore.AssistantStartOpUnknown && !op.RecoveredAt.IsZero() && len(op.Result) == 0)
 }
 
 // BeginAssistantStartOp atomically claims op.OpID.
-func (m *MemStore) BeginAssistantStartOp(_ context.Context, op db.AssistantStartOp) (*db.AssistantStartOp, bool, error) {
+func (m *MemStore) BeginAssistantStartOp(_ context.Context, op startopstore.AssistantStartOp) (*startopstore.AssistantStartOp, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ops == nil {
-		m.ops = make(map[proto.StartOpID]db.AssistantStartOp)
+		m.ops = make(map[proto.StartOpID]startopstore.AssistantStartOp)
 	}
 	if existing, ok := m.ops[op.OpID]; ok {
 		return cloneOp(existing), false, nil
 	}
 	m.evictLocked()
 	now := m.nowTime()
-	stored := db.AssistantStartOp{
+	stored := startopstore.AssistantStartOp{
 		OpID:      op.OpID,
 		Caller:    op.Caller,
 		Digest:    op.Digest,
-		State:     db.AssistantStartOpPending,
+		State:     startopstore.AssistantStartOpPending,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -89,14 +89,14 @@ func (m *MemStore) BeginAssistantStartOp(_ context.Context, op db.AssistantStart
 }
 
 // AssistantStartOp returns the stored receipt or nil when absent.
-func (m *MemStore) AssistantStartOp(_ context.Context, opID proto.StartOpID) (*db.AssistantStartOp, error) {
+func (m *MemStore) AssistantStartOp(_ context.Context, opID proto.StartOpID) (*startopstore.AssistantStartOp, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	op, ok := m.ops[opID]
 	if !ok {
 		return nil, nil
 	}
-	if op.State != db.AssistantStartOpUnknown || len(op.Result) > 0 {
+	if op.State != startopstore.AssistantStartOpUnknown || len(op.Result) > 0 {
 		op.RecoveredAt = time.Time{}
 	}
 	return cloneOp(op), nil
@@ -107,7 +107,7 @@ func (m *MemStore) BindAssistantStartTarget(_ context.Context, opID proto.StartO
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	op := m.ops[opID]
-	if op.State != db.AssistantStartOpPending || op.TargetMachineID != "" || machine == "" {
+	if op.State != startopstore.AssistantStartOpPending || op.TargetMachineID != "" || machine == "" {
 		return false, nil
 	}
 	op.TargetMachineID, op.UpdatedAt = machine, m.nowTime()
@@ -116,7 +116,7 @@ func (m *MemStore) BindAssistantStartTarget(_ context.Context, opID proto.StartO
 }
 
 // FinishAssistantStartOp writes a final or unknown outcome once over an unfinished receipt.
-func (m *MemStore) FinishAssistantStartOp(_ context.Context, opID proto.StartOpID, state db.AssistantStartOpState, result []byte) (bool, error) {
+func (m *MemStore) FinishAssistantStartOp(_ context.Context, opID proto.StartOpID, state startopstore.AssistantStartOpState, result []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	op, ok := m.ops[opID]
@@ -152,10 +152,10 @@ func (m *MemStore) ReconcileAssistantStartOp(_ context.Context, opID proto.Start
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	op, ok := m.ops[opID]
-	if !ok || op.State != db.AssistantStartOpUnknown || machine == "" || op.TargetMachineID != machine {
+	if !ok || op.State != startopstore.AssistantStartOpUnknown || machine == "" || op.TargetMachineID != machine {
 		return false, nil
 	}
-	op.State = db.AssistantStartOpDone
+	op.State = startopstore.AssistantStartOpDone
 	if len(result) > 0 {
 		op.Result = append([]byte(nil), result...)
 	} else {
@@ -172,7 +172,7 @@ func (m *MemStore) DeleteExpiredAssistantStartOp(_ context.Context, opID proto.S
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	op, ok := m.ops[opID]
-	if !ok || op.State == db.AssistantStartOpPending || op.CreatedAt.After(before.UTC()) {
+	if !ok || op.State == startopstore.AssistantStartOpPending || op.CreatedAt.After(before.UTC()) {
 		return false, nil
 	}
 	delete(m.ops, opID)
@@ -185,10 +185,10 @@ func (m *MemStore) RecoverAssistantStartOps(_ context.Context) error {
 	defer m.mu.Unlock()
 	now := m.nowTime()
 	for k, op := range m.ops {
-		if op.State != db.AssistantStartOpPending {
+		if op.State != startopstore.AssistantStartOpPending {
 			continue
 		}
-		op.State = db.AssistantStartOpUnknown
+		op.State = startopstore.AssistantStartOpUnknown
 		op.RecoveredAt = now
 		op.UpdatedAt = now
 		m.ops[k] = op
@@ -202,7 +202,7 @@ func (m *MemStore) CleanupAssistantStartOps(_ context.Context, before time.Time)
 	defer m.mu.Unlock()
 	cutoff := before.UTC()
 	for k, op := range m.ops {
-		if op.State != db.AssistantStartOpPending && !op.CreatedAt.After(cutoff) {
+		if op.State != startopstore.AssistantStartOpPending && !op.CreatedAt.After(cutoff) {
 			delete(m.ops, k)
 		}
 	}
@@ -216,7 +216,7 @@ func (m *MemStore) evictLocked() {
 		var oldestAt time.Time
 		found := false
 		for k, op := range m.ops {
-			if op.State == db.AssistantStartOpPending {
+			if op.State == startopstore.AssistantStartOpPending {
 				continue
 			}
 			if !found || op.CreatedAt.Before(oldestAt) {

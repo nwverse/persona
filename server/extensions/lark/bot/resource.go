@@ -37,49 +37,20 @@ const (
 	maxQuoteBytes          = 4000
 	maxMessageReadBytes    = 8 << 20
 	maxErrorBodyBytes      = 1 << 20
-
-	maxInboundWorkers      = 8
-	maxInboundPending      = 64
-	maxSeenInboundEntries  = 2048
-	seenInboundTTL         = 30 * time.Minute
-	defaultForwardNoteWait = 3 * time.Second
-	carriedForwardTTL      = 10 * time.Minute
-	maxCarriedEntries      = 256
 )
 
 var (
 	resourceBackoff       = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
 	errResourceTooLarge   = errors.New("lark bot: resource exceeds size limit")
 	errResourceRestricted = errors.New("lark bot: resource download restricted")
-	errInboundOverloaded  = errors.New("lark bot: inbound worker queue full")
 )
 
-type seenEntry struct {
-	at       time.Time
-	inFlight bool
-}
-
-type pendingForward struct {
-	until   time.Time
-	settled chan struct{}
-	over    bool
-	noteID  string
-}
-
-func (f *pendingForward) settle(noteID string) {
-	if !f.over {
-		f.over = true
-		f.noteID = noteID
-		close(f.settled)
-	}
-}
-
+// inboundMedia names one attachment to download. The queue stores it, so it never carries the bytes.
 type inboundMedia struct {
-	messageID string
-	kind      string // "image" | "file"
-	key       string
-	name      string
-	quoted    bool
+	MessageID string `json:"message_id"`
+	Kind      string `json:"kind"` // "image" | "file"
+	Key       string `json:"key"`
+	Name      string `json:"name,omitempty"`
 }
 
 type getAttemptResult struct {
@@ -335,8 +306,7 @@ func (s *Service) expandMergeForward(ctx context.Context, containerID string, ex
 
 // resolveQuote reads a quoted parent message and populates msg.Quote (or msg.Forward when replying
 // to a merge_forward) plus any downloadable quoted images/files. Read failures are logged and never
-// drop the owner's message; if the parent was a suppressed private forward carried by this note,
-// an unsupported notice is added so the missing history is visible.
+// drop the owner's message. A forward that could not be read this way is still delivered on its own.
 func (s *Service) resolveQuote(ctx context.Context, parentID, msgType string, msg *wire.ChannelMessage) ([]inboundMedia, error) {
 	items, err := s.fetchMessageItems(ctx, parentID, false)
 	if err != nil {
@@ -344,9 +314,6 @@ func (s *Service) resolveQuote(ctx context.Context, parentID, msgType string, ms
 			return nil, ctx.Err()
 		}
 		s.cfg.logf("lark bot: read quoted message: %v", err)
-		if s.isCarriedForward(parentID) {
-			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
-		}
 		return nil, nil
 	}
 	if len(items) == 0 || items[0].Deleted() {
@@ -354,23 +321,18 @@ func (s *Service) resolveQuote(ctx context.Context, parentID, msgType string, ms
 	}
 	parent := items[0]
 	if strings.EqualFold(strings.TrimSpace(parent.MsgType()), "merge_forward") {
-		if msg.Forward == "" {
-			if canBeForwardNote(msgType, msg.Text, parentID) {
-				s.markCarriedForward(parentID)
+		text, ferr := s.expandMergeForward(ctx, parentID, items)
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			text, ferr := s.expandMergeForward(ctx, parentID, items)
-			if ferr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				s.cfg.logf("lark bot: expand quoted merge_forward: %v", ferr)
-				msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
-			} else {
-				msg.Forward = text
-			}
-			if msgType == "text" {
-				msg.Text = forwardNoteText(msg.Text)
-			}
+			s.cfg.logf("lark bot: expand quoted merge_forward: %v", ferr)
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
+			return nil, nil
+		}
+		msg.Forward = text
+		if msgType == "text" {
+			msg.Text = forwardNoteText(msg.Text)
 		}
 		return nil, nil
 	}
@@ -419,71 +381,6 @@ func forwardNoteText(text string) string {
 	return strings.TrimSpace(strings.Join(paragraphs, "\n"))
 }
 
-func (s *Service) markCarriedForward(forwardID string) {
-	if forwardID == "" {
-		return
-	}
-	s.inboundMu.Lock()
-	defer s.inboundMu.Unlock()
-	now := s.cfg.now()
-	pruneTimestampMap(s.carriedForwards, now, carriedForwardTTL, maxCarriedEntries)
-	s.carriedForwards[forwardID] = now
-}
-
-func (s *Service) isCarriedForward(forwardID string) bool {
-	if forwardID == "" {
-		return false
-	}
-	s.inboundMu.Lock()
-	defer s.inboundMu.Unlock()
-	t, ok := s.carriedForwards[forwardID]
-	return ok && s.cfg.now().Sub(t) <= carriedForwardTTL
-}
-
-func pruneTimestampMap(m map[string]time.Time, now time.Time, ttl time.Duration, maxEntries int) {
-	for k, t := range m {
-		if now.Sub(t) > ttl {
-			delete(m, k)
-		}
-	}
-	for len(m) > maxEntries {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, t := range m {
-			if first || t.Before(oldestTime) {
-				oldestKey, oldestTime, first = k, t, false
-			}
-		}
-		delete(m, oldestKey)
-	}
-}
-
-func pruneSeenInbound(m map[string]seenEntry, now time.Time) {
-	for k, e := range m {
-		if !e.inFlight && now.Sub(e.at) > seenInboundTTL {
-			delete(m, k)
-		}
-	}
-	for len(m) > maxSeenInboundEntries {
-		var oldestKey string
-		var oldestTime time.Time
-		found := false
-		for k, e := range m {
-			if e.inFlight {
-				continue
-			}
-			if !found || e.at.Before(oldestTime) {
-				oldestKey, oldestTime, found = k, e.at, true
-			}
-		}
-		if !found {
-			break
-		}
-		delete(m, oldestKey)
-	}
-}
-
 func extractQuotedMedia(parentID string, item formats.ForwardItem) []inboundMedia {
 	msgType := strings.ToLower(strings.TrimSpace(item.MsgType()))
 	if msgType != "image" && msgType != "file" && msgType != "post" {
@@ -494,7 +391,7 @@ func extractQuotedMedia(parentID string, item formats.ForwardItem) []inboundMedi
 		if msgType == "post" && att.Kind() != "image" {
 			continue
 		}
-		out = append(out, inboundMedia{messageID: parentID, kind: att.Kind(), key: att.Key(), name: att.Name(), quoted: true})
+		out = append(out, inboundMedia{MessageID: parentID, Kind: att.Kind(), Key: att.Key(), Name: att.Name()})
 	}
 	return out
 }
@@ -509,18 +406,18 @@ func (s *Service) attachMedia(ctx context.Context, msg *wire.ChannelMessage, med
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if md.kind != "image" && md.kind != "file" {
+		if md.Kind != "image" && md.Kind != "file" {
 			continue
 		}
-		isImage := md.kind == "image"
+		isImage := md.Kind == "image"
 		if isImage && len(msg.Images) >= maxImagesPerMessage {
 			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_extra_images"))
 			continue
 		}
 		itemCap := int64(maxFileBytes)
-		label := safeUploadFileName(md.name)
+		label := safeUploadFileName(md.Name)
 		if isImage {
-			itemCap, label = int64(maxImageBytes), md.name
+			itemCap, label = int64(maxImageBytes), md.Name
 		}
 		limit := min(itemCap, remaining)
 		if limit <= 0 {
@@ -532,7 +429,7 @@ func (s *Service) attachMedia(ctx context.Context, msg *wire.ChannelMessage, med
 			continue
 		}
 		rctx, cancel := s.resourceContext(ctx)
-		data, ct, err := api.downloadResource(rctx, md.messageID, md.key, md.kind, limit)
+		data, ct, err := api.downloadResource(rctx, md.MessageID, md.Key, md.Kind, limit)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {

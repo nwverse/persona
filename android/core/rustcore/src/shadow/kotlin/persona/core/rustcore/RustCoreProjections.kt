@@ -2,6 +2,9 @@ package persona.core.rustcore
 
 /** Only the separate observer jar can reach these debug/test JNI exports from the data layer. */
 object RustCoreProjections {
+    fun answer(input: String): String = RustCoreAnswer.project(input)
+    fun backgroundFold(input: String): String = NativeBridge.projectBackgroundFold(input)
+    fun sort(input: String): String = RustCoreSort.project(input)
     fun needsYou(input: String): String = NativeBridge.projectNeedsYou(input)
     fun sidebarChats(input: String): String = NativeBridge.projectSidebarChats(input)
     fun chatSearch(input: String): String = NativeBridge.projectChatSearch(input)

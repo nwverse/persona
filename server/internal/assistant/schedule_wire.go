@@ -42,6 +42,48 @@ func (s *Service) schedule() *schedule.Component {
 		schedule.WithTodoBook(host),
 		schedule.WithCollaborators(&s.fleet.done, &s.originDevices, &s.sendFanout.Woken, &s.titles, s.origins,
 			func() *relay.Ledger { return s.relays }, &s.humanSent.book, s.guestBook(), &s.writerLease, s.capabilityInventory, &s.storeFn, &s.stopping, s.skillOwner()),
+		schedule.WithModels(s.models),
+		schedule.WithInboxAccess(
+			func(ctx context.Context, machine, session, originHint string) bool {
+				return s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
+			},
+			func(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool) {
+				return s.inboxAccess().ManagerOriginDecision(ctx, machine, session, startOrigin, newConversation)
+			},
+		),
+		schedule.WithInternalScheduleCaller(func(ctx context.Context, machine, session string) bool {
+			return s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
+		}),
+		schedule.WithWorkoutCollaborators(
+			func(ctx context.Context, t schedule.Task) error { return s.workouts().KeepReceipt(ctx, t) },
+			func(ctx context.Context, t schedule.Task) (schedule.Task, schedule.WorkoutRouting, error) {
+				t, day := s.workouts().PromptNow(ctx, t)
+				return s.healthTell().RouteWorkout(ctx, t, day)
+			},
+		),
+		schedule.WithTaskKnowledge(func(ctx context.Context) (string, bool) {
+			if !s.kbReady(ctx) {
+				return "", false
+			}
+			return s.knowledge.Dir(), true
+		}),
+		schedule.WithUnattendedChecks(s.activeExternalWatchWake, s.isInboxAgent),
+		schedule.WithDelayedWaitArmers(s.armFanoutWake, s.armReceiptRecheck),
+		schedule.WithRuntimeCallbacks(s.muted, s.publishSessions, s.snapshotOld, s.loadWork, s.workEntry,
+			func(ctx context.Context) bool { return s.triageSwitches(ctx).transientOn() },
+			s.retargetFormerMainTask),
+		schedule.WithSpacePrivacy(s.crossSpaceDenied, s.selfSpace, s.exitRedacts, s.redactedNotice, s.confirmOutboundOrErr),
+		schedule.WithSpaceWorkspace(s.prepareSpace, s.spaceCwd, s.checkSpaceTaskCwd),
+		schedule.WithSettingsQueries(
+			s.settingsMachineID,
+			s.knownMain,
+			func(ctx context.Context) string { return s.settings(ctx).Permissions.DefaultMode() },
+			s.missingAssistantMachine,
+			s.scheduleFailureTarget,
+		),
+		schedule.WithQuietArchive(func(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
+			return s.archive().CheckQuiet(ctx, s.store(), s.supervisors(ctx), s.Session, machine, sid, rev, updated)
+		}),
 		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
@@ -62,32 +104,11 @@ var _ schedule.Host = scheduleHost{}
 var _ schedule.ConclusionRelayHost = scheduleHost{}
 var _ schedule.LauncherFallbackHost = scheduleHost{}
 
-func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool) {
-	return h.s.activeExternalWatchWake(machine, session, now)
-}
-func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
-	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)
-}
-func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
-	h.s.armFanoutWake(w, persisted)
-}
-func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
-	h.s.armReceiptRecheck(w, persisted)
-}
 func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
 	return h.s.Ask(ctx, ix)
-}
-func (h scheduleHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
-	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
-}
-func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool {
-	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
-}
-func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
-	return h.s.settings(ctx).Permissions.DefaultMode()
 }
 func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
 	return h.s.deviceWithErr(ctx, id)
@@ -111,29 +132,10 @@ func (h scheduleHost) IsDirectionLeader(ctx context.Context, sessionID string) b
 func (h scheduleHost) UnassignedDirectionTodos(ctx context.Context, lead string) string {
 	return h.s.directionUnassignedTodos(ctx, lead)
 }
-func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
-	return h.s.exitPolicy(ctx, text, sid, space).Redacts()
-}
-
-func (h scheduleHost) IsInboxAgent(sessionID string) bool { return h.s.isInboxAgent(sessionID) }
-
-func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool {
-	return h.s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
-}
-
-func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
-	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
-}
 
 func (h scheduleHost) OwnerTurnClean(ctx context.Context, machine, session string) bool {
 	return h.s.schedule().OwnerTurnClean(ctx, machine, session)
 }
-
-func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
-	return h.s.workouts().KeepReceipt(ctx, t)
-}
-
-func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s.knownMain(ctx) }
 
 func (h scheduleHost) SchedulesPaused(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
@@ -151,8 +153,6 @@ func (h scheduleHost) PageRoutineRunStore() schedule.PageRoutineRunStore {
 	return store
 }
 
-func (h scheduleHost) LoadWork(ctx context.Context) bool { return h.s.loadWork(ctx) }
-
 func (h scheduleHost) MachineFallbackConfig(ctx context.Context) ([]string, time.Duration) {
 	cfg := h.s.settings(ctx)
 	return cfg.Fallbacks.Machines(), machineFallbackThreshold(cfg)
@@ -167,44 +167,11 @@ func (h scheduleHost) MachineOfflineSince(machine string) (time.Time, bool) {
 	return h.s.nodeOfflineSince(machine)
 }
 
-func (h scheduleHost) ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool) {
-	return h.s.inboxAccess().ManagerOriginDecision(ctx, machine, session, startOrigin, newConversation)
-}
-
-func (h scheduleHost) MissingAssistantMachine(ctx context.Context) error {
-	return h.s.missingAssistantMachine(ctx)
-}
-
-func (h scheduleHost) Models() *models.Component { return h.s.models() }
-
-func (h scheduleHost) Muted(machineID string, sessionID string) bool {
-	return h.s.muted(machineID, sessionID)
-}
-
 func (h scheduleHost) NodeCall(ctx context.Context, machine string, method string, params any, out any) error {
 	if h.s.nodeLayer() {
 		return h.s.nodeCall(ctx, machine, method, params, out)
 	}
 	return h.s.call(ctx, machine, method, params, out)
-}
-
-func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
-	return h.s.prepareSpace(ctx, machine, space)
-}
-
-func (h scheduleHost) PrepareWorkoutRun(ctx context.Context, t schedule.Task) (schedule.Task, schedule.WorkoutRouting, error) {
-	t, day := h.s.workouts().PromptNow(ctx, t)
-	return h.s.healthTell().RouteWorkout(ctx, t, day)
-}
-
-func (h scheduleHost) PublishSessions(machine string) { h.s.publishSessions(machine) }
-
-func (h scheduleHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
-	return h.s.redactedNotice(ctx, l, space)
-}
-
-func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Task, run *schedule.ScheduleRun) {
-	h.s.retargetFormerMainTask(ctx, t, run)
 }
 
 func (h scheduleHost) SpaceDisabled(space string) bool {
@@ -247,30 +214,8 @@ func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, sess
 	}
 }
 
-func (h scheduleHost) ScheduleFailureTarget(ctx context.Context, t schedule.Task) (string, bool) {
-	return h.s.scheduleFailureTarget(ctx, t)
-}
-
-func (h scheduleHost) SelfSpace(ctx context.Context, self string) (string, bool) {
-	return h.s.selfSpace(ctx, self)
-}
-
 func (h scheduleHost) SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error {
 	return h.s.sendModel(ctx, machine, sid, p, lang)
-}
-
-func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
-	return h.s.settingsMachineID(ctx)
-}
-
-func (h scheduleHost) SnapshotOld() { h.s.snapshotOld() }
-
-func (h scheduleHost) SpaceCwd(ctx context.Context, d Device, space string) string {
-	return h.s.spaceCwd(ctx, d, space)
-}
-
-func (h scheduleHost) CheckSpaceTaskCwd(ctx context.Context, machine, space, cwd string) error {
-	return h.s.checkSpaceTaskCwd(ctx, machine, space, cwd)
 }
 
 func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task, text string, ex schedule.TaskExecution, newSessionID string) (proto.Session, error) {
@@ -284,19 +229,6 @@ func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID
 func (s *Service) pageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	s.pageRoutine().RunRecorded(ctx, routine, runID, machine, session)
 }
-
-func (h scheduleHost) TaskKnowledge(ctx context.Context) (string, bool) {
-	if !h.s.kbReady(ctx) {
-		return "", false
-	}
-	return h.s.knowledge.Dir(), true
-}
-
-func (h scheduleHost) TransientTriageOn(ctx context.Context) bool {
-	return h.s.triageSwitches(ctx).transientOn()
-}
-
-func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
 func (h scheduleHost) ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness {
 	return h.s.readiness().Assess(ctx, probe, wait)

@@ -825,9 +825,9 @@ func ownerGroupEvent(msgID, threadID, rootID, parentID, msgType, content string)
 	return b
 }
 
-// TestSlowDownloadDoesNotBlockAckAndDeduplicatesRedelivery verifies P1: slow resource downloads run off the
-// long-connection ACK path, never block later events, deduplicate in-flight and post-completion redeliveries
-// by message_id, and drain cleanly when Service.Run is canceled.
+// TestSlowDownloadDoesNotBlockAckAndDeduplicatesRedelivery: slow resource downloads run off the long-connection
+// ACK path, a later text is acknowledged at once but never overtakes the image before it, redeliveries are
+// deduplicated by message_id in flight and after delivery, and Service.Run drains when canceled.
 func TestSlowDownloadDoesNotBlockAckAndDeduplicatesRedelivery(t *testing.T) {
 	wsSrv := newWSServer(t, nil)
 	downloadStarted := make(chan struct{}, 4)
@@ -881,14 +881,13 @@ func TestSlowDownloadDoesNotBlockAckAndDeduplicatesRedelivery(t *testing.T) {
 		t.Fatal("background image download never started")
 	}
 
-	// While the slow download is still blocked, a subsequent fast text event is ACKed and delivered.
+	// While the slow download is still blocked, a later text is ACKed but waits its turn.
 	wsSrv.push(peer, ownerDMEvent("om_fast_txt", "", "text", `{"text":"ping while downloading"}`), 0, 0)
 	if ack := wsSrv.waitAck(t, peer); ack.code != 200 {
 		t.Fatalf("fast text ack = %d, want 200", ack.code)
 	}
-	waitFor(t, func() bool { return len(host.snapshot()) == 1 }, "fast text not delivered while slow download blocked")
-	if got := host.snapshot()[0].Message.ID; got != "om_fast_txt" {
-		t.Fatalf("first delivered = %q, want om_fast_txt", got)
+	if calls := host.snapshot(); len(calls) != 0 {
+		t.Fatalf("text overtook the image sent before it: %+v", calls)
 	}
 
 	// Redelivering the same message_id while in-flight ACKs 200 without duplicating download or delivery.
@@ -902,9 +901,9 @@ func TestSlowDownloadDoesNotBlockAckAndDeduplicatesRedelivery(t *testing.T) {
 
 	// Release download and verify single delivery.
 	close(releaseDownload)
-	waitFor(t, func() bool { return len(host.snapshot()) == 2 }, "slow image not delivered after unblock")
-	if calls := host.snapshot(); calls[1].Message.ID != "om_slow_img" || len(calls[1].Message.Images) != 1 {
-		t.Fatalf("slow image delivery = %+v", calls[1].Message)
+	waitFor(t, func() bool { return len(host.snapshot()) == 2 }, "image and text not delivered after unblock")
+	if calls := host.snapshot(); calls[0].Message.ID != "om_slow_img" || len(calls[0].Message.Images) != 1 || calls[1].Message.ID != "om_fast_txt" {
+		t.Fatalf("deliveries out of order: %+v", calls)
 	}
 
 	// Redelivering after completion still deduplicates without extra download or delivery.
@@ -1155,11 +1154,8 @@ func TestPrivateForwardWithNoteCoalescing(t *testing.T) {
 		if len(h.snapshot()) != 0 {
 			t.Fatalf("canceled forward must not deliver: %+v", h.snapshot())
 		}
-		s.inboundMu.Lock()
-		remaining := len(s.pendingForwards)
-		s.inboundMu.Unlock()
-		if remaining != 0 {
-			t.Fatalf("pendingForwards not cleaned up: %d", remaining)
+		if n := s.cfg.records.(*fakeRecords).waiting(); n != 1 {
+			t.Fatalf("stored jobs = %d, want the forward kept for the next run", n)
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type fakeRecords struct {
 
 type fakeRecord struct {
 	revision int64
+	sortKey  string
 	data     []byte
 }
 
@@ -81,17 +83,30 @@ func (f *fakeRecords) RecordsCommit(_ context.Context, batch ext.RecordBatch) (w
 	}
 	for _, op := range batch.Ops {
 		expected, _ := strconv.ParseInt(op.ExpectedRevision, 10, 64)
-		if op.Op != "put" || f.records[op.Collection][op.Key].revision != expected {
+		if op.Op != "put" && (op.Op != "remove" || expected == 0) || f.records[op.Collection][op.Key].revision != expected {
 			return wire.RecordsCommitResult{}, errConflict
+		}
+		if op.Op == "put" && base64.StdEncoding.DecodedLen(len(*op.DataB64)) > ext.RecordValueBytes+2 {
+			return wire.RecordsCommitResult{}, ext.ErrRecordInvalid
 		}
 	}
 	head := wire.RecordCommitHead{Collection: receiptCollection}
 	for _, op := range batch.Ops {
+		if op.Op == "remove" {
+			delete(f.records[op.Collection], op.Key)
+			f.high++
+			head.Changed++
+			if head.FirstSeq == "" {
+				head.FirstSeq = ext.RecordSequence(f.high)
+			}
+			continue
+		}
 		data, _ := base64.StdEncoding.DecodeString(*op.DataB64)
+		sortKey, _ := base64.StdEncoding.DecodeString(*op.SortKeyB64)
 		if f.records[op.Collection] == nil {
 			f.records[op.Collection] = map[string]fakeRecord{}
 		}
-		if old, found := f.records[op.Collection][op.Key]; found && string(old.data) == string(data) {
+		if old, found := f.records[op.Collection][op.Key]; found && old.sortKey == string(sortKey) && string(old.data) == string(data) {
 			continue
 		}
 		f.high++
@@ -99,10 +114,49 @@ func (f *fakeRecords) RecordsCommit(_ context.Context, batch ext.RecordBatch) (w
 		if head.FirstSeq == "" {
 			head.FirstSeq = ext.RecordSequence(f.high)
 		}
-		f.records[op.Collection][op.Key] = fakeRecord{revision: f.high, data: data}
+		f.records[op.Collection][op.Key] = fakeRecord{revision: f.high, sortKey: string(sortKey), data: data}
 	}
 	head.HighSeq = ext.RecordSequence(f.high)
 	return wire.RecordsCommitResult{State: "committed", Heads: []wire.RecordCommitHead{head}}, nil
+}
+
+// RecordsScan answers sort_asc pages of at most three records, so callers have to follow HasMore.
+func (f *fakeRecords) RecordsScan(_ context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lower, _ := base64.StdEncoding.DecodeString(p.LowerB64)
+	upper, _ := base64.StdEncoding.DecodeString(p.UpperB64)
+	var out wire.RecordsScanResult
+	for key, rec := range f.records[p.Collection] {
+		if rec.sortKey >= string(lower) && rec.sortKey < string(upper) {
+			out.Records = append(out.Records, wire.StorageRecord{
+				Key: key, Revision: strconv.FormatInt(rec.revision, 10),
+				SortKeyB64: base64.StdEncoding.EncodeToString([]byte(rec.sortKey)),
+				DataB64:    base64.StdEncoding.EncodeToString(rec.data),
+			})
+		}
+	}
+	decoded := func(r wire.StorageRecord) string {
+		b, _ := base64.StdEncoding.DecodeString(r.SortKeyB64)
+		return string(b)
+	}
+	slices.SortFunc(out.Records, func(a, b wire.StorageRecord) int { return strings.Compare(decoded(a), decoded(b)) })
+	if limit := min(p.Limit, 3); len(out.Records) > limit {
+		out.Records, out.HasMore = out.Records[:limit], true
+	}
+	return out, nil
+}
+
+// waiting counts the inbound jobs still stored.
+func (f *fakeRecords) waiting() (n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key := range f.records[receiptCollection] {
+		if strings.HasPrefix(key, inboundPrefix) {
+			n++
+		}
+	}
+	return n
 }
 
 // seed inserts a record directly (simulating a previous process that crashed).
@@ -113,7 +167,7 @@ func (f *fakeRecords) seed(collection, key string, data []byte) {
 		f.records[collection] = map[string]fakeRecord{}
 	}
 	f.high++
-	f.records[collection][key] = fakeRecord{revision: f.high, data: data}
+	f.records[collection][key] = fakeRecord{revision: f.high, sortKey: key, data: data}
 }
 
 func (f *fakeRecords) get(collection, key string) []byte {
@@ -586,6 +640,21 @@ func indexOfStr(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+// waitInbound waits until no lane is running.
+func (s *Service) waitInbound(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.inbound.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // buildService wires a bot service to the fake platform HTTP server and records backend.

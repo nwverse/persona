@@ -66,7 +66,11 @@ func (c *Component) boundRunProof(ctx context.Context, t Task) runProof {
 	if t.RunSessionID == "" || !t.ownerTrusted() {
 		return runOrdinary
 	}
-	return agentProof(c.host.Models().LauncherAgent(ctx, t.RunMachineID, t.RunLauncher))
+	m := c.modelsComp()
+	if m == nil {
+		return runUnproven // fail closed: agent type unknown without models collaborator
+	}
+	return agentProof(m.LauncherAgent(ctx, t.RunMachineID, t.RunLauncher))
 }
 
 // runConversationProof is the proof of session: a task's own conversation, or one its round is starting right now,

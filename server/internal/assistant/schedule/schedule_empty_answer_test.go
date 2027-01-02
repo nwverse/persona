@@ -261,7 +261,7 @@ func TestEmptyAnswerStreakSurvivesReload(t *testing.T) {
 		c.sched.Mu.Unlock()
 
 		// A restarted manager reads the schedule back from the store.
-		again := NewWithFeatures(e.transientTestHost, nil, nil, e.PushRoutine, WithTestPorts())
+		again := NewWithFeatures(e.transientTestHost, nil, nil, e.PushRoutine, WithTestPorts(), e.wiredOptions())
 		loaded := again.LoadSchedule(context.Background())
 		loaded.Mu.Lock()
 		if len(loaded.Tasks) != 1 {
@@ -368,9 +368,9 @@ func TestEmptyAnswerCapReleasedByTheTaskOwnModel(t *testing.T) {
 		own := assistantwire.ModelBinding{Effort: "low"}
 		saveOwn := func(b assistantwire.ModelBinding) {
 			t.Helper()
-			r, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+			r, err := c.modelsComp().ModelRecord(ctx, "task."+task.ID)
 			if err == nil {
-				err = c.host.Models().SaveModelRecord(ctx, "task."+task.ID, r.Revision, b)
+				err = c.modelsComp().SaveModelRecord(ctx, "task."+task.ID, r.Revision, b)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -390,7 +390,7 @@ func TestEmptyAnswerCapReleasedByTheTaskOwnModel(t *testing.T) {
 			t.Fatalf("the capped task was dispatched (%d sends)", len(times))
 		}
 		// The main chat's model changes: not the task's own, so it stays held.
-		if err := c.host.Models().SaveModelRecord(ctx, models.PurposeMain, 0, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "main-model"}); err != nil {
+		if err := c.modelsComp().SaveModelRecord(ctx, models.PurposeMain, 0, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "main-model"}); err != nil {
 			t.Fatal(err)
 		}
 		c.RunDue(ctx, now)
