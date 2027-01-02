@@ -26,7 +26,7 @@ convswitch            15   # embeds platform.Base, platform.Routes
 trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
 feed                  10   # embeds platform.Base
-approvaldurable       18   # embeds platform.Base
+approvaldurable       4    # embeds platform.Base
 autofresh             4    # embeds platform.Base
 externalsources       10   # embeds platform.Base, platform.Request
 urgentcall            7    # embeds platform.Base, platform.Routes

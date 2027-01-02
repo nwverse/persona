@@ -555,8 +555,14 @@ func (a *feishuAPI) doSend(ctx context.Context, path string, query url.Values, b
 	if uuid == "" {
 		return a.do(ctx, http.MethodPost, path, query, body, "application/json; charset=utf-8")
 	}
-	var lastErr error
+	var lastErr, uncertainErr error
 	var waited time.Duration
+	terminalErr := func(err error) error {
+		if uncertainErr != nil {
+			return uncertainErr
+		}
+		return err
+	}
 	for attempt := 0; attempt < sendMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -566,15 +572,18 @@ func (a *feishuAPI) doSend(ctx context.Context, path string, query url.Values, b
 			return data, nil
 		}
 		lastErr = err
+		if state, _ := classifySendError(err); state == segUnknown && uncertainErr == nil {
+			uncertainErr = err
+		}
 		// A canceled call wins immediately; no wait or further attempt can help.
 		if ctx.Err() != nil || !sendErrorRetryable(err) || attempt+1 >= sendMaxAttempts {
-			return nil, err
+			return nil, terminalErr(err)
 		}
 		delay := sendRetryDelay(err, attempt)
 		if remaining := sendRetryBudget - waited; delay > remaining {
 			// The platform's throttle window is longer than this call's wait budget; stop
 			// without another request instead of retrying before the window resets.
-			return nil, err
+			return nil, terminalErr(err)
 		}
 		wait := a.wait
 		if wait == nil {
@@ -588,7 +597,7 @@ func (a *feishuAPI) doSend(ctx context.Context, path string, query url.Values, b
 		}
 		waited += delay
 	}
-	return nil, lastErr
+	return nil, terminalErr(lastErr)
 }
 
 // sendErrorRetryable reports whether a message request failure is transient enough to repeat
