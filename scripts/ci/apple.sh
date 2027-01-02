@@ -420,8 +420,10 @@ else
 fi
   if [ "$LANE" = ios-model-picker ]; then
   # Run the two merged Assistant switching suites, then stop before unrelated batches.
-  IOS_UNIT_SELECTION=(-only-testing:PersonaTests/AssistantModelChoiceTests
-    -only-testing:PersonaTests/AssistantModelPanelModelTests)
+  IOS_UNIT_SELECTION=(-only-testing:PersonaTests/FrontLaneTests
+    -only-testing:PersonaTests/OutboxGiveUpTests
+    -only-testing:PersonaTests/QueueSteerTests
+    -only-testing:PersonaTests/UnsentMessageTests)
 fi
   if [ "$LANE" = ios-regressions ]; then
   # Run only the two remaining regressions after the shared build/readiness gates.
@@ -618,7 +620,7 @@ fi
     result ios-unit "$SIM" TypeScaleTests IconVocabularyTests TokenRatchetTests StyleSpecTests
   fi
   if [ "$LANE" = ios-model-picker ]; then
-    result ios-unit "$SIM" AssistantModelChoiceTests AssistantModelPanelModelTests
+    result ios-unit "$SIM" FrontLaneTests OutboxGiveUpTests QueueSteerTests UnsentMessageTests
     exit "$IOS_FAILED"
   fi
   if [ "$LANE" = ios-regressions ]; then
