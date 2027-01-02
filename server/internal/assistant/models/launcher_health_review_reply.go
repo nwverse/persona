@@ -15,7 +15,7 @@ import (
 func (c *Component) captureTerminalReviewReplies(ctx context.Context, machine, launcher string) map[string]terminalReviewReply {
 	var rows []proto.Session
 	if c.host.DeviceLayer() != nil {
-		rows, _ = c.host.NodeSessionsWhere(machine, func(row *proto.Session) bool {
+		rows = c.nodeSessionsWhere(machine, func(row *proto.Session) bool {
 			return row.Launcher == launcher && (row.Status == proto.StatusDone || row.Status == proto.StatusIdle)
 		})
 	} else {

@@ -1,5 +1,13 @@
 # Lessons: Android
 
+## Compare only the section or symbol the reader actually chose (#53314)
+
+All chats is flat and unlimited. Recent spends places differently on active rows, and two updates in
+one millisecond can sort differently. Do not submit an ambiguous snapshot or use the limited section
+as the oracle for both. Chat search reads ordered fields, not the owner index. A page without a title
+can display a local filename. For icons, check the reader and the suffix before comparing the selected
+slot: an attachment and a browser row need not agree. Directories have no native file kind.
+
 ## A final delivery frame is not a manager notification (#53184)
 
 Compare the ask reply before applying any early socket settlement. A successful `none` means the supervisor took

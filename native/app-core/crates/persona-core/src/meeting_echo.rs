@@ -1,13 +1,13 @@
 //! Match a transcript line against individual playback spans. Times are caller-supplied seconds.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::go_unicode::{digit, letter};
-use crate::projection_input::{Record, finite_number, replay_record};
+use crate::projection_input::{Record, encode_sized, finite_number, replay_record};
 
 const MARGIN: f64 = 0.5;
 const CONTAINMENT: f64 = 0.6;
@@ -35,12 +35,54 @@ struct Span<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Query<'a> {
-    #[serde(borrow)]
-    line: Record<Line<'a>>,
-    #[serde(borrow)]
-    spans: Vec<Record<Span<'a>>>,
+#[serde(field_identifier, rename_all = "lowercase")]
+enum Field {
+    Line,
+    Spans,
+}
+
+struct Query(bool);
+
+impl<'de> Deserialize<'de> for Query {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Input;
+        impl<'de> Visitor<'de> for Input {
+            type Value = Query;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one line and a list of playback spans")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Query, A::Error> {
+                // Stream the common line-first form. If spans arrive first, retain them until
+                // the line is available. Both forms require exactly one of each field.
+                let echo = match map.next_key::<Field>()? {
+                    Some(Field::Line) => {
+                        let line = map.next_value::<Record<Line<'de>>>()?;
+                        if !matches!(map.next_key()?, Some(Field::Spans)) {
+                            return Err(A::Error::missing_field("spans"));
+                        }
+                        map.next_value_seed(Matcher::new(&line))?
+                    }
+                    Some(Field::Spans) => {
+                        let spans = map.next_value::<Vec<Record<Span<'de>>>>()?;
+                        if !matches!(map.next_key()?, Some(Field::Line)) {
+                            return Err(A::Error::missing_field("line"));
+                        }
+                        let line = map.next_value::<Record<Line<'de>>>()?;
+                        let mut matcher = Matcher::new(&line);
+                        spans.iter().any(|span| matcher.matches(span))
+                    }
+                    None => return Err(A::Error::missing_field("line")),
+                };
+                if map.next_key::<Field>()?.is_some() {
+                    return Err(A::Error::custom("duplicate echo field"));
+                }
+                Ok(Query(echo))
+            }
+        }
+        d.deserialize_map(Input)
+    }
 }
 
 impl Span<'_> {
@@ -87,57 +129,128 @@ fn starter(c: char) -> char {
 }
 
 fn normalized(text: &str) -> impl Iterator<Item = char> {
-    text.chars()
+    // Only take the ASCII path for a whole string: a following combining mark
+    // can change the preceding ASCII letter. ASCII needs no stream break or NFKC.
+    let (plain, unicode) = if text.is_ascii() { (text, "") } else { ("", text) };
+    let ascii = plain
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| char::from(b.to_ascii_lowercase()));
+    let other = unicode
+        .chars()
         .map(starter)
         .stream_safe() // Go's x/text inserts a boundary after 30 consecutive non-starters.
         .nfkc()
         .flat_map(char::to_lowercase)
-        .filter(|&c| letter(c) || digit(c))
+        .filter(|&c| letter(c) || digit(c));
+    ascii.chain(other)
 }
 
 enum Words {
     Empty,
     Single(char),
-    Pairs(BTreeSet<[char; 2]>),
+    Pairs(Vec<([char; 2], usize)>),
 }
 
 impl Words {
     fn of(text: &str) -> Self {
-        let chars: Vec<_> = normalized(text).collect();
-        match chars.as_slice() {
-            [] => Self::Empty,
-            [c] => Self::Single(*c),
-            many => Self::Pairs(many.array_windows().copied().collect()),
+        let mut chars = normalized(text);
+        let Some(mut prev) = chars.next() else {
+            return Self::Empty;
+        };
+        let Some(second) = chars.next() else {
+            return Self::Single(prev);
+        };
+        let mut pairs = Vec::with_capacity(text.len().saturating_sub(1).min(64));
+        pairs.push(([prev, second], 0));
+        prev = second;
+        for c in chars {
+            pairs.push(([prev, c], 0));
+            prev = c;
         }
+        pairs.sort_unstable_by_key(|p| p.0);
+        pairs.dedup_by_key(|p| p.0);
+        Self::Pairs(pairs)
     }
 
-    fn matches(&self, spoken: &str) -> bool {
+    fn matches(&mut self, spoken: &str, span: usize) -> bool {
         match self {
             Self::Empty => false,
             Self::Single(c) => normalized(spoken).any(|s| s == *c),
             Self::Pairs(mine) => {
-                let said: Vec<_> = normalized(spoken).collect();
-                let found: BTreeSet<_> = said.array_windows::<2>().filter(|p| mine.contains(*p)).collect();
-                found.len() as f64 / mine.len() as f64 >= CONTAINMENT
+                let mut chars = normalized(spoken);
+                let Some(mut prev) = chars.next() else {
+                    return false;
+                };
+                // Mark the pair with this one-based span number. Count it once here and again
+                // in a later span, without allocating or clearing a line-sized set for each span.
+                let mut found = 0;
+                for c in chars {
+                    if let Ok(i) = mine.binary_search_by_key(&[prev, c], |p| p.0)
+                        && mine[i].1 != span
+                    {
+                        mine[i].1 = span;
+                        found += 1;
+                    }
+                    prev = c;
+                }
+                found as f64 / mine.len() as f64 >= CONTAINMENT
             }
         }
     }
 }
 
-impl Query<'_> {
-    fn is_echo(&self) -> bool {
-        // Normalize the line at most once, and only if a text-bearing span overlaps it.
-        let mut words = None;
-        self.spans.iter().any(|span| {
-            if span.text.is_empty() {
-                span.holds(&self.line)
-            } else {
-                span.overlaps(&self.line)
-                    && words
-                        .get_or_insert_with(|| Words::of(&self.line.text))
-                        .matches(&span.text)
-            }
-        })
+struct Matcher<'a> {
+    line: &'a Line<'a>,
+    words: Option<Words>,
+    span: usize,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(line: &'a Line<'a>) -> Self {
+        Self {
+            line,
+            words: None,
+            span: 0,
+        }
+    }
+
+    fn matches(&mut self, span: &Span<'_>) -> bool {
+        if span.text.is_empty() {
+            return span.holds(self.line);
+        }
+        if !span.overlaps(self.line) {
+            return false;
+        }
+        self.span += 1;
+        self.words
+            .get_or_insert_with(|| Words::of(&self.line.text))
+            .matches(&span.text, self.span)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Matcher<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Matcher<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("playback spans")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<bool, A::Error> {
+        let mut echo = false;
+        // A match stops further text work, never decoding or validation of later spans.
+        while let Some(span) = seq.next_element::<Record<Span<'de>>>()? {
+            echo = echo || self.matches(&span);
+        }
+        Ok(echo)
     }
 }
 
@@ -147,6 +260,6 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     struct Answer {
         echo: bool,
     }
-    let query: Query<'_> = replay_record(json).ok_or(INVALID)?;
-    serde_json::to_string(&Answer { echo: query.is_echo() }).map_err(|_| INVALID)
+    let Query(echo) = replay_record(json).ok_or(INVALID)?;
+    encode_sized(&Answer { echo }, 14).ok_or(INVALID)
 }

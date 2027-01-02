@@ -206,6 +206,41 @@ func validCounter(v int64) bool {
 	return v >= 0 && v <= MaxCounterVal
 }
 
+func isCJKRune(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0x3000 && r <= 0x303F) ||
+		(r >= 0x3040 && r <= 0x30FF) ||
+		(r >= 0xAC00 && r <= 0xD7AF) ||
+		(r >= 0xFF00 && r <= 0xFFEF)
+}
+
+// estimateThinkingTokens estimates token count from visible thinking text using a
+// deterministic heuristic (CJK ~1.5 runes/token, non-CJK ~4 runes/token), capped at MaxCounterVal.
+func estimateThinkingTokens(text string) int64 {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return 0
+	}
+	var cjk, nonCJK int64
+	for _, r := range trimmed {
+		if isCJKRune(r) {
+			cjk++
+		} else {
+			nonCJK++
+		}
+	}
+	est := int64(math.Ceil(float64(cjk)/1.5 + float64(nonCJK)/4.0))
+	if est < 1 {
+		return 1
+	}
+	if est > MaxCounterVal {
+		return MaxCounterVal
+	}
+	return est
+}
+
 func isValidYMD(s string) bool {
 	if len(s) != 10 {
 		return false

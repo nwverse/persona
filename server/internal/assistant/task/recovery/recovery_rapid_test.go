@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,7 +41,7 @@ type rapidRecoveryTB interface {
 
 func rapidRecoveryRig(t *testing.T) (*fakeHost, *recoveryStore, *proto.Session, *time.Time) {
 	t.Helper()
-	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	h := newFakeHost(t)
 	st := newRecoveryStore(db.TodoRecoveryState{
 		TodoID: "task-1", MachineID: "mac", SessionID: "s-1", LastActiveBootEpoch: "boot-before",
 	})
@@ -88,7 +88,7 @@ type rapidRecoveryState struct {
 	session *proto.Session
 	now     time.Time
 	sends   int
-	sendErr bool
+	sendErr error
 	tick    int
 }
 
@@ -101,8 +101,8 @@ func rapidNewRecoveryState(outer *testing.T, tb rapidRecoveryTB) *rapidRecoveryS
 		if target != "mac" || method != assistantwire.DeviceSessionSend {
 			tb.Fatalf("unexpected device call %s %s", target, method)
 		}
-		if s.sendErr {
-			return nil, errors.New("send failed")
+		if s.sendErr != nil {
+			return nil, s.sendErr
 		}
 		return nil, nil
 	})
@@ -123,13 +123,13 @@ func (s *rapidRecoveryState) fresh(restartCause bool) {
 	s.h.SetDevices(assistantwire.Device{ID: "mac", Online: true, Reachable: true})
 	s.h.notReady = false
 	s.h.asked = nil
-	s.h.starting = nil
+	claims := taskapp.NewStartClaims()
+	s.h.claims = &claims
 	s.h.approval = nil
 	s.h.taskErr = nil
 	s.h.receipt = false
-	s.h.unknown = false
 	s.h.stopped = false
-	s.sendErr = false
+	s.sendErr = nil
 }
 
 func (s *rapidRecoveryState) sessions(context.Context, string) ([]proto.Session, error) {
@@ -137,7 +137,7 @@ func (s *rapidRecoveryState) sessions(context.Context, string) ([]proto.Session,
 }
 
 func (s *rapidRecoveryState) sweep(auto bool) error {
-	return New(s.h).Sweep(context.Background(), auto, s.now, s.sessions)
+	return s.h.component().Sweep(context.Background(), auto, s.now, s.sessions)
 }
 
 func (s *rapidRecoveryState) cooldown(before db.TodoRecoveryState) bool {
@@ -185,9 +185,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 	switch event {
 	case 0: // live auto-resume sweep with a fresh interruption, or retry a pending intent
 		if before.OperationID != "" {
-			s.sendErr = false
+			s.sendErr = nil
 			s.h.receipt = false
-			s.h.unknown = false
 			s.h.stopped = false
 			err := s.sweep(true)
 			after := s.st.row("task-1")
@@ -236,9 +235,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 		if before.OperationID == "" {
 			s.fresh(restartCause)
 		} else {
-			s.sendErr = false
+			s.sendErr = nil
 			s.h.receipt = false
-			s.h.unknown = false
 			s.h.stopped = false
 		}
 		err := s.sweep(false)
@@ -263,9 +261,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 		}
 	case 3: // leave a refused intent pending, or retain an existing pending operation
 		if before.OperationID != "" {
-			s.sendErr = true
+			s.sendErr = errors.New("send failed")
 			s.h.receipt = false
-			s.h.unknown = false
 			s.h.stopped = false
 			err := s.sweep(true)
 			after := s.st.row("task-1")
@@ -288,9 +285,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 			s.now = s.now.Add(2 * time.Hour)
 		}
 		s.fresh(restartCause)
-		s.sendErr = true
+		s.sendErr = errors.New("send failed")
 		s.h.receipt = false
-		s.h.unknown = false
 		s.h.stopped = false
 		err := s.sweep(true)
 		after := s.st.row("task-1")
@@ -307,8 +303,7 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 	case 4: // receipt settles a pending operation, else an unknown-outcome send spends the attempt
 		if before.OperationID != "" {
 			s.h.receipt = true
-			s.sendErr = false
-			s.h.unknown = false
+			s.sendErr = nil
 			s.h.stopped = false
 			err := s.sweep(true)
 			after := s.st.row("task-1")
@@ -325,8 +320,7 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 			break
 		}
 		s.fresh(restartCause)
-		s.sendErr = true
-		s.h.unknown = true
+		s.sendErr = context.DeadlineExceeded
 		s.h.stopped = false
 		s.h.receipt = false
 		err := s.sweep(true)
@@ -351,9 +345,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 	case 5: // stale pending operation settles when the epoch moves, else stopped Agent resumes
 		if before.OperationID != "" {
 			s.session.UpdatedAt = s.now.Add(time.Hour)
-			s.sendErr = false
+			s.sendErr = nil
 			s.h.receipt = false
-			s.h.unknown = false
 			s.h.stopped = false
 			err := s.sweep(true)
 			after := s.st.row("task-1")
@@ -370,9 +363,8 @@ func rapidRunRecoveryEvent(tb rapidRecoveryTB, s *rapidRecoveryState, event int,
 		}
 		s.fresh(restartCause)
 		s.h.stopped = true
-		s.sendErr = false
+		s.sendErr = nil
 		s.h.receipt = false
-		s.h.unknown = false
 		err := s.sweep(true)
 		after := s.st.row("task-1")
 		reports, resumes, feed := rapidCounts(s.h)
@@ -460,7 +452,7 @@ func rapidRunBlockerCase(outer *testing.T, tb rapidRecoveryTB, blocker int, hits
 		h.notReady = true
 		key = "not_ready"
 	case 1:
-		h.starting = map[string]bool{"task-1": true}
+		h.claims.Claim("task-1")
 		key = "start_on_way"
 	case 2:
 		h.asked = map[string]bool{"task-1": true}
@@ -485,7 +477,7 @@ func rapidRunBlockerCase(outer *testing.T, tb rapidRecoveryTB, blocker int, hits
 		sends++
 		return nil, nil
 	})
-	if err := New(h).Sweep(context.Background(), true, now, sessions); err != nil {
+	if err := h.component().Sweep(context.Background(), true, now, sessions); err != nil {
 		tb.Fatalf("sweep error: %v", err)
 	}
 	rec := st.row("task-1")
@@ -545,7 +537,7 @@ func rapidRunReportReasonCase(outer *testing.T, tb rapidRecoveryTB, reasonCase i
 		return nil, nil
 	})
 	before := st.row("task-1")
-	if err := New(h).Sweep(context.Background(), auto, now, sessions); err != nil {
+	if err := h.component().Sweep(context.Background(), auto, now, sessions); err != nil {
 		tb.Fatalf("sweep error: %v", err)
 	}
 	rec := st.row("task-1")
@@ -586,10 +578,10 @@ func TestRapidRecoveryReportReasons(t *testing.T) {
 
 func rapidCheckCheckpointCase(outer *testing.T, tb rapidRecoveryTB, todo, machine, session, boot string, hits map[string]int) {
 	tb.Helper()
-	h := &fakeHost{FakeBase: platformtest.NewBase(outer)}
+	h := newFakeHost(outer)
 	st := newRecoveryStore()
 	h.SetStore(st)
-	if err := New(h).RecordSupervisedTaskActive(context.Background(), todo, machine, session, boot); err != nil {
+	if err := h.component().RecordSupervisedTaskActive(context.Background(), todo, machine, session, boot); err != nil {
 		tb.Fatalf("RecordSupervisedTaskActive: %v", err)
 	}
 	active := todo == "task-1" && machine == "mac" && session == "s-1"
@@ -609,7 +601,7 @@ func rapidCheckCheckpointCase(outer *testing.T, tb rapidRecoveryTB, todo, machin
 			hits["skipped"]++
 		}
 	}
-	if err := New(h).ResetSupervisedTaskRecovery(context.Background(), todo); err != nil {
+	if err := h.component().ResetSupervisedTaskRecovery(context.Background(), todo); err != nil {
 		tb.Fatalf("ResetSupervisedTaskRecovery: %v", err)
 	}
 	if len(st.resets) != 1 || st.resets[0] != todo {
@@ -727,7 +719,7 @@ func rapidRunConcurrentSweepCase(outer *testing.T, tb rapidRecoveryTB, auto, enf
 		go func() {
 			defer wg.Done()
 			<-start
-			errs <- New(h).Sweep(context.Background(), auto, now, sessions)
+			errs <- h.component().Sweep(context.Background(), auto, now, sessions)
 		}()
 	}
 	close(start)
@@ -847,13 +839,13 @@ func rapidRunGuardCase(outer *testing.T, tb rapidRecoveryTB, guardCase int, hits
 	switch guardCase {
 	case 0:
 		h.SetStore(nil)
-		if err := New(h).RecordSupervisedTaskActive(context.Background(), "task-1", "mac", "s-1", "boot"); err != nil {
+		if err := h.component().RecordSupervisedTaskActive(context.Background(), "task-1", "mac", "s-1", "boot"); err != nil {
 			tb.Fatalf("RecordSupervisedTaskActive without store: %v", err)
 		}
-		if err := New(h).ResetSupervisedTaskRecovery(context.Background(), "task-1"); err != nil {
+		if err := h.component().ResetSupervisedTaskRecovery(context.Background(), "task-1"); err != nil {
 			tb.Fatalf("ResetSupervisedTaskRecovery without store: %v", err)
 		}
-		if err := New(h).Sweep(context.Background(), true, now, sessions); err != nil {
+		if err := h.component().Sweep(context.Background(), true, now, sessions); err != nil {
 			tb.Fatalf("Sweep without store: %v", err)
 		}
 		key = "no_store"
@@ -861,7 +853,7 @@ func rapidRunGuardCase(outer *testing.T, tb rapidRecoveryTB, guardCase int, hits
 		h.SetStore(&rapidGuardStore{recoveryStore: st, acquire: func() (*db.ManagerBackgroundLease, error) {
 			return nil, nil
 		}})
-		if err := New(h).Sweep(context.Background(), true, now, sessions); err != nil {
+		if err := h.component().Sweep(context.Background(), true, now, sessions); err != nil {
 			tb.Fatalf("Sweep with held lease: %v", err)
 		}
 		if rec := st.row("task-1"); rec.RecoveryAttempts != 0 || rec.OperationID != "" {
@@ -873,7 +865,7 @@ func rapidRunGuardCase(outer *testing.T, tb rapidRecoveryTB, guardCase int, hits
 		h.SetStore(&rapidGuardStore{recoveryStore: st, acquire: func() (*db.ManagerBackgroundLease, error) {
 			return nil, wantErr
 		}})
-		if err := New(h).Sweep(context.Background(), true, now, sessions); !errors.Is(err, wantErr) {
+		if err := h.component().Sweep(context.Background(), true, now, sessions); !errors.Is(err, wantErr) {
 			tb.Fatalf("Sweep lease error = %v, want %v", err, wantErr)
 		}
 		key = "lease_error"
@@ -885,7 +877,7 @@ func rapidRunGuardCase(outer *testing.T, tb rapidRecoveryTB, guardCase int, hits
 			},
 			listErr: wantErr,
 		})
-		if err := New(h).Sweep(context.Background(), true, now, sessions); !errors.Is(err, wantErr) {
+		if err := h.component().Sweep(context.Background(), true, now, sessions); !errors.Is(err, wantErr) {
 			tb.Fatalf("Sweep list error = %v, want %v", err, wantErr)
 		}
 		key = "list_error"

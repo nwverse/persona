@@ -1,4 +1,4 @@
-package meetingbot
+package meetingcore
 
 import (
 	"math"
@@ -6,14 +6,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
-
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 const (
 	// Caption timestamps strictly above 1e12 are Unix epoch milliseconds; smaller positive values
 	// are relative milliseconds from meeting start.
-	epochMsThreshold int64 = 1_000_000_000_000
+	epochMsThreshold  int64 = 1_000_000_000_000
+	epochSecThreshold int64 = 1_000_000_000
 
 	// Offset calibration against Persona's own hub transcription lines: wait until the meeting has
 	// accumulated enough aligned speech, then re-check periodically.
@@ -30,12 +29,24 @@ type hubLineSample struct {
 	norm  string
 }
 
-// captionClock converts Feishu caption timestamps (either Unix epoch ms or relative ms) into
+// CaptionSample is one Feishu caption observation passed to CaptionClock calibration.
+type CaptionSample struct {
+	text        string
+	startTimeMs int64
+	seenAt      time.Time
+}
+
+// NewCaptionSample constructs a CaptionSample for offset calibration.
+func NewCaptionSample(text string, startTimeMs int64, seenAt time.Time) CaptionSample {
+	return CaptionSample{text: text, startTimeMs: startTimeMs, seenAt: seenAt}
+}
+
+// CaptionClock converts Feishu caption timestamps (either Unix epoch ms or relative ms) into
 // recording seconds anchored on the local time of the first audio frame (falling back to join time
 // before audio starts), with optional median offset refinement against Persona's own hub lines.
 // Offsets learned from timestamped captions (offsetSec) and from arrival-time fallback captions
 // (arrivalOffsetSec) are tracked separately so delivery lag never shifts epoch-timestamped events.
-type captionClock struct {
+type CaptionClock struct {
 	joinedAt         time.Time
 	audioAnchor      time.Time
 	hasAudioAnchor   bool
@@ -45,11 +56,15 @@ type captionClock struct {
 	lastCalibrated   time.Time
 }
 
-func newCaptionClock(joinedAt time.Time) *captionClock {
-	return &captionClock{joinedAt: joinedAt.UTC()}
+// NewCaptionClock creates a CaptionClock anchored initially at joinedAt.
+func NewCaptionClock(joinedAt time.Time) *CaptionClock {
+	return &CaptionClock{joinedAt: joinedAt.UTC()}
 }
 
-func (c *captionClock) anchor() time.Time {
+func (c *CaptionClock) OffsetSec() float64        { return c.offsetSec }
+func (c *CaptionClock) ArrivalOffsetSec() float64 { return c.arrivalOffsetSec }
+
+func (c *CaptionClock) anchor() time.Time {
 	if c.hasAudioAnchor && !c.audioAnchor.IsZero() {
 		return c.audioAnchor
 	}
@@ -58,7 +73,7 @@ func (c *captionClock) anchor() time.Time {
 
 // SetAudioAnchor anchors recording second 0 on the local arrival time of the first audio frame.
 // Only the first call takes effect so reconnects do not shift the recording timeline.
-func (c *captionClock) SetAudioAnchor(at time.Time) bool {
+func (c *CaptionClock) SetAudioAnchor(at time.Time) bool {
 	if c.hasAudioAnchor || at.IsZero() {
 		return false
 	}
@@ -69,7 +84,7 @@ func (c *captionClock) SetAudioAnchor(at time.Time) bool {
 
 // RawSeconds converts a Feishu caption timestamp (epoch ms if > 1e12, else relative ms) into
 // raw recording seconds before offset correction or clamping.
-func (c *captionClock) RawSeconds(ms int64) (float64, bool) {
+func (c *CaptionClock) RawSeconds(ms int64) (float64, bool) {
 	if ms <= 0 {
 		return 0, false
 	}
@@ -91,7 +106,7 @@ func (c *captionClock) RawSeconds(ms int64) (float64, bool) {
 
 // CaptionSpan returns clamped recording seconds [start, end] for one caption entry.
 // Negative values (captions produced before the anchor) are clamped to 0.
-func (c *captionClock) CaptionSpan(startMs, endMs int64, seenAt time.Time) (start, end float64) {
+func (c *CaptionClock) CaptionSpan(startMs, endMs int64, seenAt time.Time) (start, end float64) {
 	rawStart, okStart := c.RawSeconds(startMs)
 	if okStart {
 		start = rawStart + c.offsetSec
@@ -112,12 +127,12 @@ func (c *captionClock) CaptionSpan(startMs, endMs int64, seenAt time.Time) (star
 	if end < start {
 		end = start
 	}
-	return roundMillis(start), roundMillis(end)
+	return RoundMillis(start), RoundMillis(end)
 }
 
 // ObserveHubLine records one hub-transcribed line for optional caption clock offset alignment.
-func (c *captionClock) ObserveHubLine(line recordingwire.CaptureLine) {
-	norm := normalizeAlignmentText(line.Text)
+func (c *CaptionClock) ObserveHubLine(start, end float64, text string) {
+	norm := normalizeAlignmentText(text)
 	if norm == "" {
 		return
 	}
@@ -126,15 +141,15 @@ func (c *captionClock) ObserveHubLine(line recordingwire.CaptureLine) {
 		c.hubLines = c.hubLines[:maxHubLineSamples-1]
 	}
 	c.hubLines = append(c.hubLines, hubLineSample{
-		start: line.Start,
-		end:   line.End,
+		start: start,
+		end:   end,
 		norm:  norm,
 	})
 }
 
 // MaybeCalibrate updates the median offset when enough meeting time has elapsed and at least
 // minCalibrationMatches hub lines match Feishu captions. Returns true when offsetSec changed.
-func (c *captionClock) MaybeCalibrate(now time.Time, captions []captionEntry) bool {
+func (c *CaptionClock) MaybeCalibrate(now time.Time, captions []CaptionSample) bool {
 	if len(c.hubLines) < minCalibrationMatches || len(captions) < minCalibrationMatches {
 		return false
 	}
@@ -155,7 +170,7 @@ func (c *captionClock) MaybeCalibrate(now time.Time, captions []captionEntry) bo
 
 // CalibrateFinal unconditionally runs calibration at meeting wrap-up (even for short meetings or
 // after an earlier periodic pass), so final caption uploads align with Persona's hub lines.
-func (c *captionClock) CalibrateFinal(now time.Time, captions []captionEntry) bool {
+func (c *CaptionClock) CalibrateFinal(now time.Time, captions []CaptionSample) bool {
 	if len(c.hubLines) < minCalibrationMatches || len(captions) < minCalibrationMatches {
 		return false
 	}
@@ -163,7 +178,7 @@ func (c *captionClock) CalibrateFinal(now time.Time, captions []captionEntry) bo
 	return c.calibrateNow(captions)
 }
 
-func (c *captionClock) calibrateNow(captions []captionEntry) bool {
+func (c *CaptionClock) calibrateNow(captions []CaptionSample) bool {
 	if len(c.hubLines) < minCalibrationMatches || len(captions) < minCalibrationMatches {
 		return false
 	}
@@ -225,7 +240,7 @@ func (c *captionClock) calibrateNow(captions []captionEntry) bool {
 		} else {
 			med = (deltas[mid-1] + deltas[mid]) / 2.0
 		}
-		med = math.Max(-maxOffsetCorrectionSec, math.Min(maxOffsetCorrectionSec, roundMillis(med)))
+		med = math.Max(-maxOffsetCorrectionSec, math.Min(maxOffsetCorrectionSec, RoundMillis(med)))
 		if math.Abs(med-current) < 0.05 {
 			return current, false
 		}
@@ -293,9 +308,49 @@ func alignmentSimilarity(a, b string) float64 {
 	return float64(inter) / float64(union)
 }
 
-func roundMillis(v float64) float64 {
+// RoundMillis rounds a seconds value to millisecond precision, mapping NaN/Inf to 0.
+func RoundMillis(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0
 	}
 	return math.Round(v*1000) / 1000
+}
+
+// EventTimestamp maps a Feishu event timestamp (epoch ms, epoch s, relative ms, or 0 for arrival fallback)
+// onto recording seconds and UTC wall time using clock when available.
+func EventTimestamp(raw int64, seenAt time.Time, clock *CaptionClock, startedAt time.Time) (float64, time.Time) {
+	seenUTC := seenAt.UTC()
+	if raw > epochMsThreshold {
+		wall := time.UnixMilli(raw).UTC()
+		if clock != nil {
+			at, _ := clock.CaptionSpan(raw, raw, seenUTC)
+			return at, wall
+		}
+		return max(0, RoundMillis(wall.Sub(startedAt).Seconds())), wall
+	}
+	if raw >= epochSecThreshold {
+		ms := raw * 1000
+		wall := time.UnixMilli(ms).UTC()
+		if clock != nil {
+			at, _ := clock.CaptionSpan(ms, ms, seenUTC)
+			return at, wall
+		}
+		return max(0, RoundMillis(wall.Sub(startedAt).Seconds())), wall
+	}
+	if raw > 0 {
+		var at float64
+		if clock != nil {
+			at, _ = clock.CaptionSpan(raw, raw, seenUTC)
+		} else {
+			at = RoundMillis(float64(raw) / 1000.0)
+		}
+		if !startedAt.IsZero() {
+			return at, startedAt.Add(time.Duration(at * float64(time.Second))).UTC()
+		}
+		return at, seenUTC
+	}
+	if !startedAt.IsZero() {
+		return max(0, RoundMillis(seenUTC.Sub(startedAt).Seconds())), seenUTC
+	}
+	return 0, seenUTC
 }

@@ -6,26 +6,72 @@ package spacestore
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
-// Repository is implemented by the manager's repository store and its embedded database.
+// Repository is implemented by the manager's repository store and its embedded space document store.
 type Repository interface {
-	SpaceDoc(context.Context, string) (db.SpaceDoc, error)
-	InitSpaceDoc(context.Context, db.SpaceDoc) (db.SpaceDoc, error)
-	ChangeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, string, string) (db.SpaceDoc, error)
-	MergeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, db.SpaceDoc) (db.SpaceDoc, error)
-	SpaceDocHistory(context.Context, string) ([]db.SpaceDoc, error)
+	SpaceDoc(context.Context, string) (spacedocstore.SpaceDoc, error)
+	InitSpaceDoc(context.Context, spacedocstore.SpaceDoc) (spacedocstore.SpaceDoc, error)
+	ChangeSpaceDoc(context.Context, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc, string, string) (spacedocstore.SpaceDoc, error)
+	MergeSpaceDoc(context.Context, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc) (spacedocstore.SpaceDoc, error)
+	SpaceDocHistory(context.Context, string) ([]spacedocstore.SpaceDoc, error)
 	SpaceNodeSync(context.Context, string, string) (string, error)
-	MarkSpaceSynced(context.Context, db.SpaceDoc, string) error
+	MarkSpaceSynced(context.Context, spacedocstore.SpaceDoc, string) error
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
 	UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
+}
+
+type settingRepository interface {
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+	UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
+}
+
+type compositeRepository struct {
+	*spacedocstore.Store
+	settingRepository
+}
+
+// ResolveRepository returns raw as a Repository when it already implements Repository
+// (rejecting nil and typed-nil values), else combines spacedocstore.StoreOf(raw) with
+// raw's settings methods so raw *db.DB, embedded-*db.DB wrappers, and db.Executor
+// composites work alongside repositorystore.Store and test stubs.
+func ResolveRepository(raw any) (Repository, bool) {
+	if raw == nil || isTypedNil(raw) {
+		return nil, false
+	}
+	if direct, ok := raw.(Repository); ok {
+		return direct, true
+	}
+	settings, ok := raw.(settingRepository)
+	if !ok {
+		return nil, false
+	}
+	docs := spacedocstore.StoreOf(raw)
+	if docs == nil {
+		return nil, false
+	}
+	return compositeRepository{Store: docs, settingRepository: settings}, true
+}
+
+func isTypedNil(raw any) bool {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // Fleet supplies live trust decisions. An offline member can block import but never receive a call.
@@ -146,11 +192,11 @@ func (s *Store) spaceSyncMachineAllowed(ctx context.Context, id, slug string, pr
 }
 
 func (s *Store) get(ctx context.Context, id, slug string) (w.SpaceMD, error) {
-	return s.call(ctx, id, db.SpaceDoc{Slug: slug}, w.SpaceMDCall{Op: w.SpaceMDGet})
+	return s.call(ctx, id, spacedocstore.SpaceDoc{Slug: slug}, w.SpaceMDCall{Op: w.SpaceMDGet})
 }
 
 // Recheck trust and version immediately before each mutation, including the second half of a write.
-func (s *Store) call(ctx context.Context, id string, v db.SpaceDoc, c w.SpaceMDCall) (w.SpaceMD, error) {
+func (s *Store) call(ctx context.Context, id string, v spacedocstore.SpaceDoc, c w.SpaceMDCall) (w.SpaceMD, error) {
 	dir := s.fleet.Directory(ctx, v.Slug)
 	if dir == "" || !s.spaceSyncMachineAllowed(ctx, id, v.Slug, v.Provisional) {
 		return w.SpaceMD{}, errUnavailable

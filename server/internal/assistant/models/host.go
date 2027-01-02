@@ -51,28 +51,18 @@ type Host interface {
 
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
 	ConversationMachine(ctx context.Context, sid string, machine string) string
-	RootMachine(sid, machine string) string
-	SameConversationMachine(sid, a, b string) bool
 	DeviceLayer() DeviceLayer
 	ExternalScope(ctx context.Context, machine string, sid string, pick ModelPick) (allowed, starting bool)
 	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
-	LogicalExecutionMachine(ctx context.Context, machine string, session string) string
-	LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	LogicalLiveTarget(machine string) (string, string, bool)
-	LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
+	LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
 	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
 	MachinePending(ctx context.Context, machine string) bool
-	NameDesktopStart(machine string, started assistantwire.StartedSession)
-	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
 	PhysicalDeviceLayer() DeviceLayer
 	ProfileChanged(p0 context.Context)
 	Settings(ctx context.Context) SettingsView
 	SpaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
 	StartEventWrite(write func())
-	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
+	StartResolvedFrom(ctx context.Context, startCtx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin, todoTitle, todoNotes, machine, cwd string) (started proto.Session, todoID string, todoErr, err error)
 	TaskViews(ctx context.Context) []assistantwire.TaskView
 }
 
@@ -84,6 +74,7 @@ type DeviceLayer interface {
 	Summary(id string) (devices.Summary, bool)
 	Canonical(id string) string
 	ConnectedAt(id string) time.Time
+	SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool)
 	CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot
 	UsageAccounts(ctx context.Context) []proto.UsageAccount
 	UsageGatewayAccounts() proto.GatewayAccounts

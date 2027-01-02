@@ -40,7 +40,7 @@ const (
 
 var metricNotes = []string{
 	"est_step_tps is estimated step TPS: estimated output tokens divided by total step elapsed time (including queueing and setup), not measured decode-only TPS.",
-	"reasoning_explicit uses provider-reported reasoning token counts; visible_thinking_proxy uses visible thinking text markers only. They are reported separately and never combined.",
+	"reasoning_explicit uses provider-reported reasoning token counts; visible_thinking_proxy uses visible thinking text markers, optional text-estimated token means, and explicit thinking durations. They are reported separately and never combined.",
 	"parallel_overlap_rate is overlap_steps divided by timed_multi_tool_steps, counting only multi-tool steps where every tool call has independent trusted start and end timestamps; it is null when none are measurable.",
 	"ttft_median_ms and ttft_p95_ms are weighted quantiles over daily (model, runtime, effort) bucket mean TTFT values weighted by TTFT sample count; raw per-step TTFT samples are not stored.",
 	"All values come from derived numeric aggregates; no prompts, message text, or file paths are included.",

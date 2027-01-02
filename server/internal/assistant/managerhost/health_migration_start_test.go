@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -128,6 +129,20 @@ func newClaimHub(t *testing.T, o claimHubOptions) *claimHub {
 	h.manager = extmgr.New(extmgr.Options{Dir: home, Store: h.db, ManagerID: "health-claim-managerhost", HubURL: "http://127.0.0.1:9", Modules: modules,
 		Config: &extmgr.Config{Listen: ":18660", Token: "test"}, Lang: func() i18n.Lang { return i18n.En }, Logf: func(string, ...any) {},
 		ClaimedModule: healthhost.ClaimedModule(h.db), ClaimMigration: claims,
+		HostTools: func(extensionID string) []extmgr.HostToolDecl {
+			if extensionID != healthhost.ProviderID {
+				return nil
+			}
+			out := make([]extmgr.HostToolDecl, 0, len(healthhost.DeviceToolNames()))
+			for _, name := range healthhost.DeviceToolNames() {
+				access := "read"
+				if healthhost.DeviceWriteTool(name) {
+					access = "write"
+				}
+				out = append(out, extmgr.HostToolDecl{ID: hostmodule.HostToolID(name), Access: access})
+			}
+			return out
+		},
 		EnableModule: func(context.Context, string) error {
 			if o.enable == nil {
 				h.manager.SyncModules(moduleswitch.Set{})
@@ -175,12 +190,15 @@ func (h *claimHub) call(method, path string, body, out any) int {
 // until waits for the program to be in state.
 func (h *claimHub) until(state string) {
 	h.Helper()
-	var detail struct{ Status, Error string }
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for deadline := time.After(30 * time.Second); ; {
+		var detail struct{ Status, Error string }
 		if h.call(http.MethodGet, claimTestBase+"/-/", nil, &detail); detail.Status == state {
 			return
+		}
+		if detail.Status == "incompatible" && state != "incompatible" {
+			h.Fatalf("the program is %s (%s), want %s", detail.Status, detail.Error, state)
 		}
 		select {
 		case <-tick.C:

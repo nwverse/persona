@@ -5904,6 +5904,8 @@ interrupt before sending, or retry an uncertain steer as a new turn.
 
 - **Queue** is the default. Omitting `steer` keeps the existing delivery policy, including the Assistant manager's
   `interject_background` decision. Explicit `false` requests ordinary queued delivery. An idle session starts normally.
+  In a Codex Assistant chat, a message from the owner without the field goes behind earlier ones of theirs that still
+  wait, whether a turn runs or was stopped.
   The hub also sends `false` when it sees a pending decision, even if the node has yet to receive the card.
   Older peers can ignore the additive field. The existing messages route remains available across upgrades.
 - **Steer** requests immediate delivery. On a working Codex app-server thread the node sends `turn/steer` with the

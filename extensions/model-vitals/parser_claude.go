@@ -5,7 +5,10 @@ import (
 	"strings"
 )
 
-const claudeMaxCacheEntries = 64
+const (
+	claudeMaxCacheEntries   = 64
+	claudeMaxBlocksPerGroup = 256
+)
 
 var claudeCompleteStopReasons = map[string]bool{
 	"end_turn":      true,
@@ -109,17 +112,19 @@ func claudeToolKey(fileRef, session, toolID string) string {
 
 func claudeNewGroup() map[string]any {
 	return map[string]any{
-		"model":      UnknownLabel,
-		"effort":     UnknownLabel,
-		"request_at": int64(0),
-		"last_at":    int64(0),
-		"ttft_ms":    nil,
-		"out":        nil,
-		"reason":     nil,
-		"visible":    nil,
-		"tool_keys":  map[string]any{},
-		"intervals":  map[string]any{},
-		"tool_known": false,
+		"model":             UnknownLabel,
+		"effort":            UnknownLabel,
+		"request_at":        int64(0),
+		"last_at":           int64(0),
+		"ttft_ms":           nil,
+		"out":               nil,
+		"reason":            nil,
+		"visible":           nil,
+		"reason_est_blocks": map[string]any{},
+		"think_ms_blocks":   map[string]any{},
+		"tool_keys":         map[string]any{},
+		"intervals":         map[string]any{},
+		"tool_known":        false,
 	}
 }
 
@@ -188,6 +193,12 @@ func claudeGetGroup(store map[string]any, key string) map[string]any {
 	}
 	if asMap(g["intervals"]) == nil {
 		g["intervals"] = map[string]any{}
+	}
+	if asMap(g["reason_est_blocks"]) == nil {
+		g["reason_est_blocks"] = map[string]any{}
+	}
+	if asMap(g["think_ms_blocks"]) == nil {
+		g["think_ms_blocks"] = map[string]any{}
 	}
 	return g
 }
@@ -277,6 +288,28 @@ func claudeBuildMetrics(group map[string]any) Counters {
 	if hasVis {
 		c.VisibleN = 1
 		c.Visible = vis
+	}
+
+	var reasonEst int64
+	for _, raw := range asMap(group["reason_est_blocks"]) {
+		if v, ok := StrictInt(raw); ok && v > 0 {
+			reasonEst = satAddNonNeg(reasonEst, v)
+		}
+	}
+	if reasonEst > 0 {
+		c.ReasonEstN = 1
+		c.ReasonEst = reasonEst
+	}
+
+	var thinkMs int64
+	for _, raw := range asMap(group["think_ms_blocks"]) {
+		if v, ok := StrictInt(raw); ok && v > 0 {
+			thinkMs = satAddNonNeg(thinkMs, v)
+		}
+	}
+	if thinkMs > 0 {
+		c.ThinkMsN = 1
+		c.ThinkMs = thinkMs
 	}
 
 	toolKeys := asMap(group["tool_keys"])
@@ -457,11 +490,28 @@ func claudeHandleAssistant(record map[string]any, fileRef string, store map[stri
 
 	claudeUpdateUsage(group, message)
 
+	blockSlot := "-"
+	if apiBlockIdx, ok := StrictInt(record["apiBlockIndex"]); ok {
+		blockSlot = intToStr(apiBlockIdx)
+	}
+
+	if thinkMs, ok := StrictInt(record["thinkingDurationMs"]); ok && thinkMs > 0 && thinkMs <= MaxThinkMs {
+		thinkBlocks := asMap(group["think_ms_blocks"])
+		if prev, exists := StrictInt(thinkBlocks[blockSlot]); exists {
+			if thinkMs > prev {
+				thinkBlocks[blockSlot] = thinkMs
+			}
+		} else if len(thinkBlocks) < claudeMaxBlocksPerGroup {
+			thinkBlocks[blockSlot] = thinkMs
+		}
+	}
+
 	if content := asSlice(message["content"]); content != nil {
 		if group["visible"] == nil {
 			group["visible"] = int64(0)
 		}
 		toolKeys := asMap(group["tool_keys"])
+		estBlocks := asMap(group["reason_est_blocks"])
 		for idx, rawBlock := range content {
 			block := asMap(rawBlock)
 			if block == nil {
@@ -474,10 +524,21 @@ func claudeHandleAssistant(record map[string]any, fileRef string, store map[stri
 					text, ok = block["text"].(string)
 				}
 				if ok {
-					vis := boolToInt64(strings.TrimSpace(text) != "")
+					est := estimateThinkingTokens(text)
+					vis := boolToInt64(est > 0)
 					prev, _ := StrictInt(group["visible"])
 					if vis > prev {
 						group["visible"] = vis
+					}
+					if est > 0 {
+						estKey := blockSlot + ":" + intToStr(int64(idx))
+						if prevEst, exists := StrictInt(estBlocks[estKey]); exists {
+							if est > prevEst {
+								estBlocks[estKey] = est
+							}
+						} else if len(estBlocks) < claudeMaxBlocksPerGroup {
+							estBlocks[estKey] = est
+						}
 					}
 				}
 			case "tool_use":

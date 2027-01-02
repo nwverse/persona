@@ -205,12 +205,13 @@ internal fun fileLabel(path: String): String = path.trimEnd('/').substringAfterL
 
 /** An icon for a path by its extension (a folder when it ends with `/`). */
 internal fun fileIcon(path: String): PhIcon {
-    if (path.endsWith("/")) return PhIcons.FolderSimple
-    return when (path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
+    val icon = if (path.endsWith("/")) PhIcons.FolderSimple else when (path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "avif", "ico", "svg" -> PhIcons.Image
         "kt", "kts", "swift", "go", "py", "js", "ts", "tsx", "jsx", "java", "rs", "c", "h", "cpp", "sh", "rb",
         "json", "yaml", "yml", "toml", "html", "css", "sql", "xml", "gradle" -> PhIcons.Code
         "md", "txt", "log", "csv", "pdf" -> PhIcons.FileText
         else -> PhIcons.File
     }
+    if (persona.core.data.ProjectionAdapters.enabled) persona.core.data.ProjectionAdapters.fileIcon(path, true, icon.name)
+    return icon
 }

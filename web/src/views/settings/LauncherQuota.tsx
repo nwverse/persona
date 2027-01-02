@@ -7,8 +7,10 @@ import { api, credentialOwner, enc, errorText, pastHub, subscribeCredentialOwner
 import { ago } from "../../lib/format";
 import { gatewayName, poolTrouble, quotaAmount, quotaFooter, quotaPercent, quotaReset, quotaTone, quotaUnlimited, quotaUsage, type LauncherQuota as Quota, type LauncherQuotaAnswer, type QuotaPool, type QuotaWindow } from "../../lib/quota";
 import { useStore } from "../../lib/store";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { cx, IconButton, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { UsageAccountText } from "../UsageAccountText";
 
 export function LauncherQuota({ name }: { name: string }) {
   const machines = useStore((s) => s.machines);
@@ -109,12 +111,15 @@ export function LauncherQuota({ name }: { name: string }) {
   };
 
   const q = activeAnswer?.quota;
+  const accountsHidden = useUsageAccountsHidden();
   const footer = activeAnswer && q ? quotaFooter(activeAnswer, (id) => machines.find((m) => m.id === id)?.name ?? id, (at) => ago(at)) : "";
 
   return (
     <div data-testid="launcher-quota">
       <div className="mb-1 flex min-h-6 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-3">{q ? t("settings-launcherquota.title_gateway", { gateway: gatewayName(q) }) : t("settings-launcherquota.title")}</span>
+        <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-3">
+          {q ? <UsageAccountText text={t("settings-launcherquota.title_gateway", { gateway: gatewayName(q) })} hidden={accountsHidden} /> : t("settings-launcherquota.title")}
+        </span>
         {activeAnswer?.unsupported !== true && (
           <span className="-my-1 flex size-6 items-center justify-center">
             {activeLoading && activeAnswer ? <Spinner /> : <IconButton icon="retry" label={t("settings-launcherquota.refresh")} size={24} iconSize={13} disabled={activeLoading} onClick={refresh} />}
@@ -133,12 +138,12 @@ export function LauncherQuota({ name }: { name: string }) {
             {t("settings-launcherquota.loading")}
           </p>
         ) : !q ? (
-          <p className="py-2 text-[12px] text-ink-3">{activeAnswer.error || t("settings-launcherquota.unavailable")}</p>
+          <p className="py-2 text-[12px] text-ink-3">{activeAnswer.error ? <UsageAccountText text={activeAnswer.error} hidden={accountsHidden} /> : t("settings-launcherquota.unavailable")}</p>
         ) : (
           <QuotaReport q={q} />
         )}
       </div>
-      {footer && <p className="mt-1 text-[11px] leading-relaxed text-ink-3">{footer}</p>}
+      {footer && <p className="mt-1 text-[11px] leading-relaxed text-ink-3"><UsageAccountText text={footer} hidden={accountsHidden} /></p>}
     </div>
   );
 }
@@ -146,23 +151,24 @@ export function LauncherQuota({ name }: { name: string }) {
 /** A gateway's report: the key's budget, each pool with its windows, the key's own use (also the Resources page's
  *  gateway quotas, machines/GatewayQuotas.tsx). */
 export function QuotaReport({ q }: { q: Quota }) {
+  const accountsHidden = useUsageAccountsHidden();
   return (
     <>
-      {q.note && <p className="py-2 text-[12px] text-ink-2">{q.note}</p>}
+      {q.note && <p className="py-2 text-[12px] text-ink-2"><UsageAccountText text={q.note} hidden={accountsHidden} /></p>}
       {(q.budget ?? []).map((w) => (
         <div key={w.label} className="py-2">
-          <WindowRow w={w} />
+          <WindowRow w={w} accountsHidden={accountsHidden} />
         </div>
       ))}
       {(q.pools ?? []).map((p) => (
-        <PoolRow key={p.name} p={p} />
+        <PoolRow key={p.name} p={p} accountsHidden={accountsHidden} />
       ))}
       {q.usage && q.usage.length > 0 && (
         <div className="py-2">
           <div className="mb-1 text-[11.5px] font-medium text-ink-3">{t("settings-launcherquota.key_usage")}</div>
           {q.usage.map((u) => (
             <div key={u.label} className="flex items-baseline gap-3 py-0.5 text-[11.5px]">
-              <span className="shrink-0 text-ink-2">{u.label}</span>
+              <span className="shrink-0 text-ink-2"><UsageAccountText text={u.label} hidden={accountsHidden} /></span>
               <span className="flex-1" />
               <span className="truncate text-ink-3 tabular-nums">{quotaUsage(u)}</span>
             </div>
@@ -174,18 +180,18 @@ export function QuotaReport({ q }: { q: Quota }) {
   );
 }
 
-function PoolRow({ p }: { p: QuotaPool }) {
+function PoolRow({ p, accountsHidden }: { p: QuotaPool; accountsHidden: boolean }) {
   const [open, setOpen] = useState(false);
   const models = p.models ?? [];
   return (
     <div className="flex flex-col gap-2 py-2">
       <div className="flex items-baseline gap-2">
-        <span className="min-w-0 truncate text-[12.5px] font-medium text-ink">{p.name}</span>
+        <span className="min-w-0 truncate text-[12.5px] font-medium text-ink"><UsageAccountText text={p.name} hidden={accountsHidden} /></span>
         <span className="flex-1" />
-        {p.detail && <span className={cx("min-w-0 text-right text-[11.5px]", poolTrouble(p) ? "text-orange" : "text-ink-3")}>{p.detail}</span>}
+        {p.detail && <span className={cx("min-w-0 text-right text-[11.5px]", poolTrouble(p) ? "text-orange" : "text-ink-3")}><UsageAccountText text={p.detail} hidden={accountsHidden} /></span>}
       </div>
       {(p.windows ?? []).map((w) => (
-        <WindowRow key={w.label} w={w} />
+        <WindowRow key={w.label} w={w} accountsHidden={accountsHidden} />
       ))}
       {models.length > 0 && (
         <div>
@@ -197,9 +203,9 @@ function PoolRow({ p }: { p: QuotaPool }) {
             <div className="mt-1.5 flex flex-col gap-2 pl-4">
               {models.map((m) => (
                 <div key={m.model} className="flex flex-col gap-1.5">
-                  <span className="truncate font-mono text-[11px] text-ink-3">{m.model}</span>
+                  <span className="truncate font-mono text-[11px] text-ink-3"><UsageAccountText text={m.model} hidden={accountsHidden} /></span>
                   {m.windows.map((w) => (
-                    <WindowRow key={w.label} w={w} />
+                    <WindowRow key={w.label} w={w} accountsHidden={accountsHidden} />
                   ))}
                 </div>
               ))}
@@ -212,18 +218,19 @@ function PoolRow({ p }: { p: QuotaPool }) {
 }
 
 /** One window: its name, how much is used (of what), a bar, when it resets. */
-function WindowRow({ w }: { w: QuotaWindow }) {
+function WindowRow({ w, accountsHidden }: { w: QuotaWindow; accountsHidden: boolean }) {
   const r = w.used_ratio;
   const tone = r !== undefined ? quotaTone(r, w.exhausted) : "accent";
+  const safeLabel = maskUsageAccountText(w.label, accountsHidden);
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-baseline gap-2 text-[11.5px]">
-        <span className="truncate text-ink-2">{w.label}</span>
+        <span className="truncate text-ink-2"><UsageAccountText text={w.label} hidden={accountsHidden} /></span>
         <span className="flex-1" />
         <span className={cx("shrink-0 whitespace-nowrap tabular-nums", w.exhausted ? "text-red" : "text-ink-3")}>{quotaAmount(w)}</span>
       </div>
       {r !== undefined && (
-        <div className="h-1 overflow-hidden rounded-full bg-field" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={quotaPercent(r)} aria-label={t("settings-launcherquota.used_percent", { label: w.label, percent: quotaPercent(r) })}>
+        <div className="h-1 overflow-hidden rounded-full bg-field" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={quotaPercent(r)} aria-label={t("settings-launcherquota.used_percent", { label: safeLabel, percent: quotaPercent(r) })}>
           <div className={cx("h-full rounded-full", tone === "red" ? "bg-red" : tone === "orange" ? "bg-orange" : "bg-accent")} style={{ width: `${Math.max(2, quotaPercent(r))}%` }} />
         </div>
       )}

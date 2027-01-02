@@ -356257,6 +356257,28 @@
           }
         }
       }
+    },
+    "More Actions… [Inline Quote]" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "More Actions…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "その他の操作…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更多操作…"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

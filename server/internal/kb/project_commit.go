@@ -2,17 +2,27 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // commitProject checks the frozen model input and writes both files under the same persistence lock.
 // Observers run after both writes, so a callback that forgets a source cannot be followed by a stale write.
 func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectDigest) (err error) {
+	return e.commitProjectContext(context.Background(), snapshot, input, d)
+}
+
+func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, input projectInput, d projectDigest) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s := e.Store
+	defer s.DeferContextCallbacks()()
 	s.metaMu.Lock()
 	var current *Project
 	var summaryChanged, metadataChanged bool
@@ -20,7 +30,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	defer func() {
 		s.metaMu.Unlock()
 		if metadataChanged {
-			e.index(KindProject, current.Slug, current.Name, current.Tagging, current.OneLine, current.Updated)
+			e.indexContext(ctx, KindProject, current.Slug, current.Name, current.Tagging, current.OneLine, current.Updated)
 		}
 		if summaryChanged {
 			s.notify(KindProject, snapshot.Slug, "summary")
@@ -29,7 +39,7 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 			s.notify(KindProject, snapshot.Slug, "metadata")
 		}
 		if summaryChanged || metadataChanged {
-			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged)
+			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged, ctx)
 		}
 	}()
 	var ok bool
@@ -51,6 +61,13 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		prompts.RenderKBProjectInput(currentInput.KBProjectInput) != prompts.RenderKBProjectInput(input.KBProjectInput) {
 		return nil
 	}
+	// Validation and potentially large reads precede disk exclusivity. metaMu
+	// still pins the validated state through the local atomic writes.
+	_, end, err := heavydisk.BeginPhase(ctx)
+	if err != nil {
+		return err
+	}
+	defer end() // Runs before observers and the remote index callback.
 	if input.reuseSummary {
 		if !canReuseProject(current, input) {
 			return nil

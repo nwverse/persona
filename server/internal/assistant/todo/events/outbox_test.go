@@ -8,12 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type testHost struct {
+	*platformtest.FakeBase
 	mu           sync.Mutex
 	sent         []recordedEvent
 	block        chan struct{}
@@ -27,6 +29,7 @@ type testHost struct {
 	leaderHide   bool
 	leaderUntold bool
 	judged       int // Visibility calls
+	disabled     bool
 }
 
 type recordedEvent struct {
@@ -34,22 +37,23 @@ type recordedEvent struct {
 	raw  any
 }
 
-func (h *testHost) RunContext() context.Context {
+func (h *testHost) RunCtx() context.Context {
 	if h.runCtx != nil {
 		return h.runCtx
 	}
+	if h.FakeBase != nil {
+		return h.FakeBase.RunCtx()
+	}
 	return context.Background()
 }
-func (h *testHost) Logf(string, ...any) {}
-func (h *testHost) After(d time.Duration, f func()) {
-	if h.after != nil {
-		h.after(d, f)
-		return
+
+func (h *testHost) Logf(format string, args ...any) {
+	if h.FakeBase != nil {
+		h.FakeBase.Logf(format, args...)
 	}
-	time.AfterFunc(d, f)
 }
-func (h *testHost) Enabled() bool { return true }
-func (h *testHost) Publish(event string, params any) error {
+
+func (h *testHost) TodoEvent(event string, params any) error {
 	if h.started != nil {
 		select {
 		case h.started <- struct{}{}:
@@ -63,6 +67,28 @@ func (h *testHost) Publish(event string, params any) error {
 	h.sent = append(h.sent, recordedEvent{name: event, raw: params})
 	h.mu.Unlock()
 	return nil
+}
+
+func (h *testHost) options() []Option {
+	opts := []Option{
+		WithPublisher(func() Publisher {
+			if h.disabled {
+				return nil
+			}
+			return h
+		}),
+	}
+	if h.after != nil {
+		opts = append(opts, WithAfter(h.after))
+	}
+	return opts
+}
+
+func newTestOutbox(book *todobook.Book, store Settings, h *testHost) *Outbox {
+	if h.FakeBase == nil {
+		h.FakeBase = &platformtest.FakeBase{}
+	}
+	return New(book, store, h, h.options()...)
 }
 
 func (h *testHost) events() []recordedEvent {
@@ -103,12 +129,11 @@ func (h *testHost) Visibility(_ context.Context, ids []string, _ map[string]todo
 func (h *testHost) LeaderVisibility(context.Context, assistantwire.LeaderReportEvent) (bool, bool) {
 	return h.leaderHide, h.leaderUntold
 }
-func (h *testHost) Redact(v any) any                            { return v }
-func (h *testHost) TellDeleted(context.Context, []string) error { return nil }
+func (h *testHost) Redact(v any) any { return v }
 
 func TestOutboxIsOffWithoutPublisher(t *testing.T) {
-	h := &disabledHost{testHost: testHost{}}
-	o := New(nil, nil, h)
+	h := &testHost{FakeBase: platformtest.NewBase(t), disabled: true}
+	o := newTestOutbox(nil, nil, h)
 	o.mu.Lock()
 	o.marks = map[string]savedTodoMark{"todo_example": {Title: "existing"}}
 	o.mu.Unlock()
@@ -121,13 +146,9 @@ func TestOutboxIsOffWithoutPublisher(t *testing.T) {
 	}
 }
 
-type disabledHost struct{ testHost }
-
-func (d *disabledHost) Enabled() bool { return false }
-
 func TestOutboxBacklogIsMergedAndBounded(t *testing.T) {
-	h := &testHost{block: make(chan struct{}), started: make(chan struct{}, 1)}
-	o := New(nil, nil, h)
+	h := &testHost{FakeBase: platformtest.NewBase(t), block: make(chan struct{}), started: make(chan struct{}, 1)}
+	o := newTestOutbox(nil, nil, h)
 	released := false
 	release := func() {
 		if !released {

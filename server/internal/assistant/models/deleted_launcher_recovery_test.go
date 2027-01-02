@@ -356,6 +356,15 @@ func (s *logicalPruneStore) LogicalConversations(context.Context) ([]db.LogicalC
 	return s.rows, nil
 }
 
+func (s *logicalPruneStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	for i := range s.rows {
+		if s.rows[i].MachineID == machine && s.rows[i].SessionID == sid {
+			return &s.rows[i], nil
+		}
+	}
+	return nil, nil
+}
+
 type logicalPruneHost struct {
 	*logicalUnlockHost
 	store        *logicalPruneStore
@@ -368,7 +377,7 @@ type logicalPruneHost struct {
 
 func (h *logicalPruneHost) Store() platform.Store { return h.store }
 
-func (h *logicalPruneHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *logicalPruneHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	byKey := make(map[[2]string]*db.LogicalConversation, len(h.store.rows))
 	for i := range h.store.rows {
 		lc := &h.store.rows[i]

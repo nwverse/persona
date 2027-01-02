@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -266,10 +268,8 @@ func newSchedService(t *testing.T, f *schedFakeHub) *assistant.Service {
 func newSchedServiceOn(t *testing.T, f *schedFakeHub, st assistant.Store) *assistant.Service {
 	t.Helper()
 	if f.settings != nil && st != nil {
-		var existing assistant.Settings
-		ok, err := st.Setting(context.Background(), "assistant", &existing)
-		if err == nil && !ok {
-			_ = st.PutSetting(context.Background(), "assistant", *f.settings)
+		if err := st.PutSetting(context.Background(), "assistant", *f.settings); err != nil {
+			t.Fatal(err)
 		}
 	}
 	svc := assistant.New(assistant.Options{
@@ -278,6 +278,11 @@ func newSchedServiceOn(t *testing.T, f *schedFakeHub, st assistant.Store) *assis
 		Modules: []modapi.Module{},
 	})
 	return svc
+}
+
+func scheduleStore(t *testing.T) assistant.Store {
+	t.Helper()
+	return repositorystore.New(scheduletest.Store(t, schedule.TasksKey, schedule.RoutinesKey, schedule.FollowupsKey, schedule.RunsKey, "assistant"))
 }
 
 func newSchedStorelessService(t *testing.T, f *schedFakeHub) *assistant.Service {

@@ -20,6 +20,7 @@ val coreInputs = files(
     coreWorkspace.file("Cargo.toml"),
     coreWorkspace.file("Cargo.lock"),
     coreWorkspace.file("rust-toolchain.toml"),
+    coreWorkspace.file("../../server/internal/node/preview/local/handoff_custom_schemes.txt"),
     fileTree(coreWorkspace.dir("crates")) { include("**/*.rs", "**/Cargo.toml", "**/*.h") },
     coreWorkspace.file("scripts/build-android.sh"),
     coreWorkspace.file("scripts/check-android-sort-shadow.py"),

@@ -217,7 +217,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 	}
 	for attempt := 0; ; attempt++ {
 		if toMain {
-			machine, conversation = c.host.MainChat(ctx)
+			machine, conversation = c.mainChat(ctx)
 			if conversation == "" || machine == "" {
 				d.Status, d.Error = db.AssistantPageTapFailed, "no main conversation"
 				return d
@@ -291,7 +291,7 @@ func (c *Component) awaitPageTurn(machine, conversation string) {
 	if r.awaitAt == nil {
 		r.awaitAt = map[[2]string]uint64{}
 	}
-	key := [2]string{c.host.CanonicalMachine(machine), conversation}
+	key := [2]string{c.canonicalMachine(machine), conversation}
 	r.awaitGen++
 	r.awaiting[key] = machine
 	r.awaitAt[key] = r.awaitGen
@@ -312,7 +312,7 @@ func (c *Component) loadPageTurns(ctx context.Context, st PageStore) {
 	next := make(map[[2]string]string, len(targets))
 	nextAt := make(map[[2]string]uint64, len(targets))
 	for _, t := range targets {
-		key := [2]string{c.host.CanonicalMachine(t.Machine), t.Conversation}
+		key := [2]string{c.canonicalMachine(t.Machine), t.Conversation}
 		next[key] = t.Machine
 	}
 	for key, machine := range r.awaiting {
@@ -331,7 +331,7 @@ func (c *Component) PageTurnMachine(machine, conversation string) (string, bool)
 	r := &c.pages
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stored, ok := r.awaiting[[2]string{c.host.CanonicalMachine(machine), conversation}]
+	stored, ok := r.awaiting[[2]string{c.canonicalMachine(machine), conversation}]
 	return stored, ok
 }
 
