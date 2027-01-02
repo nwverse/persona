@@ -109,6 +109,13 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 		}
 	}
 
+	if p.SitePolicy == "allowlist" {
+		unlockGuard, err := client.acquireSiteGuard(cctx)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockGuard()
+	}
 	guard := newCDPSiteGuard(client, p.SitePolicy, p.AllowedSites)
 	defer guard.cleanup(ctx)
 
@@ -402,7 +409,6 @@ type cdpCallTabs struct {
 	detachedOrder    []string
 	destroyedTargets map[string]struct{} // Target.targetDestroyed targetIds seen during this call
 	destroyedOrder   []string
-	managedSessions  map[string]struct{} // managed CDP tab sessions with Fetch interception enabled for proxy auth
 }
 
 func newCDPCallTabs(session string, client *cdpClient, guard *cdpSiteGuard, dlDir string) *cdpCallTabs {
@@ -416,7 +422,6 @@ func newCDPCallTabs(session string, client *cdpClient, guard *cdpSiteGuard, dlDi
 		aliasBySession:   map[string]string{},
 		detachedSessions: map[string]struct{}{},
 		destroyedTargets: map[string]struct{}{},
-		managedSessions:  map[string]struct{}{},
 	}
 }
 
@@ -491,8 +496,10 @@ func (t *cdpCallTabs) onEvent(ev cdpEvent) {
 
 	case "Fetch.authRequired":
 		// Managed Linux CDP answers the loopback policy proxy's Basic challenge with the per-instance credential.
-		// A site's own Server challenge is answered Default so the proxy credential never reaches a site.
-		if t.client.proxyAuth == nil {
+		// A site's own Server challenge is answered Default so the proxy credential never reaches a site. Only the
+		// logical handle that owns this flattened session answers, so concurrent calls sharing one pipe never answer
+		// each other's proxy challenges.
+		if t.client.proxyAuth == nil || !t.client.ownsManagedSession(ev.SessionID) {
 			return
 		}
 		var p struct {
@@ -525,7 +532,7 @@ func (t *cdpCallTabs) onEvent(ev cdpEvent) {
 	case "Fetch.requestPaused":
 		// With the site guard disabled, managed tabs still enable Fetch Document interception for proxy auth; let
 		// top-level requests continue. When the site guard is enabled it owns every intercepted request.
-		if t.client.proxyAuth == nil || t.guard.enabled || !t.isManagedSession(ev.SessionID) {
+		if t.client.proxyAuth == nil || t.guard.enabled || !t.client.ownsManagedSession(ev.SessionID) {
 			return
 		}
 		var p struct {
@@ -544,19 +551,7 @@ func (t *cdpCallTabs) onEvent(ev cdpEvent) {
 }
 
 func (t *cdpCallTabs) markManagedSession(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	t.mu.Lock()
-	t.managedSessions[sessionID] = struct{}{}
-	t.mu.Unlock()
-}
-
-func (t *cdpCallTabs) isManagedSession(sessionID string) bool {
-	t.mu.Lock()
-	_, ok := t.managedSessions[sessionID]
-	t.mu.Unlock()
-	return ok
+	t.client.claimManagedSession(sessionID)
 }
 
 // cdpEnableManagedProxyAuth enables Fetch auth challenge handling on a managed tab. The loopback proxy's Basic

@@ -681,6 +681,7 @@ func (g *cdpSiteGuard) attachTab(ctx context.Context, cdpSessionID string) error
 	if !g.enabled {
 		return nil
 	}
+	g.client.claimManagedSession(cdpSessionID)
 	if err := g.client.call(ctx, cdpSessionID, "Page.enable", map[string]any{}, nil); err != nil {
 		return fmt.Errorf("enable site guard (Page.enable): %w", err)
 	}
@@ -903,6 +904,11 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 				g.mu.Unlock()
 				return
 			}
+			if g.client.pipe != nil {
+				// Shared pipe: explicit attach sessions from other concurrent calls are not this guard's to detach.
+				g.mu.Unlock()
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {
@@ -916,6 +922,10 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 
 		// Non-page/non-webview targets (workers, service workers, etc.): immediately resume and detach untouched.
 		if p.TargetInfo.Type != "page" && p.TargetInfo.Type != "webview" {
+			if g.client.pipe != nil {
+				g.mu.Unlock()
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {
@@ -941,6 +951,11 @@ func (g *cdpSiteGuard) onEvent(ev cdpEvent) {
 		}
 		owned := fromRunnerByOpener || fromKnownOpener || hasPending
 		if !owned {
+			if g.client.pipe != nil {
+				// Shared pipe: another concurrent call owns or is handling this paused popup; leave it alone.
+				g.mu.Unlock()
+				return
+			}
 			g.wg.Add(1)
 			g.mu.Unlock()
 			go func() {

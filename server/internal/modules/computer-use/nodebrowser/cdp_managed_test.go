@@ -1,10 +1,12 @@
 package nodebrowser
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/browserhost"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -88,6 +92,74 @@ func (m *managedFakeStarts) last(t *testing.T) managedLaunch {
 	return m.starts[len(m.starts)-1]
 }
 
+// startFakeManagedPipeBridge connects a managed NUL-delimited CDP pipe to the existing loopback WebSocket fake so
+// managed-mode tests exercise the real pipe transport, framing, shared handle dispatch and event fanout.
+func startFakeManagedPipeBridge(t *testing.T, fake *fakeCDPServer) (*managedCDPPipe, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	wsURL := "ws" + strings.TrimPrefix(fake.srv.URL, "http") + "/devtools/browser/test"
+	hc := newLoopbackHTTPClient(cdpProbeTimeout)
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: hc})
+	if err != nil {
+		cancel()
+		hc.CloseIdleConnections()
+		t.Fatal(err)
+	}
+	clientR, clientW := io.Pipe()
+	serverR, serverW := io.Pipe()
+	pipe := newManagedCDPPipe(serverR, clientW)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		br := bufio.NewReader(clientR)
+		for {
+			msg, err := readManagedCDPMessage(br)
+			if err != nil {
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+				_ = serverW.Close()
+				return
+			}
+			if err := ws.Write(ctx, websocket.MessageText, msg); err != nil {
+				_ = serverW.Close()
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			typ, data, err := ws.Read(ctx)
+			if err != nil {
+				_ = serverW.CloseWithError(err)
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			frame := append(append([]byte(nil), data...), 0)
+			if _, err := serverW.Write(frame); err != nil {
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	closeBridge := func() {
+		once.Do(func() {
+			cancel()
+			_ = ws.CloseNow()
+			_ = clientR.Close()
+			_ = clientW.Close()
+			_ = serverR.Close()
+			_ = serverW.Close()
+			wg.Wait()
+			hc.CloseIdleConnections()
+		})
+	}
+	t.Cleanup(closeBridge)
+	return pipe, closeBridge
+}
+
 func installFakeManagedProcess(t *testing.T, fake *fakeCDPServer) *managedFakeStarts {
 	t.Helper()
 	rec := &managedFakeStarts{}
@@ -95,6 +167,10 @@ func installFakeManagedProcess(t *testing.T, fake *fakeCDPServer) *managedFakeSt
 		return browserhost.NewBrowserBin("Fake Chromium", "/fake/chromium"), nil
 	}
 	managedStartProcess = func(_ context.Context, launch managedLaunch) (*managedBrowser, error) {
+		pipe, closeBridge := startFakeManagedPipeBridge(t, fake)
+		fake.mu.Lock()
+		version := fake.versionBrowser
+		fake.mu.Unlock()
 		rec.mu.Lock()
 		rec.starts = append(rec.starts, launch)
 		exited := make(chan struct{})
@@ -102,14 +178,14 @@ func installFakeManagedProcess(t *testing.T, fake *fakeCDPServer) *managedFakeSt
 		rec.mu.Unlock()
 		var once sync.Once
 		return &managedBrowser{
-			cfg: cdpConfig{
-				BaseURL: fmt.Sprintf("http://127.0.0.1:%d", fake.port()),
-				Host:    "127.0.0.1",
-				Port:    fake.port(),
-			},
-			exited: exited,
+			pipe:    pipe,
+			version: cdpVersionInfo{Browser: version, ProtocolVersion: "1.3"},
+			exited:  exited,
 			stopProc: func() {
-				once.Do(func() { close(exited) })
+				once.Do(func() {
+					close(exited)
+					go closeBridge()
+				})
 			},
 		}, nil
 	}
@@ -200,8 +276,7 @@ func TestManagedLinuxCDPStatusLaunchProfileProxyAndIdleShutdown(t *testing.T) {
 	joined := " " + strings.Join(launch.args, " ") + " "
 	for _, flag := range []string{
 		"--headless=new",
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=0",
+		"--remote-debugging-pipe",
 		"--user-data-dir=" + wantDir,
 		"--proxy-server=http://" + launch.proxy.Addr(),
 		"--proxy-bypass-list=<-loopback>",
@@ -211,6 +286,11 @@ func TestManagedLinuxCDPStatusLaunchProfileProxyAndIdleShutdown(t *testing.T) {
 	} {
 		if !strings.Contains(joined, " "+flag+" ") {
 			t.Errorf("managed browser args missing %q: %v", flag, launch.args)
+		}
+	}
+	for _, forbidden := range []string{"--remote-debugging-port", "--remote-debugging-address"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("managed browser args must not expose a TCP debugging port; found %q: %v", forbidden, launch.args)
 		}
 	}
 	auth := launch.proxy.Auth()
@@ -417,6 +497,41 @@ func TestManagedLinuxCDPTabCeilingAndConcurrentSessionIsolation(t *testing.T) {
 		t.Fatalf("new session after B closed: %v", err)
 	} else if !strings.Contains(string(res.Output), "ok") {
 		t.Fatalf("new session output = %s", res.Output)
+	}
+
+	// Closing one logical handle releases only its lease and subscriptions; the shared pipe stays open for another
+	// concurrent handle and remains alive after both handles close until the browser is actually stopped.
+	clientX, _, err := cdpConnect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientY, _, err := cdpConnect(ctx)
+	if err != nil {
+		clientX.close()
+		t.Fatal(err)
+	}
+	slot := managedSlotFor(false)
+	slot.mu.Lock()
+	shared := slot.b
+	slot.mu.Unlock()
+	if shared == nil || shared.pipe == nil {
+		t.Fatal("managed browser has no shared CDP pipe")
+	}
+	clientX.close()
+	if shared.pipe.isDone() {
+		t.Fatal("closing one logical client handle closed the shared CDP pipe")
+	}
+	var targets struct {
+		TargetInfos []struct {
+			TargetID string `json:"targetId"`
+		} `json:"targetInfos"`
+	}
+	if err := clientY.call(ctx, "", "Target.getTargets", map[string]any{}, &targets); err != nil {
+		t.Fatalf("other handle call after closing first handle: %v", err)
+	}
+	clientY.close()
+	if shared.pipe.isDone() {
+		t.Fatal("shared CDP pipe closed before browser stop")
 	}
 }
 
@@ -1003,6 +1118,59 @@ func TestManagedLinuxCDPRecoveryRejectsLiveOwner(t *testing.T) {
 	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
 }
 
+func TestManagedLinuxCDPRecoveryClearsStaleSelfOwnedMarker(t *testing.T) {
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfPID := os.Getpid()
+	selfID := osproc.Identify(selfPID).Canonical()
+	if selfID.Start == "" {
+		t.Fatal("current node has no start identity")
+	}
+	deadPID, deadID := deadManagedProcessIdentity(t)
+	line := fmt.Sprintf("%d %s %d %s\n", selfPID, selfID.Start, deadPID, deadID.Start)
+	if err := os.WriteFile(filepath.Join(dir, managedProcessMarker), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, deadPID)
+	if err := recoverManagedProfile(context.Background(), dir); err != nil {
+		t.Fatalf("stale self-owned marker recovery: %v", err)
+	}
+	for _, name := range []string{managedProcessMarker, filepath.Base(lock), filepath.Base(port)} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale self-owned recovery left %s (%v)", name, err)
+		}
+	}
+
+	// A still-running browser left by this node under the held profile lock is stopped with the usual identity and
+	// command-line proof rather than blocking every later start.
+	pid, done := startManagedSleepFixture(t, true)
+	oldCmdline := managedProcessCmdline
+	defer func() { managedProcessCmdline = oldCmdline }()
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"sleep", "--user-data-dir=" + dir, "30"}, nil
+	}
+	if err := writeManagedProcessMarker(dir, pid, selfPID, selfID); err != nil {
+		t.Fatal(err)
+	}
+	lock, port = writeManagedLockAndPort(t, dir, host, pid)
+	if err := recoverManagedProfile(context.Background(), dir); err != nil {
+		t.Fatalf("self-owned live orphan recovery: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("self-owned orphan still running after recovery")
+	}
+	for _, name := range []string{managedProcessMarker, filepath.Base(lock), filepath.Base(port)} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("self-owned orphan recovery left %s (%v)", name, err)
+		}
+	}
+}
+
 func TestManagedLinuxCDPProfileOwnershipLock(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, managedProfileLockFile)
@@ -1205,12 +1373,7 @@ func (l *rapidManagedLauncher) start(ctx context.Context, allowPrivate bool) (*m
 func (l *rapidManagedLauncher) completeSuccess(res *rapidManagedResource) *managedBrowser {
 	b := &managedBrowser{
 		allowPrivate: res.allowPrivate,
-		cfg: cdpConfig{
-			BaseURL: "http://127.0.0.1:1",
-			Host:    "127.0.0.1",
-			Port:    1,
-		},
-		exited: res.exited,
+		exited:       res.exited,
 		stopProc: func() {
 			l.mu.Lock()
 			res.procAlive = false
@@ -1833,6 +1996,308 @@ func (m *rapidManagedSM) Check(t *rapid.T) {
 	}
 	if m.closed && !m.anyInFlight() && len(m.closeWaiters) != 0 {
 		t.Fatal("Close is still pending without any in-flight start")
+	}
+}
+
+type testCDPPipeCommand struct {
+	ID        int64
+	Method    string
+	SessionID string
+	Params    json.RawMessage
+}
+
+type testCDPPipePeer struct {
+	pipe   *managedCDPPipe
+	mu     sync.Mutex
+	w      *io.PipeWriter
+	cmds   chan testCDPPipeCommand
+	closed bool
+}
+
+func newTestCDPPipePeer(t *testing.T) *testCDPPipePeer {
+	t.Helper()
+	clientR, clientW := io.Pipe()
+	serverR, serverW := io.Pipe()
+	peer := &testCDPPipePeer{pipe: newManagedCDPPipe(serverR, clientW), w: serverW, cmds: make(chan testCDPPipeCommand, 16)}
+	go func() {
+		br := bufio.NewReader(clientR)
+		for {
+			msg, err := readManagedCDPMessage(br)
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID        int64           `json:"id"`
+				Method    string          `json:"method"`
+				SessionID string          `json:"sessionId"`
+				Params    json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(msg, &req) != nil {
+				continue
+			}
+			peer.cmds <- testCDPPipeCommand{ID: req.ID, Method: req.Method, SessionID: req.SessionID, Params: req.Params}
+		}
+	}()
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			peer.pipe.Close()
+			peer.mu.Lock()
+			peer.closed = true
+			_ = peer.w.Close()
+			peer.mu.Unlock()
+			_ = clientR.Close()
+		})
+	}
+	t.Cleanup(cleanup)
+	return peer
+}
+
+func (p *testCDPPipePeer) send(t *testing.T, message any) {
+	t.Helper()
+	raw, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		t.Fatal("test CDP pipe peer is closed")
+	}
+	if _, err := p.w.Write(append(raw, 0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *testCDPPipePeer) closeOutput() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		_ = p.w.Close()
+	}
+	p.mu.Unlock()
+}
+
+func (p *testCDPPipePeer) nextCommand(t *testing.T) testCDPPipeCommand {
+	t.Helper()
+	select {
+	case cmd := <-p.cmds:
+		return cmd
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for CDP pipe command")
+		return testCDPPipeCommand{}
+	}
+}
+
+func (p *testCDPPipePeer) expectNoCommand(t *testing.T) {
+	t.Helper()
+	select {
+	case cmd := <-p.cmds:
+		t.Fatalf("unexpected CDP pipe command: %s (session %s, params %s)", cmd.Method, cmd.SessionID, cmd.Params)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestManagedCDPPipeFramingBrowserVersionAndEOF(t *testing.T) {
+	peer := newTestCDPPipePeer(t)
+	type readyResult struct {
+		info cdpVersionInfo
+		err  error
+	}
+	ready := make(chan readyResult, 1)
+	go func() {
+		info, err := waitManagedPipeReady(context.Background(), peer.pipe, make(chan struct{}), &osproc.TailBuffer{})
+		ready <- readyResult{info: info, err: err}
+	}()
+	cmd := peer.nextCommand(t)
+	if cmd.Method != "Browser.getVersion" || cmd.SessionID != "" {
+		t.Fatalf("startup command = %s session=%q, want browser Browser.getVersion", cmd.Method, cmd.SessionID)
+	}
+	peer.send(t, map[string]any{
+		"id": cmd.ID,
+		"result": map[string]any{
+			"product":         "HeadlessChrome/Pipe-1",
+			"protocolVersion": "1.3",
+		},
+	})
+	select {
+	case res := <-ready:
+		if res.err != nil || res.info.Browser != "HeadlessChrome/Pipe-1" || res.info.ProtocolVersion != "1.3" {
+			t.Fatalf("pipe readiness = (%+v, %v)", res.info, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Browser.getVersion readiness")
+	}
+
+	pending := make(chan error, 1)
+	go func() {
+		var out map[string]any
+		pending <- peer.pipe.call(context.Background(), "", "Runtime.evaluate", map[string]any{"expression": "1"}, &out)
+	}()
+	if cmd := peer.nextCommand(t); cmd.Method != "Runtime.evaluate" {
+		t.Fatalf("pending command = %s, want Runtime.evaluate", cmd.Method)
+	}
+	peer.closeOutput()
+	select {
+	case err := <-pending:
+		if err == nil {
+			t.Fatal("pending call succeeded after CDP pipe EOF")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending call did not wake on CDP pipe EOF")
+	}
+	if !peer.pipe.isDone() {
+		t.Fatal("managed CDP pipe done channel did not close on EOF")
+	}
+	if err := peer.pipe.call(context.Background(), "", "Browser.getVersion", nil, nil); err == nil {
+		t.Fatal("call after CDP pipe EOF succeeded")
+	}
+
+	// The exited channel selection returns startup failure without waiting for the five-second/20-second timeout.
+	p2 := newTestCDPPipePeer(t)
+	exited := make(chan struct{})
+	close(exited)
+	if _, err := waitManagedPipeReady(context.Background(), p2.pipe, exited, &osproc.TailBuffer{}); err == nil || !strings.Contains(err.Error(), "browser exited") {
+		t.Fatalf("exited pipe readiness error = %v, want browser exited", err)
+	}
+}
+
+func TestManagedCDPPipeLogicalHandlesIsolateAuthAndClose(t *testing.T) {
+	peer := newTestCDPPipePeer(t)
+	auth, err := browserhost.NewProxyAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releasedA, releasedB atomic.Int32
+	hA := &cdpClient{
+		pipe:      peer.pipe,
+		subs:      map[int64]func(cdpEvent){},
+		proxyAuth: &auth,
+		release:   func() { releasedA.Add(1) },
+	}
+	hB := &cdpClient{
+		pipe:      peer.pipe,
+		subs:      map[int64]func(cdpEvent){},
+		proxyAuth: &auth,
+		release:   func() { releasedB.Add(1) },
+	}
+	tabsA := newCDPCallTabs("session-a", hA, newCDPSiteGuard(hA, "", nil), "")
+	tabsB := newCDPCallTabs("session-b", hB, newCDPSiteGuard(hB, "", nil), "")
+	tabsA.markManagedSession("sid-A")
+	tabsB.markManagedSession("sid-B")
+	unsubA := hA.subscribe(tabsA.onEvent)
+	unsubB := hB.subscribe(tabsB.onEvent)
+	defer unsubA()
+	defer unsubB()
+
+	peer.send(t, map[string]any{
+		"method": "Fetch.authRequired", "sessionId": "sid-A",
+		"params": map[string]any{"requestId": "req-A", "authChallenge": map[string]any{"source": "Proxy"}},
+	})
+	cmd := peer.nextCommand(t)
+	var p struct {
+		RequestID string         `json:"requestId"`
+		Resp      map[string]any `json:"authChallengeResponse"`
+	}
+	if cmd.Method != "Fetch.continueWithAuth" || cmd.SessionID != "sid-A" || json.Unmarshal(cmd.Params, &p) != nil ||
+		p.RequestID != "req-A" || p.Resp["response"] != "ProvideCredentials" {
+		t.Fatalf("session A auth answer = method=%s session=%s params=%s", cmd.Method, cmd.SessionID, cmd.Params)
+	}
+	peer.expectNoCommand(t)
+
+	hA.close()
+	if releasedA.Load() != 1 || releasedB.Load() != 0 {
+		t.Fatalf("released A/B = %d/%d after closing A, want 1/0", releasedA.Load(), releasedB.Load())
+	}
+	if peer.pipe.isDone() {
+		t.Fatal("closing handle A closed the shared CDP pipe")
+	}
+	peer.send(t, map[string]any{
+		"method": "Fetch.authRequired", "sessionId": "sid-B",
+		"params": map[string]any{"requestId": "req-B", "authChallenge": map[string]any{"source": "Proxy"}},
+	})
+	cmd = peer.nextCommand(t)
+	p = struct {
+		RequestID string         `json:"requestId"`
+		Resp      map[string]any `json:"authChallengeResponse"`
+	}{}
+	if cmd.Method != "Fetch.continueWithAuth" || cmd.SessionID != "sid-B" || json.Unmarshal(cmd.Params, &p) != nil || p.RequestID != "req-B" {
+		t.Fatalf("session B auth answer after closing A = method=%s session=%s params=%s", cmd.Method, cmd.SessionID, cmd.Params)
+	}
+	peer.expectNoCommand(t)
+
+	done := make(chan error, 1)
+	go func() {
+		var out map[string]any
+		done <- hB.call(context.Background(), "", "Browser.getVersion", map[string]any{}, &out)
+	}()
+	cmd = peer.nextCommand(t)
+	if cmd.Method != "Browser.getVersion" {
+		t.Fatalf("handle B call after A close = %s, want Browser.getVersion", cmd.Method)
+	}
+	peer.send(t, map[string]any{"id": cmd.ID, "result": map[string]any{"product": "HeadlessChrome/Pipe-2"}})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("handle B call after A close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("handle B call did not complete")
+	}
+	hB.close()
+	if releasedB.Load() != 1 {
+		t.Fatalf("released B = %d, want 1", releasedB.Load())
+	}
+	if peer.pipe.isDone() {
+		t.Fatal("closing every logical handle closed the shared CDP pipe")
+	}
+}
+
+func TestManagedLinuxCDPPipeEOFStopsBrowserAndCleansUp(t *testing.T) {
+	managedTestEnv(t)
+	fake := newFakeCDPServer(t)
+	rec := installFakeManagedProcess(t, fake)
+	managedCDPIdle = time.Hour
+	ctx := context.Background()
+	if got := Status(ctx); !got.Ready {
+		t.Fatalf("managed status before pipe EOF = %+v", got)
+	}
+	launch := rec.last(t)
+	slot := managedSlotFor(false)
+	slot.mu.Lock()
+	b := slot.b
+	slot.mu.Unlock()
+	if b == nil || b.pipe == nil {
+		t.Fatal("managed browser has no pipe")
+	}
+	b.pipe.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		slot.mu.Lock()
+		gone := slot.b == nil
+		slot.mu.Unlock()
+		if gone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond) // sleep-ok: poll managed slot cleanup after pipe EOF
+	}
+	slot.mu.Lock()
+	gone := slot.b == nil
+	slot.mu.Unlock()
+	if !gone {
+		t.Fatal("pipe EOF did not clean up the managed slot browser")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", launch.proxy.Addr(), 50*time.Millisecond)
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("managed proxy still accepts connections after pipe EOF cleanup")
+		}
+		time.Sleep(10 * time.Millisecond) // sleep-ok: poll proxy close after pipe EOF cleanup
 	}
 }
 

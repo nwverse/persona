@@ -12,7 +12,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,10 +48,18 @@ var (
 	managedStartBrowser = startManagedCDPBrowser
 	// managedAfterFunc schedules the managed idle shutdown timer; tests replace it with a deterministic clock.
 	managedAfterFunc = func(d time.Duration, fn func()) managedTimer { return time.AfterFunc(d, fn) }
-	// managedWatchExit waits for a running managed browser process to exit; tests replace it with a controlled event.
+	// managedWatchExit waits for a running managed browser process or its CDP pipe to close; tests replace it with a
+	// controlled event.
 	managedWatchExit = func(s *managedSlot, b *managedBrowser) {
 		go func() {
-			<-b.exited
+			if b.pipe != nil {
+				select {
+				case <-b.exited:
+				case <-b.pipe.done:
+				}
+			} else {
+				<-b.exited
+			}
 			s.onExit(b)
 		}()
 	}
@@ -98,8 +105,9 @@ type managedBrowser struct {
 	allowPrivate bool
 	profile      browserhost.Profile
 	proxy        *browserhost.Proxy
-	cfg          cdpConfig
 	ownerLock    *managedProfileOwnerLock
+	pipe         *managedCDPPipe
+	version      cdpVersionInfo
 	stopProc     func()
 	proxyClose   func()
 	exited       chan struct{}
@@ -116,8 +124,8 @@ func (b *managedBrowser) alive() bool {
 	case <-b.exited:
 		return false
 	default:
-		return true
 	}
+	return b.pipe == nil || !b.pipe.isDone()
 }
 
 func (b *managedBrowser) stop() {
@@ -127,6 +135,9 @@ func (b *managedBrowser) stop() {
 	b.stopOnce.Do(func() {
 		if b.stopProc != nil {
 			b.stopProc()
+		}
+		if b.pipe != nil {
+			b.pipe.Close()
 		}
 		if b.ownerLock != nil {
 			b.ownerLock.release()
@@ -381,14 +392,14 @@ func startManagedCDPBrowser(ctx context.Context, allowPrivate bool) (*managedBro
 	return b, nil
 }
 
-// managedBrowserArgs are the Chromium switches for the managed loopback CDP browser: headless, loopback-only
-// debugging on an ephemeral port, its isolated policy profile, no first-run/sync/extensions, and the loopback
-// policy proxy for every connection (including loopback and WebRTC/QUIC). The proxy credential never appears here.
+// managedBrowserArgs are the Chromium switches for the managed browser: headless, CDP over inherited fds 3 and 4
+// (--remote-debugging-pipe, no local TCP debugging port), its isolated policy profile, no first-run/sync/extensions,
+// and the authenticated loopback policy proxy for every connection (including loopback and WebRTC/QUIC). The proxy
+// credential never appears here.
 func managedBrowserArgs(profile, proxyAddr string) []string {
 	args := []string{
 		"--headless=new",
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=0",
+		"--remote-debugging-pipe",
 		"--user-data-dir=" + profile,
 		"--window-size=1280,800",
 		"--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update",
@@ -425,8 +436,8 @@ func noUsableManagedSandbox(err error) bool {
 	return errors.As(err, &pe) && strings.Contains(pe.stderr, "No usable sandbox")
 }
 
-// spawnManagedBrowser launches Chromium, retrying once with --no-sandbox when Linux refuses its sandbox, and waits
-// for its loopback /json/version endpoint to answer.
+// spawnManagedBrowser launches Chromium with the CDP pipe, retrying once with --no-sandbox when Linux refuses its
+// sandbox, and waits for Browser.getVersion to answer over the pipe.
 func spawnManagedBrowser(ctx context.Context, launch managedLaunch) (*managedBrowser, error) {
 	args := launch.args
 	for attempt := 0; attempt < 2; attempt++ {
@@ -814,7 +825,14 @@ func recoverManagedProfile(ctx context.Context, profileDir string) error {
 	if present {
 		markerPresent = true
 		if rec.ownerKnown && rec.ownerID.StillIs(rec.ownerPID) {
-			return fmt.Errorf("managed browser profile %s is owned by live node process %d; refusing to stop or replace it", profileDir, rec.ownerPID)
+			// This profile lock is held, so a live owner can only be this same node after its previous instance
+			// released ownership; treat that marker as stale and clean it up below. Another live node keeps its
+			// marker and profile files untouched.
+			selfPID := os.Getpid()
+			selfID := osproc.Identify(selfPID).Canonical()
+			if rec.ownerPID != selfPID || !rec.ownerID.Matches(selfID) {
+				return fmt.Errorf("managed browser profile %s is owned by live node process %d; refusing to stop or replace it", profileDir, rec.ownerPID)
+			}
 		}
 		canonical := rec.browserID.Canonical()
 		if canonical.Start == "" {
@@ -926,15 +944,17 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 	if err := recoverManagedProfile(ctx, profileDir); err != nil {
 		return nil, fmt.Errorf("recover managed browser profile: %w", err)
 	}
-	portFile := filepath.Join(profileDir, "DevToolsActivePort")
 	b := &managedBrowser{exited: make(chan struct{}), stderr: &osproc.TailBuffer{}, ownerLock: ownerLock}
-	cmd := exec.Command(bin.Path(), args...)
-	cmd.Stdout = b.stderr
-	cmd.Stderr = b.stderr
-	cmd.SysProcAttr = osproc.GroupAttr()
+	cmd, browserPipe, err := browserhost.NewBrowserPipeCommand(bin.Path(), args, b.stderr)
+	if err != nil {
+		return nil, &managedProcessError{err: fmt.Errorf("could not prepare %s CDP pipe: %w", bin.Name(), err)}
+	}
 	if err := cmd.Start(); err != nil {
+		_ = browserPipe.Close()
 		return nil, &managedProcessError{err: fmt.Errorf("could not start %s: %w", bin.Name(), err)}
 	}
+	readEnd, writeEnd := browserPipe.Started()
+	b.pipe = newManagedCDPPipe(readEnd, writeEnd)
 	go func() {
 		_ = cmd.Wait()
 		close(b.exited)
@@ -942,6 +962,7 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 	pid := cmd.Process.Pid
 	procID := osproc.Identify(pid).Canonical()
 	if err := writeManagedProcessMarker(profileDir, pid, ownerLock.pid, ownerLock.id); err != nil {
+		_ = b.pipe.CloseWrite()
 		if !managedProcessExited(b.exited) && validateManagedSignalTarget(pid, procID) == nil {
 			_ = osproc.StopGroup(pid, true)
 		}
@@ -949,88 +970,82 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 		case <-b.exited:
 		case <-time.After(2 * time.Second):
 		}
+		b.pipe.Close()
 		removeManagedProcessMarker(profileDir)
 		return nil, &managedProcessError{err: fmt.Errorf("record %s managed browser process: %w", bin.Name(), err)}
 	}
 	var stopOnce sync.Once
 	stopProc := func() {
 		stopOnce.Do(func() {
+			// Closing the browser's CDP input lets Chromium exit gracefully first, as preview_browser_unix.go does.
+			_ = b.pipe.CloseWrite()
+			if !managedProcessExited(b.exited) {
+				select {
+				case <-b.exited:
+				case <-time.After(2 * time.Second):
+				}
+			}
 			stopManagedChildProcess(pid, procID, b.exited, func() { removeManagedProcessMarker(profileDir) })
 		})
 	}
 	b.stopProc = stopProc
 
-	port, err := waitDevToolsActivePort(ctx, portFile, b.exited, b.stderr)
+	version, err := waitManagedPipeReady(ctx, b.pipe, b.exited, b.stderr)
 	if err == nil {
-		cfg := cdpConfig{
-			BaseURL: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-			Host:    "127.0.0.1",
-			Port:    port,
-		}
-		if waitErr := waitManagedEndpoint(ctx, cfg, b.exited); waitErr == nil {
-			b.cfg = cfg
-			ownerHeld = false
-			return b, nil
-		} else {
-			err = waitErr
-		}
+		b.version = version
+		ownerHeld = false
+		return b, nil
 	}
 	stopProc()
-	return nil, &managedProcessError{err: fmt.Errorf("%s did not start managed loopback CDP: %w", bin.Name(), err), stderr: b.stderr.String()}
+	b.pipe.Close()
+	return nil, &managedProcessError{err: fmt.Errorf("%s did not start managed CDP pipe: %w", bin.Name(), err), stderr: b.stderr.String()}
 }
 
-func waitDevToolsActivePort(ctx context.Context, path string, exited <-chan struct{}, stderr *osproc.TailBuffer) (int, error) {
-	deadline := time.NewTimer(20 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if data, err := os.ReadFile(path); err == nil {
-			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-			if len(lines) > 0 {
-				if port, err := strconv.Atoi(strings.TrimSpace(lines[0])); err == nil && port >= 1 && port <= 65535 {
-					return port, nil
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-deadline.C:
-			return 0, errors.New("timed out waiting for DevToolsActivePort")
-		case <-exited:
-			return 0, fmt.Errorf("browser exited before its debugging port was ready: %s", osproc.LastLines(stderr.String(), 2))
-		case <-tick.C:
-		}
+func waitManagedPipeReady(ctx context.Context, pipe *managedCDPPipe, exited <-chan struct{}, stderr *osproc.TailBuffer) (cdpVersionInfo, error) {
+	if pipe == nil {
+		return cdpVersionInfo{}, errors.New("managed CDP pipe is unavailable")
 	}
-}
-
-func waitManagedEndpoint(ctx context.Context, cfg cdpConfig, exited <-chan struct{}) error {
-	deadline := time.NewTimer(10 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
-	var lastErr error
-	for {
-		if _, err := discoverCDP(ctx, cfg); err == nil {
-			return nil
-		} else {
-			lastErr = err
+	pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	type result struct {
+		info cdpVersionInfo
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var resp struct {
+			Browser         string `json:"Browser"`
+			Product         string `json:"product"`
+			ProtocolVersion string `json:"protocolVersion"`
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("timed out waiting for loopback CDP: %w", lastErr)
-		case <-exited:
-			return errors.New("browser exited before loopback CDP answered")
-		case <-tick.C:
+		err := pipe.call(pctx, "", "Browser.getVersion", map[string]any{}, &resp)
+		info := cdpVersionInfo{
+			Browser:         strings.TrimSpace(resp.Product),
+			ProtocolVersion: strings.TrimSpace(resp.ProtocolVersion),
 		}
+		if info.Browser == "" {
+			info.Browser = strings.TrimSpace(resp.Browser)
+		}
+		done <- result{info: info, err: err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return cdpVersionInfo{}, r.err
+		}
+		if r.info.Browser == "" {
+			return cdpVersionInfo{}, errors.New("Browser.getVersion returned no browser product")
+		}
+		return r.info, nil
+	case <-exited:
+		return cdpVersionInfo{}, fmt.Errorf("browser exited before CDP pipe answered: %s", osproc.LastLines(stderr.String(), 2))
+	case <-ctx.Done():
+		return cdpVersionInfo{}, ctx.Err()
 	}
 }
 
 // managedCDPStatus answers browser.status for managed Linux Chromium CDP. It discovers and starts the policy
-// browser on demand and probes its loopback /json/version endpoint.
+// browser on demand and reports the product returned by its Browser.getVersion pipe handshake.
 func managedCDPStatus(ctx context.Context) proto.Browser {
 	lease, err := acquireManagedCDP(ctx, false)
 	if err != nil {
@@ -1044,15 +1059,13 @@ func managedCDPStatus(ctx context.Context) proto.Browser {
 		}
 	}
 	defer lease.Release()
-	ok, info, note := probeCDP(ctx, lease.b.cfg)
 	return proto.Browser{
 		Backend:   cdpBackendName,
 		Installed: true,
 		SetUp:     true,
 		Analytics: "off",
-		Ready:     ok,
-		Version:   info.Browser,
-		Note:      note,
+		Ready:     lease.b.alive(),
+		Version:   lease.b.version.Browser,
 	}
 }
 

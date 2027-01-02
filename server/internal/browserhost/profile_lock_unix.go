@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // ErrProfileLocked reports that another live process holds the profile lock.
@@ -109,4 +112,73 @@ func (l *ProfileLock) Release() {
 		_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
 		_ = l.f.Close()
 	})
+}
+
+// BrowserPipe holds the pipe descriptors that carry CDP messages over a browser's inherited fds 3 (it reads) and
+// 4 (it writes). There is no TCP debugging port another local user could reach.
+type BrowserPipe struct {
+	mu   sync.Mutex
+	inR  *os.File
+	inW  *os.File
+	outR *os.File
+	outW *os.File
+}
+
+// NewBrowserPipeCommand prepares a browser command whose CDP input/output use inherited fds 3 and 4. After a
+// successful Start, call Started to close the child ends and obtain the parent reader/writer. On a failed start, call
+// Close to release every end.
+func NewBrowserPipeCommand(path string, args []string, stderr io.Writer) (*exec.Cmd, *BrowserPipe, error) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		return nil, nil, err
+	}
+	cmd := exec.Command(path, args...)
+	cmd.Stdout = stderr
+	cmd.Stderr = stderr
+	cmd.ExtraFiles = []*os.File{inR, outW}
+	cmd.SysProcAttr = osproc.GroupAttr()
+	return cmd, &BrowserPipe{inR: inR, inW: inW, outR: outR, outW: outW}, nil
+}
+
+// Started closes the child's ends after cmd.Start succeeds and returns the parent's CDP reader and writer.
+func (p *BrowserPipe) Started() (io.ReadCloser, io.WriteCloser) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inR != nil {
+		_ = p.inR.Close()
+		p.inR = nil
+	}
+	if p.outW != nil {
+		_ = p.outW.Close()
+		p.outW = nil
+	}
+	r, w := p.outR, p.inW
+	p.outR, p.inW = nil, nil
+	return r, w
+}
+
+// Close releases every still-open end of the pipe.
+func (p *BrowserPipe) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	files := []*os.File{p.inR, p.inW, p.outR, p.outW}
+	p.inR, p.inW, p.outR, p.outW = nil, nil, nil, nil
+	p.mu.Unlock()
+	var errs []error
+	for _, f := range files {
+		if f != nil {
+			if err := f.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
