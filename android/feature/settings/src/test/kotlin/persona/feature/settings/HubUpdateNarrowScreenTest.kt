@@ -70,7 +70,7 @@ class HubUpdateNarrowScreenTest {
             rule.runOnIdle { dark = d }
             rule.waitForIdle()
 
-            val noticeNode = rule.onNodeWithText("The hub updates itself when idle.", useUnmergedTree = true)
+            val noticeNode = rule.onNodeWithText("The Persona server updates automatically.", useUnmergedTree = true)
             val turnOffNode = rule.onNodeWithText("Turn off", useUnmergedTree = true)
             val gotItNode = rule.onNodeWithText("Got it", useUnmergedTree = true)
 

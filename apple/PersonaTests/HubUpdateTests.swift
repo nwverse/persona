@@ -84,7 +84,7 @@ struct HubUpdateTests {
         let s = try JSON.decoder.decode(HubUpdateStatus.self, from: Data(Self.available.utf8))
         #expect(s.installable && s.latest?.version == "v2-202611021700" && s.lastCheck != nil && s.channelTitle == "发布版")
         let w = try JSON.decoder.decode(HubUpdateStatus.self, from: Data(Self.waiting.utf8))
-        #expect(w.working && w.busy.first?.title == "migrate the db" && w.stateTitle == "等 1 个在忙的结束")
+        #expect(w.working && w.busy.first?.title == "migrate the db" && w.stateTitle == "重启前正在检查 1 项")
     }
 
     @Test func decodesWebDevelopmentStatusAndProgress() throws {
@@ -159,7 +159,7 @@ struct HubUpdateTests {
             "backing_up": String(localized: "Backing up…"),
             "applying_backup": String(localized: "Preparing backup programs…"),
             "downloading": String(localized: "Downloading"),
-            "waiting_idle": String(localized: "Waiting for the assistant and agents to go idle"),
+            "waiting_idle": String(localized: "Checking before restart"),
             "installing": String(localized: "Restarting; you'll be disconnected briefly"),
             "restarting": String(localized: "Restarting; you'll be disconnected briefly"),
             "confirming": String(localized: "Confirming the new version")
@@ -491,7 +491,7 @@ struct HubUpdateTests {
         auto.autoNotice = true
         #expect(HubNotice.of(auto, compat: .ok, dismissed: []) == .autoOn) // told once
         let waiting = try JSON.decoder.decode(HubUpdateStatus.self, from: Data(Self.waiting.utf8))
-        #expect(HubNotice.of(waiting, compat: .ok, dismissed: []) == .updating("等 1 个在忙的结束"))
+        #expect(HubNotice.of(waiting, compat: .ok, dismissed: []) == .updating("重启前正在检查 1 项"))
         var back = avail
         (back.state, back.error) = ("rolled_back", "更新到 v2 没成功，已回到 v1：box 没连回来")
         let wentBack = HubNotice.rolledBack("更新到 v2 没成功，已回到 v1：box 没连回来", build: 202611021700)
@@ -518,7 +518,7 @@ struct HubUpdateTests {
         #expect(HubNotice.of(hiddenAutoOn, compat: .ok, dismissed: []) == nil)
         var hiddenWaiting = waiting
         hiddenWaiting.hideUpdateNotice = true
-        #expect(HubNotice.of(hiddenWaiting, compat: .ok, dismissed: []) == .updating("等 1 个在忙的结束"))
+        #expect(HubNotice.of(hiddenWaiting, compat: .ok, dismissed: []) == .updating("重启前正在检查 1 项"))
         var hiddenBack = back
         hiddenBack.hideUpdateNotice = true
         #expect(HubNotice.of(hiddenBack, compat: .ok, dismissed: []) == wentBack)

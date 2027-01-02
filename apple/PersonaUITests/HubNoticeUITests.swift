@@ -26,7 +26,7 @@ final class HubNoticeUITests: XCTestCase {
         return app
     }
 
-    /// OK hides 「hub 会在空闲时自动更新」 and leaves auto-update on; it does not open the page either, which a tap on the
+    /// OK hides 「Persona 服务器会自动更新」 and leaves auto-update on; it does not open the page either, which a tap on the
     /// line itself does.
     @MainActor func testSeenKeepsAutoUpdateOn() throws {
         let hub = try hub(mode: "notice")

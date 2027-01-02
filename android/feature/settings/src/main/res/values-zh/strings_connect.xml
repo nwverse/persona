@@ -187,9 +187,9 @@
     <string name="settings_hub_update_channel_dev">开发版</string>
     <string name="settings_hub_update_state_checking">正在检查</string>
     <string name="settings_hub_update_state_downloading">正在下载</string>
-    <string name="settings_hub_update_state_waiting_idle">等助手和 Agent 空闲</string>
+    <string name="settings_hub_update_state_waiting_idle">正在检查重启影响</string>
     <plurals name="settings_hub_update_state_waiting_busy">
-        <item quantity="other">等 %1$d 个在忙的结束</item>
+        <item quantity="other">重启前正在检查 %1$d 项</item>
     </plurals>
     <string name="settings_hub_update_state_restarting">正在重启，会断开一会儿</string>
     <string name="settings_hub_update_state_confirming">新版本正在确认</string>
@@ -229,9 +229,9 @@
     <string name="settings_hub_update_docker_new_image">新镜像 %1$s</string>
     <string name="settings_hub_update_record_held">没有自动装</string>
     <string name="settings_hub_update_released">%1$s发布</string>
-    <string name="settings_hub_update_footer">更新会等助手和所有 Agent 都空闲时再重启 Hub；新版本起不来会自动回到上一版。重启期间连接会断开一会儿。</string>
-    <string name="settings_hub_update_auto_notice">Hub 会在空闲时自动更新。</string>
-    <string name="settings_hub_update_auto_footer">开着时，有新版本就在助手和所有 Agent 都空闲时自己装上，装完推一条通知。</string>
+    <string name="settings_hub_update_footer">普通更新只等重启可能打断的任务，最多等 30 秒，备份时间也算在内。Persona 服务器重启时连接会短暂断开。若新版本无法启动，会自动恢复到上一版本。</string>
+    <string name="settings_hub_update_auto_notice">Persona 服务器会自动更新。</string>
+    <string name="settings_hub_update_auto_footer">开启后，有新版本时会自动安装，完成后会发送通知。</string>
     <string name="settings_hub_update_hide_notice">隐藏服务器更新提示</string>
     <string name="settings_hub_update_hide_notice_footer">在各端隐藏常规的新版本、新镜像及自动更新提示横幅。兼容性警告、进行中的更新和回滚提示仍会显示。</string>
     <string name="settings_hub_update_nodes_footer">Hub 更新后，各台电脑上的 personad 保持原来的版本，除非 hub.json 里开了 auto_update_nodes；要更新哪台，点进去选「重新部署」。</string>

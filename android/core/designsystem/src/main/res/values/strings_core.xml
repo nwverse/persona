@@ -485,17 +485,17 @@
     <string name="designsystem_core_hub_backing_up">Backing up…</string>
     <string name="designsystem_core_hub_applying_backup">Preparing backup programs…</string>
     <string name="designsystem_core_hub_downloading">Downloading</string>
-    <string name="designsystem_core_hub_waiting_idle">Waiting for the assistant and agents to be idle</string>
+    <string name="designsystem_core_hub_waiting_idle">Checking before restart</string>
     <plurals name="designsystem_core_hub_waiting_busy">
-        <item quantity="one">Waiting for %1$d busy one to finish</item>
-        <item quantity="other">Waiting for %1$d busy ones to finish</item>
+        <item quantity="one">Checking %1$d item before restart</item>
+        <item quantity="other">Checking %1$d items before restart</item>
     </plurals>
     <string name="designsystem_core_hub_restarting">Restarting, disconnecting for a moment</string>
     <string name="designsystem_core_hub_confirming">Confirming the new version</string>
     <string name="designsystem_core_hub_app_too_old">This app is too old for this hub. Update the Android app.</string>
     <string name="designsystem_core_hub_too_old">The hub is too old; some features won’t work</string>
     <string name="designsystem_core_hub_updating">Hub updating: %1$s</string>
-    <string name="designsystem_core_hub_auto_on">The hub updates itself when idle</string>
+    <string name="designsystem_core_hub_auto_on">The Persona server updates automatically</string>
     <string name="designsystem_core_hub_upgrade_blocked">Hub %1$s update is blocked: review details before updating</string>
     <string name="designsystem_core_hub_auto_paused">Auto-update paused for hub %1$s: some apps need an update</string>
     <string name="designsystem_core_hub_client_compat_warning">Hub %1$s requires updating some apps first</string>
