@@ -64,7 +64,7 @@ func LastWordsBefore(f *os.File, end int64) (string, bool) {
 // isSkippedLargeUserLineForWords matches Line's >8 KiB user skip condition without
 // OrcaPrompt (LastWordsBefore only inspects assistant text and turn close state).
 func isSkippedLargeUserLineForWords(line []byte) bool {
-	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 &&
+	return topLevelUserLine(line) && len(line) > 8<<10 &&
 		!notAPrompt(line) && !turnClosingUserLine(line) && !transcript.IsPureRequestMetaLine(line)
 }
 

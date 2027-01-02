@@ -475,6 +475,7 @@ var (
 	permissionModeKey    = []byte(`"permissionMode"`)
 	userTypeCompact      = []byte(`"type":"user"`)
 	userTypeSpaced       = []byte(`"type": "user"`)
+	userTypeValue        = []byte("user")
 	systemTypeCompact    = []byte(`"type":"system"`)
 	systemTypeSpaced     = []byte(`"type": "system"`)
 	toolResultKey        = []byte(`"tool_result"`)
@@ -489,6 +490,7 @@ var (
 	contentKey           = []byte("content")
 	typeKey              = []byte("type")
 	toolResultValue      = []byte("tool_result")
+	timestampKey         = []byte(`"timestamp"`)
 )
 
 // lookBack reads how the transcript stood before end, where a tail read's whole
@@ -646,7 +648,7 @@ func lookBackClaudeTurnMode(f io.ReaderAt, end, floor int64, from transcript.Met
 				return !done()
 			case "user":
 				// Fast path for >8 KiB user lines that match Line's skipped-large-user check.
-				if len(line) > 8<<10 && bytes.Contains(line, userTypeCompact) && !notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) {
+				if isSkippedLargeUserLine(line) {
 					// Skipped large user lines never update tm.Updated, so !modeDone skips them.
 					if wantMode && out.Mode == "" && !hdr.sidechain && len(hdr.modeRaw) > 0 {
 						if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
@@ -953,18 +955,29 @@ func scanLineHeader(line []byte) (scannedLineHeader, bool) {
 		return h, false
 	}
 	i++
+	needKey, seenKey := true, false
 	for {
 		i = skipSpaceIndex(line, i, len(line))
 		if i >= len(line) {
 			return h, false
 		}
 		if line[i] == '}' {
+			if needKey && seenKey {
+				return h, false
+			}
 			i = skipSpaceIndex(line, i+1, len(line))
 			return h, i == len(line) && len(h.typ) > 0
 		}
 		if line[i] == ',' {
+			if needKey {
+				return h, false
+			}
 			i++
+			needKey = true
 			continue
+		}
+		if !needKey {
+			return h, false
 		}
 		if line[i] != '"' {
 			return h, false
@@ -1014,6 +1027,9 @@ func scanLineHeader(line []byte) (scannedLineHeader, bool) {
 			}
 			i = end
 		default:
+			if line[i] == ',' || line[i] == '}' || line[i] == ']' {
+				return h, false
+			}
 			start := i
 			for i < len(line) && line[i] != ',' && line[i] != '}' && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' && line[i] != '\r' {
 				i++
@@ -1024,6 +1040,7 @@ func scanLineHeader(line []byte) (scannedLineHeader, bool) {
 				return h, false
 			}
 		}
+		seenKey, needKey = true, false
 	}
 }
 
@@ -1052,7 +1069,7 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 // would record for a Claude user prompt line, skipping pure tool results, meta
 // lines, sidechains, and non-user records without JSON decoding.
 func linePromptTime(line []byte, from transcript.Meta) time.Time {
-	if !bytes.Contains(line, userTypeCompact) && !bytes.Contains(line, userTypeSpaced) {
+	if !topLevelUserLine(line) {
 		return time.Time{}
 	}
 	if transcript.IsPureRequestMetaLine(line) {
@@ -1203,8 +1220,16 @@ func findJSONObjectField(line []byte, objStart, objEnd int, target []byte) (int,
 // isSkippedLargeUserLine reports whether Line skips full transcript.ParseLine
 // for this line.
 func isSkippedLargeUserLine(line []byte) bool {
-	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 &&
+	return topLevelUserLine(line) && len(line) > 8<<10 &&
 		!notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) && !transcript.IsPureRequestMetaLine(line)
+}
+
+func topLevelUserLine(line []byte) bool {
+	if !bytes.Contains(line, typeKey) || !bytes.Contains(line, userTypeValue) {
+		return false
+	}
+	hdr, ok := scanLineHeader(bytes.TrimPrefix(line, utf8BOM))
+	return ok && bytes.Equal(hdr.typ, userTypeValue)
 }
 
 // lineUpdatedTime returns the timestamp that Line(line, &tm, nil) would record

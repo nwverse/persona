@@ -53,49 +53,9 @@ func Line(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 	}
 }
 
-var (
-	utf8BOM      = []byte{0xef, 0xbb, 0xbf}
-	timestampKey = []byte(`"timestamp"`)
-)
+var utf8BOM = []byte{0xef, 0xbb, 0xbf}
 
-// LineTime reads a transcript line's own "timestamp" without decoding it (Claude Code writes it after the message, so
-// the last one; quotes inside the message are escaped and do not match).
+// LineTime reads a transcript line's top-level "timestamp" without decoding nested message or tool payloads.
 func LineTime(line []byte) time.Time {
-	search := line
-	for {
-		i := bytes.LastIndex(search, timestampKey)
-		if i < 0 {
-			return time.Time{}
-		}
-		if !escapedQuote(line, i) {
-			rest := skipJSONSpace(line[i+len(timestampKey):])
-			if len(rest) > 0 && rest[0] == ':' {
-				rest = skipJSONSpace(rest[1:])
-				if len(rest) > 0 && rest[0] == '"' {
-					rest = rest[1:]
-					if j := bytes.IndexByte(rest, '"'); j > 0 {
-						if t, err := time.Parse(time.RFC3339Nano, string(rest[:j])); err == nil {
-							return t
-						}
-					}
-				}
-			}
-		}
-		search = search[:i]
-	}
-}
-
-func skipJSONSpace(b []byte) []byte {
-	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\r' || b[0] == '\n') {
-		b = b[1:]
-	}
-	return b
-}
-
-func escapedQuote(line []byte, quoteIdx int) bool {
-	slashes := 0
-	for k := quoteIdx - 1; k >= 0 && line[k] == '\\'; k-- {
-		slashes++
-	}
-	return slashes%2 == 1
+	return topLevelTimestamp(bytes.TrimPrefix(line, utf8BOM))
 }
