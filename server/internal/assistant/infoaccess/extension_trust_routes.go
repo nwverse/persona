@@ -254,9 +254,17 @@ func (c *Component) conversationCategoriesGet(w http.ResponseWriter, r *http.Req
 		return
 	}
 	id := r.PathValue("id")
-	if space, _ := c.conversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && c.extensionHides(r.Context(), space) {
-		apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
-		return
+	if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+		if c == nil || c.conversationSpaceFn == nil {
+			apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
+			return
+		}
+		if space, _ := c.conversationSpace(r.Context(), id); space != "" && c.extensionHides(r.Context(), space) {
+			apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
+			return
+		}
+	} else {
+		_, _ = c.conversationSpace(r.Context(), id)
 	}
 	if !validSessionID(id) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("invalid conversation id"))
@@ -275,9 +283,17 @@ func (s *Component) conversationCategoriesSet(w http.ResponseWriter, r *http.Req
 		return
 	}
 	id := r.PathValue("id")
-	if space, _ := s.conversationSpace(r.Context(), id); space != "" && r.Header.Get(assistantwire.RoleHeader) == roleExtension && s.extensionHides(r.Context(), space) {
-		apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
-		return
+	if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+		if s == nil || s.conversationSpaceFn == nil {
+			apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
+			return
+		}
+		if space, _ := s.conversationSpace(r.Context(), id); space != "" && s.extensionHides(r.Context(), space) {
+			apierr.Write(w, http.StatusNotFound, errors.New("conversation not found"))
+			return
+		}
+	} else {
+		_, _ = s.conversationSpace(r.Context(), id)
 	}
 	if !validSessionID(id) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("invalid conversation id"))
@@ -292,6 +308,10 @@ func (s *Component) conversationCategoriesSet(w http.ResponseWriter, r *http.Req
 	remove, okRemove := s.normalCategories(in.Remove)
 	if !okAdd || !okRemove {
 		apierr.Write(w, http.StatusBadRequest, errors.New("unknown category"))
+		return
+	}
+	if len(remove) > 0 && (s == nil || s.conversationSpaceFn == nil || s.trackFloorFn == nil) {
+		apierr.Write(w, http.StatusConflict, errors.New("a track's own categories cannot be taken away"))
 		return
 	}
 	space, _ := s.conversationSpace(r.Context(), id)

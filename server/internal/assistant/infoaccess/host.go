@@ -35,7 +35,8 @@ type Option func(*Component)
 
 // WithSpaceLookup wires the conversation-space and track-floor lookup callbacks.
 // Omitting it or passing nil callbacks fails closed: ConversationSpace returns ("", false)
-// and TrackFloor returns (nil, false).
+// and TrackFloor returns (nil, false), and category routes treat an unwired space/floor lookup
+// as hidden from extension readers (404) and refuse category removals (409).
 func WithSpaceLookup(
 	conversationSpace func(ctx context.Context, id string) (string, bool),
 	trackFloor func(ctx context.Context, space string) ([]string, bool),

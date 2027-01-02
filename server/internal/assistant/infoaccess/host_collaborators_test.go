@@ -177,6 +177,49 @@ func TestUnwiredRouteHandlersFailClosedWithTrustStore(t *testing.T) {
 	if wHidden.Code != http.StatusNotFound {
 		t.Fatalf("GET categories with unwired ExtensionHides: status = %d %s, want 404", wHidden.Code, wHidden.Body)
 	}
+
+	// Wiring SpacesWriter + Categories without WithSpaceLookup must fail closed for extension readers (404)
+	// on both GET and PUT, and must refuse category removals (409) when trackFloor/conversationSpace is unwired.
+	h3 := &fakeHost{mux: http.NewServeMux()}
+	cats := &catStore{h: h3, rows: map[string][]db.InfoCategory{"conv-1": {{Category: "health"}}}}
+	h3.store = onlyCats{catStore: cats}
+	c3 := New(
+		h3,
+		&OwnerCache{},
+		WithCategories(h3.normalCategories),
+		WithAccessGates(func(context.Context, string) bool { return false }, func(http.ResponseWriter, *http.Request) bool { return true }),
+	)
+	c3.Routes()
+	h3.take()
+	wExtGet := h3.serve(context.Background(), "extension", http.MethodGet, "/api/v1/assistant/conversations/conv-1/categories", "")
+	if wExtGet.Code != http.StatusNotFound {
+		t.Fatalf("GET categories as extension with unwired WithSpaceLookup: status = %d %s, want 404", wExtGet.Code, wExtGet.Body)
+	}
+	wExtPut := h3.serve(context.Background(), "extension", http.MethodPut, "/api/v1/assistant/conversations/conv-1/categories", `{"add":["finance"]}`)
+	if wExtPut.Code != http.StatusNotFound {
+		t.Fatalf("PUT categories as extension with unwired WithSpaceLookup: status = %d %s, want 404", wExtPut.Code, wExtPut.Body)
+	}
+	wUserRemove := h3.serve(context.Background(), "", http.MethodPut, "/api/v1/assistant/conversations/conv-1/categories", `{"remove":["health"]}`)
+	if wUserRemove.Code != http.StatusConflict {
+		t.Fatalf("PUT remove category with unwired WithSpaceLookup: status = %d %s, want 409", wUserRemove.Code, wUserRemove.Body)
+	}
+
+	// Wiring ConversationSpace without TrackFloor must still refuse category removals (409).
+	h4 := &fakeHost{mux: http.NewServeMux()}
+	h4.store = onlyCats{catStore: &catStore{h: h4, rows: map[string][]db.InfoCategory{}}}
+	c4 := New(
+		h4,
+		&OwnerCache{},
+		WithSpaceLookup(func(context.Context, string) (string, bool) { return "health", true }, nil),
+		WithCategories(h4.normalCategories),
+		WithAccessGates(func(context.Context, string) bool { return false }, func(http.ResponseWriter, *http.Request) bool { return true }),
+	)
+	c4.Routes()
+	h4.take()
+	wPartialRemove := h4.serve(context.Background(), "", http.MethodPut, "/api/v1/assistant/conversations/conv-1/categories", `{"remove":["health"]}`)
+	if wPartialRemove.Code != http.StatusConflict {
+		t.Fatalf("PUT remove category with nil trackFloor: status = %d %s, want 409", wPartialRemove.Code, wPartialRemove.Body)
+	}
 }
 
 // TestWiredCollaboratorsDelegateDirectly verifies that all five Option-wired callbacks delegate directly
