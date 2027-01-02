@@ -609,10 +609,9 @@ func lookBackClaudeTurnMode(f io.ReaderAt, end, floor int64, from transcript.Met
 	}
 
 	visit := func(line []byte) bool {
-		// Single-pass top-level scan extracts type, permissionMode, isSidechain, and
-		// timestamp in one sweep over top-level keys (skipping nested strings/composites
-		// via bytes.IndexByte), avoiding repeated full-line bytes.Contains scans on 64 KiB+
-		// tool_result and api-request-blob lines.
+		// A single structural scan extracts type, permissionMode, isSidechain, and
+		// timestamp from top-level keys while skipping nested strings and composites.
+		// This avoids repeated full-line scans on 64 KiB+ tool_result and api-request-blob lines.
 		hdr, hasHdr := scanLineHeader(line)
 		if hasHdr {
 			switch string(hdr.typ) {
@@ -1049,8 +1048,9 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 }
 
 // linePromptTime returns the LastPromptAt timestamp that Line(line, &tm, nil)
-// would record for a Claude user prompt line, skipping pure tool results, meta
-// lines, sidechains, and non-user records without JSON decoding.
+// would record for a Claude user prompt line. It uses structural shortcuts for
+// pure tool results, meta lines, sidechains, and non-user records, and falls
+// back to Line for ordinary records that need full parsing.
 func linePromptTime(line []byte, from transcript.Meta) time.Time {
 	if !bytes.Contains(line, userTypeCompact) && !bytes.Contains(line, userTypeSpaced) {
 		return time.Time{}
