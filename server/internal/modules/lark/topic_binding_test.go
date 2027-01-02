@@ -113,14 +113,16 @@ func authorizedSpaceService(t *testing.T, spaces map[string]string, chats []stri
 }
 
 // AuthorizedTopicDestination verifies the exact binding against the live group/space status.
-func TestTopicBindingForSessionRootAliasMustShareBindingTime(t *testing.T) {
+func TestTopicBindingForSessionRootAliasSurvivesRefreshDivergence(t *testing.T) {
 	now := time.Unix(1000, 0)
+	// A successful mirror refreshes only the canonical omt_ entry's At; the root alias keeps the older stamp.
 	sessions := map[string]*assistantwire.ChatThread{
 		"oc_g/omt_a": personaThread("server", "space-1", now),
 		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
 	}
-	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
-		t.Fatal("a root key from a different binding time must not be treated as the canonical alias")
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	if !ok || chat != "oc_g" || thread != "omt_a" {
+		t.Fatalf("refreshed canonical + stale root alias = %q/%q, %v; want oc_g/omt_a", chat, thread, ok)
 	}
 }
 
