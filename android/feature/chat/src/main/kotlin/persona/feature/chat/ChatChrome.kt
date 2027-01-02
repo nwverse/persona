@@ -807,7 +807,7 @@ internal fun ChatActionsSheet(
         JSheet(onDismiss = onDismiss, title = title) {
             LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
                 itemsIndexed(displayed) { index, action ->
-                    if (agentMenu != null && action.separatorBefore && index > 0) JDivider(Modifier.padding(vertical = 6.dp.dense))
+                    if (agentMenu != null && action.separatorBefore && index > 0) JDivider(Modifier.padding(vertical = Tokens.Space.sm))
                     val isMore = moreAction != null && action === moreAction
                     JRow(action.label, leadingIcon = action.icon, enabled = action.enabled, destructive = action.destructive,
                         subtitle = action.subtitle, titleLines = 2,
