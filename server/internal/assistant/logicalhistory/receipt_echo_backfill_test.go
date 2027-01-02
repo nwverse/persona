@@ -20,6 +20,8 @@ type echoReceiptCall struct {
 	itemID      string
 }
 
+var _ receiptItemBackfillStore = (*echoBackfillStore)(nil)
+
 type echoBackfillStore struct {
 	*platformtest.MemStore
 	ports.LogicalConversationStore

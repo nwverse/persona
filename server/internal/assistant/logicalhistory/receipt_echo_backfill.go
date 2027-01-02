@@ -92,7 +92,7 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 			// For a later-segment echo the root UPDATE would write the bare seg2 stem onto the root row, which the
 			// share loader keys to seg1. The segment mirror CTE below atomically writes the non-matchable sentinel to
 			// the root row and the real stem only on the physical pair; skip the plain root update here.
-			if mirrorToSegment && pair.machine == lc.MachineID && pair.session == lc.SessionID {
+			if mirrorToSegment && segID != "" && pair.machine == lc.MachineID && pair.session == lc.SessionID {
 				continue
 			}
 			if err := backfiller.BackfillReceiptItemID(ctx, pair.machine, pair.session, p.ClientMsgID, p.Line); err != nil {
@@ -102,7 +102,7 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 		// App/channel sends are recorded under the logical root. When this echo belongs to a different physical
 		// segment pair, atomically lock the root row with a segment sentinel and insert the physical mirror with the
 		// verified line stem. Best-effort; the read-side matcher still works.
-		if mirrorToSegment {
+		if mirrorToSegment && segID != "" {
 			if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, segID, physM, physS); err != nil {
 				s.host.Logf("owner receipt segment mirror failed for %s/%s -> %s/%s: %v",
 					lc.MachineID, lc.SessionID, physM, physS, err)

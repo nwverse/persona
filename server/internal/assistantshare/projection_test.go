@@ -789,3 +789,15 @@ func TestFrontierCrossSegmentAndLifecyclePauses(t *testing.T) {
 		t.Fatalf("archived refresh result = (%v, %q), want (false, conversation_archived)", archived.Complete(), archived.Reason())
 	}
 }
+
+// TestSegmentClaimSentinelNeverMatchesItemStem ensures the root-row lock sentinel canonicalizes to empty and can
+// never collide with a transcript item id or produce a scoped receipt key.
+func TestSegmentClaimSentinelNeverMatchesItemStem(t *testing.T) {
+	sentinel := assistantshare.SegmentClaimSentinel("seg2", "line-42")
+	if got := assistantshare.CanonicalItemStem(sentinel); got != "" {
+		t.Fatalf("CanonicalItemStem(sentinel) = %q, want empty", got)
+	}
+	if got := assistantshare.ScopedReceiptItemKey("m1", "root", sentinel); got != "" {
+		t.Fatalf("sentinel scoped key = %q, want empty", got)
+	}
+}

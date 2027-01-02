@@ -57,6 +57,11 @@ func (s *propClaimStore) MirrorReceiptItemID(_ context.Context, rootM, rootS, ci
 }
 
 func (s *propClaimStore) ClaimSegmentReceiptItemID(_ context.Context, rootM, rootS, cid, itemID, segID, physM, physS string) (bool, error) {
+	for _, r := range s.rows[[2]string{physM, physS}] {
+		if r.ClientMsgID == cid {
+			return false, nil
+		}
+	}
 	for _, rows := range s.rows {
 		for i := range rows {
 			r := &rows[i]
@@ -143,6 +148,7 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 			pairSeg[[2]string{r.machine, r.session}] = r.scope
 		}
 
+		pairSeg[[2]string{"m", "s2"}] = "seg2"
 		receipts := newOwnerReceipts(rows, pairSeg, true)
 		receipts.segmentPairs = map[string][2]string{"seg2": {"m", "s2"}}
 		batch := receipts.NewReceiptBatch(false)
@@ -202,9 +208,16 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 		}
 
 		// Persist claims and reload: a later batch must not reuse a now-numbered row.
+		claimedCIDs := map[string]bool{}
+		for i := range batch.obs {
+			if batch.obs[i].claim != "" {
+				claimedCIDs[receipts.rows[batch.obs[i].claimRow].clientMsgID] = true
+			}
+		}
 		store := &propClaimStore{rows: storeRows}
 		batch.Claim(context.Background(), store)
 		reloaded := newOwnerReceipts(flattenStoreRows(storeRows), pairSeg, true)
+		reloaded.segmentPairs = map[string][2]string{"seg2": {"m", "s2"}}
 		batch2 := reloaded.NewReceiptBatch(false)
 		for _, it := range items {
 			batch2.Observe(it, false)
@@ -215,6 +228,9 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 				ri := batch2.obs[i].claimRow
 				if reloaded.rows[ri].itemID != "" {
 					rt.Fatalf("reused a persisted receipt row %d", ri)
+				}
+				if claimedCIDs[reloaded.rows[ri].clientMsgID] {
+					rt.Fatalf("batch2 reused client_msg_id %s already claimed in batch1", reloaded.rows[ri].clientMsgID)
 				}
 			}
 		}

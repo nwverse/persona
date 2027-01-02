@@ -818,6 +818,8 @@ func TestReadMessagesLogicalRootReceiptMatchesLaterSegment(t *testing.T) {
 
 // claimReceiptStore emulates the production conditional item_id claim: the first write wins and the row is then
 // visible to the next read as numbered.
+var _ conversationhistory.OwnerReceiptClaimStore = (*claimReceiptStore)(nil)
+
 type claimReceiptStore struct {
 	*fakeOwnerReceiptStore
 	mu      sync.Mutex
@@ -838,6 +840,14 @@ type mirrorReceiptCall struct {
 func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, rows := range s.rows {
+		for i := range rows {
+			r := &rows[i]
+			if r.MachineID == rootMachine && r.SessionID == rootSession && r.ClientMsgID == clientMsgID && r.ItemID == "" {
+				r.ItemID = assistantshare.SegmentClaimSentinel(segID, itemID)
+			}
+		}
+	}
 	s.mirrors = append(s.mirrors, mirrorReceiptCall{
 		rootMachine: rootMachine, rootSession: rootSession,
 		physMachine: physMachine, physSession: physSession, segID: segID,
@@ -849,6 +859,11 @@ func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, 
 func (s *claimReceiptStore) ClaimSegmentReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, r := range s.rows[[2]string{physMachine, physSession}] {
+		if r.ClientMsgID == clientMsgID {
+			return false, nil
+		}
+	}
 	for _, rows := range s.rows {
 		for i := range rows {
 			r := &rows[i]
@@ -1329,6 +1344,7 @@ func TestReadMessagesZeroOffsetClearFloorDisablesFallback(t *testing.T) {
 func TestReadMessagesFallbackClaimMirrorsRootReceiptToPhysicalSegment(t *testing.T) {
 	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
 	rcpt := fallbackReceipt(t, "app-1", "Shared phrase.", created)
+	rcpt.MachineID, rcpt.SessionID = "mac", "root"
 	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
 		{"mac", "root"}: {rcpt},
 	}}}

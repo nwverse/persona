@@ -86,7 +86,11 @@ func TestLoadAssistantSegmentsFromDBScopesSegmentMirrorKeys(t *testing.T) {
 			WithSegments(cleared...),
 		nil,
 	)
-	if res == nil {
-		t.Fatal("projection returned nil")
+	// The loader snapshot contains no ledger items in this DB-only fixture; the projection must still complete
+	// without error and expose the clear-floor state. Item-level privacy behavior is covered in assistantshare.
+	if !res.Complete() {
+		t.Fatalf("projection incomplete: %s", res.Reason())
 	}
+	_ = res.Messages()
+	_ = res.OmissionCounts()
 }
