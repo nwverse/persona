@@ -162,6 +162,34 @@ fn bounded_rewrites_preserve_order_and_never_double_wrap() {
 }
 
 #[test]
+fn provider_prefers_a_simple_fold_match_without_expanding_or_normalizing_the_alias() {
+    for (prefix, target, matched) in [
+        ("ä", "Ä", true),
+        ("Σ", "ς", true),
+        ("K", "k", true),
+        ("ſ", "S", true),
+        ("\u{1fd3}", "\u{390}", true),
+        ("\u{1fe3}", "\u{3b0}", true),
+        ("\u{fb05}", "\u{fb06}", true),
+        ("ı", "I", false),
+        ("İ", "i", false),
+        ("ß", "ss", false),
+        ("ß", "ẞ", true),
+        ("\u{200b}", "", false),
+        ("\u{180e}", "", false),
+    ] {
+        let wire = lookup(
+            "provider_wire",
+            json!({
+                "prefixes":["first",prefix],"target_source":target,"query":"persona://person/id"
+            }),
+        );
+        let selected = if matched { prefix } else { "first" };
+        assert_eq!(wire["wire_query"], format!("persona://person/{selected}/id"));
+    }
+}
+
+#[test]
 fn every_owner_signal_vetoes_every_detachable_fixture() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let doc = include_str!("../../../../../spec/fixtures/main-chat-background/cases.json");

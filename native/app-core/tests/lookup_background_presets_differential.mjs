@@ -113,6 +113,12 @@ async function compareWeb(core) {
 
 function* providers() {
   yield* lookup('provider_wire');
+  // Probe synthetic aliases as well as the manifest's ASCII subset, including simple folds
+  // which full uppercase would incorrectly expand, and lookalike whitespace.
+  const aliases = ['ä', 'Ä', 'Σ', 'ς', 'σ', 'İ', 'ı', 'i', 'I', 'ß', 'ẞ', 'SS', 'ﬅ', 'ﬆ', 'ΐ', 'ΐ', 'ΰ', 'ΰ', '\u200b', '\u180e'];
+  for (const prefix of aliases) for (const target_source of aliases) {
+    yield { query: 'id', prefixes: ['first', prefix], target_source };
+  }
   const prefixes = [[], ['team'], ['dir', 'GH'], [' ', 'a/b', 'a\0b', ' first ', 'gh'], ['/', ''], ['a'.repeat(32)], ['x', 'k', 's']];
   const targets = ['', 'GH', 'gh', 'team', 'other', 'k', 's', 'K', 'ſ'];
   for (const query of queries()) for (const list of prefixes) for (const target_source of targets) {

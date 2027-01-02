@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { lookupCases, backgroundCases, presetCases } from '../../../native/app-core/tests/lookup_background_presets_cases.mjs';
 import * as hooks from '../../entry/src/main/ets/core/CoreProjections.ts';
@@ -6,6 +7,7 @@ import { classifyMainChatDetachEvidence } from '../../entry/src/main/ets/core/Ma
 import { hostPeopleLookupBounds, hostMainChatBackground, hostOnboardPresets } from '../agent-view-core.mjs';
 import { startCore } from './host.mjs';
 
+const addon = process.env.PERSONA_SNAPSHOT_NAPI ? createRequire(import.meta.url)(process.env.PERSONA_SNAPSHOT_NAPI) : null;
 const suites = [
   { kind: 'people_lookup_bounds', rows: lookupCases, host: hostPeopleLookupBounds,
     symbol: 'coreProjectPeopleLookupBounds', project: hooks.projectPeopleLookupBoundsOrFallback },
@@ -16,11 +18,15 @@ const suites = [
 ];
 
 for (const { kind, rows, host, symbol, project } of suites) {
-  test(`${kind}: ${rows.length} complete results through host replay and optional ArkTS hook`, async t => {
+  test(`${kind}: ${rows.length} complete results through host replay and ${addon ? 'Node-API' : 'helper'} hook`, async t => {
     const core = startCore();
     t.after(() => core.kill());
     t.after(hooks.resetCoreProjections);
-    hooks.registerCoreProjections({ [symbol]: host });
+    if (addon) {
+      assert.equal(typeof addon[symbol], 'function', symbol);
+      for (const bad of [null, 0, '{', '[]', '{}']) assert.throws(() => addon[symbol](bad));
+    }
+    hooks.registerCoreProjections({ [symbol]: addon ? addon[symbol] : host });
     hooks.registerCoreProjections({ coreProjectSort: () => '[]' });
     assert.equal(hooks.hasCoreProjection(symbol), true);
     for (const { name, input, expected } of rows) {

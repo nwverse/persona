@@ -132,6 +132,29 @@ struct ProviderWire {
     wire_query: String,
 }
 
+// Go compares each scalar with SimpleFold. Real manifest prefixes are ASCII, but a
+// replay may also supply Unicode aliases. Never equate a multi-scalar expansion with an ID.
+fn fold(c: char) -> char {
+    match c {
+        c if c.is_ascii() => return c.to_ascii_uppercase(),
+        // Dotless i is not in the default I/i class. The other pairs share a full
+        // uppercase expansion but have distinct single-scalar spellings (Unicode 17).
+        '\u{131}' => return c,
+        '\u{1fd3}' => return '\u{390}',
+        '\u{1fe3}' => return '\u{3b0}',
+        '\u{fb05}' => return '\u{fb06}',
+        _ => (),
+    }
+    let mut lower = c.to_lowercase();
+    let first = lower.next().unwrap_or(c);
+    if lower.next().is_some() {
+        return c;
+    }
+    let mut upper = first.to_uppercase();
+    let folded = upper.next().unwrap_or(first);
+    if upper.next().is_some() { first } else { folded }
+}
+
 impl ProviderQuery {
     fn prefix(&self) -> Option<&str> {
         let mut first = None;
@@ -141,13 +164,6 @@ impl ProviderQuery {
                 continue;
             }
             first.get_or_insert(prefix);
-            // Manifest prefixes are ASCII. These are the only non-ASCII simple folds to ASCII
-            // in a caller's target source (Go strings.EqualFold).
-            let fold = |c: char| match c {
-                'K' => 'k',
-                'ſ' => 's',
-                _ => c.to_ascii_lowercase(),
-            };
             if prefix.chars().map(fold).eq(self.target_source.chars().map(fold)) {
                 return Some(prefix);
             }
