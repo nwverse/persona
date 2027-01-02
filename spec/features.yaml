@@ -130,6 +130,17 @@ features:
     data_when_off: no_data
     stored: {field: main_tray_exclude_directions}
     refs: [25810]
+  - id: front_lane_shadow
+    summary: Measure who could take the owner's messages while the main conversation works, without changing where they go.
+    stage: dev
+    audience: assistant
+    scope: manager
+    clients: [server, web]
+    kind: additive
+    cost: model
+    data_when_off: no_data
+    stored: {field: front_lane_shadow}
+    refs: [52083]
   # Graduated in #35466 (Phase 3B of #28869): the permanent direction timeline bar is gone and its
   # background rounds fold into the stream by default; the old hide-bar switch has no surface left.
   - id: hide_leader_view_bar

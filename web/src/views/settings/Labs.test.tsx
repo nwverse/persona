@@ -84,13 +84,13 @@ describe("Settings › Labs", () => {
     expect(cards).toEqual([
       ["rpg_role_icons", "assistant-visual-answers", "assistant-readable-work-rows", "graph-narrow"],
       ["focused_directions", "sidebar-keep-place", "code-projects", "side-workspace", "task_detail_tabs", "verify-drawer"],
-      ["assistant-timeline-highlights", "assistant-switch-reference-handoff", "assistant-main-context-menu", "main-tray-exclude-directions", "session-insights", "selection-menu", "selection-autofocus", "direction-outline"],
+      ["assistant-timeline-highlights", "assistant-switch-reference-handoff", "assistant-main-context-menu", "main-tray-exclude-directions", "front-lane-shadow", "session-insights", "selection-menu", "selection-autofocus", "direction-outline"],
       ["project-workspace", "kb-topic-tree"],
       ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
       ["assistant-agents-highlights", "terminal-local-output", "workflow-phase-bars"],
       ["meeting-auto-join", "online-meetings"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(28);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -111,8 +111,9 @@ describe("Settings › Labs", () => {
     // #47663 graduated health_strength_atlas and removed its Labs card, one fewer;
     // #48805 added main-tray-exclude-directions, one more;
     // #49193 graduated compaction-single-editor onto Automation and removed its Labs card, one fewer;
-    // #49019 moved the ongoing Health conversation preference to the extension, one fewer.
-    expect(disclosures).toHaveLength(32);
+    // #49019 moved the ongoing Health conversation preference to the extension, one fewer;
+    // #52199 added front-lane-shadow, one more.
+    expect(disclosures).toHaveLength(33);
     expect(host.querySelector('[data-settings-group="staged-new-agent-lab"]')).toBeNull();
     expect(host.querySelector('[data-configuration="staged-new-agent"]')).toBeNull();
     expect(host.querySelector('[data-configuration="sidebar-derived-nav"]')).toBeNull();

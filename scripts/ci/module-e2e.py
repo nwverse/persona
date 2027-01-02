@@ -129,6 +129,8 @@ SERVER = {
     "office": {},
     "phone-extra": {},
     "engines-extra": {},
+    # It is asked about a message only while the main conversation works, and this gate's hub runs no conversation.
+    "front-lane": {},
     # Review history stays readable. The settings route follows the installation's live switch.
     "weekly-review": {"hot_alias": True, "routes": ["/api/v1/weekly-review/settings"],
                       "history_routes": ["/api/v1/weekly-reviews"]},

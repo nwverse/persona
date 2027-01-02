@@ -152,7 +152,7 @@ func (s *Service) toolTodoWorkspace(ctx context.Context, machine, self string, a
 		Force           bool              `json:"force,omitempty"`
 		DeleteBranch    bool              `json:"delete_branch,omitempty"`
 	}
-	if err := decodeTaskRepositoryInput(args, &in); err != nil {
+	if err := repository.DecodeInput(args, &in); err != nil {
 		return "", err
 	}
 	if in.Action != "inspect" && in.Action != "prepare" && in.Action != "cancel" && in.Action != "cleanup" {

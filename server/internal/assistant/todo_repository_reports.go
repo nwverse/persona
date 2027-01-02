@@ -89,7 +89,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 			Role  string `json:"role,omitempty"`
 		} `json:"links"`
 	}
-	if err := decodeTaskRepositoryInput(args, &in); err != nil {
+	if err := repository.DecodeInput(args, &in); err != nil {
 		return "", err
 	}
 	if count := len(in.URLs) + len(in.Links); count == 0 || count > 50 {

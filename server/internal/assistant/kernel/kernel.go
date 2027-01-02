@@ -87,6 +87,8 @@ type Kernel struct {
 	jobs       map[string]modapi.BackgroundJob
 	jobOrder   []string
 	ports      modapi.Ports
+
+	ownerMessages modapi.OwnerMessageRouter // the first loaded module that is one
 }
 
 // LoadedModule is the runtime identity and feature flag of an admitted built-in.
@@ -224,6 +226,9 @@ func (l *Loader) Load(off func(string) bool, check Check) *Kernel {
 			continue
 		}
 		k.loaded = append(k.loaded, LoadedModule{ID: c.info.ID, Feature: c.info.Feature})
+		if r, ok := c.m.(modapi.OwnerMessageRouter); ok && k.ownerMessages == nil {
+			k.ownerMessages = r
+		}
 	}
 	return k
 }
@@ -384,6 +389,15 @@ func (k *Kernel) HubRoute(pattern string) (http.HandlerFunc, bool) {
 	}
 	handler, ok := k.routes[pattern]
 	return handler, ok
+}
+
+// OwnerMessageRouter is the loaded module that says who takes an owner's message while the main conversation works;
+// false when none does.
+func (k *Kernel) OwnerMessageRouter() (modapi.OwnerMessageRouter, bool) {
+	if k == nil {
+		return nil, false
+	}
+	return k.ownerMessages, k.ownerMessages != nil
 }
 
 // OwnerWordsProgress is the progress conversation over the queue of the owner's words the kernel hands its modules

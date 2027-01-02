@@ -47,6 +47,9 @@ type UILabs struct {
 	// MainTrayExcludeDirections hides tasks owned by resident directions from the main conversation's non-Needs-you
 	// task trays (display-only; escalated Needs-you owner decisions and each direction's own tray stay intact).
 	MainTrayExcludeDirections LabChoice `json:"main_tray_exclude_directions"`
+	// FrontLaneShadow measures who could take the owner's messages while the main conversation works (#52083).
+	// It changes nothing about where they go.
+	FrontLaneShadow LabChoice `json:"front_lane_shadow"`
 }
 
 // LabExpectations contains the optional compare-and-swap values for a partial assistant settings update.

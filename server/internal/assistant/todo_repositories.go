@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,50 +37,12 @@ type todoPRLinkTitleStore interface {
 
 var _ todoPRLinkTitleStore = (*repositorystore.Store)(nil)
 
-func decodeTaskRepositoryInput(raw []byte, out any) error {
-	if len(raw) > 256<<10 {
-		return repository.Problem("limit")
-	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return repository.Problem("invalid")
-	}
-	var nonnull func(any) bool
-	nonnull = func(v any) bool {
-		switch v := v.(type) {
-		case nil:
-			return false
-		case map[string]any:
-			for _, f := range v {
-				if !nonnull(f) {
-					return false
-				}
-			}
-		case []any:
-			for _, f := range v {
-				if !nonnull(f) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	if _, ok := value.(map[string]any); !ok || !nonnull(value) {
-		return repository.Problem("invalid")
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if d.Decode(out) != nil {
-		return repository.Problem("invalid")
-	}
-	return nil
-}
 func parseCreateBindings(raw json.RawMessage) (*repository.CreateBindings, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	var in repository.CreateBindings
-	if err := decodeTaskRepositoryInput(raw, &in); err != nil {
+	if err := repository.DecodeInput(raw, &in); err != nil {
 		return nil, err
 	}
 	if !repository.ValidRevision(in.CatalogRevision) || in.Repositories == nil {
@@ -246,7 +207,7 @@ func taskRepositoryBody(w http.ResponseWriter, r *http.Request, out any) bool {
 		taskRepositoriesError(w, repository.Problem("invalid"))
 		return false
 	}
-	if err = decodeTaskRepositoryInput(raw, out); err != nil {
+	if err = repository.DecodeInput(raw, out); err != nil {
 		taskRepositoriesError(w, err)
 		return false
 	}
@@ -292,7 +253,7 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 		var in struct {
 			ID string `json:"id"`
 		}
-		if err := decodeTaskRepositoryInput(args, &in); err != nil {
+		if err := repository.DecodeInput(args, &in); err != nil {
 			return "", err
 		}
 		set, err := s.readTodoRepositoriesForTool(ctx, machine, self, in.ID)
@@ -313,7 +274,7 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 	if err := repository.CheckToolRows(args, ""); err != nil {
 		return "", err
 	}
-	if err := decodeTaskRepositoryInput(args, &in); err != nil {
+	if err := repository.DecodeInput(args, &in); err != nil {
 		return "", err
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {

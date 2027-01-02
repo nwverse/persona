@@ -43,6 +43,7 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   intelligent_ui_v1: { title: "settings-labs.intelligent_ui_v1_title", field: "assistant-visual-answers/intelligent_ui_v1" },
   visual_answers_lane2b: { title: "settings-labs.visual_answers_lane2b_title", field: "assistant-visual-answers/visual_answers_lane2b" },
   main_context_menu: { title: "settings-labs.main_context_menu_title", field: "assistant-main-context-menu/main_context_menu" },
+  front_lane_shadow: { title: "settings-labs.front_lane_shadow_title", field: "front-lane-shadow/front_lane_shadow" },
   main_tray_exclude_directions: { title: "settings-labs.main_tray_exclude_directions_title", field: "main-tray-exclude-directions/main_tray_exclude_directions" },
   readable_work_rows: { title: "settings-labs.readable_work_rows_title", field: "assistant-readable-work-rows/readable_work_rows" },
   sidebar_keep_place: { title: "settings-labs.sidebar_keep_place_title", field: "sidebar-keep-place/keep_place" },

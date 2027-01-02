@@ -62,7 +62,7 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         observed = {
             "captures",
             "computer-use",
-            "engines-extra", "github", "imessage",
+            "engines-extra", "front-lane", "github", "imessage",
             "lark", "mail", "message-reactions", "phone-extra", "screen-share",
             "voice", "volc",
         }

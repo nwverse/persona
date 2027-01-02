@@ -28,6 +28,7 @@ var uiLabFields = []*uiLabField{
 	{"rpg_role_icons", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.RPGRoleIcons }},
 	mainContextMenu,
 	{"main_tray_exclude_directions", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.MainTrayExcludeDirections }},
+	{"front_lane_shadow", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.FrontLaneShadow }},
 	{"hide_leader_view_bar", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HideLeaderViewBar }}, {"sidebar_derived_click_popover", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SidebarDerivedClickPopover }},
 	{"kb_topic_tree", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.KBTopicTree }},
 	{"side_workspace", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SideWorkspace }},
