@@ -465,13 +465,58 @@ struct AgentsTopBar: View, Equatable {
     @Environment(AppModel.self) var model
     /// iPhone Duo's bars down the side: the bar is the side rail there (`ShellSideRail`).
     @Environment(\.shellRailEdge) private var railEdge
+    @Environment(\.tabIsActive) private var tabIsActive
     let shell: ShellState
     var menuActions: AgentsListMenu.Actions
+    var searching = false
     var newSession: () -> Void // sets the page's state: the same each time
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
     /// went back to its top (see `ShellSwitch`).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.shell === b.shell && a.menuActions === b.menuActions }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.shell === b.shell && a.menuActions === b.menuActions && a.searching == b.searching
+    }
+
+    var usesPhoneChatBar: Bool {
+        #if os(iOS)
+        Self.usesPhoneChatBar(railEdge: railEdge, tabBar: shell.tabBar, phoneChats: shell.phoneChats)
+        #else
+        false
+        #endif
+    }
+
+    nonisolated static func usesPhoneChatBar(
+        railEdge: HorizontalEdge?,
+        tabBar: Bool,
+        phoneChats: Bool
+    ) -> Bool {
+        #if os(iOS)
+        railEdge == nil && tabBar && phoneChats
+        #else
+        _ = (railEdge, tabBar, phoneChats)
+        return false
+        #endif
+    }
+
+    nonisolated static func showsPhoneStatusBarMark(
+        tabIsActive: Bool,
+        searching: Bool,
+        moreShown: Bool,
+        pinShown: Bool,
+        drawerIsOut: Bool
+    ) -> Bool {
+        tabIsActive && !searching && !moreShown && !pinShown && !drawerIsOut
+    }
+
+    private var showsPhoneStatusBarMark: Bool {
+        Self.showsPhoneStatusBarMark(
+            tabIsActive: tabIsActive,
+            searching: searching,
+            moreShown: shell.moreShown,
+            pinShown: shell.pinShown != nil,
+            drawerIsOut: shell.drawer.isOut
+        )
+    }
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -491,28 +536,47 @@ struct AgentsTopBar: View, Equatable {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("agents-top-bar")
             .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
+        } else if usesPhoneChatBar {
+            // Conversation-first iPhone layout (`phoneChats`): match AssistantTopBar.phoneChatRow and PhoneMorePage
+            // button sizing (`Theme.PhoneChats.doneHeight` + `Theme.Size.icon` / roomy `HistoryMark`) without
+            // shell top-bar scaling enlargement, and attach the iPhone status-bar screenshot mark on the
+            // full-width outer host flush with the top safe area.
+            tabBarButtons(phoneChats: true)
+                .padding(.horizontal, Theme.Space.l)
+                .frame(maxWidth: .infinity, minHeight: AssistantTopBar.height, alignment: .top)
+                .dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)
+                .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("agents-top-bar")
+                .modifier(ShellBarAtRest(page: 1))
         } else if shell.tabBar {
             // The Tab Bar layout (#24480): no switch, the places are along the foot. ⋯ and New Session stay.
-            HStack(alignment: .top, spacing: Theme.Space.s) {
-                topBarDrawerTrigger
-                Spacer(minLength: 0)
-                Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
-                    ShellCircleLabel(symbol: Theme.Icon.more)
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "agents.options", defaultValue: "Display", comment: "The Agents list's options on the tab bar layout: grouping, what it shows, the computers"))
-                .accessibilityIdentifier("agents-options")
-                topBarNewTrigger
-            }
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.top, Theme.Space.xxs)
-            .shellTopBarScaled()
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("agents-top-bar")
-            .modifier(ShellBarAtRest(page: 1))
+            tabBarButtons(phoneChats: false)
+                .padding(.horizontal, Theme.Space.l)
+                .padding(.top, Theme.Space.xxs)
+                .shellTopBarScaled()
+                .frame(maxWidth: .infinity, alignment: .top)
+                .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("agents-top-bar")
+                .modifier(ShellBarAtRest(page: 1))
         } else {
             row($model.selectedTab)
+        }
+    }
+
+    private func tabBarButtons(phoneChats: Bool) -> some View {
+        HStack(alignment: .top, spacing: Theme.Space.s) {
+            topBarDrawerTrigger
+            Spacer(minLength: 0)
+            Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
+                ShellCircleLabel(symbol: Theme.Icon.more, phoneChats: phoneChats)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "agents.options", defaultValue: "Display", comment: "The Agents list's options on the tab bar layout: grouping, what it shows, the computers"))
+            .accessibilityIdentifier("agents-options")
+            topBarNewTrigger
         }
     }
 
@@ -530,9 +594,28 @@ struct AgentsTopBar: View, Equatable {
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, Theme.Space.xxs)
         .shellTopBarScaled()
+        .frame(maxWidth: .infinity, alignment: .top)
+        .agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("agents-top-bar") // ShellSearchTests: nothing of it over the search field
         .modifier(ShellBarAtRest(page: 1)) // ShellMovingBar stands in while the strip slides
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func agentsTopBarScreenshotMark(visible: Bool) -> some View {
+        #if os(iOS)
+        if ScreenshotBanner.usesPhoneStatusBarMark {
+            phoneScreenshotStatusBarMark(visible: visible) {
+                Theme.groupedPage
+            }
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }
 

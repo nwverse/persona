@@ -198,7 +198,7 @@ struct ChatsView: View {
                     // Fades with the field coming up into its row (`AgentsTopBarFade`), from the same animation. Gone
                     // once the field is up (`compact`: set when the rise ends, cleared before the way down): faded out,
                     // its controls were still in the accessibility tree over the field, ☰ found there and tappable.
-                    AgentsTopBar(shell: shell, menuActions: menuActions) { newSession.wrappedValue = true }
+                    AgentsTopBar(shell: shell, menuActions: menuActions, searching: searching) { newSession.wrappedValue = true }
                         .equatable()
                         .searchTraceMark("topbar")
                         .modifier(topBarPlace)
@@ -206,7 +206,7 @@ struct ChatsView: View {
                         .accessibilityHidden(searching)
                         .transition(.opacity)
                 } else if let shell, path.isEmpty, !searching, searchedBeforePush == nil {
-                    AgentsTopBar(shell: shell, menuActions: menuActions) { newSession.wrappedValue = true }
+                    AgentsTopBar(shell: shell, menuActions: menuActions, searching: searching) { newSession.wrappedValue = true }
                         .equatable()
                         .transition(.opacity)
                 }
@@ -856,12 +856,17 @@ extension CompactSlotRow {
 extension AgentsTopBar {
     @ViewBuilder var topBarNewTrigger: some View {
         if SecondaryLayout<AgentDirectoryPlacement>(model.hub).shows(.newAgent) {
-            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "agents-new", action: newSession)
+            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"),
+                              id: "agents-new", phoneMore: usesPhoneChatBar, action: newSession)
         }
     }
 
-    var topBarDrawerTrigger: some View {
-        ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+    @ViewBuilder var topBarDrawerTrigger: some View {
+        if usesPhoneChatBar {
+            ShellPersonaButton.capsule(id: "work-sidebar-button", key: nil, history: true) { shell.drawer.open() }
+        } else {
+            ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+        }
     }
 }
 
