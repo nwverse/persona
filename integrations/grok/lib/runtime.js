@@ -324,13 +324,18 @@ export function createGrokRuntime(options = {}) {
             // Older terminal conversations are left unread until they are updated again.
             if (!conversations && !sessions.has(PREFIX + entry.name) && !held &&
               !(Date.now() - Date.parse(summary.updated_at) < TERMINAL_RECENT_MS)) continue
-            const s = sessions.get(PREFIX + entry.name) || createState(entry.name, cwd, true)
+            const existing = sessions.get(PREFIX + entry.name)
+            const s = existing || createState(entry.name, cwd, true)
             s.file = join(base, entry.name, 'updates.jsonl')
             if (!s.running) {
               s.title = summary.generated_title || summary.title || summary.session_summary || s.title
               s.model = summary.current_model_id || s.model
               s.effort = summary.reasoning_effort || s.effort
-              s.updated = summary.updated_at || s.updated
+              // Seed restored sessions from disk, but a delayed summary must not undo a live turn.
+              const currentMs = parseTsMs(s.updated)
+              if (!existing || !Number.isFinite(currentMs) || parseTsMs(summary.updated_at) > currentMs) {
+                s.updated = summary.updated_at || s.updated
+              }
               // A terminal's turns reach a watching phone as the native transcript grows.
               if (await readTranscript(s) && rt.watching(s.id)) rt.append(s.id, { items: s.items.map(placeholder), fromSeq: 0, toSeq: s.items.length, history: s.history })
               // A terminal's conversation is remembered beside its transcript, so it stays listed after the terminal exits.

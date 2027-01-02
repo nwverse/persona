@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,17 +41,68 @@ type sendFactCoordinator struct {
 	subs              map[uint64]func(SendFactEvent)
 	queue             chan SendFactEvent
 	workerOnce        sync.Once
+	sentStoreFor      any
+	sentStoreAdapted  *sentstore.Store
 }
 
-type outboundAuditStore interface {
-	RecordSentAsUser(context.Context, db.SentAsUser) (int64, error)
-	SetSentAsUserOutcome(context.Context, int64, string) error
+// sentStore returns the sent-as-user / target-alias store capability backed by
+// c.host.Store(), adapting raw *db.DB / db.SQLHandle stores via sentstore.StoreOf
+// once per underlying raw store while honoring custom in-memory test fakes.
+func (c *Component) sentStore() any {
+	if c == nil || c.host == nil {
+		return nil
+	}
+	raw := any(c.host.Store())
+	if raw == nil {
+		return nil
+	}
+	if s, ok := raw.(*sentstore.Store); ok && s != nil {
+		return s
+	}
+	if _, ok := raw.(outboundSentLedgerStore); ok {
+		return raw
+	}
+	if _, ok := raw.(sendFactReadStore); ok {
+		return raw
+	}
+	if _, ok := raw.(targetAliasStore); ok {
+		return raw
+	}
+	if _, ok := raw.(sentAsUserInteractionReader); ok {
+		return raw
+	}
+	c.sendFacts.mu.RLock()
+	if c.sendFacts.sentStoreAdapted != nil && c.sendFacts.sentStoreFor == raw {
+		s := c.sendFacts.sentStoreAdapted
+		c.sendFacts.mu.RUnlock()
+		return s
+	}
+	c.sendFacts.mu.RUnlock()
+	if s := sentstore.StoreOf(raw); s != nil {
+		c.sendFacts.mu.Lock()
+		defer c.sendFacts.mu.Unlock()
+		if c.sendFacts.sentStoreAdapted != nil && c.sendFacts.sentStoreFor == raw {
+			return c.sendFacts.sentStoreAdapted
+		}
+		c.sendFacts.sentStoreFor = raw
+		c.sendFacts.sentStoreAdapted = s
+		return s
+	}
+	return raw
+}
+
+type outboundClaimStore interface {
 	ClaimSend(context.Context, string, string, string) (string, error)
 	SettleSend(context.Context, string, string) error
 }
 
+type outboundSentLedgerStore interface {
+	RecordSentAsUser(context.Context, connectorwire.SentAsUser) (int64, error)
+	SetSentAsUserOutcome(context.Context, int64, string) error
+}
+
 type outboundAuditIntentStore interface {
-	RecordSentAsUserIntent(context.Context, db.SentAsUser) (int64, bool, error)
+	RecordSentAsUserIntent(context.Context, connectorwire.SentAsUser) (int64, bool, error)
 }
 
 type outboundAuditResultStore interface {
@@ -66,12 +118,12 @@ type outboundAuditSettlementSeqStore interface {
 }
 
 type interruptedSendStore interface {
-	PendingSentAsUsers(context.Context, int) ([]db.SentAsUser, error)
+	PendingSentAsUsers(context.Context, int) ([]connectorwire.SentAsUser, error)
 	SetSentAsUserSettlementSeq(context.Context, int64, string, string, string, map[string]string) (int64, bool, error)
 }
 
 type pendingSendAfterStore interface {
-	PendingSentAsUsersAfter(context.Context, int64, int) ([]db.SentAsUser, error)
+	PendingSentAsUsersAfter(context.Context, int64, int) ([]connectorwire.SentAsUser, error)
 }
 
 type atomicReconcileSendStore interface {
@@ -79,7 +131,7 @@ type atomicReconcileSendStore interface {
 }
 
 type sentAsUserLookupStore interface {
-	SentAsUserByID(context.Context, int64) (db.SentAsUser, bool, error)
+	SentAsUserByID(context.Context, int64) (connectorwire.SentAsUser, bool, error)
 }
 
 type sendSendingToUnknownStore interface {
@@ -92,23 +144,24 @@ type sendStateCheckStore interface {
 }
 
 type sendFactReadStore interface {
-	QuerySendFacts(context.Context, db.SendFactQuery) ([]db.SentAsUser, error)
-	SentAsUserWatermark(context.Context, db.SendFactQuery) (int64, error)
+	QuerySendFacts(context.Context, sentstore.SendFactQuery) ([]connectorwire.SentAsUser, error)
+	SentAsUserWatermark(context.Context, sentstore.SendFactQuery) (int64, error)
 	CurrentSentAsUserSeq(context.Context) (int64, error)
 }
 
 var (
-	_ outboundAuditStore              = (*db.DB)(nil)
-	_ outboundAuditIntentStore        = (*db.DB)(nil)
-	_ outboundAuditResultStore        = (*db.DB)(nil)
-	_ outboundAuditSettlementStore    = (*db.DB)(nil)
-	_ outboundAuditSettlementSeqStore = (*db.DB)(nil)
-	_ interruptedSendStore            = (*db.DB)(nil)
-	_ pendingSendAfterStore           = (*db.DB)(nil)
-	_ atomicReconcileSendStore        = (*db.DB)(nil)
-	_ sentAsUserLookupStore           = (*db.DB)(nil)
+	_ outboundClaimStore              = (*db.DB)(nil)
+	_ outboundSentLedgerStore         = (*sentstore.Store)(nil)
+	_ outboundAuditIntentStore        = (*sentstore.Store)(nil)
+	_ outboundAuditResultStore        = (*sentstore.Store)(nil)
+	_ outboundAuditSettlementStore    = (*sentstore.Store)(nil)
+	_ outboundAuditSettlementSeqStore = (*sentstore.Store)(nil)
+	_ interruptedSendStore            = (*sentstore.Store)(nil)
+	_ pendingSendAfterStore           = (*sentstore.Store)(nil)
+	_ atomicReconcileSendStore        = (*sentstore.Store)(nil)
+	_ sentAsUserLookupStore           = (*sentstore.Store)(nil)
 	_ sendSendingToUnknownStore       = (*db.DB)(nil)
-	_ sendFactReadStore               = (*db.DB)(nil)
+	_ sendFactReadStore               = (*sentstore.Store)(nil)
 )
 
 // BootEpoch returns this component's boot epoch token (overridable in tests,
@@ -661,13 +714,13 @@ func (q SendFactQuery) WithExcludeRecalled(v bool) SendFactQuery { q.excludeReca
 func (q SendFactQuery) WithNewestFirst(v bool) SendFactQuery     { q.newestFirst = v; return q }
 func (q SendFactQuery) WithLimit(limit int) SendFactQuery        { q.limit = limit; return q }
 
-func (c *Component) buildDBSendFactQuery(ctx context.Context, q SendFactQuery) (db.SendFactQuery, error) {
+func (c *Component) buildDBSendFactQuery(ctx context.Context, q SendFactQuery) (sentstore.SendFactQuery, error) {
 	dbq, _, err := c.buildDBSendFactQueryWithPeers(ctx, q)
 	return dbq, err
 }
 
-func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFactQuery) (db.SendFactQuery, []TargetKey, error) {
-	dbq := db.SendFactQuery{
+func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFactQuery) (sentstore.SendFactQuery, []TargetKey, error) {
+	dbq := sentstore.SendFactQuery{
 		Since:           q.since,
 		Until:           q.until,
 		AfterSettledSeq: q.afterSettledSeq,
@@ -682,7 +735,7 @@ func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFac
 		return dbq, nil, nil
 	}
 	if !q.target.Valid() {
-		return db.SendFactQuery{}, nil, ErrInvalidTargetAlias
+		return sentstore.SendFactQuery{}, nil, ErrInvalidTargetAlias
 	}
 	dbq.AccountScope = q.target.accountScope
 	dbq.TargetKind = q.target.kind
@@ -691,13 +744,13 @@ func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFac
 	if q.expandAliases {
 		expanded, err := c.ExpandTargetAliasesSymmetric(ctx, q.target)
 		if err != nil {
-			return db.SendFactQuery{}, nil, err
+			return sentstore.SendFactQuery{}, nil, err
 		}
 		keys = append(keys, expanded...)
 		if q.target.IsThreadScoped() && q.includeChatAliases {
 			chatExpanded, err := c.ExpandTargetAliasesSymmetric(ctx, q.target.ChatOnly())
 			if err != nil {
-				return db.SendFactQuery{}, nil, err
+				return sentstore.SendFactQuery{}, nil, err
 			}
 			for _, ck := range chatExpanded {
 				if !slices.Contains(keys, ck) {
@@ -711,13 +764,13 @@ func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFac
 			keys = append(keys, q.target.ChatOnly())
 		}
 	}
-	dbq.Targets = make([]db.SendFactTargetFilter, 0, len(keys))
+	dbq.Targets = make([]sentstore.SendFactTargetFilter, 0, len(keys))
 	for _, k := range keys {
 		targetAcct := ""
 		if k.accountScope != q.target.accountScope {
 			targetAcct = k.accountScope
 		}
-		dbq.Targets = append(dbq.Targets, db.SendFactTargetFilter{
+		dbq.Targets = append(dbq.Targets, sentstore.SendFactTargetFilter{
 			Connector:           k.connector,
 			Target:              k.target,
 			Thread:              k.thread,
@@ -731,7 +784,7 @@ func (c *Component) buildDBSendFactQueryWithPeers(ctx context.Context, q SendFac
 // QuerySendFacts executes an authoritative Postgres query over sent_as_user,
 // expanding trusted scoped aliases within the same (account_scope, target_kind).
 func (c *Component) QuerySendFacts(ctx context.Context, q SendFactQuery) ([]SendFact, error) {
-	st, ok := c.host.Store().(sendFactReadStore)
+	st, ok := c.sentStore().(sendFactReadStore)
 	if !ok {
 		return nil, ErrSendFactStoreUnavailable
 	}
@@ -757,7 +810,7 @@ func (c *Component) TargetWatermark(ctx context.Context, target TargetKey, inclu
 	if !target.Valid() {
 		return 0, ErrInvalidTargetAlias
 	}
-	st, ok := c.host.Store().(sendFactReadStore)
+	st, ok := c.sentStore().(sendFactReadStore)
 	if !ok {
 		return 0, ErrSendFactStoreUnavailable
 	}
@@ -771,7 +824,7 @@ func (c *Component) TargetWatermark(ctx context.Context, target TargetKey, inclu
 // CurrentGlobalSeq returns the authoritative global monotonic send fact sequence watermark
 // for PR 6's draft.seq snapshotting.
 func (c *Component) CurrentGlobalSeq(ctx context.Context) (int64, error) {
-	st, ok := c.host.Store().(sendFactReadStore)
+	st, ok := c.sentStore().(sendFactReadStore)
 	if !ok {
 		return 0, ErrSendFactStoreUnavailable
 	}
@@ -784,7 +837,8 @@ func (c *Component) CurrentGlobalSeq(ctx context.Context) (int64, error) {
 // 'sending' sent_messages claim to 'unknown' atomically when supported. Skips rows actively
 // owned in-flight. Safe and 100% idempotent on re-run.
 func (c *Component) ReconcileInterruptedSends(ctx context.Context) {
-	st, ok := c.host.Store().(interruptedSendStore)
+	sentRaw := c.sentStore()
+	st, ok := sentRaw.(interruptedSendStore)
 	if !ok {
 		return
 	}
@@ -798,12 +852,12 @@ func (c *Component) ReconcileInterruptedSends(ctx context.Context) {
 	now := time.Now()
 	const batchLimit = 500
 	var afterID int64
-	afterStore, hasCursor := c.host.Store().(pendingSendAfterStore)
-	atomicStore, hasAtomic := c.host.Store().(atomicReconcileSendStore)
+	afterStore, hasCursor := sentRaw.(pendingSendAfterStore)
+	atomicStore, hasAtomic := sentRaw.(atomicReconcileSendStore)
 	for range 100 {
 		readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
 		var (
-			rows []db.SentAsUser
+			rows []connectorwire.SentAsUser
 			err  error
 		)
 		if hasCursor {
@@ -1025,8 +1079,10 @@ func (c *Component) ExecuteAuditedSend(
 	req AuditedSendRequest,
 	send func(eventID string) (AuditedSendSettlement, error),
 ) (bool, error) {
-	st, ok := c.host.Store().(outboundAuditStore)
-	if !ok {
+	st, ok := c.host.Store().(outboundClaimStore)
+	sentRaw := c.sentStore()
+	sentLedger, sentOK := sentRaw.(outboundSentLedgerStore)
+	if !ok || !sentOK {
 		return false, req.errAuditUnrecorded
 	}
 	attempt := "outbound-audit:" + req.sendID
@@ -1099,10 +1155,10 @@ func (c *Component) ExecuteAuditedSend(
 		id       int64
 		existing bool
 	)
-	if is, ok := st.(outboundAuditIntentStore); ok {
+	if is, ok := sentRaw.(outboundAuditIntentStore); ok {
 		id, existing, err = is.RecordSentAsUserIntent(ctx, row)
 	} else {
-		id, err = st.RecordSentAsUser(ctx, row)
+		id, err = sentLedger.RecordSentAsUser(ctx, row)
 	}
 	if err != nil {
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -1115,7 +1171,7 @@ func (c *Component) ExecuteAuditedSend(
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		var existingFact SendFact
 		hasFact := false
-		if ls, ok := c.host.Store().(sentAsUserLookupStore); ok {
+		if ls, ok := sentRaw.(sentAsUserLookupStore); ok {
 			if existingRow, okRow, lookupErr := ls.SentAsUserByID(relCtx, id); lookupErr == nil && okRow {
 				existingFact = SendFactFromRow(existingRow)
 				hasFact = true
@@ -1166,16 +1222,16 @@ func (c *Component) ExecuteAuditedSend(
 		settledSeq   int64
 		transitioned = true
 	)
-	if seqStore, ok := st.(outboundAuditSettlementSeqStore); ok {
+	if seqStore, ok := sentRaw.(outboundAuditSettlementSeqStore); ok {
 		settledSeq, transitioned, saveErr = seqStore.SetSentAsUserSettlementSeq(saveCtx, id, outcome, ref, recallAction, targetMerge)
-	} else if ss, ok := st.(outboundAuditSettlementStore); ok {
+	} else if ss, ok := sentRaw.(outboundAuditSettlementStore); ok {
 		saveErr = ss.SetSentAsUserSettlement(saveCtx, id, outcome, ref, recallAction, targetMerge)
 		settledSeq = id
-	} else if rs, ok := st.(outboundAuditResultStore); ok {
+	} else if rs, ok := sentRaw.(outboundAuditResultStore); ok {
 		saveErr = rs.SetSentAsUserResult(saveCtx, id, outcome, ref)
 		settledSeq = id
 	} else {
-		saveErr = st.SetSentAsUserOutcome(saveCtx, id, outcome)
+		saveErr = sentLedger.SetSentAsUserOutcome(saveCtx, id, outcome)
 		settledSeq = id
 	}
 	if saveErr != nil {
@@ -1225,7 +1281,7 @@ func (c *Component) ExecuteAuditedSend(
 		row.MessageRef = ref
 		row.SettledSeq = settledSeq
 		if len(targetMerge) > 0 {
-			row.Target = db.MergeSentAsUserTargetAddOnly(row.Target, targetMerge)
+			row.Target = sentstore.MergeSentAsUserTargetAddOnly(row.Target, targetMerge)
 		}
 		row.LetThrough = setLetThroughOutcomeJSON(row.LetThrough, outcome)
 		c.NotifySentRow(row, settledSeq)

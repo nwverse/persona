@@ -75,7 +75,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/files.preview-toolbar", `
 			core/files.view-mode=pinned core/files.edit=pinned core/files.review-comments=pinned core/files.publish-review=more
 			core/files.preview-reload=more core/files.preview-history=more core/files.preview-port=pinned
-			core/files.archive-entry-download=pinned core/files.archive-filter=pinned`, ""},
+			core/files.archive-entry-download=pinned core/files.archive-filter=pinned core/files.preview-signins=hidden`, ""},
 		{"core/terminal.history-and-pane-actions", `
 			core/terminal.new=pinned core/terminal.history=pinned core/terminal.rename-tab=more core/terminal.close-tab=more
 			core/terminal.shortcuts=pinned core/terminal.wrap=more core/terminal.files=more core/terminal.settings=more

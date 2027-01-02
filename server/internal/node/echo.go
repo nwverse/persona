@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -39,11 +41,11 @@ import (
 
 func (n *Node) runtimeEchoOrigin(id string) (key string, serial int, gen uint64, isRuntime bool) {
 	if n.runtimes != nil && n.runtimeTranscript(id) == "" {
-		if h, g, ok := n.runtimes.ownerConnGen(id); ok {
-			return n.runtimeTrackKey(h, g, id), h.serial, g, true
+		if h, g, ok := n.runtimes.OwnerConnGen(id); ok {
+			return n.runtimeTrackKey(h, g, id), h.Serial(), g, true
 		}
-		if h, g, _, ok := n.runtimes.belongsGen(id); ok && h != nil {
-			return n.runtimeTrackKey(h, g, id), h.serial, g, true
+		if h, g, _, ok := n.runtimes.BelongsGen(id); ok && h != nil {
+			return n.runtimeTrackKey(h, g, id), h.Serial(), g, true
 		}
 	}
 	return id, 0, 0, false
@@ -219,7 +221,7 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 	}
 	// Runtime and terminal-only sends can take paths that do not write to this transcript. Commands can succeed
 	// without a user line, and an unmatchable input cannot prove its own absence.
-	if _, _, runtime := n.runtimes.belongs(id); runtime || isCodexWaitID(id) || n.isAssistantSession(id) ||
+	if _, _, runtime := n.runtimes.Belongs(id); runtime || codexask.IsWaitID(id) || n.isAssistantSession(id) ||
 		strings.HasPrefix(strings.TrimSpace(r.Text), "/") || len(echomatch.Words(r.Text)) == 0 && r.Images == 0 && r.Literal == "" {
 		return unknown
 	}

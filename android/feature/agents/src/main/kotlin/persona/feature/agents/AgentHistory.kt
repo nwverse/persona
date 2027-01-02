@@ -30,7 +30,9 @@ internal fun scopedAgentList(
         AgentRange.All -> { row -> (row.session.runsInAll || allRunning.nativePinned(row.session)) && allRunning.draws(row, preferences.pins) }
         AgentRange.History -> null
     }
-    val tree = codexTaskForest(foldRows(rows, settings.hierarchy), ownRows, runs)
+    val listed = foldRows(rows, settings.hierarchy)
+    if (persona.core.data.ProjectionAdapters.enabled) persona.core.data.ProjectionAdapters.sideFold(rows, listed, settings.hierarchy)
+    val tree = codexTaskForest(listed, ownRows, runs)
     return scopedRootAgentList(tree.roots, machines, preferences, tree.searchSettings(settings), todos, directions,
         adapter, held, now)
         .let { it.copy(children = tree.children.plusChildren(it.children)) }

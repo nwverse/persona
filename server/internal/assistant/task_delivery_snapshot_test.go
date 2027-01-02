@@ -24,7 +24,7 @@ func TestSnapshotLiveConcernDoesNotAwaitReview(t *testing.T) {
 		{name: "ordinary live delivery", want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			todo := Todo{Kind: tc.kind, Delivery: &stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()}}
+			todo := todobook.Todo{Kind: tc.kind, Delivery: &stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()}}
 			if got := deliveryAwaitsReview(todo, nil); got != tc.want {
 				t.Fatalf("deliveryAwaitsReview() = %v, want %v", got, tc.want)
 			}
@@ -42,7 +42,7 @@ func TestSnapshotTasksUseDeliveryAndOwnerWaitStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, delivered.ID, "conv1", []string{"result verified"}, 30)
-	if _, _, err := s.updateSupervision(ctx, delivered.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, delivered.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	s.setTaskDelivery(ctx, delivered.ID, stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()})
@@ -68,7 +68,7 @@ func TestSnapshotTasksUseDeliveryAndOwnerWaitStates(t *testing.T) {
 		t.Fatalf("unaccepted live projection = %+v", got[live.ID])
 	}
 
-	if _, _, err := s.updateSupervision(ctx, delivered.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, delivered.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if got := byID()[delivered.ID]; got.State != "等你处理" || got.Health != "等你处理" {
@@ -88,7 +88,7 @@ func TestSnapshotTasksUseDeliveryAndOwnerWaitStates(t *testing.T) {
 func TestSnapshotDecisionDismissalKeepsIndependentDeliveryApproval(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	e := dismissalEnv(t, &memStore{}, at, true)
-	e.s.todos.todos["task"].Origin = "conv1"
+	bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv1" })
 	ctx := context.Background()
 	if got := snapshotStatesForTest(e.s, ctx)["task"]; got.State != "等你处理" {
 		t.Fatalf("undismissed control = %+v, want owner wait", got)
@@ -97,16 +97,16 @@ func TestSnapshotDecisionDismissalKeepsIndependentDeliveryApproval(t *testing.T)
 	if got := snapshotStatesForTest(e.s, ctx)["task"]; got.State != "还没开始" || got.Health != "你选了不处理这个决定" {
 		t.Fatalf("dismissed review projection = %+v", got)
 	}
-	e.s.todos.mu.Lock()
-	e.s.todos.todos["task"].Delivery = &stages.TodoDelivery{State: stages.DeliveryPR, Gate: "Approve the release", Unblock: stages.UnblockUser, At: time.Now()}
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, "task", func(t *todobook.Todo) {
+		t.Delivery = &stages.TodoDelivery{State: stages.DeliveryPR, Gate: "Approve the release", Unblock: stages.UnblockUser, At: time.Now()}
+	})
 	if got := snapshotStatesForTest(e.s, ctx)["task"]; got.State != "等你处理" || got.Health != "等你处理" {
 		t.Fatalf("independent delivery approval was dismissed with the review: %+v", got)
 	}
 }
 
 func TestDeliveryAwaitsReviewExcludesLiveConcern(t *testing.T) {
-	live := Todo{Delivery: &stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()}}
+	live := todobook.Todo{Delivery: &stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()}}
 	if !deliveryAwaitsReview(live, nil) {
 		t.Fatal("an ordinary live delivery at rest must await review")
 	}
@@ -129,17 +129,15 @@ func TestSnapshotAcceptedOpenConcernDoesNotComplete(t *testing.T) {
 	if err := s.superviseTodo(ctx, todo.ID, "conv1", nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewAccepted
-		v.Reviews = []TaskReview{{Verdict: todobook.ReviewAccepted, At: time.Now()}}
+		v.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, At: time.Now()}}
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()})
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Kind = db.KindConcern
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Kind = db.KindConcern })
 	if !acceptanceStands(todoNow(s, todo.ID)) {
 		t.Fatal("the accepted open-concern fixture does not have standing acceptance")
 	}
@@ -221,7 +219,7 @@ func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	s, f := newQuietService(t)
 	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
-	makeTask := func(title, sid string) Todo {
+	makeTask := func(title, sid string) todobook.Todo {
 		t.Helper()
 		todo, err := s.createTodo(ctx, title, "", "conv1", "")
 		if err != nil {
@@ -238,14 +236,14 @@ func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	supervised := makeTask("Supervised seen", "s-supervised")
 	stale := makeTask("Seen before later activity", "s-stale")
 	live := makeTask("Unaccepted live seen", "s-live")
-	for _, todo := range []Todo{pending, supervised} {
+	for _, todo := range []todobook.Todo{pending, supervised} {
 		s.superviseTodo(ctx, todo.ID, "conv1", []string{"result verified"}, 30)
 	}
-	if _, _, err := s.updateSupervision(ctx, pending.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, pending.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	s.setTaskDelivery(ctx, live.ID, stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()})
-	for _, todo := range []Todo{seen, pending, supervised, stale, live} {
+	for _, todo := range []todobook.Todo{seen, pending, supervised, stale, live} {
 		if _, err := s.seeTodo(ctx, todo.ID, true); err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +267,7 @@ func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	if got[seen.ID].State == taskStateLabel("done") {
 		t.Fatal("a seen to-do nobody closed reads as done")
 	}
-	for _, todo := range []Todo{unseen, pending, supervised, stale, live} {
+	for _, todo := range []todobook.Todo{unseen, pending, supervised, stale, live} {
 		if got[todo.ID].State != "已交付·待看" {
 			t.Fatalf("%s control = %+v, want awaiting review", todo.Title, got[todo.ID])
 		}
@@ -300,9 +298,8 @@ func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 		}
 	}
 
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	bookForSeed(s)
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{
 		"pr_merge": {
 			ID: "pr_merge", Title: "Ready PR", CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now,
 			PRURL: "https://github.com/org/app/pull/1",
@@ -375,9 +372,9 @@ func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 		},
 		"parked_only": {
 			ID: "parked_only", Title: "Parked task", CreatedAt: now.Add(-60 * time.Second), UpdatedAt: now,
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "conv1", State: todobook.ReviewParked,
-				Reviews: []TaskReview{{
+				Reviews: []todobook.TaskReview{{
 					At: now, Verdict: todobook.ReviewParked, Reason: "Wait for partner", Until: now.Add(24 * time.Hour), WaitingOn: "someone_else",
 				}},
 			},
@@ -395,13 +392,12 @@ func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 		},
 		"concern_working": {
 			ID: "concern_working", Title: "Working concern", Kind: db.KindConcern, CreatedAt: now.Add(-20 * time.Second), UpdatedAt: now,
-			Agents: []TodoAgent{{MachineID: "box", SessionID: "s-work", LinkedAt: now}},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s-work", LinkedAt: now}},
 		},
 		"ordinary": {
 			ID: "ordinary", Title: "Ordinary unstarted", CreatedAt: now.Add(-10 * time.Second), UpdatedAt: now,
 		},
-	}
-	s.todos.mu.Unlock()
+	})
 
 	st.repos["pr_repo_linked"] = []repository.TaskRepository{
 		makeRepo("repo_app", "org/app", []repository.TaskLink{

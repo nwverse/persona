@@ -42,14 +42,7 @@ func (t PlanTask) startWithoutReplay() bool {
 }
 
 func (s *Service) gatewayPool(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool) {
-	cfg := s.admissionSettings(ctx)
-	if cfg.Enabled != nil && !*cfg.Enabled {
-		return models.GatewayQuotaPool{}, false
-	}
-	if group, ok := models.LauncherGroupOf(cfg.LauncherGroups, launcher); ok && group.QuotaPool != nil && group.QuotaPool.Valid() {
-		return *group.QuotaPool, true // an admission group's own pool wins over its channel's
-	}
-	return s.models().ChannelQuotaOf(ctx, launcher)
+	return s.models().GatewayPool(ctx, launcher)
 }
 
 // deferGatewayStart runs for the first background launch only. When quota
@@ -158,7 +151,7 @@ func (s *Service) retryGatewayWait(ctx context.Context, plan *TaskPlan, i int, t
 			return
 		}
 	}
-	todo, _ := s.todoNow(task.TodoID)
+	todo, _ := s.book().Now(task.TodoID)
 	readiness, err := s.taskTodoReadiness(ctx, todo, task)
 	if err != nil {
 		s.logf("task %s: quota queue: read prerequisites: %v", task.TodoID, err)
@@ -193,7 +186,7 @@ func (s *Service) gatewayTaskReadyAt(ctx context.Context, task PlanTask, since t
 		}
 		return false, errors.New("task store cannot verify the queued start")
 	}
-	todo, ok := s.todoNow(task.TodoID)
+	todo, ok := s.book().Now(task.TodoID)
 	return ok && unstartedTodo(todo) && todo.PlanID == task.planID &&
 		(todo.ReopenedAt == nil || !todo.ReopenedAt.After(since)), nil
 }

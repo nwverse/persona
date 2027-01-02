@@ -350,10 +350,10 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
 
   // Fetch local HTML (and inline relative sibling assets within htmlReadScope) once streaming completes
   // and the path is trusted or user-approved.
-  const homeScopeKey = path.startsWith("~/") ? (machineHome ?? "") : "";
+  const readScopeKey = `${cwd ?? ""}\0${machineHome ?? ""}`;
   useEffect(() => {
     if (streaming || !approved) return;
-    const fetchKey = `${targetKey}\0${reloadCount}\0${homeScopeKey}`;
+    const fetchKey = `${targetKey}\0${reloadCount}\0${readScopeKey}`;
     if (loadedKeyRef.current === fetchKey) return;
 
     let alive = true;
@@ -386,10 +386,10 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
         if (!alive || closed.signal.aborted || credentialOwner() !== targetOwner) return;
 
         // Inline relative sibling resources (images, stylesheets, scripts, icons) inside the page's
-        // confined read scope so multi-asset local HTML reports render completely offline under
-        // strict `default-src 'none'` CSP without exposing parent/hidden/out-of-scope files.
+        // and conversation's confined read scope so multi-asset local HTML reports render completely
+        // offline under strict `default-src 'none'` CSP without exposing hidden/out-of-scope files.
         if (relativeRefs(html) > 0) {
-          const scope = htmlReadScope(path, undefined, machineHome);
+          const scope = htmlReadScope(path, cwd, machineHome);
           const within = scope.roots.length > 0 ? scope.roots.map((r) => r.folder) : undefined;
           try {
             const inlined = await inlineSiblings(
@@ -466,7 +466,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       alive = false;
       closed.abort();
     };
-  }, [mid, path, targetKey, owner, machineHome, homeScopeKey, streaming, approved, reloadCount, clearOwnReservedShrink]);
+  }, [mid, cwd, path, targetKey, owner, machineHome, readScopeKey, streaming, approved, reloadCount, clearOwnReservedShrink]);
 
   const doc = useMemo(() => {
     if (state.status !== "ready") return null;

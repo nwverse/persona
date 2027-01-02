@@ -65,7 +65,7 @@ func TestLeaderDreamingHonorsAutoMemory(t *testing.T) {
 					return nil, nil
 				}
 			})
-			New(h).memoryDream(ctx)
+			h.newComponent().memoryDream(ctx)
 			if tc.offAtStart || tc.offDuringMain {
 				if leaderPages != 0 || reads != 0 || models.Load() != 0 || writes != 0 {
 					t.Fatalf("leader with auto memory off read %d transcript pages, read memory %d times, called %d models, wrote %d times",
@@ -185,7 +185,7 @@ func TestLeaderSpaceGateFailClosed(t *testing.T) {
 func TestLeaderSpaceEligibleRequiresAuthoritativeKnownSpace(t *testing.T) {
 	base := platformtest.NewBase(t)
 	h := &fakeHost{FakeBase: base, rowSpace: "", rowSpaceKnown: false}
-	comp := New(h)
+	comp := New(h, h.rowSpaceOption())
 	row := proto.Session{SessionID: "logical-unresolved"}
 	if comp.leaderSpaceEligible(t.Context(), row, true) {
 		t.Fatal("unresolved authoritative space must be rejected even though the row has empty Space/Cwd")

@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 )
 
 func TestSendOutsideSlashCommands(t *testing.T) {
@@ -36,7 +38,7 @@ func TestSendOutsideSlashCommands(t *testing.T) {
 				n, f, home := herdrNode(t)
 				noPaneEnv(t)
 				shortPeerWait(t, time.Second)
-				shortPluginWaits(t)
+				shortPluginWaits(n)
 				p := bgTranscript(t, home, home, sidA, "plan")
 				inbox := newFakeInbox(t, p)
 				if tc.ask {
@@ -66,7 +68,7 @@ func TestSendOutsideSlashCommands(t *testing.T) {
 				if !handled || (tc.accepted && err != nil) || (!tc.accepted && !isRefusal(err, peerCommand)) {
 					t.Fatalf("send: handled=%v, err=%v, accepted=%v", handled, err, tc.accepted)
 				}
-				if tc.accepted && delivery.as != deliveredUserInput {
+				if tc.accepted && delivery.as != peer.DeliveredUserInput {
 					t.Errorf("delivery = %+v", delivery)
 				}
 				if plugin != nil {

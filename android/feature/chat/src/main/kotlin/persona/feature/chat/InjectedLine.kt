@@ -42,7 +42,9 @@ internal fun sourceLabelIds(lines: List<ChatLine>): Set<String> = buildSet {
     var previous: MessageSource? = null
     lines.forEach { line ->
         val rowItem = (line as? ChatLine.Row)?.row?.item
-        val source = if (rowItem?.injected?.kind == "extension_event") null else rowItem?.item?.let(::sourceOf)
+        val injected = rowItem?.injected
+        if (persona.core.data.ProjectionAdapters.enabled && rowItem != null) observeInjected(rowItem.item, injected)
+        val source = if (injected?.kind == "extension_event") null else rowItem?.item?.let(::sourceOf)
         if (source != null && !sameMessageSource(previous, source)) add(line.id)
         previous = source
     }

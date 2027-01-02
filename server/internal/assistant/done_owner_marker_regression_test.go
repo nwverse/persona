@@ -4,8 +4,9 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 )
 
 // Conditional guidance and quoted history are not new owner demands; independent direct demands still get through.

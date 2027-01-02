@@ -22,7 +22,6 @@ var modelPresetFields = [...]struct {
 	field  string
 	values []any
 }{
-	{assistantwire.OnboardPresetKeyReadOnlyMode, "readonly_mode", []any{nil, "sandbox", "prompt"}},
 	{assistantwire.OnboardPresetKeyWorkspacePreference, "task_workspace_preference", []any{nil, "prefer-existing", "prefer-new"}},
 	{assistantwire.OnboardPresetKeySupervisionMode, "auto_supervision_mode", []any{nil, "all", "outcomes", "off"}},
 	{assistantwire.OnboardPresetKeyAutopullIdle, "autopull_idle_directions", []any{nil, false, true}},
@@ -213,8 +212,9 @@ func TestConditionalPresetRetryBoundaryPreservesUnsetAndFalse(t *testing.T) {
 	// unset. Eight must make no preset write even though every field matches.
 	before := presetProfileModel{}
 	after := before
-	after.values[3] = 1
-	apply := modelPresetJSON(t, modelPresetRequest([]int{3}, before, after, false))
+	const boolField = len(modelPresetFields) - 1
+	after.values[boolField] = 1
+	apply := modelPresetJSON(t, modelPresetRequest([]int{boolField}, before, after, false))
 	for _, n := range []int{modelPresetRetryLimit - 1, modelPresetRetryLimit} {
 		h := newPresetModelHarness(t, before)
 		rivals := before.movedRevisions(n)
@@ -225,7 +225,7 @@ func TestConditionalPresetRetryBoundaryPreservesUnsetAndFalse(t *testing.T) {
 		}
 		reply := h.post(t, apply, rivals, want)
 		if want.writes != 0 {
-			undo := modelPresetUndo(t, reply, modelPresetRequest([]int{3}, after, before, true))
+			undo := modelPresetUndo(t, reply, modelPresetRequest([]int{boolField}, after, before, true))
 			h.post(t, undo, nil, presetModelOutcome{rivals[n-1], http.StatusOK, 1, 1})
 		}
 	}

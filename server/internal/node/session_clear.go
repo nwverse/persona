@@ -9,12 +9,16 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -235,7 +239,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 	mark := owner.releaseForClear(site, p)
 	// The cleared conversation restarts with a fresh session id; drop the old session's in-memory fold "Always"
 	// grants with it (fold_grants.go).
-	n.foldGrants.ClearSession(p.id)
+	n.flow.Folds().ClearSession(p.id)
 
 	retryCtx := context.WithValue(ctx, retryStartKey{}, p.before.Retry())
 	freshCtx := context.WithValue(retryCtx, sessionClearKey{}, p)
@@ -289,7 +293,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 
 func (c claudeCLI) clearBusy(id string, _ host.Agent) bool {
 	n := c.n
-	return n.backgroundWork(id) != "" || n.cx.hasOutsideAsk(id)
+	return n.backgroundWork(id) != "" || n.questionBook.HasOutsideAsk(id)
 }
 
 func (c claudeCLI) prepareClear(ctx context.Context, site clearSite, p *sessionClearLaunch) error {
@@ -330,7 +334,7 @@ func (c claudeCLI) checkComposer(ctx context.Context, site clearSite, _ *session
 func (c claudeCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
-	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
+	n.panes.ClearPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
@@ -360,7 +364,7 @@ func (c claudeCLI) withdrawExclusions(_ clearSite, _ *sessionClearLaunch) {}
 func (c codexCLI) clearBusy(id string, current host.Agent) bool {
 	n := c.n
 	_, t, err := n.codexPool.Owner(id)
-	return err == nil && t.Turn() != "" || n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, n.codexPath(id))
+	return err == nil && t.Turn() != "" || n.questionBook.HasApproval(id) || n.questionBook.HasBlockingAsk(id, n.identityReader().Path(id))
 }
 
 func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionClearLaunch) error {
@@ -368,8 +372,8 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 	p.cwd = cmp.Or(p.previous.Cwd(), c.Folder(p.id, site.Agent()), site.Agent().ForegroundCwd, site.Agent().Cwd)
 	p.mode = n.codexPermissionMode(p.id)
 	p.execution.Effort = p.previous.ModelEffort()
-	if !isCodexWaitID(p.id) {
-		codexPath := n.codexPath(p.id)
+	if !codexask.IsWaitID(p.id) {
+		codexPath := n.identityReader().Path(p.id)
 		if codexPath == "" {
 			return clearUnsupported("the original Codex thread could not be located for recovery")
 		}
@@ -398,7 +402,7 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 			levels = co.Efforts(cmp.Or(pendingModel, t.Model(), p.execution.Model))
 			haveLevels = true
 		} else if p.execution.Model != "" {
-			if entry, listed := codexModelEffortsIn(codexHomeOf(codexPath), p.execution.Model); listed {
+			if entry, listed := codexterminal.ModelEffortsIn(codexmodel.HomeOf(codexPath), p.execution.Model); listed {
 				levels, haveLevels = entry.Levels, true
 			}
 		}
@@ -416,8 +420,8 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 	if err := n.cli(p.engine).(switchflow.Target).CheckLauncher(ctx, p.launcher, p.execution.Model); err != nil {
 		return switchflow.AsSwitchError(err, clearUnsupported)
 	}
-	if argv, _ := n.codexLauncher(ctx, p.launcher); !isCodexWaitID(p.id) {
-		if _, err := n.codexReadonlyArgs(p.launcher, argv, p.mode); err != nil {
+	if argv, _ := n.codexCommands().Launcher(ctx, p.launcher); !codexask.IsWaitID(p.id) {
+		if _, err := n.reportLaunch().CodexArgs(p.launcher, argv, p.mode); err != nil {
 			return clearUnsupported(err.Error())
 		}
 	}
@@ -426,7 +430,7 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 
 func (c codexCLI) checkComposer(ctx context.Context, site clearSite, _ *sessionClearLaunch) error {
 	// Reading the screen here does not dismiss a pager or a pending question.
-	s, err := c.n.codexScreen(ctx, site.Agent().PaneID)
+	s, err := c.n.composer().Screen(ctx, site.Agent().PaneID)
 	if err != nil {
 		return termflow.UnreadBoxRefusal()
 	}
@@ -442,7 +446,7 @@ func (c codexCLI) checkComposer(ctx context.Context, site clearSite, _ *sessionC
 func (c codexCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
-	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
+	n.panes.ClearPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
@@ -457,7 +461,7 @@ func (c codexCLI) restoreClear(ctx context.Context, terminal *switchflow.Termina
 	n := c.n
 	start, cancel := terminal.Starting(ctx, p.cwd)
 	defer cancel()
-	if isCodexWaitID(p.id) {
+	if codexask.IsWaitID(p.id) {
 		// An empty Codex without a native thread has nothing to resume. Recreate its empty waiting row.
 		start = context.WithValue(start, clearRestoreWaitKey{}, p.id)
 		_, err := n.startOnce(start, p.cwd, p.launcher, "", "", site.Agent().WorkspaceID, p.mode, "", "", "", p.engine, p.execution)
@@ -550,7 +554,7 @@ func (c agyCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
 	known := append(slices.Clone(p.agyCleared), p.agyConversation, panebind.ReportedConversation(site.Agent()))
-	p.agyCleared = n.panes.ClearAgyPane(n.paneGrants(), site.Agent().PaneID, p.id, known...)
+	p.agyCleared = n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id, known...)
 	delete(n.agyShown, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()

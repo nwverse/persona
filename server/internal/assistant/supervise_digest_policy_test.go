@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -150,9 +151,9 @@ func (b *superviseBook) pendingEmptyForTest() bool {
 func TestSupervisionDigestHighPriorityReleasesWholeRecipient(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.supervise.init()
-	s.todos.todos = map[string]*Todo{
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{
 		"urgent": {ID: "urgent", Priority: "P0"},
-	}
+	})
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	s.supervise.batch["lead"] = now.Add(time.Hour)
 	s.supervise.pending["other|no_progress"] = supervisequeue.Signal{Todo: "other", Kind: supervisequeue.SigNoProgress, Key: "b",
@@ -171,7 +172,7 @@ func TestSupervisionDigestHighPriorityReleasesWholeRecipient(t *testing.T) {
 func TestSupervisionDigestPriorityPromotionOverridesRoutineVerdict(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.supervise.init()
-	s.todos.todos = map[string]*Todo{"urgent": {ID: "urgent", Priority: "high"}}
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{"urgent": {ID: "urgent", Priority: "high"}})
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	g := supervisequeue.Signal{Todo: "urgent", Kind: supervisequeue.SigNoProgress, Key: "a", At: now,
 		DigestUrgency: supervisionUrgencyRoutine, BatchTo: "lead", BatchUntil: now.Add(time.Hour)}

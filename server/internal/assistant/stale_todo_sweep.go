@@ -84,16 +84,10 @@ func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
 	}
 }
 
-// staleOpenTodos copies every open to-do, including Origin=="" personal notes that todosWhere("*") deliberately
-// excludes. Explicit personal item_type and ask/concern rows are filtered by the pure predicate.
-func (s *Service) staleOpenTodos() []Todo {
-	return s.todos.openTodos()
-}
-
-func (b *todoBook) openTodos() []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenTodos(b.todos)
+// staleOpenTodos copies every open to-do, including Origin=="" personal notes that OpenTracked's wildcard read
+// deliberately excludes. Explicit personal item_type and ask/concern rows are filtered by the pure predicate.
+func (s *Service) staleOpenTodos() []todobook.Todo {
+	return s.book().OpenTodos()
 }
 
 // staleScheduledTodoIDs returns to-dos with a durable, enabled schedule task explicitly linked by todo_id. An
@@ -137,7 +131,7 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g supervisequeue.S
 	if !staleTodoEnabled(cfg) {
 		return false, nil
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok {
 		return false, nil
 	}
@@ -164,7 +158,7 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g supervisequeue.S
 }
 
 func (s *Service) staleTodoDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -196,7 +190,7 @@ func (s *Service) staleTodoDigestEntry(ctx context.Context, g supervisequeue.Sig
 
 // staleBriefWait renders the owner-facing 72h+ row. It is derived from the same deterministic predicate as the
 // supervisor signal, so a current review, Agent, reminder, structured wait or someday marker removes it immediately.
-func staleBriefWait(l i18n.Lang, t Todo, web string, now time.Time, loc *time.Location) prompts.BriefWait {
+func staleBriefWait(l i18n.Lang, t todobook.Todo, web string, now time.Time, loc *time.Location) prompts.BriefWait {
 	w := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80), Kind: supervisequeue.SigStaleTodo,
 		WaitingOn: "supervisor", Since: staleTodoBaseline(t), Link: todoLink(web, t.ID),
 		Reason: i18n.T(l, "assistant-briefing.wait_stale_no_next_step", nil)}

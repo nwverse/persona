@@ -14,15 +14,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func withCodexGoalWait(t *testing.T, d time.Duration) {
 	t.Helper()
-	old, oldConfirm := codexGoalWait, codexConfirm
-	codexGoalWait, codexConfirm = d, 5*time.Second // submission confirmation must outlast codexStep
-	t.Cleanup(func() { codexGoalWait, codexConfirm = old, oldConfirm })
+	old, oldConfirm := codexterminal.GoalWait, codexdialog.Confirm
+	codexterminal.GoalWait, codexdialog.Confirm = d, 5*time.Second // submission confirmation must outlast codexStep
+	t.Cleanup(func() { codexterminal.GoalWait, codexdialog.Confirm = old, oldConfirm })
 }
 
 func withStartRolloutVersion(t *testing.T, v string) {
@@ -36,9 +40,9 @@ func withStartRolloutVersion(t *testing.T, v string) {
 // to a glob when the cached lookup has not caught up with the file the fake just made.
 func appendCodexRollout(t *testing.T, n *Node, line []byte) {
 	t.Helper()
-	path := n.codexPath(startThread)
+	path := n.identityReader().Path(startThread)
 	if path == "" {
-		matches, _ := rolloutGlob(filepath.Join(n.codexHome(), "sessions", "*", "*", "*", "rollout-*-"+startThread+"*.jsonl"))
+		matches, _ := codexhistory.RolloutGlob(filepath.Join(n.codexHome(), "sessions", "*", "*", "*", "rollout-*-"+startThread+"*.jsonl"))
 		if len(matches) > 0 {
 			path = matches[0]
 		}
@@ -137,7 +141,7 @@ func TestCodexStartSetsTheGoal(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], `"/goal `+goal+`"`) {
 		t.Fatalf("typed %v", got)
 	}
-	if _, _, g, _ := n.backgroundTasks(n.codexPath(startThread)); g == nil || g.Objective != goal || g.Status != proto.GoalActive {
+	if _, _, g, _ := n.backgroundTasks(n.identityReader().Path(startThread)); g == nil || g.Objective != goal || g.Status != proto.GoalActive {
 		t.Fatalf("goal %+v", g)
 	}
 }

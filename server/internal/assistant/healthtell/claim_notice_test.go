@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"pgregory.net/rapid"
@@ -21,6 +22,8 @@ type claimNoticeTestStore struct {
 	authority  string
 	hasRecords bool
 	readErr    error
+	markets    []extension.MarketRecord
+	marketsErr error
 }
 
 func (s *claimNoticeTestStore) HealthAuthorityState(context.Context) (string, int64, error) {
@@ -28,6 +31,9 @@ func (s *claimNoticeTestStore) HealthAuthorityState(context.Context) (string, in
 }
 func (s *claimNoticeTestStore) HasLegacyHealthRecords(context.Context) (bool, error) {
 	return s.hasRecords, nil
+}
+func (s *claimNoticeTestStore) ExtensionMarkets(context.Context) ([]extension.MarketRecord, error) {
+	return s.markets, s.marketsErr
 }
 
 func newClaimNoticeStore(t *testing.T, authority string, hasRecords bool, sw settings.ModuleSwitch) *claimNoticeTestStore {
@@ -129,8 +135,48 @@ func TestClaimNoticeWordsAndLink(t *testing.T) {
 		t.Fatalf("told in %d languages", len(seen))
 	}
 	// The path the clients' shared cases open (spec/fixtures/deep-links/cases.json, "an extension in a market").
-	if link := ClaimNoticeLink(); !assistantwire.PushLinkOK(link) || link != "/settings/integrations/-market/4d009a497c/health" {
-		t.Fatalf("link = %q", link)
+	// ClaimNoticeLink() uses Official.SeedSpec(), matching the persisted official market ID during N-1 transition.
+	seedSpec, err := extension.ParseMarket(extension.Official.SeedSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeed := "/settings/integrations/-market/" + extension.MarketID(seedSpec) + "/health"
+	if link := ClaimNoticeLink(); !assistantwire.PushLinkOK(link) || link != wantSeed || link != "/settings/integrations/-market/4d009a497c/health" {
+		t.Fatalf("ClaimNoticeLink() = %q, want %q", link, wantSeed)
+	}
+
+	// Upgraded hub: ClaimNoticeLinkFor resolves the preserved legacy official market ID (4d009a497c).
+	upgraded := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
+	upgraded.markets = []extension.MarketRecord{
+		{ID: "private123", Spec: "https://market.example.com/persona-extensions.json"},
+		{ID: "4d009a497c", Spec: "github:nwverse/persona-extensions"},
+	}
+	if link := ClaimNoticeLinkFor(t.Context(), upgraded); !assistantwire.PushLinkOK(link) || link != "/settings/integrations/-market/4d009a497c/health" {
+		t.Fatalf("upgraded ClaimNoticeLinkFor() = %q, want legacy official market ID", link)
+	}
+
+	// Hub with canonical official market registered directly uses that registered ID.
+	canonicalSpec, err := extension.ParseMarket(extension.Official.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCanonical := "/settings/integrations/-market/" + extension.MarketID(canonicalSpec) + "/health"
+	fresh := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
+	fresh.markets = []extension.MarketRecord{
+		{ID: extension.MarketID(canonicalSpec), Spec: extension.Official.Spec},
+	}
+	if link := ClaimNoticeLinkFor(t.Context(), fresh); !assistantwire.PushLinkOK(link) || link != wantCanonical {
+		t.Fatalf("canonical ClaimNoticeLinkFor() = %q, want %q", link, wantCanonical)
+	}
+
+	// Store without markets registered (or returning an error) falls back to ClaimNoticeLink().
+	empty := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
+	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantSeed {
+		t.Fatalf("empty ClaimNoticeLinkFor() = %q, want %q", link, wantSeed)
+	}
+	empty.marketsErr = errors.New("synthetic read error")
+	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantSeed {
+		t.Fatalf("error fallback ClaimNoticeLinkFor() = %q, want %q", link, wantSeed)
 	}
 }
 

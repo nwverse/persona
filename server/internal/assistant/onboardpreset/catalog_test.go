@@ -61,7 +61,6 @@ func TestWireClosedSets(t *testing.T) {
 		}
 	}
 	keys := []assistantwire.OnboardPresetKey{
-		assistantwire.OnboardPresetKeyReadOnlyMode,
 		assistantwire.OnboardPresetKeyWorkspacePreference,
 		assistantwire.OnboardPresetKeySupervisionMode,
 		assistantwire.OnboardPresetKeyAutopullIdle,
@@ -71,7 +70,7 @@ func TestWireClosedSets(t *testing.T) {
 			t.Errorf("whitelisted key %q is not valid", key)
 		}
 	}
-	for _, key := range []assistantwire.OnboardPresetKey{"", "modules", assistantwire.OnboardPresetsFeatureKey, "assistant.owner_notes"} {
+	for _, key := range []assistantwire.OnboardPresetKey{"", "modules", assistantwire.OnboardPresetsFeatureKey, "assistant.owner_notes", "assistant.readonly_mode"} {
 		if key.Valid() {
 			t.Errorf("protected key %q unexpectedly valid", key)
 		}

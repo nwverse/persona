@@ -109,6 +109,12 @@ preferences and the Node `assistant.prepare` `settings_v2` signal for nodes that
 settings-skill default are retained and recorded in `keep`. The mixed `/api/v1/todos` collection and
 `tasks_kernel` keep their own retirement tracks.
 
+## Hub-relayed model gateways (#52666)
+
+- **Feature & capability negotiation**: the hub advertises `launcher_hub_relay` in `GET /api/v1/health` and `hello.features` so clients only offer and send `hub_relay` / `hub_relay_machines` to hubs that store them. Nodes and managers independently negotiate `model_relay_v1` (`nodeproto.ModelRelay`) during `node.info` (`capabilities` and `manager_features`).
+- **New manager with older node**: fail-closed. If a provider opts into `hub_relay` but a remote node does not announce `model_relay_v1`, `deliveredBaseFor` does not set `relay_via_hub: true`, loopback-only providers remain refused with `err_scope_loopback`, and legacy `launchers.managed` omits relayed entries.
+- **Older manager with new node**: safe no-op. Older managers never send `relay_via_hub: true` and do not advertise `model_relay_v1` in `manager_features`; the node never binds its loopback relay listener or calls `model.relay.dial`.
+
 ## Persona chat totals (#26180)
 
 The main-space assistant response may include `sidebar.unarchived_chat_count`; `assistant_settings` broadcasts carry
@@ -182,8 +188,9 @@ The first-party `Persona Input` control protocol is additive. The node protocol 
 | `persona_control_tree_v1` | absent | Available helper serves the trimmed AX semantic tree with stable refs, content `tree_revision` and added/removed/changed diffs. The hub routes `computer_state` to this tree; under `auto` it falls back to `computer.inspect` / legacy multi-hop reads on `unknown method` or a missing cap, while explicit `persona_native` fails closed. |
 | `persona_hid_arbiter_v1` | absent | Node enforces the single-writer lease, human-input preemption and safe key/button release when the helper is ready. Without the cap (or availability), the hub keeps external-driver backends and does not assume the 50 ms guarantee. |
 | `persona_batch_v1` | absent | PR2: the node validates and executes the typed bounded `proto.ControlBatch` DSL (`find`/`act`/`wait`/`assert`/`recover`, step/timeout caps, bound `approval_revision`/`lease_epoch`/`tree_revision`) and returns a deterministic per-step `ControlBatchReceipt`. Old nodes omit the cap and answer `unknown method`; `auto` keeps legacy paths and explicit `persona_native` fails closed. |
+| `persona_native_write_v2` | absent | Nodes with the safe native write contract announce it: window-aware pid/window identity resolution, native tree window origin/scale metadata for window-local coordinate translation, explicit `fill_mode` semantics (`type_text` / `set_value` / `secret` ticket), native `screen` snapshots for protected-screen checks before and during batches, and `observe: {}` follow-up tree reads. The hub requires it for translated native writes; an older `persona_batch_v1`-only node fails closed for explicit `persona_native` and is never sent hub-translated native writes. |
 | `computer.persona_control` status (`proto.Computer.persona_control`) | field omitted | Carries arbiter epochs/revision, `available`, cached hello-reported `accessibility` (`granted`/`missing`) and `diff_supported` (false in PR1 because Persona Input returns no frames). PR2 attaches it to `computer.status` results so `auto` can prefer the native kernel when available and status stays consistent across backends. Old clients ignore the optional field. |
-| `computer.call` backend `persona_native` | `unknown method` / old tool set | `persona_native` serves `tree` and `batch`; legacy `run_steps`/`run_script` stay on `cua`/`lcu`. Structured assistant `computer_run` steps are translated by the hub into a bound `batch` for `persona_native`. Explicit `persona_native` is fail-closed: an unavailable helper, missing capability, `run_script` or unsupported tool returns an actionable error and never silently retries `cua`. Any native target carrying pid or window_id (even when app is also supplied) is resolved on the node through bounded shell-free macOS lookups; pid and window_id must both resolve and agree when both are given, a supplied app must match the resolved identity, unresolved or mismatched targets fail closed, and the supplied app plus resolved display name and bundle identifier are protected-checked. `auto` prefers `persona_native` only for served tools when capable/available and falls back gracefully to `lcu`/`cua`; an announcing node that still answers `unknown method` under `auto` falls through to legacy reads. `open_lease` also carries optional `min_epoch`, ignored by older helpers, so a restarted helper realigns its epoch counter to the node's monotonic epoch. |
+| `computer.call` backend `persona_native` | `unknown method` / old tool set | `persona_native` serves `tree` and `batch`; legacy `run_steps`/`run_script` stay on `cua`/`lcu`. Structured assistant `computer_run` steps are translated by the hub into a bound `batch` for `persona_native`. Explicit `persona_native` is fail-closed: an unavailable helper, missing capability, `run_script` or unsupported tool returns an actionable error and never silently retries `cua`. Any native target carrying pid or window_id (even when app is also supplied) is resolved on the node through bounded shell-free macOS lookups; pid and window_id must both resolve and agree when both are given, a supplied app must match the resolved identity, unresolved or mismatched targets fail closed, and the supplied app plus resolved display name and bundle identifier are protected-checked. `auto` prefers `persona_native` only for served tools when capable/available and falls back gracefully to `lcu`/`cua`; an announcing node that still answers `unknown method` under `auto` falls through to legacy reads. `open_lease` also carries optional `min_epoch`, ignored by older helpers, so a restarted helper realigns its epoch counter to the node's monotonic epoch. The native `screen` op is additive; older helpers refuse it and the node fails native writes closed rather than skipping protected-screen checks. |
 | `computer.call` `batch` (`proto.PersonaControlRequest.batch` / `PersonaControlResult.batch`) | field ignored | PR2 additive typed DSL request/receipt fields. Both Go and Swift (`ControlProtocol.swift`) declare explicit snake_case `CodingKeys`; unknown fields stay ignored by older peers. |
 
 The control request/result fields (`proto.PersonaControlRequest`, `PersonaControlResult`) are all optional additions inside the existing `computer.call` JSON envelope; no existing field is renamed or removed. The helper result echoes the envelope `id` and `type=result`, so a node correlates every reply. Protected-app checks and the per-App approval gate remain hub-authoritative and are re-enforced on the node; approved secrets continue through the existing one-time fill ticket (with app/ref/count validation) and are never placed in model JSON or trace state.
@@ -418,7 +425,7 @@ the normal underlying call checks for those launches. Current nodes never set th
 
 **Folded meta-call approval equivalence.** When tool folding is active, an Agent's Claude Code sees the two
 meta-tools (they are deliberately absent from `--allowedTools`, so every meta call reaches the PermissionRequest
-hook). The node hook (`node/hooks.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
+hook). The node hook (`node/hook_permission.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
 pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card from the real inner tool name and
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
@@ -427,7 +434,7 @@ sites named in the design — tool-view correlation (`node/tool_views.go`), runt
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
-node's process-memory table (`node/nodekit/fold_grants.go`): a later meta-call wrapping the same original name is allowed
+node's process-memory table (`node/hooks/fold_grants.go`): a later meta-call wrapping the same original name is allowed
 by the hook without another card, while a different inner name still gets its own card. The hook never emits an
 `addRules` rule for `persona_tool_call` (or `persona_call`), so "Always" cannot widen into a wildcard over every
 folded tool; a malformed envelope grants nothing and also writes no meta rule. The table is memory-only, bounded
@@ -821,6 +828,21 @@ conversation-backed directions keep their old behavior. Rolling forward again re
 table to the surviving direction records; an owner or older manager removing a direction from `assistant.leaders`
 still ends its current membership as before.
 
+### Direction identity (#52733)
+
+The manager migration `20270101151946_direction_successions.sql` adds only `assistant_direction_successions`: one row for
+each time a conversation takes over a direction another one led. **No manager writes a row yet**: a handoff still ends one
+direction and begins another until OKR, usage, settings and tasks are stored by the direction's id, because a takeover
+recorded earlier would hide what the new lead stores under its own id in between. Existing directions, settings, tasks and history are not
+rewritten, and `assistant.directions` stays keyed by the conversation that leads now. A seat without a row is named from
+the seats before it (`supervisionstore.Identities`): a conversation pinned again goes on with the direction it was the
+last to lead, and any other seat begins one named after its conversation, or after the seat when that name belongs to a
+direction the conversation handed over. An older manager therefore needs to write nothing, and cannot lose an id by
+rewriting settings. A handoff it makes is an end and a new direction, as before.
+
+The table is separate because the [N-1 rules](../operations/n1-compatibility.md) keep new triggers and unique indexes off
+a table an older manager writes. Each seat can be continued once, so two takeovers of one direction cannot both commit.
+
 ### Launcher default models (#4663)
 
 A launcher with no explicit model has an empty `model` on the wire; display text is never a model ID. Older nodes and
@@ -1193,7 +1215,7 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 | Edge | Current consumer and behavior | Exit condition |
 | --- | --- | --- |
 | [Session import](../../server/internal/node/session_state_compat.go) | Restored pre-Postgres computers read `sessions.json` and send ordinary `state.put` events. A failed write keeps the source for retry. A completed upload archives it as `.migrated`. Corrupt input goes to `.corrupt`. | Retire when every supported restore source has hub-backed session state or a separate importer. Never delete old files during startup. |
-| [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. The last group keeps its method name and the installed package's live lease takes priority. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
+| [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. Managers also use the direct name when the node omits the program ID. A live Messages lease takes priority on both routes. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
 | [MCP registration](../../server/internal/node/generated.go) | All supported hubs recognize the current namespace. Older processes and stored transcripts may still name the alias. | Keep historical readers and the restricted alias process until existing registrations can no longer launch it. |
 | [Route translation](../../server/internal/node/route_compat.go) | Older managers and single-route writers omit `route_epoch`. Supplied epochs are fenced against the canonical session. External runtimes receive their own session ID without manager lease fields. | Require the epoch only when every supported writer, including single-route calls, supplies it. Keep runtime translation until the runtime contract itself changes. |
 | [Closed task cleanup](../../server/internal/node/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
@@ -1201,6 +1223,25 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuiltinProgramsAnswerLikeTheirOldNames`,
 `TestConfigureHubFeaturesNarrowsSharedMCPConfig`, `TestRouteEpochCompatibilityAcrossVersions` and
 `TestNodeRouteEpochFencingOnResumeWakeAndAlias` in the node package.
+
+### Messages after Manager rollback (#52382)
+
+Operators can restore a Manager independently of its Mac. In both `v0.30.0` and `v0.31.0`,
+`callIMessageMac` in `server/internal/extmgr/imessage.go` (line 53) calls
+`callBuiltinProgram` in `server/internal/extmgr/builtin_programs.go` (lines 75–86). The Manager
+selects `plugin.node.call` only when `builtin_programs` contains `imessage`. Otherwise it sends
+`connector.list`, `connector.chats`, `connector.older`, `connector.changes` or `connector.search` directly.
+The Manager selects once per call. A failed package call never triggers a second read.
+
+Both routes use the leased program while it owns the slot. Without a lease, a full node uses the
+[standalone extension's reader](../../extensions/imessage/legacy/reader.go) through `imessageport`.
+A hub that publishes module flags must enable `module.imessage`. Hubs without flags retain the old default.
+With the module off or trimmed out, the node omits the program ID and reports an empty list without a lease.
+It still advertises `builtin_handoffs` for the official package. Retiring the reader also requires that no
+supported Manager can need a read without a lease, even when it sends the wrapped call.
+
+`TestIMessageReaderAfterRollback`, `TestPluginIMessageHandoff` and `TestIMessageReaderMatrix` cover the
+reader, lease priority and Manager routing respectively.
 
 ## Start-defaults field convergence (#11719)
 
@@ -1668,3 +1709,14 @@ reference model.
 | Signaling authorization | Only the owner's own signed-in full devices may signal (`userDeviceWrite`, the same predicate as `/open-url` and URL previews): agent, extension, pairing, unscoped, read-only and other-device credentials, and a missing predicate, fail closed with `403` before the body is read and never reach the node. |
 | Transport fallback FSM | Node peers enforce `idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`: connecting is bounded by a 4 s connect timeout (trickle candidates never extend it) and falls back to `degraded_cdp` with `ice_timeout`; explicit error/capability fallbacks go straight to `degraded_cdp`; `close` is idempotent; state rank only moves forward; signals whose `(epoch, generation)` pair is not strictly newer are rejected without changing state. `RTCMachine` in `previeworigin/rtc_fsm.go` stays the property-tested reference model; the Hub runtime does not instantiate it yet. |
 | Shared fixtures | `spec/fixtures/preview-rtc/` holds the deterministic signaling, FSM, rolling-upgrade and DataChannel input cases. `server/internal/hub/previeworigin/rtc_rolling_test.go` loads the three hub fixtures; `server/internal/modules/screen-share/nodescreen` replays signaling, FSM and DataChannel cases, runs real loopback ICE/DTLS/DataChannel integration, independent property tests, and benchmarks against the CDP preview input path. |
+
+## Hub waking readiness hint (`hub_waking` / `hub_status`, #52547)
+
+The `503 hub_waking` error code (`proto.CodeHubWaking`), optional `wake_state` readiness payload (`hubhealth.WriteWakingResponse`), and optional pre-hello WebSocket frame `{"type":"hub_status","state":"waking",...}` (`hubhealth.HubStatusFrame`) are strictly additive and do not raise any client or node protocol floor. Existing `GET /api/v1/health`, `GET /api/v1/ready`, and `GET /healthz` responses keep their existing shapes unchanged.
+
+| Combination | Behavior |
+| --- | --- |
+| New hub or reverse proxy + older client | Older clients ignore unknown `wake_state` fields and unknown pre-hello `hub_status` WebSocket frames without crashing, and reconnect normally using the standard HTTP `503 Service Unavailable` + `Retry-After` contract. |
+| New hub or reverse proxy + new client | New clients branch strictly on the explicit `code: "hub_waking"` / `wake_state` fields or `type: "hub_status"` frame (never by sniffing server version strings) to display calm waking progress feedback and retry per `Retry-After`. |
+| Older hub + new client | Older hubs continue emitting existing `200 {"ready":true}` and `503 {"ready":false,"reason":...}` readiness responses without `hub_waking` or `hub_status`; new clients keep standard reconnect and error handling unchanged. |
+

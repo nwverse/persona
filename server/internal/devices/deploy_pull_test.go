@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/update"
+	"pgregory.net/rapid"
 )
 
 func testGzipRelease(t *testing.T, raw []byte, name string) ([]byte, update.File) {
@@ -197,7 +198,7 @@ func TestNodeUpdatePullParams(t *testing.T) {
 	}
 
 	t.Run("versioned-https", func(t *testing.T) {
-		p, reason, ok := nodeUpdatePullParams(basePkg)
+		p, reason, ok := nodeUpdatePullParams(basePkg, nil)
 		if !ok || reason != "" {
 			t.Fatalf("expected ok, got ok=%v reason=%q", ok, reason)
 		}
@@ -214,7 +215,7 @@ func TestNodeUpdatePullParams(t *testing.T) {
 		pkg := basePkg
 		pkg.base = "https://github.com/nwverse/persona/releases/latest/download"
 		pkg.flat = true
-		p, _, ok := nodeUpdatePullParams(pkg)
+		p, _, ok := nodeUpdatePullParams(pkg, nil)
 		if !ok {
 			t.Fatal("expected github flat package to be pullable")
 		}
@@ -230,7 +231,7 @@ func TestNodeUpdatePullParams(t *testing.T) {
 	t.Run("flat-non-github-mirror", func(t *testing.T) {
 		pkg := basePkg
 		pkg.flat = true
-		p, _, ok := nodeUpdatePullParams(pkg)
+		p, _, ok := nodeUpdatePullParams(pkg, nil)
 		if !ok {
 			t.Fatal("expected flat mirror package to be pullable")
 		}
@@ -246,7 +247,7 @@ func TestNodeUpdatePullParams(t *testing.T) {
 	t.Run("edition-served-remote-name", func(t *testing.T) {
 		pkg := basePkg
 		pkg.file.Served = "core-personad-linux-amd64.gz"
-		p, _, ok := nodeUpdatePullParams(pkg)
+		p, _, ok := nodeUpdatePullParams(pkg, nil)
 		if !ok {
 			t.Fatal("expected core edition package to be pullable")
 		}
@@ -276,7 +277,7 @@ func TestNodeUpdatePullParams(t *testing.T) {
 		t.Run("skip-"+tc.name, func(t *testing.T) {
 			pkg := basePkg
 			tc.mod(&pkg)
-			_, reason, ok := nodeUpdatePullParams(pkg)
+			_, reason, ok := nodeUpdatePullParams(pkg, nil)
 			if ok {
 				t.Fatalf("expected %s to skip direct pull", tc.name)
 			}
@@ -342,6 +343,124 @@ func TestLinkedDeployDirectPullSkipsHubDownload(t *testing.T) {
 	}
 	if n.confirms != 1 {
 		t.Fatalf("confirms = %d, want 1", n.confirms)
+	}
+}
+
+func TestNodePullOverridePreservesRelease(test *testing.T) {
+	_, file := testGzipRelease(test, []byte("release"), "persona-node-linux-amd64.gz")
+	file.Served = "core-" + file.Name
+	base := "https://github.com/example/project/releases/latest/download/"
+	rapid.Check(test, func(trial *rapid.T) {
+		version := rapid.StringMatching(`[1-9][0-9]{0,2}\.[0-9]\.[0-9]`).Draw(trial, "version")
+		pkg := nodePackage{Version: version, file: file, dir: version, flat: rapid.Bool().Draw(trial, "flat"),
+			base: rapid.SampledFrom([]string{"https://manager.example.com/dl", "http://localhost/dl"}).Draw(trial, "manager")}
+		params, reason, ok := nodeUpdatePullParams(pkg, &base)
+		want := "https://github.com/example/project/releases/download/v" + version + "/" + file.Served
+		if !ok || reason != "" || !slices.Equal(params.URLs, []string{want}) || params.Version != version ||
+			params.Size != file.Size || params.SHA256 != file.SHA256 || params.BinarySHA256 != file.BinarySHA256 {
+			trial.Fatalf("wrong release for %s, got %+v (%s)", want, params, reason)
+		}
+		invalid := rapid.SampledFrom([]string{"", "http://mirror.example.com", "https://localhost/dl", "https://mirror.example.com/dl?query"}).Draw(trial, "invalid")
+		if _, reason, ok := nodeUpdatePullParams(pkg, &invalid); ok || !strings.Contains(reason, "node_packages.pull_url") {
+			trial.Fatal("explicitly invalid override must skip the pull with a reason")
+		}
+	})
+}
+
+func TestConfiguredNodePullSource(test *testing.T) {
+	const localBase = "http://127.0.0.1:8123/dl"
+	const publicBase = "https://manager.example.com/dl"
+	const archive = "persona-node-linux-amd64.gz"
+	const githubBase = "https://github.com/example/project/releases/latest/download"
+	const tagBase = "https://github.com/example/project/releases/download/v1.2.3/"
+	const mirrorBase = "https://mirror.example.com/packages/"
+	pinned := []string{tagBase + archive}
+	program := buildRuntimepkgStub(test, nodeproto.ProgramPersonaNode, "linux", "amd64", "1.2.3", true)
+	raw, err := os.ReadFile(program)
+	if err != nil {
+		test.Fatal(err)
+	}
+	gzipBytes, file := testGzipRelease(test, raw, archive)
+	for _, scenario := range []struct {
+		name, managerBase, pullBase string
+		wantURLs                    []string
+		failPull, legacy            bool
+	}{
+		{"pinned", localBase, githubBase, pinned, false, false},
+		{"mirror", localBase, mirrorBase, []string{mirrorBase + "1.2.3/" + archive, mirrorBase + archive}, false, false},
+		{"fixed-tag", localBase, tagBase, []string{tagBase + "1.2.3/" + archive, tagBase + archive}, false, false},
+		{"fallback", localBase, githubBase, pinned, true, false},
+		{"invalid", publicBase, "https://localhost/invalid-origin", nil, false, false},
+		{"unset", localBase, "", nil, false, false},
+		{"legacy", localBase, githubBase, nil, false, true},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			info := proto.NodeInfo{
+				OS: "linux", Arch: "amd64", Version: "1.0.0", NodeUpdate: true, Protocol: nodeproto.Version,
+				Instance:     &proto.NodeInstance{ID: "inst-old", PID: 100, StartedAt: time.Now().UTC()},
+				Handover:     &sessionhost.Report{Generation: 1, Outcome: sessionhost.OutcomeCommitted},
+				Capabilities: []string{nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.SessionHost},
+			}
+			if !scenario.legacy {
+				info.Capabilities = append(info.Capabilities, nodeproto.NodeUpdatePull)
+			}
+			manager, machine, node := setupPullDeployFixture(test, info, "1.2.3", true)
+			var logs logLines
+			manager.logf = logs.logf
+			manager.cfg.NodePackagesURL = scenario.managerBase
+			if scenario.pullBase != "" {
+				manager.cfg.NodePackagesPullURL = &scenario.pullBase
+			}
+			if scenario.failPull {
+				node.pullErr = errors.New("fixture mirror unavailable")
+			}
+			test.Setenv("PERSONA_HOME", test.TempDir())
+			var fetches []string
+			manager.packages.httpClient = func(_ *url.URL, _ time.Duration) *http.Client {
+				return &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					fetches = append(fetches, request.URL.String())
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(gzipBytes)), Request: request}, nil
+				})}
+			}
+			pkg := nodePackage{Version: "1.2.3", Program: nodeproto.ProgramPersonaNode, goos: "linux", arch: "amd64",
+				base: scenario.managerBase, dir: "1.2.3", file: file, build: 202612070000}
+			record := nodeDeployRecord{Target: pkg.Version, State: "queued", SessionHost: true,
+				PreviousInstance: "inst-old", PreviousGeneration: 1, ExpectedGeneration: 2}
+			if got := machine.canPullDeployment(pkg, record); got != (len(scenario.wantURLs) != 0) {
+				test.Fatalf("direct pull eligible = %v", got)
+			}
+			if scenario.name == "invalid" && (len(logs.with("node_packages.pull_url", "skipped")) == 0 || len(logs.with("invalid-origin")) != 0) {
+				test.Fatal("expected a preflight skip reason without the configured value")
+			}
+			ctx, cancel := context.WithTimeout(test.Context(), 10*time.Second)
+			defer cancel()
+			if err := machine.performRPCDeploymentPkg(ctx, pkg, "", &record, false); err != nil {
+				test.Fatal(err)
+			}
+			node.mu.Lock()
+			defer node.mu.Unlock()
+			if scenario.failPull || len(scenario.wantURLs) == 0 {
+				if !slices.Equal(fetches, []string{scenario.managerBase + "/1.2.3/" + archive}) || !bytes.Equal(node.chunkBytes, raw) {
+					test.Fatalf("expected RPC relay from original source, got %v and %d bytes", fetches, len(node.chunkBytes))
+				}
+			} else if len(fetches) != 0 || len(node.beginParams) != 0 {
+				test.Fatalf("unexpected relay after direct pull, fetches %v", fetches)
+			}
+			if len(scenario.wantURLs) == 0 {
+				if len(node.pullParams) != 0 {
+					test.Fatal("unexpected direct pull")
+				}
+				return
+			}
+			if len(node.pullParams) != 1 {
+				test.Fatalf("got %d direct pulls, want one", len(node.pullParams))
+			}
+			params := node.pullParams[0]
+			if !slices.Equal(params.URLs, scenario.wantURLs) || params.Version != pkg.Version ||
+				params.Size != file.Size || params.SHA256 != file.SHA256 || params.BinarySHA256 != file.BinarySHA256 {
+				test.Fatal("wrong direct origin or changed release metadata")
+			}
+		})
 	}
 }
 
@@ -702,7 +821,7 @@ func TestLinkedDeployDirectPullTimeoutCancelsNodeAndAllowsBegin(t *testing.T) {
 		goos: "darwin", arch: "arm64",
 		base: "https://dl.example.com/dl", dir: "v1.2.3", file: f,
 	}
-	params, _, ok := nodeUpdatePullParams(pkg)
+	params, _, ok := nodeUpdatePullParams(pkg, nil)
 	if !ok {
 		t.Fatal("expected valid pull params")
 	}

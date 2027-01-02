@@ -3,22 +3,15 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
-	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // knowledgeHost is the knowledge component's Host (internal/assistant/knowledge): the Service it forwards to, held in a
@@ -36,6 +29,17 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 	if o != nil {
 		opts = *o
 	}
+	opts.ModuleSwitch = s.moduleSwitch
+	opts.HandleFallback = s.handleFallback
+	opts.Connected = func() bool {
+		c, ok := s.currentHub().(interface{ Connected() bool })
+		return !ok || c.Connected()
+	}
+	opts.EventPublisher = func() knowledge.EventPublisher {
+		p, _ := s.currentHub().(knowledge.EventPublisher)
+		return p
+	}
+	opts.RecordingRuntime = s.RecordingRuntime
 	opts.ResidentSpace = recordingHost{s: s}
 	opts.RecordingNowConnections = func(ctx context.Context) (map[string]bool, error) {
 		return s.RecordingRuntime().RecordingConnectionIDs(ctx)
@@ -43,38 +47,29 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 	opts.BroadcastEvent = s.broadcastEvent
 	return knowledge.New(knowledgeHost{s, s}, opts)
 }
-func (h knowledgeHost) HandleFallback(pattern string, fn http.HandlerFunc) {
-	h.s.handleFallback(pattern, fn)
-}
-func (h knowledgeHost) Connected() bool {
-	c, ok := h.s.hub.(interface{ Connected() bool })
-	return !ok || c.Connected()
-}
-
-// EventPublisher is the hub when it publishes the typed kb events (BusHub.KBEvent); nil for one that does not.
-func (h knowledgeHost) EventPublisher() knowledge.EventPublisher {
-	p, _ := h.s.hub.(knowledge.EventPublisher)
-	return p
-}
 
 // KBEvent publishes one of the knowledge base's typed events to the hub (knowledge.EventPublisher). Production's
 // BusHub publishes only these two typed KB events; they never enter the public ws.broadcast path.
 func (b *BusHub) KBEvent(event string, params any) error { return b.notifyHub(event, params) }
-func (h knowledgeHost) Owner(ctx context.Context) string { return h.s.owner(ctx) }
-func (h knowledgeHost) OwnerLanguage() i18n.Lang         { return h.s.kbOwnerLanguage() }
-func (h knowledgeHost) SavedZone(ctx context.Context) (*time.Location, bool) {
+
+func (h knowledgeHost) SavedProfile(ctx context.Context) (knowledge.SavedProfileView, bool) {
 	v, ok := h.s.savedSettings(ctx)
 	if !ok {
-		return nil, false
+		return knowledge.SavedProfileView{}, false
 	}
-	return v.Zone.Location(), true
+	return knowledge.NewSavedProfileView(v.Zone.Location(), v.OwnerAliases), true
 }
-func (h knowledgeHost) SavedOwnerAliases(ctx context.Context) ([]string, bool) {
-	v, ok := h.s.savedSettings(ctx)
-	return v.OwnerAliases, ok
+
+func (h knowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	v, ok := h.s.settingsLastGood(ctx)
+	if !ok {
+		return knowledge.NewRecordingRetentionView(0, kb.DefaultRecordingDays, 0)
+	}
+	return knowledge.NewRecordingRetentionView(recordingTextDaysOf(v), recordingAudioDaysOf(v), minutesDaysSetting(v))
 }
-func (h knowledgeHost) TopicsNow() bool                   { return h.s.kbTopicsNow() }
-func (h knowledgeHost) ModuleSwitch() moduleswitch.Set    { return h.s.moduleSwitch }
+
 func (h knowledgeHost) PurposeModel(id string) *ai.Client { return h.s.models().PurposeModel(id) }
 func (h knowledgeHost) ExtensionGrant(ctx context.Context, ext string) knowledge.DocGrant {
 	return h.s.extensionGrantOf(ctx, ext)
@@ -84,41 +79,15 @@ func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
 	return h.s.openTodoProjects(ctx)
 }
 func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.ChatInboxItem {
-	return h.s.inboxOfKBChat(ctx, c)
+	return h.s.inboxKBChats().OfChat(ctx, c)
 }
-func (h knowledgeHost) AttendResume(*kb.Engine) {}
 
-// DaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the core's,
-// with or without the knowledge history import's module.
-func (h knowledgeHost) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return kbsent.Day(ctx, h.s.store(), feedwindow.DayStart, e, p)
-}
 func (h knowledgeHost) EveningClock() (int, int) {
 	ctx, cancel := context.WithTimeout(h.s.runCtx(), 5*time.Second)
 	defer cancel()
 	return h.s.schedule().EveningClock(ctx)
 }
 func (h knowledgeHost) FinalPasses(ctx context.Context) { h.s.finalPasses(ctx) }
-func (h knowledgeHost) HubSweep(*kb.Engine)             {}
-func (h knowledgeHost) MeetingRoomsSweep(ctx context.Context, e *kb.Engine) {
-	h.s.RecordingRuntime().SweepRooms(ctx, e)
-}
-func (h knowledgeHost) MinutesDaysNow() int        { return h.s.minutesDaysNow() }
-func (h knowledgeHost) RecordingAudioDaysNow() int { return h.s.recordingAudioDaysNow() }
-func (h knowledgeHost) RecordingHook(e *kb.Engine) {
-	if h.RecordingModuleOn() && e != nil {
-		// Candidate mode owns minutes, titles, recaps and meeting events in its own process. The provider still keeps
-		// Core summary/audio capabilities and gives KB a non-nil module-present state for retention semantics.
-		runtime := h.s.RecordingRuntime()
-		e.HookRecording(func(recordingwire.Core, recordingwire.WritersInCore, recordingwire.OtherDayRecaps) recordingwire.Hooks {
-			return recordingwire.Hooks{Provider: meetingbook.NewCandidateEnhancement(e, runtime)}
-		})
-	}
-}
-func (h knowledgeHost) RecordingOn() bool           { return h.s.recordingModuleOn() }
-func (h knowledgeHost) RecordingModuleOn() bool     { return h.s.RecordingRuntime().ModuleOn() }
-func (h knowledgeHost) RecordingTextDaysNow() int   { return h.s.recordingTextDaysNow() }
-func (h knowledgeHost) RecordingWait(time.Duration) {}
 func (h knowledgeHost) TranscriptionReadyCached() bool {
 	return h.s.transcriptionReady.CachedMeeting(h.s.transcriptionSource())
 }
@@ -126,7 +95,7 @@ func (h knowledgeHost) TaskLessonSources(ctx context.Context, ids []string) (boo
 	enabled := h.s.taskLessons(ctx)
 	titles := make(map[string]string, len(ids))
 	for _, id := range ids {
-		if t, ok := h.s.todoNow(id); ok {
+		if t, ok := h.s.book().Now(id); ok {
 			titles[id] = t.Title
 		}
 	}

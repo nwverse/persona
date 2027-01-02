@@ -1,0 +1,100 @@
+package rolepipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+// TrustsReviews reports whether a pipeline may run a review on its Agent's instructions alone. A visitor's, the inbox's and
+// any other outward work keeps the hard guard, as does work under a read-only caller. The owner's own to-do has no caller.
+// starting also asks what the caller reads right now; a later stage goes on with the answer its pipeline started with.
+func TrustsReviews(inboxOrVisitor, hasCaller, starting bool, caller func() (outward, reading bool, ceiling string)) bool {
+	if inboxOrVisitor || !hasCaller {
+		return !inboxOrVisitor
+	}
+	outward, reading, ceiling := caller()
+	return !outward && !(starting && reading) && ceiling != "readonly"
+}
+
+type startingKey struct{}
+
+// WithStart marks ctx as the start of a pipeline's plan, whose first stage also answers for what its caller reads right now.
+func WithStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, startingKey{}, true)
+}
+
+// Starting reports whether ctx is WithStart's. A stage that starts later, or again, asks without it.
+func Starting(ctx context.Context) bool { return ctx.Value(startingKey{}) != nil }
+
+// TaskReadonlyMode records what keeps a task's resolved launch read-only: a review's own answer, within the mode of a card
+// the owner approved, else setting.
+func TaskReadonlyMode(r assistantwire.ResolvedLaunchWire, approved func() bool, setting func() string) assistantwire.ResolvedLaunchWire {
+	if !r.PipelineReview {
+		return r.WithReadonlyMode(setting())
+	}
+	if approved() {
+		r.ReviewModeLimit = proto.ModeDefault
+	}
+	return r
+}
+
+// ReviewReadonlyMode is what holds a started review back, for its stage's record; "" for any other start.
+func ReviewReadonlyMode(r *assistantwire.ResolvedLaunchWire) string {
+	if r == nil || !r.PipelineReview {
+		return ""
+	}
+	return r.ReadonlyMode
+}
+
+// StartLauncher is a launcher that also says which mode it takes at a start: "" for one it does not take, whatever its
+// computer lists.
+type StartLauncher interface {
+	dispatchcap.TaskLauncher
+	StartMode(string) string
+}
+
+// NameReviewMode names the mode a review on instructions alone starts in. Without one the start would plan and wait. An
+// Agent that does not take that mode gets none: its computer refuses a start that names one.
+func NameReviewMode(r assistantwire.ResolvedLaunchWire, fit StartLauncher, params map[string]any) {
+	if !r.PipelineReview || !r.PromptOnlyReadonly() {
+		return
+	}
+	if mode := fit.StartMode(dispatchcap.ReviewMode(fit, r.ReviewModeLimit)); mode != "" {
+		params["permission_mode"] = mode
+	} else {
+		delete(params, "permission_mode")
+	}
+}
+
+// ReviewOnInstructions turns a review's start, which its computer refused before anything ran because it cannot hold the
+// Agent to read-only, into one of the same Agent on its instructions.
+func ReviewOnInstructions(err error, r *assistantwire.ResolvedLaunchWire, fit StartLauncher, params map[string]any) bool {
+	next, again := relyOnInstructions(*r, err)
+	if !again {
+		return false
+	}
+	*r = next
+	delete(params, "enforce_readonly")
+	NameReviewMode(next, fit, params)
+	return true
+}
+
+// relyOnInstructions is the launch to try next when err is an older computer's refusal to hold a review's Agent to
+// read-only before anything ran, and the launch has not already been marked ReadonlyModeInstructions.
+func relyOnInstructions(resolved assistantwire.ResolvedLaunchWire, err error) (assistantwire.ResolvedLaunchWire, bool) {
+	refusal, ok := errors.AsType[*rpc.Error](err)
+	var data struct {
+		Delivered string `json:"delivered"`
+	}
+	if !ok || refusal.Code != "readonly_unsupported" || json.Unmarshal(refusal.Data, &data) != nil || data.Delivered != "none" ||
+		!resolved.PipelineReview || resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
+		return resolved, false
+	}
+	return resolved.WithReadonlyMode(assistantwire.ReadonlyModeInstructions), true
+}

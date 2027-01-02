@@ -612,7 +612,12 @@ async function hubChangeScenario() {
           const storageEvents = await page("window.__hubsHandoffEvents || []");
           if (!storageEvents.includes("persona.hubs")) throw new Error(`cached Hub did not receive storage event: ${JSON.stringify(storageEvents)}`);
           // Verify the live switcher menu immediately reflects the added/removed hubs with zero reload.
-          await page("document.querySelector('[data-assistant-switcher]')?.click(); true");
+          // #52787: the switcher and its menu are lazy chunks; wait for the button to mount so the one click is not lost.
+          await until("the assistant switcher button is mounted and clickable", () => page(`(() => {
+            const button = document.querySelector('[data-assistant-switcher]');
+            return !!button && !button.disabled && button.getBoundingClientRect().width > 0;
+          })()`));
+          await page("document.querySelector('[data-assistant-switcher]').click(); true");
           await until("live hub menu shows handed-off hub and hides removed hub", () => page(
             `(() => { const menu = document.querySelector('[role="menu"]'); return !!menu && menu.innerText.includes('Third Handoff Hub') && !menu.innerText.includes('Stale Handoff Hub'); })()`,
           ));

@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/appointments/appointmenttest"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"

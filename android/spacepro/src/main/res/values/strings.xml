@@ -1858,8 +1858,6 @@
     <string name="spacepro_routines_skip_next">Skip next</string>
     <string name="spacepro_routines_undo_skip">Undo skip</string>
     <string name="spacepro_routines_fresh_next">Fresh next</string>
-    <string name="spacepro_routines_revoke_grant">Revoke grant</string>
-    <string name="spacepro_routines_start_grant_badge">Pre-authorized</string>
     <string name="spacepro_routines_open_run_chat">Open chat</string>
     <string name="spacepro_routines_next_run_fmt">Next: %1$s</string>
     <string name="spacepro_routines_skip_pending_fmt">Skipping: %1$s</string>
@@ -1889,8 +1887,6 @@
     <string name="spacepro_routines_fresh_each_off">Fresh chat each run: Off</string>
     <string name="spacepro_routines_delete_confirm">Delete this routine permanently?</string>
     <string name="spacepro_routines_delete_confirm_cta">Delete routine</string>
-    <string name="spacepro_routines_revoke_grant_confirm">Revoke pre-authorized auto-start grant for this routine?</string>
-    <string name="spacepro_routines_revoke_grant_confirm_cta">Revoke grant</string>
     <string name="spacepro_routines_watch_filter_all">All (%1$d)</string>
     <string name="spacepro_routines_watch_filter_active">Active (%1$d)</string>
     <string name="spacepro_routines_watch_filter_paused">Paused (%1$d)</string>
@@ -1920,7 +1916,6 @@
     <string name="spacepro_routines_notice_fresh_armed">Next run will start a fresh conversation.</string>
     <string name="spacepro_routines_notice_skip_set">Next scheduled occurrence will be skipped.</string>
     <string name="spacepro_routines_notice_skip_cleared">Scheduled skip cleared.</string>
-    <string name="spacepro_routines_notice_grant_revoked">Start grant revoked.</string>
     <string name="spacepro_routines_notice_watch_paused">Watch paused.</string>
     <string name="spacepro_routines_notice_watch_resumed">Watch resumed.</string>
     <string name="spacepro_routines_notice_watch_deleted">Watch deleted.</string>

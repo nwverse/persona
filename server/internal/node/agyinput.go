@@ -72,7 +72,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		Conversation:      n.agyConversation,
 		ValidConversation: sessionassistant.UUIDPattern.MatchString,
 		RootFor:           n.agyRootFor,
-		Store:             &n.cx.input,
+		Store:             &n.commandInputs,
 		PaneProcesses:     n.paneProcesses,
 		ProcessChildren: func(ctx context.Context) (map[int][]int, error) {
 			procs, err := listProcs(ctx)
@@ -91,7 +91,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		},
 		PaneTitle:        func(s *proto.Session, conversation string) { n.agyPaneTitleIn(s, conversation, nil) },
 		CompanionDriving: n.agyCompanionDriving,
-		Dismiss:          n.cx.dismiss,
+		Dismiss:          n.questionBook.Dismiss,
 		Logf:             n.logf,
 		Refusal: func(code, message string, data json.RawMessage) error {
 			var m map[string]any
@@ -144,10 +144,10 @@ const agyLSService = agyinput.LSService
 // window: nothing from a terminal's language server may go into it then (agy_acp_active).
 func (n *Node) agyCompanionDriving(conversation string) bool {
 	runtimeID := agyAgent + "-" + conversation
-	row, owner, listed := n.runtimes.rowOf(runtimeID)
+	row, owner, listed := n.runtimes.RowOf(runtimeID)
 	now := agyPresenceNow()
-	return n.runtimes.agyCompanionOwnsWrite(conversation, now, now) ||
-		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.agyNativeRows()[runtimeID])
+	return n.runtimes.AgyCompanionOwnsWrite(conversation, now, now) ||
+		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.AgyNativeRows()[runtimeID])
 }
 
 // errAgyUnconfirmed mirrors the leaf sentinel for root callers.

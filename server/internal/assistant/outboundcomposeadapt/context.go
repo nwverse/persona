@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
@@ -314,6 +315,11 @@ func (c *Component) loadAgentSentTexts(ctx context.Context, connector, source st
 		return nil
 	}
 	reader, ok := st.(sentAsUserReader)
+	if !ok {
+		if ss := sentstore.StoreOf(st); ss != nil {
+			reader, ok = ss, true
+		}
+	}
 	if !ok {
 		return nil
 	}

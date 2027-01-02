@@ -37,41 +37,41 @@ var (
 var closeoutPRWait = lazyre.New(`(?i)\b(review|reviews|re-review|merge|merging)\b`)
 
 // The optional park line uses task_review's existing evidence contract, not another waiting schema.
-func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.Location) (Parked, bool) {
+func closeoutPark(reply string, previous *todobook.TaskReview, now time.Time, loc *time.Location) (todobook.Parked, bool) {
 	c, artifacts, ok := closeout.ParseForWait(reply)
 	if !ok || strings.HasSuffix(c.Waiting, "…") || closeoutDisproved(c) {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	if (c.Unblock == stages.UnblockUser || c.Unblock == stages.UnblockAgent) && !reportedTimedAction(c.Waiting, now, loc) {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	if c.Waiting == "" && c.Unblock == stages.UnblockOther && (c.Delivery == stages.DeliveryPR || c.Delivery == stages.DeliveryMerged || c.Delivery == stages.DeliveryOff) {
 		c.Waiting = c.Missing
 	}
 	if c.Waiting == "" {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	// Own unfinished work stays actionable even beside an upstream PR or a recorded receipt.
 	if todobook.CloseoutOwnPRWork.MatchString(c.Waiting) ||
 		containsAny(c.Waiting, []string{"等我", "待我", "由我", "我来", "自己复审", "自己评审", "自分で", "私が"}) { // i18n-ignore: literal Agent closeout inputs.
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	// i18n-ignore: literal Agent closeout inputs; an owner's decision must stay actionable.
 	if containsAny(strings.ToLower(c.Waiting), []string{"owner decision", "user decision", "user approval", "用户决定", "用户批准", "用户拍板"}) {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	var body string
 	if start := strings.LastIndex(reply, "<closeout"); start >= 0 {
 		var complete bool
 		body, _, complete = strings.Cut(reply[start:], "</closeout>")
 		if !complete {
-			return Parked{}, false
+			return todobook.Parked{}, false
 		}
 	}
 	var input struct {
-		WaitingOn string        `json:"waiting_on"`
-		Until     string        `json:"until"`
-		Evidence  *ParkEvidence `json:"evidence"`
+		WaitingOn string                 `json:"waiting_on"`
+		Until     string                 `json:"until"`
+		Evidence  *todobook.ParkEvidence `json:"evidence"`
 	}
 	explicit := false
 	for _, line := range strings.Split(body, "\n") {
@@ -81,13 +81,13 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 			continue
 		}
 		if explicit || json.Unmarshal([]byte(value), &input) != nil {
-			return Parked{}, false
+			return todobook.Parked{}, false
 		}
 		explicit = true
 	}
 	if explicit && (input.Evidence == nil || !strings.Contains(strings.ToLower(c.Waiting),
 		strings.ToLower(strings.TrimSpace(input.Evidence.Target)))) {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	// The evidence derived below is for a wait that passed the owner, own-work and Agent/user-unblock checks above,
 	// so its next step is external (admission requires next_actor). An explicit park line and a reused receipt
@@ -99,7 +99,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 		}
 		prSource := closeoutPRSource(prText)
 		if prSource != "" && prSource != closeoutPRSource(reply) {
-			return Parked{}, false
+			return todobook.Parked{}, false
 		}
 		// Reuse an inspected receipt only when this closeout explicitly names the same target and source.
 		if previous != nil && previous.Evidence != nil && previous.Reply == nil && previous.Decided == "" &&
@@ -110,16 +110,16 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 			}
 		} else if deployment := todobook.ReportedDeploymentWait(c.Waiting); deployment != nil {
 			input.WaitingOn = todobook.ParkExternalEvent
-			input.Evidence = &ParkEvidence{Kind: todobook.ParkExternalEvent, Target: c.Waiting, Wake: c.Waiting,
-				NextActor: nextActorExternal, Deploy: deployment}
+			input.Evidence = &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, Target: c.Waiting, Wake: c.Waiting,
+				NextActor: todobook.NextActorExternal, Deploy: deployment}
 		} else if at, dated := reportedWaitDeadline(c.Waiting, now, loc); dated {
 			input.WaitingOn, input.Until = parkDate, at.Format(time.RFC3339Nano)
-			input.Evidence = &ParkEvidence{Kind: "date", Target: c.Waiting, Wake: c.Waiting, NextActor: nextActorExternal}
+			input.Evidence = &todobook.ParkEvidence{Kind: "date", Target: c.Waiting, Wake: c.Waiting, NextActor: todobook.NextActorExternal}
 		} else if source := prSource; source != "" && upstreamCloseout(c.Waiting) {
 			// The PR is an external object, not proof that a reviewer was contacted.
 			input.WaitingOn = todobook.ParkExternalEvent
-			input.Evidence = &ParkEvidence{Kind: "external_event", Target: c.Waiting, URL: source, Wake: c.Waiting,
-				NextActor: nextActorExternal}
+			input.Evidence = &todobook.ParkEvidence{Kind: "external_event", Target: c.Waiting, URL: source, Wake: c.Waiting,
+				NextActor: todobook.NextActorExternal}
 		} else if externalCloseout(c.Waiting) {
 			source := strings.TrimRight(todobook.CloseoutSource.FindString(c.Waiting), ".,;)")
 			if source == "" {
@@ -137,18 +137,18 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 					}
 					if len(name) >= 3 && strings.Contains(c.Waiting, name) && parkwatch.SourceURL(a.Ref) {
 						if source != "" && source != a.Ref {
-							return Parked{}, false
+							return todobook.Parked{}, false
 						}
 						source = a.Ref
 					}
 				}
 			}
 			if source == "" || parkwatch.ReviewURL(source) {
-				return Parked{}, false // review/contact evidence must not be invented from a PR link
+				return todobook.Parked{}, false // review/contact evidence must not be invented from a PR link
 			}
 			input.WaitingOn = todobook.ParkExternalEvent
-			input.Evidence = &ParkEvidence{Kind: "external_event", Target: c.Waiting, URL: source, Wake: c.Waiting,
-				NextActor: nextActorExternal}
+			input.Evidence = &todobook.ParkEvidence{Kind: "external_event", Target: c.Waiting, URL: source, Wake: c.Waiting,
+				NextActor: todobook.NextActorExternal}
 		}
 		if input.Evidence != nil && input.Until == "" && input.Evidence.Kind != parkDate {
 			// Synthesized closeout waits carry no until field in plain closeout text; apply the documented
@@ -158,7 +158,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 	}
 	p, err := readPark(c.Waiting, input.Until, input.WaitingOn, input.Evidence, now)
 	if err != nil {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	return p, true
 }
@@ -188,7 +188,7 @@ func closeoutPRSource(reply string) string {
 
 // Reconcile pre-start stops even when their idle receipt was already told, and timed runtime waits without relying
 // on the outcome of a stopped-turn judgment. Read each ready task once per runtime report or manager start.
-func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSessions, now time.Time) (Todo, bool) {
+func (s *Service) backfillCloseout(ctx context.Context, t todobook.Todo, lists machineSessions, now time.Time) (todobook.Todo, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
 		return t, false
 	}
@@ -268,7 +268,7 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 		}
 		b.mu.Unlock()
 	}
-	if current, ok := s.todoNow(t.ID); ok {
+	if current, ok := s.book().Now(t.ID); ok {
 		return current, true
 	}
 	return t, true
@@ -291,7 +291,7 @@ func externalCloseout(waiting string) bool {
 	return containsAny(text, []string{"deploy", "release", "event", "check run", "部署", "发布", "事件", "デプロイ", "リリース"})
 }
 
-func closeoutBinds(c proto.Closeout, artifacts []proto.WorkArtifact, e *ParkEvidence) bool {
+func closeoutBinds(c proto.Closeout, artifacts []proto.WorkArtifact, e *todobook.ParkEvidence) bool {
 	source := e.URL
 	if e.Contact != nil && source == "" {
 		source = e.Contact.URL
@@ -322,41 +322,18 @@ func closeoutBinds(c proto.Closeout, artifacts []proto.WorkArtifact, e *ParkEvid
 	return false
 }
 
-func automaticDependency(p Parked) string {
-	e := p.Evidence
-	parts := []string{e.Kind, e.URL}
-	if e.Kind == todobook.ParkExternalEvent && e.URL == "" {
-		parts = append(parts, e.Target)
-	}
-	if e.Contact != nil {
-		parts = append(parts, strings.ToLower(e.Target), e.Contact.URL)
-	}
-	if e.Kind == "date" {
-		parts = append(parts, p.Until.Format(time.RFC3339Nano))
-	}
-	b, _ := json.Marshal(parts)
-	return string(b)
-}
-
-func lastAutomatic(v *Supervision) *automaticPark {
-	if v == nil || len(v.Reviews) == 0 {
-		return nil
-	}
-	return v.Reviews[len(v.Reviews)-1].Automatic
-}
-
-func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
+func runtimeCloseoutPark(t todobook.Todo, now time.Time) (todobook.Parked, bool) {
 	w := t.WaitState
 	if t.Phase != assistantwire.TaskPhaseWaiting || w == nil {
-		return Parked{}, false
+		return todobook.Parked{}, false
 	}
 	if b := t.CurrentRuntimeBlock(); b != nil {
 		_, checksTab := runtimeWaitPR(w.Target.Ref)
 		if b.Recheck || checksTab {
-			return Parked{}, false // the recorded recheck covers unsupported waits and checks
+			return todobook.Parked{}, false // the recorded recheck covers unsupported waits and checks
 		}
 	}
-	e := &ParkEvidence{Target: w.Target.Ref, Wake: w.Reason, NextActor: nextActorExternal}
+	e := &todobook.ParkEvidence{Target: w.Target.Ref, Wake: w.Reason, NextActor: todobook.NextActorExternal}
 	var until string
 	if !w.Until.IsZero() {
 		until = w.Until.UTC().Format(time.RFC3339Nano)
@@ -366,7 +343,7 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 		e.Kind = parkDate
 	case assistantwire.WaitExternal:
 		if waitsForSupervisor(t, w) {
-			return Parked{}, false
+			return todobook.Parked{}, false
 		}
 		e.Kind = todobook.ParkExternalEvent
 		e.Deploy = todobook.RuntimeDeploymentWait(w)
@@ -380,21 +357,21 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 		}
 		if e.URL == "" && e.Deploy == nil {
 			if taskReportedDoneProgress(t) {
-				return Parked{}, false
+				return todobook.Parked{}, false
 			}
 			// The runtime report names the wait. A timer can bring it back without claiming a provider subscription.
 			deadline := w.Until
 			if deadline.IsZero() {
 				if t.RuntimeAt.IsZero() {
-					return Parked{}, false
+					return todobook.Parked{}, false
 				}
 				deadline = t.RuntimeAt.Add(stages.UnobservedWait)
 			}
-			return Parked{Reason: clip(oneLine(w.Reason), 200), Until: deadline,
+			return todobook.Parked{Reason: clip(oneLine(w.Reason), 200), Until: deadline,
 				WaitingOn: todobook.ParkExternalEvent, Evidence: e}, true
 		}
 	default:
-		return Parked{}, false // an owner decision or an unresolved reference goes through supervision
+		return todobook.Parked{}, false // an owner decision or an unresolved reference goes through supervision
 	}
 	// This deadline was already accepted or recovered from a stopped turn. Keep its original instant even
 	// when recovery is late; only new manual parks need a full minute of remaining lead time.
@@ -407,14 +384,28 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 }
 
 // A third unchanged attempt goes to the supervisor. Replaying one stopped turn never spends another attempt.
-func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now time.Time) bool {
-	if cur, ok := s.todoNow(t.ID); ok {
+// closeoutParkHost supplies the external target and investigation gates that
+// stay in the root while Book owns the park ledger write boundary.
+type closeoutParkHost struct {
+	s      *Service
+	target todobook.ParkTarget
+}
+
+func (h closeoutParkHost) CheckParkCloseout(ctx context.Context, cur todobook.Todo, evidence *todobook.ParkEvidence) error {
+	if err := verifyParkTarget(cur, h.target); err != nil {
+		return err
+	}
+	return h.s.investigationTransitionError(ctx, cur, cur.Supervision, evidence)
+}
+
+func (s *Service) parkCloseout(ctx context.Context, t todobook.Todo, c proto.Session, now time.Time) bool {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t = cur
 	}
 	if t.Supervision == nil || s.agentSupervised(t) || c.UpdatedAt.After(now) {
 		return false
 	}
-	var p Parked
+	var p todobook.Parked
 	var ok bool
 	if t.HasTaskRuntime() {
 		p, ok = runtimeCloseoutPark(t, now)
@@ -427,7 +418,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 			s.retryCloseoutBackfill(t.ID)
 			return false
 		}
-		var previous *TaskReview
+		var previous *todobook.TaskReview
 		if n := len(t.Supervision.Reviews); n > 0 {
 			previous = &t.Supervision.Reviews[n-1]
 		}
@@ -446,7 +437,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	if err != nil || verifyParkTarget(t, target) != nil {
 		return false
 	}
-	dependency := automaticDependency(p)
+	dependency := todobook.AutomaticDependency(p)
 	prWait := p.Evidence.Kind == "merge_review" ||
 		p.Evidence.Kind == "external_event" && parkwatch.ReviewURL(p.Evidence.URL)
 	if prWait {
@@ -482,47 +473,12 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		return false
 	}
 	parked := false
-	_, _, err = s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		return verifyParkTarget(cur, target) == nil && s.investigationTransitionError(ctx, cur, cur.Supervision, p.Evidence) == nil
-	}, func(v *Supervision) bool {
-		cur, exists := s.todoNow(t.ID)
-		if !exists || cur.DoneAt != nil || v.StateOf(cur) != "" && v.StateOf(cur) != todobook.ReviewRework || v.Waits != nil ||
-			!v.UpdatedAt.Equal(t.Supervision.UpdatedAt) ||
-			!sameTaskRuntime(cur, t) ||
-			cur.PRURL != t.PRURL || !slices.Equal(cur.PRs, t.PRs) ||
-			!slices.EqualFunc(cur.Agents, t.Agents, func(a, b TodoAgent) bool {
-				return a.MachineID == b.MachineID && a.SessionID == b.SessionID &&
-					(a.ReleasedAt == nil) == (b.ReleasedAt == nil) && (a.DismissedAt == nil) == (b.DismissedAt == nil)
-			}) {
-			return false
-		}
-		if prWait {
-			fact := todobook.PrFacts(cur, p.Evidence.URL)
-			if fact == nil || fact.State != "open" || fact.Draft || fact.Conflicts ||
-				fact.CheckedAt.After(now) || now.Sub(fact.CheckedAt) > triagePRStatusFreshFor ||
-				dependency != automaticDependency(p)+"|"+fact.HeadOID+"|"+fact.Review+"|"+fact.Checks {
-				return false
-			}
-		}
-		a := automaticPark{Dependency: dependency, Turn: turn, Count: 1, FirstAt: now.UTC()}
-		if prev := lastAutomatic(v); prev != nil && prev.Dependency == dependency {
-			a = *prev
-			if prev.Turn != turn {
-				a.Count = min(maxAutomaticParks, a.Count+1)
-			}
-			a.Turn = turn
-			if a.Count >= maxAutomaticParks || prev.Turn == turn {
-				changed := prev.Turn != turn
-				*v.Reviews[len(v.Reviews)-1].Automatic = a
-				return changed
-			}
-		}
-		v.State, v.Waits = todobook.ReviewParked, nil
-		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: todobook.ReviewParked, By: "closeout",
-			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a, WaitReading: v.CaptureParkReading(p, nil)})
-		parked = true
-		return true
-	})
+	out, changed, parked, err := s.book().ParkCloseout(ctx, t.ID, dependency, now, p, prWait, t, turn,
+		closeoutParkHost{s: s, target: target}, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.retryCloseoutBackfill(t.ID)
 		s.logf("task %s: closeout parking failed: %v", t.ID, err)
@@ -537,7 +493,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 
 // automaticParkSummaryTo fixes the logical target routeTo would choose. Delivery still checks reachability; an
 // optimistic dispatcher lookup here only covers the no-main fallback and keeps generation and revalidation consistent.
-func (s *Service) automaticParkSummaryTo(ctx context.Context, cfg Settings, t Todo) string {
+func (s *Service) automaticParkSummaryTo(ctx context.Context, cfg Settings, t todobook.Todo) string {
 	if to := s.digestTo(ctx, cfg, supervisequeue.Signal{Todo: t.ID}); to != "" {
 		return to
 	}
@@ -545,7 +501,7 @@ func (s *Service) automaticParkSummaryTo(ctx context.Context, cfg Settings, t To
 }
 
 // One morning batch, starting the day after admission; never one immediate model wake per new park.
-func (s *Service) automaticParkSummary(ctx context.Context, t Todo, now time.Time) (supervisequeue.Signal, bool) {
+func (s *Service) automaticParkSummary(ctx context.Context, t todobook.Todo, now time.Time) (supervisequeue.Signal, bool) {
 	r := t.Supervision.Parking()
 	if t.DoneAt != nil || r == nil || r.Automatic == nil || !now.Before(r.Until) {
 		return supervisequeue.Signal{}, false
@@ -566,14 +522,12 @@ func (s *Service) automaticParksTold(ctx context.Context, list []supervisequeue.
 		if g.Kind != supervisequeue.SigParkedSummary {
 			continue
 		}
-		_, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {
-			r := v.Parking()
-			if r == nil || r.Automatic == nil || g.Key != g.At.Format(time.DateOnly)+"|"+r.Automatic.Dependency {
-				return false
-			}
-			r.Automatic.SummaryDay, r.Automatic.SummaryTo = g.At.Format(time.DateOnly), g.To
-			return true
-		})
+		day := g.At.Format(time.DateOnly)
+		out, _, err := s.book().AutomaticParksTold(ctx, g.Todo, g.Key, day, g.To, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil {
+			s.ledgerCommitEffects(ctx, g.Todo, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
 		if err != nil {
 			s.logf("task %s: automatic parking summary receipt: %v", g.Todo, err)
 		}
@@ -582,7 +536,7 @@ func (s *Service) automaticParksTold(ctx context.Context, list []supervisequeue.
 
 // A final blocked closeout is not an ordinary progress report. Recover its durable wait even when an earlier
 // progress report initialized runtime working. A settled helper does not prevent the primary's deployment wait.
-func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []proto.Session, now time.Time) (Todo, bool) {
+func (s *Service) backfillStoppedWait(ctx context.Context, t todobook.Todo, agents []proto.Session, now time.Time) (todobook.Todo, bool) {
 	if !t.HasTaskRuntime() || len(agents) == 0 || t.Supervision.Waits != nil {
 		return t, false
 	}
@@ -618,7 +572,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	}
 	if t.WaitState != nil {
 		if todobook.RuntimeDeploymentWait(t.WaitState) != nil && s.parkCloseout(ctx, t, primary, now) {
-			current, _ := s.todoNow(t.ID)
+			current, _ := s.book().Now(t.ID)
 			return current, true
 		}
 		return t, false
@@ -693,14 +647,14 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	if err := s.recordTaskRuntimeReport(ctx, t, primary.MachineID, primary.SessionID, supervisequeue.UpReportBlocked, phase, wait, "", block, primary.UpdatedAt); err != nil {
 		return t, false
 	}
-	current, exists := s.todoNow(t.ID)
+	current, exists := s.book().Now(t.ID)
 	if !exists {
 		return t, false
 	}
 	s.logf("task %s: recovered stopped closeout wait (deployment=%t, due=%s)", t.ID, wait != nil, block.Due.UTC().Format(time.RFC3339))
 	if wait != nil {
 		s.parkCloseout(ctx, current, primary, now)
-		current, _ = s.todoNow(t.ID)
+		current, _ = s.book().Now(t.ID)
 	} else if !taskHasActiveBoundWake(current, now) {
 		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: "closeout-wait@" + primary.UpdatedAt.UTC().Format(time.RFC3339Nano), Machine: primary.MachineID, Session: primary.SessionID,
 			Detail: prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: co.Waiting})})

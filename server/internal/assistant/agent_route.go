@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -102,68 +102,68 @@ func (s *Service) routeAgent(ctx context.Context, machine, cwd, prompt string) a
 // is the main conversation): an agent of no task becomes a supervised task of lead, with its card in lead's
 // conversation; one already on a task the hub tracks moves to lead (its signals follow from the next one); one on the
 // owner's own to-do stays theirs. made says a task was made.
-func (s *Service) putAgentUnder(ctx context.Context, mid, sid, lead, title string) (Todo, bool, error) {
+func (s *Service) putAgentUnder(ctx context.Context, mid, sid, lead, title string) (todobook.Todo, bool, error) {
 	return s.assignAgentUnder(ctx, mid, sid, lead, title, true, "")
 }
 
 // assignAgentUnder is the App's move path. agent_transfer disables adoption so a task that
 // ended before the lookup cannot accidentally become a new task, and sets requireSupervisor
 // for a direction lead so it can hand off only a task it currently supervises.
-func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title string, allowAdoption bool, requireSupervisor string) (Todo, bool, error) {
+func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title string, allowAdoption bool, requireSupervisor string) (todobook.Todo, bool, error) {
 	cfg := s.settings(ctx)
 	if lead == "" {
 		lead = cfg.Main
 	}
 	if lead == "" {
-		return Todo{}, false, errors.New("there is no main conversation to supervise it")
+		return todobook.Todo{}, false, errors.New("there is no main conversation to supervise it")
 	}
 	if err := s.transferTarget(ctx, cfg, lead); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	am, ok := s.device(ctx, mid)
 	if !ok {
-		return Todo{}, false, fmt.Errorf("%w: no machine %q", errAgentNotFound, mid)
+		return todobook.Todo{}, false, fmt.Errorf("%w: no machine %q", errAgentNotFound, mid)
 	}
 	c, presence, err := s.sessionState(ctx, am.ID, sid)
 	switch presence {
 	case sessionPresencePresent:
 	case sessionPresenceMissing:
-		return Todo{}, false, fmt.Errorf("%w: no session %s on %s", errAgentNotFound, sid, am.Name)
+		return todobook.Todo{}, false, fmt.Errorf("%w: no session %s on %s", errAgentNotFound, sid, am.Name)
 	default:
 		if err != nil {
-			return Todo{}, false, agentListUnavailableErr(am.Name, sid, err)
+			return todobook.Todo{}, false, agentListUnavailableErr(am.Name, sid, err)
 		}
-		return Todo{}, false, agentStateUnknownErr(am.Name, sid)
+		return todobook.Todo{}, false, agentStateUnknownErr(am.Name, sid)
 	}
 	if c.Assistant {
-		return Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
+		return todobook.Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	// Serialize a move with digest delivery and queued supervision reconciliation.
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
-		if t.Origin == "" && supervisorOf(t) == "" {
-			return Todo{}, false, fmt.Errorf("%s is on the owner's own to-do %q: it stays theirs", agentLabel(c), t.Title)
+	if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
+		if t.Origin == "" && todobook.SupervisorOf(t) == "" {
+			return todobook.Todo{}, false, fmt.Errorf("%s is on the owner's own to-do %q: it stays theirs", agentLabel(c), t.Title)
 		}
 		moved, blockedBy, err := s.transferTaskLocked(ctx, t, lead, requireSupervisor)
 		if err != nil {
-			return Todo{}, false, err
+			return todobook.Todo{}, false, err
 		}
 		if blockedBy != "" {
-			return Todo{}, false, s.transferRefused(ctx, c, t, blockedBy)
+			return todobook.Todo{}, false, s.transferRefused(ctx, c, t, blockedBy)
 		}
 		return moved, false, nil
 	}
 	if !allowAdoption {
-		return Todo{}, false, errors.New("that Agent has no open task to transfer: use agent_supervise to adopt work first")
+		return todobook.Todo{}, false, errors.New("that Agent has no open task to transfer: use agent_supervise to adopt work first")
 	}
 	notes := i18n.T(s.lang(ctx), "assistant-tasks.adopt_notes", i18n.Args{"agent": agentLabel(c), "machine": am.Name, "cwd": c.Cwd})
 	todo, made, err := s.adoptAgent(ctx, lead, am, c, title, "", notes, nil, 0, false)
 	if err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if made {
 		s.taskCard(ctx, lead, todo.ID, wakeActive)
@@ -192,29 +192,22 @@ func (s *Service) transferTarget(ctx context.Context, cfg Settings, lead string)
 // across restarts), its card follows it (the old conversation keeps its history), and its supervisor-held cards,
 // untried queued signals and pending outbox go with it (transferPendingAsks). With requireSupervisor set, t moves only
 // while that conversation supervises it; blockedBy then names the one that does. routingMu is held by the caller.
-func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireSupervisor string) (
-	moved Todo, blockedBy string, err error) {
+func (s *Service) transferTaskLocked(ctx context.Context, t todobook.Todo, lead, requireSupervisor string) (
+	moved todobook.Todo, blockedBy string, err error) {
 	direction := lead
 	if seat, _ := s.activeSupervisor(ctx, lead); !seat.IsDirection() {
 		direction = ""
 	}
-	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(live Todo) bool {
-		t = live
-		return !live.ClosedForGood()
-	}, func(v *Supervision) bool {
-		if cur := cmp.Or(v.Supervisor, t.Origin); requireSupervisor != "" && cur != requireSupervisor {
-			blockedBy = cur
-			return false
-		}
-		if v.Supervisor == lead && v.SupervisorSource == "explicit" {
-			return !t.DirectionStored || t.DirectionID != direction
-		}
-		v.AssignSupervisor(lead)
-		return true
-	}, db.TodoSupervisionGuard{DirectionID: &direction})
+	out, changed, blockedBy, live, err := s.book().TransferTask(ctx, t.ID, direction, lead, requireSupervisor, s.supervisionDB(), s.todoDB() != nil)
 	if err != nil {
-		return Todo{}, "", err
+		return todobook.Todo{}, "", err
 	}
+	if changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
+	t = live
+	v := out.Ledger()
 	if blockedBy != "" {
 		return t, blockedBy, nil
 	}
@@ -226,19 +219,19 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 	if t.Origin == "" && !t.ClosedForGood() && lead != "" {
 		updated, err := s.editTodo(ctx, t.ID, db.TodoEdit{Origin: &lead})
 		if err != nil {
-			return Todo{}, "", err
+			return todobook.Todo{}, "", err
 		}
 		t.Origin = updated.Origin
 	}
 	t.Supervision = &v
 	if err := s.transferPendingAsks(ctx, t); err != nil {
-		return Todo{}, "", err
+		return todobook.Todo{}, "", err
 	}
 	return t, "", nil
 }
 
 // transferRefused explains why a supervisor may not move a task supervised by cur, naming cur and who can move it.
-func (s *Service) transferRefused(ctx context.Context, c proto.Session, t Todo, cur string) error {
+func (s *Service) transferRefused(ctx context.Context, c proto.Session, t todobook.Todo, cur string) error {
 	who := convpins.TransferRefusalWho(s.isMain(ctx, cur), s.supervisionRoleOf(ctx, cur).IsLeader(), s.ordinarySideEligible(ctx, cur))
 	return fmt.Errorf("%s works for task %q (%s), supervised by %s: %s", agentLabel(c), t.Title, t.ID, s.conversationPhrase(ctx, cur), who)
 }

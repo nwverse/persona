@@ -19,7 +19,7 @@ import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../
 import { pickMainChat } from "../../../lib/handoff";
 import { stripBase } from "../../../lib/base";
 import { href, mainChatHref, navigate, parse, routePath, type Route } from "../../../lib/router";
-import { recordSmartSessionFocus } from "../../../lib/smart-agent-sort";
+import { recordSmartSessionFocusLazy as recordSmartSessionFocus, useWaitClockTitle } from "../../../lib/sidebar-lazy-helpers";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
 import { endPlacementDrag, isLarkOriginatedConversation, isMovedToAgents, startPlacementDrag } from "../../../lib/conversation-placement";
 import { getState, rememberSessionRow, taskSessionLookup, useStore } from "../../../lib/store";
@@ -38,6 +38,8 @@ import { planInRow, planLabel, planLine } from "../../../lib/plan";
 import { answeredSession, answerPending, lastAnsweredAt } from "../../assistant/answered-lookup";
 import { PersonaAvatar } from "../../assistant/Persona";
 import type { AgentState, Session } from "../../../lib/types";
+import type { Todo } from "../../../lib/todos";
+const EMPTY_TODOS: readonly Todo[] = [];
 import { cx, SidebarFoldChevron, useMenu, useNow } from "../../../ui/atoms";
 import { SecondLine } from "../../../ui/SecondLine";
 import { InfoTip } from "../../../ui/InfoTip";
@@ -45,7 +47,6 @@ import { askConfirm } from "../../../ui/confirm";
 import { PersonaProgressOrbit, StateTally, StatusMark } from "../../../ui/StatusMark";
 import { When } from "../../../ui/When";
 import { runningWorkflows, workflowLine, workflowShortLine } from "../../../lib/workflow-reads";
-import { waitClockTitle } from "../../../lib/background-wait-detail";
 import { ultracodeMarkShown } from "../../../lib/ultracode-reads";
 import { Rolling } from "../../../ui/Rolling";
 import { BrandMark } from "../../../ui/BrandMark";
@@ -125,7 +126,8 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const directPending = waiting ?? main?.pending_interactions ?? 0;
   const pending = badge ?? background?.needs_you ?? directPending;
   const waits = main && !background?.running && isPureBackgroundWait(main);
-  const waitTitle = useStore((store) => (waits && main ? waitClockTitle(main, store.todos) : ""));
+  const mainTodos = useStore((store) => (waits && main ? store.todos : EMPTY_TODOS));
+  const waitTitle = useWaitClockTitle(Boolean(waits && main), main, mainTodos);
   const ownBackgroundWork = Boolean(main && !waits && backgroundWorking(main));
   const ownForegroundWork = Boolean(main && st === "working" && !waits && !ownBackgroundWork && !main.background_waiting);
   const busy = Boolean(background?.running) || ownForegroundWork || ownBackgroundWork;
@@ -693,7 +695,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const displayTitle = naming ? t("chat-chatview.auto_renaming") : label ?? title;
   const st = activityOf(s);
   const backgroundWait = isPureBackgroundWait(s);
-  const waitTitle = useStore((store) => (backgroundWait ? waitClockTitle(s, store.todos) : ""));
+  const rowTodos = useStore((store) => (backgroundWait ? store.todos : EMPTY_TODOS));
+  const waitTitle = useWaitClockTitle(backgroundWait, s, rowTodos);
   // The mark draws the activity, which tells Unread, Just finished and Awaiting reply apart within `done`; an `error`
   // phase (a refused start, a usage limit, an interrupted session) has no activity of its own, so it draws the phase.
   const phase = stateOf(s);
@@ -780,7 +783,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const rowDisplay = useConversationRowDisplay();
   const isConvRow = !showState;
   const subtaskNeedsBadge = subtask?.phase === "needs_you" && subtask.needsYou > 0;
-  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting") && subtask.activeCount > 0);
+  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting" || subtask.phase === "queued") && subtask.activeCount > 0);
   const subtaskDeferredBadge = (subtask?.deferred ?? 0) > 0;
   const subtaskVerifyBadge = (subtask?.userCheck ?? 0) > 0;
   const showSubtaskBadge = Boolean(
@@ -980,7 +983,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           navigate({ name: "todos", view: "list", ...(main && row.session_id !== main ? { conversation: row.session_id } : {}) });
           return;
         }
-        if (badgeKind === "running" || badgeKind === "starting") requestRunningTray(row.session_id);
+        if (badgeKind === "running" || badgeKind === "starting" || badgeKind === "queued") requestRunningTray(row.session_id);
       }
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);

@@ -1177,6 +1177,8 @@ class AgentTopicTest(unittest.TestCase):
                 "agent_prefix",
                 "agent_command_threads",
                 "inbox_triage_chats",
+                "inbox_triage_feed_groups",
+                "inbox_triage_feed_groups_refresh_seconds",
                 "inbox_exclude_chats",
                 "inbox_exclude_direct_chats",
                 "auto_react_enabled",
@@ -1256,6 +1258,8 @@ class AgentTopicTest(unittest.TestCase):
         self.assertIs(command_threads["uniqueItems"], True)
         self.assertEqual(command_threads["default"], [])
         self.assertEqual(props["inbox_triage_chats"]["default"], [])
+        self.assertEqual(props["inbox_triage_feed_groups"]["default"], [])
+        self.assertEqual(props["inbox_triage_feed_groups_refresh_seconds"]["default"], 300)
         self.assertEqual(props["agent_reply_suffix"]["default"], AGENT_SUFFIX)
         self.assertIs(props["agent_mention"]["default"], True)
         self.assertIs(props["agent_group_topics"]["default"], True)

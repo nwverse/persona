@@ -40,7 +40,7 @@ func (n *Node) WithResumeHost(ctx context.Context, id string) context.Context {
 	if k, _ := ctx.Value(startHostKey{}).(string); k != "" {
 		return ctx
 	}
-	if h, _, known := n.runtimes.belongs(id); h != nil || known {
+	if h, _, known := n.runtimes.Belongs(id); h != nil || known {
 		return ctx // Runtime ownership wins over a terminal pane remembered before a takeover.
 	}
 	if kind := n.recordedTerminalHost(id); kind != "" {

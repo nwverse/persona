@@ -14,10 +14,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func taskRecheckHub(t *testing.T) (*inboxHub, Todo, *record.InboxItem) {
+func taskRecheckHub(t *testing.T) (*inboxHub, todobook.Todo, *record.InboxItem) {
 	t.Helper()
 	s, f := newQuietService(t)
 	s.inbox.handing.Lock() // isolate the maintenance action from background processing
@@ -33,7 +34,7 @@ func taskRecheckHub(t *testing.T) (*inboxHub, Todo, *record.InboxItem) {
 	it := actionItem("example:old", time.Now().Add(-72*time.Hour))
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "box", SessionID: "processing", Of: it.Last,
 		Draft: "The fix is being checked.", Note: "Keep this draft."}
-	it.Handling = &InboxHandling{State: record.HandlingDone}
+	it.Handling = &assistantwire.InboxHandling{State: record.HandlingDone}
 	it.Recap = "The investigation traced the crash to screen rotation."
 	it.Context = "The original human message reports a login crash when rotating the screen."
 	it.Suggestion = &record.InboxSuggestion{Kind: record.SuggestReply, Text: it.Agent.Draft, Version: 3}
@@ -131,10 +132,8 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 				}
 				h.Service.inbox.Release()
 				if change == "task closed" {
-					h.Service.todos.mu.Lock()
 					now := time.Now()
-					h.Service.todos.todos[todo.ID].DoneAt = &now
-					h.Service.todos.mu.Unlock()
+					bookEditRow(h.Service, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": `{"task_id":"` + todo.ID + `","evidence":"修登录崩溃"}`}}})
 			}))
@@ -164,9 +163,7 @@ func TestInboxTaskRecheckSaveFailure(t *testing.T) {
 	}
 	it, pr := githubItem("github:old", "issues", "7"), githubItem("github:fix", "pull", "42")
 	pr.Context = "Fixes #8"
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[todo.ID].PRURL = pr.Connector.URL
-	h.Service.todos.mu.Unlock()
+	bookEditFull(h.Service, todo.ID, func(t *todobook.Todo) { t.PRURL = pr.Connector.URL })
 	putItems(h.Service, it, pr)
 	if got := h.Service.matchInboxTaskURL(t.Context(), it); got != "" {
 		t.Fatalf("before the closing text changed, matched %q", got)
@@ -203,11 +200,9 @@ func TestInboxTaskRecheckAllOpenCandidates(t *testing.T) {
 		}
 		ids = append(ids, td.ID)
 	}
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[todo.ID].UpdatedAt = time.Now().Add(-8 * 24 * time.Hour)
+	bookEditRow(h.Service, todo.ID, func(t *todobook.Todo) { t.UpdatedAt = time.Now().Add(-8 * 24 * time.Hour) })
 	now := time.Now()
-	h.Service.todos.todos[ids[0]].DoneAt = &now
-	h.Service.todos.mu.Unlock()
+	bookEditRow(h.Service, ids[0], func(t *todobook.Todo) { t.DoneAt = &now })
 	model, calls := captureModel(t, `{"task_id":"`+todo.ID+`","evidence":"修登录崩溃"}`)
 	h.in.setModel(model)
 	out, code, err := h.Service.recheckInboxTask(ctx, it.ID)

@@ -606,8 +606,8 @@ func TestScheduledRuntimeSourceRejectsFileSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "both runtime conversations listed", func() bool {
-		_, _, first := n.runtimes.rowOf(id)
-		_, _, second := n.runtimes.rowOf(uuid)
+		_, _, first := n.runtimes.RowOf(id)
+		_, _, second := n.runtimes.RowOf(uuid)
 		return first && second
 	})
 

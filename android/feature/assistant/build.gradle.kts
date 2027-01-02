@@ -49,7 +49,8 @@ dependencies {
     testImplementation("androidx.test.ext:junit:1.3.0")
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#52100):
-//   - testDebugUnitTestShots: include("**/*Shots*.class") (~29 classes / ~119 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~132 classes / ~905 tests)
-registerDebugUnitTestShotsShards()
+// Complementary, build-cacheable debug unit-test shards for CI (#52100, #52694):
+//   - testDebugUnitTestShotsA: include("**/A*Shots*.class") (~12 classes / ~62 tests, ~142s CPU)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~18 classes / ~57 tests, ~128s CPU)
+//   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~132 classes / ~905 tests)
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = listOf('A'))

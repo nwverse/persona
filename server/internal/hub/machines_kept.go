@@ -110,34 +110,6 @@ func (h *Hub) keptEntryFull(ctx context.Context, o, mid string) (json.RawMessage
 	return out.Entry, nil
 }
 
-// editKeptMachine changes keys of a kept machine's entry (the admin page's connector address): got from its keeper,
-// changed, put back. false: no manager keeps mid.
-func (h *Hub) editKeptMachine(ctx context.Context, mid string, set map[string]any) (bool, error) {
-	return h.editKeptMachineIf(ctx, mid, nil, set)
-}
-
-// editKeptMachineIf is editKeptMachine when check, given the entry as its keeper has it now, answers nil (nil: always);
-// its error otherwise, nothing put (link_switch.go: a compare-and-swap).
-func (h *Hub) editKeptMachineIf(ctx context.Context, mid string, check func(json.RawMessage) error, set map[string]any) (bool, error) {
-	return h.reg().EditKeptMachine(ctx, mid, func(entry json.RawMessage) (json.RawMessage, error) {
-		if check != nil {
-			if err := check(entry); err != nil {
-				return nil, err
-			}
-		}
-		obj, err := managerconf.ParseObject(entry)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range set {
-			if err := obj.Set(k, v); err != nil {
-				return nil, err
-			}
-		}
-		return obj.Marshal(), nil
-	})
-}
-
 // machineGone takes a machine the hub no longer has out of what it shows (its manager's next report would too).
 func (h *Hub) machineGone(mid string) {
 	m := h.reg().MachineByID(mid)
@@ -199,10 +171,12 @@ func (h *Hub) KeptEntryFull(ctx context.Context, owner, mid string) (json.RawMes
 	return h.keptEntryFull(ctx, owner, mid)
 }
 
-func (h *Hub) MachineGone(mid string)                           { h.machineGone(mid) }
-func (h *Hub) DropPending(ctx context.Context, mid, why string) { h.dropPending(ctx, mid, why) }
+func (h *Hub) MachineGone(mid string) { h.machineGone(mid) }
+func (h *Hub) DropPending(ctx context.Context, mid, why string) {
+	h.machineTrust().DropPending(ctx, mid, why)
+}
 func (h *Hub) MachineAudit(ctx context.Context, mid, action, actor string, detail json.RawMessage) {
-	h.machineAudit(ctx, mid, action, actor, detail)
+	h.machineTrust().Audit(ctx, mid, action, actor, detail)
 }
 
 func (h *Hub) ConfigAvailable() bool { return h.cfg != nil && h.cfg.dir != "" }

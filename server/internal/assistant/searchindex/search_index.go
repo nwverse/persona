@@ -42,7 +42,7 @@ const (
 	searchRetryAfter   = time.Minute      // a conversation whose read failed (its computer offline) waits this long
 	searchGoneAfter    = 24 * time.Hour   // a conversation absent from the list this long leaves the index
 	searchPagesPerRun  = 400              // pages of about 500 items one read takes at most before the next sweep
-	searchPageLimit    = 500              // >= 200 so devices/read_priority marks incremental after_seq reads as backfill
+	searchPageLimit    = 500              // bounded items page size; searchFetch marks calls explicitly with devicewire.WithBackfillRead
 	searchCallTimeout  = 30 * time.Second
 )
 
@@ -295,7 +295,13 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 	} else if !c.searchLoadLegacy(ctx, st, reset, loaded) {
 		return false
 	}
-	c.restoreRefusals(ctx, reset)
+	if !c.restoreRefusals(ctx, reset) {
+		c.search.mu.Lock()
+		c.search.loaded = false
+		c.search.refusalsDirty = false
+		c.search.mu.Unlock()
+		return false
+	}
 	return true
 }
 
@@ -332,6 +338,7 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.missingRev = nil
+	c.search.refusalsDirty = false
 	c.search.init()
 	c.search.prefix, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, false, ""
 	c.search.clearVerifyLocked()
@@ -864,7 +871,7 @@ func (c *Component) searchFetch(ctx context.Context, machine, session string, af
 	ctx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 	defer cancel()
 	var p searchPage
-	err := c.host.Call(WithBackgroundCall(ctx), machine, assistantwire.DeviceSessionItems, map[string]any{
+	err := c.host.Call(devicewire.WithBackfillRead(WithBackgroundCall(ctx)), machine, assistantwire.DeviceSessionItems, map[string]any{
 		"session_id":  session,
 		"after_seq":   afterSeq,
 		"limit":       searchPageLimit,

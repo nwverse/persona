@@ -29,6 +29,7 @@ type roleBoundaryStore struct {
 	mu        sync.Mutex
 	plans     map[string]db.TaskPlanRow
 	planSaved func() // called once a new plan is saved, so before anything of it starts
+	startsErr error  // what reading the started plans of a to-do fails with
 }
 
 func newRoleBoundaryStore(mem *platformtest.MemStore) *roleBoundaryStore {
@@ -127,7 +128,7 @@ func (s *roleBoundaryStore) StartedTaskPlansForTodo(_ context.Context, todoID st
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out, s.startsErr
 }
 
 func (s *roleBoundaryStore) StartedTaskPlansForTodos(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
@@ -162,7 +163,12 @@ type roleBoundaryHub struct {
 	boundaryCapable bool
 	dispatchEnabled bool
 	codexLauncher   bool // the computers list a Codex launcher too
-	startReceipts   bool // the node keeps start receipts, so a start it misses waits in the queue
+	agyLauncher     bool // and Antigravity's companion
+	landlock        bool // which can be held to read-only
+	otherLaunchers  []proto.Launcher
+	refuseStart     func(params map[string]any) error
+	gitStatus       func() any // what the author's checkout answers, unless it is clean
+	startReceipts   bool       // the node keeps start receipts, so a start it misses waits in the queue
 	boxOffline      bool
 	starts          []map[string]any
 	startCh         chan struct{}
@@ -213,7 +219,20 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 		if h.codexLauncher {
 			launchers = append(launchers, proto.Launcher{Name: "codex", Agent: "codex"})
 		}
-		return json.Marshal(map[string]any{"launchers": launchers})
+		if h.agyLauncher {
+			launchers = append(launchers, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: h.landlock})
+		}
+		return json.Marshal(map[string]any{"launchers": append(launchers, h.otherLaunchers...)})
+	case "fs.stat":
+		var in struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.Unmarshal(p.Params, &in)
+		stats := make([]map[string]any, 0, len(in.Paths))
+		for _, path := range in.Paths {
+			stats = append(stats, map[string]any{"path": path, "kind": "dir"})
+		}
+		return json.Marshal(map[string]any{"stats": stats})
 	case "workspace.resolve":
 		return json.Marshal(proto.Workspace{ID: "/code/app", Cwd: "/code/app", Available: true})
 	case "worktree.status":
@@ -232,6 +251,13 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 		}
 		h.roleTestHub.mu.Unlock()
 		return json.Marshal(map[string]any{"sessions": sessions})
+	case proto.MethodGitStatus:
+		h.mu.Lock()
+		status := h.gitStatus
+		h.mu.Unlock()
+		if status != nil {
+			return json.Marshal(status())
+		}
 	case assistantwire.DeviceSessionGet:
 		var in struct {
 			SessionID string `json:"session_id"`
@@ -262,12 +288,18 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 		h.nextSeq++
 		sid := fmt.Sprintf("rp-sess-%d", h.nextSeq)
 		h.starts = append(h.starts, params)
-		ch := h.startCh
+		ch, refuse := h.startCh, h.refuseStart
 		h.mu.Unlock()
+		if refuse != nil {
+			if err := refuse(params); err != nil {
+				ch <- struct{}{}
+				return nil, err
+			}
+		}
 		sess := proto.Session{
 			SessionID: sid, MachineID: p.Device, Cwd: "/code/app", Launcher: launcher, Agent: "claude", Status: proto.StatusWorking,
 		}
-		if launcher == "codex" {
+		if launcher == "codex" || launcher == "agy" {
 			sess.Agent = launcher
 		}
 		h.roleTestHub.mu.Lock()

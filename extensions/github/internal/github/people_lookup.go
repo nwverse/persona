@@ -61,37 +61,53 @@ func (c *Connector) syncPeopleCacheGenLocked() {
 }
 
 // ParseGitHubPersonQuery extracts an exact GitHub login candidate from a raw query
-// ("@octocat", "octocat", "github:octocat", or "persona://person/github/octocat").
-// Returns ("", false) for anything that is not a strict GitHub login.
-func ParseGitHubPersonQuery(raw string) (string, bool) {
+// ("@octocat", "octocat", "github:octocat", "gh:octocat", "persona://person/octocat",
+// or "persona://person/github/octocat").
+// Returns (login, explicit, ok): explicit is true when the query carries explicit person intent
+// (a persona://person/... URI, a GitHub source prefix, or a leading "@" mention) and false for
+// bare tokens such as "octocat".
+// Returns ("", false, false) for anything that is not a strict GitHub login.
+func ParseGitHubPersonQuery(raw string) (string, bool, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return "", false, false
 	}
-	if rest, ok := strings.CutPrefix(strings.ToLower(s), "persona://person/"); ok {
+	explicit := false
+	if _, ok := strings.CutPrefix(strings.ToLower(s), "persona://person/"); ok {
 		origRest := s[len("persona://person/"):]
 		prefix, id, hasSlash := strings.Cut(origRest, "/")
-		if !hasSlash || (strings.ToLower(prefix) != "github" && strings.ToLower(prefix) != "gh") {
-			_ = rest
-			return "", false
+		if hasSlash {
+			if strings.ToLower(prefix) != "github" && strings.ToLower(prefix) != "gh" {
+				return "", false, false
+			}
+			s = strings.TrimSpace(id)
+		} else {
+			// Source-less explicit persona://person/<login> links still carry explicit person intent.
+			s = strings.TrimSpace(origRest)
 		}
-		s = strings.TrimSpace(id)
+		explicit = true
 	} else if idx := strings.IndexByte(s, ':'); idx > 0 {
 		prefix := strings.ToLower(s[:idx])
 		if prefix != "github" && prefix != "gh" {
-			return "", false
+			return "", false, false
 		}
+		explicit = true
 		s = strings.TrimSpace(s[idx+1:])
 	}
-	s = strings.TrimPrefix(s, "@")
-	if !githubLoginRE.MatchString(s) {
-		return "", false
+	if strings.HasPrefix(s, "@") {
+		explicit = true
+		s = strings.TrimPrefix(s, "@")
 	}
-	return s, true
+	if !githubLoginRE.MatchString(s) {
+		return "", false, false
+	}
+	return s, explicit, true
 }
 
 // ResolvePeople implements the people_lookup.resolve RPC contract for GitHub logins.
-// Only exact, unambiguous GitHub users (not organizations or bots) are returned.
+// Only exact, unambiguous GitHub users (not organizations or bots) are returned, and only
+// queries with explicit person intent (a GitHub source prefix or leading "@") are resolved
+// so bare technical words in inline code never trigger global /users/{login} lookups.
 // Uncached logins are fetched with bounded concurrency inside a soft deadline so a cold multi-person
 // batch returns completed matches instead of exceeding the manager timeout and losing everything.
 func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupResolveParams) (wire.PeopleLookupResolveResult, error) {
@@ -112,8 +128,8 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 			continue
 		}
 		seen[raw] = true
-		login, ok := ParseGitHubPersonQuery(raw)
-		if !ok {
+		login, explicit, ok := ParseGitHubPersonQuery(raw)
+		if !ok || !explicit {
 			continue
 		}
 		key := strings.ToLower(login)
@@ -195,8 +211,10 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 }
 
 // PeopleCard implements the people_lookup.card RPC contract for one GitHub login.
+// Bare login IDs (e.g. "octocat") are accepted because card lookups always target an
+// already-resolved GitHub person ID.
 func (c *Connector) PeopleCard(ctx context.Context, params wire.PeopleLookupCardParams) (wire.PeopleLookupCardResult, error) {
-	login, ok := ParseGitHubPersonQuery(params.ID.String())
+	login, _, ok := ParseGitHubPersonQuery(params.ID.String())
 	if !ok {
 		return wire.PeopleLookupCardResult{Found: false}, nil
 	}

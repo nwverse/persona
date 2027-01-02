@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -16,14 +18,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
-	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -222,6 +223,9 @@ func (t *a2aTask) View() a2aTaskView {
 	if r := t.Launch; r != nil && r.Resolved != nil {
 		out.Capability = dispatchcap.DisplayCapability(r.Resolved.Capability, r.Resolved.LegacyMode)
 		out.PermissionMode, out.Notices = r.Resolved.LegacyMode, r.Resolved.Notices
+		if r.Pending {
+			out.Notices = append(slices.Clip(out.Notices), assistantwire.LaunchNoticeWire{Kind: assistantwire.LaunchNoticeNote, Text: "Pending start. " + dispatchcap.LaunchReceipt(*r.Resolved, "")})
+		}
 	}
 	relaypriority.SetWaiting(&out, time.Now())
 	return out
@@ -262,7 +266,7 @@ func (s *Engine) A2AMachineAllowed(ctx context.Context, cfg assistantwire.A2ACon
 	return s.machineKnown(ctx, machine)
 }
 
-// dispatchRetry: messageID names a dispatch this Agent asked for already (admitDispatchA2A answers it and matches the
+// DispatchRetry reports whether messageID names a dispatch this Agent asked for already (AdmitDispatch answers it and matches the
 // tier it named then), so its tier is not resolved again.
 func (s *Engine) DispatchRetry(ctx context.Context, from a2aRef, messageID string) bool {
 	if messageID == "" {
@@ -576,12 +580,10 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	// Concurrent retries may share an approval. Compare only the context supplied by the caller.
 	requestContext := contextID
 	if launch != nil {
-		explicitCallerCeiling := launch.CallerCeiling != ""
 		dev, err := validateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch, false)
 		if err != nil {
 			return nil, err
 		}
-		requestedPermissionMode := launch.PermissionMode
 		// Check for an idempotent retry BEFORE validating physical host existence, current launch toggle,
 		// caller permission, model resolution, or user confirmation, so a caller recovering from a lost
 		// launch reply is never blocked by later policy/mode/host changes or re-prompted.
@@ -593,14 +595,6 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 		}
 		if !cfg.LaunchAllowed() {
 			return nil, errA2ALaunchDisabled
-		}
-		if !explicitCallerCeiling {
-			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
-		}
-		if requestedPermissionMode != "" {
-			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
-				return nil, err
-			}
 		}
 		if opts.PrepareLaunch != nil {
 			if err := opts.PrepareLaunch(dev, launch); err != nil {
@@ -625,13 +619,10 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			if _, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
 				return nil, err
 			}
-			if !explicitCallerCeiling {
-				launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
-			}
-			if requestedPermissionMode != "" {
-				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
-					return nil, err
-				}
+			// A later snapshot can only narrow the originating call's authority.
+			level, source := s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+			if launch.CallerCeiling == "" || !dispatchcap.Covers(level, launch.CallerCeiling) {
+				launch.CallerCeiling, launch.CallerCeilingSource = level, source
 			}
 			if err := s.checkResolvedLaunchCeiling(ctx, launch); err != nil {
 				return nil, err
@@ -828,25 +819,10 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	return &dispatchStart{Store: st, Task: row}, !createdNew, nil
 }
 
-func PermissionRank(mode string) (int, bool) { return relaypriority.PermissionRank(mode) }
-
-func (s *Engine) A2ALaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
-	proof := devicewire.SourcePermissionFrom(ctx)
-	mode, err := relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
-	if err != nil || mode == "plan" {
-		return mode, err
-	}
-	if ceiling, source := s.callerCapabilityCeiling(ctx, caller.Machine, caller.Session); !dispatchcap.Covers(ceiling, dispatchcap.ModeRequiredCeiling(mode)) {
-		why := launchadapt.CeilingSourceText(string(s.lang(ctx)), source).Text
-		return "", fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": requested, "ceiling": ceiling, "source": why}))
-	}
-	return mode, nil
-}
-
 // checkResolvedLaunchCeiling verifies that a launch plan resolved before user
 // confirmation still fits within the caller's refreshed live capability ceiling.
 func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaunch) error {
-	if launch == nil || launch.Resolved == nil || launch.CallerCeiling == "" {
+	if launch == nil || launch.Resolved == nil {
 		return nil
 	}
 	exceeded := ""
@@ -860,6 +836,24 @@ func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaun
 	}
 	why := launchadapt.CeilingSourceText(string(s.lang(ctx)), launch.CallerCeilingSource).Text
 	return fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": exceeded, "ceiling": launch.CallerCeiling, "source": why}))
+}
+
+func sameReadScopeRequest(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == len(b)
+	}
+	type scopeReq struct {
+		Sources   []string `json:"sources"`
+		Tools     []string `json:"tools"`
+		ChatScope *struct {
+			AllowedChats       []string `json:"allowed_chats"`
+			ExcludeDirectChats *bool    `json:"exclude_direct_chats"`
+		} `json:"chat_scope"`
+	}
+	var x, y scopeReq
+	return jsonv2.Unmarshal(a, &x, jsonv2.RejectUnknownMembers(true)) == nil &&
+		jsonv2.Unmarshal(b, &y, jsonv2.RejectUnknownMembers(true)) == nil &&
+		reflect.DeepEqual(x, y)
 }
 
 func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
@@ -880,7 +874,7 @@ func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake b
 			t.Launch.Runtime == launch.Runtime && t.Launch.Channel == launch.Channel && t.Launch.Model == launch.Model &&
 			t.Launch.Effort == launch.Effort && t.Launch.Speed == launch.Speed && t.Launch.Capability == launch.Capability &&
 			t.Launch.PermissionMode == launch.PermissionMode && t.Launch.Dispatch == launch.Dispatch && t.Launch.Branch == launch.Branch
-		targetMatches = targetMatches && toolscope.SameRequest(t.Launch.ReadRequest, launch.ReadRequest) && t.Launch.Tier == launch.Tier // the tier as named, not what it resolved to
+		targetMatches = targetMatches && sameReadScopeRequest(t.Launch.ReadRequest, launch.ReadRequest) && t.Launch.Tier == launch.Tier // the tier as named, not what it resolved to
 		if t.Launch.Dispatch {
 			textMatches = t.Launch.PromptHash == launch.PromptHash
 		}
@@ -1187,4 +1181,55 @@ func (s *Engine) DispatchCollabTurn(ctx context.Context, req collabwire.TurnDisp
 		_, _ = s.A2AMutate(keep, st, s.A2AConfig(keep), a2aCaller{Owner: owner}, id, Cancel)
 	}
 	return s.a2aWakes.groups.Dispatch(ctx, req, live, s.assistantConversation, allow, start, read, discard)
+}
+
+func DispatchStatus(t *a2aTask) string {
+	return dispatchlimit.A2AStatus(t.State, t.Disconnected, relaypriority.A2ATerminal(t.State))
+}
+
+// DispatchResult returns the original launch facts on reads and idempotent retries.
+func (s *Engine) DispatchResult(ctx context.Context, task *a2aTask, head string) string {
+	if launch := task.Launch; launch != nil && launch.Resolved != nil {
+		if note := models.FormatLaunchNotices(*launch.Resolved, s.lang(ctx)); note != "" {
+			head += " " + note
+		}
+		if launch.Pending {
+			head += " Pending start. " + dispatchcap.LaunchReceipt(*launch.Resolved, "")
+		}
+	}
+	latest := ""
+	for i := len(task.Events) - 1; i >= 0; i-- {
+		if e := task.Events[i]; e.Kind == "status" && e.State == task.State && e.Text != "" {
+			latest = e.Text
+			break
+		}
+	}
+	return dispatchlimit.A2AResult(task.ID, task.State, task.Events[0].Delivery, latest, head)
+}
+
+func (s *Engine) ReadDispatch(ctx context.Context, from a2aRef, task *a2aTask, wait, poll time.Duration) (string, error) {
+	st, err := s.A2AStore()
+	if err != nil {
+		return "", err
+	}
+	c := a2aSessionCaller(from)
+	cfg := s.A2AConfig(ctx)
+	deadline := time.Now().Add(wait)
+	for DispatchStatus(task) == "working" && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(min(poll, time.Until(deadline))):
+		}
+		task, err = s.A2AGet(ctx, st, cfg, c, task.ID)
+		if err != nil {
+			return "", err
+		}
+	}
+	name := task.TargetMachine
+	if m, ok := s.machineByName(ctx, name); ok {
+		name = m.Name
+	}
+	return s.DispatchResult(ctx, task, fmt.Sprintf("Task %s on %s (%s): %s.", task.TargetSession,
+		name, cmp.Or(task.Launch.Worktree, task.Launch.CWD), DispatchStatus(task))), nil
 }

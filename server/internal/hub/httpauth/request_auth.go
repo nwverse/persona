@@ -33,6 +33,8 @@ type requestAuth[P any] struct {
 	BindComponent      func(*http.Request, Principal) *http.Request
 	Admin              func(http.ResponseWriter, *http.Request) (*http.Request, bool, bool)
 	Local              func(*http.Request) bool
+	ProxyAssertion     func(*http.Request, string) (P, bool)
+	ProxyAssertionHdr  string
 	VerifyURL          func(*http.Request) (P, bool, error)
 	Resolve            func(context.Context, string) (P, bool, error)
 	Extension          func(context.Context, string, *http.Request) (P, bool, bool, string, bool)
@@ -131,8 +133,10 @@ func (h requestAuth[P]) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		public := h.Budget.Public(r)
+		// Strip any incoming proxy-assertion header unconditionally so it never leaks downstream or to logs.
+		proxyTok, proxyPresent, r := TakeProxyAssertion(r, h.ProxyAssertionHdr)
 		tok, signedAuth, r := Credential(r)
-		if tok == "" && ReadOnlySessionRoute(r.URL.Path) {
+		if tok == "" && !signedAuth && !proxyPresent && ReadOnlySessionRoute(r.URL.Path) {
 			if r2, handled, authorized := h.Admin(w, r); handled {
 				if !authorized {
 					return
@@ -164,6 +168,12 @@ func (h requestAuth[P]) Wrap(next http.Handler) http.Handler {
 		var ok, sure bool
 		if h.Local(r) {
 			bound, ok = h.FromIdentity(Principal{Role: RoleFull}), true
+		} else if proxyPresent && h.ProxyAssertion != nil {
+			// Fail closed whenever an assertion header is presented while trusted_proxy is enabled:
+			// never fall back to another credential if the assertion is malformed or conflicts with Bearer/URL credentials.
+			if tok == "" && !signedAuth && proxyTok != "" {
+				bound, ok = h.ProxyAssertion(r, proxyTok)
+			}
 		} else if signedAuth {
 			var err error
 			if bound, ok, err = h.VerifyURL(r); err != nil {
@@ -189,7 +199,7 @@ func (h requestAuth[P]) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			failures, refused := h.Budget.Failure(w, r, ext, tok != "" || signedAuth)
+			failures, refused := h.Budget.Failure(w, r, ext, tok != "" || signedAuth || (proxyPresent && h.ProxyAssertion != nil))
 			if refused {
 				return
 			}

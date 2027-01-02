@@ -16,10 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -535,7 +539,7 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return
@@ -556,7 +560,7 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	mu.Lock()
 	args := strings.Join(file.Argv, " ")
 	mu.Unlock()
-	if !strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
+	if !strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
 		!strings.Contains(args, "--model gpt-7") || !strings.Contains(args, "resume "+startThread) {
 		t.Fatalf("guarded resume changed the original constraints: %s", args)
 	}
@@ -592,7 +596,7 @@ const (
 // closeCauseNode is a node with one plugin session, and a hub that keeps a stop as PutNodeSession does.
 type closeCauseNode struct {
 	*Node
-	h      *runtimeConn
+	h      *runtimeowner.Conn
 	answer func() error // the plugin's, to the first close
 	load   func() error // the hub's, to the read back of a stop
 	hub    recordtest.Row
@@ -618,7 +622,7 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 		}
 		return map[string]any{"ok": true}, nil
 	})
-	c.Node = &Node{state: newRecords(), runtimes: newRuntimeRegistry(), logger: log.New(io.Discard, "", 0), listPush: listpush.Coalescer{}}
+	c.Node = &Node{state: newRecords(), runtimes: newRuntimeDir(), logger: log.New(io.Discard, "", 0), listPush: listpush.Coalescer{}}
 	hub, dropHub := closeCausePeer(func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		if method != "state.load" {
 			return nil, nil
@@ -634,15 +638,15 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 		}
 		c.hub = v
 	})
-	c.h = c.runtimes.add(plugin)
-	c.h.ready, c.h.sessionsListed, c.h.profileGen = true, true, 1
-	c.h.hello.Name, c.h.hello.Caps.Close = "rt", true
-	c.h.driverHello = remotedriver.NewNodeHello(plugin, "rt", "rt", "rt", false, false, false, true, false, nil, c.h.serial)
-	if _, err := c.runtimes.claimAtGen(c.h, closeCauseID, false, 1); err != nil {
+	hello := runtimewire.Hello{Runtime: "rt", Name: "rt"}
+	hello.Caps.Close = true
+	c.h = linkRuntime(t, c.runtimes, plugin, 0, hello)
+	c.runtimes.SetSessions(c.h, nil)
+	if _, err := c.runtimes.ClaimAtGen(c.h, closeCauseID, false, c.h.CurrentProfileGen()); err != nil {
 		t.Fatal(err)
 	}
 	if conn != noCause {
-		c.h.setStopCause(closeCauseID, conn)
+		c.h.SetStopCause(closeCauseID, conn)
 	}
 	if record != noCause {
 		recordtest.Put(c.state, closeCauseID, recordtest.Row{Launcher: "claude", StopCause: record, StopCauseAt: closeCauseAt})
@@ -653,7 +657,7 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 // causes are the ones on the connection and in the record. A node that starts again from the hub must have the record's.
 func (c *closeCauseNode) causes(t rapid.TB) (conn, record proto.StopCause) {
 	t.Helper()
-	conn, ok := c.h.stopCause(closeCauseID)
+	conn, ok := c.h.StopCause(closeCauseID)
 	if !ok {
 		conn = noCause
 	}
@@ -698,14 +702,14 @@ func TestCloseCauseProperty(t *testing.T) {
 			reached = true
 			switch meanwhile {
 			case "it runs":
-				c.h.clearStopCause(closeCauseID)
+				c.h.ClearStopCause(closeCauseID)
 				c.recordRunning(closeCauseID)
 			case "the user closes it":
 				if _, err, _ := c.runtimeHandle(ctx, c.h, "session.close", json.RawMessage(`{"session_id":"`+closeCauseID+`"}`)); err != nil {
 					t.Errorf("the other close: %v", err)
 				}
 			case "the plugin reports":
-				c.h.setStopCause(closeCauseID, proto.StopExit)
+				c.h.SetStopCause(closeCauseID, proto.StopExit)
 			}
 		}
 		c.answer = func() error {

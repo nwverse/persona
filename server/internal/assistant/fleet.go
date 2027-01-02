@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
@@ -385,7 +386,7 @@ func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.
 			return opt.round.m
 		}
 	}
-	return s.todos.supersededCutoffs(time.Now())
+	return s.book().SupersededCutoffs(time.Now())
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {

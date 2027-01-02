@@ -23,7 +23,7 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 		return connector.InboxThing{Thread: "sub:x:" + title, Kind: "sub_notice", Title: title, Context: title + "\nnews@example.com · 11-12 09:00",
 			At: time.Now(), Last: title, Rules: "Newsletters are noise"}
 	}
-	v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Name: "News",
+	v := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{Name: "News",
 		Kinds:  map[string]string{"sub_notice": "A notice from the News subscription"},
 		Things: []connector.InboxThing{thing("one"), thing("two"), thing("three"), thing("four")}})
 	if len(v) != 3 || v[0].Tier != "noise" || v[0].Summary != "A newsletter" || v[2].Reason != "bulk" {
@@ -48,7 +48,7 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 		t.Errorf("a preview left %d items, %d stored", n, stored)
 	}
 	model.mode.Store("quota")
-	if v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
+	if v := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
 		v[0].Tier != "" || v[0].State != assist.Paused || v[0].Why == "" {
 		t.Errorf("a model out of quota says why: %+v", v)
 	}

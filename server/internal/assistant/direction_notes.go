@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"

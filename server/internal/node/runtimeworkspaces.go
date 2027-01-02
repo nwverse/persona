@@ -20,13 +20,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -34,11 +34,10 @@ import (
 )
 
 // The kinds of a runtime's workspace.
-const (
-	workspaceCheckout = "checkout" // a repository's main checkout
-	workspaceWorktree = "worktree" // a linked worktree of a repository checked out elsewhere
-	workspaceFolder   = "folder"   // a folder in no repository
-)
+
+// a repository's main checkout
+// a linked worktree of a repository checked out elsewhere
+// a folder in no repository
 
 // Bounds on what a runtime's workspace list may carry.
 const (
@@ -59,29 +58,24 @@ var (
 )
 
 // runtimeWorkspace is one of a runtime's workspaces, as runtime.workspaces says it.
-type runtimeWorkspace struct {
-	// ID is the runtime's id for it ([A-Za-z0-9][A-Za-z0-9_.-]{0,127}): what its sessions name as their workspace_id.
-	ID    string `json:"workspace_id"`
-	Title string `json:"title,omitempty"`
-	// Cwd is its folder (absolute).
-	Cwd string `json:"cwd"`
-	// Kind is workspaceCheckout, workspaceWorktree or workspaceFolder.
-	Kind   string `json:"kind,omitempty"`
-	Branch string `json:"branch,omitempty"`
-	// SpaceID and SpaceName are the space its sessions are grouped in (their space_id and space_name; Paseo's project).
-	SpaceID   string `json:"space_id,omitempty"`
-	SpaceName string `json:"space_name,omitempty"`
-	// RepoRoot is its repository's main checkout.
-	RepoRoot string `json:"repo_root,omitempty"`
-	// Owned: the runtime made this checkout, a worktree of its own, and removes it with the workspace.
-	Owned bool `json:"owned,omitempty"`
-	// PinnedAt is a native workspace pin, not a project or session preference in Persona.
-	PinnedAt string `json:"pinned_at,omitempty"`
-}
+
+// ID is the runtime's id for it ([A-Za-z0-9][A-Za-z0-9_.-]{0,127}): what its sessions name as their workspace_id.
+
+// Cwd is its folder (absolute).
+
+// Kind is workspaceCheckout, workspaceWorktree or workspaceFolder.
+
+// SpaceID and SpaceName are the space its sessions are grouped in (their space_id and space_name; Paseo's project).
+
+// RepoRoot is its repository's main checkout.
+
+// Owned: the runtime made this checkout, a worktree of its own, and removes it with the workspace.
+
+// PinnedAt is a native workspace pin, not a project or session preference in Persona.
 
 // cleanWorkspaces keeps the workspaces a runtime may list: valid ids, once each, absolute folders, a kind the node
 // knows (anything else is a folder), text clipped, the list bounded.
-func cleanWorkspaces(list []runtimeWorkspace) []runtimeWorkspace {
+func cleanWorkspaces(list []runtimeowner.Workspace) []runtimeowner.Workspace {
 	clip := func(s string, max int) string {
 		if r := []rune(strings.TrimSpace(s)); len(r) > max {
 			return string(r[:max])
@@ -94,96 +88,61 @@ func cleanWorkspaces(list []runtimeWorkspace) []runtimeWorkspace {
 		}
 		return filepath.Clean(p)
 	}
-	out := make([]runtimeWorkspace, 0, min(len(list), maxRuntimeWorkspaces))
+	out := make([]runtimeowner.Workspace, 0, min(len(list), maxRuntimeWorkspaces))
 	seen := map[string]bool{}
 	for _, w := range list {
 		if len(out) == maxRuntimeWorkspaces {
 			break
 		}
-		if w.Cwd = dir(w.Cwd); !runtimeIDRe.MatchString(w.ID) || seen[w.ID] || w.Cwd == "" {
+		cwd := dir(w.Cwd())
+		if !runtimeowner.ValidID(w.ID()) || seen[w.ID()] || cwd == "" {
 			continue
 		}
-		seen[w.ID] = true
-		w.Title, w.Branch = clip(w.Title, maxLauncherText), clip(w.Branch, localws.MaxBranch)
-		w.SpaceID, w.SpaceName = clip(w.SpaceID, maxLauncherText), clip(w.SpaceName, maxLauncherText)
-		w.RepoRoot = dir(w.RepoRoot)
-		if at, err := time.Parse(time.RFC3339Nano, w.PinnedAt); err == nil && !at.IsZero() {
-			w.PinnedAt = at.UTC().Format(time.RFC3339Nano)
-		} else {
-			w.PinnedAt = ""
+		seen[w.ID()] = true
+		pinned := ""
+		if at, err := time.Parse(time.RFC3339Nano, w.PinnedAt()); err == nil && !at.IsZero() {
+			pinned = at.UTC().Format(time.RFC3339Nano)
 		}
-		switch w.Kind {
-		case workspaceCheckout, workspaceWorktree:
+		kind := w.Kind()
+		switch kind {
+		case runtimeowner.WorkspaceCheckout, runtimeowner.WorkspaceWorktree:
 		default:
-			w.Kind = workspaceFolder
+			kind = runtimeowner.WorkspaceFolder
 		}
-		out = append(out, w)
+		out = append(out, runtimeowner.NewWorkspace(w.ID(), cwd, kind).
+			WithTitle(clip(w.Title(), maxLauncherText)).
+			WithBranch(clip(w.Branch(), localws.MaxBranch)).
+			WithSpace(clip(w.SpaceID(), maxLauncherText), clip(w.SpaceName(), maxLauncherText)).
+			WithRepoRoot(dir(w.RepoRoot())).
+			WithOwned(w.Owned()).
+			WithPinnedAt(pinned))
 	}
 	return out
 }
 
 // makesWorkspaces: the runtime keeps workspaces of its own (caps.workspaces) and is on this machine's socket (a
 // daemon's workspaces are another machine's).
-func (h *runtimeConn) makesWorkspaces() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.hello.Caps.Workspaces && h.daemon == ""
-}
 
 // setWorkspaces replaces its workspaces (runtime.workspaces).
-func (h *runtimeConn) setWorkspaces(list []runtimeWorkspace) {
-	h.mu.Lock()
-	h.workspaces, h.workspacesSaid = list, true
-	h.mu.Unlock()
-}
-
-func (h *runtimeConn) workspacesCopy() []runtimeWorkspace {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return slices.Clone(h.workspaces)
-}
 
 // workspaceByID is its workspace of that id.
-func (h *runtimeConn) workspaceByID(id string) (runtimeWorkspace, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, w := range h.workspaces {
-		if w.ID == id {
-			return w, true
-		}
-	}
-	return runtimeWorkspace{}, false
-}
 
 // keepWorkspace lists w at once (one it just made), in place of the one of its id: the runtime's next push says it too.
-func (h *runtimeConn) keepWorkspace(w runtimeWorkspace) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for i := range h.workspaces {
-		if h.workspaces[i].ID == w.ID {
-			h.workspaces[i] = w
-			return
-		}
-	}
-	h.workspaces = append(h.workspaces, w)
-}
 
 // runtimeEngine: kind (the machine's default host when "") is an engine that is a runtime (Paseo, Cindy), not a
 // terminal host, and one of the engines the machine enables; h is its connection while it is connected, nil otherwise;
 // engine is the kind. A runtime that is connected but not one of the machine's engines (Paseo's bridge running while the
 // machine uses herdr) is not one: it makes, lists and deletes no workspaces here.
-func (n *Node) runtimeEngine(kind string) (h *runtimeConn, engine string, ok bool) {
+func (n *Node) runtimeEngine(kind string) (h *runtimeowner.Conn, engine string, ok bool) {
 	if kind == "" {
 		kind = n.defaultKind()
 	}
-	id, ok := engineRuntimes[kind]
-	if !ok || n.hosts.Get(kind) != nil || !n.hostEnabled(kind) {
+	id := runtimeowner.EngineRuntime(kind)
+	if id == "" || n.hosts.Get(kind) != nil || !n.hostEnabled(kind) {
 		return nil, kind, false
 	}
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(id)
-		n.runtimes.mu.Unlock()
+		h = n.runtimes.Runtime(id)
 	}
 	return h, kind, true
 }
@@ -191,19 +150,14 @@ func (n *Node) runtimeEngine(kind string) (h *runtimeConn, engine string, ok boo
 // catalogRuntimes are the runtimes whose workspaces are the machine's catalog: each engine runtime the machine enables
 // that is connected and keeps workspaces. enabled: the machine enables an engine runtime that is not connected, or
 // keeps workspaces: a source of workspaces, though perhaps not running now.
-func (n *Node) catalogRuntimes() (list []*runtimeConn, enabled bool) {
-	kinds := make([]string, 0, len(engineRuntimes))
-	for kind := range engineRuntimes {
-		kinds = append(kinds, kind)
-	}
-	slices.Sort(kinds)
-	for _, kind := range kinds {
+func (n *Node) catalogRuntimes() (list []*runtimeowner.Conn, enabled bool) {
+	for _, kind := range runtimeowner.EngineKinds() {
 		h, _, ok := n.runtimeEngine(kind)
 		switch {
 		case !ok: // not one of the machine's engines
 		case h == nil:
 			enabled = true // not running: none listed now, as a terminal host that is not running lists none
-		case h.makesWorkspaces():
+		case h.MakesWorkspaces():
 			enabled = true
 			list = append(list, h)
 		}
@@ -224,24 +178,24 @@ func (n *Node) catalogDir(cwd string) string {
 
 // runtimeWorkspaceRows are runtime h's workspaces as catalog rows (proto.Workspace): the source is the runtime (the
 // host kind its sessions name), the project its space, the main checkout the one main workspace of a repository.
-func (n *Node) runtimeWorkspaceRows(h *runtimeConn) []proto.Workspace {
-	rt := h.id()
-	list := h.workspacesCopy()
+func (n *Node) runtimeWorkspaceRows(h *runtimeowner.Conn) []proto.Workspace {
+	rt := h.ID()
+	list := h.WorkspacesCopy()
 	out := make([]proto.Workspace, 0, len(list))
 	for _, w := range list {
-		row := proto.Workspace{ID: w.ID, Source: rt, SourceID: w.ID, Title: firstOf(w.Title, w.Branch, filepath.Base(w.Cwd)),
-			Cwd: n.catalogDir(w.Cwd), Branch: w.Branch, Online: true, Available: true, ProjectID: w.SpaceID, ProjectName: w.SpaceName,
-			PinnedAt: w.PinnedAt}
-		if w.RepoRoot != "" {
-			row.ProjectPath = n.catalogDir(w.RepoRoot)
+		row := proto.Workspace{ID: w.ID(), Source: rt, SourceID: w.ID(), Title: firstOf(w.Title(), w.Branch(), filepath.Base(w.Cwd())),
+			Cwd: n.catalogDir(w.Cwd()), Branch: w.Branch(), Online: true, Available: true, ProjectID: w.SpaceID(), ProjectName: w.SpaceName(),
+			PinnedAt: w.PinnedAt()}
+		if w.RepoRoot() != "" {
+			row.ProjectPath = n.catalogDir(w.RepoRoot())
 		}
-		switch w.Kind {
-		case workspaceCheckout, workspaceWorktree:
-			main := w.Kind == workspaceCheckout
+		switch w.Kind() {
+		case runtimeowner.WorkspaceCheckout, runtimeowner.WorkspaceWorktree:
+			main := w.Kind() == runtimeowner.WorkspaceCheckout
 			row.IsMain, row.WorkspaceKind = &main, "git"
-			row.Owned = w.Kind == workspaceWorktree && w.Owned // the worktrees Delete worktree is offered for (#6297)
+			row.Owned = w.Kind() == runtimeowner.WorkspaceWorktree && w.Owned() // the worktrees Delete worktree is offered for (#6297)
 		default:
-			row.WorkspaceKind = workspaceFolder
+			row.WorkspaceKind = runtimeowner.WorkspaceFolder
 		}
 		out = append(out, row)
 	}
@@ -254,9 +208,9 @@ func (n *Node) isRuntimeWorkspace(id string) bool {
 	if id == "" || n.runtimes == nil {
 		return false
 	}
-	for _, h := range n.runtimes.ready() {
-		if h.makesWorkspaces() {
-			if _, ok := h.workspaceByID(id); ok {
+	for _, h := range n.runtimes.Ready() {
+		if h.MakesWorkspaces() {
+			if _, ok := h.WorkspaceByID(id); ok {
 				return true
 			}
 		}
@@ -267,14 +221,14 @@ func (n *Node) isRuntimeWorkspace(id string) bool {
 // worktreeRuntime is the engine runtime that makes the worktrees of kind (the machine's default host when ""). runtime
 // is false when kind is a terminal host: worktree.go makes them. A runtime engine that cannot is an error: away (not
 // connected), or keeping no workspaces (worktreeUnsupported, which the hub reads as "run an inferred task in its folder").
-func (n *Node) worktreeRuntime(ctx context.Context, kind string) (h *runtimeConn, runtime bool, err error) {
+func (n *Node) worktreeRuntime(ctx context.Context, kind string) (h *runtimeowner.Conn, runtime bool, err error) {
 	h, engine, runtime := n.runtimeEngine(kind)
 	switch {
 	case !runtime:
 		return nil, false, nil
 	case h == nil:
 		return nil, true, composerError(ctx, "runtime_away", i18n.Args{"engine": engineLabel(engine)})
-	case !h.makesWorkspaces():
+	case !h.MakesWorkspaces():
 		return nil, true, localws.WorktreeUnsupported(engine)
 	}
 	return h, true, nil
@@ -296,14 +250,14 @@ type runtimeSource struct {
 }
 
 // runtimeWorktreeSource finds the source of a new worktree: one of h's workspaces by id, or the repository cwd is in.
-func (n *Node) runtimeWorktreeSource(ctx context.Context, h *runtimeConn, workspace, cwd string) (runtimeSource, error) {
+func (n *Node) runtimeWorktreeSource(ctx context.Context, h *runtimeowner.Conn, workspace, cwd string) (runtimeSource, error) {
 	var src runtimeSource
 	if workspace != "" {
-		w, ok := h.workspaceByID(workspace)
+		w, ok := h.WorkspaceByID(workspace)
 		if !ok {
-			return src, composerError(ctx, "runtime_workspace_missing", i18n.Args{"engine": h.label()})
+			return src, composerError(ctx, "runtime_workspace_missing", i18n.Args{"engine": h.Label()})
 		}
-		src.workspace, src.dir = w.ID, w.Cwd
+		src.workspace, src.dir = w.ID(), w.Cwd()
 	} else {
 		dir := proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 		if dir == "" || !filepath.IsAbs(dir) {
@@ -337,32 +291,32 @@ func mainCheckoutRoot(ctx context.Context, dir string) string {
 }
 
 // runtimeErr is a runtime's refusal as it is (its code survives the wire), anything else said as the runtime's.
-func runtimeErr(h *runtimeConn, err error) error {
+func runtimeErr(h *runtimeowner.Conn, err error) error {
 	if err == nil || runtimeextras.IsRPCError(err) {
 		return err
 	}
-	return fmt.Errorf("%s: %w", h.label(), err)
+	return fmt.Errorf("%s: %w", h.Label(), err)
 }
 
 // runtimeCheckouts is the folder runtime h puts the worktrees of src's repository in (workspace.prepare).
-func (n *Node) runtimeCheckouts(ctx context.Context, h *runtimeConn, src runtimeSource) (string, error) {
+func (n *Node) runtimeCheckouts(ctx context.Context, h *runtimeowner.Conn, src runtimeSource) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var res struct {
 		Checkouts string `json:"checkouts"`
 	}
-	if err := h.peer.Call(cctx, "workspace.prepare", map[string]any{"cwd": src.dir, "repo_root": firstOf(src.main, src.repo.Root())}, &res); err != nil {
+	if err := h.Peer().Call(cctx, "workspace.prepare", map[string]any{"cwd": src.dir, "repo_root": firstOf(src.main, src.repo.Root())}, &res); err != nil {
 		return "", runtimeErr(h, err)
 	}
 	if c := strings.TrimSpace(res.Checkouts); filepath.IsAbs(c) {
 		return filepath.Clean(c), nil
 	}
-	return "", composerError(ctx, "runtime_prepare", i18n.Args{"engine": h.label()})
+	return "", composerError(ctx, "runtime_prepare", i18n.Args{"engine": h.Label()})
 }
 
 // runtimeWorktreePrepare is worktree.prepare on a runtime engine: the repository, the branch its checkout is on, and
 // the folder the runtime puts its worktrees in (where the dialog's folder goes; only its name can be chosen).
-func (n *Node) runtimeWorktreePrepare(ctx context.Context, h *runtimeConn, workspace, cwd string) (proto.WorktreePrepare, error) {
+func (n *Node) runtimeWorktreePrepare(ctx context.Context, h *runtimeowner.Conn, workspace, cwd string) (proto.WorktreePrepare, error) {
 	ctx, cancel := context.WithTimeout(ctx, runtimePrepareDeadline)
 	defer cancel()
 	src, err := n.runtimeWorktreeSource(ctx, h, workspace, cwd)
@@ -383,7 +337,7 @@ func (n *Node) runtimeWorktreePrepare(ctx context.Context, h *runtimeConn, works
 // runtimeWorktreeCreate is worktree.create on a runtime engine: the checks a terminal host's worktree gets
 // (worktreeCreate), then the runtime makes it, in its own folder: the path typed must be in that folder, its name is
 // the worktree's folder name, as the runtime takes a name (runtimeFolder).
-func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeConn, workspace, cwd, branch, path, parent string) (proto.WorktreeCreateResult, error) {
+func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeowner.Conn, workspace, cwd, branch, path, parent string) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult
 	ctx, cancel := context.WithTimeout(ctx, runtimeWorktreeDeadline)
 	defer cancel()
@@ -393,7 +347,7 @@ func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeConn, worksp
 		return res, err
 	}
 	if parent != "" && parent != src.workspace {
-		return res, composerError(ctx, "runtime_parent", i18n.Args{"engine": h.label()})
+		return res, composerError(ctx, "runtime_parent", i18n.Args{"engine": h.Label()})
 	}
 	if err = localws.RequireCommit(ctx, src.repo); err != nil {
 		return res, err
@@ -410,7 +364,7 @@ func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeConn, worksp
 		return res, err
 	}
 	if realPath(filepath.Dir(dest)) != realPath(checkouts) {
-		return res, composerError(ctx, "runtime_folder", i18n.Args{"engine": h.label(), "path": checkouts})
+		return res, composerError(ctx, "runtime_folder", i18n.Args{"engine": h.Label(), "path": checkouts})
 	}
 	name, err := n.runtimeFolder(ctx, h, src.repo.Root(), checkouts, filepath.Base(dest))
 	if err != nil {
@@ -420,7 +374,7 @@ func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeConn, worksp
 	if err != nil {
 		return res, err
 	}
-	return proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(w.ID), Path: n.catalogDir(w.Cwd), Branch: firstOf(w.Branch, branch)}, nil
+	return proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(w.ID()), Path: n.catalogDir(w.Cwd()), Branch: firstOf(w.Branch(), branch)}, nil
 }
 
 // runtimeFolder is the folder name sent to runtime h for a worktree named name, in checkouts (its folder for the
@@ -428,14 +382,14 @@ func (n *Node) runtimeWorktreeCreate(ctx context.Context, h *runtimeConn, worksp
 // folder the runtime uses and the new worktree's path is known. Refused when nothing of the name is left, and when
 // anything is at that path, an empty folder too: the runtime would not use it but put the worktree beside it (Paseo:
 // <name>-1).
-func (n *Node) runtimeFolder(ctx context.Context, h *runtimeConn, root, checkouts, name string) (string, error) {
+func (n *Node) runtimeFolder(ctx context.Context, h *runtimeowner.Conn, root, checkouts, name string) (string, error) {
 	folder := herdr.RuntimeFolderName(name)
 	if folder == "" {
-		return "", composerError(ctx, "runtime_folder_name", i18n.Args{"engine": h.label(), "name": name})
+		return "", composerError(ctx, "runtime_folder_name", i18n.Args{"engine": h.Label(), "name": name})
 	}
 	dest := filepath.Join(checkouts, folder)
 	if _, err := os.Lstat(dest); err == nil {
-		return "", composerError(ctx, "runtime_folder_taken", i18n.Args{"engine": h.label(), "path": dest})
+		return "", composerError(ctx, "runtime_folder_taken", i18n.Args{"engine": h.Label(), "path": dest})
 	}
 	if _, err := n.localWorkspace().CheckoutPath(ctx, root, dest); err != nil {
 		return "", err
@@ -445,7 +399,7 @@ func (n *Node) runtimeFolder(ctx context.Context, h *runtimeConn, root, checkout
 
 // runtimeWorktreeCreateAutomatic is worktree.create with automatic naming on a runtime engine: the runtime names the
 // branch and the folder, the branch made from the source checkout's HEAD.
-func (n *Node) runtimeWorktreeCreateAutomatic(ctx context.Context, h *runtimeConn, workspace, cwd, parent string) (proto.WorktreeCreateResult, error) {
+func (n *Node) runtimeWorktreeCreateAutomatic(ctx context.Context, h *runtimeowner.Conn, workspace, cwd, parent string) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult
 	ctx, cancel := context.WithTimeout(ctx, runtimeWorktreeDeadline)
 	defer cancel()
@@ -454,7 +408,7 @@ func (n *Node) runtimeWorktreeCreateAutomatic(ctx context.Context, h *runtimeCon
 		return res, err
 	}
 	if parent != "" && parent != src.workspace {
-		return res, composerError(ctx, "runtime_parent", i18n.Args{"engine": h.label()})
+		return res, composerError(ctx, "runtime_parent", i18n.Args{"engine": h.Label()})
 	}
 	if err = localws.RequireCommit(ctx, src.repo); err != nil {
 		return res, err
@@ -463,7 +417,7 @@ func (n *Node) runtimeWorktreeCreateAutomatic(ctx context.Context, h *runtimeCon
 	if err != nil {
 		return res, err
 	}
-	return proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(w.ID), Path: n.catalogDir(w.Cwd), Branch: w.Branch}, nil
+	return proto.WorktreeCreateResult{WorkspaceID: proto.PaneWorkspaceID(w.ID()), Path: n.catalogDir(w.Cwd()), Branch: w.Branch()}, nil
 }
 
 // runtimeNewWorktree has runtime h make a worktree of src's repository (workspace.create) on branch, in a folder named
@@ -471,10 +425,10 @@ func (n *Node) runtimeWorktreeCreateAutomatic(ctx context.Context, h *runtimeCon
 // refuse, and Paseo would make another branch of it instead); a new one starts at src's HEAD, as a terminal host's
 // does; no branch and no name: the runtime names both. The workspace it made is listed at once. ctx carries the
 // caller's deadline (runtimeWorktreeDeadline), which the runtime's work shares with the checks before it.
-func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeConn, src runtimeSource, branch, name string) (runtimeWorkspace, error) {
+func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeowner.Conn, src runtimeSource, branch, name string) (runtimeowner.Workspace, error) {
 	var key [12]byte
 	if _, err := rand.Read(key[:]); err != nil {
-		return runtimeWorkspace{}, err
+		return runtimeowner.Workspace{}, err
 	}
 	params := map[string]any{"cwd": src.dir, "key": "persona-" + hex.EncodeToString(key[:])}
 	if src.workspace != "" {
@@ -486,10 +440,10 @@ func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeConn, src runti
 		if localws.BranchExists(ctx, src.repo.Root(), branch) {
 			at, err := branchCheckedOutAt(ctx, src.repo.Root(), branch)
 			if err != nil {
-				return runtimeWorkspace{}, errors.New(localws.GitFailure(err))
+				return runtimeowner.Workspace{}, errors.New(localws.GitFailure(err))
 			}
 			if at != "" {
-				return runtimeWorkspace{}, composerError(ctx, "branch_taken", i18n.Args{"branch": branch, "path": at})
+				return runtimeowner.Workspace{}, composerError(ctx, "branch_taken", i18n.Args{"branch": branch, "path": at})
 			}
 			create = false
 		}
@@ -498,7 +452,7 @@ func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeConn, src runti
 	if create {
 		base, err := headOf(ctx, src.repo)
 		if err != nil {
-			return runtimeWorkspace{}, err
+			return runtimeowner.Workspace{}, err
 		}
 		params["base"] = base
 	}
@@ -506,21 +460,21 @@ func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeConn, src runti
 		params["name"] = name
 	}
 	var res struct {
-		Workspace runtimeWorkspace `json:"workspace"`
+		Workspace runtimeowner.Workspace `json:"workspace"`
 	}
-	if err := h.peer.Call(ctx, "workspace.create", params, &res); err != nil {
+	if err := h.Peer().Call(ctx, "workspace.create", params, &res); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return runtimeWorkspace{}, composerError(ctx, "runtime_slow", i18n.Args{"engine": h.label()})
+			return runtimeowner.Workspace{}, composerError(ctx, "runtime_slow", i18n.Args{"engine": h.Label()})
 		}
-		return runtimeWorkspace{}, runtimeErr(h, err)
+		return runtimeowner.Workspace{}, runtimeErr(h, err)
 	}
-	made := cleanWorkspaces([]runtimeWorkspace{res.Workspace})
+	made := cleanWorkspaces([]runtimeowner.Workspace{res.Workspace})
 	if len(made) == 0 {
-		return runtimeWorkspace{}, composerError(ctx, "runtime_unconfirmed", i18n.Args{"engine": h.label()})
+		return runtimeowner.Workspace{}, composerError(ctx, "runtime_unconfirmed", i18n.Args{"engine": h.Label()})
 	}
-	h.keepWorkspace(made[0])
+	h.KeepWorkspace(made[0])
 	// The runtime made it on this computer: it gets the local files a node-made one does (worktree_include.go).
-	n.localWorkspace().WorktreeLocalFiles(ctx, src.repo.Root(), n.catalogDir(made[0].Cwd))
+	n.localWorkspace().WorktreeLocalFiles(ctx, src.repo.Root(), n.catalogDir(made[0].Cwd()))
 	return made[0], nil
 }
 
@@ -539,8 +493,8 @@ func headOf(ctx context.Context, repo localws.Repo) (string, error) {
 // runtimeWorktreeAdd is worktree.add (a new agent's own worktree, #6115) on a runtime engine: the same branch, made
 // unique the same way, in a folder of the runtime's named as a terminal host's would be, as the runtime takes a name
 // (runtimeFolder); the runtime makes it. A name whose folder is there already, empty or not, is taken; the -2, -3… of
-// a name too long for the runtime's folders doctor.Shorten the name, not the number, so that each is a folder of its own.
-func (n *Node) runtimeWorktreeAdd(ctx context.Context, h *runtimeConn, cwd, branch, nameHint string) (proto.WorktreeAdded, error) {
+// a name too long for the runtime's folders shorten the name, not the number, so that each is a folder of its own.
+func (n *Node) runtimeWorktreeAdd(ctx context.Context, h *runtimeowner.Conn, cwd, branch, nameHint string) (proto.WorktreeAdded, error) {
 	var res proto.WorktreeAdded
 	ctx, cancel := context.WithTimeout(ctx, runtimeWorktreeDeadline)
 	defer cancel()
@@ -584,14 +538,14 @@ func (n *Node) runtimeWorktreeAdd(ctx context.Context, h *runtimeConn, cwd, bran
 		if err != nil {
 			return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 		}
-		return proto.WorktreeAdded{Path: n.catalogDir(w.Cwd), Branch: firstOf(w.Branch, b), Root: repo.Root(), WorkspaceID: proto.PaneWorkspaceID(w.ID)}, nil
+		return proto.WorktreeAdded{Path: n.catalogDir(w.Cwd()), Branch: firstOf(w.Branch(), b), Root: repo.Root(), WorkspaceID: proto.PaneWorkspaceID(w.ID())}, nil
 	}
 	return res, localws.NoAgentBranch(ctx)
 }
 
 // runtimeCheckoutsOf is where runtime h puts the worktrees of the repository dir is the top level of, "" when it
 // cannot say (for worktree.status, which says it when it can).
-func (n *Node) runtimeCheckoutsOf(ctx context.Context, h *runtimeConn, dir string) string {
+func (n *Node) runtimeCheckoutsOf(ctx context.Context, h *runtimeowner.Conn, dir string) string {
 	if h == nil {
 		return ""
 	}

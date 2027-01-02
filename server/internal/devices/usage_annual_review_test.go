@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -193,6 +193,47 @@ func TestAnnualReviewDayBoundsLeapYearAndDST(t *testing.T) {
 	if future := annualReviewDayBounds(2027, time.Date(2026, time.December, 31, 23, 0, 0, 0, ny), ny); future != nil {
 		t.Fatalf("future year bounds = %v, want nil", future)
 	}
+
+	// Midnight spring-forward zone (America/Santiago 2024): 2024-09-08 starts at 01:00 -03,
+	// every day has a unique local YYYY-MM-DD label and strictly ascending bounds.
+	santiago, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatalf("load America/Santiago: %v", err)
+	}
+	sBounds := annualReviewDayBounds(2024, time.Date(2025, time.January, 5, 12, 0, 0, 0, santiago), santiago)
+	if len(sBounds) != 367 {
+		t.Fatalf("santiago 2024 bounds = %d, want 367", len(sBounds))
+	}
+	seen := make(map[string]bool, 366)
+	for i := range len(sBounds) - 1 {
+		if !sBounds[i+1].After(sBounds[i]) {
+			t.Fatalf("santiago bounds not strictly ascending at %d: %v <= %v", i+1, sBounds[i+1], sBounds[i])
+		}
+		label := sBounds[i].In(santiago).Format(time.DateOnly)
+		if seen[label] {
+			t.Fatalf("duplicate annual review date label %q at index %d", label, i)
+		}
+		seen[label] = true
+	}
+	if !seen["2024-09-08"] {
+		t.Fatal("santiago 2024 annual review missing 2024-09-08")
+	}
+
+	// Skipped date-line day (Pacific/Apia 2011): 2011-12-30 did not exist, so 2011 has 364
+	// strictly ascending existing days and no duplicate thresholds.
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatalf("load Pacific/Apia: %v", err)
+	}
+	aBounds := annualReviewDayBounds(2011, time.Date(2012, time.January, 5, 12, 0, 0, 0, apia), apia)
+	if len(aBounds) != 365 {
+		t.Fatalf("apia 2011 bounds = %d, want 365 (364 existing days + end)", len(aBounds))
+	}
+	for i := 1; i < len(aBounds); i++ {
+		if !aBounds[i].After(aBounds[i-1]) {
+			t.Fatalf("apia bounds not strictly ascending at %d: %v <= %v", i, aBounds[i], aBounds[i-1])
+		}
+	}
 }
 
 // annualReviewMemStore is a thread-safe in-memory store implementing Store, usageHistoryStore and usageProjectStore
@@ -201,7 +242,7 @@ type annualReviewMemStore struct {
 	*usageMemStore
 	mu   sync.Mutex
 	rows []annualReviewRow
-	dirs []db.UsageDirRow
+	dirs []usagestore.UsageDirRow
 }
 
 type annualReviewRow struct {
@@ -218,7 +259,7 @@ func (s *annualReviewMemStore) RollupUsageHours(context.Context, time.Time) (int
 	return 0, nil
 }
 
-func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(bounds) < 2 {
@@ -228,19 +269,19 @@ func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time,
 		span           int
 		machine, agent string
 	}
-	sums := map[key]*db.UsageSpan{}
+	sums := map[key]*usagestore.UsageSpan{}
 	for _, r := range s.rows {
 		for i := 0; i+1 < len(bounds); i++ {
 			if !r.at.Before(bounds[i]) && r.at.Before(bounds[i+1]) {
 				k := key{span: i}
-				if by == db.UsageByMachine {
+				if by == usagestore.UsageByMachine {
 					k.machine = r.machine
-				} else if by == db.UsageByAgent {
+				} else if by == usagestore.UsageByAgent {
 					k.agent = r.agent
 				}
 				sp := sums[k]
 				if sp == nil {
-					sp = &db.UsageSpan{Span: i, Machine: k.machine, Agent: k.agent}
+					sp = &usagestore.UsageSpan{Span: i, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 					sums[k] = sp
 				}
 				sp.Input += r.tokens.Input
@@ -252,22 +293,22 @@ func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time,
 			}
 		}
 	}
-	out := make([]db.UsageSpan, 0, len(sums))
+	out := make([]usagestore.UsageSpan, 0, len(sums))
 	for _, sp := range sums {
 		out = append(out, *sp)
 	}
 	return out, nil
 }
 
-func (s *annualReviewMemStore) UsageDirs(context.Context) ([]db.UsageDirRow, error) {
+func (s *annualReviewMemStore) UsageDirs(context.Context) ([]usagestore.UsageDirRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]db.UsageDirRow, len(s.dirs))
+	out := make([]usagestore.UsageDirRow, len(s.dirs))
 	copy(out, s.dirs)
 	return out, nil
 }
 
-func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, error) {
+func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(bounds) < 2 {
@@ -284,7 +325,7 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 		span                                 int
 		machine, dir, agent, model, launcher string
 	}
-	sums := map[key]*db.UsageDirSpan{}
+	sums := map[key]*usagestore.UsageDirSpan{}
 	for _, r := range s.rows {
 		if keep != nil && !keep[r.dir] {
 			continue
@@ -297,8 +338,8 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 				}
 				sp := sums[k]
 				if sp == nil {
-					sp = &db.UsageDirSpan{
-						Span: i, Machine: r.machine, Dir: r.dir,
+					sp = &usagestore.UsageDirSpan{
+						Span: i, Machine: wireids.MachineID(r.machine), Dir: r.dir,
 						Agent: k.agent, Model: k.model, Launcher: k.launcher,
 					}
 					sums[k] = sp
@@ -312,7 +353,7 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 			}
 		}
 	}
-	out := make([]db.UsageDirSpan, 0, len(sums))
+	out := make([]usagestore.UsageDirSpan, 0, len(sums))
 	for _, sp := range sums {
 		out = append(out, *sp)
 	}
@@ -326,7 +367,7 @@ func TestAnnualReviewAggregationAndConservation(t *testing.T) {
 	loc := time.FixedZone("UTC+8", 8*3600)
 	st := &annualReviewMemStore{
 		usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)},
-		dirs: []db.UsageDirRow{
+		dirs: []usagestore.UsageDirRow{
 			{Machine: "m1", UsageDir: proto.UsageDir{Dir: "~/code/alpha", Project: "git:github.com/acme/alpha", Name: "acme/alpha", Host: "github.com"}},
 			{Machine: "m2", UsageDir: proto.UsageDir{Dir: "~/src/alpha-wt", Project: "git:github.com/acme/alpha", Name: "Acme/Alpha", Host: "github.com", Worktree: true}},
 			{Machine: "m1", UsageDir: proto.UsageDir{Dir: "~/code/p2", Project: "folder:p2", Name: "p2"}},

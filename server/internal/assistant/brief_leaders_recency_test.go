@@ -107,19 +107,29 @@ func TestBriefLeadersLongParkedAndStuckWait(t *testing.T) {
 	parkedAt := now.Add(-30 * time.Hour)
 	recentAt := now.Add(-2 * time.Hour)
 	stuckMove := now.Add(-50 * time.Hour)
-	e.s.todos.mu.Lock()
+	seed := map[string]*todobook.Todo{}
 	for id, at := range map[string]time.Time{parkOld: parkedAt, parkRecent: recentAt} {
-		t := e.s.todos.todos[id]
-		t.Supervision.State = todobook.ReviewParked
-		t.Supervision.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: "vendor"}}
+		td, _ := e.s.book().Resident(id)
+		td.Supervision.State = todobook.ReviewParked
+		td.Supervision.Reviews = []todobook.TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: "vendor"}}
+		seed[id] = &td
 	}
-	st := e.s.todos.todos[stuckID]
-	st.CreatedAt = stuckMove
-	st.UpdatedAt = stuckMove
-	st.Supervision.UpdatedAt = stuckMove
-	e.s.todos.mu.Unlock()
+	stuck, _ := e.s.book().Resident(stuckID)
+	stuck.CreatedAt = stuckMove
+	stuck.UpdatedAt = stuckMove
+	stuck.Supervision.UpdatedAt = stuckMove
+	seed[stuckID] = &stuck
+	seedTodoMap(e.s, seed)
 
-	e.worked(stuckID)                               // started, so it is a real stuck task; look == nil skips agent sessions for the duration clock
+	e.worked(stuckID) // started, so it is a real stuck task; look == nil skips agent sessions for the duration clock
+	bookEditRow(e.s, stuckID, func(t *todobook.Todo) { t.CreatedAt, t.UpdatedAt = stuckMove, stuckMove })
+	if ledger := seedSupervisionCopy(t, e.s, stuckID); ledger.UpdatedAt != stuckMove {
+		ledger.UpdatedAt = stuckMove
+		_, _, err := seedSupervisionValue(context.Background(), e.s, stuckID, ledger)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	tellStuck(t, e.s, now.Add(-time.Hour), stuckID) // reported within the day: counted exactly as before
 
 	got := e.s.briefLeaders(ctx, now)

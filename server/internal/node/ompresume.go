@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -102,5 +103,5 @@ func (n *Node) resumeOmp(ctx context.Context, id string, params json.RawMessage)
 		return nil, orcaResumeRefusal(ctx)
 	}
 	return n.resumeInTerminal(ctx, s.Cwd, []string{ompAgent, "--resume", s.Path}, id, params,
-		func(owner *runtimeConn) bool { return owner != nil })
+		func(owner *runtimeowner.Conn) bool { return owner != nil })
 }

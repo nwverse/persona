@@ -6,11 +6,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,7 +29,7 @@ type workStartOptions struct {
 	PromptRequired bool               `json:"prompt_required"`
 	Attachments    bool               `json:"attachments"`
 
-	runtime      *runtimeConn
+	runtime      *runtimeowner.Conn
 	runtimeModel string
 	host         string
 }
@@ -48,7 +51,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if runtime, model := n.startRuntimeIn(ctx, name); runtime != nil {
 		opts.runtime, opts.runtimeModel = runtime, model
 		opts.AgentType = configuredAgent
-		l, own := runtime.launcherNamed(name)
+		l, own := runtime.LauncherNamed(name)
 		if own && opts.AgentType == "" {
 			opts.AgentType = l.Agent
 		}
@@ -70,7 +73,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if err := n.checkStartHost(kind); err != nil {
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "The session host cannot start this launcher.", nil)
 	}
-	if _, isRuntime := engineRuntimes[kind]; isRuntime {
+	if isRuntime := runtimeowner.IsEngine(kind); isRuntime {
 		// A launcher the engine does not have would run on another of its providers (one of the same kind, said on the
 		// answer, or its default): not the selected harness.
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "Choose a launcher offered by the active runtime.", nil)
@@ -93,20 +96,8 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "This computer does not offer that launcher.", nil)
 	}
 
-	opts.AgentType = configuredAgent
-	if opts.AgentType == "" && found >= 0 {
-		opts.AgentType = list[found].Agent
-	}
-	if opts.AgentType == "" {
-		opts.AgentType = launcherAgentType(name)
-	}
-	if isManaged {
-		opts.AgentType = managed.AgentType()
-	}
-	argv, codex := n.codexLauncher(ctx, name)
-	if codex {
-		opts.AgentType = "codex"
-	}
+	var codex, remote bool
+	opts.AgentType, codex, remote = n.workLauncher(ctx, name, configuredAgent, list, found, managed, isManaged)
 	family := agentexec.Family(opts.AgentType)
 	if !agentexec.WorkStartSupported(family, name, codex) {
 		return opts, sessionexec.Refusal("work_launcher_unavailable", "This harness cannot start through the selected launcher.", nil)
@@ -130,7 +121,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if !codex && opts.AgentType != "claude" {
 		return opts, nil
 	}
-	if codex && codexOnRemote(argv) {
+	if remote {
 		// The launcher-specific model probe starts a local app-server; it does
 		// not certify the remote server's catalog.
 		return opts, nil
@@ -214,4 +205,22 @@ func (o workStartOptions) validate(agent, model, prompt string, async bool) erro
 		return sessionexec.Refusal("work_prompt_required", "This harness needs a first message.", nil)
 	}
 	return nil
+}
+
+// workLauncher resolves catalog and managed entries before assigning
+// terminal capabilities. A remote launcher has no local model catalog.
+func (n *Node) workLauncher(ctx context.Context, name, agent string, list []proto.Launcher, found int, managed proto.ManagedLauncher, isManaged bool) (string, bool, bool) {
+	if agent == "" && found >= 0 {
+		agent = list[found].Agent
+	}
+	if agent == "" {
+		agent = launcherAgentType(name)
+	}
+	if isManaged {
+		agent = managed.AgentType()
+	}
+	if argv, ok := n.codexCommands().Launcher(ctx, name); ok {
+		return "codex", true, codexstart.OnRemote(argv)
+	}
+	return agent, false, false
 }

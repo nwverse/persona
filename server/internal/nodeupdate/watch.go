@@ -343,13 +343,34 @@ func startSystemSystemdWatchdog(backup, path, id string) error {
 	return startSystemdUnitWatchdog("--system", "system", backup, path, id)
 }
 
+// systemdUnitWatchdogArgs builds the systemd-run invocation for a transient rollback watchdog service.
+// Transient services inherit the systemd manager's global environment rather than the node's own unit drop-ins,
+// so UnsetEnvironment=GODEBUG clears removed knobs (such as GODEBUG=tlskyber=0 from /etc/profile.d on Go 1.24+)
+// before the Go watchdog binary starts.
+func systemdUnitWatchdogArgs(scopeFlag, backup, path, id string) []string {
+	return []string{
+		scopeFlag,
+		"--quiet",
+		"--collect",
+		"--no-block",
+		"--unit=persona-node-update-" + id,
+		"--property=Type=exec",
+		"--property=UnsetEnvironment=GODEBUG",
+		"--",
+		backup,
+		"node-update-watch",
+		path,
+		id,
+		"--managed-ready",
+	}
+}
+
 func startSystemdUnitWatchdog(scopeFlag, scopeName, backup, path, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), watchdogReadyLimit())
 	defer cancel()
 	var stderr limitedStderr
 	stderr.limit = maxSystemdRunStderr
-	cmd := exec.CommandContext(ctx, "systemd-run", scopeFlag, "--quiet", "--collect", "--no-block",
-		"--unit=persona-node-update-"+id, "--property=Type=exec", "--", backup, "node-update-watch", path, id, "--managed-ready")
+	cmd := exec.CommandContext(ctx, "systemd-run", systemdUnitWatchdogArgs(scopeFlag, backup, path, id)...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -60,12 +61,15 @@ func TestNorthStarWeeklyInterruptionsPerFinishedTodo(t *testing.T) {
 	for _, event := range events {
 		mustDo(t, database.AddWorkEvent(ctx, event))
 	}
-	for _, prior := range []Todo{
+	for _, prior := range []todobook.Todo{
 		{ID: "todo-cancelled", DoneAt: &closed, DoneBy: db.DoneByCancelled},
 		{ID: "todo-failed", DoneAt: &closed, StartError: "private launcher detail"},
 	} {
 		retry := closed.Add(time.Hour)
-		detail := reopenedDetail(&prior, db.TodoRow{UpdatedAt: retry})
+		var reopening Service
+		seedTodoMap(&reopening, map[string]*todobook.Todo{prior.ID: &prior})
+		reopened, _ := reopening.book().PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(prior.ID), todobook.WithRowUpdateRequestRow(db.TodoRow{UpdatedAt: retry})))
+		detail := reopened.ReopenedEvent()
 		mustDo(t, database.AddWorkEvent(ctx, db.WorkEvent{At: retry, Kind: todoReopenedEvent, Detail: detail}))
 	}
 

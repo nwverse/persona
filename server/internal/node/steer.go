@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -25,25 +26,23 @@ func (n *Node) steerBlocked(id string) bool {
 			return true
 		}
 	}
-	return n.runtimes != nil && n.runtimes.activeCompaction(id) != nil
+	return n.runtimes != nil && n.runtimes.Compacting(id)
 }
 
 // steerRuntime returns whether the send should carry native steer. A runtime
 // with no native steer must acknowledge an interrupt or publish a settled row.
-func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assistant bool) (bool, error) {
-	row, _ := h.row(id)
+func (n *Node) steerRuntime(ctx context.Context, h *runtimeowner.Conn, id string, assistant bool) (bool, error) {
+	row, _ := h.Row(id)
 	if row.BlocksSteer() || n.SteerBlocked(id) {
 		return false, nil
 	}
-	agy := h.traits().companionSteer
+	agy := h.Traits().CompanionSteer
 	if row.Status != proto.StatusWorking {
 		// The Assistant companion owns the active prompt. Its row may still
 		// describe the previous reply when it receives the follow-up.
 		return assistant && agy, nil
 	}
-	h.mu.Lock()
-	caps := h.hello.Caps
-	h.mu.Unlock()
+	caps := h.Facts().Hello().Caps
 	if agy || caps.Steer {
 		return true, nil
 	}
@@ -54,7 +53,7 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assi
 		outcome, err := n.interruptRuntimeTurn(ctx, h, id, false, "steer", "steer_interrupt")
 		return outcome == agentexec.InterruptSettled, err
 	}, func(context.Context) bool {
-		current, ok := h.row(id)
+		current, ok := h.Row(id)
 		return ok && sessionexec.AtRest(current.Status)
 	})
 }

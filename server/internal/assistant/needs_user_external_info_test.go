@@ -53,14 +53,14 @@ func TestGoldenNeedsUserExternalInfo(t *testing.T) {
 	}
 }
 
-func setupNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, Todo, func() []string, func() []string) {
+func setupNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo, func() []string, func() []string) {
 	t.Helper()
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
 	return newNeedsUserTaskWithLark(t, st)
 }
 
-func newNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, Todo, func() []string, func() []string) {
+func newNeedsUserTaskWithLark(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo, func() []string, func() []string) {
 	t.Helper()
 	s, f, todo, posts, _ := conclusionServiceOn(t, st, false)
 	var mu sync.Mutex
@@ -372,7 +372,7 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 		needsLarkLayer(t) // the topic's message is the lark module's
 		ctx := context.Background()
 		s, f, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
-		th := TodoThread{Channel: channel.Feishu, ChatID: "oc_group1", ThreadID: "omt_thread1", Title: "Rollout topic"}
+		th := db.TodoThread{Channel: channel.Feishu, ChatID: "oc_group1", ThreadID: "omt_thread1", Title: "Rollout topic"}
 		if _, err := s.bindThread(ctx, todo.ID, th, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -406,9 +406,7 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 		s, f, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
 		prereq, err := s.createTodo(ctx, "Prepare rollout checklist", "Prepare checklist", "conv1", "")
 		mustDo(t, err)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].After = []string{prereq.ID}
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.After = []string{prereq.ID} })
 		beforeNotices := len(f.notices())
 
 		if _, err := s.reviewDoneTodo(ctx, prereq.ID, "checklist ready", true); err != nil {

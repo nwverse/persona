@@ -17,7 +17,7 @@ func (s *Service) foldPlacement(machine, sid string) (underMachine, under, as, s
 
 func (s *Service) reviewerHiddenFor(machine string) map[string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
-	return s.todos.reviewersOn(machine, rev, keys)
+	return s.book().ReviewersOn(machine, rev, keys)
 }
 
 // foldSeedMachine builds lightweight fold entries for another machine that has not yet entered foldMeta (for instance
@@ -31,11 +31,7 @@ func (s *Service) foldSeedMachine(machine string, opts ...inventoryOption) []fle
 		return nil
 	}
 	rows := s.decorateInventory(machine, raw, false, opts...)
-	if snap := s.agentArchives.snapshot.Load(); snap != nil {
-		release := s.agentArchives.snapshot.Read()
-		archiveread.MarkSessions(machine, rows, *snap, nil, 0)
-		release()
-	}
+	s.agentArchives.Published().MarkRows(machine, rows)
 	for i := range rows {
 		rows[i].SetHiddenByDirectory(s.hiddenByDirectory(machine, rows[i]))
 	}
@@ -117,7 +113,7 @@ func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session
 	}
 	s.agentPrefs().ApplyHiddenSessions(machine, list)
 	hidden := s.reviewerHiddenFor(machine)
-	todoOrigins := s.todos.sessionIndex().Origins()
+	todoOrigins := s.book().SessionIndex().Origins()
 
 	s.fleet.foldBook.FoldWithRetained(
 		machine, list, hidden, todoOrigins,

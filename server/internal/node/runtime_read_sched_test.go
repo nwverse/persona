@@ -11,12 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestNodeRuntimeBackfillSerializedYieldsToForegroundAndPropagatesCancel(t *testing.T) {
 	n, _ := testNode(t)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	nodeConn, rtConn := net.Pipe()
 	t.Cleanup(func() {
 		_ = nodeConn.Close()
@@ -94,10 +95,7 @@ func TestNodeRuntimeBackfillSerializedYieldsToForegroundAndPropagatesCancel(t *t
 	go func() { _ = rtPeer.Serve(ctx, rtConn) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeConn) }()
 
-	h := &runtimeConn{peer: nodePeer}
-	h.hello.Name = "Antigravity"
-	h.hello.Runtime, h.hello.Agent = "agy", "agy"
-	saidHello(h)
+	h := linkRuntime(t, n.runtimes, nodePeer, 0, runtimewire.Hello{Runtime: "agy", Agent: "agy", Name: "Antigravity"})
 
 	callItems := func(callCtx context.Context, raw string) error {
 		var p runtimeCallParams
@@ -202,7 +200,7 @@ func TestNodeRuntimeBackfillSerializedYieldsToForegroundAndPropagatesCancel(t *t
 
 func TestNodeRuntimeItemAndImageEnterForegroundGate(t *testing.T) {
 	n, _ := testNode(t)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	nodeConn, rtConn := net.Pipe()
 	t.Cleanup(func() {
 		_ = nodeConn.Close()
@@ -240,10 +238,7 @@ func TestNodeRuntimeItemAndImageEnterForegroundGate(t *testing.T) {
 	go func() { _ = rtPeer.Serve(ctx, rtConn) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeConn) }()
 
-	h := &runtimeConn{peer: nodePeer}
-	h.hello.Name = "Antigravity"
-	h.hello.Runtime, h.hello.Agent = "agy", "agy"
-	saidHello(h)
+	h := linkRuntime(t, n.runtimes, nodePeer, 0, runtimewire.Hello{Runtime: "agy", Agent: "agy", Name: "Antigravity"})
 
 	// Hold a foreground session.item in flight.
 	itemDone := make(chan error, 1)

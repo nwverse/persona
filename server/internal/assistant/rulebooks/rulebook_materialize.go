@@ -78,7 +78,7 @@ func (c *Component) rulebookViewChanged(slug string) {
 	v := &c.views
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !c.host.Running() && v.push == nil {
+	if !c.isRunning() && v.push == nil {
 		return // not running (Run): the first check pushes every view when it starts
 	}
 	if v.timers == nil {
@@ -194,7 +194,7 @@ func (c *Component) pushRulebookView(ctx context.Context, slug, reason string, f
 	defer c.views.pushing.Unlock()
 	machine := string(cfg.Materialize.MachineID)
 	// The owner's personal rules go only to the owner's own computer (as ownersPersonal decides for conversations).
-	personal := machine == c.host.OwnMachine(ctx)
+	personal := machine == c.host.Settings(ctx).ownMachine
 	entries, err := c.Entries(ctx, slug, personal)
 	if err != nil {
 		c.host.Logf("rulebooks: view of %s not rendered: %v", slug, err)
@@ -274,7 +274,7 @@ func (c *Component) materializeRulebookNow(ctx context.Context, cfg assistantwir
 		delete(c.views.timers, slug)
 	}
 	c.views.mu.Unlock()
-	personal := machine == c.host.OwnMachine(ctx)
+	personal := machine == c.host.Settings(ctx).ownMachine
 	entries, err := c.Entries(ctx, slug, personal)
 	if err != nil {
 		c.views.mu.Lock()

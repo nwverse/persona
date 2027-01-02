@@ -9,7 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -84,11 +85,13 @@ func TestStoppedRuntimeRowIsUnchanged(t *testing.T) {
 					`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
 				// A runtime takeover can leave the old terminal in the node's state.
 				recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-				n.runtimes = newRuntimeRegistry()
+				n.runtimes = newRuntimeDir()
 				if ownership == "known" {
-					n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
+					rememberRuntimeSession(t, n.runtimes, proto.EnginePaseo, "Paseo", sidA)
 				} else {
-					n.runtimes.unlisted = map[string]runtimereg.Unlisted{proto.EnginePaseo: {Set: map[string]bool{sidA: true}}}
+					h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
+					n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(nil).WithExtras(&runtimewire.RowExtras{Unlisted: map[string]bool{sidA: true}, UnlistedSaid: true}), nil)
+					n.runtimes.Remove(h)
 				}
 				row := byID(listSessions(t, n))[sidA]
 				if row.SessionID != sidA || row.Status != proto.StatusOffline || row.Capabilities != nil || row.ReadOnlyReason != "" {

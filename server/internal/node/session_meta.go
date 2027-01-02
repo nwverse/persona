@@ -278,7 +278,7 @@ func readQuickMeta(path string, st os.FileInfo) quickMeta {
 // the node's zst opener, prompt-title helper and Codex context-sample carryover.
 func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	got := transcripttail.ReadQuickMetaSince(path, st, prev.toTail(), transcripttail.ReadHooks{
-		OpenZst:           codexRolloutReader,
+		OpenZst:           transcript.OpenRollout,
 		PromptTitle:       promptTitle,
 		CarryCodexContext: codexhistory.CarryContextSample,
 	})
@@ -585,4 +585,15 @@ func promptTitle(first string) string {
 		r = append(r[:40], '…')
 	}
 	return string(r)
+}
+
+// forgetMeta has the next look at the transcript at path read what was written since the last read, even within
+// metaMinInterval.
+func (n *Node) forgetMeta(path string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if m, ok := n.transcriptMetaCache.Metas().Get(path); ok {
+		m.readAt = time.Time{}
+		n.transcriptMetaCache.Metas().Put(path, m)
+	}
 }

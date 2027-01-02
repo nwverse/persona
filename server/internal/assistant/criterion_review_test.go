@@ -15,10 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func seedCriterionEvidence(t *testing.T, s *Service, task Todo) Todo {
+func seedCriterionEvidence(t *testing.T, s *Service, task todobook.Todo) todobook.Todo {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Minute)
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		v.ApplyChecks(completeReviewChecks(task), at, "supervisor:conv1")
 		v.Criteria[0].Artifacts = []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/12", HeadOid: "old-head"}}
 		v.Criteria[1].Artifacts = []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindDeploy, Build: "build-1"}}
@@ -101,14 +101,14 @@ func TestCriterionMergedProofRemainsSatisfied(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(map[bool]string{false: "provider facts", true: "observation cache"}[cached], func(t *testing.T) {
 			artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/12", HeadOid: "checked-head", Stale: true}
-			task := Todo{}
+			task := todobook.Todo{}
 			if cached {
 				task.CriterionObservations = []assistantwire.CriterionArtifact{{Kind: artifact.Kind, URL: artifact.URL, CurrentHeadOid: "merge-head", ObservedState: "merged", ObservedAt: at.Format(time.RFC3339Nano), VersionChangedAt: at.Format(time.RFC3339Nano)}}
 			} else {
 				task.OtherPRs = []stages.TodoPRStatus{{URL: artifact.URL, State: "merged", HeadOID: "merge-head", CheckedAt: at}}
 			}
 			proofAt := at.Add(-time.Hour)
-			result := criterionView(task, db.TodoCriterion{State: "met", EvidenceAt: &proofAt, Artifacts: []assistantwire.CriterionArtifact{artifact}})
+			result := todobook.CriterionView(task, db.TodoCriterion{State: "met", EvidenceAt: &proofAt, Artifacts: []assistantwire.CriterionArtifact{artifact}})
 			if result.State != "met" || result.Artifacts[0].Stale {
 				t.Fatalf("terminal merge invalidated checked proof: %+v", result)
 			}
@@ -119,7 +119,7 @@ func TestCriterionMergedProofRemainsSatisfied(t *testing.T) {
 func TestCriterionReturnFreezeRejectsExpiredUnreturnedEvidence(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	task = seedCriterionEvidence(t, s, task)
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		v.Criteria[1].ReturnPending = true
 		return true
 	})
@@ -128,7 +128,7 @@ func TestCriterionReturnFreezeRejectsExpiredUnreturnedEvidence(t *testing.T) {
 	}
 	s.observeCriterionPR(context.Background(), task.ID, stages.TodoPRStatus{URL: task.Supervision.Criteria[0].Artifacts[0].URL, HeadOID: "changed-head", State: "open", CheckedAt: time.Now().UTC()})
 	before := todoNow(s, task.ID)
-	if before.Supervision.Criteria[0].Artifacts[0].Stale || criterionView(before, before.Supervision.Criteria[0]).State != "pending" {
+	if before.Supervision.Criteria[0].Artifacts[0].Stale || todobook.CriterionView(before, before.Supervision.Criteria[0]).State != "pending" {
 		t.Fatal("fixture must have only read-time expiry")
 	}
 	raw, _ := json.Marshal(map[string]any{"todo_id": task.ID, "verdict": todobook.ReviewAccepted, "user_check": true, "note": "Verify returned criterion", "checks": completeReviewChecks(before)})

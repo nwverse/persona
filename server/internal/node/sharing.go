@@ -95,7 +95,7 @@ func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string
 	if runtimeTranscript != "" && (n.isAssistantSession(runtimeTranscript) || n.ownedAssistantSource(runtimeTranscript)) {
 		return true
 	}
-	if s, _, ok := n.runtimes.rowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
+	if s, _, ok := n.runtimes.RowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
 		return true
 	}
 	return path != "" && compat.IsAssistantTranscript(path)

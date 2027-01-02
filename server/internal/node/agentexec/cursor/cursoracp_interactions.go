@@ -571,7 +571,7 @@ func (b *cursorACPBridge) handleACPPermission(ctx context.Context, s *cursorACPS
 	// when allowed by permission mode, user's read-only ~/.cursor/cli-config.json rules, safe read-only defaults,
 	// or a verified bound read-only Persona session invoking a narrow internal report signal.
 	readonlyBound := b.isReadonlyReportBound(bind, verifiedPersonaMCP)
-	if allowOnceID != "" && cursorACPAutoApproveWithPolicy(mode, toolName, toolInput, cwd, b.home, readonlyBound) {
+	if allowOnceID != "" && cursorACPAutoApproveWithPolicy(mode, toolName, toolInput, cwd, b.home, readonlyBound, b.readonlyPolicy) {
 		return acpPermissionSelected(allowOnceID), nil
 	}
 

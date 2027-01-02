@@ -20,7 +20,7 @@ func refreshFixture(t *testing.T) (*Component, refreshSlotHost, *db.DB, *db.Assi
 		t.Fatal(err)
 	}
 	runner := refreshSlotHost{slotHost{host, page.ID}, make(chan struct{}, 4), make(chan struct{}, 4)}
-	service := New(runner)
+	service := runner.newComponent()
 	t.Cleanup(func() { service.cancelPageRefresh(page.ID) })
 	grantStreak(t, service, page.ID)
 	return service, runner, database, page

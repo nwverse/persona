@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -94,7 +95,7 @@ func TestAgyTaskSuccessorKeepsWorkflowCommandBeforeHandoff(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo-agy-successor", Title: "Ship"}
+	todo := todobook.Todo{ID: "todo-agy-successor", Title: "Ship"}
 	putTodo(s, todo)
 	last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code", Launcher: "agy",
 		Agent: agentprompt.Antigravity, LastText: "half done"}

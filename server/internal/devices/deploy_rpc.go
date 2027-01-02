@@ -100,6 +100,7 @@ func (s *nodeUpdateChunkSizer) clamp(n int) int {
 var (
 	nodeUpdateConfirmTimeout      = 2 * time.Minute
 	nodeUpdateConfirmPoll         = time.Second
+	nodeUpdateReconnectTimeout    = nodeupdate.ConfirmTimeout + 30*time.Second
 	nodeUpdateTransferStepTimeout = 2 * time.Minute
 	switchingSendMaxWait          = 60 * time.Second
 	switchingSendQueueMax         = 128
@@ -1361,18 +1362,56 @@ func (m *Machine) confirmSessionHostDeployment(
 	if poll <= 0 {
 		poll = time.Second
 	}
-	deadline, cancel := context.WithTimeout(ctx, timeout)
+	reconnectTimeout := nodeUpdateReconnectTimeout
+	if reconnectTimeout <= 0 {
+		reconnectTimeout = nodeupdate.ConfirmTimeout + 30*time.Second
+	}
+	// The ordinary deadline judges an online replacement's handover evidence. Once the committed replacement is
+	// offline, give the Link/relay path a separate bounded window to reconnect instead of reporting node_offline
+	// before the new process can be observed.
+	overall, cancel := context.WithTimeout(ctx, timeout+reconnectTimeout)
 	defer cancel()
+	confirmDeadline := time.Now().Add(timeout)
+	var offlineSince time.Time
+	var reconnectedAt time.Time
+	lastPeer := commitPeer
+	offlineWaitLogged := false
 	var lastConfirmErr error
 	for {
 		m.mu.Lock()
 		peer, online, info := m.peer, m.online, m.info
+		if peer != nil && peer != lastPeer {
+			// A fast replacement can swap the peer between polls without observing offline. Start the same
+			// bounded late-reconnect window for that peer/instance change.
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			}
+			reconnectedAt = time.Now()
+		}
+		lastPeer = peer
 		m.mu.Unlock()
+		peerDead := peer == nil
+		if peer != nil {
+			select {
+			case <-peer.Done():
+				peerDead = true
+			default:
+			}
+		}
+		disconnected := !online || peerDead
+		if disconnected {
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			}
+			reconnectedAt = time.Time{}
+		} else if !offlineSince.IsZero() && reconnectedAt.IsZero() {
+			reconnectedAt = time.Now()
+		}
 		// Reattachment, verification, or an in-place failure/rollback (before process replacement)
 		// may update node.info after commit. Refresh node.info on every poll while handover is not
 		// yet verified so both completion and same-peer failures surface immediately.
 		if online && peer != nil && verifySessionHostHandover(info, record) != nil {
-			query, qcancel := context.WithTimeout(deadline, 10*time.Second)
+			query, qcancel := context.WithTimeout(overall, 10*time.Second)
 			refreshed, err := buswire.Call(query, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
 			qcancel()
 			if err == nil && refreshed.Version != "" {
@@ -1381,6 +1420,7 @@ func (m *Machine) confirmSessionHostDeployment(
 					m.info, info = refreshed, refreshed
 				} else {
 					online = false
+					disconnected = true
 				}
 				m.mu.Unlock()
 				m.d.changed()
@@ -1398,7 +1438,7 @@ func (m *Machine) confirmSessionHostDeployment(
 			if err := m.d.CheckDevelopmentTarget(ctx, record.Development); err != nil {
 				return err
 			}
-			if err := confirmNodeUpdate(deadline, peer, record.Target); err == nil {
+			if err := confirmNodeUpdate(overall, peer, record.Target); err == nil {
 				return nil
 			} else {
 				lastConfirmErr = nextConfirmError(lastConfirmErr, err)
@@ -1411,7 +1451,10 @@ func (m *Machine) confirmSessionHostDeployment(
 		case err := <-preflightFailed:
 			timer.Stop()
 			return err
-		case <-deadline.Done():
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-overall.Done():
 			timer.Stop()
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1421,6 +1464,30 @@ func (m *Machine) confirmSessionHostDeployment(
 			m.mu.Unlock()
 			return sessionHostTimeoutError(finalInfo, finalOnline, record, lastConfirmErr)
 		case <-timer.C:
+			if time.Now().Before(confirmDeadline) {
+				continue
+			}
+			if !disconnected {
+				// A replacement that reconnects after the online deadline may still be finishing handover
+				// (missing/empty report is transient). Continue refreshing within the same bounded reconnect window.
+				lateReconnect := !offlineSince.IsZero() && !reconnectedAt.IsZero()
+				reconnectWindowOpen := offlineSince.IsZero() || time.Now().Before(offlineSince.Add(reconnectTimeout))
+				if !lateReconnect || !reconnectWindowOpen {
+					m.mu.Lock()
+					finalInfo, finalOnline := m.info, m.online
+					m.mu.Unlock()
+					return sessionHostTimeoutError(finalInfo, finalOnline, record, lastConfirmErr)
+				}
+			} else if time.Since(offlineSince) >= reconnectTimeout {
+				m.mu.Lock()
+				finalInfo, finalOnline := m.info, m.online
+				m.mu.Unlock()
+				return sessionHostTimeoutError(finalInfo, finalOnline, record, lastConfirmErr)
+			}
+			if !offlineWaitLogged {
+				offlineWaitLogged = true
+				m.d.logf("[%s] node update confirmation waiting for the replacement to reconnect", m.cfg.ID)
+			}
 		}
 	}
 }

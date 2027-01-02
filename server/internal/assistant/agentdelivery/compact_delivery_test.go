@@ -1,12 +1,50 @@
 package agentdelivery
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"pgregory.net/rapid"
 )
+
+type draftWrite func(context.Context, string, string, string, []byte) error
+
+func (put draftWrite) PutSystemEventPayload(ctx context.Context, machine, session, id string, payload []byte) error {
+	return put(ctx, machine, session, id, payload)
+}
+
+func TestRapidCompactDraftScope(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		machine := rapid.SampledFrom([]string{"", "caller"}).Draw(rt, "machine")
+		sender := rapid.SampledFrom([]string{"", "sender"}).Draw(rt, "session")
+		allowed := rapid.Bool().Draw(rt, "allowed")
+		delivery := rapid.SampledFrom([]string{"none", "unknown", "yes", ""}).Draw(rt, "delivery")
+		data, _ := json.Marshal(map[string]string{"delivered": delivery})
+		refusal := &rpc.Error{Code: proto.CodeCompactFailed, Message: "no checkpoint", Data: data}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		writes := 0
+		put := draftWrite(func(ctx context.Context, m, s, id string, body []byte) error {
+			writes++
+			if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || m != machine || s != sender || id == "" || string(body) != "private words" {
+				rt.Fatal("unbounded, cancelled or incorrectly scoped draft")
+			}
+			return nil
+		})
+		err := KeepUnsentText(ctx, refusal, machine, sender, "attempt", "private words", put,
+			func(_ context.Context, m, s string) bool { return allowed && m == machine && s == sender })
+		want := delivery == "none" && machine != "" && sender != "" && allowed
+		if !errors.Is(err, refusal) || strings.Contains(err.Error(), "private words") || writes > 1 ||
+			(writes == 1) != want || strings.Contains(err.Error(), "expand_event") != want {
+			rt.Fatalf("draft writes %d, receipt %v", writes, err)
+		}
+	})
+}
 
 func TestParseCompactDeliveryEventAndFormatting(t *testing.T) {
 	if _, ok := ParseCompactDeliveryEvent(json.RawMessage(`{"session_id":""}`)); ok {

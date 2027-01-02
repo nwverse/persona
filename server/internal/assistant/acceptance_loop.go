@@ -78,7 +78,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return reconcile.Snapshot{}, err
 	}
-	t, ok := s.todoNow(row.ID)
+	t, ok := s.book().Now(row.ID)
 	if !ok {
 		return reconcile.Snapshot{}, db.ErrTodoNotFound
 	}
@@ -96,14 +96,9 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	out.WhyOwner = ask.WhyOwner
 	out.PendingAccept = ok && ask.AcceptedAt.IsZero()
 	out.OutsidePending = ok && ask.OutsideID != "" && ask.AcceptedAt.IsZero() && ask.WithdrawnAt.IsZero()
-	s.todos.mu.RLock()
-	for id := range s.todos.childrenByTodo[row.ID] {
-		if child := s.todos.todos[id]; child != nil && child.DoneAt == nil {
-			out.OpenChildren = true
-			break
-		}
+	if s.book().HasOpenChild(row.ID) {
+		out.OpenChildren = true
 	}
-	s.todos.mu.RUnlock()
 	statuses := slices.Clone(t.OtherPRs)
 	if t.PRStatus != nil {
 		statuses = append(statuses, *t.PRStatus)
@@ -272,7 +267,7 @@ func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([
 	total := 0
 	for _, id := range list {
 		a := waiting[id]
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if f := s.acceptSweepHook; f != nil {
 			f(id)
 		}

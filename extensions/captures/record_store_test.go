@@ -53,8 +53,31 @@ func (h *memoryRecordHub) RecordsGet(_ context.Context, p wire.RecordsGetParams)
 func (h *memoryRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	var lower, upper []byte
+	if p.LowerB64 != "" {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(p.LowerB64)
+		if err != nil || len(decoded) > ext.RecordSortKeyBytes {
+			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
+		}
+		lower = decoded
+	}
+	if p.UpperB64 != "" {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(p.UpperB64)
+		if err != nil || len(decoded) > ext.RecordSortKeyBytes {
+			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
+		}
+		upper = decoded
+	}
 	rows := make([]wire.StorageRecord, 0, len(h.rows[p.Collection]))
 	for _, row := range h.rows[p.Collection] {
+		sortKey, _ := base64.StdEncoding.DecodeString(row.SortKeyB64)
+		// Match the real Hub: Lower is inclusive and Upper is exclusive in both orders.
+		if lower != nil && bytes.Compare(sortKey, lower) < 0 {
+			continue
+		}
+		if upper != nil && bytes.Compare(sortKey, upper) >= 0 {
+			continue
+		}
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool {

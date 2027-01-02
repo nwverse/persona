@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -25,15 +26,13 @@ func githubIssueItem(id string) *record.InboxItem {
 }
 
 // judgeTodo makes an open task with notes for the judge.
-func judgeTodo(t *testing.T, h *inboxHub, title, notes string) Todo {
+func judgeTodo(t *testing.T, h *inboxHub, title, notes string) todobook.Todo {
 	t.Helper()
 	todo, err := h.Service.createTodo(context.Background(), title, "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[todo.ID].Notes = notes
-	h.Service.todos.mu.Unlock()
+	bookEditRow(h.Service, todo.ID, func(t *todobook.Todo) { t.Notes = notes })
 	return todo
 }
 
@@ -45,7 +44,7 @@ func TestInboxJudgeGitHubItemNeedsItsRepository(t *testing.T) {
 			ctx := context.Background()
 			h := agentHub(t)
 			other := judgeTodo(t, h, "Session coverage wrap-up", "Fix the coverage reports from the chat group: AI coding sessions")
-			var mine Todo
+			var mine todobook.Todo
 			if named {
 				mine = judgeTodo(t, h, "Fix idle status dots", "Bug in https://github.com/example/project/issues/9: the node's status")
 			}
@@ -181,7 +180,7 @@ func TestInboxScopeOf(t *testing.T) {
 	if _, none := inboxlink.Scope(&record.InboxItem{}); repo != "example/project" || len(keys) != 0 || len(none) != 0 {
 		t.Errorf("repo tag: %s %v", repo, keys) // the cases are with taskapp.ResolveInboxScope
 	}
-	if !taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
+	if !taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
 		t.Error("taskOfRepo by working directory")
 	}
 }

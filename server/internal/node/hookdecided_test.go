@@ -17,19 +17,19 @@ import (
 
 const decidedSession = "33333333-3333-4333-8333-333333333333"
 
-func decidedInput(cmd string) hookInput {
+func decidedInput(cmd string) hookwire.Input {
 	b, _ := json.Marshal(map[string]any{"command": cmd, "description": "remove the views"})
-	return hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "Bash", ToolInput: b,
+	return hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "Bash", ToolInput: b,
 		PermissionMode: "bypassPermissions"}
 }
 
-func runPermissionHook(t *testing.T, n *Node, in hookInput) (out any, took time.Duration) {
+func runPermissionHook(t *testing.T, n *Node, in hookwire.Input) (out any, took time.Duration) {
 	t.Helper()
 	raw, _ := json.Marshal(in)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+	out, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestAnotherHooksAnswerIsUsedOnce(t *testing.T) {
 	otherSession := in
 	otherSession.SessionID = "44444444-4444-4444-8444-444444444444"
 	otherInput := decidedInput("npm test -- --watch")
-	for name, c := range map[string]hookInput{"another session": otherSession, "another input": otherInput} {
+	for name, c := range map[string]hookwire.Input{"another session": otherSession, "another input": otherInput} {
 		before := len(fh.interactions())
 		if out, _ := runPermissionHook(t, n, c); out == nil || len(fh.interactions()) != before+1 {
 			t.Fatalf("%s: out %v, %d cards", name, out, len(fh.interactions()))
@@ -198,8 +198,8 @@ func TestAnotherHookAnswersAsTheHubGoesAway(t *testing.T) {
 	var cut error
 	ctx := hooks.WithWaiting(t.Context(), nil, func(_ bool, err error) { cut = err; n.toolGate.Authorizer().Decide(in, time.Now()) })
 	raw, _ := json.Marshal(in)
-	out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
-	if out != nil || err != nil || !errors.Is(cut, errNodeGone) || len(fh.interactions()) != 1 {
+	out, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
+	if out != nil || err != nil || !errors.Is(cut, hooks.ErrDisconnected) || len(fh.interactions()) != 1 {
 		t.Fatalf("out %v, %v after the ask ended in %v, %d cards", out, err, cut, len(fh.interactions()))
 	}
 }
@@ -207,7 +207,7 @@ func TestAnotherHookAnswersAsTheHubGoesAway(t *testing.T) {
 // hook.decided on the socket: only a PermissionRequest of a real session counts.
 func TestHookDecidedOnTheSocket(t *testing.T) {
 	n := codexTestNode(t)
-	send := func(in hookInput) map[string]any {
+	send := func(in hookwire.Input) map[string]any {
 		t.Helper()
 		a, b := net.Pipe()
 		defer a.Close()
@@ -225,7 +225,7 @@ func TestHookDecidedOnTheSocket(t *testing.T) {
 	}
 	bad := decidedInput("ls")
 	bad.HookEventName = "PreToolUse"
-	kept := func(in hookInput) bool {
+	kept := func(in hookwire.Input) bool {
 		_, answered, stop := n.toolGate.Authorizer().Watch(context.Background(), in)
 		defer stop()
 		return answered()
@@ -249,7 +249,7 @@ func TestQuestionPermissionRequestWaitsForPhone(t *testing.T) {
 	}
 	q, _ := json.Marshal(map[string]any{"questions": []any{map[string]any{"question": "Which color?", "header": "Color",
 		"options": []any{map[string]any{"label": "Red"}, map[string]any{"label": "Blue"}}}}})
-	in := hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion", ToolInput: q,
+	in := hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion", ToolInput: q,
 		PermissionMode: "bypassPermissions"}
 	out, took := runPermissionHook(t, n, in)
 	if out == nil || len(fh.interactions()) != 1 || took > time.Second {

@@ -2,10 +2,12 @@ package assistant
 
 import (
 	"context"
-	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"path"
 	"slices"
 	"strings"
+
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
@@ -41,7 +43,7 @@ func (s *Service) interactionSessionIsAssistant(machine string, sess proto.Sessi
 
 // cachedDirectorySessionSupervised checks active task supervision strictly from loaded in-memory todo state (zero DB).
 func (s *Service) cachedDirectorySessionSupervised(machine, sid string) (supervised, loaded bool) {
-	return s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
+	return s.book().SupervisionStatus([2]string{s.canonical(machine), sid})
 }
 
 // cachedHiddenByDirectory evaluates agents.hidden_dirs strictly from in-memory caches (zero DB, zero hub RPC).
@@ -228,7 +230,7 @@ func (s *Service) cachedDirectionTitle(cfg Settings, sid string, stored titleboo
 		return "", "", false
 	}
 	d, known, loaded := s.directions().Cached(sid)
-	if !loaded || d.Outside != nil {
+	if !loaded || !d.NamesConversation() {
 		return "", "", false
 	}
 	if known {
@@ -494,7 +496,7 @@ func (s *Service) feishuDirections(ctx context.Context) map[string]string {
 
 // feishuDirection names the conversation responsible for the work. The main
 // conversation and its background supervisor share the Persona direction.
-func (s *Service) feishuDirection(ctx context.Context, t Todo, names map[string]string) string {
+func (s *Service) feishuDirection(ctx context.Context, t todobook.Todo, names map[string]string) string {
 	supervisor := t.Origin
 	if t.Supervision != nil {
 		supervisor = t.Supervision.Supervisor

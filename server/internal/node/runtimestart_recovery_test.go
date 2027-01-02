@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -89,7 +90,7 @@ func TestRuntimeRowsSayWhichSessionsPersonaStarted(t *testing.T) {
 	if got := listed(t, n); !got["paseo-mine"].StartedByPersona || got["paseo-theirs"].StartedByPersona {
 		t.Fatalf("started_by_persona: mine %v, theirs %v", got["paseo-mine"].StartedByPersona, got["paseo-theirs"].StartedByPersona)
 	}
-	daemon := saidHello(&runtimeConn{daemon: "dmn", hello: runtimeHello{Runtime: "dmn"}})
+	daemon := linkDaemon(t, newRuntimeDir(), nil, "dmn", runtimewire.Hello{Runtime: "dmn"})
 	if rows := normalizeRuntimeSessions(daemon, []proto.Session{{SessionID: "dmn.s1", StartedByPersona: true}}); rows[0].StartedByPersona {
 		t.Fatal("a daemon's session said Persona started it")
 	}
@@ -117,7 +118,7 @@ func TestRuntimeRowsOnlyStartingAreNotRemembered(t *testing.T) {
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{}})
 	waitFor(t, "off the list", func() bool { _, ok := listed(t, n)["paseo-ran"]; return !ok })
 	for id, want := range map[string]bool{sdkSession: false, "paseo-failed": false, "paseo-ran": true} {
-		if _, _, known := n.runtimes.belongs(id); known != want {
+		if _, _, known := n.runtimes.Belongs(id); known != want {
 			t.Errorf("%s remembered as the runtime's: %v, want %v", id, known, want)
 		}
 	}
@@ -232,14 +233,12 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 		t.Fatalf("watched with %v", w)
 	}
 	// The runtime was asked to watch it already, so its list asks for no second watch (setSessions' rewatch).
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(proto.EnginePaseo)
-	n.runtimes.mu.Unlock()
+	h := n.runtimes.Runtime(proto.EnginePaseo)
 	n.mu.Lock()
 	before := n.watchBook.ActiveValue(sdkSession)
 	n.mu.Unlock()
-	if h == nil || !n.runtimes.watches.Load().On(h.serial, sdkSession) || before == nil {
-		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.watches.Load().On(h.serial, sdkSession), before != nil)
+	if h == nil || !n.runtimes.Book().On(h.Serial(), sdkSession) || before == nil {
+		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.Book().On(h.Serial(), sdkSession), before != nil)
 	}
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
 	// The node takes a runtime's events in order, each before the request that follows it: once this request is

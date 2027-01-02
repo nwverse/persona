@@ -32,11 +32,11 @@ func enableCoreTaskReads(t *testing.T, s *Service) {
 	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", true) })
 }
 
-func createLegacyTask(t *testing.T, e *todoEnv, title string) Todo {
+func createLegacyTask(t *testing.T, e *todoEnv, title string) todobook.Todo {
 	t.Helper()
 	body, err := json.Marshal(map[string]string{"title": title, "item_type": db.ItemTypeTask})
 	mustDo(t, err)
-	return decodeTaskReply[struct{ Todo Todo }](t, e.must(http.MethodPost, "/api/v1/todos", string(body))).Todo
+	return decodeTaskReply[struct{ Todo todobook.Todo }](t, e.must(http.MethodPost, "/api/v1/todos", string(body))).Todo
 }
 
 func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
@@ -98,7 +98,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 				DoneAt *time.Time `json:"done_at"`
 			}
 		}
-		var legacy struct{ Todo Todo }
+		var legacy struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(e.must(http.MethodGet, oldPath, "").Body.Bytes(), &legacy); err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +145,7 @@ func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 			quiet.ID:    {Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Review the draft"},
 		}
 		for id, ask := range asks {
-			if _, _, err := e.s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
+			if _, _, err := e.s.updateSupervision(t.Context(), id, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewNeedsUser
 				return true
 			}); err != nil {
@@ -251,7 +251,7 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 	for _, review := range []struct{ id, state string }{
 		{decision.ID, todobook.ReviewNeedsUser}, {verification.ID, todobook.ReviewUserCheck}, {supervisor.ID, todobook.ReviewPending},
 	} {
-		if _, _, err := e.s.updateSupervision(ctx, review.id, func(v *Supervision) bool {
+		if _, _, err := e.s.updateSupervision(ctx, review.id, func(v *todobook.Supervision) bool {
 			v.State = review.state
 			return true
 		}); err != nil {
@@ -439,9 +439,7 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 
 	const current = "https://github.com/example/demo/pull/12"
 	const earlier = "https://github.com/example/demo/pull/11"
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[task.ID].Origin = "example"
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, task.ID, func(t *todobook.Todo) { t.Origin = "example" })
 	e.s.publishRuntimeStage(task.ID, stages.TodoStage{
 		Stage: "develop", Kind: "code", PR: current, PRs: []string{earlier},
 		PRStatus:        &stages.TodoPRStatus{URL: current, State: "open", Review: "approved", Checks: "success"},
@@ -449,7 +447,7 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 		Delivery:        &stages.TodoDelivery{State: stages.DeliveryPR},
 	})
 	detail := decodeTaskReply[taskDetails](t, e.must(http.MethodGet, path, "")).Task
-	legacy := decodeTaskReply[struct{ Todo Todo }](t, e.must(http.MethodGet, "/api/v1/todos/"+task.ID, "")).Todo
+	legacy := decodeTaskReply[struct{ Todo todobook.Todo }](t, e.must(http.MethodGet, "/api/v1/todos/"+task.ID, "")).Todo
 	list := decodeTaskReply[todosList](t, e.must(http.MethodGet, "/api/v1/todos", "")).Todos
 	brief := (briefTodoPort{s: e.s}).OpenProgressTodos(t.Context())
 	if len(list) != 1 || len(brief) != 1 || detail.Stage != "merge" || legacy.Stage != detail.Stage ||
@@ -461,7 +459,7 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 		len(detail.OtherPRs) != 1 || detail.OtherPRs[0].URL != earlier || detail.Delivery == nil || detail.Delivery.State != stages.DeliveryPR {
 		t.Fatalf("detail dropped stage metadata: %+v", detail)
 	}
-	if kept, _ := e.s.todoNow(task.ID); kept.Stage != "develop" {
+	if kept, _ := e.s.book().Now(task.ID); kept.Stage != "develop" {
 		t.Fatalf("reading overwrote the recorded stage: %q", kept.Stage)
 	}
 }
@@ -533,13 +531,12 @@ func TestCoreTaskReadsTimelineKeepsEventsWithoutUsableCauses(t *testing.T) {
 			enableCoreTaskReads(t, s)
 			const id = "todo_bench000000"
 			briefstest.SetContinues(t, &s.tbriefs, s, id, " \t ")
-			s.todos.mu.Lock()
-			task := s.todos.todos[id]
-			task.ExternalRun = &assistantwire.TodoExternalRun{
-				Source: tc.source, RunID: tc.run, Status: assistantwire.TodoExternalRunStatusDone,
-				UpdatedAt: task.CreatedAt.Add(time.Minute),
-			}
-			s.todos.mu.Unlock()
+			bookEditRow(s, id, func(task *todobook.Todo) {
+				task.ExternalRun = &assistantwire.TodoExternalRun{
+					Source: tc.source, RunID: tc.run, Status: assistantwire.TodoExternalRunStatusDone,
+					UpdatedAt: task.CreatedAt.Add(time.Minute),
+				}
+			})
 
 			w := serve(s, http.MethodGet, "/api/v1/tasks/"+id+"/timeline", "")
 			var timeline assistantwire.TaskTimeline
@@ -686,14 +683,14 @@ func TestCoreTaskDetailExposesDecisionReviewDismissal(t *testing.T) {
 	}}
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	e := newTodoEnv(t, st)
-	e.s.todos.loaded = true
-	e.s.todos.todos = map[string]*Todo{"task": {ID: "task", Title: "Example task", Supervision: &Supervision{
-		State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
-	}}}
+	bookForSeed(e.s)
+	replaceTodoRowsForTest(e.s, map[string]*todobook.Todo{"task": {ID: "task", Title: "Example task", Supervision: &todobook.Supervision{
+		State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
+	}}})
 	acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{"task": {
 		AskedAt: at.Add(time.Second), Conclusion: true, Outcome: acceptance.OutcomeDecide,
 		Reason: "Which option?", Recommend: "Option A",
-		Options:  []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
+		Options:  []todobook.DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
 		Deadline: at.Add(-time.Minute), Reversible: true,
 	}})
 	enableCoreTaskReads(t, e.s)

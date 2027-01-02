@@ -229,15 +229,15 @@ func (c *Component) kbForgetOwner(source string) error {
 }
 
 func (c *Component) kbOwner(ctx context.Context) (assistantwire.KBOwner, error) {
-	out := assistantwire.KBOwner{Name: c.host.Owner(ctx), Aliases: []string{}, Handles: []kb.Handle{}}
+	out := assistantwire.KBOwner{Name: c.ownerName(ctx), Aliases: []string{}, Handles: []kb.Handle{}}
 	if _, err := c.Get(ctx); err != nil {
 		return out, err
 	}
-	aliases, ok := c.host.SavedOwnerAliases(ctx)
+	saved, ok := c.host.SavedProfile(ctx)
 	if !ok {
 		return out, errors.New("owner aliases could not be read")
 	}
-	out.Aliases = OwnerAliases(aliases)
+	out.Aliases = OwnerAliases(saved.ownerAliases)
 	o := &c.kb.owner
 	o.mu.Lock()
 	if o.err != nil {

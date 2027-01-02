@@ -6,12 +6,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+// withCard tags a push's card-ledger source through the shared platform context key the assistant root reads.
+func withCard(ctx context.Context, source string) context.Context {
+	return platform.WithCardSource(ctx, source)
+}
 
 // PageAlertDeepLink is the in-app destination for a watch page's alert notification: /extension/-pages/<page id>.
 func PageAlertDeepLink(pageID string) string {
@@ -124,11 +130,9 @@ func (c *Component) pageReadingCommitted(ctx context.Context, p *db.AssistantPag
 	_ = PageAlertDeepLink(p.ID)
 	title, body := p.Title, pageAlertBody(watch.Question, readingWords, reading.AlertText, l)
 	if p.OwnerKind == db.AssistantPageOwnerConversation && p.OwnerRef != "" {
-		if sp, known := c.host.ConversationSpace(ctx, p.OwnerRef); sp != "" && (!known || c.host.ExitRedacts(ctx, title+"\n"+body, p.OwnerRef, sp)) {
-			title, body = c.host.RedactedNotice(ctx, l, sp)
-		}
+		title, body = c.host.RedactPageAlert(ctx, l, p.OwnerRef, title, body)
 	}
-	c.host.PushPageAlert(ctx, assistantwire.Notification{
+	c.host.Push(withCard(ctx, platform.CardSourcePageAlert), assistantwire.Notification{
 		Subtitle:   "Persona",
 		Title:      title,
 		Body:       body,

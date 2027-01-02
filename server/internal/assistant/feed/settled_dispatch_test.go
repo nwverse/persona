@@ -60,7 +60,8 @@ func dispatchCases(at time.Time) []dispatchProjectionCase {
 		return card("plan-item", feedPlan, "plan-1", at, body)
 	}
 	taskItem := card("task-item", feedTask, "todo-0", at, nil)
-	routedItem := card("routed-item", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "Dispatched to worker"})
+	routedItem := card("routed-item", feedRouted, "todo-0", at, map[string]any{"new_agent": "sess-1", "new_agent_machine": "mac-1", "text": "Dispatched to worker"})
+	assistantRoutedItem := card("assistant-routed-item", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "[Persona PR Event — automated hub notification, not a user instruction]"})
 	forwardItem := card("forward-item", feedRouted, "todo-0", at, map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "forwarded"})
 	queuedForwardItem := card("forward-queued", feedRouted, "todo-0", at, map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "queued"})
 	resumedForwardItem := card("forward-resumed", feedRouted, "todo-0", at, map[string]any{"inbox_item": "inbox-1", "todo_forward_status": "resumed"})
@@ -80,6 +81,7 @@ func dispatchCases(at time.Time) []dispatchProjectionCase {
 	planDone := []assistantwire.TaskCard{dispatchPlanCard("", "plan-1", 0, "done")}
 	active := timelinewire.TimelineEntryClassActiveTaskCard
 	settledClass := timelinewire.TimelineEntryClassSettledDispatch
+	supervisionClass := timelinewire.TimelineEntryClassSupervision
 	forwardClass := timelinewire.TimelineEntryClassInboxAutoForward
 	movable := timelinewire.TimelineEligibilityMovable
 	locked := timelinewire.TimelineEligibilityLockedOutside
@@ -448,6 +450,30 @@ func dispatchCases(at time.Time) []dispatchProjectionCase {
 			wantClass: active, wantElig: locked, wantLock: unknown,
 		},
 		{
+			name: "assistant routed receipt on working owner task stays movable supervision", item: assistantRoutedItem,
+			cards:     []assistantwire.TaskCard{{TodoID: "todo-0", State: "working", Audience: assistantwire.TaskAudienceHuman, OwnerRequested: true}},
+			wantClass: supervisionClass, wantElig: movable,
+		},
+		{
+			name: "assistant routed receipt without card stays movable supervision", item: assistantRoutedItem,
+			wantClass: supervisionClass, wantElig: movable,
+		},
+		{
+			name:      "assistant routed receipt interrupted stays locked failure",
+			item:      card("assistant-routed-interrupted", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "Stopped and redirected", "interrupted": true}),
+			wantClass: supervisionClass, wantElig: locked, wantLock: failure,
+		},
+		{
+			name:      "assistant routed receipt still_running stays locked pending",
+			item:      card("assistant-routed-running", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "Still running", "still_running": true}),
+			wantClass: supervisionClass, wantElig: locked, wantLock: pending,
+		},
+		{
+			name:      "assistant routed receipt owner_referenced stays locked owner",
+			item:      card("assistant-routed-owner", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "Quoted owner", "owner_referenced": true}),
+			wantClass: supervisionClass, wantElig: locked, wantLock: owner,
+		},
+		{
 			name: "inbox auto forward autonomous card stays movable", item: forwardItem,
 			cards:     []assistantwire.TaskCard{withCardMeta(cardDone, "autonomous", false)},
 			wantClass: forwardClass, wantElig: movable,
@@ -806,6 +832,7 @@ func refRawPresent(raw json.RawMessage) bool {
 func referenceDispatch(c dispatchProjectionCase) (timelinewire.TimelineEntryClass, timelinewire.TimelineEligibility, timelinewire.TimelineLockReason) {
 	active := timelinewire.TimelineEntryClassActiveTaskCard
 	settledClass := timelinewire.TimelineEntryClassSettledDispatch
+	supervisionClass := timelinewire.TimelineEntryClassSupervision
 	forwardClass := timelinewire.TimelineEntryClassInboxAutoForward
 	protectedClass := timelinewire.TimelineEntryClassProtected
 	unknownClass := timelinewire.TimelineEntryClassUnknown
@@ -1049,7 +1076,8 @@ func referenceDispatch(c dispatchProjectionCase) (timelinewire.TimelineEntryClas
 			elig, reason := blocked(facts)
 			return unknownClass, elig, reason
 		}
-		assistantWrote := body.From == "assistant" || body.From == "" && (body.NewAgent != "" || body.NewAgentMachine != "")
+		successorDispatch := body.NewAgent != "" || body.NewAgentMachine != ""
+		assistantWrote := body.From == "assistant" || body.From == "" && successorDispatch
 		if !assistantWrote || body.Relay == "answer" {
 			facts.OwnerContent = true
 			elig, reason := blocked(facts)
@@ -1063,6 +1091,10 @@ func referenceDispatch(c dispatchProjectionCase) (timelinewire.TimelineEntryClas
 		}
 		if body.StillRunning {
 			facts.Pending = true
+		}
+		if body.From == "assistant" && !successorDispatch {
+			elig, reason := blocked(facts)
+			return supervisionClass, elig, reason
 		}
 		cards := make([]assistantwire.TaskCard, 0, len(c.cards))
 		for _, card := range c.cards {
@@ -1200,8 +1232,8 @@ func TestSettledDispatchLiveProjectionTimeoutFailsClosed(t *testing.T) {
 			wantLock: timelinewire.TimelineLockReasonUnknown,
 		},
 		{
-			name:     "routed without cards fails closed unknown",
-			item:     card("routed-timeout", feedRouted, "todo-0", at, map[string]any{"from": "assistant", "text": "Dispatched"}),
+			name:     "routed successor dispatch without cards fails closed unknown",
+			item:     card("routed-timeout", feedRouted, "todo-0", at, map[string]any{"new_agent": "sess-1", "text": "Dispatched"}),
 			plans:    dispatchCasePlan(dispatchTestPlan{State: "started", Tasks: []dispatchTestTask{{TodoID: "todo-0", Audience: "autonomous"}}}),
 			wantLock: timelinewire.TimelineLockReasonUnknown,
 		},
@@ -1359,7 +1391,7 @@ func TestSettledDispatchRapidProperties(t *testing.T) {
 			item.Ref = rapid.SampledFrom([]string{"todo-0", "todo-0", "todo-0", ""}).Draw(rt, "itemRef")
 		}
 		if kind == feedRouted {
-			switch rapid.IntRange(0, 12).Draw(rt, "routedBody") {
+			switch rapid.IntRange(0, 14).Draw(rt, "routedBody") {
 			case 0:
 				item.Body = []byte(`{"from":"assistant","text":"Dispatched"}`)
 			case 1:
@@ -1386,6 +1418,10 @@ func TestSettledDispatchRapidProperties(t *testing.T) {
 				item.Body = []byte(`{"inbox_item":"inbox-1","todo_forward_status":"fallback"}`)
 			case 12:
 				item.Body = []byte(`{"inbox_item":"inbox-1","todo_forward_status":"uncertain"}`)
+			case 13:
+				item.Body = []byte(`{"new_agent":"sess-1","new_agent_machine":"mac-1","text":"Dispatched to successor"}`)
+			case 14:
+				item.Body = []byte(`{"from":"assistant","text":""}`)
 			}
 		} else {
 			switch rapid.IntRange(0, 3).Draw(rt, "body") {
@@ -1422,8 +1458,9 @@ func TestSettledDispatchRapidProperties(t *testing.T) {
 		}
 		if got.Eligibility == timelinewire.TimelineEligibilityMovable &&
 			got.ClassID != timelinewire.TimelineEntryClassSettledDispatch &&
-			got.ClassID != timelinewire.TimelineEntryClassInboxAutoForward {
-			rt.Fatalf("movable entry has class %q, want settled_dispatch or inbox_auto_forward", got.ClassID)
+			got.ClassID != timelinewire.TimelineEntryClassInboxAutoForward &&
+			got.ClassID != timelinewire.TimelineEntryClassSupervision {
+			rt.Fatalf("movable entry has class %q, want settled_dispatch, inbox_auto_forward, or supervision", got.ClassID)
 		}
 		if got.ClassID == timelinewire.TimelineEntryClassSettledDispatch && got.Eligibility != timelinewire.TimelineEligibilityMovable {
 			rt.Fatalf("settled_dispatch entry is not movable: %+v", got)

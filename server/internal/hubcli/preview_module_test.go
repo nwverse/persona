@@ -1,5 +1,3 @@
-//go:build !persona_without_screen_share && !persona_core_only
-
 package hubcli
 
 import (

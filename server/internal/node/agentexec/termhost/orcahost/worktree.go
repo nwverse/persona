@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/orcart"
 )
@@ -68,7 +69,7 @@ func (h *Host) createWorktree(ctx context.Context, space, branch, path, parent s
 		return nil, err
 	}
 	if parentTree == nil {
-		return nil, h.local.WorktreeError(ctx, "parent_missing")
+		return nil, localws.ComposerError(ctx, "parent_missing")
 	}
 	parentSelector, err := mutationSelector(ctx, *parentTree)
 	if err != nil {
@@ -76,16 +77,16 @@ func (h *Host) createWorktree(ctx context.Context, space, branch, path, parent s
 	}
 	repoID, _, ok := strings.Cut(space, "::") // Orca's worktree ids are <repo id>::<path>
 	if !ok || repoID == "" {
-		return nil, h.local.WorktreeError(ctx, "project_missing")
+		return nil, localws.ComposerError(ctx, "project_missing")
 	}
 	if !automatic {
-		if at, err := managedworkspace.BranchCheckedOutAt(ctx, src.Path, branch, h.local.Git); err != nil {
-			return nil, h.local.WorktreeError(ctx, "worktree_list_unreadable", i18n.Args{"reason": err.Error()})
+		if at, err := managedworkspace.BranchCheckedOutAt(ctx, src.Path, branch, h.runGit); err != nil {
+			return nil, localws.ComposerError(ctx, "worktree_list_unreadable", i18n.Args{"reason": err.Error()})
 		} else if at != "" {
-			return nil, h.local.WorktreeError(ctx, "branch_taken", i18n.Args{"branch": branch, "path": at})
+			return nil, localws.ComposerError(ctx, "branch_taken", i18n.Args{"branch": branch, "path": at})
 		}
 		if _, err := os.Lstat(path); err == nil {
-			return nil, h.local.WorktreeError(ctx, "orca_path_exists")
+			return nil, localws.ComposerError(ctx, "orca_path_exists")
 		}
 	}
 	req := orcart.WorktreeCreate{Repo: "id:" + repoID, Name: filepath.Base(path), Branch: branch, Parent: parentSelector}
@@ -96,12 +97,12 @@ func (h *Host) createWorktree(ctx context.Context, space, branch, path, parent s
 		}
 		req.Name, req.Generated = generatedNames[int(seed[0])%len(generatedNames)], true
 	}
-	_, branchErr := h.local.Git(ctx, src.Path, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	_, branchErr := h.runGit(ctx, src.Path, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	if automatic || branchErr != nil {
-		base, err := h.local.Git(ctx, src.Path, "branch", "--show-current")
+		base, err := h.runGit(ctx, src.Path, "branch", "--show-current")
 		if base = strings.TrimSpace(base); err != nil || base == "" {
-			if base, err = h.local.Git(ctx, src.Path, "rev-parse", "HEAD"); err != nil {
-				return nil, h.local.WorktreeError(ctx, "head_unreadable", i18n.Args{"reason": err.Error()})
+			if base, err = h.runGit(ctx, src.Path, "rev-parse", "HEAD"); err != nil {
+				return nil, localws.ComposerError(ctx, "head_unreadable", i18n.Args{"reason": err.Error()})
 			}
 		}
 		req.Base = strings.TrimSpace(base)
@@ -127,16 +128,16 @@ func (h *Host) createWorktree(ctx context.Context, space, branch, path, parent s
 		if !automatic {
 			return h.folderProjectWorktree(ctx, &src, branch, req.Base, path, parentSelector)
 		}
-		return nil, h.local.WorktreeError(ctx, "orca_directory_workspace", i18n.Args{"path": wt.Path})
+		return nil, localws.ComposerError(ctx, "orca_directory_workspace", i18n.Args{"path": wt.Path})
 	}
 	got := strings.TrimPrefix(wt.Branch, "refs/heads/")
 	if automatic && got == "" {
-		return nil, h.local.WorktreeError(ctx, "orca_branch_missing")
+		return nil, localws.ComposerError(ctx, "orca_branch_missing")
 	}
 	if !automatic && got != branch {
 		// A real worktree on another branch, made all the same (nothing is deleted): the user sees what Orca did
 		// instead. A directory-level workspace, with no branch, is told apart above.
-		return nil, h.local.WorktreeError(ctx, "orca_branch_changed", i18n.Args{"branch": branch, "got": got, "path": wt.Path})
+		return nil, localws.ComposerError(ctx, "orca_branch_changed", i18n.Args{"branch": branch, "got": got, "path": wt.Path})
 	}
 	c := &host.Created{SpaceID: wt.ID, Path: wt.Path, Branch: got}
 	if t := h.terminalIn(ctx, wt.ID); t != nil {
@@ -174,14 +175,14 @@ func (h *Host) folderProjectWorktree(ctx context.Context, src *orcart.Worktree, 
 	if base != "" {
 		args = append(args, base)
 	}
-	if _, err := h.local.Git(ctx, src.Path, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+	if _, err := h.runGit(ctx, src.Path, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
 		args = []string{"worktree", "add", "--", path, branch}
 	}
-	if _, err := h.local.AddWorktree(ctx, src.Path, args...); err != nil {
+	if _, err := h.addWorktree(ctx, src.Path, args...); err != nil {
 		return nil, err
 	}
 	unlisted := func(reason string) error {
-		return h.local.WorktreeError(ctx, "orca_folder_project_unlisted", i18n.Args{"path": path, "reason": reason})
+		return localws.ComposerError(ctx, "orca_folder_project_unlisted", i18n.Args{"path": path, "reason": reason})
 	}
 	if err := h.c.RepoAdd(ctx, path, "git"); err != nil {
 		if writeOutcomeUnknown(err) {
@@ -202,7 +203,7 @@ func (h *Host) folderProjectWorktree(ctx context.Context, src *orcart.Worktree, 
 		return nil, unlisted(i18n.T(i18n.From(ctx), "worktree-composer.workspace_missing"))
 	}
 	if got := strings.TrimPrefix(w.Branch, "refs/heads/"); got != branch {
-		return nil, h.local.WorktreeError(ctx, "orca_branch_changed", i18n.Args{"branch": branch, "got": got, "path": w.Path})
+		return nil, localws.ComposerError(ctx, "orca_branch_changed", i18n.Args{"branch": branch, "got": got, "path": w.Path})
 	}
 	// Keep the original parent selector even if another checkout now occupies its path.
 	// A refused attachment leaves the registered worktree at the top of the sidebar.

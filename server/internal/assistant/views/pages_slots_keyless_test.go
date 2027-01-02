@@ -344,7 +344,7 @@ type keylessFixture struct {
 func newKeylessFixture(t *testing.T, view string) *keylessFixture {
 	owner, host, database := pagesTestService(t)
 	page := keylessRoutinePage(t, database, view)
-	return &keylessFixture{t: t, ctx: t.Context(), owner: owner, routine: New(slotHost{host, page.ID}), database: database, id: page.ID}
+	return &keylessFixture{t: t, ctx: t.Context(), owner: owner, routine: (slotHost{host, page.ID}).newComponent(), database: database, id: page.ID}
 }
 
 func (f *keylessFixture) call(fields map[string]any) (string, error) {
@@ -492,7 +492,7 @@ func TestPageKeysMenu(t *testing.T) {
 	ctx := t.Context()
 	page := keylessRoutinePage(t, database, keylessPageView)
 	id := page.ID
-	service := New(slotHost{host, id})
+	service := (slotHost{host, id}).newComponent()
 	defer service.cancelPageRefresh(page.ID)
 
 	v := mustPage(t, service, id, wire.UIRequest{}).View
@@ -579,7 +579,9 @@ type createPageRoutines struct{ pagesHostRoutines }
 
 func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { return "" }
 
-func (createHost) PageRoutines() PageRoutines { return createPageRoutines{} }
+func (h createHost) newComponent() *Component {
+	return New(h, WithPageRoutines(func() PageRoutines { return createPageRoutines{} }))
+}
 
 func (createHost) BroadcastFeedItem(context.Context, string, assistantwire.FeedItem) {}
 
@@ -589,7 +591,7 @@ func (createHost) ConversationEvent(context.Context, string, any) {}
 // its display fields; a hub-made key the assistant brings is not kept.
 func TestPageCreateKeysDisplayFields(t *testing.T) {
 	_, host, database := pagesTestService(t)
-	owner := New(createHost{host})
+	owner := (createHost{host}).newComponent()
 	view := `{"fallback":"Spending","sections":[{"items":[
 		{"type":"markdown","text":"Mostly shopping"},
 		{"type":"stat_grid","stats":[{"label":"Spent","value":"$420"}]},

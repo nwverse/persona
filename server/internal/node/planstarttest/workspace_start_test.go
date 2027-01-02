@@ -743,7 +743,7 @@ func TestWorkspaceStartRefusedAfterAnswer(t *testing.T) {
 		w := newCheckout(t, "enforce_readonly")
 		w.acme.set(func() { w.acme.answer = writable })
 		elsewhere := map[string]any{"cwd": w.herdr.cwd, "launcher": "acme", "prompt": "begin", "enforce_readonly": true}
-		is(t, "read-only start elsewhere", w.ask("session.start", elsewhere), "refused readonly_unsupported")
+		is(t, "read-only start elsewhere", w.ask("session.start", elsewhere), "refused readonly_unsupported, may run") // nothing closes it
 		// The session refused there is not taken for this start's, nor closed: it may be another start's.
 		is(t, "start", w.start(nil), "refused runtime_away, may run")
 		w.dispatched(2, true)

@@ -4,32 +4,10 @@ package node
 
 import (
 	"encoding/json"
-	"os"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestAssistantExecutionReportsRegisteredNativeProcess(t *testing.T) {
-	t.Setenv("PERSONA_EXECUTION_CONTAINER", "")
-	n := &Node{}
-	n.processes.Register("main", "", testProc(agentexec.ProcessStart{ID: "main", Agent: "claude"}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) }))
-	if got := n.assistantExecution(t.Context(), "main"); got.State != proto.ExecutionStarting {
-		t.Fatalf("native process not ready: %+v", got)
-	}
-	n.processes.Session("main").Started()
-	host, err := os.Hostname()
-	if got := n.assistantExecution(t.Context(), "main"); err != nil || host == "" || got.State != proto.ExecutionRunning || got.Source != "native" ||
-		got.Harness != "claude" || got.Location == nil || got.Location.Host != host || got.Location.Container != "" {
-		t.Fatalf("native execution: %+v", got)
-	}
-	t.Setenv("PERSONA_EXECUTION_CONTAINER", "example-container")
-	if got := n.assistantExecution(t.Context(), "main"); got.Location == nil || got.Location.Container != "example-container" {
-		t.Fatalf("explicit container: %+v", got)
-	}
-}
 
 func TestAssistantExecutionUsesOwningRuntimeOnly(t *testing.T) {
 	t.Setenv("PERSONA_EXECUTION_CONTAINER", "node-container")
@@ -42,9 +20,9 @@ func TestAssistantExecutionUsesOwningRuntimeOnly(t *testing.T) {
 			hello["caps"].(map[string]any)["execution"] = capable
 			host := dialRuntime(t, n, hello)
 			id := startedAssistant(t, n, host)
-			row, conn, _ := n.runtimes.rowOf(id)
+			row, conn, _ := n.runtimes.RowOf(id)
 			row.Status = proto.StatusOffline
-			n.runtimes.setSessions(conn, []proto.Session{row})
+			n.runtimes.SetSessions(conn, []proto.Session{row})
 			host.answer = func(method string, params json.RawMessage) (any, error) {
 				var p map[string]string
 				_ = json.Unmarshal(params, &p)

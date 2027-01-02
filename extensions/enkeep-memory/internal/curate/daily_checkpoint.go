@@ -57,8 +57,9 @@ import (
 
 const (
 	// DailyCheckpointRoot is the directory under the data directory that holds the per-day checkpoints.
-	DailyCheckpointRoot = "checkpoints"
-	dailyStage1Sources  = "stage1-sources.json"
+	DailyCheckpointRoot  = "checkpoints"
+	dailyStage1Sources   = "stage1-sources.json"
+	dailyStage1SourceLog = "stage1-sources.jsonl"
 	// DailyCheckpointVersion is the on-disk format of meta.json and the stage files.
 	DailyCheckpointVersion = 1
 	// dailyCheckpointKeepDays bounds how long a completed day's checkpoint is kept.
@@ -317,63 +318,172 @@ func (cp *dailyCheckpoint) writeSignalsFrame(f *signals.Frame) {
 	}
 }
 
+var maxDailyStage1SourceBytes int64 = 64 << 20
+
 type stage1SourceCache struct {
-	cp            *dailyCheckpoint
-	reused        int
-	Day           string                     `json:"day"`
-	Since         string                     `json:"since"`
-	Until         string                     `json:"until"`
-	PromptVersion string                     `json:"prompt_version"`
-	Ruleset       string                     `json:"ruleset"`
-	Sources       map[string]json.RawMessage `json:"sources"`
+	cp    *dailyCheckpoint
+	Day   string `json:"day"`
+	Since string `json:"since"`
+	Until string `json:"until"`
+	Bind  string `json:"bind"`
+	idx   map[string]int64
+	size  int64 // -1 disables appends after an unsafe or oversized log
+	file  *os.File
+	write func(*os.File, []byte) (int, error)
 }
 
-func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset string) *stage1SourceCache {
-	if cp == nil {
-		return nil
+func stage1SourceSum(key string, payload []byte) string {
+	sum := sha256.Sum256(append([]byte(key+"\x00"), payload...))
+	return hex.EncodeToString(sum[:])
+}
+
+func stage1SourceLine(key string, payload []byte) []byte {
+	enc := hex.EncodeToString([]byte(key))
+	return append(append([]byte(stage1SourceSum(enc, payload)+" "+enc+" "), payload...), '\n')
+}
+
+func parseStage1SourceLine(line []byte) (string, []byte, bool) {
+	parts := bytes.SplitN(bytes.TrimSuffix(line, []byte("\n")), []byte(" "), 3)
+	if len(parts) != 3 {
+		return "", nil, false
 	}
+	key, payload := string(parts[1]), parts[2]
+	return key, payload, key != "" && strings.EqualFold(string(parts[0]), stage1SourceSum(key, payload))
+}
+
+func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset, configHash string, hubBuild ...string) *stage1SourceCache {
+	build := ""
+	if len(hubBuild) > 0 {
+		build = hubBuild[0]
+	}
+	bind, _ := json.Marshal([]string{"source-log-v5", promptVersion, ruleset, configHash, build})
 	sc := &stage1SourceCache{
-		cp:            cp,
-		Day:           cp.day,
-		Since:         since.UTC().Format(time.RFC3339),
-		Until:         until.UTC().Format(time.RFC3339),
-		PromptVersion: promptVersion,
-		Ruleset:       ruleset,
-		Sources:       map[string]json.RawMessage{},
+		cp: cp, Day: cp.day, Since: since.UTC().Format(time.RFC3339), Until: until.UTC().Format(time.RFC3339), Bind: stage1SourceSum("", bind),
+		idx: map[string]int64{},
 	}
-	path := filepath.Join(cp.dir, dailyStage1Sources)
-	if b, err := os.ReadFile(path); err == nil {
-		var got stage1SourceCache
-		if json.Unmarshal(b, &got) == nil && got.Day == sc.Day && got.Since == sc.Since &&
-			got.Until == sc.Until && got.PromptVersion == sc.PromptVersion && got.Ruleset == sc.Ruleset && got.Sources != nil {
-			sc.Sources = got.Sources
-		} else {
-			_ = os.Remove(path)
+	if len(hubBuild) > 0 && hubBuild[0] == "" {
+		sc.size = -1
+		return sc
+	}
+	metaPath := filepath.Join(cp.dir, dailyStage1Sources)
+	var got stage1SourceCache
+	if b, err := os.ReadFile(metaPath); err != nil || len(b) > 64<<10 || json.Unmarshal(b, &got) != nil ||
+		got.Day != sc.Day || got.Since != sc.Since || got.Until != sc.Until || got.Bind != sc.Bind {
+		_ = os.Remove(metaPath)
+		if err := os.Remove(filepath.Join(cp.dir, dailyStage1SourceLog)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			sc.size = -1
 		}
+		return sc
 	}
+	sc.Bind = ""
+	sc.scan()
 	return sc
 }
 
+func (sc *stage1SourceCache) scan() {
+	path := filepath.Join(sc.cp.dir, dailyStage1SourceLog)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil || !fi.Mode().IsRegular() || fi.Sys().(*syscall.Stat_t).Nlink != 1 ||
+		os.Chmod(path, 0o600) != nil || fi.Size() > maxDailyStage1SourceBytes {
+		sc.size = -1
+		return
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		sc.size = -1
+		return
+	}
+	sc.file = f
+	s := bufio.NewScanner(f)
+	s.Buffer(nil, int(maxDailyStage1SourceBytes)+1)
+	off := int64(0)
+	for s.Scan() {
+		next := off + int64(len(s.Bytes())) + 1
+		if next > fi.Size() {
+			break
+		}
+		key, _, ok := parseStage1SourceLine(s.Bytes())
+		_, exists := sc.idx[key]
+		if ok && (exists || len(sc.idx) < 12000) {
+			sc.idx[key] = off
+		}
+		off = next
+	}
+	if off < fi.Size() && (f.Truncate(off) != nil || f.Sync() != nil) {
+		sc.size = -1
+		return
+	}
+	sc.size = off
+}
+
 func (sc *stage1SourceCache) load(key string, dst any) bool {
+	enc := hex.EncodeToString([]byte(key))
 	sc.cp.mu.Lock()
 	defer sc.cp.mu.Unlock()
-	if raw := sc.Sources[key]; len(raw) == 0 || json.Unmarshal(raw, dst) != nil {
+	off, ok := sc.idx[enc]
+	if !ok || sc.file == nil {
 		return false
 	}
-	sc.reused++
+	line, err := bufio.NewReader(io.NewSectionReader(sc.file, off, maxDailyStage1SourceBytes+1)).ReadBytes('\n')
+	gotKey, payload, ok := parseStage1SourceLine(line)
+	if err != nil || !ok || gotKey != enc || json.Unmarshal(payload, dst) != nil {
+		return false
+	}
 	return true
 }
 
 func (sc *stage1SourceCache) save(key string, val any) {
-	raw, err := json.Marshal(val)
+	payload, err := json.Marshal(val)
 	if err != nil {
 		return
 	}
+	line := stage1SourceLine(key, payload)
+	enc := hex.EncodeToString([]byte(key))
 	sc.cp.mu.Lock()
 	defer sc.cp.mu.Unlock()
-	sc.Sources[key] = raw
-	if !sc.cp.closed {
-		_ = store.WriteJSONAtomic(filepath.Join(sc.cp.dir, dailyStage1Sources), sc)
+	if sc.cp.closed || sc.size < 0 || len(sc.idx) >= 12000 || sc.size+int64(len(line)) > maxDailyStage1SourceBytes {
+		return
+	}
+	if sc.Bind != "" && store.WriteJSONAtomic(filepath.Join(sc.cp.dir, dailyStage1Sources), sc) != nil {
+		return
+	}
+	sc.Bind = ""
+	if sc.file == nil {
+		f, err := os.OpenFile(filepath.Join(sc.cp.dir, dailyStage1SourceLog), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		sc.file = f
+	}
+	write := func(f *os.File, p []byte) (int, error) { return f.Write(p) }
+	if sc.write != nil {
+		write = sc.write
+	}
+	n, err := write(sc.file, line)
+	if err != nil || n != len(line) {
+		if sc.file.Truncate(sc.size) == nil {
+			_ = sc.file.Sync()
+		} else {
+			sc.size = -1
+		}
+		return
+	}
+	sc.idx[enc], sc.size = sc.size, sc.size+int64(n)
+	if sc.size>>20 != (sc.size-int64(n))>>20 {
+		_ = sc.file.Sync()
+	}
+}
+
+func (sc *stage1SourceCache) flush() {
+	sc.cp.mu.Lock()
+	defer sc.cp.mu.Unlock()
+	if sc.file != nil {
+		_ = sc.file.Sync()
+		_ = sc.file.Close()
+		sc.file = nil
 	}
 }
 
@@ -1163,6 +1273,7 @@ func (cp *dailyCheckpoint) removeStage1Sources() {
 		return
 	}
 	_ = os.Remove(filepath.Join(cp.dir, dailyStage1Sources))
+	_ = os.Remove(filepath.Join(cp.dir, dailyStage1SourceLog))
 }
 
 // signalsSideFile is the signals package's side ledger in the data directory.

@@ -11,13 +11,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type fakeTaskStore struct {
 	enabled         bool
-	buckets         []db.UsageBucketRow
-	shards          []db.UsageSessionShardRow
+	buckets         []usagestore.UsageBucketRow
+	shards          []usagestore.UsageSessionShardRow
 	agents          []db.TodoAgentRow
 	todos           []db.TodoRow
 	sup             []db.TodoSupervisionRow
@@ -41,8 +43,8 @@ func (f *fakeTaskStore) TakeSetting(context.Context, string, any) (bool, error) 
 	return false, nil
 }
 
-func (f *fakeTaskStore) UsageBucketsRange(_ context.Context, from, to time.Time, _, _, _, _ []string) ([]db.UsageBucketRow, error) {
-	var out []db.UsageBucketRow
+func (f *fakeTaskStore) UsageBucketsRange(_ context.Context, from, to time.Time, _, _, _, _ []string) ([]usagestore.UsageBucketRow, error) {
+	var out []usagestore.UsageBucketRow
 	for _, b := range f.buckets {
 		if !b.Ts.Before(from) && b.Ts.Before(to) {
 			out = append(out, b)
@@ -51,8 +53,8 @@ func (f *fakeTaskStore) UsageBucketsRange(_ context.Context, from, to time.Time,
 	return out, nil
 }
 
-func (f *fakeTaskStore) UsageSessionShardsRange(_ context.Context, from, to time.Time, _ []string) ([]db.UsageSessionShardRow, error) {
-	var out []db.UsageSessionShardRow
+func (f *fakeTaskStore) UsageSessionShardsRange(_ context.Context, from, to time.Time, _ []string) ([]usagestore.UsageSessionShardRow, error) {
+	var out []usagestore.UsageSessionShardRow
 	for _, s := range f.shards {
 		if !s.Ts.Before(from) && s.Ts.Before(to) {
 			out = append(out, s)
@@ -123,8 +125,8 @@ func newTaskTestDevices(st *fakeTaskStore) *Devices {
 	return &Devices{opts: Options{Store: st}}
 }
 
-func taskBucket(ts time.Time, machine, model string, in int64) db.UsageBucketRow {
-	return db.UsageBucketRow{MachineID: machine, Ts: ts, Step: 60, Model: model, Agent: "claude",
+func taskBucket(ts time.Time, machine, model string, in int64) usagestore.UsageBucketRow {
+	return usagestore.UsageBucketRow{MachineID: wireids.MachineID(machine), Ts: ts, Step: 60, Model: model, Agent: "claude",
 		Input: in, CacheRead: 100, Output: 10, Requests: 1}
 }
 
@@ -188,7 +190,7 @@ func TestBuildTaskOutcomesReconcilesButAggregatedBucketsStayUnattributed(t *test
 	released := from.Add(6 * time.Hour)
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{
+		buckets: []usagestore.UsageBucketRow{
 			// Inside the unique binding but the row has no session identity:
 			// missing_evidence, never deterministic attribution.
 			taskBucket(from.Add(2*time.Hour), "m1", "seed", 100),
@@ -243,7 +245,7 @@ func TestBuildTaskOutcomesMultiBindingUnattributed(t *testing.T) {
 	// sessions lacks session correlation evidence -> missing_evidence (not
 	// multi_binding).
 	st := &fakeTaskStore{
-		buckets: []db.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
+		buckets: []usagestore.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
 		agents: []db.TodoAgentRow{
 			{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: linked},
 			{TodoID: "t2", MachineID: "m1", SessionID: "s2", LinkedAt: linked},
@@ -273,8 +275,8 @@ func TestBuildTaskOutcomesMultiBindingUnattributed(t *testing.T) {
 
 	// Same-session shard bound to two overlapping todos -> multi_binding.
 	stSame := &fakeTaskStore{
-		buckets: []db.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
-		shards: []db.UsageSessionShardRow{{
+		buckets: []usagestore.UsageBucketRow{taskBucket(minute, "m1", "seed", 100)},
+		shards: []usagestore.UsageSessionShardRow{{
 			MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-shared",
 			Input: 100, CacheRead: 100, Output: 10, Requests: 1,
 		}},
@@ -308,12 +310,12 @@ func TestSessionShardsAttributeDeterministically(t *testing.T) {
 	to := minute.Add(time.Hour)
 	linked := minute.Add(-30 * time.Minute)
 	released := minute.Add(30 * time.Minute)
-	parent := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "seed", Agent: "claude",
+	parent := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "seed", Agent: "claude",
 		Input: 300, CacheRead: 1000, Output: 30, Requests: 3}
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{parent},
-		shards: []db.UsageSessionShardRow{
+		buckets: []usagestore.UsageBucketRow{parent},
+		shards: []usagestore.UsageSessionShardRow{
 			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-task",
 				Input: 100, CacheRead: 400, Output: 10, Requests: 1},
 			// A concurrent session on the same machine/minute: not bound to t1.
@@ -352,11 +354,11 @@ func TestSessionShardPartialMinuteBindingNotAttributed(t *testing.T) {
 	minute := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	from := minute.Add(-time.Hour)
 	to := minute.Add(time.Hour)
-	parent := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "seed",
+	parent := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "seed",
 		Input: 100, Output: 10, Requests: 1}
 	st := &fakeTaskStore{
-		buckets: []db.UsageBucketRow{parent},
-		shards: []db.UsageSessionShardRow{
+		buckets: []usagestore.UsageBucketRow{parent},
+		shards: []usagestore.UsageSessionShardRow{
 			{MachineID: "m1", Ts: minute, Model: "seed", SessionID: "s1", Input: 100, Output: 10, Requests: 1},
 		},
 		// Link starts 20s into the minute: does not cover [minute,minute+60s).
@@ -382,12 +384,12 @@ func TestReportedModelIsNotServedEvidence(t *testing.T) {
 	to := minute.Add(time.Hour)
 	link := minute.Add(-30 * time.Minute)
 	release := minute.Add(30 * time.Minute)
-	parent := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "gateway/rewritten-model", Agent: "claude",
+	parent := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "gateway/rewritten-model", Agent: "claude",
 		Input: 100, Output: 10, Requests: 1}
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{parent},
-		shards: []db.UsageSessionShardRow{
+		buckets: []usagestore.UsageBucketRow{parent},
+		shards: []usagestore.UsageSessionShardRow{
 			{MachineID: "m1", Ts: minute, Model: "gateway/rewritten-model", Agent: "claude", SessionID: "s1",
 				Input: 100, Output: 10, Requests: 1},
 		},
@@ -474,23 +476,23 @@ func TestStep600And3600RollupAlignsMinuteShards(t *testing.T) {
 	link := base.Add(-10 * time.Minute)
 	release := base.Add(2 * time.Hour)
 
-	b600 := db.UsageBucketRow{
-		MachineID: "m1", Ts: base, Step: db.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/a",
+	b600 := usagestore.UsageBucketRow{
+		MachineID: "m1", Ts: base, Step: usagestore.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/a",
 		Input: 350, CacheWrite: 30, CacheRead: 1500, Output: 35, Requests: 4,
 	}
-	b600Incomplete := db.UsageBucketRow{
-		MachineID: "m1", Ts: base.Add(10 * time.Minute), Step: db.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/b",
+	b600Incomplete := usagestore.UsageBucketRow{
+		MachineID: "m1", Ts: base.Add(10 * time.Minute), Step: usagestore.UsageRolledStep, Model: "seed", Agent: "claude", Dir: "~/w/b",
 		Input: 500, CacheWrite: 0, CacheRead: 2000, Output: 50, Requests: 5,
 	}
-	b3600 := db.UsageBucketRow{
-		MachineID: "m1", Ts: base.Add(time.Hour), Step: db.UsageHourStep, Model: "seed", Agent: "claude", Dir: "~/w/c",
+	b3600 := usagestore.UsageBucketRow{
+		MachineID: "m1", Ts: base.Add(time.Hour), Step: usagestore.UsageHourStep, Model: "seed", Agent: "claude", Dir: "~/w/c",
 		Input: 200, CacheWrite: 10, CacheRead: 800, Output: 20, Requests: 2,
 	}
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{b600, b600Incomplete, b3600},
-		shards: []db.UsageSessionShardRow{
+		buckets: []usagestore.UsageBucketRow{b600, b600Incomplete, b3600},
+		shards: []usagestore.UsageSessionShardRow{
 			{MachineID: "m1", Ts: base, Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s1", Input: 100, CacheWrite: 10, CacheRead: 500, Output: 10, Requests: 1},
 			{MachineID: "m1", Ts: base.Add(3 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s1", Input: 150, CacheWrite: 10, CacheRead: 600, Output: 15, Requests: 2},
 			{MachineID: "m1", Ts: base.Add(7 * time.Minute), Model: "seed", Agent: "claude", Dir: "~/w/a", SessionID: "s-main", Input: 100, CacheWrite: 10, CacheRead: 400, Output: 10, Requests: 1},
@@ -551,14 +553,14 @@ func TestSessionPartialMinuteOverlapSingleAndMultiTodo(t *testing.T) {
 	minute := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	from := minute.Add(-time.Hour)
 	to := minute.Add(time.Hour)
-	parent := db.UsageBucketRow{
+	parent := usagestore.UsageBucketRow{
 		MachineID: "m1", Ts: minute, Step: 60, Model: "seed", Agent: "claude",
 		Input: 330, CacheRead: 990, Output: 33, Requests: 3,
 	}
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{parent},
-		shards: []db.UsageSessionShardRow{
+		buckets: []usagestore.UsageBucketRow{parent},
+		shards: []usagestore.UsageSessionShardRow{
 			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-unbound", Input: 100, CacheRead: 300, Output: 10, Requests: 1},
 			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-one", Input: 110, CacheRead: 330, Output: 11, Requests: 1},
 			{MachineID: "m1", Ts: minute, Model: "seed", Agent: "claude", SessionID: "s-two", Input: 120, CacheRead: 360, Output: 12, Requests: 1},

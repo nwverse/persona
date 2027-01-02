@@ -407,7 +407,7 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 				info["swarm"] = summary
 			}
 		}
-		if runtimeRow, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok {
+		if runtimeRow, _, ok := n.runtimes.RowOf(agyAgent + "-" + conversation); ok {
 			n.resolveAgyContextIn(&runtimeRow, conversation, nil)
 			agy.ApplyPaneRuntimeRow(sink, runtimeRow, runtimeRow.ContextBreakdown())
 		} else if u, ok := n.agyTranscriptMeta(conversation); ok {
@@ -519,10 +519,10 @@ func (c agyCLI) fillWindow(s *proto.Session, pass *agyRound) {
 
 func (c agyCLI) runtimeRow(s *proto.Session, rows []proto.Session, remote, assistant bool, now time.Time, pass *listRound) {
 	n, facts := c.n, pass.agyFacts()
-	h := n.runtimes.ownerOf(s.SessionID)
+	h := n.runtimes.OwnerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
 	if localAgy {
-		n.rememberAgyRoot(h.agyDataDir())
+		n.rememberAgyRoot(h.AgyDataDir())
 	}
 	if !s.IsSubagent {
 		n.refreshAgyCompactions(s.SessionID, assistant, facts)
@@ -632,8 +632,10 @@ func (r *agyPaneRow) merge() {
 		caps.QueueEdit, caps.QueueSendNow = proto.Bool(false), proto.Bool(true)
 	}
 	preview, compAt, listed := r.mergeCompanion()
-	if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(r.conversation, n.agyRootKnownFor(r.conversation), n.agyDataRoot()) != nil {
-		s.Capabilities.Rename = proto.Bool(true)
+	if s.Capabilities != nil && s.Capabilities.Send {
+		if h, _ := n.runtimes.AgyPaneRenameConn(r.conversation, n.agyRootKnownFor(r.conversation), n.agyDataRoot()); h != nil {
+			s.Capabilities.Rename = proto.Bool(true)
+		}
 	}
 	u, readable := n.agyTranscriptMetaForList(r.conversation, facts)
 	if readable {
@@ -690,7 +692,7 @@ func (r *agyPaneRow) mergeCompanion() (preview agyPreview, updatedAt time.Time, 
 		return preview, time.Time{}, false
 	}
 	r.covers = r.runtimeID
-	row, preview, listed := r.n.runtimes.agyPaneRuntimeRow(r.runtimeID)
+	row, preview, listed := r.n.runtimes.AgyPaneRuntimeRow(r.runtimeID)
 	if !listed {
 		return agyPreview{}, time.Time{}, false
 	}

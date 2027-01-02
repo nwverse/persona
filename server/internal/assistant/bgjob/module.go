@@ -11,9 +11,11 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const (
@@ -29,6 +31,23 @@ type Store interface {
 	SupervisorJobs(context.Context, w.SupervisorID) ([]w.Job, error)
 	SupervisedJob(context.Context, w.JobID) (w.Job, error)
 	SaveSupervisedJob(context.Context, w.Job) error
+}
+
+type rawJobStore struct {
+	*db.DB
+	*jobstore.Store
+}
+
+// StoreOf narrows a manager store to bgjob.Store, adapting a raw *db.DB via
+// jobstore.New so callers without a repositorystore wrapper still work.
+func StoreOf(raw any) Store {
+	if st, ok := raw.(Store); ok {
+		return st
+	}
+	if database, ok := raw.(*db.DB); ok && database != nil {
+		return rawJobStore{DB: database, Store: jobstore.New(database)}
+	}
+	return nil
 }
 
 type Host interface {

@@ -96,18 +96,18 @@ func TestWorkStatsCountReopenedAutoDone(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	hourAgo, dayAgo := now.Add(-time.Hour), now.Add(-wrongDoneWithin-time.Minute)
-	accepted := func(by string) *Supervision {
-		return &Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted, Reviews: []TaskReview{{At: hourAgo, Verdict: todobook.ReviewAccepted, By: by}}}
+	accepted := func(by string) *todobook.Supervision {
+		return &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{{At: hourAgo, Verdict: todobook.ReviewAccepted, By: by}}}
 	}
-	task := func(id, doneBy string, doneAt time.Time, v *Supervision) {
-		putTodo(s, Todo{ID: id, Title: id, Origin: "conv1", CreatedAt: doneAt.Add(-time.Hour), UpdatedAt: doneAt,
+	task := func(id, doneBy string, doneAt time.Time, v *todobook.Supervision) {
+		putTodo(s, todobook.Todo{ID: id, Title: id, Origin: "conv1", CreatedAt: doneAt.Add(-time.Hour), UpdatedAt: doneAt,
 			DoneAt: &doneAt, DoneBy: doneBy, DoneReason: "做完了", Supervision: v})
 	}
 	task("todo_auto", db.DoneByAuto, hourAgo, nil)
 	task("todo_late", db.DoneByAuto, dayAgo, nil)
 	task("todo_judge", db.DoneByReview, hourAgo, accepted(reviewerJudge))
 	task("todo_accepted", db.DoneByReview, hourAgo, accepted(""))
-	putTodo(s, Todo{ID: "todo_user", Title: "买牛奶", CreatedAt: hourAgo, UpdatedAt: hourAgo})
+	putTodo(s, todobook.Todo{ID: "todo_user", Title: "买牛奶", CreatedAt: hourAgo, UpdatedAt: hourAgo})
 	if w := serve(s, "PATCH", "/api/v1/todos/todo_user", `{"done":true}`); w.Code != 200 {
 		t.Fatalf("done by hand: %d %s", w.Code, w.Body)
 	}
@@ -165,7 +165,7 @@ func TestWorkStatsCountReworkAfterJudgedDone(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "做完了，PR 已合并")
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "note": "截图只有浅色，补深色"})
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "note": "顺便补一个单测"}) // not waiting for review
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
 		t.Fatal(err)
 	}
 	waitsForReview(t, s, f, todo.ID, "深色截图和单测都补上了")

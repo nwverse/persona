@@ -600,7 +600,7 @@ func (c *Component) putUrgentSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if beforeEnabled != saved.Enabled {
-		c.host.ToolsChanged() // the urgent_call tool comes and goes with the switch
+		c.toolsChanged() // the urgent_call tool comes and goes with the switch
 	}
 	// The rules are in the assistant's instructions: instructionsLoop writes them within a minute, and the node starts
 	// the conversation again with them (and the tool list) on its next idle message.
@@ -769,7 +769,7 @@ func (s *Component) postUrgentCallState(w http.ResponseWriter, r *http.Request) 
 		urgentErr(w, 503, "store")
 	default:
 		if reviewOfCall(c) != "" { // a review meeting's call is on the device that answered it (live_calls.go)
-			s.host.ReviewCallLive(r.Context(), c, body.State, wireids.DeviceID(r.Header.Get(extwire.HeaderDevice)), now)
+			s.reviewCallLive(r.Context(), c, body.State, wireids.DeviceID(r.Header.Get(extwire.HeaderDevice)), now)
 		}
 		apierr.WriteJSON(w, urgentCallView(c))
 	}

@@ -21,7 +21,7 @@ import (
 func startSpokeHarness(t *testing.T) (*Hub, *guardManager, chan assistantwire.UserSpokeParams) {
 	t.Helper()
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
