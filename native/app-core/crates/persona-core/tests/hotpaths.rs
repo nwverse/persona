@@ -21,6 +21,17 @@ use persona_core as domain;
 #[path = "../../../tests/hotpath_readers.rs"]
 mod readers;
 
+#[cfg(all(feature = "chat-replay", feature = "frame-replay", feature = "screen-tiers"))]
+#[path = "../../../tests/hotpath_projections.rs"]
+mod projections;
+
+#[cfg(all(feature = "chat-replay", feature = "frame-replay", feature = "screen-tiers"))]
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn batch_hotpaths() {
+    projections::measure("rust", |project, input| project(input).unwrap());
+}
+
 #[cfg(feature = "chat-replay")]
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]

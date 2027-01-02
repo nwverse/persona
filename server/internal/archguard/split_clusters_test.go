@@ -532,6 +532,22 @@ var movedClusters = []struct {
 		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
 		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
 	}},
+	// Mail account persistence (global and installation-scoped) (#34788, #53160): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/mailwire from internal/db.
+	{"db", "connector/accountstore", []string{"mail_accounts.go", "mail_accounts_scoped.go"}, []string{
+		"MailAccountRow",
+		"MailAccounts", "ReplaceMailAccounts",
+		"MailAccountsScoped", "ReplaceMailAccountsScoped",
+		"MailClientSettingScoped", "PutMailClientSettingScoped",
+		"ForInstallation",
+	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

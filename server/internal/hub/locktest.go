@@ -7,15 +7,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/push/lockteststore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+func (h *Hub) lockTestDispatchStore() push.LockTestDispatchStore {
+	s, _ := lockteststore.Resolve[push.LockTestDispatchStore](h.store)
+	return s
+}
+
 // lockTestDeps binds the moved lock-test routes to the Hub root's store and dispatcher.
 func (h *Hub) lockTestDeps() push.LockTestDeps {
-	var store push.LockTestStore
-	if h.store != nil {
-		store = h.store
-	}
+	store, _ := lockteststore.Resolve[push.LockTestStore](h.store)
 	return push.LockTestDeps{
 		Principal: func(r *http.Request) push.LockTestPrincipal {
 			p := principalOf(r.Context())
@@ -27,12 +30,7 @@ func (h *Hub) lockTestDeps() push.LockTestDeps {
 	}
 }
 
-// lockTestRoutes is the thin root bridge used by production registration and the root's white-box tests.
-func (h *Hub) lockTestRoutes(api *http.ServeMux) {
-	push.RegisterLockTestRoutes(api, h.lockTestDeps())
-}
-
-// serveLockTest is the retained root seam; the route handler itself lives in hub/push.
+func (h *Hub) lockTestRoutes(api *http.ServeMux) { push.RegisterLockTestRoutes(api, h.lockTestDeps()) }
 func (h *Hub) serveLockTest(w http.ResponseWriter, r *http.Request) {
 	push.ServeLockTest(w, r, h.lockTestDeps())
 }
@@ -53,7 +51,8 @@ func (h *Hub) lockTestClient(deviceID string) *client {
 }
 
 func (h *Hub) dispatchLockTests(ctx context.Context, now time.Time) error {
-	if h.admin.dr.Quarantined() {
+	store := h.lockTestDispatchStore()
+	if store == nil || h.admin.dr.Quarantined() {
 		return nil
 	}
 	// A snapshot pauses hub writers; due lock tests stay scheduled and
@@ -62,7 +61,7 @@ func (h *Hub) dispatchLockTests(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	defer h.quiesce.end()
-	tests, err := h.store.DueLockTests(ctx, now)
+	tests, err := store.DueLockTests(ctx, now)
 	if err != nil {
 		return err
 	}
@@ -72,7 +71,7 @@ func (h *Hub) dispatchLockTests(ctx context.Context, now time.Time) error {
 		if c != nil {
 			sessionID = c.deviceSessionID
 		}
-		claimed, err := h.store.AttemptLockTest(ctx, test.TestID, sessionID, now)
+		claimed, err := store.AttemptLockTest(ctx, test.TestID, sessionID, now)
 		if err != nil {
 			return err
 		}
@@ -118,9 +117,13 @@ func (w *lockTestWake) wake() {
 // lockTestWait returns how long the dispatcher may sleep, and whether a test is due when it wakes;
 // a wake that is only the periodic recheck reads the next due time again instead of querying for due tests.
 func (h *Hub) lockTestWait(ctx context.Context, afterDispatch bool) (time.Duration, bool) {
+	store := h.lockTestDispatchStore()
+	if store == nil {
+		return lockTestRecheck, false
+	}
 	callCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	next, err := h.store.NextLockTestDue(callCtx)
+	next, err := store.NextLockTestDue(callCtx)
 	if err != nil {
 		if ctx.Err() == nil {
 			h.logf("next lock test: %v", err)
@@ -143,10 +146,11 @@ func (h *Hub) lockTestWait(ctx context.Context, afterDispatch bool) (time.Durati
 // startLockTests sleeps until the earliest scheduled test is due instead of polling the store,
 // and re-arms after each dispatch and whenever serveLockTest schedules a test.
 func (h *Hub) startLockTests(ctx context.Context) (func(), error) {
-	if h.store == nil {
+	store := h.lockTestDispatchStore()
+	if store == nil {
 		return func() {}, nil
 	}
-	if err := h.store.RecoverLockTests(ctx, time.Now()); err != nil {
+	if err := store.RecoverLockTests(ctx, time.Now()); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)

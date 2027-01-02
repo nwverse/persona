@@ -7,7 +7,6 @@
 // decide", "This isn't what I asked for", "Tell me the background first" — and options past the fourth are in its ⋯ menu.
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
-import { FindingDropScope, optionEffect, structuredQuestion } from "./FindingDropScope";
 import { cardOffer } from "../../lib/card-actions";
 import { decisionKeys, moveDecisionFocus } from "./decision-option-keys";
 import { openTask } from "../../lib/handoff";
@@ -264,8 +263,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
   const menu = useMenu();
-  // The overflow menu cannot show a complete scope before selection.
-  const fit = options.some((o) => o.drops_findings?.length) ? options.length : Math.min(options.length, OPTION_ROWS);
+  const fit = Math.min(options.length, OPTION_ROWS);
   const [focusKeys, setFocusKeys] = useState<string[] | null>(null);
   const choiceList = useRef<HTMLUListElement>(null);
   const keys = trayKeys && !dock && !window.personaDesktop;
@@ -370,7 +368,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   // of it. An older manager sends neither and keeps everything glued in question, which is then what the card draws —
   // never both, or the card would say the opening twice (the headline ends in "…", detail starts the sentence again).
   const headline = ask.headline?.trim();
-  const question = headline || structuredQuestion(ask.question || ask.verdict, options);
+  const question = headline || (ask.question || ask.verdict);
   const detail = headline ? ask.detail?.trim() : "";
   const followUp = ask.follow_up_preview?.trim();
   const source = sourceLines(ask, todo.title);
@@ -581,7 +579,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
               className="group/choices flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const permission = execution.choiceFor(o, i);
-                const effect = optionEffect(o);
+                const effect = o.leads_to;
                 const isArmed = armed === i;
                 const filled = isArmed || (o === primaryExecution && !permission?.blocked);
                 const isRecommended = o === recommended;
@@ -632,7 +630,6 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
                           </span>
                           {isRecommended && !isArmed && <RecommendedTag />}
                         </span>
-                        <FindingDropScope ids={o.drops_findings} />
                         {!permission && effect && (
                           <span data-decision-leads className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", isArmed ? "opacity-80" : "text-ink-2")}>
                             {effect}

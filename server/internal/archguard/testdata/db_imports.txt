@@ -14,10 +14,7 @@ internal/db/workspace
 internal/devicewire
 internal/extension
 internal/extwire
-internal/larkmeetingwire
 internal/lazyre
-internal/mailwire
-internal/meetingwire
 internal/modapi
 internal/proto
 internal/repositorywire

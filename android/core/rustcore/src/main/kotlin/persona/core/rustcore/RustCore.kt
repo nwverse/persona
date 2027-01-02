@@ -238,6 +238,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectMapTiles(input: String): String
 
+    /** Offline snapshots only. Host/debug libraries return an empty string on refusal. */
+    @JvmStatic external fun projectSpeakersAlign(input: String): String
+
+    @JvmStatic external fun projectAgentHighlights(input: String): String
+
+    @JvmStatic external fun projectTodoPush(input: String): String
+
     /** Off-thread host/debug replays of retained data. No edit is sent or persisted. */
     @JvmStatic external fun projectSpeakersNames(input: String): String
 

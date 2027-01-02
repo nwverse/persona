@@ -913,6 +913,12 @@ export_replay!(
 );
 #[cfg(feature = "status-replay")]
 export_replay!(persona_core_project_capability_matrix, capability_matrix, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_speakers_align, speakers_align, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_agent_highlights, agent_highlights, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_todo_push, todo_push, REPLAY_LIMIT);
 
 #[cfg(feature = "meeting-replay")]
 export_replay!(persona_core_project_speakers_names, speakers_names, REPLAY_LIMIT);

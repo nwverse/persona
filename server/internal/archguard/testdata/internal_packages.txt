@@ -89,7 +89,6 @@ internal/assistant/channelpace legacy
 internal/assistant/channelroute legacy
 internal/assistant/checkpointfork legacy
 internal/assistant/clientapps legacy
-internal/assistant/closeoutgate legacy
 internal/assistant/clubagentread legacy
 internal/assistant/coalesce legacy
 internal/assistant/codereview legacy

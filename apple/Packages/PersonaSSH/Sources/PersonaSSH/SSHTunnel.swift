@@ -34,7 +34,7 @@ public final class SSHTunnel: @unchecked Sendable {
     public var onPhase: (@Sendable (Phase) -> Void)?
 
     private let port = Mutex(0)
-    private let current = Mutex(Phase.idle)
+    private let current = Mutex((phase: Phase.idle, generation: 0))
     // On `loop` only.
     private var listener: Channel?
     private var session: Channel?
@@ -62,7 +62,7 @@ public final class SSHTunnel: @unchecked Sendable {
 
     /// The loopback port it listens on (0 before `start`).
     public var localPort: Int { port.withLock { $0 } }
-    public var phase: Phase { current.withLock { $0 } }
+    public var phase: Phase { current.withLock { $0.phase } }
     /// `http://127.0.0.1:<port>`: the hub's address through the tunnel.
     public var localURL: URL? { localPort == 0 ? nil : URL(string: "http://127.0.0.1:\(localPort)") }
 
@@ -121,12 +121,39 @@ public final class SSHTunnel: @unchecked Sendable {
         loop.execute { self.session?.close(promise: nil) }
     }
 
+    /// Capture the session under test. A delayed probe must never close a session
+    /// that authenticated on the same listener while the probe was in flight.
+    public func silentSessionRecovery() -> (@Sendable () -> Void)? {
+        let snapshot = current.withLock { $0 }
+        guard snapshot.phase == .connected else { return nil }
+        let probe = UUID()
+        loop.execute {
+            guard self.current.withLock({ $0.generation }) == snapshot.generation else { return }
+            self.activity?.pendingProbe = probe
+        }
+        return { [weak self] in
+            guard let self else { return }
+            self.loop.execute {
+                guard let activity = self.activity, activity.pendingProbe == probe else { return }
+                activity.pendingProbe = nil
+                self.session?.close(promise: nil)
+            }
+        }
+    }
+
     // MARK: Session
+
+    private var activity: SessionActivity? {
+        loop.preconditionInEventLoop()
+        return try? session?.pipeline.syncOperations.handler(type: SessionActivity.self)
+    }
 
     private func set(_ phase: Phase) {
         let changed = current.withLock { old in
-            defer { old = phase }
-            return old != phase
+            guard old.phase != phase else { return false }
+            old.phase = phase
+            old.generation += 1
+            return true
         }
         if changed { onPhase?(phase) }
     }
@@ -201,6 +228,7 @@ public final class SSHTunnel: @unchecked Sendable {
                 attempt.channel = channel
                 return channel.eventLoop.makeCompletedFuture {
                     let sync = channel.pipeline.syncOperations
+                    try sync.addHandler(SessionActivity())
                     try sync.addHandler(NIOSSHHandler(role: .client(.init(userAuthDelegate: auth, serverAuthDelegate: hostKeys)),
                                                       allocator: channel.allocator, inboundChildChannelInitializer: nil))
                     try sync.addHandler(SessionHandler(ready: ready, traceID: "\(self.traceID) \(attemptID)"))

@@ -45,6 +45,10 @@ impl Point {
         if !self.is_shifted() {
             return self;
         }
+        self.shift_inside()
+    }
+
+    fn shift_inside(self) -> Self {
         let (x, y) = (self.lon - 105.0, self.lat - 35.0);
         let common = (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0;
         let mut lat = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
@@ -70,8 +74,9 @@ impl Point {
             return self;
         }
         let mut point = self;
-        for _ in 0..10 {
-            let shifted = point.shift();
+        // Only the initial point has already passed the inclusion test. A correction can cross an edge.
+        for i in 0..10 {
+            let shifted = if i == 0 { point.shift_inside() } else { point.shift() };
             let (lat, lon) = (self.lat - shifted.lat, self.lon - shifted.lon);
             point.lat += lat;
             point.lon += lon;
