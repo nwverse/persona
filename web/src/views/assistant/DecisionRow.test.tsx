@@ -145,7 +145,13 @@ async function mount() {
 beforeAll(() => import("../chat/ImageViewer"), 60_000);
 
 beforeAll(async () => {
-  await Promise.all([import("./TaskDecision"), import("../shell/overlays/AssistantTrayContents")]);
+  await Promise.all([
+    import("./TaskDecision"),
+    import("../shell/overlays/AssistantTrayContents"),
+    // the shared full-size image viewer is a chunk of its own (LazyImageViewer and DecisionVisualEvidence load the
+    // same module): warm it before the first click so the open path does not race its fetch under loaded CI runners (#52677)
+    import("../chat/ImageViewer"),
+  ]);
 }, 30_000);
 
 beforeEach(() => {
@@ -205,6 +211,35 @@ const aside = (which: 0 | 1) => {
   return menuRow(t(which === 0 ? "assistant-task-actions.later" : "assistant-task-actions.dismiss_draft"));
 };
 const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+/** The image viewer mounts from its own lazy chunk after the click: settle dynamic imports inside act each round and
+ *  poll to a hard 5 s deadline. A bare vi.waitFor defaulted to 1 s and flaked before the chunk arrived (#52677). */
+const waitForLazyViewer = async (selector: string) => {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const viewer = document.querySelector(selector);
+    if (viewer) return viewer;
+    if (Date.now() >= deadline) break;
+  }
+  expect(document.querySelector(selector)).not.toBeNull();
+  return document.querySelector(selector)!;
+};
+
+/** Act-safe poll (docs/lessons/web.md, #29428): finish each act round before checking, so a 5 s timeout never leaves
+ *  an act scope running into the next test the way vi.waitFor around act() can. */
+const until = async (check: () => void, timeout = 5000) => {
+  const end = Date.now() + timeout;
+  for (;;) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() > end) throw error;
+    }
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  }
+};
 
 const repairDecision = (allowed_modes = ["default", "auto", "bypassPermissions"], revision?: string): TodoAsk => ({
   ...decision, recommend: "Start fixes", default: "never", deadline: undefined,
@@ -1230,7 +1265,8 @@ describe("a decision in the Needs you tray", () => {
     expect(row()).not.toBeNull();
     expect(row().querySelector("[data-decision-option]")).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('button[data-needs-row="task:decision-task"]')?.click());
-    expect(row().querySelector("[data-decision-option]")).not.toBeNull();
+    // the row is a lazy chunk that suspends once on the new round's first render (#5569); poll act-safe until its options draw
+    await until(() => expect(row().querySelector("[data-decision-option]")).not.toBeNull());
   });
 
   it("allows retry after dismiss fails and blocks dismissal after option acceptance starts", async () => {
@@ -1306,7 +1342,8 @@ describe("a decision in the Needs you tray", () => {
     await vi.waitFor(() => expect(posts).toEqual([{ path: expect.stringContaining("/decision-later"), body: { round_at: at } }]));
     const next = "2026-11-11T08:00:00.123456789Z";
     await act(async () => putTodo({ ...todo, supervision: { ...todo.supervision!, reviews: [{ at: next, verdict: "needs_user" }] }, decision_review: { review_at: next }, decision_later: undefined, ask: ask && { ...ask, asked_at: next } }));
-    expect(row()).not.toBeNull();
+    // the new round remounts the lazy row (its key is the review time) and it suspends once (#5569); poll act-safe
+    await until(() => expect(row()).not.toBeNull());
   });
 
   it("keeps a successful dismissal hidden even if its follow-up list read fails", async () => {
@@ -1394,7 +1431,7 @@ describe("a decision in the Needs you tray", () => {
     expect(row().textContent).not.toContain("/evidence/");
     expect(row().textContent).toContain("release.png");
     await act(async () => image.closest("button")!.click());
-    await vi.waitFor(() => expect(document.querySelector("[data-viewer-backdrop] img")).not.toBeNull());
+    await waitForLazyViewer("[data-viewer-backdrop] img");
     expect((document.querySelector("[data-viewer-backdrop] img") as HTMLImageElement).src).toBe(image.src);
     expect(posts).toHaveLength(0);
   });
@@ -1534,7 +1571,7 @@ describe("a decision in the Needs you tray", () => {
     expect(evidence.querySelectorAll("img")).toHaveLength(2);
     const opener = evidence.querySelector<HTMLButtonElement>('button[aria-label*="Desktop light"]')!;
     act(() => opener.click());
-    await vi.waitFor(() => expect(document.querySelector('[role="dialog"] img[src="https://example.com/desktop-light.png"]')).not.toBeNull());
+    await waitForLazyViewer('[role="dialog"] img[src="https://example.com/desktop-light.png"]');
   });
 
   // The card's inverted pyramid: the decision, then its way in and risk, then what changed, then the
