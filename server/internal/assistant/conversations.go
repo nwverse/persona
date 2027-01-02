@@ -413,6 +413,9 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 	if msg.Tool == relay.SuperviseTool {
 		s.backgroundRoundDelivered(ctx, to, msg, time.Now())
 		s.askRelayDelivered(to, msg)
+		if msg.StartsRound() {
+			s.supervise.rounds.Start(to, time.Now())
+		}
 		if signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals); ok {
 			s.noteStuckWakeReceived(ctx, to, msg, signals)
 			s.markTaskResultOutcome(ctx, signals, assistantwire.TaskResultDelivered)

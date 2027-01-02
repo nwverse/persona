@@ -28,8 +28,8 @@ import (
 
 // supervisequeue.SigCheck's kinds of news (supervisequeue.Signal.Report).
 const (
-	checkNoProgressReport = "no_progress"
-	checkErrorReport      = "error"
+	checkNoProgressReport = supervisequeue.CheckNoProgressReport
+	checkErrorReport      = supervisequeue.CheckErrorReport
 )
 
 var (
@@ -122,9 +122,10 @@ type superviseBook struct {
 	// legacyBackground: relay.LegacyKey(conversation, todo) → an old notice reached this background conversation,
 	// so it may finish that task. the relay ledger keeps the same grant across manager restarts.
 	legacyBackground map[string]bool
-	batchInterval    time.Duration        // last scheduled optional interval, to release it when disabled
-	told             map[string]time.Time // conversation → last accepted supervision message
-	todoTold         map[string]time.Time // conversation + to-do → last wake carrying that to-do's routine news (digest on)
+	batchInterval    time.Duration         // last scheduled optional interval, to release it when disabled
+	rounds           supervisequeue.Rounds // how often each conversation is followed up
+	told             map[string]time.Time  // conversation → last accepted supervision message
+	todoTold         map[string]time.Time  // conversation + to-do → last wake carrying that to-do's routine news (digest on)
 	timer            *time.Timer
 	timerAt          time.Time
 	lastOutageSince  time.Time              // monotonic outage-episode anchor for distinct recovery digest keys (#13158)
@@ -726,16 +727,7 @@ func digestWait(now, last time.Time, pending []supervisequeue.Signal, p supervis
 
 // The legacy scheduler ignores cached urgency verdicts when the digest policy is off.
 func digestWaitWithUrgency(now, last time.Time, pending []supervisequeue.Signal, p superviseTimings, digestEnabled bool) (time.Duration, bool) {
-	var due supervisequeue.DigestDue
-	var cooldown time.Time
-	if !last.IsZero() {
-		cooldown = last.Add(p.every)
-	}
-	for _, g := range pending {
-		atOnce := relay.SignalClass(g).AtOnce() || (digestEnabled && relay.DigestAtOnce(g))
-		due.Add(g.GatherAt(p.gather), g.RetryHold.Due(g.NotBefore), cooldown, g.BatchUntil, atOnce)
-	}
-	return due.Wait(now)
+	return relay.DigestDue(now, last, pending, p.gather, p.every, digestEnabled)
 }
 
 // Schedule a newly observed stretch unless it was already told.
@@ -1036,6 +1028,9 @@ func (s *Service) releaseHolds(list []proto.Session) {
 }
 
 func (p supervisionDigestPolicy) wait(now, last time.Time, list []supervisequeue.Signal, timing superviseTimings) (time.Duration, bool) {
+	if p.Interval > 0 {
+		return relay.RoundDue(now, last, list, timing.gather, timing.every)
+	}
 	if p.Enabled {
 		return digestWaitForPolicy(now, list, timing)
 	}
@@ -1047,6 +1042,9 @@ func (s *Service) scheduleDigestLocked(now time.Time) {
 	b := &s.supervise
 	policy := s.supervisionDigestPolicy(context.Background())
 	b.syncBatchInterval(policy.Batch)
+	if b.rounds.ReleaseGathered(policy.Interval) {
+		b.releaseBatchesLocked()
+	}
 	list := slices.Collect(maps.Values(b.pending))
 	list = slices.DeleteFunc(list, func(g supervisequeue.Signal) bool {
 		if g.RetrySave.IsZero() {
@@ -1266,6 +1264,9 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.handOverFormerMainTasks(ctx) // what a replaced main conversation still holds goes to the main one (main_handover.go)
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
+		if s.supervisionDigestPolicy(ctx).Interval > 0 && s.refreshPendingDigestPriority(true) {
+			s.rescheduleSupervision() // a changed priority or deadline ends a signal's wait for the next round
+		}
 		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_drain.go)
 		s.RunConversationPatrol(ctx, time.Now())
 		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (keptwatch)

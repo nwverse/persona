@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -111,4 +112,17 @@ func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, ch
 	default:
 		return false
 	}
+}
+
+// MatchesWakeItem reports whether it is the supervision message that turn answers, in conversation and after after.
+func MatchesWakeItem(it proto.Item, conversation string, after time.Time, turn proto.TaskResultTurnID) bool {
+	if it.Role != "user" || it.ToolUseID != "" || !(it.Kind == proto.KindText || it.Wake) {
+		return false
+	}
+	if it.Queued || !it.TS.After(after) {
+		return false
+	}
+	source := prompts.ItemSource(it)
+	return source != nil && source.Kind == proto.SourceSupervision &&
+		source.TaskResultTurnID == turn && source.ConversationID == conversation
 }

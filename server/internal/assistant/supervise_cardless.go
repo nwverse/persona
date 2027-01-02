@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
-	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -43,21 +42,6 @@ func cardlessSince(t todobook.Todo) time.Time {
 		return *v.PendingSince
 	}
 	return v.UpdatedAt
-}
-
-// cardlessWorkersStopped says none of the task's active workers still works or holds a card the owner can answer.
-// It judges only the sessions it is given; callers must first prove those sessions are complete with
-// cardlessAgentsReachable, because taskAgentsIn drops a machine whose session list cannot be read.
-func cardlessWorkersStopped(agents []proto.Session) bool {
-	for _, c := range agents {
-		if truth.Pending(c) {
-			return false // a real pending card stands for the owner
-		}
-		if c.State == proto.StateWorking || c.Starting {
-			return false // the work goes on; this is not a settled review wait
-		}
-	}
-	return true
 }
 
 // cardlessAgentsReachable reports that every machine hosting one of t's active agents answered its session list this
@@ -232,7 +216,7 @@ func (s *Service) cardlessConditions(t todobook.Todo, agents []proto.Session, li
 	if !cardlessAgentsReachable(t, lists) {
 		return false, true
 	}
-	if !cardlessWorkersStopped(agents) {
+	if !supervisequeue.WorkersStopped(agents) {
 		return true, false
 	}
 	return false, false

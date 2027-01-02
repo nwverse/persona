@@ -236,7 +236,7 @@ func TestMarkPriorityPromotesOnlyPendingP0Todos(t *testing.T) {
 	immediate := &notice{kind: "decide", todo: "todo-p0", immediate: true}
 	already := &notice{kind: "stalled", todo: "todo-p0", urgency: UrgencyImmediate}
 	missing := &notice{kind: "stalled", todo: "todo-gone"}
-	New(h).MarkPriority(notices(p0, normal, none, immediate, already, missing))
+	New(h).MarkPriority(notices(p0, normal, none, immediate, already, missing), nil)
 	if p0.urgency != UrgencyImmediate {
 		t.Fatalf("a P0 to-do's routine notice stayed %q", p0.urgency)
 	}
@@ -247,6 +247,15 @@ func TestMarkPriorityPromotesOnlyPendingP0Todos(t *testing.T) {
 	}
 	if strings.Join(h.reads, ",") != "todo-p0,todo-normal,todo-gone" {
 		t.Fatalf("to-do reads = %v, want only the notices that could still be promoted", h.reads)
+	}
+}
+
+func TestMarkPriorityAsksWhatElseIsPressing(t *testing.T) {
+	g, other := &notice{kind: "review", todo: "todo-normal", immediate: true}, &notice{kind: "review", todo: "todo-other", immediate: true}
+	h := newFakeHost(t, nil)
+	h.todos["todo-other"] = [2]string{"Sort the photos", "normal"}
+	if New(h).MarkPriority(notices(g, other), func(todo string) bool { return todo == "todo-normal" }); g.urgency != UrgencyImmediate || other.urgency != "" {
+		t.Fatalf("the pressing to-do is %q and the other %q", g.urgency, other.urgency)
 	}
 }
 

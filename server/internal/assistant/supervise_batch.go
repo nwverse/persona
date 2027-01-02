@@ -16,13 +16,19 @@ const maxSupervisionBatchMinutes = settings.MaxSupervisionBatchMinutes
 // ordinary recipient cooldown instead; a disabled hour-long batch must not survive as a routine cooldown. b.mu is held.
 func (b *superviseBook) syncBatchInterval(interval time.Duration) {
 	if b.batchInterval > 0 && interval <= 0 {
-		clear(b.batch)
-		for id, g := range b.pending {
-			g.BatchTo, g.BatchUntil = "", time.Time{}
-			b.pending[id] = g
-		}
+		b.releaseBatchesLocked()
 	}
 	b.batchInterval = interval
+}
+
+// releaseBatchesLocked: every signal that waits for its recipient's deadline is routed again, which gives it another when
+// it still has to wait. b.mu is held.
+func (b *superviseBook) releaseBatchesLocked() {
+	clear(b.batch)
+	for id, g := range b.pending {
+		g.BatchTo, g.BatchUntil = "", time.Time{}
+		b.pending[id] = g
+	}
 }
 
 // Coalesce routine notices for the same conversation (#11614). Decisions
@@ -43,6 +49,7 @@ func (s *Service) toldRecipient(to string, now time.Time) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.rounds.Accept(to, now)
 	if b.told == nil {
 		b.told = map[string]time.Time{}
 	}
@@ -74,9 +81,12 @@ func digestWaitWithBatchEnabled(now, last time.Time, pending []supervisequeue.Si
 
 // supervisionBatchDeferred reports whether g stays pending while another recipient or an immediate signal is delivered.
 // The optional urgency verdict belongs to the enabled digest only; the legacy path uses custody class alone.
-func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, digestEnabled bool) bool {
+func supervisionBatchDeferred(g supervisequeue.Signal, now time.Time, p supervisionDigestPolicy) bool {
+	if p.Interval > 0 {
+		return relay.HeldForRound(g, now)
+	}
 	atOnce := relay.SignalClass(g).AtOnce()
-	if digestEnabled {
+	if p.Enabled {
 		atOnce = relay.DigestAtOnce(g)
 	}
 	return !atOnce && g.BatchUntil.After(now.Add(time.Second))

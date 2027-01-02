@@ -422,6 +422,12 @@ func (t Todo) DueBy(loc *time.Location) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// PressingBy: t cannot wait past at. It is due by then in loc, or its work waits on the owner.
+func (t Todo) PressingBy(at time.Time, loc *time.Location) bool {
+	by, ok := t.DueBy(loc)
+	return ok && !by.After(at) || t.Supervision != nil && t.Supervision.Waits != nil
+}
+
 // Overdue: t is open and its due moment has passed.
 func (t Todo) Overdue(now time.Time, loc *time.Location) bool {
 	by, ok := t.DueBy(loc)

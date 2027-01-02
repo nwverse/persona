@@ -88,9 +88,9 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	digestPolicy := s.supervisionDigestPolicy(ctx)
 	batch := digestPolicy.Batch
 	cooldown := s.superviseTimings().routineCooldown()
-	gating := digestPolicy.Enabled || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
-	if digestPolicy.Enabled {
-		s.refreshPendingDigestPriority()
+	gating := digestPolicy.Enabled || digestPolicy.Interval > 0 || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
+	if digestPolicy.Interval > 0 || digestPolicy.Enabled {
+		s.refreshPendingDigestPriority(digestPolicy.Interval > 0)
 	}
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	activeReviews := s.activeAutoReviewDeadlines(time.Now().UTC(), reviewFallback)
@@ -146,7 +146,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		return
 	}
 	blocked := func(g supervisequeue.Signal) bool {
-		return !g.RetrySave.IsZero() || g.NotBeforePending(now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled)
+		return !g.RetrySave.IsZero() || g.NotBeforePending(now) || gating && supervisionBatchDeferred(g, now, digestPolicy)
 	}
 	list = slices.DeleteFunc(list, blocked)
 	if len(list) == 0 {
@@ -348,7 +348,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		}
 	}
 	if gating {
-		if digestPolicy.Enabled {
+		if digestPolicy.Enabled || digestPolicy.Interval > 0 {
 			order = s.gateDigestBatchesForPolicy(ctx, order, groups, now, digestPolicy, cooldown)
 		} else {
 			order = s.gateDigestBatches(order, groups, now, batch, cooldown)
@@ -371,7 +371,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	}
 	digestCtx := s.withDriftDigestBudget(ctx)
 	for _, to := range order {
-		sent := supervisequeue.Dispatch(groups[to], func(g supervisequeue.Signal) bool { return g.TaskResultID != "" || g.DecisionImageAskKey != "" }, func(batch []supervisequeue.Signal) bool {
+		sent := supervisequeue.Dispatch(groups[to], relay.SentAlone, func(batch []supervisequeue.Signal) bool {
 			return s.deliverDigest(digestCtx, here, to, batch, web, now, prev, digestPolicy)
 		})
 		if sent {
@@ -669,7 +669,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
-			if msg.FailedStartWake() {
+			if msg.FailedStartWake() || digestPolicy.Interval > 0 { // it may have waited for the interval, which this ends
 				s.drainIfIdle(ctx, toMachine, to)
 			}
 			return true
@@ -1398,7 +1398,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 		// unreachable between the signal and delivery therefore still reads as stopped and the entry is delivered,
 		// not dropped. That is the conservative direction (a nudge to review, never a false owner card), and the
 		// watch-side cardlessAgentsReachable gate is what withholds the stamp while a machine is already unknown.
-		if !cardlessWorkersStopped(s.taskAgents(ctx, t)) {
+		if !supervisequeue.WorkersStopped(s.taskAgents(ctx, t)) {
 			return prompts.SuperviseEntry{}, false, false // a worker holds a card or went back to work meanwhile
 		}
 	case supervisequeue.SigDeliveryHold:

@@ -113,6 +113,8 @@ const (
 	UpReportBlocked        = "blocked"
 	UpReportDone           = "done"
 	CheckDecidedReport     = "decided"
+	CheckErrorReport       = "error" // the check, or what it follows, failed
+	CheckNoProgressReport  = "no_progress"
 	InboxForwardFailure    = "todo_forward_failed"
 	ExternalPRReviewPrefix = "external-pr@"
 	SupervisionInfo        = "info"
