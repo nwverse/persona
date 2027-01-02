@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -47,7 +48,13 @@ func newSegmentBook(t *testing.T, conv *db.LogicalConversation) (*Component, *se
 	t.Helper()
 	base := &fakeHost{FakeBase: platformtest.NewBase(t), mu: new(sync.Mutex)}
 	host := &segmentResolverHost{fakeHost: base, conv: conv}
-	return New(host, host.mu), host
+	c := New(host, host.mu, WithCollaborators(
+		func() ports.Devices { return nil },
+		func() ports.Hub { return host.hub },
+		nil, nil, nil, nil,
+	))
+	c.host.logicalResolveFn = host.LogicalInputConversation
+	return c, host
 }
 
 func keepSegmentMessage(t *testing.T, c *Component, machine, session, id, text, state string) {
@@ -178,6 +185,7 @@ func undeliveredOf(t *testing.T, c *Component, sid string) []KeptMessage {
 func TestDeliveryTargetUsesTheLogicalRoot(t *testing.T) {
 	host := &segmentResolverHost{fakeHost: &fakeHost{}, conv: segmentConversation()}
 	c := New(host, nil)
+	c.host.logicalResolveFn = host.LogicalInputConversation
 	machine, session := c.deliveryTarget(t.Context(), KeptMessage{Machine: "mobile", Session: "mobile-chat"})
 	if machine != "server" || session != "side-chat" {
 		t.Fatalf("delivery target = %s/%s, want server/side-chat", machine, session)
@@ -187,6 +195,7 @@ func TestDeliveryTargetUsesTheLogicalRoot(t *testing.T) {
 func TestDeliveryTargetWithoutLogicalConversationKeepsOwner(t *testing.T) {
 	host := &segmentResolverHost{fakeHost: &fakeHost{}}
 	c := New(host, nil)
+	c.host.logicalResolveFn = host.LogicalInputConversation
 	machine, session := c.deliveryTarget(t.Context(), KeptMessage{Machine: "mobile", Session: "mobile-chat"})
 	if machine != "mobile" || session != "mobile-chat" {
 		t.Fatalf("delivery target = %s/%s, want the unchanged owner", machine, session)

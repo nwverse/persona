@@ -216,16 +216,16 @@ func TestStartLeavesAStartupQuestionAndKeepsTheTab(t *testing.T) {
 		t.Errorf("closed the tab someone should answer in: %v", got)
 	}
 	n.mu.Lock()
-	kept, ok := n.keptStarts["w1:p2"]
+	until, _, _, ok := n.sessionLaunch.Reservation("w1:p2")
 	n.mu.Unlock()
 	if !ok {
 		t.Fatal("tab not kept")
 	}
-	n.expireKeptStart("w1:p2", kept.until.Add(-time.Second)) // an older keep of the same pane: not this one
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire("w1:p2", until.Add(-time.Second)) // an older keep of the same pane: not this one
 	if got := f.trace("tab.close"); len(got) != 0 {
 		t.Errorf("an old timer closed it: %v", got)
 	}
-	n.expireKeptStart("w1:p2", kept.until)
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire("w1:p2", until)
 	if got := f.trace("tab.close"); len(got) != 1 || got[0] != call("tab.close", map[string]any{"tab_id": "w1:t2"}) {
 		t.Errorf("expired: closed %v", got)
 	}
@@ -245,10 +245,10 @@ func TestKeptStartTabWithAnAgentStays(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	n.mu.Lock()
-	until := n.keptStarts["w1:p2"].until
+	until, _, _, _ := n.sessionLaunch.Reservation("w1:p2")
 	seedLiveAgent(n, "later", host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	n.mu.Unlock()
-	n.expireKeptStart("w1:p2", until)
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire("w1:p2", until)
 	if got := f.trace("tab.close"); len(got) != 0 {
 		t.Errorf("closed a tab with an agent: %v", got)
 	}

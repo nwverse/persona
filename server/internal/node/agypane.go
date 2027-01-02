@@ -562,7 +562,7 @@ func (c agyCLI) contextSources(s *proto.Session, detail bool) (profile, transcri
 	}
 	conv, _, _ := agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
 	if detail {
-		conv = cmp.Or(conv, c.n.agyHandoffConversation(s.SessionID))
+		conv = cmp.Or(conv, c.n.AgyHandoffConversation(s.SessionID))
 		transcriptPath = c.n.agyTranscriptFilePath(conv)
 	}
 	return c.n.agyRootKnownFor(conv), transcriptPath, nil, nil

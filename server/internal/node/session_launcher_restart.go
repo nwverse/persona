@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -86,7 +87,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	if cwd == "" {
 		return false, sessionexec.Refusal(termflow.NotDelivered, "Cannot find the conversation's folder to resume it with updated provider settings.", nil)
 	}
-	execution := n.ranExecution(id, st.LaunchRestore())
+	execution := modelExecution{Execution: n.ranExecution(id, st.LaunchRestore())}
 	if _, _, err := n.checkSwitchLauncher(pctx, id, name, execution.Model); err != nil {
 		return false, switchflow.AsSwitchError(err, switchflow.SwitchUnsupported)
 	}
@@ -132,7 +133,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	sctx, stopStart := terminal.Starting(wctx, cwd)
 	defer stopStart()
 	if r.taskID != "" {
-		sctx, _ = withTaskSpace(sctx, r.taskID, r.workspaceID, r.workspaceLabel)
+		sctx, _ = startflow.WithSpace(sctx, r.taskID, r.workspaceID, r.workspaceLabel)
 	}
 	sctx = context.WithValue(sctx, managedRestartKey{}, true)
 	if _, err := n.start(sctx, cwd, name, "", id, a.WorkspaceID, r.mode, r.effort, "", "", "claude", execution); err != nil {

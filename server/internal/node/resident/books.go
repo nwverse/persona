@@ -5,8 +5,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
-	"github.com/nwverse/persona/server/internal/node/startreceipt"
 )
 
 // Books are what the sessions of this process wait with, kept for as long as it runs. Each belongs to the package that

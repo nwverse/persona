@@ -117,6 +117,31 @@ data class AssistantConfig(
      */
     @Serializable(with = StrictOptionalPermissionTierListSerializer::class)
     @SerialName("permission_tiers") val permissionTiers: List<PermissionTier>? = null,
+    /**
+     * Canonical 3+1 permission policy projection (RFC #51621, `permission_policy` on `GET /api/v1/assistant`
+     * and `GET /api/v1/model-config`): the matched preset beside the trigger, workspace, personal and
+     * credentials blocks. Null on older hubs that omit it; a malformed payload also decodes to null so
+     * callers fall back to their legacy behavior without inventing a policy.
+     */
+    @Serializable(with = PermissionPolicyProjectionSerializer::class)
+    @SerialName("permission_policy") val permissionPolicy: PermissionPolicyProjection? = null,
+    /**
+     * Migration state projected beside the 3+1 policy (`permission_migration`): where the policy came from and
+     * whether the owner still owes one explicit confirmation. Null on older hubs that omit it.
+     */
+    @Serializable(with = PermissionMigrationViewSerializer::class)
+    @SerialName("permission_migration") val permissionMigration: PermissionMigrationView? = null,
+    /** Derived legacy mixed-state flag (`legacy_mixed`); null on older hubs that omit it. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("legacy_mixed") val legacyMixed: Boolean? = null,
+    /** Derived flag that one explicit save reconciles the permission state (`reconciliation_required`); null on older hubs. */
+    @Serializable(with = StrictOptionalBooleanSerializer::class)
+    @SerialName("reconciliation_required") val reconciliationRequired: Boolean? = null,
+    /**
+     * Localized migration hint (`permission_tier_migration_hint`) the hub sends when reconciliation is needed.
+     * Clients show their own plain-language notices instead of rendering this text.
+     */
+    @SerialName("permission_tier_migration_hint") val permissionTierMigrationHint: String? = null,
     /** Exact one-shot owner replies and persistent proposals; null hides these controls on an older hub. */
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
     @SerialName("persistent_owner_action_cards") val persistentOwnerActionCards: Boolean? = null,
@@ -353,6 +378,13 @@ data class AssistantConfig(
             hasExplicitField = permissionTierExplicit != null,
         )
 
+    /** True when the hub projects the canonical 3+1 permission policy (RFC #51621); false on older hubs. */
+    val supportsPermissionPolicy: Boolean get() = permissionPolicy != null
+
+    /** Read-only Automation summary derived from the server projection, or the legacy orchestration value on older hubs. */
+    val permissionAutomationSummary: PermissionAutomationSummary
+        get() = PermissionAutomationSummary.of(permissionPolicy, permissionMigration, orchestrationPolicy?.wire)
+
     /** Whether goal-vs-delivery landing check is active; defaults to false when omitted by an older hub. */
     val acceptGoalLandingCheckEnabled: Boolean get() = acceptGoalLandingCheck == true
 
@@ -452,6 +484,14 @@ data class AssistantConfigUpdate(
      * [confirmAutonomous] = `true`.
      */
     @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
+    /**
+     * Canonical 3+1 permission policy write (`permission_policy` on `PUT /api/v1/assistant`, RFC #51621):
+     * a typed [PermissionPolicyWrite] that is either one of the three selectable presets or a complete
+     * policy document, so the two forms cannot be mixed at the type level. Never mixed with legacy
+     * permission fields; an escalation pairs with [confirmAutonomous] = `true`. Null leaves the policy unchanged.
+     */
+    @Serializable(with = PermissionPolicyWriteSerializer::class)
+    @SerialName("permission_policy") val permissionPolicy: PermissionPolicyWrite? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,

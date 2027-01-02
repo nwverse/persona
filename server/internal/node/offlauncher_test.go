@@ -122,7 +122,7 @@ func TestOffLauncherNeedsALiveClaudeWithoutPersonasCommand(t *testing.T) {
 		if tc.dead {
 			t.Cleanup(swapProcessAlive(func(int, string) bool { return false }))
 		}
-		if got := n.offLauncher(tc.id); got != tc.want {
+		if got := n.OffLauncher(tc.id); got != tc.want {
 			t.Errorf("%s: off %v, want %v", tc.name, got, tc.want)
 		}
 	}

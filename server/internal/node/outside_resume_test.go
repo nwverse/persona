@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,7 +42,7 @@ func TestOutsideSessionResumesInATerminalTab(t *testing.T) {
 	cwd := outsideSession(t, home, startID)
 	row := byID(listSessions(t, n))[startID]
 	if row.SourceKind != "" || row.Status != proto.StatusOffline || row.AgentSurface != "cli" || row.Capabilities == nil ||
-		!row.Capabilities.Read || !row.Capabilities.Terminal || row.Capabilities.Send || row.ReadOnlyReason != stoppedReason {
+		!row.Capabilities.Read || !row.Capabilities.Terminal || row.Capabilities.Send || row.ReadOnlyReason != startflow.StoppedReason {
 		t.Fatalf("closed terminal's session: source %q status %q surface %q capabilities %+v reason %q",
 			row.SourceKind, row.Status, row.AgentSurface, row.Capabilities, row.ReadOnlyReason)
 	}

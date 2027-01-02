@@ -12,9 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// codexThread registers a Codex CLI rollout in n's own Codex home, the home whose threads are listed by their bare thread
+// CodexThread registers a Codex CLI rollout in n's own Codex home, the home whose threads are listed by their bare thread
 // id, as a node that scanned ~/.codex has it.
-func codexThread(t *testing.T, n *Node, thread string) {
+func CodexThread(t *testing.T, n *Node, thread string) {
 	t.Helper()
 	resetCodexPool(n)
 	setProcesses(n, func() []codexdiscovery.Process { return nil })
@@ -40,7 +40,7 @@ func codexThread(t *testing.T, n *Node, thread string) {
 func TestRuntimeListedCodexSessionAnswersStopRenameAndClose(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b1"
 	n, _ := runtimeNode(t)
-	codexThread(t, n, thread)
+	CodexThread(t, n, thread)
 	host := dialRuntime(t, n, paseoHello())
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": thread, "agent": "codex", "title": "Hosted CLI", "cwd": "/w/app", "status": "working"}}})
@@ -65,7 +65,7 @@ func TestRuntimeListedCodexSessionAnswersStopRenameAndClose(t *testing.T) {
 func TestCodexSessionNoRuntimeListsStaysReadOnly(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b2"
 	n, _ := runtimeNode(t)
-	codexThread(t, n, thread)
+	CodexThread(t, n, thread)
 	host := dialRuntime(t, n, paseoHello())
 	_, err := nodeCall(t, n, "session.rename", map[string]any{"session_id": thread, "title": "New name"})
 	if code, _ := refusalOf(t, err); code != "codex_read_only" {

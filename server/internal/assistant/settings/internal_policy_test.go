@@ -97,6 +97,7 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"",
 		"assistant.delivery_gate",
 		"assistant.done_needs_delivery",
+		MachineIDKey,
 		AutoApproveReversibleSettingsKey,
 		InternalFleetAutonomyKey,
 		"assistant.outbound_identity",

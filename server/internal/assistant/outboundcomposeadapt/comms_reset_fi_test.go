@@ -325,7 +325,21 @@ func TestFI2IdentitySwitchManualEditAndStaleCallbackFence(t *testing.T) {
 	fi2Store := newFI2LifecycleStore()
 	fi2Host := &fi2DurableHost{FakeBase: platformtest.NewBase(t)}
 	fi2Host.SetStore(fi2Store)
-	durableComp := approvaldurable.New(fi2Host)
+	durableComp := approvaldurable.New(
+		fi2Host,
+		approvaldurable.WithCollaborators(
+			func() approvaldurable.SourceExecutor { return fi2Host },
+			func() approvaldurable.MessageExecutor { return fi2Host },
+			nil,
+			func() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
+				return &fi2JournalSteps{found: fi2Host.journal}, nil
+			},
+			nil,
+			nil,
+			func() time.Duration { return time.Hour },
+			func() time.Duration { return 5 * time.Second },
+		),
+	)
 
 	created := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	lateActionID := comp.BeginMessageSendIngress()
@@ -1122,19 +1136,12 @@ type fi2DurableHost struct {
 	journal bool
 }
 
-func (h *fi2DurableHost) ApplyHubSetting(context.Context, string, proto.Resolution) (string, error) {
-	return "", nil
-}
 func (h *fi2DurableHost) PrepareOwnSetting(context.Context, assistantwire.ToolCall, string, string, json.RawMessage, string) (string, string, func(context.Context) (string, error), error) {
 	return "", "", nil, nil
 }
-func (h *fi2DurableHost) ApprovalWaitingWindow() time.Duration { return time.Hour }
 func (h *fi2DurableHost) BatchSettingsHooks(assistantwire.ToolCall) settings.BatchHooks {
 	return settings.BatchHooks{}
 }
-func (h *fi2DurableHost) DiscardHubSetting(context.Context, string, string)               {}
-func (h *fi2DurableHost) Messages() approvaldurable.MessageExecutor                       { return h }
-func (h *fi2DurableHost) Sources() approvaldurable.SourceExecutor                         { return h }
 func (h *fi2DurableHost) DiscardMessageSend(context.Context, approvalops.Durable, string) {}
 func (h *fi2DurableHost) ExecuteDurable(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
 	return "", nil
@@ -1145,16 +1152,9 @@ func (h *fi2DurableHost) ExecuteMessageSend(context.Context, approvalops.Durable
 func (h *fi2DurableHost) SaveBinding(context.Context, json.RawMessage) (string, bool, error) {
 	return "", false, nil
 }
-func (h *fi2DurableHost) Journal() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
-	return &fi2JournalSteps{found: h.journal}, nil
-}
-func (h *fi2DurableHost) HistoryTimeout() time.Duration                  { return 5 * time.Second }
-func (h *fi2DurableHost) HubKeepsSettings() bool                         { return false }
-func (h *fi2DurableHost) LivePreparedCreatedAt(string) (time.Time, bool) { return time.Time{}, false }
 func (h *fi2DurableHost) RecordEndOccurrenceStrictBy(proto.Interaction, string, string, *proto.Resolution) error {
 	return nil
 }
-func (h *fi2DurableHost) TellResolved(assistantwire.FleetResolved) {}
 
 type fi2JournalSteps struct {
 	approvaldurable.JournalSteps

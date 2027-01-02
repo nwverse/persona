@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -98,12 +100,12 @@ func TestAgyCloseListsItsConversationStopped(t *testing.T) {
 func TestNativeArchiveOfAnAgyRow(t *testing.T) {
 	n := &Node{}
 	for _, id := range []string{agyTestRow, "agy-" + agyTestID} {
-		got, err := n.nativeArchive(t.Context(), id, true)
-		if err != nil || got.Native != nativeArchiveUnsupported {
+		got, err := n.archives().Native(t.Context(), id, true)
+		if err != nil || got.Native != startflow.NativeArchiveUnsupported {
 			t.Fatalf("%s: %+v %v", id, got, err)
 		}
 	}
-	if _, err := n.nativeArchive(t.Context(), "not a session", true); err == nil {
+	if _, err := n.archives().Native(t.Context(), "not a session", true); err == nil {
 		t.Fatal("an invalid id was taken")
 	}
 }

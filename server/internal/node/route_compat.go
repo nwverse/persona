@@ -10,7 +10,7 @@ import (
 )
 
 // The legacy single-route form carries no epoch. Malformed leases are refused before dispatch.
-func (n *Node) admitSession(ctx context.Context, id string, params json.RawMessage) (context.Context, error) {
+func (n *Node) AdmitSession(ctx context.Context, id string, params json.RawMessage) (context.Context, error) {
 	if n.logical != nil && !n.logical.Current() {
 		return ctx, context.Canceled
 	}

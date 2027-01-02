@@ -6,14 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
@@ -126,7 +124,7 @@ func (n *Node) offlineCodexAssistantSource(id string, src codexdaemon.Source, pa
 }
 
 func (n *Node) codexAssistantResumeSource(id string, pass *rolloutRound) (codexdaemon.Source, bool) {
-	if n.codexPool == nil || !validID(id) || n.codexBlocked(id) {
+	if n.codexPool == nil || !validID(id) || n.CodexBlocked(id) {
 		return codexdaemon.Source{}, false
 	}
 	src, known := n.codexPool.Source(id)
@@ -154,7 +152,7 @@ func (n *Node) codexAssistantResumeSource(id string, pass *rolloutRound) (codexd
 }
 
 func (n *Node) verifiedCodexAssistantDir(id string, src codexdaemon.Source, manager *string, pass *codexRound) string {
-	if src.Path() == "" || !n.codexPool.MatchesSourceID(id, src) || n.codexBlocked(id) ||
+	if src.Path() == "" || !n.codexPool.MatchesSourceID(id, src) || n.CodexBlocked(id) ||
 		filepath.Base(filepath.Dir(src.Path())) == "archived_sessions" ||
 		!sessionScopeWithin(filepath.Join(src.Home(), "sessions"), src.Path()) || !n.scopedTranscript(src.Path()) {
 		return ""

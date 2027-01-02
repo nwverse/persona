@@ -1522,7 +1522,7 @@ runtime is connected on `runtime.sock`, the node automatically writes out the em
 package and supervises `antigravity/companion.mjs` (passing `--no-update --parent-stdin`, and its own program as
 `--personad-bin`), yielding whenever an external
 `agy` runtime connects (`server/internal/node/runtimehost/companions/agy.go`). The companion runs in a stdio session host runner of
-its own (`server/internal/node/sessionhost_external.go`), not as the node's child, so `--parent-stdin` watches its
+its own (`server/internal/node/resident/hosted/companion.go`), not as the node's child, so `--parent-stdin` watches its
 runner: a node update's hot exit lists it as a companion of the handover snapshot, with its instance and `runtime.sock`
 registration as adapter state, and the next node process's bridge takes it over under the same instance instead of
 starting another one, so its agy turns go on. New starts are never refused while a restart waits; a companion taken

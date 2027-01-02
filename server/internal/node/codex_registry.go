@@ -9,9 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
@@ -20,7 +17,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -35,7 +35,7 @@ func canonicalCodexHomeIn(home, base string, pass *listFS) string {
 }
 
 func (n *Node) externalCodex(id string) bool {
-	if n.codexBlocked(id) {
+	if n.CodexBlocked(id) {
 		return true
 	}
 	if n.isAssistantSession(id) {
@@ -786,7 +786,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 					// Nothing has it open: a stopped agent, read-only like any (stopped.go, #4754); its terminal page's Resume
 					// brings it back in a new tab (session.start, codex_resume.go).
 					s.Capabilities.Terminal = true
-					s.ReadOnlyReason = stoppedReason
+					s.ReadOnlyReason = startflow.StoppedReason
 					s.Capabilities.StopCause = n.stopCause(id)
 				}
 				if !cdx.rolloutFacts().reads().HomeUnavailable(src.Home()) {

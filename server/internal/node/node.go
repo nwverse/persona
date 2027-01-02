@@ -21,12 +21,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -36,7 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -49,14 +42,20 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/fullclient"
@@ -108,6 +107,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -258,10 +258,7 @@ type Node struct {
 	repoAdapters *localext.RepoAdapters
 	// deliveryVerifiers holds optional fixed gate-status commands read from the node-local trusted config.
 	deliveryVerifiers *localext.DeliveryVerifiers
-	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
-	startOps sessionexec.StartOps
-	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
-	workspaceStarts keyqueue.Queue
+	sessionLaunch     startflow.State
 
 	hosts  *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
 	eng    engineState    // which engine, and its change stream (engine.go)
@@ -393,22 +390,16 @@ type Node struct {
 	pluginApprovals     *resident.PermLedger
 	pluginServeOverride func(claudeProc) bool
 	pluginInstalled     func(string) bool
-	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
-	// (stop_provenance.go).
-	uncertainResumes sessionexec.RecentStarts
-	// freshForks: branches nothing has started yet, which a message may start (resume_status.go); a stopped agent may not.
-	freshForks        map[string]bool
-	starts            startLog // sessions starting in the background (starting.go)
-	uploadsOnce       sync.Once
-	uploads           *filelocal.Uploads // phone upload registry (machineops/local)
-	machineFilesOnce  sync.Once
-	machineFiles      *filelocal.Files // file operations and knowledge (machineops/local)
-	machineEditorOnce sync.Once
-	machineEditor     *filelocal.Editor // rename/move/trash/restore owner (machineops/local)
-	machineMaker      *filelocal.Maker  // mkdir/write/zip/copy/chmod owner (machineops/local)
-	archiveStreams    archiveops.Cache  // bounded in-memory cursors for file.archive_entry (machineops/local/archive)
-	systemInfo        machineops.SystemInfo
-	health            machineops.HealthMonitor // disks and limits near exhaustion, read with the samples (machine_health.go)
+	uploadsOnce         sync.Once
+	uploads             *filelocal.Uploads // phone upload registry (machineops/local)
+	machineFilesOnce    sync.Once
+	machineFiles        *filelocal.Files // file operations and knowledge (machineops/local)
+	machineEditorOnce   sync.Once
+	machineEditor       *filelocal.Editor // rename/move/trash/restore owner (machineops/local)
+	machineMaker        *filelocal.Maker  // mkdir/write/zip/copy/chmod owner (machineops/local)
+	archiveStreams      archiveops.Cache  // bounded in-memory cursors for file.archive_entry (machineops/local/archive)
+	systemInfo          machineops.SystemInfo
+	health              machineops.HealthMonitor // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming upload registry for the machine file browser (machineops/local).
 	mfUploads                    filelocal.UploadRegistry
@@ -416,8 +407,6 @@ type Node struct {
 	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
 	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
 
-	// startsBegun: when the latest start of a session that starts does not hold began (transcript_files.go).
-	startsBegun startsBegun
 	// missingTranscripts: live Claudes seen working with no transcript found (transcript_missing.go).
 	missingTranscripts missingTranscripts
 
@@ -471,9 +460,7 @@ type Node struct {
 	waitScan codexterminal.Watch
 	// failedStarts keeps panes that must close before the next start.
 	failedStarts codexterminal.Failures
-	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
-	keptStarts keptTabs
-	terminals  reclaim.Book // grace clocks and marks, under mu
+	terminals    reclaim.Book // grace clocks and marks, under mu
 
 	expectedTokens termhost.ExpectedTokens
 
@@ -931,7 +918,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		return nodeassistant.DefaultProfileProbeCache().RenewHome(rctx, n.home, n.probeFingerprint, n.probeLauncherOrShell)
 	}) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
-	defer n.starts.close()
+	defer n.sessionLaunch.Close()
 	defer n.stopReviews()
 	defer n.books().Switches().Leave(switchConnection{n}) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
@@ -1310,8 +1297,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	type callParams struct {
 		ExpectedQueueRevision string `json:"expected_queue_revision"`
-		// What a start reads (start_op.go); other calls share some of it.
-		sessionStartParams
+		// What a start reads (sessionexec/startflow/request.go); other calls share some of it.
+		startflow.SessionStartParams
 
 		CheckStopped            bool                           `json:"check_stopped"`
 		Path                    string                         `json:"path"`
@@ -1435,14 +1422,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx = context.WithValue(ctx, queueRevisionKey{}, p.ExpectedQueueRevision)
 	}
 	if devicewire.IsSessionStart(method) {
-		ctx, release, err := n.prepareSessionStart(ctx, method, &p.sessionStartParams, params)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		return n.startSession(ctx, method, p.sessionStartParams)
+		return n.sessionStarts().Start(ctx, method, p.SessionStartParams, params)
 	}
-	ctx, fenceSID, err := n.admitCall(ctx, method, &p.sessionStartParams, params)
+	ctx, fenceSID, err := startflow.Admit(n, startVisitor{}, ctx, method, &p.SessionStartParams, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1462,34 +1444,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		p.ClearContentTaint = false
 		method = "session.send"
 	case "session.a2a.wake":
-		if route, routePresent, routeValid := runtimeextras.ParseRouteParamStrict(params); routePresent {
-			if !routeValid {
-				return nil, sessionexec.RouteUnavailable(route)
-			}
-			ctx = sessionexec.WithSessionRoute(ctx, route)
-		}
-		id := n.resolveAlias(p.SessionID)
-		cause := n.stopCause(id)
-		if cause != proto.StopIdle && cause != proto.StopRestart {
-			return nil, sessionexec.Refusal("a2a_session_busy", "A2A can resume a session only after an idle stop or restart", nil)
-		}
-		if webBundleSessionReserved(id) {
-			return nil, errWebBundleReviewSession
-		}
-		// A wake resumes the existing session. Never let start-only options
-		// such as a new launcher or permission mode ride along from the wire.
-		start := sessionStartParams{ResumeAutomatic: true, ResumeSessionID: id, Prompt: p.Text, ClientMsgID: p.ClientMsgID,
-			MessageSource: p.MessageSource, ModelSource: p.ModelSource, ContentTaint: p.ContentTaint}
-		ctx, release, err := n.settleSessionStart(ctx, "session.start", &start, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		return n.startSession(ctx, "session.start", start)
+		return n.sessionStarts().Wake(ctx, params, p.SessionStartParams, p.Text)
 	}
 	sessionSend := method == "session.send" || method == proto.MethodSessionSendUnseen
 	if sessionSend {
-		pinned, release, err := n.pinBackend(ctx, p.SessionID, &p.Cwd, false)
+		pinned, release, err := n.PinBackend(ctx, p.SessionID, &p.Cwd, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1510,7 +1469,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// waiting for its first message, a runtime's session (Paseo's too), a stopped omp, an agy or Cursor pane, and
 		// session.send below. Those that read the text from params read it there.
 		if noted := n.withSessionMentions(ctx, p.SessionID, p.Text); noted != p.Text {
-			p.Text, params = noted, codexask.WithParam(params, "text", noted)
+			p.Text, params = noted, startflow.WithParam(params, "text", noted)
 		}
 	}
 	clearPreviousID, companionEcho := wireids.SessionID(p.SessionID), ""
@@ -1518,7 +1477,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
 		if t := n.panes.View().Attached(p.SessionID); t != "" {
-			params = p.targetSession(t, params)
+			p.SessionID, params = t, startflow.WithSessionID(params, t)
 		} else if w := n.panes.View().WaitByID(p.SessionID); w != nil {
 			if method == "session.send" {
 				if hasSelectedSkills {
@@ -1531,13 +1490,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 	}
-	params = n.resolveCallAliases(method, &p.sessionStartParams, params)
+	params = startflow.ResolveAliases(n, method, &p.SessionStartParams, params)
 	if sessionSend {
 		if err := n.checkpoints.Wait(ctx, p.SessionID); err != nil {
 			return nil, err
 		}
 	}
-	if err := n.identityConflict(method, &p.sessionStartParams); err != nil {
+	if err := startflow.IdentityConflict(n, method, &p.SessionStartParams); err != nil {
 		return nil, err
 	}
 	if method == "assistant.send" || sessionSend {
@@ -1559,7 +1518,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.skills" {
 		return n.sessionSkillCatalog(ctx, p.SkillOwner, p.SessionID)
 	}
-	route, hasRoute, err := callRoute(ctx, params)
+	route, hasRoute, err := startflow.Route(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1653,7 +1612,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &clear); err != nil {
 			return nil, err
 		}
-		result, err := n.clearSession(ctx, p.SessionID, clear.Title)
+		flow := startflow.NewClear[modelswitch.Execution](n.state, n.sessionFlags(), n.execution(), &n.sessionLaunch, n.switching(), n.books().Switches(), n.stops(), &n.workSent, n, terminalPaneHost{n}, switchConnection{n}, n.flow.Folds(), n.reclaimer())
+		result, err := flow.Run(ctx, p.SessionID, clear.Title)
 		if err != nil {
 			return nil, err
 		}
@@ -2038,7 +1998,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return reply, nil
 	case "session.start.options":
-		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
+		plan, err := n.workPlan(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
+		return plan.WorkOptions, err
 	case "session.fork": // "Branch to new chat" (fork.go)
 		id, err := n.fork(ctx, p.SessionID, p.AtItemID)
 		return map[string]any{"session_id": id}, err
@@ -2128,7 +2089,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		sctx = runtimeextras.WithAgyMigrateAuthMode(runtimeextras.WithOnceID(sctx, opts.OnceID), params)
 		sctx = nodekit.WithStartOpID(sessionassistant.WithSource(sctx, p.MessageSource), p.OpID)
 		if p.ContentTaint.Active() || p.ClearContentTaint {
-			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
+			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && startflow.ClearContentTaintExact(params)
 			if pre := cmp.Or(p.SessionID, p.NewSessionID); pre != "" {
 				n.applySessionContentTaint(pre, ct, clr)
 			}
@@ -2143,7 +2104,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 		sctx, queued := sessionexec.WithQueueReceipt(sctx)
 		if p.SessionID == "" && (p.NewSessionID == "" || p.SessionProfile.IsRouter()) && p.OpID != "" {
-			existing, finishOp, err := n.beginStartOp(ctx, p.OpID)
+			existing, finishOp, err := n.receipts().Begin(ctx, p.OpID)
 			if err != nil {
 				return nil, err
 			}
@@ -2300,7 +2261,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if cause := n.stopCause(p.SessionID); strings.HasPrefix(string(opts.ClientMsgID), "model-retry:") && cause != "" && !cause.AllowsSupervisorResume() {
 			return nil, termflow.StoppedRefusal(p.SessionID)
 		}
-		ctx, sendSpace := withTaskSpace(ctx, string(opts.TaskID), string(opts.WorkspaceID), opts.WorkspaceLabel)
+		ctx, sendSpace := startflow.WithSpace(ctx, string(opts.TaskID), string(opts.WorkspaceID), opts.WorkspaceLabel)
 		var retry *transcriptindex.EchoRecord
 		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
@@ -2328,7 +2289,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.ContentTaint.Active() {
 			n.applySessionContentTaint(p.SessionID, p.ContentTaint, false)
 		}
-		clearTaint := !p.ContentTaint.Active() && ((p.ClearContentTaint && nodekit.ClearContentTaintExact(params)) || (owner != nil && nodekit.IsCleanOwnerText(p.Text)))
+		clearTaint := !p.ContentTaint.Active() && ((p.ClearContentTaint && startflow.ClearContentTaintExact(params)) || (owner != nil && nodekit.IsCleanOwnerText(p.Text)))
 		interject := opts.Steer || p.Interject || termflow.PriorityFrom(ctx).Interrupt()
 		if p.Steer != nil {
 			ctx = sessionassistant.WithInterject(ctx, interject)
@@ -2426,7 +2387,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				res["relay_reason"] = owner.reason
 			}
 		}
-		withTaskSpaceReply(res, sendSpace)
+		if workspace := sendSpace.Reply(); workspace != nil {
+			res["task_workspace"] = workspace
+		}
 		return res, nil
 	case "session.echoes": // what the hub kept of earlier sends (echo.go), after this node started
 		var a struct {
@@ -2442,7 +2405,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return ok(nil)
-	case proto.MethodStartContinue: // the owner's answer to a start's startup question, then the start again (startcontinue.go)
+	case proto.MethodStartContinue: // the owner's answer to a start's startup question, then the start again (terminal_answers.go)
 		var a proto.StartContinueParams
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
@@ -2452,7 +2415,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return map[string]any{"session": s}, nil
-	case proto.MethodStartAnswer: // the same answer into a failed task start's kept tab, which the hub starts again in (startcontinue.go)
+	case proto.MethodStartAnswer: // the same answer into a failed task start's kept tab, which the hub starts again in (terminal_answers.go)
 		var a proto.StartAnswerParams
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
@@ -3067,7 +3030,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if method == "session.archive" {
 			n.forgetCacheWarm(p.SessionID)
 		}
-		return n.nativeArchive(ctx, p.SessionID, method == "session.archive")
+		return n.archives().Native(ctx, p.SessionID, method == "session.archive")
 	}
 	return n.legacyBuiltinCall(ctx, method, params)
 }
@@ -3286,7 +3249,7 @@ func (n *Node) hasSessionBoundaryConstraints(id string) bool {
 func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if n != nil && n.state != nil && bc.Active() {
 		if sid := n.canonicalAssistantSession(id); sid != "" {
-			panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.SetBoundaryConstraints(id, bc) })
+			panes.WriteCurrent(sid, n.ResolveAlias, func(id string) { n.state.SetBoundaryConstraints(id, bc) })
 		}
 	}
 }
@@ -3309,7 +3272,7 @@ func (n *Node) applySessionContentTaint(id string, ct *proto.ContentTaint, clear
 		return
 	}
 	if ct.Active() {
-		panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.SetContentTaint(id, ct, false) })
+		panes.WriteCurrent(sid, n.ResolveAlias, func(id string) { n.state.SetContentTaint(id, ct, false) })
 	} else if clear { // ends only what is under the id it names
 		n.state.SetContentTaint(sid, ct, true)
 		if ev, ok := n.commands.Policy().TaintPivot().ClearSession(sid); ok && n.peer != nil {

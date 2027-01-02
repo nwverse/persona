@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 )
 
 // Until the conversation is live, a cancelled startup kills what it launched, at once when the cancellation came while it
@@ -13,7 +15,7 @@ import (
 func TestExternalStartupLaunchKillsOnlyUntilDetached(t *testing.T) {
 	var owner Owner
 	ctx, done := owner.BeginExternalStart(t.Context(), "c1")
-	startup := ExternalStartupOf(ctx)
+	startup := startflow.ExternalStartupOf(ctx)
 	var killed atomic.Int32
 	killObserved := make(chan struct{}, 2)
 	startup.Launched(func() {
@@ -39,7 +41,7 @@ func TestExternalStartupLaunchKillsOnlyUntilDetached(t *testing.T) {
 	}
 
 	ctx, done = owner.BeginExternalStart(t.Context(), "c2")
-	startup = ExternalStartupOf(ctx)
+	startup = startflow.ExternalStartupOf(ctx)
 	killed.Store(0)
 	startup.Launched(func() { killed.Add(1) })
 	if err := startup.Detach(); err != nil {
@@ -72,7 +74,7 @@ func TestExternalCancelPendingGenerationsAreIndependent(t *testing.T) {
 	if later.Err() != nil || !owner.ExternalStartPending(id) {
 		t.Fatal("an old cancellation or deferred cleanup canceled/deleted the new operation")
 	}
-	if err := ExternalStartupOf(later).Detach(); err != nil {
+	if err := startflow.ExternalStartupOf(later).Detach(); err != nil {
 		t.Fatal(err)
 	}
 	finishLater()
